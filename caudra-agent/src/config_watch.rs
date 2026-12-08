@@ -19,7 +19,7 @@ use caudra_config::PROJECT_DIR;
 use caudra_config::config_file::{CONFIG_FILE, INIT_LUA_FILE};
 use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS};
 use caudra_config::mcp::MCP_FILE;
-use caudra_storage::hub_managed::{self, default_hub_managed_dir};
+use caudra_storage::hub_managed::{self, create_hub_managed_dir, default_hub_managed_dir};
 use caudra_storage::paths;
 use flume::{Receiver, RecvTimeoutError};
 use notify::event::ModifyKind;
@@ -167,9 +167,10 @@ pub struct WatchRoots {
     /// The working directory first, then each ancestor up to the repository
     /// root.
     pub project: Vec<PathBuf>,
-    /// What a hub assigned this node, which [`ConfigWatcher::spawn`] creates
-    /// so it is watched before the first sync writes it: its parent, the
-    /// state directory, changes too often to watch for it to appear.
+    /// What a hub assigned this node, which [`ConfigWatcher::spawn`] creates,
+    /// only its owner may enter, so it is watched before the first sync
+    /// writes it: its parent, the state directory, changes too often to
+    /// watch for it to appear.
     pub hub_managed: Option<PathBuf>,
 }
 
@@ -378,7 +379,7 @@ impl ConfigWatcher {
         on_change: impl Fn(BTreeSet<ConfigSource>) + Send + 'static,
     ) -> Result<Self, WatchError> {
         if let Some(hub) = &roots.hub_managed
-            && let Err(error) = fs::create_dir_all(hub)
+            && let Err(error) = create_hub_managed_dir(hub)
         {
             warn!(path = %hub.display(), %error, "hub-managed root is not watched");
         }

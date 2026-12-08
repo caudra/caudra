@@ -15,13 +15,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use caudra_agent::tools::native::skill::SKILL_FILE;
 use caudra_agent::worktree::Backend;
 use caudra_config::LinkService;
 use caudra_link::{
     AddressKind, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity, TrustState,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::hub_managed::{SKILLS_DIR, hub_managed_dir};
+use caudra_storage::id::{LibraryEntryId, SessionId};
 use caudra_storage::sessions::{OpenSession, PermissionMode};
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
@@ -46,10 +48,12 @@ use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     ALREADY_PAIRED_LINE, HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE,
-    NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, own_node_id, pair_hub,
-    pair_unless_paired, remove_hub, reset_key, reset_key_preview,
+    NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, manage_hub, own_node_id,
+    pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
+use crate::manage::library::mirror::{Manifest, ManifestEntry, ManifestFile, MirrorLock, apply};
+use crate::manage::library::store::{EntryFile, Kind, revision_of};
 use crate::node::{NODES_PREFIX, NOT_SERVED};
 use crate::projects::{PROJECTS_PATH, ProjectError, Projects};
 use crate::removals::HostClaim;
@@ -112,6 +116,11 @@ const REASON_FIELD: &str = "reason";
 const POLICY_CLOSE_CODE: u16 = 1008;
 const CAUDRA_CONFIG: &str = "caudra.config";
 const MOUNTS_FIELD: &str = "mounts";
+const HUB_SKILL_NAME: &str = "review";
+const HUB_SKILL_TEXT: &str = "---\ndescription: Review\n---\nRead the diff.\n";
+const UNMANAGED_HUB: &str = "node_gone";
+const KEPT_COPY: &str = "the managing hub's copies did not survive a start";
+const LEFT_COPY: &str = "hub copies stayed once no hub manages the machine";
 const SERVED_WITHOUT_TERMINALS: [&str; 4] = ["plans", "memories", "scratch", "downloads"];
 
 #[test]
@@ -913,6 +922,60 @@ fn a_spent_invitation_leaves_a_paired_machine_paired() {
 
     assert!(again.starts_with(ALREADY_PAIRED_LINE), "{again}");
     assert_eq!(store.pins().unwrap().len(), 1);
+}
+
+/// Writes one skill into the hub-managed library of `state` as hub `hub`
+/// would, and answers where it lands.
+fn seed_hub_copy(state: &Path, hub: &str) -> PathBuf {
+    let root = hub_managed_dir(&state.canonicalize().unwrap());
+    let files = [EntryFile {
+        path: SKILL_FILE.to_owned(),
+        executable: false,
+        bytes: HUB_SKILL_TEXT.as_bytes().to_vec(),
+    }];
+    let entry = ManifestEntry {
+        id: LibraryEntryId::generate().to_string(),
+        kind: Kind::Skill,
+        name: HUB_SKILL_NAME.to_owned(),
+        revision: revision_of(Kind::Skill, HUB_SKILL_NAME, &files),
+        files: files.iter().map(ManifestFile::of).collect(),
+    };
+    let lock = MirrorLock::take(&root).unwrap();
+    apply(
+        &lock,
+        &root,
+        &Manifest::new(hub.to_owned(), vec![entry]),
+        |_, _| Ok(HUB_SKILL_TEXT.as_bytes().to_vec()),
+        || Ok(()),
+    )
+    .unwrap();
+    root.join(SKILLS_DIR).join(HUB_SKILL_NAME).join(SKILL_FILE)
+}
+
+/// `caudra link manage --none` with no node running leaves no hub's copies:
+/// the managing hub's go with the hand-off, and any other hub's go as the
+/// command opens the link state.
+#[test_case(true ; "managed")]
+#[test_case(false ; "unmanaged")]
+fn managing_by_no_hub_without_a_node_empties_the_hub_library(managed: bool) {
+    let rig = managed.then(Rig::start);
+    let state = private_dir();
+    let hub = match &rig {
+        Some(rig) => {
+            let store = LinkStore::open(state.path()).unwrap();
+            pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
+            manage_hub(&store, Some(HUB_LABEL)).unwrap();
+            store.pins().unwrap()[0].identity.node_id().to_string()
+        }
+        None => UNMANAGED_HUB.to_owned(),
+    };
+    let copy = seed_hub_copy(state.path(), &hub);
+
+    let store = LinkStore::open(state.path()).unwrap();
+    assert_eq!(copy.exists(), managed, "{KEPT_COPY}");
+    manage_hub(&store, None).unwrap();
+
+    assert!(!copy.exists(), "{LEFT_COPY}");
 }
 
 #[test]

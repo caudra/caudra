@@ -91,6 +91,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
+#[cfg(test)]
+use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::{ConnectConfig, MessagingConfig, PushConfig};
@@ -606,7 +608,7 @@ pub struct Access {
     /// Where the library routes read and write, in place of the user's
     /// directories.
     #[cfg(test)]
-    pub(crate) library: Option<caudra_agent::library::LibraryRoots>,
+    pub(crate) library: Option<LibraryRoots>,
     /// How long a quota refresh waits on the nodes it asks, in place of
     /// the defaults.
     #[cfg(test)]

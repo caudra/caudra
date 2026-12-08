@@ -26,9 +26,7 @@ use caudra_agent::headless::{
 use caudra_agent::hooks::clock::SystemClock;
 use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::hooks::handle::HookHandle;
-use caudra_agent::library::{
-    self, Library, LibraryListener, LibraryRoots, LibraryWatch, LiveSession,
-};
+use caudra_agent::library::{self, Library, LibraryFollow, LibraryRoots, LiveSession};
 use caudra_agent::mcp;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::{
@@ -1869,21 +1867,15 @@ pub fn run(params: SdkParams) -> Result<()> {
 }
 
 /// Keeps the session on the skills and profiles as they change on disk, for as long as the
-/// returned watch and listener live. SDK sessions offer no custom commands.
-fn follow_library(
-    handle: &InteractiveHandle,
-    config: AgentConfig,
-) -> (Option<LibraryWatch>, LibraryListener) {
-    let roots = LibraryRoots::discover();
-    let watch = LibraryWatch::spawn(&roots)
-        .map_err(|error| warn!(%error, "skills and profiles reload only on a restart"))
-        .ok();
+/// returned follow lives. SDK sessions offer no custom commands.
+fn follow_library(handle: &InteractiveHandle, config: AgentConfig) -> LibraryFollow {
     let library = Library {
-        roots,
+        roots: LibraryRoots::discover(),
         commands: false,
     };
+    let roots = library.roots.clone();
     let (shares, mcp) = (handle.shares(), handle.mcp.clone());
-    let listener = library::listen(move |changed| {
+    library::follow(&roots, move |changed| {
         library.reload(
             changed,
             LiveSession {
@@ -1893,8 +1885,7 @@ fn follow_library(
                 mcp: &mcp,
             },
         );
-    });
-    (watch, listener)
+    })
 }
 
 struct ResolvedSession {

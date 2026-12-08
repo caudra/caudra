@@ -1934,6 +1934,7 @@ mod tests {
 
     use super::*;
     use crate::components::mcp_completion::COMPLETION_DEBOUNCE;
+    use caudra_agent::command::CommandScope;
     use caudra_agent::mcp::completing_stub_session;
     use caudra_agent::mcp::resources::ResourceLists;
     use caudra_agent::{McpPromptArg, McpSnapshot};
@@ -2422,7 +2423,7 @@ mod tests {
         let mut custom = sample_custom().to_vec();
         custom.push(CustomCommand {
             content: HUB_CONTENT.into(),
-            scope: caudra_agent::command::CommandScope::Hub,
+            scope: CommandScope::Hub,
             ..custom[0].clone()
         });
         let p = synced_with_custom("/hub:rev", Arc::from(custom));

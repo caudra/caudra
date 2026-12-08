@@ -39,7 +39,9 @@ use super::hub_library::HolderStatus;
 use super::library_store::{LibraryEntry, MAX_ENTRIES};
 use super::{LinkHub, NodeKind, blocking};
 use crate::manage::Managers;
-use crate::manage::library::mirror::{self, Manifest, ManifestEntry, ManifestFile, read_manifest};
+use crate::manage::library::mirror::{
+    self, Manifest, ManifestEntry, ManifestFile, ManifestState, MirrorLock, read_manifest,
+};
 use crate::manage::library::store::file_digest;
 
 /// What a `library` channel's frames speak, which the node's hello names.
@@ -56,16 +58,23 @@ const WANTED_BYTES: usize = 32;
 const FILE_CHUNK: usize = 1024 * 1024;
 /// How many files one manifest names at most, over all its entries.
 const MAX_MANIFEST_FILES: usize = 65_536;
-/// How many bytes of files a node holds of one hub at most, which it fetches
+const MIB: u64 = 1024 * 1024;
+/// How many MiB of files a node holds of one hub at most, which it fetches
 /// into memory before it applies them.
-const MAX_ASSIGNED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ASSIGNED_MIB: u64 = 256;
+const MAX_ASSIGNED_BYTES: u64 = MAX_ASSIGNED_MIB * MIB;
+/// How many bytes of ids, names, revisions, paths and digests one manifest
+/// carries at most, over all its pages.
+const MAX_MANIFEST_METADATA: usize = 16 * 1024 * 1024;
 /// How much of a node's reason the hub keeps.
 const MAX_FAILURE_CHARS: usize = 512;
 /// How long a node waits before it opens a channel again after one ended
 /// or the hub refused it, doubling up to [`REOPEN_MAX`].
 const REOPEN_FIRST: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
-const FRAME_BACKLOG: usize = 64;
+/// How many frames a hub holds of one node before it reads on, each at most
+/// [`MAX_LIBRARY_FRAME`] bytes.
+const FRAME_BACKLOG: usize = 4;
 const LENGTH_BYTES: usize = 4;
 const SHARES_STATE: &str = "a process sharing the hub's state holds the hub's own library";
 const NOT_MANAGED: &str = "the hub does not manage the node";
@@ -81,7 +90,11 @@ const OTHER_HUB: &str = "the manifest names another hub";
 const MANIFEST_TOO_LONG: &str = "the manifest names more entries or files than a node takes";
 const CLOSED_INSIDE: &str = "the library channel closed inside a frame";
 const NOT_MANAGING: &str = "the hub that sent the manifest does not manage this node";
-const TOO_LARGE: &str = "the hub assigned more than 256 MiB of files";
+
+/// Why a node takes none of a manifest.
+#[derive(Debug, thiserror::Error)]
+#[error("the hub assigned more than {MAX_ASSIGNED_MIB} MiB of files")]
+struct TooLarge;
 
 /// One frame of a `library` channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,18 +750,62 @@ impl HubChannel {
     }
 }
 
-/// Empties the hub-managed library of the state `store` keeps when the hub
-/// that wrote it is neither this machine nor the hub that manages it now,
-/// and answers that hub, `None` when none does.
-pub(super) fn settle_library(store: &LinkStore) -> Result<Option<String>, LinkError> {
-    let managing = store.managers().managing()?.map(|(hub, _)| hub);
+/// Empties the hub-managed library of the state `store` keeps unless a hub
+/// may keep what it holds, as [`settle_locked`] says, and answers the hub
+/// that manages the node with its tenure, `None` when none does.
+pub(super) fn settle_library(store: &LinkStore) -> Result<Option<(String, Locator)>, LinkError> {
     let root = hub_managed_dir(store.root());
-    if let Some(manifest) = read_manifest(&root)
-        && manifest.hub != store.identity().public().node_id().to_string()
-        && managing.as_ref() != Some(&manifest.hub)
-    {
-        tracing::info!(hub = %manifest.hub, ?managing, "emptying the hub-managed library: its hub no longer manages this node");
-        mirror::wipe(&root)?;
+    let lock = MirrorLock::take(&root).map_err(io::Error::other)?;
+    settle_locked(store, &root, &lock)
+}
+
+/// Runs `change` of which hub manages the node with the hub-managed library
+/// held, then settles it, so a node no hub manages keeps no hub's copies
+/// even when no node process runs. A settle that fails only warns: the
+/// change landed, and the next start settles again.
+pub(super) fn changing_management<T>(
+    store: &LinkStore,
+    change: impl FnOnce() -> Result<T, LinkError>,
+) -> Result<T, LinkError> {
+    let root = hub_managed_dir(store.root());
+    let lock = MirrorLock::take(&root).map_err(io::Error::other)?;
+    let changed = change()?;
+    if let Err(error) = settle_locked(store, &root, &lock) {
+        tracing::warn!(%error, root = %root.display(), "could not empty the hub-managed library after management changed");
+    }
+    Ok(changed)
+}
+
+/// Empties `root` unless its manifest reads and names the hub that manages
+/// the node, or this machine's own hub while none manages it: a root with
+/// no readable manifest, as a sync cut short or a newer build leaves, holds
+/// nothing a hub may keep.
+fn settle_locked(
+    store: &LinkStore,
+    root: &Path,
+    lock: &MirrorLock,
+) -> Result<Option<(String, Locator)>, LinkError> {
+    let managing = store
+        .managers()
+        .managing()?
+        .map(|(hub, enrollment)| (hub, enrollment.tenure().clone()));
+    let managing_hub = managing.as_ref().map(|(hub, _)| hub.as_str());
+    let own = store.identity().public().node_id().to_string();
+    let written_by = match read_manifest(root) {
+        ManifestState::Current(manifest) => Some(manifest.hub),
+        ManifestState::Absent | ManifestState::Unreadable(_) => None,
+    };
+    let kept = written_by.as_deref().is_some_and(|hub| match managing_hub {
+        Some(managing) => hub == managing,
+        None => hub == own,
+    });
+    if !kept {
+        tracing::debug!(
+            ?written_by,
+            ?managing_hub,
+            "settling the hub-managed library: no hub that may keep it wrote it"
+        );
+        mirror::wipe(lock, root).map_err(io::Error::other)?;
     }
     #[cfg(test)]
     store.library_settled().send_modify(|settled| *settled += 1);
@@ -776,13 +833,16 @@ pub(super) async fn keep_library(link: &Link, store: &Arc<LinkStore>, hub: &str)
                 None
             }
         };
-        if !offered || managing.as_deref() != Some(hub) {
-            if changes.changed().await.is_err() {
-                break;
+        let tenure = match managing {
+            Some((managing, tenure)) if offered && managing == hub => tenure,
+            _ => {
+                if changes.changed().await.is_err() {
+                    break;
+                }
+                continue;
             }
-            continue;
-        }
-        match sync_over(link, store, hub, &mut reopen, &mut changes).await {
+        };
+        match sync_over(link, store, hub, tenure, &mut reopen, &mut changes).await {
             Ok(Synced::Moved) => continue,
             Ok(Synced::Ended) => {}
             Err(error) => tracing::debug!(%hub, %error, "the library channel to the hub ended"),
@@ -804,13 +864,15 @@ enum Synced {
     Moved,
 }
 
-/// Opens a library channel over `link` and syncs over it until it ends or
-/// `changes` says which hub manages the node may have changed, setting
-/// `reopen` back to its first wait once the hub took it.
+/// Opens a library channel over `link` and syncs over it, while `hub`
+/// manages the node in `tenure`, until it ends or `changes` says which hub
+/// manages the node may have changed, setting `reopen` back to its first
+/// wait once the hub took it.
 async fn sync_over(
     link: &Link,
     store: &LinkStore,
     hub: &str,
+    tenure: Locator,
     reopen: &mut Duration,
     changes: &mut watch::Receiver<u64>,
 ) -> Result<Synced, SyncError> {
@@ -826,6 +888,7 @@ async fn sync_over(
     let (mut reader, mut writer) = split(channel);
     let mut node = NodeChannel {
         hub: hub.to_owned(),
+        tenure,
         root: hub_managed_dir(store.root()),
         managers: store.managers(),
         latest: 0,
@@ -863,6 +926,8 @@ struct Pages {
     seq: u64,
     entries: Vec<ManifestEntry>,
     files: usize,
+    /// The bytes of ids, names, revisions, paths and digests they carry.
+    metadata: usize,
 }
 
 /// The files of manifest `seq` asked for, and the want pages not yet
@@ -884,6 +949,9 @@ struct Incoming {
 /// A node's end of its library channel.
 struct NodeChannel {
     hub: String,
+    /// The tenure the hub managed the node in as the channel opened, which
+    /// every apply needs to still hold.
+    tenure: Locator,
     root: PathBuf,
     managers: Managers,
     /// The number of the last manifest received whole.
@@ -894,49 +962,82 @@ struct NodeChannel {
     fetched: HashMap<String, Vec<u8>>,
 }
 
-/// Whether `hub` manages the node whose pins `managers` reads.
-fn manages(managers: &Managers, hub: &str) -> Result<(), String> {
-    match managers.managing() {
-        Ok(Some((managing, _))) if managing == hub => Ok(()),
+/// Whether `hub` manages the node whose pins `managers` reads in `tenure`.
+fn enrolled(managers: &Managers, hub: &str, tenure: &Locator) -> Result<(), String> {
+    match managers.enrollment(hub) {
+        Ok(Some(enrollment)) if enrollment.tenure() == tenure => Ok(()),
         Ok(_) => Err(NOT_MANAGING.to_owned()),
         Err(error) => Err(error.to_string()),
     }
 }
 
-/// The files of `desired` that `root` lacks, once `desired`'s hub is the
-/// one that manages the node, emptying first what another hub wrote there.
-fn prepare_mirror(
-    root: &Path,
-    managers: &Managers,
-    desired: &Manifest,
-) -> Result<Vec<(String, ManifestFile)>, String> {
-    manages(managers, &desired.hub)?;
-    if read_manifest(root).is_some_and(|recorded| recorded.hub != desired.hub) {
-        tracing::info!(hub = %desired.hub, "emptying the hub-managed library another hub wrote");
-        mirror::wipe(root).map_err(|error| error.to_string())?;
-    }
-    mirror::wanted(root, desired).map_err(|error| error.to_string())
+/// What a node mirrors: `desired`, while its hub manages the node in
+/// `tenure`.
+struct Mirroring {
+    root: PathBuf,
+    managers: Managers,
+    tenure: Locator,
+    desired: Manifest,
 }
 
-/// Brings `root` to `desired` from the files `fetched` holds, by digest,
-/// while `desired`'s hub manages the node.
-fn apply_mirror(
-    root: &Path,
-    managers: &Managers,
-    desired: &Manifest,
-    fetched: &HashMap<String, Vec<u8>>,
-) -> Result<(), String> {
-    manages(managers, &desired.hub)?;
-    mirror::apply(root, desired, |_, file| {
-        fetched
-            .get(&file.digest)
-            .cloned()
-            .ok_or_else(|| ErrorKind::NotFound.into())
-    })
-    .map_err(|error| error.to_string())
+impl Mirroring {
+    /// The files of `desired` the root lacks, once it is a manifest a node
+    /// takes and while its hub manages the node.
+    fn wanted(&self) -> Result<Vec<(String, ManifestFile)>, String> {
+        let wanted =
+            mirror::wanted(&self.root, &self.desired).map_err(|error| error.to_string())?;
+        enrolled(&self.managers, &self.desired.hub, &self.tenure)?;
+        Ok(wanted)
+    }
+
+    /// Brings the root to `desired` from the files `fetched` holds, by
+    /// digest, with the hub-managed library held, landing nothing unless
+    /// its hub still manages the node in the same tenure as it lands.
+    fn apply(&self, fetched: &HashMap<String, Vec<u8>>) -> Result<(), String> {
+        let lock = MirrorLock::take(&self.root).map_err(|error| error.to_string())?;
+        mirror::apply(
+            &lock,
+            &self.root,
+            &self.desired,
+            |_, file| {
+                fetched
+                    .get(&file.digest)
+                    .cloned()
+                    .ok_or_else(|| ErrorKind::NotFound.into())
+            },
+            || enrolled(&self.managers, &self.desired.hub, &self.tenure),
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+/// The bytes of ids, names, revisions, paths and digests `entry` carries.
+fn metadata_bytes(entry: &ManifestEntry) -> usize {
+    let files = entry
+        .files
+        .iter()
+        .map(|file| file.path.len().saturating_add(file.digest.len()))
+        .fold(0_usize, usize::saturating_add);
+    [
+        entry.id.len(),
+        entry.name.len(),
+        entry.revision.len(),
+        files,
+    ]
+    .into_iter()
+    .fold(0, usize::saturating_add)
 }
 
 impl NodeChannel {
+    fn mirroring(&self, desired: Manifest) -> Mirroring {
+        Mirroring {
+            root: self.root.clone(),
+            managers: Arc::clone(&self.managers),
+            tenure: self.tenure.clone(),
+            desired,
+        }
+    }
+
     async fn serve(
         &mut self,
         reader: &mut (impl AsyncRead + Unpin),
@@ -977,8 +1078,8 @@ impl NodeChannel {
     }
 
     /// Gathers a manifest's pages, and once the last came takes it up. A
-    /// manifest over [`MAX_ENTRIES`] entries or [`MAX_MANIFEST_FILES`] files
-    /// closes the channel.
+    /// manifest over [`MAX_ENTRIES`] entries, [`MAX_MANIFEST_FILES`] files
+    /// or [`MAX_MANIFEST_METADATA`] bytes of names closes the channel.
     async fn page(
         &mut self,
         seq: u64,
@@ -996,12 +1097,19 @@ impl NodeChannel {
                 seq,
                 entries: Vec::new(),
                 files: 0,
+                metadata: 0,
             },
             _ => return Err(SyncError::Protocol(OUT_OF_TURN)),
         };
-        pages.files += entries.iter().map(|entry| entry.files.len()).sum::<usize>();
+        for entry in &entries {
+            pages.files = pages.files.saturating_add(entry.files.len());
+            pages.metadata = pages.metadata.saturating_add(metadata_bytes(entry));
+        }
         pages.entries.extend(entries);
-        if pages.entries.len() > MAX_ENTRIES || pages.files > MAX_MANIFEST_FILES {
+        if pages.entries.len() > MAX_ENTRIES
+            || pages.files > MAX_MANIFEST_FILES
+            || pages.metadata > MAX_MANIFEST_METADATA
+        {
             return Err(SyncError::Protocol(MANIFEST_TOO_LONG));
         }
         if !last {
@@ -1023,18 +1131,15 @@ impl NodeChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         let files = || manifest.entries.iter().flat_map(|entry| &entry.files);
-        if files().map(|file| file.size).sum::<u64>() > MAX_ASSIGNED_BYTES {
-            return self.failed(seq, TOO_LARGE.to_owned(), writer).await;
+        let total = files().try_fold(0_u64, |total, file| total.checked_add(file.size));
+        if total.is_none_or(|total| total > MAX_ASSIGNED_BYTES) {
+            return self.failed(seq, TooLarge.to_string(), writer).await;
         }
         let digests: HashSet<&str> = files().map(|file| file.digest.as_str()).collect();
         self.fetched
             .retain(|digest, _| digests.contains(digest.as_str()));
-        let (root, managers, desired) = (
-            self.root.clone(),
-            Arc::clone(&self.managers),
-            manifest.clone(),
-        );
-        let wanted = match blocking(move || prepare_mirror(&root, &managers, &desired)).await? {
+        let mirroring = self.mirroring(manifest.clone());
+        let wanted = match blocking(move || mirroring.wanted()).await? {
             Ok(wanted) => wanted,
             Err(error) => return self.failed(seq, error, writer).await,
         };
@@ -1141,13 +1246,9 @@ impl NodeChannel {
         manifest: Manifest,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
-        let (root, managers, fetched) = (
-            self.root.clone(),
-            Arc::clone(&self.managers),
-            mem::take(&mut self.fetched),
-        );
+        let (mirroring, fetched) = (self.mirroring(manifest), mem::take(&mut self.fetched));
         let (applied, fetched) = blocking(move || {
-            let applied = apply_mirror(&root, &managers, &manifest, &fetched);
+            let applied = mirroring.apply(&fetched);
             (applied, fetched)
         })
         .await?;
@@ -1173,12 +1274,24 @@ impl NodeChannel {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Arc;
+
     use caudra_link::HubTrust;
-    use tempfile::TempDir;
+    use caudra_link::identity::random_id;
+    use caudra_storage::hub_managed::hub_managed_dir;
+    use caudra_storage::id::LibraryEntryId;
+    use futures_lite::future;
     use test_case::test_case;
 
-    use super::*;
-    use crate::manage::library::store::Kind;
+    use super::{
+        HolderStatus, HubLibrarySync, LIBRARY_SYNC_VERSION, LibraryEntry, LibraryFrame,
+        MAX_LIBRARY_FRAME, MAX_MANIFEST_METADATA, ManifestEntry, ManifestFile, NOT_MANAGING,
+        NodeChannel, SyncError, TooLarge, read_frame, write_frame,
+    };
+    use crate::manage::library::mirror::MirrorError;
+    use crate::manage::library::store::{Kind, LibraryError, MAX_COMMAND_BYTES};
+    use crate::test_server::private_dir;
 
     const HUB: &str = "hub";
     const OTHER_HUB_ID: &str = "other";
@@ -1190,6 +1303,11 @@ mod tests {
     const NODE: &str = "node";
     const REASON: &str = "the disk is full";
     const FIRST_SEQ: u64 = 1;
+    const COMMAND_PATH: &str = "review.md";
+    const DIGEST_DIGITS: usize = 64;
+    /// A path long enough that a few pages of them pass the metadata budget,
+    /// each page still one frame.
+    const LONG_PATH_BYTES: usize = MAX_LIBRARY_FRAME / 2;
 
     fn framed(frames: &[LibraryFrame]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -1216,12 +1334,47 @@ mod tests {
         }
     }
 
+    /// A page of manifest [`FIRST_SEQ`] of [`HUB`] that holds `entries`.
+    fn page(entries: Vec<ManifestEntry>, last: bool) -> LibraryFrame {
+        LibraryFrame::Manifest {
+            seq: FIRST_SEQ,
+            hub: HUB.to_owned(),
+            entries,
+            last,
+        }
+    }
+
+    fn digest() -> String {
+        "0".repeat(DIGEST_DIGITS)
+    }
+
+    fn manifest_file(path: &str, size: u64) -> ManifestFile {
+        ManifestFile {
+            path: path.to_owned(),
+            size,
+            digest: digest(),
+            executable: false,
+        }
+    }
+
+    /// An entry of `kind`, with an id the hub would mint, holding `files`.
+    fn listed(id: &str, kind: Kind, files: Vec<ManifestFile>) -> ManifestEntry {
+        ManifestEntry {
+            id: id.to_owned(),
+            kind,
+            name: NAME.to_owned(),
+            revision: digest(),
+            files,
+        }
+    }
+
     /// What a node no hub manages says to a hub that said `said`, and how
     /// its end of the channel ended.
     async fn served(said: &[u8]) -> (Result<(), SyncError>, Vec<LibraryFrame>) {
-        let state = TempDir::new().unwrap();
+        let state = private_dir();
         let mut node = NodeChannel {
             hub: HUB.to_owned(),
+            tenure: random_id().unwrap(),
             root: hub_managed_dir(state.path()),
             managers: Arc::new(HubTrust::open(state.path()).unwrap()),
             latest: 0,
@@ -1279,6 +1432,85 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// What a node says of a manifest it can take none of: a refusal that
+    /// names why, before it asks whether the hub manages it.
+    async fn refusal_of(entries: Vec<ManifestEntry>) -> String {
+        let (ended, written) = served(&framed(&[page(entries, true)])).await;
+
+        assert!(ended.is_ok(), "{ended:?}");
+        match written.as_slice() {
+            [
+                LibraryFrame::Hello { .. },
+                LibraryFrame::Failed { seq, error },
+            ] => {
+                assert_eq!(*seq, FIRST_SEQ);
+                assert_ne!(error, NOT_MANAGING);
+                error.clone()
+            }
+            written => panic!("{written:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sizes_that_overflow_are_refused() {
+        let id = LibraryEntryId::generate().to_string();
+        let files = vec![
+            manifest_file(PATH, u64::MAX),
+            manifest_file(COMMAND_PATH, u64::MAX),
+        ];
+
+        let refusal = refusal_of(vec![listed(&id, Kind::Skill, files)]).await;
+
+        assert_eq!(refusal, TooLarge.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_over_its_kinds_limit_is_refused_before_it_is_wanted() {
+        let id = LibraryEntryId::generate().to_string();
+        let files = vec![manifest_file(COMMAND_PATH, MAX_COMMAND_BYTES + 1)];
+
+        let refusal = refusal_of(vec![listed(&id, Kind::Command, files)]).await;
+
+        let expected = MirrorError::Invalid {
+            id,
+            source: LibraryError::TooLarge(Kind::Command),
+        };
+        assert_eq!(refusal, expected.to_string());
+    }
+
+    #[test_case("../x" ; "parent")]
+    #[test_case("/abs" ; "absolute")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_path_outside_its_skill_is_refused(path: &str) {
+        let id = LibraryEntryId::generate().to_string();
+        let files = vec![manifest_file(PATH, 1), manifest_file(path, 1)];
+
+        let refusal = refusal_of(vec![listed(&id, Kind::Skill, files)]).await;
+
+        let expected = MirrorError::Invalid {
+            id,
+            source: LibraryError::InvalidPath,
+        };
+        assert_eq!(refusal, expected.to_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_past_its_metadata_budget_ends_the_nodes_channel() {
+        let pages = MAX_MANIFEST_METADATA / LONG_PATH_BYTES + 1;
+        let frames: Vec<LibraryFrame> = (0..pages)
+            .map(|index| {
+                let id = LibraryEntryId::generate().to_string();
+                let files = vec![manifest_file(&"a".repeat(LONG_PATH_BYTES), 1)];
+                page(vec![listed(&id, Kind::Skill, files)], index + 1 == pages)
+            })
+            .collect();
+
+        let (ended, written) = served(&framed(&frames)).await;
+
+        assert!(matches!(ended, Err(SyncError::Protocol(_))), "{ended:?}");
+        assert_eq!(written.len(), 1, "{written:?}");
     }
 
     #[test]

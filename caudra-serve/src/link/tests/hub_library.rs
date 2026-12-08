@@ -36,7 +36,7 @@ use crate::link::LinkHub;
 use crate::link::dial::LinkStore;
 use crate::link::headless::pair_hub;
 use crate::link::hub_env::NAME_CONFLICT_KIND;
-use crate::link::hub_library::UNKNOWN_ENTRY_KIND;
+use crate::link::hub_library::{SKILL_COMMAND_CLASH_KIND, UNKNOWN_ENTRY_KIND};
 use crate::link::library_sync::{
     LIBRARY_SYNC_VERSION, LibraryFrame, MAX_LIBRARY_FRAME, Wanted, read_frame, write_frame,
 };
@@ -265,7 +265,7 @@ fn an_entry_is_written_at_the_revision_it_was_read() {
 }
 
 /// One name per kind: a second entry of a name, or a rename onto one, is
-/// refused, while another kind may share it.
+/// refused, while a profile may share it. A skill and a command never do.
 #[test]
 fn a_name_is_taken_once_per_kind() {
     let rig = Rig::start();
@@ -292,7 +292,16 @@ fn a_name_is_taken_once_per_kind() {
         assert_eq!(kind_of(refused), NAME_CONFLICT_KIND);
         assert_eq!(body(refused)["id"], first);
     }
-    create(&rig, COMMAND, SKILL_NAME, single(SKILL_NAME, COMMAND_TEXT));
+    create(&rig, PROFILE, SKILL_NAME, single(SKILL_NAME, PROFILE_TEXT));
+    let clash = post_entry(
+        &rig,
+        COMMAND,
+        SKILL_NAME,
+        single(SKILL_NAME, COMMAND_TEXT),
+        Some(ANY_REVISION),
+    );
+    assert_eq!(clash.status, StatusCode::CONFLICT, "{}", clash.body);
+    assert_eq!(kind_of(&clash), SKILL_COMMAND_CLASH_KIND);
 }
 
 #[test]

@@ -15,7 +15,7 @@ use caudra_config::SkillPacks;
 use caudra_storage::hub_managed::default_hub_managed_dir;
 use caudra_storage::paths;
 use notify::Error as WatchError;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::AgentConfig;
 use crate::command::{CustomCommand, discover_commands_in, global_command_dirs};
@@ -30,8 +30,9 @@ use crate::{pstack, skill_pack};
 
 type Listener = Arc<dyn Fn(&BTreeSet<ConfigSource>) + Send + Sync>;
 
-static LISTENERS: LazyLock<Mutex<BTreeMap<u64, Listener>>> = LazyLock::new(Mutex::default);
-static NEXT_LISTENER: AtomicU64 = AtomicU64::new(0);
+/// The listeners of this process, which [`listen`] adds to and every change
+/// reaches.
+static PROCESS: LazyLock<Arc<Dispatcher>> = LazyLock::new(Arc::default);
 
 /// Where the library is read from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -179,13 +180,51 @@ pub struct LiveSession<'a> {
     pub mcp: &'a Live<McpHandle>,
 }
 
+/// Tells each of its listeners of every library change it hears of.
+#[derive(Default)]
+struct Dispatcher {
+    listeners: Mutex<BTreeMap<u64, Listener>>,
+    next: AtomicU64,
+}
+
+impl Dispatcher {
+    fn listeners(&self) -> MutexGuard<'_, BTreeMap<u64, Listener>> {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn listen(
+        self: &Arc<Self>,
+        on_change: impl Fn(&BTreeSet<ConfigSource>) + Send + Sync + 'static,
+    ) -> LibraryListener {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.listeners().insert(id, Arc::new(on_change));
+        LibraryListener {
+            dispatcher: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn announce(&self, changed: &BTreeSet<ConfigSource>) {
+        let listening: Vec<Listener> = self.listeners().values().cloned().collect();
+        info!(?changed, listeners = listening.len(), "library changed");
+        for listener in listening {
+            listener(changed);
+        }
+    }
+}
+
 /// Stops the listener [`listen`] added once dropped.
 #[must_use = "dropping the listener stops it"]
-pub struct LibraryListener(u64);
+pub struct LibraryListener {
+    dispatcher: Arc<Dispatcher>,
+    id: u64,
+}
 
 impl Drop for LibraryListener {
     fn drop(&mut self) {
-        listeners().remove(&self.0);
+        self.dispatcher.listeners().remove(&self.id);
     }
 }
 
@@ -194,28 +233,14 @@ impl Drop for LibraryListener {
 pub fn listen(
     on_change: impl Fn(&BTreeSet<ConfigSource>) + Send + Sync + 'static,
 ) -> LibraryListener {
-    let id = NEXT_LISTENER.fetch_add(1, Ordering::Relaxed);
-    listeners().insert(id, Arc::new(on_change));
-    LibraryListener(id)
+    PROCESS.listen(on_change)
 }
 
 /// Tells every listener the whole library changed, before this returns: for a
 /// write this process made itself, which the watch reports only once it
 /// settled.
 pub fn notify_library_changed() {
-    announce(&LIBRARY_SOURCES.iter().copied().collect());
-}
-
-fn announce(changed: &BTreeSet<ConfigSource>) {
-    let listening: Vec<Listener> = listeners().values().cloned().collect();
-    info!(?changed, listeners = listening.len(), "library changed");
-    for listener in listening {
-        listener(changed);
-    }
-}
-
-fn listeners() -> MutexGuard<'static, BTreeMap<u64, Listener>> {
-    LISTENERS.lock().unwrap_or_else(PoisonError::into_inner)
+    PROCESS.announce(&LIBRARY_SOURCES.iter().copied().collect());
 }
 
 /// The one watch a process keeps on its library, which tells every listener
@@ -226,29 +251,68 @@ pub struct LibraryWatch {
 
 impl LibraryWatch {
     pub fn spawn(roots: &LibraryRoots) -> Result<Self, WatchError> {
-        ConfigWatcher::spawn(roots.watch_roots(), |changed| {
+        Self::telling(roots, Arc::clone(&PROCESS))
+    }
+
+    fn telling(roots: &LibraryRoots, dispatcher: Arc<Dispatcher>) -> Result<Self, WatchError> {
+        ConfigWatcher::spawn(roots.watch_roots(), move |changed| {
             let library: BTreeSet<ConfigSource> = changed
                 .into_iter()
                 .filter(|source| LIBRARY_SOURCES.contains(source))
                 .collect();
             if !library.is_empty() {
-                announce(&library);
+                dispatcher.announce(&library);
             }
         })
         .map(|watcher| Self { _watcher: watcher })
     }
 }
 
+/// What keeps a session on its library while it lives: the process's watch
+/// on the roots, unless it could not start, and the session's listener.
+pub struct LibraryFollow {
+    _watch: Option<LibraryWatch>,
+    _listener: LibraryListener,
+}
+
+/// Has `on_change` hear each change of the library under `roots` until the
+/// returned follow drops: what every headless session sets up, so its skills
+/// and profiles reload without a restart.
+pub fn follow(
+    roots: &LibraryRoots,
+    on_change: impl Fn(&BTreeSet<ConfigSource>) + Send + Sync + 'static,
+) -> LibraryFollow {
+    let watch = LibraryWatch::spawn(roots)
+        .map_err(|error| warn!(%error, "skills and profiles reload only on a restart"))
+        .ok();
+    LibraryFollow {
+        _watch: watch,
+        _listener: listen(on_change),
+    }
+}
+
+/// [`follow`] for a session with no settings to republish, such as a
+/// `--print` run: its skill tool reads the disk again after a skill changes.
+pub fn follow_skills(roots: &LibraryRoots) -> LibraryFollow {
+    follow(roots, |changed| {
+        if changed.contains(&ConfigSource::Skills) {
+            skill::refresh(ToolRegistry::global());
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use caudra_storage::hub_managed::{COMMANDS_DIR, MANIFEST_FILE};
     use tempfile::TempDir;
 
-    use super::{LIBRARY_SOURCES, LibraryRoots, LibraryWatch, listen, notify_library_changed};
+    use super::{Dispatcher, LIBRARY_SOURCES, LibraryListener, LibraryRoots, LibraryWatch};
     use crate::config_watch::ConfigSource;
 
     /// Bounds a failure rather than pacing a success: a working watch answers
@@ -259,26 +323,37 @@ mod tests {
     const SETTINGS_FILE: &str = "caudra.toml";
     const CONTENT: &str = "{}";
     const NOT_DELIVERED: &str = "a library change never reached the listener";
-    const STILL_LISTENING: &str = "a dropped listener still heard a change";
+    const DELIVERY_COUNT: &str = "a listener heard a change other than once";
     const WRONG_SOURCES: &str = "the listener heard the wrong sources";
 
     fn every_source() -> BTreeSet<ConfigSource> {
         LIBRARY_SOURCES.iter().copied().collect()
     }
 
-    #[test]
-    fn a_notice_reaches_each_listener_until_it_drops() {
-        let (heard, changes) = flume::unbounded();
-        let listener = listen(move |changed| {
-            let _ = heard.send(changed.clone());
+    fn counting(dispatcher: &Arc<Dispatcher>) -> (Arc<AtomicUsize>, LibraryListener) {
+        let heard = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&heard);
+        let listener = dispatcher.listen(move |changed| {
+            assert_eq!(*changed, every_source(), "{WRONG_SOURCES}");
+            counter.fetch_add(1, Ordering::SeqCst);
         });
+        (heard, listener)
+    }
 
-        notify_library_changed();
-        assert_eq!(changes.try_recv().expect(NOT_DELIVERED), every_source());
+    #[test]
+    fn a_notice_reaches_each_listener_once_until_it_drops() {
+        let dispatcher = Arc::new(Dispatcher::default());
+        let (kept_heard, _kept) = counting(&dispatcher);
+        let (dropped_heard, dropped) = counting(&dispatcher);
 
-        drop(listener);
-        notify_library_changed();
-        assert!(changes.try_recv().is_err(), "{STILL_LISTENING}");
+        dispatcher.announce(&every_source());
+        assert_eq!(kept_heard.load(Ordering::SeqCst), 1, "{DELIVERY_COUNT}");
+        assert_eq!(dropped_heard.load(Ordering::SeqCst), 1, "{DELIVERY_COUNT}");
+
+        drop(dropped);
+        dispatcher.announce(&every_source());
+        assert_eq!(kept_heard.load(Ordering::SeqCst), 2, "{DELIVERY_COUNT}");
+        assert_eq!(dropped_heard.load(Ordering::SeqCst), 1, "{DELIVERY_COUNT}");
     }
 
     /// A settings edit in the same tree is no library change, so what the
@@ -294,11 +369,12 @@ mod tests {
             home: None,
             hub: Some(hub.clone()),
         };
+        let dispatcher = Arc::new(Dispatcher::default());
         let (heard, changes) = flume::unbounded();
-        let _listener = listen(move |changed| {
+        let _listener = dispatcher.listen(move |changed| {
             let _ = heard.send(changed.clone());
         });
-        let _watch = LibraryWatch::spawn(&roots).unwrap();
+        let _watch = LibraryWatch::telling(&roots, dispatcher).unwrap();
 
         fs::write(config.join(SETTINGS_FILE), CONTENT).unwrap();
         fs::create_dir(hub.join(COMMANDS_DIR)).unwrap();

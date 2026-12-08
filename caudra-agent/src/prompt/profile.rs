@@ -12,6 +12,7 @@ use caudra_providers::{
 use caudra_storage::hub_managed::{
     self, HUB_SCOPE_PREFIX, default_hub_managed_dir, strip_hub_prefix,
 };
+use caudra_storage::paths;
 use caudra_storage::thinking::{StoredThinking, ThinkingParseError};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -195,7 +196,7 @@ impl PromptProfileCatalog {
     /// `pstack` is `builtin_skills.pstack` from the caller's config.
     pub fn discover_user(pstack: bool) -> Self {
         Self::discover_with_hub(
-            caudra_storage::paths::config_dir().ok().as_deref(),
+            paths::config_dir().ok().as_deref(),
             default_hub_managed_dir().as_deref(),
             pstack,
         )
@@ -217,7 +218,7 @@ impl PromptProfileCatalog {
         if let Some(hub) = hub_dir {
             catalog.load_dir(&hub.join(hub_managed::SYSTEM_PROMPTS_DIR), HUB_SCOPE_PREFIX);
         }
-        if let Some(dir) = caudra_storage::paths::user_config_dir(config_dir, PROFILE_DIR) {
+        if let Some(dir) = paths::user_config_dir(config_dir, PROFILE_DIR) {
             catalog.load_dir(&dir, "");
         }
         catalog.add_builtins(crate::pstack::profiles(pstack));

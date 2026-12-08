@@ -68,7 +68,8 @@ pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-credentials/refresh";
 /// The version of the file: 2 adds each node's lent shell variables, which
 /// a file of version 1 holds none of. 3 keys nodes by `node_` ids, which an
 /// older build would not match. 4 adds the library entries each node and the
-/// hub itself hold, which a file of version 3 holds none of.
+/// hub itself hold, which a file of version 3 holds none of: a file that holds
+/// none is still written as 3, so a build before the library reads it.
 pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 4;
 const PRE_VARIABLES_HUB_CREDENTIALS_VERSION: u32 = 1;
 const PRE_NODE_ID_HUB_CREDENTIALS_VERSION: u32 = 2;
@@ -1059,7 +1060,7 @@ impl HubCredentialsStore {
                 return Ok(None);
             }
             stored.revision += 1;
-            let bytes = serde_json::to_vec(&stored).map_err(|_| StoreError::Corrupt)?;
+            let bytes = encode(&mut stored)?;
             match self.file.compare_exchange(&snapshot.revision, Some(&bytes)) {
                 Ok(_) => {
                     #[cfg(test)]
@@ -1079,6 +1080,17 @@ impl HubCredentialsStore {
             self.changed.send_replace(revision);
         }
     }
+}
+
+/// `stored` as the file keeps it, at the oldest version that holds all of it.
+fn encode(stored: &mut Stored) -> Result<Vec<u8>, StoreError> {
+    let holds_library = !stored.hub_library.is_empty()
+        || stored.nodes.values().any(|given| !given.library.is_empty());
+    stored.version = match holds_library {
+        true => HUB_CREDENTIALS_VERSION,
+        false => PRE_LIBRARY_HUB_CREDENTIALS_VERSION,
+    };
+    serde_json::to_vec(stored).map_err(|_| StoreError::Corrupt)
 }
 
 fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
@@ -2086,10 +2098,12 @@ mod tests {
     use super::{
         Given, HUB_CREDENTIALS_VERSION, MEASURED_TENURE, PRE_LIBRARY_HUB_CREDENTIALS_VERSION,
         PRE_NODE_ID_HUB_CREDENTIALS_VERSION, PRE_VARIABLES_HUB_CREDENTIALS_VERSION, Stored, decode,
+        encode,
     };
 
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
     const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const ENTRY: &str = "lib_38phrs88j1p40fz73ewyzqpehv";
 
     #[test_case(PRE_VARIABLES_HUB_CREDENTIALS_VERSION ; "pre_variables")]
     #[test_case(PRE_NODE_ID_HUB_CREDENTIALS_VERSION ; "pre_node_id")]
@@ -2121,5 +2135,35 @@ mod tests {
         assert_eq!(stored.version, HUB_CREDENTIALS_VERSION);
         assert!(stored.hub_library.is_empty());
         assert!(stored.nodes[NODE].library.is_empty());
+    }
+
+    /// A file that holds no library entries stays readable by a build from
+    /// before the library.
+    #[test_case(false, false, PRE_LIBRARY_HUB_CREDENTIALS_VERSION ; "no_entries")]
+    #[test_case(true, false, HUB_CREDENTIALS_VERSION ; "a_node_holds_one")]
+    #[test_case(false, true, HUB_CREDENTIALS_VERSION ; "the_hub_holds_one")]
+    fn a_file_is_written_at_the_oldest_version_that_holds_it(
+        node_holds: bool,
+        hub_holds: bool,
+        written: u32,
+    ) {
+        let mut given = Given::new(MEASURED_TENURE);
+        if node_holds {
+            given.library.push(ENTRY.to_owned());
+        }
+        let mut stored = Stored {
+            version: HUB_CREDENTIALS_VERSION,
+            revision: 0,
+            nodes: BTreeMap::from([(NODE.to_owned(), given)]),
+            hub_library: hub_holds.then(|| ENTRY.to_owned()).into_iter().collect(),
+        };
+
+        let bytes = encode(&mut stored).unwrap();
+
+        assert_eq!(stored.version, written);
+        assert_eq!(
+            decode(Some(&bytes)).unwrap().version,
+            HUB_CREDENTIALS_VERSION
+        );
     }
 }

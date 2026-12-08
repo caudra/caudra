@@ -4,7 +4,7 @@
 //! with who holds it, `GET /api/hub-library/entries/{id}` reads one with its
 //! files, `POST /api/hub-library/entries` with `If-None-Match: *` adds one,
 //! and `PUT` and `DELETE` there replace or rename one and delete one, each at
-//! the revision of its files it read in `If-Match`. A delete takes the entry
+//! the revision of its kind, name and files it read in `If-Match`. A delete takes the entry
 //! off every holder. `POST /api/hub-library/import` copies one of a node's
 //! own entries into the library through the node's manage API.
 
@@ -24,11 +24,12 @@ use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use url::Url;
 
 use super::hub_assignments::SameName;
 use super::hub_credentials::{NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable};
 use super::hub_env::{INVALID_BODY_KIND, NAME_CONFLICT_KIND, TOO_MANY_KIND};
-use super::library_store::{LibraryEntry, LibraryStoreError, MAX_ENTRIES};
+use super::library_store::{LibraryEntry, LibraryStoreError, MAX_ENTRIES, Stored};
 use super::library_sync::SyncReports;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
@@ -52,6 +53,9 @@ pub(crate) const HUB_LIBRARY_IMPORT_PATH: &str = "/api/hub-library/import";
 pub(crate) const UNKNOWN_ENTRY_KIND: &str = "unknown_entry";
 /// Why an import read nothing usable from the node.
 pub(crate) const NODE_REPLY_KIND: &str = "node_reply";
+/// Why a skill and a command may not share a name: a session lists the
+/// skill `hub:<name>` in place of the command `/hub:<name>`.
+pub(crate) const SKILL_COMMAND_CLASH_KIND: &str = "skill_command_clash";
 /// A skill at its limit, in base64, with room for the JSON around it.
 const WRITE_BODY_LIMIT: usize = 2 * MAX_SKILL_BYTES as usize;
 /// How long an import waits for the node's entry.
@@ -61,6 +65,10 @@ const IMPORT_WITHIN: Duration = Duration::from_secs(20);
 const SAME_NAME_WITHIN: Duration = Duration::from_secs(5);
 const UNKNOWN_ENTRY: &str = "The hub library keeps no entry by that id";
 const NAME_CONFLICT: &str = "The hub library keeps another entry of this kind and name";
+const SKILL_COMMAND_CLASH: &str = "A skill and a command in the hub library cannot share a name, because a session would offer the skill in place of the command";
+/// What a path to a node's own entry is resolved against, to encode it.
+const NODE_PATH_BASE: &str = "http://node/";
+const PATH_SEPARATOR: char = '/';
 const TOO_MANY: &str = "The hub library keeps at most 1024 entries";
 const CREATE_REQUIRED: &str = "Send If-None-Match: * to add an entry";
 const REVISION_REQUIRED: &str = "Send the revision the entry was read at in If-Match";
@@ -191,6 +199,8 @@ enum LibraryFailure {
     Entry(LibraryError),
     /// The entry of the kind and name that holds it.
     NameConflict(String),
+    /// The skill or command of the name that holds it.
+    SkillCommandClash(String),
     Unreadable(String),
 }
 
@@ -199,14 +209,21 @@ impl IntoResponse for LibraryFailure {
         match self {
             Self::Refused(status, kind, message) => refused(status, message, kind),
             Self::Entry(error) => library_refused(&error),
-            Self::NameConflict(id) => (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": NAME_CONFLICT, "kind": NAME_CONFLICT_KIND, "id": id })),
-            )
-                .into_response(),
+            Self::NameConflict(id) => conflict(NAME_CONFLICT, NAME_CONFLICT_KIND, &id),
+            Self::SkillCommandClash(id) => {
+                conflict(SKILL_COMMAND_CLASH, SKILL_COMMAND_CLASH_KIND, &id)
+            }
             Self::Unreadable(error) => unreadable(&error),
         }
     }
+}
+
+fn conflict(message: &str, kind: &str, id: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "error": message, "kind": kind, "id": id })),
+    )
+        .into_response()
 }
 
 impl From<LibraryError> for LibraryFailure {
@@ -339,7 +356,9 @@ async fn import(
     if let Err(error) = store::checked_name(import.kind, &import.name) {
         return library_refused(&error);
     }
-    let path = format!("{LIBRARY_PATH}/{}/{}", import.kind.segment(), import.name);
+    let Some(path) = node_entry_path(import.kind, &import.name) else {
+        return library_refused(&LibraryError::InvalidName);
+    };
     let caller = Caller {
         principal: Some(principal.clone()),
         same_origin: true,
@@ -377,12 +396,45 @@ async fn import(
     .await
 }
 
+/// The path of a node's own entry `name` of `kind` in its manage API, each
+/// segment percent-encoded.
+fn node_entry_path(kind: Kind, name: &str) -> Option<String> {
+    let mut url = Url::parse(NODE_PATH_BASE).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(
+            LIBRARY_PATH
+                .split(PATH_SEPARATOR)
+                .filter(|segment| !segment.is_empty()),
+        )
+        .extend([kind.segment(), name]);
+    Some(url.path().to_owned())
+}
+
 fn created_reply(links: &LinkHub, entry: &LibraryEntry) -> Result<Response, LibraryFailure> {
     let reply = Holding::read(links)?.listed(entry);
     Ok(with_etag(
         &entry.revision,
         (StatusCode::CREATED, Json(reply)),
     ))
+}
+
+/// Refuses `name` for entry `id` of `kind` while the library keeps another
+/// of that kind and name, or a skill and a command would share it.
+fn name_free(stored: &Stored, kind: Kind, name: &str, id: &str) -> Result<(), LibraryFailure> {
+    if let Some(taken) = stored.named(kind, name, Some(id)) {
+        return Err(LibraryFailure::NameConflict(taken.id.clone()));
+    }
+    let clashing = match kind {
+        Kind::Skill => Some(Kind::Command),
+        Kind::Command => Some(Kind::Skill),
+        Kind::Profile => None,
+    };
+    match clashing.and_then(|clashing| stored.named(clashing, name, Some(id))) {
+        Some(taken) => Err(LibraryFailure::SkillCommandClash(taken.id.clone())),
+        None => Ok(()),
+    }
 }
 
 /// Adds `files` as the entry `name` of `kind`, unless the library keeps
@@ -399,30 +451,23 @@ fn add(
         id: LibraryEntryId::generate().to_string(),
         kind,
         description: store::describe(kind, &name, &files)?,
+        revision: revision_of(kind, &name, &files),
         name,
-        revision: revision_of(&files),
     };
     links
         .hub_library
-        .put_files(&entry.id, &entry.revision, &files)?;
-    let saved = links.hub_library.save(|stored| {
-        if stored.entries.len() >= MAX_ENTRIES {
-            return Err(LibraryFailure::Refused(
-                StatusCode::CONFLICT,
-                TOO_MANY_KIND,
-                TOO_MANY,
-            ));
-        }
-        if let Some(taken) = stored.named(kind, &entry.name, None) {
-            return Err(LibraryFailure::NameConflict(taken.id.clone()));
-        }
-        stored.entries.push(entry.clone());
-        Ok(())
-    });
-    if let Err(failure) = saved {
-        links.hub_library.drop_files(&entry.id, None);
-        return Err(failure);
-    }
+        .edit(&entry.id, Some((&entry.revision, &files)), |stored| {
+            if stored.entries.len() >= MAX_ENTRIES {
+                return Err(LibraryFailure::Refused(
+                    StatusCode::CONFLICT,
+                    TOO_MANY_KIND,
+                    TOO_MANY,
+                ));
+            }
+            name_free(stored, kind, &entry.name, &entry.id)?;
+            stored.entries.push(entry.clone());
+            Ok(())
+        })?;
     links.hub_library.announce();
     Ok(entry)
 }
@@ -458,12 +503,9 @@ async fn replace(
         store::checked_name(current.kind, &name)?;
         let files = store::checked_files(current.kind, &name, files)?;
         let description = store::describe(current.kind, &name, &files)?;
-        let revision = revision_of(&files);
-        links.hub_library.put_files(&id, &revision, &files)?;
-        let saved = links.hub_library.save(|stored| {
-            if let Some(taken) = stored.named(current.kind, &name, Some(&id)) {
-                return Err(LibraryFailure::NameConflict(taken.id.clone()));
-            }
+        let revision = revision_of(current.kind, &name, &files);
+        links.hub_library.edit(&id, Some((&revision, &files)), |stored| {
+            name_free(stored, current.kind, &name, &id)?;
             let entry = stored
                 .entries
                 .iter_mut()
@@ -476,14 +518,7 @@ async fn replace(
             entry.description.clone_from(&description);
             entry.revision.clone_from(&revision);
             Ok(())
-        });
-        let named = links.hub_library.read().ok().and_then(|stored| {
-            stored.entry(&id).map(|entry| entry.revision.clone())
-        });
-        if let Some(named) = named {
-            links.hub_library.drop_files(&id, Some(&named));
-        }
-        saved?;
+        })?;
         tracing::info!(acting = ?principal.acting(), %id, kind = current.kind.manifest_kind(), %name, renamed = name != current.name, "replaced an entry of the hub library");
         links.library_changed();
         let stored = links.hub_library.read()?;
@@ -507,7 +542,7 @@ async fn remove(
         Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
     answered(&state, move |links| {
-        links.hub_library.save(|stored| {
+        links.hub_library.edit(&id, None, |stored| {
             let entry = stored.entry(&id).ok_or_else(unknown)?;
             if entry.revision != expected {
                 return Err(stale());
@@ -515,7 +550,6 @@ async fn remove(
             stored.entries.retain(|entry| entry.id != id);
             Ok(())
         })?;
-        links.hub_library.drop_files(&id, None);
         let withdrawn = links.hub_credentials.withdraw_library(&id)?;
         tracing::info!(acting = ?principal.acting(), %id, holders = withdrawn.len(), "deleted an entry of the hub library");
         links.library_changed();
@@ -546,6 +580,7 @@ impl Holding {
             }
         }
         let own = read_manifest(&hub_managed_dir(links.store.persistent_path()))
+            .current()
             .into_iter()
             .flat_map(|manifest| manifest.entries)
             .map(|entry| (entry.id, entry.revision))
@@ -657,10 +692,22 @@ async fn own_names(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ENTRIES, TOO_MANY};
+    use super::{MAX_ENTRIES, TOO_MANY, node_entry_path};
+    use crate::manage::library::store::Kind;
+
+    const AWKWARD_NAME: &str = "a b%#?";
+    const ENCODED_PATH: &str = "/manage/library/skills/a%20b%25%23%3F";
 
     #[test]
     fn the_limit_message_names_its_limit() {
         assert!(TOO_MANY.contains(&MAX_ENTRIES.to_string()), "{TOO_MANY}");
+    }
+
+    #[test]
+    fn an_imported_name_is_encoded_as_one_path_segment() {
+        assert_eq!(
+            node_entry_path(Kind::Skill, AWKWARD_NAME).as_deref(),
+            Some(ENCODED_PATH)
+        );
     }
 }

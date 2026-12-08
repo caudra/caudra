@@ -44,7 +44,7 @@ mod vault_quota;
 mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
+use std::io::{self, ErrorKind};
 use std::iter;
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
@@ -68,7 +68,7 @@ use caudra_link::invitation::Invitations;
 use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
-    Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator,
+    Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator, HubTrust,
     Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
     WIRE_VERSION,
 };
@@ -97,7 +97,9 @@ use crate::connect::{
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
-use crate::manage::library::mirror::{self, read_manifest};
+use crate::manage::Enrollments;
+use crate::manage::library::mirror::{self, MirrorError, MirrorLock};
+use crate::manage::library::store::EntryFile;
 use crate::node::{Node, NodeLookup};
 use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
@@ -181,6 +183,7 @@ const LOCAL_LABEL: &str = "This machine";
 /// What a server that cannot link says, before the error and the remedy.
 const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
 const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
+const OTHER_HUB_MANAGES: &str = "another hub manages this machine";
 
 /// How the hub reaches a node: one that paired from another machine, or a
 /// process of this machine that shares the server's state, and so its key.
@@ -882,14 +885,27 @@ impl LinkHub {
     }
 
     /// Brings the hub's own hub-managed directory to the library entries
-    /// the hub holds itself, unless another hub manages that directory.
+    /// the hub holds itself, unless another hub manages this machine, which
+    /// it checks with the directory held, right before anything lands.
     fn mirror_own_library(&self) {
         let root = hub_managed_dir(self.store.persistent_path());
         let hub = self.own_id().to_string();
-        if let Some(managing) = read_manifest(&root).map(|manifest| manifest.hub)
-            && managing != hub
-        {
-            tracing::warn!(%managing, root = %root.display(), "left the hub-managed library alone: another hub manages it");
+        let managers = match HubTrust::open(self.store.persistent_path()) {
+            Ok(managers) => managers,
+            Err(error) => {
+                tracing::warn!(%error, "left the hub's own library as it was: which hub manages this machine did not read");
+                return;
+            }
+        };
+        let unmanaged = || match Enrollments::managing(&managers) {
+            Ok(None) => Ok(()),
+            Ok(Some((managing, _))) => {
+                tracing::warn!(%managing, root = %root.display(), "left the hub-managed library alone: another hub manages this machine");
+                Err(OTHER_HUB_MANAGES.to_owned())
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        if unmanaged().is_err() {
             return;
         }
         let desired = match self
@@ -907,9 +923,28 @@ impl LinkHub {
                 return;
             }
         };
-        if let Err(error) = mirror::apply(&root, &desired, |entry, file| {
-            self.hub_library.file(entry, file)
-        }) {
+        let mut read: Option<(String, Vec<EntryFile>)> = None;
+        let applied = MirrorLock::take(&root)
+            .map_err(MirrorError::from)
+            .and_then(|lock| {
+                mirror::apply(
+                    &lock,
+                    &root,
+                    &desired,
+                    |entry, file| {
+                        if read.as_ref().is_none_or(|(id, _)| *id != entry.id) {
+                            read = Some((entry.id.clone(), self.hub_library.entry_files(entry)?));
+                        }
+                        read.iter()
+                            .flat_map(|(_, files)| files)
+                            .find(|held| held.path == file.path)
+                            .map(|held| held.bytes.clone())
+                            .ok_or_else(|| ErrorKind::NotFound.into())
+                    },
+                    unmanaged,
+                )
+            });
+        if let Err(error) = applied {
             tracing::warn!(%error, root = %root.display(), "the hub's own library did not take what it holds");
         }
     }

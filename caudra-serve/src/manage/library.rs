@@ -199,16 +199,20 @@ pub(crate) fn library_refused(error: &LibraryError) -> Response {
         LibraryError::OneFile
         | LibraryError::InvalidSkill
         | LibraryError::EmptyCommand
-        | LibraryError::NotText => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_ENTRY_KIND),
+        | LibraryError::NotText
+        | LibraryError::NameMismatch => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_ENTRY_KIND),
         LibraryError::InvalidProfile(_) => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_PROFILE_KIND),
         LibraryError::TooManyFiles | LibraryError::TooLarge(_) => {
             (StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_KIND)
         }
         LibraryError::Exists => (StatusCode::CONFLICT, EXISTS_KIND),
-        LibraryError::Symlink => (StatusCode::CONFLICT, SYMLINK_KIND),
+        LibraryError::Symlink | LibraryError::LinkedDirectory => {
+            (StatusCode::CONFLICT, SYMLINK_KIND)
+        }
         LibraryError::NotFound => (StatusCode::NOT_FOUND, NOT_FOUND_KIND),
         LibraryError::Stale => (StatusCode::PRECONDITION_FAILED, STALE_KIND),
         LibraryError::NoDirectory => (StatusCode::SERVICE_UNAVAILABLE, NO_CONFIG_DIRECTORY_KIND),
+        LibraryError::NoState => (StatusCode::SERVICE_UNAVAILABLE, WRITE_FAILED_KIND),
         LibraryError::Io(source) => {
             tracing::error!(error = %source, "the library was not changed");
             (StatusCode::INTERNAL_SERVER_ERROR, WRITE_FAILED_KIND)
@@ -340,7 +344,7 @@ fn directory(kind: Kind, roots: &LibraryRoots) -> DirectoryReply {
 /// `entry` as an answer lists it, `ids` naming it a hub entry, with each
 /// file's content when `content`.
 fn entry_reply(kind: Kind, entry: &Entry, ids: Option<&HubIds>, content: bool) -> EntryReply {
-    let (description, problem) = entry.summary(kind);
+    let (description, problem) = entry.summary();
     let (scope, name, id) = match ids {
         Some(ids) => (HUB_SCOPE, hub_name(&entry.name), ids.get(kind, &entry.name)),
         None => (OWN_SCOPE, entry.name.clone(), None),
@@ -549,21 +553,29 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use caudra_agent::library::listen;
     use caudra_agent::prompt::profile::MAX_PROFILE_BYTES;
     use caudra_agent::skill_pack::install_all;
     use caudra_agent::tools::native::skill::SKILL_FILE as SKILL_FILE_NAME;
     use caudra_config::SkillPacks;
-    use caudra_storage::hub_managed::{COMMANDS_DIR, MANIFEST_FILE, SKILLS_DIR};
-    use http::Method;
-    use http::header::{ETAG, IF_MATCH};
+    use caudra_storage::hub_managed::{
+        COMMANDS_DIR, HUB_SCOPE, MANIFEST_FILE, SKILLS_DIR, hub_managed_dir, hub_name,
+    };
+    use http::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
+    use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::mirror::{Manifest, ManifestEntry};
-    use super::store::{MAX_COMMAND_BYTES, MAX_SKILL_FILES};
-    use super::*;
-    use crate::precondition::REVISION_REQUIRED_KIND;
+    use super::store::{Kind, MAX_COMMAND_BYTES, MAX_SKILL_BYTES, MAX_SKILL_FILES};
+    use super::{
+        ANY_REVISION, EXISTS_KIND, HUB_ENTRY_KIND, INVALID_ENTRY_KIND, INVALID_NAME_KIND,
+        INVALID_PATH_KIND, INVALID_PROFILE_KIND, LIBRARY_PATH, OWN_SCOPE, SYMLINK_KIND,
+        TEST_CONFIG_DIR, TEST_HOME_DIR, TOO_LARGE_KIND,
+    };
+    use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
     use crate::test_server::{Reply, TestServer, self_path};
 
     const SKILL_NAME: &str = "review";

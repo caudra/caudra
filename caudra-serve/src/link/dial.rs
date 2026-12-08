@@ -46,7 +46,7 @@ use super::channels::serve_control;
 use super::channels::{Served, admit_from_hub, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::hub_leases::HubLeases;
-use super::library_sync::settle_library;
+use super::library_sync::{changing_management, settle_library};
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::policy::LiveNodePolicy;
@@ -144,7 +144,7 @@ impl LinkStore {
         let trust = Arc::new(HubTrust::open(&root)?);
         trust.list()?;
         let hub_leases = Arc::new(HubLeases::open(&root, Arc::clone(&trust) as Managers)?);
-        Ok(Self {
+        let store = Self {
             identity,
             root,
             pins: Arc::new(Pins {
@@ -163,7 +163,11 @@ impl LinkStore {
             failed_probes: watch::Sender::new(0),
             #[cfg(test)]
             library_settled: watch::Sender::new(0),
-        })
+        };
+        if let Err(error) = settle_library(&store) {
+            tracing::warn!(%error, "could not settle the hub-managed library as the link store opened");
+        }
+        Ok(store)
     }
 
     /// The state's persistent root, resolved.
@@ -265,7 +269,8 @@ impl LinkStore {
     /// Forgets hub `id`, so a new invitation pairs it again. False when no
     /// hub has that id.
     pub(crate) fn remove(&self, id: &str) -> Result<bool, LinkError> {
-        let removed = when_unlocked(|| self.pins.trust()?.remove(id))?;
+        let removed =
+            changing_management(self, || when_unlocked(|| self.pins.trust()?.remove(id)))?;
         self.management_changed();
         Ok(removed)
     }
@@ -277,7 +282,9 @@ impl LinkStore {
         id: &str,
         management: Management,
     ) -> Result<bool, LinkError> {
-        let set = when_unlocked(|| self.pins.trust()?.set_management(id, management))?;
+        let set = changing_management(self, || {
+            when_unlocked(|| self.pins.trust()?.set_management(id, management))
+        })?;
         self.management_changed();
         Ok(set)
     }
@@ -311,15 +318,17 @@ impl LinkStore {
             return Ok(());
         };
         let key = &pin.identity.ed25519_public;
-        when_unlocked(|| {
-            let trust = self.pins.trust()?;
-            match (code, paired_at) {
-                (CloseCode::Removed, Some(paired_at)) => {
-                    trust.mark_removed(key, paired_at, now_ms())
+        changing_management(self, || {
+            when_unlocked(|| {
+                let trust = self.pins.trust()?;
+                match (code, paired_at) {
+                    (CloseCode::Removed, Some(paired_at)) => {
+                        trust.mark_removed(key, paired_at, now_ms())
+                    }
+                    (CloseCode::Removed, None) => Ok(()),
+                    _ => trust.revoke(key, now_ms()),
                 }
-                (CloseCode::Removed, None) => Ok(()),
-                _ => trust.revoke(key, now_ms()),
-            }
+            })
         })
     }
 }

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_config::SkillPacks;
 use caudra_storage::hub_managed::{self, HUB_SCOPE};
+use caudra_storage::paths;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
@@ -157,7 +158,7 @@ pub fn hub_commands(hub: &Path) -> Vec<CustomCommand> {
 
 /// The user's command tier group, the Caudra directory first.
 pub(crate) fn global_command_dirs(config: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
-    caudra_storage::paths::user_config_dir(config, COMMANDS_SUBDIR)
+    paths::user_config_dir(config, COMMANDS_SUBDIR)
         .into_iter()
         .chain(home.iter().flat_map(|home| {
             GLOBAL_THIRD_PARTY_COMMAND_DIRS
@@ -167,11 +168,21 @@ pub(crate) fn global_command_dirs(config: Option<&Path>, home: Option<&Path>) ->
         .collect()
 }
 
-/// The description of the command `content` holds, `None` when it has no
-/// body, which the loader skips.
-pub fn command_description(content: &str) -> Option<String> {
+/// What the frontmatter of a command names and says of it.
+pub struct CommandSummary {
+    /// The name the loader lists it under instead of its file's.
+    pub name: Option<String>,
+    pub description: String,
+}
+
+/// The summary of the command `content` holds, `None` when it has no body,
+/// which the loader skips.
+pub fn command_summary(content: &str) -> Option<CommandSummary> {
     let (frontmatter, body) = parse_frontmatter(content);
-    (!body.is_empty()).then(|| frontmatter.description.unwrap_or_default())
+    (!body.is_empty()).then(|| CommandSummary {
+        name: frontmatter.name,
+        description: frontmatter.description.unwrap_or_default(),
+    })
 }
 
 /// One tier group: the first directory that exists is the only one read.

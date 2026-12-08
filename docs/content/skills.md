@@ -91,9 +91,9 @@ Each machine keeps its copies in `hub-managed/` in its state directory, with `sk
 
 A bare name always means the machine's own entry, so a machine can hold both `review` and `hub:review`. Select a hub profile by its full name, as [Select a profile](/docs/system-prompts/#select-a-profile) shows.
 
-The hub keeps the copies in step, and sends only the files that changed. Every Caudra process on the machine picks up the change without a restart, as [Hot reload](/docs/configuration/#hot-reload) describes. A change you make to a copy on the machine lasts only until the next sync, so change the entry on the hub instead.
+The hub keeps the copies in step, and sends only the files that changed. A file the hub marks executable stays executable on the machine, so a skill's scripts run as they do on the hub. Windows keeps no executable bit. Only your user can read the copies. Every Caudra process on the machine picks up the change without a restart, as [Hot reload](/docs/configuration/#hot-reload) describes. A change you make to a copy on the machine lasts only until the next sync, so change the entry on the hub instead.
 
-The machine deletes `hub-managed/` when the hub stops managing it. That happens when you hand management to another hub or run `caudra link manage --none` on the machine, and when the hub removes or revokes it. A machine that is offline, or whose link dropped, keeps its copies and goes on using them.
+The machine empties `hub-managed/` when the hub stops managing it. That happens when you hand management to another hub or run `caudra link manage --none` on the machine, and when the hub removes or revokes it. A machine that is offline, or whose link dropped, keeps its copies and goes on using them.
 
 To edit a machine's own skills, profiles, and commands from the browser, use its [Skills & prompts tab](/docs/serve/#node-skills-and-prompts).
 

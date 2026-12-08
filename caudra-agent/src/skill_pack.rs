@@ -6,6 +6,7 @@ use caudra_config::SkillPacks;
 use caudra_skillpack::{Library, Skill};
 
 use crate::command::{ARGUMENTS_PLACEHOLDER, CommandScope, CommandSource, CustomCommand};
+use crate::pstack::PSTACK;
 use crate::tools::native::skill::{
     BuiltinSkill, SkillServe, builtin_skill_names, install_builtin_skill, remove_builtin_skill,
 };
@@ -64,7 +65,7 @@ pub struct SuggestedSkill {
 }
 
 fn packs() -> [&'static Pack; 4] {
-    [&crate::pstack::PSTACK, &MATTPOCOCK, &EMIL, &KNOWLEDGE_WORK]
+    [&PSTACK, &MATTPOCOCK, &EMIL, &KNOWLEDGE_WORK]
 }
 
 fn pack_named(name: &str) -> Option<&'static Pack> {
@@ -116,7 +117,7 @@ pub fn installed_packs() -> SkillPacks {
     let installed = builtin_skill_names();
     let on = |pack: &Pack| installed.iter().any(|name| name == (pack.library)().name());
     SkillPacks {
-        pstack: on(&crate::pstack::PSTACK),
+        pstack: on(&PSTACK),
         mattpocock: on(&MATTPOCOCK),
         emil: on(&EMIL),
         knowledge_work: on(&KNOWLEDGE_WORK),

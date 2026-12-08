@@ -762,6 +762,8 @@ fn project_ancestors(project: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use test_case::test_case;
 
@@ -1241,8 +1243,8 @@ mod tests {
 
     fn write_skill(skills: &Path, dir: &str, content: &str) {
         let dir = skills.join(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(SKILL_FILE), content).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(SKILL_FILE), content).unwrap();
     }
 
     fn own_and_hub_skill() -> (tempfile::TempDir, tempfile::TempDir) {
@@ -1312,9 +1314,9 @@ mod tests {
     fn the_hub_directory_sits_outside_every_tier_group(exists: bool, expected: SkillDirState) {
         let config = tempfile::tempdir().unwrap();
         let hub = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(config.path().join(SKILLS_SUBDIR)).unwrap();
+        fs::create_dir_all(config.path().join(SKILLS_SUBDIR)).unwrap();
         if exists {
-            std::fs::create_dir_all(hub.path().join(hub_managed::SKILLS_DIR)).unwrap();
+            fs::create_dir_all(hub.path().join(hub_managed::SKILLS_DIR)).unwrap();
         }
 
         let dirs = global_skill_dirs(&config_and_hub(&config, &hub));
