@@ -1,7 +1,6 @@
 import "@ironcalc/workbook/style.css"
 import { darkThemeVariables, IronCalc, type Model } from "@ironcalc/workbook"
 import type { SelectedView } from "@ironcalc/wasm"
-import { MessageSquareQuoteIcon } from "lucide-react"
 import { Component, memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { toast } from "sonner"
 
@@ -14,7 +13,7 @@ import { useSnippetParser } from "#web/hooks/use-snippet-parser"
 import { copyText } from "#web/lib/clipboard"
 import { usePanel } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
-import { useAddToChat } from "#web/workbench/open"
+import { SELECTION, SendToSession } from "#web/sessions/send-to-session"
 import { worktreeRef } from "@/center/model"
 import { textAttachment } from "@/composer/draft"
 import { nodeOf } from "@/lib/node"
@@ -23,6 +22,8 @@ import { knownLinks, openEditor, subscribeLinks } from "@/media/editors"
 import { mediaKey, type SheetMedia } from "@/media/model"
 import { copyPath, freeCopyPath, loadWorkbook, rangeAt, rectAddress, saveWorkbook, sheetAddress, writeFileBytes, type CellRect, type LiveSheet, type SheetTarget } from "@/media/sheet"
 import { sessionTarget } from "@/nodes/routing"
+import type { Made } from "@/sessions/send-to"
+import type { Source } from "@/sessions/source"
 import { selectionBlock } from "@/sheet/ask"
 import { writingTurn } from "@/sheet/changes"
 import { agentEditing, type SheetFile } from "@/sheet/editing"
@@ -38,11 +39,11 @@ import { gated, settingRefused, type Refusal } from "./sheet-gate"
 import { agentEditingText, changedOnDisk, conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { SheetGrid } from "./sheet-grid"
 import { SheetNotes, type NotesHost } from "./sheet-notes"
+import { useMediaSendTo } from "./use-media-send-to"
 import { ViewEngine } from "./sheet-instance"
 import { forgetStop, hold, release, rememberStop, settle, stoppedBefore } from "./sheet-stops"
 import { keptEdits, SheetSaver, type Unsaved, type WriteSheet } from "./sheet-saver"
 import {
-  ASK_ABOUT_SELECTION,
   COPY_DESCRIPTION,
   COPY_FORMULA,
   DISCARD,
@@ -126,9 +127,9 @@ const pageSaves = new Set<(file: string, hash: string) => void>()
  * goes through. While not `shown`, the view keeps the workbook and its edits but draws no grid.
  *
  * Beside the grid, the view lists the changes of the latest turn that wrote the workbook, or, for a
- * stored version, of the turn that left it, and a live view offers to revert them. Ask about
- * selection attaches the selected cells to the chat. With `notes`, the worktree that holds a live
- * workbook, the view also keeps notes on ranges of its cells.
+ * stored version, of the turn that left it, and a live view offers to revert them. The view adds the
+ * selected cells to a session, `source` naming the file it shows. With `notes`, the worktree that
+ * holds a live workbook, the view also keeps notes on ranges of its cells.
  *
  * The view runs IronCalc on an engine of its own. Once that engine stops, as when a formula runs it
  * out of stack, the view says so in place of the grid and offers to load the file again on a new
@@ -141,19 +142,21 @@ export default function SheetViewer({
   shown = true,
   onEdit,
   notes,
+  source,
 }: {
   item: SheetMedia
   live?: LiveSheet | null
   shown?: boolean
   onEdit?: () => void
   notes?: NotesHost
+  source?: Source
 }) {
   const worktree = useMediaWorktree()
   const treeKey = useMediaWorktreeKey()
   const { node } = useMediaTarget()
   const session = useMediaSession()
   const { sessionId } = usePanel()
-  const addToChat = useAddToChat()
+  const sendTo = useMediaSendTo(item, source)
   const theme = useResolvedTheme()
   const phone = usePhoneLayout()
   const parser = useSnippetParser()
@@ -462,8 +465,8 @@ export default function SheetViewer({
     return sheetAddress(sheet, rectAddress(rect))
   }
 
-  const ask = async () => {
-    if (model === null) return
+  const ask = async (): Promise<Made | null> => {
+    if (model === null) return null
     const { index, sheet, rect } = selection(model)
     const block = selectionBlock(live?.path ?? item.path ?? item.title, sheet, rect, sheetCells(model, index))
     const name = cellsName(item.title, sheetAddress(sheet, rectAddress(rect)))
@@ -471,11 +474,10 @@ export default function SheetViewer({
       try {
         await saver.save()
       } catch (error) {
-        toast.error(`${NOT_ATTACHED}: ${unsavedReason(item.title, error)}`)
-        return
+        return { refused: `${NOT_ATTACHED}: ${unsavedReason(item.title, error)}` }
       }
     }
-    addToChat({ ...textAttachment(block), name })
+    return { attachments: [{ ...textAttachment(block), name }] }
   }
 
   const confirmRevert = (chosen: Revert) => {
@@ -546,7 +548,7 @@ export default function SheetViewer({
   return (
     <section className="@container flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="sheet-viewer">
       <div className="media-toolbar">
-        <span className="min-w-0 flex-1 truncate px-1 text-xs" role="status">
+        <span className="min-w-32 flex-1 truncate px-1 text-xs" role="status">
           {status}
         </span>
         {current !== null && "error" in current && (
@@ -565,10 +567,7 @@ export default function SheetViewer({
           </button>
         )}
         {model !== null && (
-          <button className="media-action" disabled={!sessionId} onClick={() => void ask().catch((error: unknown) => toast.error(mediaError(error)))}>
-            <MessageSquareQuoteIcon className="size-4" />
-            {ASK_ABOUT_SELECTION}
-          </button>
+          <SendToSession media sendTo={sendTo} build={() => ask().catch((error: unknown) => ({ refused: mediaError(error) }))} what={SELECTION} />
         )}
       </div>
       {unnoted && model !== null && (
@@ -656,7 +655,7 @@ export default function SheetViewer({
         {(writes !== null || noted) && (
           <div className="flex max-h-[45%] shrink-0 flex-col overflow-y-auto border-t @2xl:max-h-none @2xl:w-72 @2xl:border-t-0 @2xl:border-l" data-testid="sheet-side">
             {writes !== null && <SheetChanges writes={writes} title={writes.title} revert={revert} onRevert={confirmRevert} select={select} />}
-            {noted && <SheetNotes host={notes} path={live.file.path} hash={live.hash} selected={selected} go={go} />}
+            {noted && <SheetNotes host={notes} path={live.file.path} hash={live.hash} selected={selected} go={go} sendTo={sendTo} />}
           </div>
         )}
       </div>

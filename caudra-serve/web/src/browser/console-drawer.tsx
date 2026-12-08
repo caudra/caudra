@@ -35,6 +35,8 @@ type Props = Source & {
   clear: () => void
   cite: (line: ConsoleLine) => void
   citeBlocked: string | null
+  /** The session a line cites into, by its title. */
+  citeTo: string | null
 }
 
 type Toggle = {
@@ -104,6 +106,7 @@ function ConsoleBody({
   clear,
   cite,
   citeBlocked,
+  citeTo,
   note = false
 }: Props & { note?: boolean }) {
   const lines = useConsoleLines(feed, tab)
@@ -155,7 +158,7 @@ function ConsoleBody({
               </span>
               <Control
                 unavailable={citeBlocked}
-                aria-label={`Cite ${LEVEL_LABELS[line.level].toLowerCase()} in the composer`}
+                aria-label={`Cite ${LEVEL_LABELS[line.level].toLowerCase()}${citeTo === null ? "" : ` in ${citeTo}`}`}
                 onClick={() => cite(line)}
               >
                 Cite

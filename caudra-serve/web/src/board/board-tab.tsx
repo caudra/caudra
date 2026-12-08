@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragE
 import { useShallow } from "zustand/react/shallow"
 import { ActivityIcon, ArchiveIcon, ClipboardCopyIcon, DownloadIcon, FileDownIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
-import { UNTITLED } from "#web/browser/target"
+import { UNTITLED } from "@/sessions/send-to"
 import type { TabId, WorktreeTab } from "@/center/model"
 import { FilterDisclosure, FilterGroup } from "#web/components/surfaces/filter-disclosure"
 import { Button } from "#web/components/ui/button"

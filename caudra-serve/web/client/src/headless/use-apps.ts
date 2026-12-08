@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from "react"
 
-import { NoApp, RevisionChanged, RollbackConfirmNeeded, type AppDetail, type AppRun, type Occurrence, type Paged, type RollbackConfirmRequest } from "@/apps/api"
+import { NoApp, RevisionChanged, RollbackConfirmNeeded, type AppDetail, type AppRun, type AppSource, type AppsApi, type Occurrence, type Paged, type RollbackConfirmRequest } from "@/apps/api"
 import { withNewest, withOlder } from "@/apps/runs"
+import { sourceReader } from "@/apps/source"
 import type { AppChange } from "@/events/stream"
 import { errorMessage } from "@/lib/error-message"
 import { useApp } from "@/store"
 
 export const ROLLBACK_MOVED = "The app changed since this page read it. Check its revisions again before you roll back."
+/** Each server's reader of revision sources. */
+const readers = new WeakMap<AppsApi, (app: string, revision: string) => Promise<AppSource>>()
+const NO_REVISION: SourceView = { state: "ready", source: { revision: "", files: [] } }
+const LOADING_SOURCE: SourceView = { state: "loading" }
 
 /** What moves an app's runs, occurrences, connections and pauses, as the events stream tells it. */
 function activityKey(change: AppChange | undefined): string {
@@ -150,6 +155,16 @@ export function useOccurrences(app: string, trigger: string) {
   return useFeed<Occurrence, string>((before, signal) => api.occurrences(app, trigger, before, signal), occurrenceKey, moved)
 }
 
+/** Reads the sessions that used app `app`, which rank first where the app adds to a session, as it
+ * opens and again as the app's revision or activity moves, while `app` is set. */
+export function useAppSessionUsers(app: string | null) {
+  const read = useApp((state) => state.readAppSessionUsers)
+  const moved = useApp((state) => (app === null ? "" : activityKey(state.appChanges[app])))
+  useEffect(() => {
+    if (app !== null) void read(app)
+  }, [read, app, moved])
+}
+
 export type RunView = { state: "loading" } | { state: "ready"; run: AppRun } | { state: "failed"; message: string }
 
 /** One run of app `app`, read again as the app's activity moves while it is still started. */
@@ -168,6 +183,34 @@ export function useAppRun(app: string, run: string) {
     return () => cancel.abort()
   }, [api, app, run, moved, settled])
   return view
+}
+
+export type SourceView = { state: "loading" } | { state: "ready"; source: AppSource } | { state: "failed"; message: string }
+
+function readSource(api: AppsApi, app: string, revision: string): Promise<AppSource> {
+  const read = readers.get(api) ?? sourceReader(api.source)
+  readers.set(api, read)
+  return read(app, revision)
+}
+
+/** Every file of revision `revision` of app `app`, or none for no revision. */
+export function useAppSource(app: string, revision: string | null): SourceView {
+  const api = useApp((state) => state.appsApi)
+  const [view, setView] = useState<SourceView & { key: string }>({ state: "loading", key: "" })
+  const key = `${app}\n${revision ?? ""}`
+  useEffect(() => {
+    if (revision === null) return
+    let current = true
+    readSource(api, app, revision).then(
+      (source) => current && setView({ state: "ready", source, key }),
+      (error: unknown) => current && setView({ state: "failed", message: errorMessage(error), key })
+    )
+    return () => {
+      current = false
+    }
+  }, [api, key])
+  if (revision === null) return NO_REVISION
+  return view.key === key ? view : LOADING_SOURCE
 }
 
 export type RollbackView = { state: "idle" } | { state: "busy"; revision: string } | { state: "confirm"; request: RollbackConfirmRequest } | { state: "failed"; message: string }

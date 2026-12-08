@@ -1,5 +1,4 @@
 import {
-  AtSignIcon,
   BellIcon,
   CopyIcon,
   FileDiffIcon,
@@ -41,7 +40,6 @@ import {
   type GroupId,
   type TabId,
 } from "@/center/model"
-import { worktreeFileMention } from "@/composer/draft"
 import { tabAttacher } from "@/media/editors"
 import { previewKind, type PreviewKind } from "@/media/model"
 import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
@@ -49,6 +47,10 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
 import { EDITOR_KEYS, shellContext, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
 import { RENAME_SESSION } from "@/sessions/rename"
+import { fileMentions } from "@/sessions/send-to"
+import type { WorktreeFile } from "@/sessions/source"
+import { SessionMenuFor } from "#web/sessions/send-to-session"
+import { MENTIONS } from "#web/sessions/use-send-to"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"
@@ -62,7 +64,7 @@ import { hostedWorkbench, useHostedWorkbench } from "#web/workbench/editors"
 import { MINIMAP } from "#web/workbench/minimap-button"
 import { useMinimap } from "#web/workbench/minimap-setting"
 import { useIntelPreferences } from "@/intel/settings"
-import { OPEN_IN_MERGE_EDITOR, useAddToChat, useOpenInTab } from "#web/workbench/open"
+import { OPEN_IN_MERGE_EDITOR, useOpenInTab } from "#web/workbench/open"
 import { compareTitle, tabCompareItem } from "@/workbench/compare"
 import { CompareItems } from "#web/workbench/compare-selection"
 import type { GitStatus } from "@/workbench/schema"
@@ -366,19 +368,17 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
 /** A file's, a diff's or a merge's place in Files and in Git, and the chat's link to it. */
 function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "diff" | "merge" }>; kind: MenuKind }) {
   const { Item, Separator } = menuParts(kind)
-  const { sessionId, setPanel } = usePanel()
-  const cwd = useApp((state) => (sessionId ? state.sessions[sessionId]?.cwd : undefined))
+  const { setPanel } = usePanel()
   const reveal = useApp((state) => state.revealInFiles)
   const open = useOpenInTab()
-  const addToChat = useAddToChat()
   const current = useWorktree()
   const hosted = useHostedWorkbench(worktreeKey(tab))
   const status = hosted?.workbench.status ?? null
   const changes = tab.kind === "file" ? changeTarget(status, tab.path) : null
   const conflicted = tab.kind !== "merge" && (status?.conflicts.some((entry) => entry.path === tab.path) ?? false)
-  const mention = cwd && hosted ? worktreeFileMention(cwd, hosted.worktree.root, tab.path) : null
   const attachDrawing = tabAttacher(tabId(tab))
   const drawing = tab.kind === "file" && previewKind({ filename: tab.path }) === DRAWING_KIND
+  const source: WorktreeFile | null = hosted ? { kind: "file", node: tab.node, root: hosted.worktree.root, path: tab.path } : null
   return (
     <>
       <Item
@@ -394,12 +394,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
       {changes !== null && <Item onSelect={() => open.diff(tab, tab.path, changes)}><FileDiffIcon />Open changes</Item>}
       {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</Item>}
       {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}><FileIcon />Open file</Item>}
-      {sessionId !== null && (
-        <Item disabled={!attachDrawing && (drawing || mention === null)} onSelect={() => (attachDrawing ? attachDrawing() : mention && addToChat(mention))}>
-          <AtSignIcon />
-          Add to chat
-        </Item>
-      )}
+      {source && (attachDrawing || !drawing) && <SessionMenuFor kind={kind} source={source} options={attachDrawing ? undefined : MENTIONS} build={attachDrawing ?? fileMentions(source, [tab.path])} />}
       <Separator />
       <CompareItems target={tabCompareItem(tab)} kind={kind} revision />
     </>

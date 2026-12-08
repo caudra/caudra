@@ -15,7 +15,7 @@ import { cn } from "cn"
 import { Fragment, useContext, useState, type ComponentProps, type FormEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { UNTITLED } from "#web/browser/target"
+import { UNTITLED } from "@/sessions/send-to"
 import { scopeKey, type WorktreeRef } from "@/center/model"
 import { terminalLabel } from "@/terminal/api"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"

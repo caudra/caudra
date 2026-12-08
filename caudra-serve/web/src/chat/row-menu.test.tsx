@@ -10,7 +10,7 @@ import { NESTED_NOTE, rowAnchor } from "@/chat/row-actions"
 import { OPEN_OUTPUT, STOP_COMMAND } from "@/chat/shell-view"
 import { BACKGROUND_CHILD } from "@/chat/children/words"
 import { SHELL_CONTROL_FEATURE, SHELL_STOP } from "@/acp/shell"
-import { CITE_LABEL } from "@/chat/cite-words"
+import { CITE_LABEL, QUOTE_ELSEWHERE } from "@/chat/cite-words"
 import { fixedTranscript, ServicesContext, TranscriptContext } from "@/chat/transcript"
 import { emptySession, reduce } from "@/chat/reducer"
 import { chatStory, given, selfReady, SELF } from "@/chat/machine/fixtures"
@@ -126,12 +126,12 @@ test.each(["end_turn", "cancelled"])("a local prompt answered with %s offers its
   ])
   store.setState({ sessions: { ...store.getState().sessions, [SESSION]: answered } })
   await mount(store, answered.entities[PROMPT.key] as MessageItem)
-  expect(menuItems()).toEqual(["Copy", "Review passages", "Cite in composer", "Edit", "Retry", "Fork before this prompt", "Revert…"])
+  expect(menuItems()).toEqual(["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Edit", "Retry", "Fork before this prompt", "Revert…"])
 })
 
 test.each<[MessageItem | ToolItem, string[]]>([
-  [PROMPT, ["Copy", "Review passages", "Cite in composer", "Edit", "Retry", "Fork before this prompt", "Revert…"]],
-  [REPLY, ["Copy", "Review passages", "Cite in composer", "Fork here", "Revert…"]],
+  [PROMPT, ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Edit", "Retry", "Fork before this prompt", "Revert…"]],
+  [REPLY, ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork here", "Revert…"]],
   [THOUGHT, ["Copy", "Review passages", "Fork here", "Revert…"]],
   [TOOL, [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages", "Fork here", "Revert…"]],
 ])("renders supported actions on %o", async (item, actions) => {
@@ -143,7 +143,7 @@ test.each<[MessageItem | ToolItem, string[]]>([
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("without revertAt, only prompts retain the old fork on %o", async (item) => {
   const [store] = await opened(listing([FORK_FEATURE]))
   await mount(store, item)
-  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", "Cite in composer", "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", "Cite in composer"] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("nested %o offers copy and review", async (item) => {
@@ -156,7 +156,7 @@ test.each([PROMPT, REPLY, THOUGHT, TOOL])("a running session allows only prompt 
   const [store] = await opened(listing(FEATURES))
   store.setState({ sessions: { ...store.getState().sessions, [SESSION]: { ...store.getState().sessions[SESSION], turn: { promptId: "running" } } } })
   await mount(store, item)
-  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", "Cite in composer", "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", "Cite in composer"] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([FORK_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE])("revertAt does not imply %s", async (withheld) => {
@@ -308,7 +308,7 @@ test("a child's own session id does not enable main-chat actions", async () => {
 test("a side thread's prompt copies, reviews and cites, but never edits, forks or reverts", async () => {
   const [store] = await opened(listing(FEATURES))
   await mount(store, PROMPT, { sideThread: true })
-  expect(menuItems()).toEqual(["Copy", "Review passages", CITE_LABEL])
+  expect(menuItems()).toEqual(["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE])
   expect(document.querySelector(PANEL)?.textContent).toContain(NESTED_NOTE)
 })
 

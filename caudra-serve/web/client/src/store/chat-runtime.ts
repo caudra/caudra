@@ -617,6 +617,7 @@ export function createChatRuntime(
         get().reconcileCenterTabs((tab) => tab.kind === "chat" && tab.session === effect.sessionId, [])
         return
       case "ShowSession": {
+        if (effect.placement === "background") return
         if (effect.placement === "follow" || effect.placement === "retarget") get().pickScopeOf(effect.sessionId)
         deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement)
         const shown = get().sessions[effect.sessionId]

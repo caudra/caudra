@@ -5,12 +5,14 @@ import { tabId } from "@/center/model"
 import { undoHistory } from "@/lib/undo"
 import type { Capabilities, ChangedFile, ChangeRequestDetail, Check, Thread } from "@/integrations/schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, LATER, mount, REPO, TIME } from "../testing"
-import { checkText, requestText, textAttachment, threadText } from "./add-to-chat"
+import { checkText, requestText, textAttachment, threadText } from "./add-to-session"
 import { REQUEST_ACTIONS, CONVERT_TO_DRAFT } from "./branch-actions"
 import { LARGE_DIFF } from "./files"
 import { mergeWarning } from "./merge"
 import { DRAFT_DISCARDED, PendingComment, ReviewForm } from "./review"
 import ChangeRequestTab from "./tab"
+import { ADD_TO_SESSION } from "#web/sessions/send-to-session"
+import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
 
 const TAB = { kind: "change-request" as const, host: HOST, repo: REPO, number: DETAIL.number }
 const TAB_ID = tabId(TAB)
@@ -67,6 +69,7 @@ async function setup(options: {
     if (url.pathname.endsWith("/checks")) return Response.json({ items: [CHECK] })
     return Response.json(detail)
   })
+  await act(async () => listTarget(mounted.store, SESSION))
   return { ...mounted, reads, writes }
 }
 
@@ -240,8 +243,8 @@ test.each([[false, false], [false, true], [true, false]])("per-thread reply=%p a
   expect(thread.querySelector("summary")?.textContent).toContain(`${PATH}:2 (new side)`)
   expect(!!button("Reply")).toBe(can_reply)
   expect(!!button("Resolve thread")).toBe(can_resolve)
-  const actions = [...thread.querySelectorAll("button")].find(button => button.textContent === "Add to chat")!.parentElement!
-  expect([...actions.children].map(child => child.textContent)).toEqual(can_resolve ? ["Add to chat", "Resolve thread"] : ["Add to chat"])
+  const actions = thread.querySelector(`[role="group"][aria-label="${ADD_TO_SESSION}"]`)!.parentElement!
+  expect([...actions.children].map(child => child.textContent)).toEqual(can_resolve ? [ADD_TO_TARGET, "Resolve thread"] : [ADD_TO_TARGET])
 })
 
 test("file revisions load on expansion and show renames with a real diff", async () => {
@@ -302,7 +305,7 @@ test("close confirms, reopen and draft transitions use the state route", async (
   expect(writes.every(write => write.method === "PUT" && write.path.includes("/state?"))).toBe(true)
 })
 
-test("add-to-chat text includes actionable context and keeps the body verbatim", () => {
+test("the text added to a session includes actionable context and keeps the body verbatim", () => {
   const body = "Return `Vec<String>` and <b>fix</b> the reconnect."
   const pr = textAttachment("Pull request", requestText({ ...DETAIL, body }))
   expect(pr.kind).toBe("text")
@@ -323,15 +326,13 @@ test("add-to-chat text includes actionable context and keeps the body verbatim",
   expect(check).toContain("Conclusion: failure")
 })
 
-test("all three add-to-chat actions attach text to the active session", async () => {
-  const { store, router } = await setup()
-  expect(button("Add to chat").disabled).toBe(true)
-  await act(async () => { await router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } }) })
-  await click(button("Add to chat"))
+test("all three Add to session actions attach text to the session", async () => {
+  const { store } = await setup()
+  await click(button(ADD_TO_TARGET))
   await showFile()
   await click(document.querySelector<HTMLButtonElement>('details [data-slot="button"]')!)
   await click(button("Checks"))
-  const buttons = [...document.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === "Add to chat")
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>("button")].filter(button => button.textContent === ADD_TO_TARGET)
   await click(buttons.at(-1)!)
   const attachments = store.getState().drafts[SESSION]?.attachments ?? []
   expect(attachments).toHaveLength(3)

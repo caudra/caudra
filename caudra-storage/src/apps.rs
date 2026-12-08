@@ -43,6 +43,10 @@ const SCHEDULED_FOR_FIELD: &str = "app_occurrences.scheduled_for";
 const OCCURRENCE_STATUS_FIELD: &str = "app_occurrences.status";
 const OCCURRENCE_CURSOR_FIELD: &str = "app occurrence cursor";
 const OCCURRENCE_KIND_FIELD: &str = "app_occurrences.kind";
+const USED_AT_FIELD: &str = "app_session_uses.used_at";
+const USE_KIND_FIELD: &str = "app session use";
+/// How many sessions each app remembers as the last to check it out or publish it.
+const MAX_SESSION_USES: i64 = 20;
 /// Why an occurrence whose leases kept expiring before its run started failed.
 pub const LEASES_EXHAUSTED: &str =
     "the scheduler leased it its maximum number of times without starting its run";
@@ -173,6 +177,21 @@ END;
 CREATE TRIGGER app_trigger_resumed AFTER DELETE ON app_trigger_pauses BEGIN
     UPDATE app_installations SET activity_clock = activity_clock + 1 WHERE id = OLD.installation;
 END;
+"#;
+
+/// Schema 74: the sessions that last checked out or published each app, and an index over the
+/// runs sessions called, so the apps page can name the sessions that used an app.
+pub(crate) const SESSION_USES_SCHEMA: &str = r#"
+CREATE TABLE app_session_uses (
+    installation BLOB NOT NULL REFERENCES app_installations(id) ON DELETE CASCADE,
+    session      TEXT NOT NULL,
+    kind         TEXT NOT NULL CHECK(kind IN ('checkout', 'publish')),
+    used_at      INTEGER NOT NULL,
+    PRIMARY KEY (installation, session)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX app_session_uses_recent ON app_session_uses(installation, used_at);
+CREATE INDEX app_runs_sessions ON app_runs(installation, principal_id, started_at)
+    WHERE principal = 'session' AND principal_id IS NOT NULL;
 "#;
 
 const INSTALL: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
@@ -369,6 +388,23 @@ const TAKE_COMMISSION: &str =
     "DELETE FROM app_commissions WHERE session = ?1 RETURNING installation, trigger_name";
 const OPEN_COMMISSIONS: &str = "SELECT session FROM app_commissions ORDER BY created_at, session";
 
+const RECORD_SESSION_USE: &str = "INSERT INTO app_session_uses (installation, session, kind, \
+     used_at) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM app_installations WHERE id = ?1) \
+     ON CONFLICT (installation, session) DO UPDATE SET kind = excluded.kind, \
+     used_at = excluded.used_at";
+const TRIM_SESSION_USES: &str = "DELETE FROM app_session_uses WHERE installation = ?1 \
+     AND session NOT IN (SELECT session FROM app_session_uses WHERE installation = ?1 \
+     ORDER BY used_at DESC, session DESC LIMIT ?2)";
+/// Each session's newest use, a publish before a checkout before a run at the same time.
+const SESSION_USERS: &str = "SELECT session, kind, used_at FROM ( \
+     SELECT session, kind, used_at, row_number() OVER (PARTITION BY session ORDER BY used_at DESC, \
+     CASE kind WHEN 'publish' THEN 0 WHEN 'checkout' THEN 1 ELSE 2 END) AS newest FROM ( \
+     SELECT principal_id AS session, 'run' AS kind, max(started_at) AS used_at FROM app_runs \
+     WHERE installation = ?1 AND principal = 'session' AND principal_id IS NOT NULL \
+     GROUP BY principal_id \
+     UNION ALL SELECT session, kind, used_at FROM app_session_uses WHERE installation = ?1)) \
+     WHERE newest = 1 ORDER BY used_at DESC, session LIMIT ?2";
+
 const UNBIND_ALL: &str = "DELETE FROM app_bindings WHERE installation = ?1";
 const BIND: &str = "INSERT INTO app_bindings (installation, role, service, connection, label, \
      identity, granted_methods, revision, granted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
@@ -418,6 +454,17 @@ text_enum!(OccurrenceKind as "app occurrence kind" {
     Schedule = "schedule",
     Webhook = "webhook",
     Commission = "commission",
+});
+
+text_enum!(SessionUse as "app session use" {
+    Run = "run",
+    Checkout = "checkout",
+    Publish = "publish",
+});
+
+text_enum!(SourceUse as "app source use" {
+    Checkout = "checkout",
+    Publish = "publish",
 });
 
 /// How a run ended, as its caller reports it.
@@ -597,6 +644,14 @@ pub struct RunRecord {
     pub finished_at: Option<u64>,
     /// The key of the trigger occurrence the run is for.
     pub occurrence: Option<String>,
+}
+
+/// A session that used an app, by what it did last and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionUser {
+    pub session: String,
+    pub used_at: u64,
+    pub via: SessionUse,
 }
 
 /// A trigger occurrence to record: one scheduled instant or one webhook delivery.
@@ -1650,6 +1705,51 @@ impl SessionDatabase {
         Ok(sessions.collect::<Result<_, _>>()?)
     }
 
+    /// Records `kind` as the newest use `session` made of the app, keeping only the
+    /// [`MAX_SESSION_USES`] sessions that used it last. Whether the app is installed.
+    pub fn record_app_session_use(
+        &self,
+        app: AppId,
+        session: &str,
+        kind: SourceUse,
+    ) -> Result<bool, AppError> {
+        let now = now()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let app = app.as_bytes();
+        let recorded = transaction
+            .prepare_cached(RECORD_SESSION_USE)?
+            .execute(params![app.as_slice(), session, kind.as_str(), now])?;
+        transaction
+            .prepare_cached(TRIM_SESSION_USES)?
+            .execute(params![app.as_slice(), MAX_SESSION_USES])?;
+        transaction.commit()?;
+        Ok(recorded == 1)
+    }
+
+    /// Up to `limit` sessions that called the app's tools, checked it out or published it, the
+    /// one that did so last first, each by its newest use.
+    pub fn app_session_users(
+        &self,
+        app: AppId,
+        limit: usize,
+    ) -> Result<Vec<SessionUser>, AppError> {
+        let mut statement = self.connection().prepare_cached(SESSION_USERS)?;
+        let mut rows = statement.query(params![
+            app.as_bytes().as_slice(),
+            to_i64(limit, LIMIT_FIELD)?
+        ])?;
+        let mut users = Vec::new();
+        while let Some(row) = rows.next()? {
+            users.push(SessionUser {
+                session: row.get(0)?,
+                via: parse_column(row, 1, USE_KIND_FIELD)?,
+                used_at: from_i64(row.get(2)?, USED_AT_FIELD)?,
+            });
+        }
+        Ok(users)
+    }
+
     /// Up to `limit` of the app's runs, newest first, before the run `before`
     /// when one is given.
     pub fn app_runs(
@@ -2041,6 +2141,14 @@ mod tests {
     const HALF_OPEN: &str = "a run a whole window ago no longer counts against the budget";
     const PRUNED: &str = "pruning must delete only settled schedule occurrences before the latest";
     const SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
+    const OTHER_SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1c0";
+    const THIRD_SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1c1";
+    const SESSION_USERS_ORDER: &str = "each session must list once by its newest call, checkout \
+         or publish, newest first, and runs a trigger started must not count";
+    const SESSION_USERS_TIE: &str =
+        "a session's uses at the same time must name a publish, then a checkout, then a run";
+    const SESSION_USES_CAPPED: &str =
+        "an app must forget the sessions that used its source least recently past its cap";
     const UNDER_ITS_TRIGGER: &str =
         "a commission's end must run under the trigger that commissioned it, outside its schedule";
     const REPORTED_ONCE: &str = "a commission's end must be reported once";
@@ -3688,6 +3796,127 @@ mod tests {
         assert!(
             claim(&database, HOLDER, AT + LEASE_MS).is_empty(),
             "{DISMISSED}"
+        );
+    }
+
+    fn session_run(database: &SessionDatabase, app: AppId, session: &str, at: u64) {
+        let run = database
+            .begin_app_run(RunStart {
+                principal: Principal::Session,
+                principal_id: Some(session),
+                ..start(app)
+            })
+            .unwrap();
+        database
+            .connection()
+            .execute(
+                "UPDATE app_runs SET started_at = ?2 WHERE id = ?1",
+                params![run.as_bytes().as_slice(), to_i64(at, CLOCK_FIELD).unwrap()],
+            )
+            .unwrap();
+    }
+
+    fn source_use(database: &SessionDatabase, app: AppId, session: &str, kind: SourceUse, at: u64) {
+        assert!(database.record_app_session_use(app, session, kind).unwrap());
+        database
+            .connection()
+            .execute(
+                "UPDATE app_session_uses SET used_at = ?2 WHERE session = ?1",
+                params![session, to_i64(at, CLOCK_FIELD).unwrap()],
+            )
+            .unwrap();
+    }
+
+    fn user(session: &str, via: SessionUse, used_at: u64) -> SessionUser {
+        SessionUser {
+            session: session.to_owned(),
+            used_at,
+            via,
+        }
+    }
+
+    #[test]
+    fn session_users_merge_calls_with_checkouts_and_publishes_newest_first() {
+        let (_temp, database, app) = installed();
+        begin(&database, app);
+        session_run(&database, app, SESSION, AT);
+        source_use(&database, app, SESSION, SourceUse::Checkout, AT + 1);
+        session_run(&database, app, SESSION, AT + 3);
+        source_use(&database, app, OTHER_SESSION, SourceUse::Checkout, AT + 1);
+        source_use(&database, app, OTHER_SESSION, SourceUse::Publish, AT + 2);
+        source_use(&database, app, THIRD_SESSION, SourceUse::Checkout, AT + 4);
+
+        let users = database.app_session_users(app, PAGE).unwrap();
+
+        assert_eq!(
+            users,
+            [
+                user(THIRD_SESSION, SessionUse::Checkout, AT + 4),
+                user(SESSION, SessionUse::Run, AT + 3),
+                user(OTHER_SESSION, SessionUse::Publish, AT + 2),
+            ],
+            "{SESSION_USERS_ORDER}"
+        );
+        assert_eq!(
+            database.app_session_users(app, 1).unwrap(),
+            [user(THIRD_SESSION, SessionUse::Checkout, AT + 4)]
+        );
+    }
+
+    #[test_case(SourceUse::Publish, SessionUse::Publish ; "publish_wins_over_a_run")]
+    #[test_case(SourceUse::Checkout, SessionUse::Checkout ; "checkout_wins_over_a_run")]
+    fn session_users_name_a_source_use_over_a_run_at_the_same_time(
+        kind: SourceUse,
+        via: SessionUse,
+    ) {
+        let (_temp, database, app) = installed();
+        begin(&database, app);
+        session_run(&database, app, SESSION, AT);
+        source_use(&database, app, SESSION, kind, AT);
+
+        assert_eq!(
+            database.app_session_users(app, PAGE).unwrap(),
+            [user(SESSION, via, AT)],
+            "{SESSION_USERS_TIE}"
+        );
+    }
+
+    #[test]
+    fn an_app_keeps_only_the_sessions_that_used_its_source_last() {
+        let (_temp, database, app) = installed();
+        let sessions: Vec<String> = (0..=MAX_SESSION_USES)
+            .map(|index| format!("{SESSION}-{index:02}"))
+            .collect();
+        for (at, session) in (AT..).zip(&sessions) {
+            source_use(&database, app, session, SourceUse::Checkout, at);
+        }
+
+        let kept: Vec<String> = database
+            .app_session_users(app, PAGE * PAGE)
+            .unwrap()
+            .into_iter()
+            .map(|user| user.session)
+            .collect();
+
+        assert_eq!(kept.len(), sessions.len() - 1, "{SESSION_USES_CAPPED}");
+        assert!(!kept.contains(&sessions[0]), "{SESSION_USES_CAPPED}");
+    }
+
+    #[test]
+    fn uninstalling_forgets_the_sessions_that_used_the_source() {
+        let (_temp, database, app) = installed();
+        source_use(&database, app, SESSION, SourceUse::Publish, AT);
+
+        database.uninstall_app(app).unwrap();
+
+        assert!(
+            !database
+                .record_app_session_use(app, SESSION, SourceUse::Checkout)
+                .unwrap()
+        );
+        assert!(
+            database.app_session_users(app, PAGE).unwrap().is_empty(),
+            "{CASCADE}"
         );
     }
 }

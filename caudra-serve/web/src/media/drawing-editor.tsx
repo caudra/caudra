@@ -90,7 +90,7 @@ const refuseEmbeds = () => false
  * `unmerged` hears of it.
  *
  * `select` hears the ids of the elements selected each time they change. With `addSelection`, the
- * context menu of selected elements offers to add them to the chat through it. */
+ * context menu of selected elements offers to add them to a session through it. */
 export default function DrawingEditor({
   drawing,
   title,

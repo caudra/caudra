@@ -15,6 +15,7 @@ import {
   type SessionMatch,
   type SessionPage,
   type SessionPatch,
+  type SessionSearch,
 } from "@/sessions/api"
 import { pinOrder } from "@/sessions/organization"
 import { renameSession } from "@/sessions/rename"
@@ -127,6 +128,9 @@ export interface SessionsState {
   showMore: () => Promise<void>
   searchSessions: (words: string) => Promise<void>
   clearSearch: () => void
+  /** What `node`'s server finds for `words` in every project, among the archived sessions when
+   * `archived`, without showing it. */
+  findSessions: (node: NodeId, words: string, archived: boolean) => Promise<SessionSearch>
 }
 
 const rowId = (row: ListedSession) => row.id
@@ -620,6 +624,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         }
       },
       clearSearch,
+      findSessions: (node, words, archived) => sessionsApi(fetch, storage, node).search(words, null, archived),
     }
   }
 }

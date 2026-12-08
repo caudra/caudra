@@ -271,14 +271,16 @@ export function useBrowserPage(
           case "blockedRequests":
             setBlocked(message)
             break
-          case "grab":
+          case "grab": {
+            const kept = keepGrabbing.current
             if (kind === "screencast") {
-              if (keepGrabbing.current) socket.send({ type: "grab", on: true })
+              if (kept) socket.send({ type: "grab", on: true })
               else setGrabbing(false)
-              keepGrabbing.current = false
             }
+            keepGrabbing.current = false
             grabbed(message.payload, message.error)
             break
+          }
           case "screenshot":
             setShooting(false)
             shot(message, currentRef.current)
@@ -372,10 +374,11 @@ export function useBrowserPage(
     grab: {
       on: grabbing,
       /** Chromium leaves inspect mode after each pick, so the screencast turns it on again once
-       * the pick is read. The DOM view keeps its own grab mode. */
+       * the pick is read. The DOM view keeps its own grab mode. `keep` says the user picks on, as
+       * a Shift-click does. */
       pick: (keep: boolean) => {
-        if (kind === "screencast") keepGrabbing.current = keep
-        else if (!keep) setGrabbing(false)
+        keepGrabbing.current = keep
+        if (kind !== "screencast" && !keep) setGrabbing(false)
       },
       cancel: () => grab(false)
     } satisfies GrabControl,

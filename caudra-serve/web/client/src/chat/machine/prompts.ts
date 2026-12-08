@@ -89,7 +89,7 @@ function newSessionAnswered(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionAnswe
       readiness: "ready",
     },
   }
-  ctx.m.activeSessionId = msg.sessionId
+  if (start.placement !== "background") ctx.m.activeSessionId = msg.sessionId
   ctx.m.chatError = null
   emit(ctx, { type: "ShowSession", sessionId: msg.sessionId, placement: start.placement })
   emit(ctx, { type: "RefreshProjects", cwd: start.cwd, node: start.node })

@@ -23,6 +23,8 @@ import { WORKING_REREAD_MS } from "./source-control/compare-tab/use-compare"
 import { commitDetail } from "./source-control/commit-detail"
 import { changePaths, changeTitle } from "./source-control/model"
 import type { DiffQuery } from "@/workbench/schema"
+import type { WorktreeFile } from "@/sessions/source"
+import { CiteToSession } from "#web/sessions/cite-to-session"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const RenderedDiff = lazy(() => import("./rendered-diff"))
@@ -39,7 +41,7 @@ export default function DiffTab(props: DiffTabProps) {
   return <HostedTab id={props.id} tab={props.tab}>{hosted => <Diff {...props} hosted={hosted} />}</HostedTab>
 }
 
-function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hosted: HostedWorkbench }) {
+function Diff({ id, tab, hosted: { workbench, client, worktree } }: DiffTabProps & { hosted: HostedWorkbench }) {
   const { path, target, revision, base, from, folders } = tab
   const staged = target === "staged"
   const atRevision = target === "revision"
@@ -112,7 +114,8 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
     } catch (error) { setError(errorMessage(error)) }
     finally { await workbench.settle(); setBusy(false) }
   }
-  return <>
+  const source: WorktreeFile = { kind: "file", node: tab.node, root: worktree.root, path }
+  return <CiteToSession source={source}>
     <div ref={toolbar} className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
       <span className="min-w-0 flex-1 truncate px-2 text-xs" title={changeTitle(tab)}><span className="font-mono">{changeTitle(tab)}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : range ? tab.label ?? `Changes ${base?.slice(0, SHORT_HASH)}..${revision?.slice(0, SHORT_HASH)}` : compare ? tab.label ?? `${shortSide(revision)} vs ${shortSide(base)}` : history ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : WORKING_TREE}</span>
       {draft !== null && <button className="wb-action" disabled={document?.saving || !edited} onClick={save}>{document?.saving ? "Saving…" : "Save"}</button>}
@@ -130,7 +133,7 @@ function Diff({ id, tab, hosted: { workbench, client } }: DiffTabProps & { hoste
         : <Suspense fallback={<p className="wb-empty">Loading file…</p>}><CodeEditor path={path} value={diff.value.new} line={1} reveal={0} /></Suspense>
       : rendered && rendersAs !== null && diff.kind === "ready"
         ? <Suspense fallback={<p className="wb-empty">Loading preview…</p>}><RenderedDiff kind={rendersAs} client={client} query={query} old={diff.value.old} next={diff.value.new} draft={draft} /></Suspense>
-        : <DiffBody path={path} diff={diff} origin={{ client, query }} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
+        : <DiffBody path={path} diff={diff} origin={{ client, query, file: source }} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
-  </>
+  </CiteToSession>
 }

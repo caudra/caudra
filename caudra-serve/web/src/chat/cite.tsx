@@ -1,24 +1,28 @@
-import { TextQuoteIcon } from "lucide-react"
-import { useEffect, useState } from "react"
+import { ChevronDownIcon, TextQuoteIcon, type LucideIcon } from "lucide-react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { toast } from "sonner"
 
+import { keyLabel, MAC } from "#web/annotate/keys"
 import {
   CITE_KEYS,
   NOTHING_TO_CITE,
   citedRange,
-  selectedContext
+  selectedContext,
+  type Cited
 } from "#web/chat/cite-source"
-import { CITE_LABEL, CITED_OUT_OF_VIEW } from "@/chat/cite-words"
+import { CITE_LABEL, CITED_OUT_OF_VIEW, QUOTE_ELSEWHERE } from "@/chat/cite-words"
 import type { Context } from "@/composer/draft"
+import { quoteSource } from "@/sessions/source"
 import { Button } from "#web/components/ui/button"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
+import { pickSessionFor } from "#web/sessions/send-to-session"
 import { useApp } from "@/store"
 
 const CITE_OFFER = "[data-cite-offer]"
 const COMPOSER = ".composer"
 const OFFER_GAP_PX = 8
-const OFFER_WIDTH_PX = 184
+const OFFER_WIDTH_PX = 296
 const OFFER_HEIGHT_PX = 44
 
 interface Offer {
@@ -27,9 +31,9 @@ interface Offer {
   left: number
 }
 
-function offerAt(): Offer | null {
+function offerAt(accepts: (cited: Cited) => boolean): Offer | null {
   const cited = citedRange()
-  if (!cited) return null
+  if (!cited || !accepts(cited)) return null
   const rects = cited.range.getClientRects()
   const first = rects[0] ?? cited.range.getBoundingClientRect()
   const last = rects[rects.length - 1] ?? first
@@ -69,15 +73,26 @@ export function cite(
   return true
 }
 
-export function CiteSelection({ sessionId }: { sessionId: string }) {
-  const addContext = useApp((state) => state.addContext)
+interface SelectionOfferProps {
+  /** Whether this offer takes what the selection cites. */
+  accepts: (cited: Cited) => boolean
+  /** What the offer's buttons do together, as a screen reader names them. */
+  label: string
+  /** What the offer shows for the cited `context`. `done` takes the offer away. */
+  children: (context: Context, done: () => void) => ReactNode
+}
+
+/** Buttons over the page's selection, while it cites something `accepts` takes. */
+export function SelectionOffer({ accepts, label, children }: SelectionOfferProps) {
   const [offer, setOffer] = useState<Offer | null>(null)
+  const accepting = useRef(accepts)
+  accepting.current = accepts
   useEffect(() => {
     let pressed = false
     let offered = false
     let frame = 0
     const show = () => {
-      const next = pressed ? null : offerAt()
+      const next = pressed ? null : offerAt(accepting.current)
       offered = next !== null
       setOffer(next)
     }
@@ -115,22 +130,71 @@ export function CiteSelection({ sessionId }: { sessionId: string }) {
   }, [])
   if (!offer) return null
   return createPortal(
-    <Button
-      type="button"
-      size="sm"
-      variant="secondary"
+    <div
+      role="group"
+      aria-label={label}
       data-cite-offer
-      className="fixed z-50 h-9 border shadow-md animate-in fade-in zoom-in-95 duration-150"
+      className="fixed z-50 flex rounded-md shadow-md animate-in fade-in zoom-in-95 duration-150"
       style={{ top: offer.top, left: offer.left }}
-      title={`${CITE_LABEL} (${CITE_KEYS})`}
       onPointerDown={(event) => event.preventDefault()}
-      onClick={() => {
-        if (cite(addContext, sessionId, offer.context)) setOffer(null)
-      }}
     >
-      <TextQuoteIcon />
-      {CITE_LABEL}
-    </Button>,
+      {children(offer.context, () => setOffer(null))}
+    </div>,
     document.body
+  )
+}
+
+/** An offer's button, `label`, that adds the selection, and beside it, with `more`, a chevron that
+ * picks where. */
+export function OfferButtons({ label, icon: Icon, add, more }: { label: string; icon: LucideIcon; add: () => void; more?: { label: string; pick: () => void } }) {
+  return (
+    <>
+      <Button type="button" size="sm" variant="secondary" className={more ? "h-9 max-w-64 rounded-r-none border border-r-0" : "h-9 max-w-64 border"} title={`${label} (${keyLabel(CITE_KEYS, MAC)})`} onClick={add}>
+        <Icon />
+        <span className="truncate">{label}</span>
+      </Button>
+      {more && (
+        <Button type="button" size="icon-lg" variant="secondary" className="rounded-l-none border" aria-label={more.label} title={more.label} aria-haspopup="dialog" onClick={more.pick}>
+          <ChevronDownIcon />
+        </Button>
+      )}
+    </>
+  )
+}
+
+/** Opens the picker to quote `context` from `sessionId` in another session, which it leaves out. */
+export function quoteElsewhere(sessionId: string, context: Context) {
+  pickSessionFor(quoteSource(sessionId), () => ({ context }), { except: sessionId })
+}
+
+/** The chat's offer to cite a selection in `sessionId`'s composer, or in another session's, for
+ * the sources beside it that name no destination of their own, so a chat kept open behind
+ * another offers nothing. */
+export function CiteSelection({ sessionId }: { sessionId: string }) {
+  const addContext = useApp((state) => state.addContext)
+  const anchor = useRef<HTMLSpanElement>(null)
+  const beside = (cited: Cited) => cited.destination === null && (anchor.current?.parentElement?.contains(cited.range.commonAncestorContainer) ?? false)
+  return (
+    <>
+      <span ref={anchor} hidden />
+      <SelectionOffer accepts={beside} label={CITE_LABEL}>
+        {(context, done) => (
+          <OfferButtons
+            label={CITE_LABEL}
+            icon={TextQuoteIcon}
+            add={() => {
+              if (cite(addContext, sessionId, context)) done()
+            }}
+            more={{
+              label: QUOTE_ELSEWHERE,
+              pick: () => {
+                done()
+                quoteElsewhere(sessionId, context)
+              },
+            }}
+          />
+        )}
+      </SelectionOffer>
+    </>
   )
 }

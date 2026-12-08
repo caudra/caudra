@@ -1,11 +1,12 @@
 import { useContext, useMemo, useState, type ReactNode } from "react"
 import { Text, View } from "react-native"
+import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { restoreText, UNREVERT_FEATURE } from "@/acp/controls"
 import { delegationKey } from "@/chat/children/session"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
-import { CITE_LABEL, CITE_PROMPT, CITE_REPLY, CITED_OUT_OF_VIEW } from "@/chat/cite-words"
+import { CITE_LABEL, CITE_PROMPT, CITE_REPLY, CITED_OUT_OF_VIEW, QUOTE_ELSEWHERE } from "@/chat/cite-words"
 import { closeOpenBlocks } from "@/chat/copy-markdown"
 import type { CountFact } from "@/chat/count-facts"
 import { messageDetails } from "@/chat/message-details"
@@ -45,6 +46,8 @@ import { CANCEL_LABEL, RESTORE_MODES } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
 import { TRANSCRIPT_FEATURE, type Task } from "@/orchestration/model"
 import { conversationOf } from "@/orchestration/target"
+import { sendTo, type Candidate } from "@/sessions/send-to"
+import { quoteSource } from "@/sessions/source"
 import { controlsOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { RestoreMode } from "@/store/controls"
 import { BottomSheet, Buttons, OptionRow, SaidLine, SheetButton, SheetTitle } from "~/asks/controls"
@@ -52,6 +55,8 @@ import { MediaScopeContext } from "~/chat/media"
 import { RevealRow } from "~/chat/reveal-row"
 import { useOpenOutput } from "~/chat/open-output"
 import { OpenSheet, RowScopeContext } from "~/chat/sheets"
+import { SessionChoices } from "~/intents/send-to"
+import { chatHref } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
 import { copyText } from "~/ui/clipboard"
 import { icons } from "~/ui/icons"
@@ -67,7 +72,7 @@ const SHEET_IDS = { user: "prompt-sheet", agent: "reply-sheet", thought: "though
 /** The row a sheet acts on: an item of the transcript around it, or a call made inside another. */
 export type RowTarget = { kind: "item"; key: string } | { kind: "nested"; call: NestedCall }
 
-type Step = "menu" | "edit" | "revert"
+type Step = "menu" | "edit" | "revert" | "quote"
 type SessionAction = (typeof SESSION_ACTIONS)[number]
 type Copy = { label: string; text: string }
 
@@ -229,10 +234,21 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
       onClose()
       return null
     })
+  const quoted = row.type === "message" ? { label: prompt ? CITE_PROMPT : CITE_REPLY, text: row.text, source: { kind: "selection" as const } } : null
   const cite = () => {
-    if (row.type !== "message" || !store.getState().addContext(sessionId, { label: prompt ? CITE_PROMPT : CITE_REPLY, text: row.text, source: { kind: "selection" } })) return
+    if (quoted === null || !store.getState().addContext(sessionId, quoted)) return
     onClose()
     nativeNotifier.message(CITED_OUT_OF_VIEW)
+  }
+  const quoteIn = (to: Candidate) => {
+    if (quoted === null) return
+    const sent = sendTo(store.getState(), quoteSource(sessionId), to, () => ({ context: quoted }))
+    if (!sent.sent) {
+      if (sent.refused !== null) nativeNotifier.error(sent.refused)
+      return
+    }
+    onClose()
+    router.navigate(chatHref(to.node, to.id))
   }
   const press: Record<SessionAction, () => void> = {
     edit: () => setStep("edit"),
@@ -249,13 +265,14 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
         <SheetButton label={CANCEL_LABEL} disabled={busy} onPress={() => setStep("menu")} />
         {step === "edit"
           ? <SheetButton testID="row-edit-submit" label={EDIT_PROMPT} tone="primary" disabled={busy || !ready} onPress={finish(() => store.getState().rewindPrompt(sessionId, itemKey.slice(PROMPT_KEY.length)))} />
-          : <SheetButton testID="row-revert-submit" label={REVERT_LABEL} tone="primary" disabled={busy || !ready} onPress={revert} />}
+          : step === "revert" && <SheetButton testID="row-revert-submit" label={REVERT_LABEL} tone="primary" disabled={busy || !ready} onPress={revert} />}
       </Buttons>}>
       {step === "menu" && <>
         <FactList facts={facts} notes={notes} />
         <View className="gap-2">
           <CopyButtons copies={itemCopies(row)} close={onClose} />
           {actions.includes("cite") && <SheetButton testID="row-cite" icon={icons.note} label={CITE_LABEL} disabled={busy} onPress={cite} />}
+          {actions.includes("cite") && <SheetButton testID="row-quote-elsewhere" icon={icons.quote} label={QUOTE_ELSEWHERE} disabled={busy} onPress={() => setStep("quote")} />}
           {row.type === "tool" && <ToolLinks item={row} close={onClose} />}
         </View>
         {changes.length > 0 && <View testID="row-changes" className="gap-2 border-t border-border pt-3">
@@ -264,6 +281,7 @@ function ItemSheet({ itemKey, label, onClose }: { itemKey: string; label: string
           ))}
         </View>}
       </>}
+      {step === "quote" && <SessionChoices source={quoteSource(sessionId)} except={sessionId} testID="quote" busy={busy} pick={quoteIn} />}
       {step === "edit" && (
         <View testID="row-edit-confirm" className="gap-2">
           <Text className="text-base font-medium text-foreground">{EDIT_PROMPT_TITLE}</Text>

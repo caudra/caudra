@@ -6,11 +6,11 @@ import { DetailList } from "#web/components/surfaces/details"
 import { useApp } from "@/store"
 import { ExternalLink, IntegrationFailure, IntegrationMarkdown, PersonLabel } from "../parts"
 import { connectionForHost } from "@/integrations/connection"
-import type { Check } from "@/integrations/schema"
+import type { Check, RequestRef } from "@/integrations/schema"
 import { failedCheck } from "@/receipt/review"
 import { useIntegrationRead } from "../use-read"
 import { useIntegrations } from "../use-integrations"
-import { AddToChat, checkText, requestText } from "./add-to-chat"
+import { AddRequestToSession, checkText, requestText } from "./add-to-session"
 import { Conversation } from "./conversation"
 import { Files } from "./files"
 import { MergeControls } from "./merge"
@@ -23,7 +23,7 @@ import { BranchActions, BranchUpdate, WorkflowApproval } from "./branch-actions"
 import { requestNames } from "./naming"
 import { CheckoutRequest } from "./checkout"
 
-function Checks({ data, error, retry }: { data: { items: Check[] } | null; error: unknown; retry: () => void }) {
+function Checks({ data, error, retry, request }: { data: { items: Check[] } | null; error: unknown; retry: () => void; request: RequestRef }) {
   return <>
     {error !== null && <IntegrationFailure error={error} onRetry={retry} />}
     {!data && !error && <p role="status">Loading checks…</p>}
@@ -33,7 +33,7 @@ function Checks({ data, error, retry }: { data: { items: Check[] } | null; error
       return <li key={`${check.name}:${index}`} className="space-y-2 rounded border p-3">
         <div className="flex items-center gap-2"><Icon aria-hidden className="size-4" /><ExternalLink url={check.url}>{check.name}</ExternalLink><span className="text-xs">{(check.conclusion ?? check.status).replaceAll("_", " ")}</span></div>
         {check.summary && <IntegrationMarkdown text={check.summary} />}
-        {failedCheck(check) && <AddToChat name={`Check ${check.name}`} text={checkText(check)} />}
+        {failedCheck(check) && <AddRequestToSession request={request} name={`Check ${check.name}`} text={checkText(check)} />}
       </li>
     })}</ul>
   </>
@@ -73,7 +73,7 @@ export default function ChangeRequestTab({ id, tab, shown = true }: { id: string
         {capabilities && <BranchUpdate request={tab} detail={data} capabilities={capabilities} write={write} />}
         {capabilities && checks.data && <WorkflowApproval request={tab} detail={data} capabilities={capabilities} write={write} checks={checks.data.items} />}
         <div className="flex flex-wrap items-center gap-2">
-          <AddToChat name={`${short} ${sigil}${data.number}`} text={requestText(data, capabilities)} />
+          <AddRequestToSession request={tab} name={`${short} ${sigil}${data.number}`} text={requestText(data, capabilities)} />
           <CheckoutRequest request={tab} capabilities={capabilities} />
         </div>
         {descriptor && (descriptor.capabilities.reviewers || descriptor.capabilities.labels) && <DetailList>
@@ -91,7 +91,7 @@ export default function ChangeRequestTab({ id, tab, shown = true }: { id: string
           <BranchActions key={data.head_sha} request={tab} detail={data} capabilities={capabilities} write={write} />
         </MergeControls>}
       </div>}
-      {section === "Checks" && <Checks data={checks.data} error={checks.error} retry={checks.refresh} />}
+      {section === "Checks" && <Checks data={checks.data} error={checks.error} retry={checks.refresh} request={tab} />}
       {section === "Files" && <Files tabId={id} request={tab} detail={data} capabilities={capabilities} threads={threads.data?.items ?? []} write={write} shown={shown} service={descriptor?.name} />}
       {capabilities?.review && data.permissions.review && data.state === "open" && <ReviewForm tabId={id} request={tab} write={write} verdicts={data.verdicts} />}
     </ExtrasProvider>}

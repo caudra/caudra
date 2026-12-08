@@ -3,6 +3,7 @@ import { act } from "react"
 import { integrationsClient } from "@/integrations/client"
 import { issueDetailSchema, issueSchema, type IssueDetail } from "@/integrations/schema"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO, TIME } from "../testing"
+import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
 import { IssuePicker } from "./dialog"
 import { IssueDetailPane } from "./detail"
 import { issueConnections } from "@/integrations/connection"
@@ -130,15 +131,14 @@ test("search debounces, appends cursor pages and opens keyboard selection", asyn
   } finally { cleanup(); timer.mockRestore(); clear.mockRestore() }
 })
 
-test("issue details render code safely and attach verbatim body and comments to chat", async () => {
+test("issue details render code safely and add verbatim body and comments to a session", async () => {
   const close = mock()
-  const { store, router } = await mount(<IssueDetailPane connection={CONNECTION.id} issueKey={ISSUE.key} close={close} onBusyChange={() => {}} />, async () => Response.json(ISSUE))
-  expect(button("Add to chat").disabled).toBe(true)
+  const { store } = await mount(<IssueDetailPane connection={CONNECTION.id} issueKey={ISSUE.key} close={close} onBusyChange={() => {}} />, async () => Response.json(ISSUE))
   expect(document.querySelector("pre")?.textContent).toContain("Vec<String>")
   const link = document.querySelector<HTMLAnchorElement>('a[target="_blank"]')!
   expect(link.rel).toBe("noreferrer")
-  await act(async () => { await router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } }) })
-  await click(button("Add to chat"))
+  await act(async () => listTarget(store, SESSION))
+  await click(button(ADD_TO_TARGET))
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: ISSUE.key, text: issueText(ISSUE) }])
   expect(issueText(ISSUE)).toContain(ISSUE.body)
   expect(issueText(ISSUE)).toContain(ISSUE.comments_list[0]!.body)

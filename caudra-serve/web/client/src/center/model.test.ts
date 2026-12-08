@@ -687,6 +687,7 @@ test("a new tab opens beside the focused chat when that chat shows a session", (
 test("placing a chat already open focuses it, unless the address follows the focused chat, and moves it when told where", () => {
   const layout = focusTab(placeChat(withTerminals(1), SESSION_A, "tab", ids()), T1)
   expect(placeChat(layout, SESSION_A, "follow", ids())).toBe(layout)
+  expect(placeChat(layout, SESSION_B, "background", ids())).toBe(layout)
   expect(placeChat(placeChat(layout, SESSION_B, "tab", ids()), SESSION_A, "follow", ids()).chat).toBe(CHAT_A)
   expect(placeChat(layout, SESSION_A, "retarget", ids()).groups.main!.active).toBe(CHAT_A)
   const split = splitWith(layout, T1, "main", "right", ids())

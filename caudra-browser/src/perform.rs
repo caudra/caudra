@@ -425,7 +425,7 @@ pub(crate) async fn perform(
 
 /// `action` with its element named by id and guard, found by its label in an observation of tab
 /// `tab` when it names one, and that observation: `None` when the page could not be observed.
-async fn named(
+pub(crate) async fn named(
     browser: &Browser,
     tab: &str,
     action: Action,
@@ -511,21 +511,10 @@ async fn target(
     guard: Option<&str>,
     op: Op,
 ) -> Result<Resolved, BrowserError> {
-    let guard = guard.ok_or_else(|| BrowserError::Refused(GUARD_NEEDED.to_owned()))?;
-    let resolve = async |reveal: bool| -> Result<Resolved, BrowserError> {
-        let found = agent_step(browser, tab, "resolve", json!([id, reveal])).await?;
-        match found.is_null() {
-            true => Err(refused(id, STALE_ELEMENT)),
-            false => serde_json::from_value(found).map_err(page_answer),
-        }
-    };
-    let resolved = resolve(false).await?;
-    if observe::guard(&resolved.doc, &resolved.url, &resolved.element) != guard {
-        return Err(refused(id, STALE_ELEMENT));
-    }
+    let resolved = guarded(browser, tab, id, guard).await?;
     let shown = matches!(op, Op::Click | Op::Type | Op::Select);
     let resolved = match shown && !resolved.element.in_viewport {
-        true => resolve(true).await?,
+        true => resolve(browser, tab, id, true).await?,
         false => resolved,
     };
     if op == Op::Click
@@ -534,6 +523,46 @@ async fn target(
         return Err(refused(id, &format!("{OCCLUDED}: {cover}")));
     }
     Ok(resolved)
+}
+
+/// Element `id` of tab `tab` where it is now, refused unless `guard` is its guard now.
+async fn guarded(
+    browser: &Browser,
+    tab: &str,
+    id: &str,
+    guard: Option<&str>,
+) -> Result<Resolved, BrowserError> {
+    let guard = guard.ok_or_else(|| BrowserError::Refused(GUARD_NEEDED.to_owned()))?;
+    let resolved = resolve(browser, tab, id, false).await?;
+    match observe::guard(&resolved.doc, &resolved.url, &resolved.element) == guard {
+        true => Ok(resolved),
+        false => Err(refused(id, STALE_ELEMENT)),
+    }
+}
+
+/// Refuses element `id` of tab `tab` unless `guard` is its guard now.
+pub(crate) async fn check_guard(
+    browser: &Browser,
+    tab: &str,
+    id: &str,
+    guard: Option<&str>,
+) -> Result<(), BrowserError> {
+    guarded(browser, tab, id, guard).await.map(drop)
+}
+
+/// Element `id` of tab `tab` as the agent script finds it, scrolled into view first with
+/// `reveal` when it is out of view.
+async fn resolve(
+    browser: &Browser,
+    tab: &str,
+    id: &str,
+    reveal: bool,
+) -> Result<Resolved, BrowserError> {
+    let found = agent_step(browser, tab, "resolve", json!([id, reveal])).await?;
+    match found.is_null() {
+        true => Err(refused(id, STALE_ELEMENT)),
+        false => serde_json::from_value(found).map_err(page_answer),
+    }
 }
 
 /// Calls the agent script, refused while a dialog pauses the page.

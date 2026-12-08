@@ -2,7 +2,7 @@ import type { ModelCatalog } from "@/composer/catalog"
 import type { ChatSession } from "@/chat/types"
 import { LINK_END_TEXT } from "@/lib/link-end"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { sessionTarget, targetKey, type SocketTarget } from "@/nodes/routing"
+import { sessionOn, sessionTarget, targetKey, type SocketTarget } from "@/nodes/routing"
 import type { SessionControls } from "@/store/controls"
 import { NO_NODE_CHAT, type ChatConnection, type NodeChat } from "@/chat/machine/model"
 
@@ -35,6 +35,12 @@ export function waitsForChat(state: Chats & Sessions, sessionId: string): boolea
 /** What the ACP host behind `target` says it supports. */
 export function featuresOf(state: Features, target: SocketTarget): string[] {
   return target.node === SELF_NODE ? state.serverFeatures : (state.nodeChats[targetKey(target)] ?? NO_NODE_CHAT).features
+}
+
+/** What the session `target` names supports, the page having loaded it or not: the controls its
+ * last load listed, or what the host behind its socket supports. */
+export function targetFeatures(state: Features & { sessionControls: Record<string, SessionControls> }, target: { id: string; node: NodeId }): string[] {
+  return state.sessionControls[target.id]?.features ?? featuresOf(state, sessionOn(target.node, target.id))
 }
 
 /** What `sessionId` supports: the controls its last load listed, or what

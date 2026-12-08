@@ -6,7 +6,7 @@
 use std::env;
 use std::fs;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -44,11 +44,15 @@ use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming};
+use caudra_browser::upload::{
+    Attached, NO_FILE_CHOOSER, ONE_FILE_ONLY, SELECTOR_NOT_A_FILE_INPUT, Uploaded,
+};
 use caudra_browser::viewer::{self, Outgoing, PAGE_CHANGED, ProjectView};
 use caudra_browser::wire::{
     ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
     DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
-    ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, ViewerKind, decode_frame,
+    ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, UploadFile, ViewerKind,
+    decode_frame,
 };
 use caudra_browser::{
     Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
@@ -343,6 +347,26 @@ static ORIGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
 });
 
 const FORM: &str = "/form";
+const UPLOAD: &str = "/upload-form";
+/// Two file inputs the page hides, as upload widgets do: one a label opens, and one taking many
+/// files that a button opens. Each change titles the page with the input and its files.
+const UPLOAD_PAGE: &str = r#"<!doctype html><title>Upload</title>
+<label for="resume" style="cursor: pointer">Attach resume</label>
+<input id="resume" type="file" style="display: none">
+<button onclick="document.getElementById('photos').click()">Add photos</button>
+<input id="photos" type="file" multiple style="display: none">
+<input id="note" aria-label="Note">
+<script>
+for (const input of document.querySelectorAll('input[type="file"]')) {
+  input.addEventListener('change', () => document.title = [input.id, ...Array.from(input.files, (file) => `${file.name}:${file.size}`)].join(' '));
+}
+</script>"#;
+const RESUME_SELECTOR: &str = "#resume";
+const RESUME_LABEL: &str = "Attach resume";
+const PHOTOS_BUTTON: &str = "Add photos";
+const RESUME: (&str, &[u8]) = ("resume.pdf", b"%PDF-1.7 not quite a resume");
+const PHOTO: (&str, &[u8]) = ("photo.bin", &[0xff, 0xd8, 0x00, 0x80]);
+const RESUME_COUNT: &str = "document.getElementById('resume').files.length";
 /// A form, a scroll container, a button in a shadow root, one in a frame, one a veil covers and a
 /// link.
 const FORM_PAGE: &str = r#"<!doctype html><title>Form</title>
@@ -432,6 +456,9 @@ const SHOWS_BANNER_SOURCE: &str = "document.body.innerText.includes('bannerRan')
 const FETCH_SECOND: &str =
     "fetch('/second').then(response => response.ok ? 'loaded' : 'failed', () => 'blocked')";
 const FETCHED: &str = "loaded";
+/// Posts random bytes, which are not UTF-8, as a form's file the way an upload does.
+const UPLOAD_BINARY: &str = "(() => { const body = new Uint8Array(125049); for (let at = 0; at < body.length; at += 65536) crypto.getRandomValues(body.subarray(at, at + 65536)); const form = new FormData(); form.append('file', new Blob([body]), 'random.bin'); return fetch('/upload', { method: 'POST', body: form }).then(response => response.ok ? 'loaded' : 'failed', () => 'blocked'); })()";
+const CONTENT_LENGTH: &str = "content-length";
 const FETCH_BLOCKED: &str = "blocked";
 const CONTEXT_POLICY: &str = "the context's own policy";
 const HEAVY: &str = "/heavy";
@@ -608,10 +635,11 @@ fn serve_site() -> String {
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             thread::spawn(move || {
+                let mut reader = BufReader::new(&stream);
                 let mut request = String::new();
-                BufReader::new(&stream)
-                    .read_line(&mut request)
-                    .unwrap_or_default();
+                reader.read_line(&mut request).unwrap_or_default();
+                let body_length = content_length(&mut reader);
+                let _ = io::copy(&mut reader.take(body_length), &mut io::sink());
                 let (content_type, body) = page(&request);
                 let _ = write!(
                     stream,
@@ -622,6 +650,21 @@ fn serve_site() -> String {
         }
     });
     site
+}
+
+/// The `Content-Length` of the request whose headers `reader` reads up to their end.
+fn content_length(reader: &mut impl BufRead) -> u64 {
+    let mut length = 0;
+    let mut header = String::new();
+    while reader.read_line(&mut header).is_ok_and(|read| read > 0) && header != "\r\n" {
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case(CONTENT_LENGTH)
+        {
+            length = value.trim().parse().unwrap_or_default();
+        }
+        header.clear();
+    }
+    length
 }
 
 /// The type and body the site answers a request line with.
@@ -643,6 +686,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         SELECT => (HTML, SELECT_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
         FORM => (HTML, FORM_PAGE),
+        UPLOAD => (HTML, UPLOAD_PAGE),
         COMBO => (HTML, COMBO_PAGE),
         MODAL => (HTML, MODAL_PAGE),
         EDITOR => (HTML, EDITOR_PAGE),
@@ -991,6 +1035,110 @@ async fn an_observation_lists_a_forms_controls_through_shadow_roots_and_frames()
             .collect::<Vec<_>>(),
         "ids and guards hold while nothing changes"
     );
+}
+
+/// Attaches `files` to the file input `label` or `selector` names, or with neither to the one
+/// whose file chooser is open.
+async fn upload(
+    lab: &Lab,
+    label: Option<&str>,
+    selector: Option<&str>,
+    files: &[(&str, &[u8])],
+) -> Result<Uploaded, BrowserError> {
+    let files = files
+        .iter()
+        .map(|(name, bytes)| UploadFile {
+            name: (*name).to_owned(),
+            data: STANDARD.encode(bytes),
+        })
+        .collect();
+    let done = run(
+        lab,
+        AgentRequest::Upload {
+            tab: None,
+            element: None,
+            guard: None,
+            label: label.map(str::to_owned),
+            role: None,
+            selector: selector.map(str::to_owned),
+            files,
+        },
+    )
+    .await?;
+    Ok(serde_json::from_value(done).unwrap())
+}
+
+fn attached((name, bytes): (&str, &[u8])) -> Attached {
+    Attached {
+        name: name.to_owned(),
+        size: bytes.len() as u64,
+    }
+}
+
+#[test_case(None, Some(RESUME_SELECTOR) ; "by_selector")]
+#[test_case(Some(RESUME_LABEL), None ; "by_label")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_attaches_a_file_to_a_hidden_input_as_a_pick_does(
+    label: Option<&str>,
+    selector: Option<&str>,
+) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, UPLOAD).await;
+
+    let uploaded = upload(&lab, label, selector, &[RESUME]).await.unwrap();
+
+    assert_eq!(uploaded.files, [attached(RESUME)]);
+    assert_eq!(evaluate(&lab, &tab, RESUME_COUNT).await, 1);
+    assert_eq!(
+        evaluate(&lab, &tab, "document.title").await,
+        format!("resume {}:{}", RESUME.0, RESUME.1.len())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_answers_the_file_chooser_a_click_opened() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, UPLOAD).await;
+    act_on(&lab, Op::Click, PHOTOS_BUTTON, None, None)
+        .await
+        .unwrap();
+
+    let uploaded =
+        eventually(|| async { upload(&lab, None, None, &[RESUME, PHOTO]).await.ok() }).await;
+
+    assert_eq!(uploaded.files, [attached(RESUME), attached(PHOTO)]);
+    assert_eq!(
+        evaluate(&lab, &tab, "document.title").await,
+        format!(
+            "photos {}:{} {}:{}",
+            RESUME.0,
+            RESUME.1.len(),
+            PHOTO.0,
+            PHOTO.1.len()
+        )
+    );
+    assert_eq!(
+        upload(&lab, None, None, &[RESUME]).await,
+        Err(BrowserError::Refused(NO_FILE_CHOOSER.to_owned()))
+    );
+}
+
+#[test_case(Some(RESUME_SELECTOR), &[RESUME, PHOTO], ONE_FILE_ONLY ; "two_files_for_one")]
+#[test_case(Some("#note"), &[RESUME], SELECTOR_NOT_A_FILE_INPUT ; "not_a_file_input")]
+#[test_case(None, &[RESUME], NO_FILE_CHOOSER ; "no_chooser_open")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_the_input_cannot_take_attaches_nothing(
+    selector: Option<&str>,
+    files: &[(&str, &[u8])],
+    refusal: &str,
+) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, UPLOAD).await;
+
+    let uploaded = upload(&lab, None, selector, files).await;
+
+    assert_eq!(uploaded, Err(BrowserError::Refused(refusal.to_owned())));
+    assert_eq!(evaluate(&lab, &tab, RESUME_COUNT).await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4268,6 +4416,17 @@ async fn filter_lists_block_ads_and_hide_them_but_never_the_page_itself(incognit
     evaluates_to(&lab, &tab, SHOWS_BANNER_SOURCE, true).await;
     blocked_reaches(&lab, &tab, 0).await;
     assert_eq!(browser.blocked_requests(&tab), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_upload_goes_out_from_a_tab_whose_filters_block_ads() {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    let tab = open(&lab, ADS).await;
+
+    assert_eq!(evaluate(&lab, &tab, UPLOAD_BINARY).await, FETCHED);
+    assert_eq!(evaluate(&lab, &tab, BANNER_RAN).await, NOT_RAN);
+    blocked_reaches(&lab, &tab, BLOCKED_ADS).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
-import { ArrowLeftIcon, AtSignIcon, FolderInputIcon, LayersIcon } from "lucide-react"
+import { ArrowLeftIcon, FolderInputIcon, LayersIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { isSignedIn } from "#web/lib/server-status"
@@ -14,9 +14,11 @@ import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactFileName, selectArtif
 import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
 import { liveSheet, previewText } from "@/media/sheet"
+import type { Made } from "@/sessions/send-to"
+import type { Source } from "@/sessions/source"
 import { sourceUrl } from "@/media/source"
 import { SaveToDialog } from "#web/workbench/save-as-dialog"
-import { useAddToChat } from "#web/workbench/open"
+import { SendToSession } from "#web/sessions/send-to-session"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { ARTIFACTS_PANEL_ATTRIBUTE } from "./auto-open"
 import { MediaProvider, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
@@ -25,12 +27,12 @@ import { Download } from "./download"
 import { boundedBlob } from "./resource"
 import { attachedPicture, NotDrawn } from "./drawing-render"
 import { notDrawn, pictureNote } from "./drawing-words"
+import { useMediaSendTo } from "./use-media-send-to"
 
 const Preview = lazy(() => import("./preview"))
 
 export const ARTIFACTS = "Artifacts"
 export const SAVE_TO_PROJECT = "Save to project"
-export const ATTACH_TO_CHAT = "Attach to chat"
 export const SHOW_LATEST = "Show latest"
 export const NO_ARTIFACTS = "Pages, images, and files from this conversation show here."
 /** The most a project copy holds, as the workbench writes files; a drawing may hold more. */
@@ -97,7 +99,7 @@ export default function ArtifactsPanel() {
             )}
           </>
         )}
-        {!listing && item && <ArtifactActions item={item} />}
+        {!listing && item && <ArtifactActions item={item} sentFrom={selection ? { kind: "other", key: `artifact:${sessionId}:${selection.artifact.id}` } : undefined} />}
       </div>
       {listing ? (
         <ArtifactList artifacts={artifacts} current={selection?.artifact.id ?? null} show={show} />
@@ -138,14 +140,15 @@ function ArtifactList({ artifacts, current, show }: { artifacts: Artifact[]; cur
   )
 }
 
-/** Download, Save to project, and Attach to chat, as far as the kind of `item` allows. */
-function ArtifactActions({ item }: { item: MediaItem }) {
+/** Download, Save to project, and adding to a session, as far as the kind of `item` allows.
+ * `sentFrom` names the artifact, as what it adds to a session came from. */
+function ArtifactActions({ item, sentFrom }: { item: MediaItem; sentFrom?: Source }) {
   const source = item.source
   const capabilities = MEDIA_CAPABILITIES[item.kind]
   const { sessionId } = usePanel()
   const worktree = useMediaWorktree(sessionId)
   const { node } = useMediaTarget(sessionId)
-  const addToChat = useAddToChat()
+  const sendTo = useMediaSendTo(item, sentFrom)
   const openFile = useApp((state) => state.openFile)
   const [saving, setSaving] = useState<Saving | null>(null)
   const [busy, setBusy] = useState(false)
@@ -162,11 +165,8 @@ function ArtifactActions({ item }: { item: MediaItem }) {
       .catch((error: unknown) => toast.error(error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)))
       .finally(() => setBusy(false))
   }
-  const attach = async () => {
-    if (shownCells) {
-      addToChat({ ...textAttachment(shownCells), name: artifactFileName(item) })
-      return
-    }
+  const attach = async (): Promise<Made> => {
+    if (shownCells) return { attachments: [{ ...textAttachment(shownCells), name: artifactFileName(item) }] }
     const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
     const { blob, omitted } =
       item.kind === "drawing"
@@ -182,7 +182,13 @@ function ArtifactActions({ item }: { item: MediaItem }) {
     } else {
       attachment = { ...textAttachment(await blob.text()), name }
     }
-    addToChat(attachment)
+    return { attachments: [attachment] }
+  }
+  const prepare = () => {
+    setBusy(true)
+    return attach()
+      .catch((error: unknown) => ({ refused: error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error) }))
+      .finally(() => setBusy(false))
   }
   return (
     <div className="ml-auto flex flex-wrap items-center gap-1">
@@ -197,12 +203,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
           {SAVE_TO_PROJECT}
         </button>
       )}
-      {capabilities.attach && sessionId && shownCells !== null && (
-        <button className="media-action" disabled={busy} onClick={run(attach)}>
-          <AtSignIcon className="size-4" />
-          {ATTACH_TO_CHAT}
-        </button>
-      )}
+      {capabilities.attach && shownCells !== null && <SendToSession media sendTo={sendTo} build={prepare} disabled={busy} />}
       {saving && (
         <SaveToDialog
           title={SAVE_TO_PROJECT}
