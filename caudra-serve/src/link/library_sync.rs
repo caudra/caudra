@@ -35,7 +35,7 @@ use tokio::time;
 
 use super::dial::LinkStore;
 use super::hub_credentials::{Tenures, managed_in};
-use super::hub_library::HolderStatus;
+use super::hub_library::{HolderStatus, library_catalog};
 use super::library_store::{LibraryEntry, MAX_ENTRIES};
 use super::{LinkHub, NodeKind, blocking};
 use crate::manage::Managers;
@@ -538,24 +538,35 @@ struct HubChannel {
     sent: Option<Sent>,
 }
 
-/// The manifest of what node `node` holds, and the tenure the hub manages
+/// The manifest of what node `node` holds, the entries it was given and
+/// those every node the hub manages holds, and the tenure the hub manages
 /// it in, `None` once it does not.
 fn node_manifest(links: &LinkHub, node: &str) -> Result<Option<(Locator, Manifest)>, SyncError> {
     let Some(tenure) = managed_in(links, node).map_err(library_error)? else {
         return Ok(None);
     };
+    let catalog = library_catalog(links).map_err(library_error)?;
     let tenures = Tenures::from([(node.to_owned(), tenure.clone())]);
     let (_, held) = links
         .hub_credentials
         .held(&tenures)
         .map_err(library_error)?;
-    let ids = held
+    let mut ids = held
         .get(node)
         .map(|held| held.library.clone())
         .unwrap_or_default();
+    let assigned: BTreeSet<String> = ids.iter().cloned().collect();
+    ids.extend(
+        catalog
+            .stored
+            .all_nodes
+            .iter()
+            .filter(|id| !assigned.contains(*id))
+            .cloned(),
+    );
     let manifest = links
         .hub_library
-        .manifest(&links.own_id().to_string(), &ids)
+        .manifest(&links.own_id().to_string(), &catalog, &ids)
         .map_err(library_error)?;
     Ok(Some((tenure, manifest)))
 }

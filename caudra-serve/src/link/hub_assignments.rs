@@ -34,13 +34,13 @@ use super::hub_credentials::{
 };
 use super::hub_endpoints::{EndpointAssignment, EndpointExports};
 use super::hub_env::{CONFLICT_KIND, INVALID_NAME_KIND, UNKNOWN_VARIABLE_KIND};
-use super::hub_library::{UNKNOWN_ENTRY_KIND, same_names};
+use super::hub_library::{OWN_ENTRY_KIND, UNKNOWN_ENTRY_KIND, same_names};
 use super::hub_mcp::{McpAssignment, McpExports, McpHeld, UNKNOWN_MCP_KIND};
 use super::hub_providers::Exports;
 use super::lent_env::LentEnv;
 use super::{LinkHub, blocking};
 use crate::auth::{Auth, Principal};
-use crate::manage::library::store::Kind;
+use crate::manage::library::store::{Kind, MAX_ENTRY_ID_BYTES, OwnId};
 use crate::node::SELF_NODE;
 use crate::precondition::{if_match_counter, refused, with_etag};
 use crate::routes::AppState;
@@ -163,7 +163,7 @@ impl Resource {
             Self::Mcp(server) => server.name.len() > MAX_NAME_BYTES,
             Self::Variable(variable) => variable.id.len() > MAX_HUB_VARIABLE_ID_CHARS,
             Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
-                entry.id.len() > MAX_NAME_BYTES
+                entry.id.len() > MAX_ENTRY_ID_BYTES
             }
         }
     }
@@ -518,11 +518,11 @@ fn given_library(links: &LinkHub, results: &[NodeOutcome]) -> Result<Vec<SameNam
     if given.is_empty() {
         return Ok(Vec::new());
     }
-    let library = links.hub_library.read()?;
+    let catalog = links.hub_library.catalog()?;
     Ok(given
         .into_iter()
         .filter_map(|(id, nodes)| {
-            let entry = library.entry(id)?;
+            let entry = catalog.entry(id)?.entry;
             Some(SameName {
                 id: entry.id.clone(),
                 kind: entry.kind,
@@ -711,8 +711,11 @@ fn known<'a>(
     } else {
         Vec::new()
     };
-    let library = if request.adds() {
-        Some(links.hub_library.read()?)
+    let gives_library = changes
+        .iter()
+        .any(|change| !change.add.is_empty() && change.resource.library().is_some());
+    let catalog = if gives_library {
+        Some(links.hub_library.catalog()?)
     } else {
         None
     };
@@ -756,11 +759,14 @@ fn known<'a>(
                 },
                 Resource::Skill(_) | Resource::Profile(_) | Resource::Command(_) => {
                     let (kind, id) = change.resource.library()?;
-                    let kept = library
+                    match catalog
                         .as_ref()
-                        .and_then(|library| library.entry(id))
-                        .is_some_and(|entry| entry.kind == kind);
-                    (!kept).then(|| Refusal::of(UNKNOWN_ENTRY_KIND))
+                        .and_then(|catalog| catalog.entry(id))
+                        .filter(|listing| listing.entry.kind == kind)
+                    {
+                        None => Some(Refusal::of(UNKNOWN_ENTRY_KIND)),
+                        Some(listing) => listing.problem.map(|problem| Refusal::of(problem.kind)),
+                    }
                 }
             };
             refusal.map(|refusal| (change.resource.clone(), refusal))
@@ -907,6 +913,13 @@ fn add(
 ) -> Done {
     if !known.holds_any(resource, node) {
         return Err(Refusal::of(NO_NODE_KIND));
+    }
+    if node == SELF_NODE
+        && resource
+            .library()
+            .is_some_and(|(_, id)| OwnId::parse(id).is_some())
+    {
+        return Err(Refusal::of(OWN_ENTRY_KIND));
     }
     let holding = held.get_mut(node).ok_or(Refusal::of(NOT_MANAGING_KIND))?;
     if let Some(keyless) = resource.held_by(holding) {

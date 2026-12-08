@@ -8,6 +8,7 @@
 //! leads.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
@@ -22,6 +23,7 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::tools::native::skill::{SKILL_FILE, parse_frontmatter};
 use caudra_storage::hub_managed::{self, lock_library_writes};
+use caudra_storage::id::LibraryEntryId;
 use caudra_storage::{StorageError, atomic_write_permissions};
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -71,6 +73,19 @@ const PERMISSION_BITS: u32 = 0o7777;
 const SKILL_KIND: &str = "skill";
 const PROFILE_KIND: &str = "profile";
 const COMMAND_KIND: &str = "command";
+/// What the hub library's id of one of the hub's own entries starts with,
+/// before `<kind>:<name>`.
+const OWN_ID_PREFIX: &str = "own:";
+const OWN_ID_SEPARATOR: char = ':';
+/// The longest id the hub library gives an entry: one of the hub's own with
+/// a name of [`MAX_NAME_BYTES`] and the longest kind.
+pub(crate) const MAX_ENTRY_ID_BYTES: usize = OWN_ID_PREFIX.len()
+    + longer(
+        SKILL_KIND.len(),
+        longer(PROFILE_KIND.len(), COMMAND_KIND.len()),
+    )
+    + OWN_ID_SEPARATOR.len_utf8()
+    + MAX_NAME_BYTES;
 const SKILLS_SEGMENT: &str = "skills";
 const PROFILES_SEGMENT: &str = "profiles";
 const COMMANDS_SEGMENT: &str = "commands";
@@ -114,6 +129,13 @@ impl Kind {
         Self::ALL.into_iter().find(|kind| kind.segment() == segment)
     }
 
+    /// The kind [`Self::manifest_kind`] names.
+    pub(crate) fn from_manifest_kind(named: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.manifest_kind() == named)
+    }
+
     pub(crate) fn segment(self) -> &'static str {
         match self {
             Self::Skill => SKILLS_SEGMENT,
@@ -128,6 +150,16 @@ impl Kind {
             Self::Skill => SKILL_KIND,
             Self::Profile => PROFILE_KIND,
             Self::Command => COMMAND_KIND,
+        }
+    }
+
+    /// The kind that never shares a name with it: a session offers the skill
+    /// `hub:<name>` in place of the command `/hub:<name>`.
+    pub(crate) fn clashing(self) -> Option<Self> {
+        match self {
+            Self::Skill => Some(Self::Command),
+            Self::Command => Some(Self::Skill),
+            Self::Profile => None,
         }
     }
 
@@ -160,12 +192,55 @@ impl Kind {
     }
 }
 
+const fn longer(left: usize, right: usize) -> usize {
+    if left > right { left } else { right }
+}
+
 fn too_large(kind: Kind) -> &'static str {
     match kind {
         Kind::Skill => SKILL_TOO_LARGE,
         Kind::Profile => PROFILE_TOO_LARGE,
         Kind::Command => COMMAND_TOO_LARGE,
     }
+}
+
+/// One of the hub's own entries as the hub library names it,
+/// `own:<kind>:<name>`, which the file it reads from keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnId {
+    pub kind: Kind,
+    pub name: String,
+}
+
+impl OwnId {
+    /// The own entry `id` names, `None` for an id of another form or a name
+    /// that is no single file name.
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        let (kind, name) = id
+            .strip_prefix(OWN_ID_PREFIX)?
+            .split_once(OWN_ID_SEPARATOR)?;
+        Some(Self {
+            kind: Kind::from_manifest_kind(kind)?,
+            name: is_entry_name(name).then(|| name.to_owned())?,
+        })
+    }
+}
+
+impl fmt::Display for OwnId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{OWN_ID_PREFIX}{}{OWN_ID_SEPARATOR}{}",
+            self.kind.manifest_kind(),
+            self.name
+        )
+    }
+}
+
+/// Whether `id` names a hub library entry: one the hub keeps, or one of its
+/// own.
+pub(crate) fn is_hub_entry_id(id: &str) -> bool {
+    id.parse::<LibraryEntryId>().is_ok() || OwnId::parse(id).is_some()
 }
 
 #[derive(Debug, Error)]
@@ -299,7 +374,7 @@ pub(super) fn selection(kind: Kind, roots: &LibraryRoots) -> Selection {
     }
 }
 
-pub(super) fn own_dir(kind: Kind, roots: &LibraryRoots) -> Option<PathBuf> {
+pub(crate) fn own_dir(kind: Kind, roots: &LibraryRoots) -> Option<PathBuf> {
     selection(kind, roots).existing()
 }
 
@@ -346,24 +421,9 @@ pub(crate) fn entry_path(kind: Kind, dir: &Path, name: &str) -> PathBuf {
 
 /// Every entry of `kind` in `dir`, by name.
 pub(super) fn list(kind: Kind, dir: &Path) -> Vec<Entry> {
-    let Ok(children) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut entries: Vec<Entry> = children
-        .flatten()
-        .filter_map(|child| {
-            let file_name = child
-                .file_name()
-                .into_string()
-                .ok()
-                .filter(|file_name| !file_name.starts_with(HIDDEN_PREFIX))?;
-            let name = match kind.is_single_file() {
-                true => file_name
-                    .strip_suffix(PROFILE_EXTENSION)?
-                    .strip_suffix(EXTENSION_SEPARATOR)?
-                    .to_owned(),
-                false => file_name,
-            };
+    names(kind, dir)
+        .into_iter()
+        .filter_map(|name| {
             read(kind, dir, &name)
                 .inspect_err(|error| {
                     tracing::warn!(%error, kind = kind.segment(), name, dir = %dir.display(), "a library entry did not read");
@@ -371,9 +431,33 @@ pub(super) fn list(kind: Kind, dir: &Path) -> Vec<Entry> {
                 .ok()
                 .flatten()
         })
+        .collect()
+}
+
+/// The name of every entry of `kind` in `dir`, in order, read or not.
+pub(crate) fn names(kind: Kind, dir: &Path) -> Vec<String> {
+    let Ok(children) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = children
+        .flatten()
+        .filter_map(|child| {
+            let file_name = child
+                .file_name()
+                .into_string()
+                .ok()
+                .filter(|file_name| !file_name.starts_with(HIDDEN_PREFIX))?;
+            Some(match kind.is_single_file() {
+                true => file_name
+                    .strip_suffix(PROFILE_EXTENSION)?
+                    .strip_suffix(EXTENSION_SEPARATOR)?
+                    .to_owned(),
+                false => file_name,
+            })
+        })
         .collect();
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
-    entries
+    names.sort();
+    names
 }
 
 /// The entry `name` of `kind` in `dir`, `None` when there is none.
@@ -1017,12 +1101,13 @@ mod tests {
     #[cfg(unix)]
     use super::file_mode;
     use super::{
-        EntryFile, Kind, LibraryError, MAX_SKILL_BYTES, checked_files, checked_layout,
-        is_entry_name, revision_of,
+        EntryFile, Kind, LibraryError, MAX_ENTRY_ID_BYTES, MAX_NAME_BYTES, MAX_SKILL_BYTES, OwnId,
+        checked_files, checked_layout, is_entry_name, is_hub_entry_id, revision_of,
     };
 
     const NAME: &str = "review";
     const RENAMED: &str = "audit";
+    const NAME_BYTE: &str = "a";
     const SKILL_TEXT: &str = "---\ndescription: d\n---\nbody\n";
     const NAMED_SKILL_TEXT: &str = "---\nname: review\ndescription: d\n---\nbody\n";
     const OTHER_NAMED_SKILL_TEXT: &str = "---\nname: other\ndescription: d\n---\nbody\n";
@@ -1060,6 +1145,37 @@ mod tests {
     #[test_case("tab\tname", false ; "control_character")]
     fn an_entry_name_is_one_plain_segment(name: &str, expected: bool) {
         assert_eq!(is_entry_name(name), expected);
+    }
+
+    #[test_case("own:skill:review", Some((Kind::Skill, NAME)) ; "a_skill")]
+    #[test_case("own:profile:review", Some((Kind::Profile, NAME)) ; "a_profile")]
+    #[test_case("own:command:review", Some((Kind::Command, NAME)) ; "a_command")]
+    #[test_case("own:widget:review", None ; "another_kind")]
+    #[test_case("own:skill:..", None ; "a_parent_directory")]
+    #[test_case("own:skill:", None ; "no_name")]
+    #[test_case("own:skill", None ; "no_separator")]
+    #[test_case("lib:skill:review", None ; "another_prefix")]
+    fn an_own_id_names_a_kind_and_a_file_name(id: &str, expected: Option<(Kind, &str)>) {
+        let parsed = OwnId::parse(id);
+
+        assert_eq!(
+            parsed.as_ref().map(|own| (own.kind, own.name.as_str())),
+            expected
+        );
+        assert_eq!(is_hub_entry_id(id), expected.is_some());
+        if let Some(own) = parsed {
+            assert_eq!(own.to_string(), id);
+        }
+    }
+
+    #[test]
+    fn the_longest_own_id_fits_the_bound() {
+        let longest = OwnId {
+            kind: Kind::Command,
+            name: NAME_BYTE.repeat(MAX_NAME_BYTES),
+        };
+
+        assert_eq!(longest.to_string().len(), MAX_ENTRY_ID_BYTES);
     }
 
     #[test_case(&["SKILL.md", "scripts/run.sh"], true ; "nested_file")]

@@ -2804,6 +2804,7 @@ mod tests {
     use crate::devices::Devices;
     use crate::instance::SERVE_DIRECTORY;
     use crate::link::LinkHub;
+    use crate::manage::library::test_library_roots;
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     /// [`HOST`] behind a secret label.
@@ -4476,7 +4477,13 @@ mod tests {
         )
         .unwrap();
         let auth = Arc::new(Auth::new(Secret::generate().unwrap(), devices));
-        LinkHub::open(state, auth, CancellationToken::new()).unwrap()
+        LinkHub::open(
+            state,
+            auth,
+            CancellationToken::new(),
+            test_library_roots(state),
+        )
+        .unwrap()
     }
 
     #[test_case((); "cancelled_store_work")]

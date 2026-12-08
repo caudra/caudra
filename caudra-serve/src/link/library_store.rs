@@ -6,32 +6,56 @@
 //! once saved, so the JSON never names a missing or half-written one, and
 //! every revision the saved JSON no longer names goes after. Names are
 //! unique per kind, so no holder ever gets two entries of one kind and name.
+//!
+//! The hub's own skills, profiles and commands, in the directories its
+//! sessions read, join the library as they read now, by the id
+//! `own:<kind>:<name>`. One that shares its kind and name with an entry the
+//! hub keeps, or a skill and a command that share a name, is listed with
+//! its problem and sent to no node.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use caudra_agent::library::LibraryRoots;
 use caudra_link::LinkError;
 use caudra_storage::id::LibraryEntryId;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use super::hub_credentials::StoreError;
+use super::hub_library::{SKILL_COMMAND_CLASH, SKILL_COMMAND_CLASH_KIND};
 use crate::manage::library::mirror::{Manifest, ManifestEntry, ManifestFile};
 use crate::manage::library::store::{
-    self, EntryFile, Kind, is_digest, private_dir, remove_quietly,
+    self, EntryFile, Kind, LibraryError, OwnId, is_digest, private_dir, remove_quietly, revision_of,
 };
 
-/// The first version of the file.
-pub(crate) const LIBRARY_VERSION: u32 = 1;
+/// 2 adds the ids of the entries every node the hub manages holds.
+pub(crate) const LIBRARY_VERSION: u32 = 2;
+/// The version before those, which loading upgrades: no entry goes to
+/// every node.
+const PRE_ALL_NODES_LIBRARY_VERSION: u32 = 1;
 const LIBRARY_FILE: &str = "library.json";
 const LIBRARY_FILE_NAME: &str = "serve/library.json";
 const CONTENT_DIRECTORY: &str = "library";
 const LIBRARY_LIMIT: usize = 2 * 1024 * 1024;
-/// The most entries the hub keeps.
+/// The most entries the hub keeps, and gives one node.
 pub(crate) const MAX_ENTRIES: usize = 1024;
+/// Why an own entry is not sent: it is or holds a symbolic link.
+pub(crate) const SYMLINK_PROBLEM: &str = "symlink";
+/// Past the limits of its kind.
+pub(crate) const TOO_LARGE_PROBLEM: &str = "too_large";
+/// It does not read, or would not load.
+pub(crate) const INVALID_PROBLEM: &str = "invalid";
+/// The hub keeps an entry of its kind and name, which nodes get instead.
+pub(crate) const NAME_CLASH_PROBLEM: &str = "name_clash";
+const SYMLINK: &str = "This entry is or holds a symbolic link, which the hub never sends";
+const UNREADABLE: &str = "This entry does not read";
+const NAME_CLASH: &str = "The hub library keeps another entry of this kind and name, which nodes get instead. Rename one of them to send this one";
+const OWN_ENTRY_CHANGED: &str = "the hub's own entry changed since its manifest was sent";
 
 /// One entry as the file keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +77,256 @@ pub(crate) struct Stored {
     version: u32,
     pub revision: u64,
     pub entries: Vec<LibraryEntry>,
+    /// The ids of the entries, kept or the hub's own, that every node the
+    /// hub manages holds, those that link later too.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub all_nodes: BTreeSet<String>,
+}
+
+/// Why the hub sends an entry to no node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Problem {
+    pub kind: &'static str,
+    pub message: String,
+    /// The entry that holds its name, for a clash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl Problem {
+    fn new(kind: &'static str, message: String) -> Self {
+        Self {
+            kind,
+            message,
+            id: None,
+        }
+    }
+
+    fn clash(kind: &'static str, message: &str, id: &str) -> Self {
+        Self {
+            kind,
+            message: message.to_owned(),
+            id: Some(id.to_owned()),
+        }
+    }
+}
+
+/// Where an entry lives: the hub's own directories, or the library's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Source {
+    Own,
+    Library,
+}
+
+/// One of the hub's own entries, as it reads now.
+#[derive(Debug, Clone)]
+pub(crate) struct OwnEntry {
+    pub entry: LibraryEntry,
+    pub files: Vec<EntryFile>,
+    pub problem: Option<Problem>,
+}
+
+/// One entry of the library, as [`Catalog`] lists it.
+#[derive(Clone, Copy)]
+pub(crate) struct Listing<'a> {
+    pub entry: &'a LibraryEntry,
+    pub source: Source,
+    pub problem: Option<&'a Problem>,
+}
+
+/// The library as one read finds it: the entries the hub keeps, then its
+/// own, each with why it is not sent, if it is not.
+pub(crate) struct Catalog {
+    pub stored: Stored,
+    pub own: Vec<OwnEntry>,
+}
+
+impl Catalog {
+    /// The library without the hub's own entries, which the hub never holds
+    /// itself.
+    pub(crate) fn stored_only(stored: Stored) -> Self {
+        Self {
+            stored,
+            own: Vec::new(),
+        }
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = Listing<'_>> {
+        let stored = self.stored.entries.iter().map(|entry| Listing {
+            entry,
+            source: Source::Library,
+            problem: None,
+        });
+        let own = self.own.iter().map(|own| Listing {
+            entry: &own.entry,
+            source: Source::Own,
+            problem: own.problem.as_ref(),
+        });
+        stored.chain(own)
+    }
+
+    pub(crate) fn entry(&self, id: &str) -> Option<Listing<'_>> {
+        self.entries().find(|listing| listing.entry.id == id)
+    }
+
+    pub(crate) fn own_entry(&self, id: &str) -> Option<&OwnEntry> {
+        self.own.iter().find(|own| own.entry.id == id)
+    }
+
+    /// Whether every node the hub manages holds entry `id`.
+    pub(crate) fn all_nodes(&self, id: &str) -> bool {
+        self.stored.all_nodes.contains(id)
+    }
+}
+
+/// Why a name is taken, with the id of the entry that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LibraryConflict {
+    /// An entry of the same kind and name.
+    Name(String),
+    /// A skill of a command's name, or a command of a skill's.
+    SkillCommandClash(String),
+}
+
+/// Why no entry other than `except` may take `name` for `kind` among
+/// `named`, each entry's kind, name and id, `None` when one may.
+pub(crate) fn conflict<'a>(
+    named: impl Iterator<Item = (Kind, &'a str, &'a str)> + Clone,
+    kind: Kind,
+    name: &str,
+    except: &str,
+) -> Option<LibraryConflict> {
+    let holder = |wanted: Kind| {
+        named
+            .clone()
+            .find(|(held_kind, held_name, id)| {
+                *held_kind == wanted && *held_name == name && *id != except
+            })
+            .map(|(_, _, id)| id.to_owned())
+    };
+    holder(kind).map(LibraryConflict::Name).or_else(|| {
+        kind.clashing()
+            .and_then(holder)
+            .map(LibraryConflict::SkillCommandClash)
+    })
+}
+
+/// Why no entry other than `except` may take `name` for `kind` among the
+/// hub's own entries `own`.
+pub(crate) fn own_conflict(
+    own: &[OwnId],
+    kind: Kind,
+    name: &str,
+    except: &str,
+) -> Option<LibraryConflict> {
+    let named: Vec<(Kind, &str, String)> = own
+        .iter()
+        .map(|own| (own.kind, own.name.as_str(), own.to_string()))
+        .collect();
+    let named = named
+        .iter()
+        .map(|(kind, name, id)| (*kind, *name, id.as_str()));
+    conflict(named, kind, name, except)
+}
+
+/// Gives each of the hub's own entries `own` lists that reads well its
+/// clash, if it has one: with an entry the hub keeps, which keeps its name,
+/// or, a skill and a command, with each other.
+fn resolve_clashes(stored: &Stored, own: &mut [OwnEntry]) {
+    for own in own.iter_mut().filter(|own| own.problem.is_none()) {
+        if let Some(taken) = stored.named(own.entry.kind, &own.entry.name, None) {
+            own.problem = Some(Problem::clash(NAME_CLASH_PROBLEM, NAME_CLASH, &taken.id));
+        }
+    }
+    let sendable: BTreeMap<(Kind, String), String> = own
+        .iter()
+        .filter(|own| own.problem.is_none())
+        .map(|own| {
+            (
+                (own.entry.kind, own.entry.name.clone()),
+                own.entry.id.clone(),
+            )
+        })
+        .collect();
+    for own in own.iter_mut().filter(|own| own.problem.is_none()) {
+        let Some(clashing) = own.entry.kind.clashing() else {
+            continue;
+        };
+        let taken = stored
+            .named(clashing, &own.entry.name, None)
+            .map(|taken| taken.id.clone())
+            .or_else(|| sendable.get(&(clashing, own.entry.name.clone())).cloned());
+        if let Some(taken) = taken {
+            own.problem = Some(Problem::clash(
+                SKILL_COMMAND_CLASH_KIND,
+                SKILL_COMMAND_CLASH,
+                &taken,
+            ));
+        }
+    }
+}
+
+/// The hub's own entry `name` of `kind` in `dir`, as it reads now, `None`
+/// once there is none or its name is one no id carries.
+fn own_entry(kind: Kind, dir: &Path, name: String) -> Option<OwnEntry> {
+    if !store::is_entry_name(&name) {
+        tracing::debug!(
+            kind = kind.segment(),
+            name,
+            "left out an own library entry whose name is no single file name"
+        );
+        return None;
+    }
+    let (files, problem, description) = match store::read(kind, dir, &name) {
+        Ok(None) => return None,
+        Err(error) => (
+            Vec::new(),
+            Some(Problem::new(
+                INVALID_PROBLEM,
+                format!("{UNREADABLE}: {error}"),
+            )),
+            None,
+        ),
+        Ok(Some(read)) if read.symlink => (
+            read.files,
+            Some(Problem::new(SYMLINK_PROBLEM, SYMLINK.to_owned())),
+            None,
+        ),
+        Ok(Some(read)) if read.oversized => (
+            read.files,
+            Some(Problem::new(
+                TOO_LARGE_PROBLEM,
+                LibraryError::TooLarge(kind).to_string(),
+            )),
+            None,
+        ),
+        Ok(Some(read)) => match store::checked_name(kind, &name)
+            .and_then(|()| store::describe(kind, &name, &read.files))
+        {
+            Ok(description) => (read.files, None, description),
+            Err(error) => (
+                read.files,
+                Some(Problem::new(INVALID_PROBLEM, error.to_string())),
+                None,
+            ),
+        },
+    };
+    Some(OwnEntry {
+        entry: LibraryEntry {
+            id: OwnId {
+                kind,
+                name: name.clone(),
+            }
+            .to_string(),
+            kind,
+            description,
+            revision: revision_of(kind, &name, &files),
+            name,
+        },
+        files,
+        problem,
+    })
 }
 
 impl Stored {
@@ -71,12 +345,24 @@ impl Stored {
             entry.kind == kind && entry.name == name && Some(entry.id.as_str()) != except
         })
     }
+
+    /// Why entry `except` may not take `name` for `kind` among the entries
+    /// the hub keeps.
+    pub(crate) fn conflict(&self, kind: Kind, name: &str, except: &str) -> Option<LibraryConflict> {
+        let named = self
+            .entries
+            .iter()
+            .map(|entry| (entry.kind, entry.name.as_str(), entry.id.as_str()));
+        conflict(named, kind, name, except)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LibraryStoreError {
     #[error(transparent)]
     File(#[from] PrivateFileError),
+    #[error(transparent)]
+    Holders(#[from] StoreError),
     #[error("{LIBRARY_FILE_NAME} is not a hub library file this server reads")]
     Corrupt,
     #[error("{LIBRARY_FILE_NAME} is version {0}, which this server does not read")]
@@ -88,6 +374,11 @@ pub(crate) enum LibraryStoreError {
 pub(crate) struct HubLibrary {
     file: PrivateFile,
     content: PathBuf,
+    /// Where the hub's own entries live, the directories its sessions read.
+    own_roots: LibraryRoots,
+    /// Held while an own entry moves, or its assignments go, so no read
+    /// drops the assignments of an id a rename is moving.
+    own_edits: Mutex<()>,
     writing: Mutex<()>,
     /// Held by each edit from writing its files to deleting the revisions
     /// it left, so none deletes a revision another is about to name.
@@ -100,10 +391,14 @@ pub(crate) struct HubLibrary {
 }
 
 impl HubLibrary {
-    pub(crate) fn open(serve_directory: &Path) -> Result<Self, LinkError> {
+    /// The library of the serve directory `serve_directory`, with the hub's
+    /// own entries under `own_roots`.
+    pub(crate) fn open(serve_directory: &Path, own_roots: LibraryRoots) -> Result<Self, LinkError> {
         let library = Self {
             file: PrivateFile::new(serve_directory.join(LIBRARY_FILE), LIBRARY_LIMIT)?,
             content: serve_directory.join(CONTENT_DIRECTORY),
+            own_roots,
+            own_edits: Mutex::default(),
             writing: Mutex::default(),
             editing: Mutex::default(),
             listed: Mutex::default(),
@@ -119,6 +414,53 @@ impl HubLibrary {
 
     pub(crate) fn read(&self) -> Result<Stored, LibraryStoreError> {
         decode(self.file.load()?.data.as_deref())
+    }
+
+    pub(crate) fn own_roots(&self) -> &LibraryRoots {
+        &self.own_roots
+    }
+
+    /// Held while an own entry moves or its assignments go, until dropped.
+    pub(crate) fn own_edits(&self) -> MutexGuard<'_, ()> {
+        self.own_edits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The ids of the hub's own entries, without reading them.
+    pub(crate) fn own_ids(&self) -> Vec<OwnId> {
+        Kind::ALL
+            .into_iter()
+            .flat_map(|kind| {
+                store::own_dir(kind, &self.own_roots)
+                    .map(|dir| store::names(kind, &dir))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|name| store::is_entry_name(name))
+                    .map(move |name| OwnId { kind, name })
+            })
+            .collect()
+    }
+
+    /// The library as it reads now: the entries the hub keeps, then its
+    /// own, each with its problem.
+    pub(crate) fn catalog(&self) -> Result<Catalog, LibraryStoreError> {
+        let stored = self.read()?;
+        let mut own: Vec<OwnEntry> = Kind::ALL
+            .into_iter()
+            .flat_map(|kind| {
+                let dir = store::own_dir(kind, &self.own_roots);
+                let names = dir
+                    .as_deref()
+                    .map(|dir| store::names(kind, dir))
+                    .unwrap_or_default();
+                names
+                    .into_iter()
+                    .filter_map(move |name| own_entry(kind, dir.as_deref()?, name))
+            })
+            .collect();
+        resolve_clashes(&stored, &mut own);
+        Ok(Catalog { stored, own })
     }
 
     /// Writes `files`, when given, as entry `id`'s at their revision, saves
@@ -276,34 +618,46 @@ impl HubLibrary {
         self.changed.subscribe()
     }
 
-    /// The manifest of the entries `ids` names the library keeps, for the
-    /// hub `hub`. Each entry's files are read once per revision.
+    /// The manifest of the entries of `catalog` that `ids` names, in order,
+    /// for the hub `hub`: those it sends, at most [`MAX_ENTRIES`]. Each
+    /// entry's files are listed once per revision.
     pub(crate) fn manifest(
         &self,
         hub: &str,
+        catalog: &Catalog,
         ids: &[String],
     ) -> Result<Manifest, LibraryStoreError> {
-        let stored = self.read()?;
-        let entries = ids
-            .iter()
-            .filter_map(|id| stored.entry(id))
-            .map(|entry| {
-                Ok(ManifestEntry {
-                    id: entry.id.clone(),
-                    kind: entry.kind,
-                    name: entry.name.clone(),
-                    revision: entry.revision.clone(),
-                    files: self.listed_files(entry)?,
-                })
-            })
-            .collect::<Result<Vec<_>, LibraryStoreError>>()?;
-        let named: BTreeSet<(&str, &str)> = stored
-            .entries
-            .iter()
-            .map(|entry| (entry.id.as_str(), entry.revision.as_str()))
+        let by_id: HashMap<&str, Listing<'_>> = catalog
+            .entries()
+            .map(|listing| (listing.entry.id.as_str(), listing))
             .collect();
-        self.listed()
-            .retain(|(id, revision), _| named.contains(&(id.as_str(), revision.as_str())));
+        let mut entries = Vec::new();
+        for listing in ids.iter().filter_map(|id| by_id.get(id.as_str())) {
+            if listing.problem.is_some() {
+                continue;
+            }
+            let entry = listing.entry;
+            let files = match catalog.own_entry(&entry.id) {
+                Some(own) => self.listed_files(entry, || Ok(own.files.clone()))?,
+                None => self.listed_files(entry, || self.files(entry))?,
+            };
+            entries.push(ManifestEntry {
+                id: entry.id.clone(),
+                kind: entry.kind,
+                name: entry.name.clone(),
+                revision: entry.revision.clone(),
+                files,
+            });
+        }
+        if entries.len() > MAX_ENTRIES {
+            tracing::warn!(%hub, given = entries.len(), sent = MAX_ENTRIES, "sent a node only the first library entries it holds: it takes no more");
+            entries.truncate(MAX_ENTRIES);
+        }
+        self.listed().retain(|(id, revision), _| {
+            by_id
+                .get(id.as_str())
+                .is_some_and(|listing| listing.entry.revision == *revision)
+        });
         Ok(Manifest::new(hub.to_owned(), entries))
     }
 
@@ -311,21 +665,48 @@ impl HubLibrary {
         self.listed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The files of `entry` as a manifest lists them, read once per
-    /// revision.
-    fn listed_files(&self, entry: &LibraryEntry) -> Result<Vec<ManifestFile>, LibraryStoreError> {
+    /// The files of `entry` as a manifest lists them, which `read` reads
+    /// once per revision.
+    fn listed_files(
+        &self,
+        entry: &LibraryEntry,
+        read: impl FnOnce() -> Result<Vec<EntryFile>, LibraryStoreError>,
+    ) -> Result<Vec<ManifestFile>, LibraryStoreError> {
         let key = (entry.id.clone(), entry.revision.clone());
         if let Some(files) = self.listed().get(&key) {
             return Ok(files.clone());
         }
-        let files: Vec<ManifestFile> = self.files(entry)?.iter().map(ManifestFile::of).collect();
+        let files: Vec<ManifestFile> = read()?.iter().map(ManifestFile::of).collect();
         self.listed().insert(key, files.clone());
         Ok(files)
     }
 
+    /// The files of the hub's own entry `own` while it reads at
+    /// `revision`. Once it reads otherwise, or not at all, every subscriber
+    /// hears the library changed, so each node gets what it holds now.
+    fn own_files(&self, own: &OwnId, revision: &str) -> io::Result<Vec<EntryFile>> {
+        let read = store::own_dir(own.kind, &self.own_roots)
+            .map(|dir| store::read(own.kind, &dir, &own.name))
+            .transpose()?
+            .flatten()
+            .filter(|read| !read.symlink && !read.oversized && read.revision() == revision);
+        match read {
+            Some(read) => Ok(read.files),
+            None => {
+                tracing::info!(entry = %own, "an own library entry changed since its manifest went out");
+                self.announce();
+                Err(io::Error::new(ErrorKind::NotFound, OWN_ENTRY_CHANGED))
+            }
+        }
+    }
+
     /// The files of `entry` at the entry's revision, which a revision the
-    /// library no longer keeps has none of.
+    /// library no longer keeps has none of, nor one of the hub's own entries
+    /// that no longer reads at it.
     pub(crate) fn entry_files(&self, entry: &ManifestEntry) -> io::Result<Vec<EntryFile>> {
+        if let Some(own) = OwnId::parse(&entry.id) {
+            return self.own_files(&own, &entry.revision);
+        }
         let listed = LibraryEntry {
             id: entry.id.clone(),
             kind: entry.kind,
@@ -350,9 +731,12 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, LibraryStoreError> {
             ..Stored::default()
         });
     };
-    let stored: Stored = serde_json::from_slice(data).map_err(|_| LibraryStoreError::Corrupt)?;
-    if stored.version != LIBRARY_VERSION {
-        return Err(LibraryStoreError::Version(stored.version));
+    let mut stored: Stored =
+        serde_json::from_slice(data).map_err(|_| LibraryStoreError::Corrupt)?;
+    match stored.version {
+        LIBRARY_VERSION => {}
+        PRE_ALL_NODES_LIBRARY_VERSION => stored.version = LIBRARY_VERSION,
+        version => return Err(LibraryStoreError::Version(version)),
     }
     Ok(stored)
 }
@@ -363,18 +747,27 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
+    use caudra_agent::library::LibraryRoots;
     use caudra_agent::tools::native::skill::SKILL_FILE;
     use caudra_storage::id::LibraryEntryId;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::{
-        CONTENT_DIRECTORY, HubLibrary, LIBRARY_VERSION, LibraryEntry, LibraryStoreError, decode,
+        CONTENT_DIRECTORY, HubLibrary, INVALID_PROBLEM, LIBRARY_VERSION, LibraryEntry,
+        LibraryStoreError, NAME_CLASH_PROBLEM, OwnEntry, PRE_ALL_NODES_LIBRARY_VERSION, Problem,
+        Stored, decode, resolve_clashes,
     };
-    use crate::manage::library::store::{EntryFile, Kind, revision_of};
+    use crate::link::hub_library::SKILL_COMMAND_CLASH_KIND;
+    use crate::manage::library::store::{EntryFile, Kind, OwnId, revision_of};
     use crate::test_server::private_dir;
 
     const SKILL_TEXT: &str = "---\ndescription: Review\n---\nRead the diff.\n";
     const NAME: &str = "review";
+    const OLD_REVISION: u64 = 3;
+    const KEPT_ID: &str = "kept";
+    const OWN_SKILL_ID: &str = "own:skill:review";
+    const OWN_COMMAND_ID: &str = "own:command:review";
     const EDITORS: usize = 2;
 
     /// Why a test edit changed nothing.
@@ -391,7 +784,11 @@ mod tests {
     }
 
     fn library(directory: &TempDir) -> HubLibrary {
-        HubLibrary::open(&directory.path().canonicalize().unwrap()).unwrap()
+        HubLibrary::open(
+            &directory.path().canonicalize().unwrap(),
+            LibraryRoots::default(),
+        )
+        .unwrap()
     }
 
     fn files_saying(text: &str) -> Vec<EntryFile> {
@@ -437,6 +834,79 @@ mod tests {
             decode(Some(data.as_bytes())),
             Err(LibraryStoreError::Version(version)) if version == LIBRARY_VERSION + 1
         ));
+    }
+
+    #[test]
+    fn a_file_from_before_all_nodes_gives_no_entry_to_every_node() {
+        let data = format!(
+            "{{\"version\":{PRE_ALL_NODES_LIBRARY_VERSION},\"revision\":{OLD_REVISION},\"entries\":[]}}"
+        );
+
+        let stored = decode(Some(data.as_bytes())).unwrap();
+
+        assert_eq!(stored.version, LIBRARY_VERSION);
+        assert_eq!(stored.revision, OLD_REVISION);
+        assert!(stored.all_nodes.is_empty());
+    }
+
+    fn kept(kind: Kind, name: &str) -> LibraryEntry {
+        LibraryEntry {
+            id: KEPT_ID.to_owned(),
+            kind,
+            name: name.to_owned(),
+            description: None,
+            revision: revision_of(kind, name, &[]),
+        }
+    }
+
+    fn own(kind: Kind, name: &str, broken: bool) -> OwnEntry {
+        OwnEntry {
+            entry: LibraryEntry {
+                id: OwnId {
+                    kind,
+                    name: name.to_owned(),
+                }
+                .to_string(),
+                ..kept(kind, name)
+            },
+            files: Vec::new(),
+            problem: broken.then(|| Problem::new(INVALID_PROBLEM, String::new())),
+        }
+    }
+
+    #[test_case(&[(Kind::Skill, NAME)], &[(Kind::Skill, NAME, false)], &[Some((NAME_CLASH_PROBLEM, KEPT_ID))] ; "a_kept_entry_of_its_kind_and_name")]
+    #[test_case(&[(Kind::Command, NAME)], &[(Kind::Skill, NAME, false)], &[Some((SKILL_COMMAND_CLASH_KIND, KEPT_ID))] ; "a_kept_command_of_its_name")]
+    #[test_case(&[(Kind::Profile, NAME)], &[(Kind::Skill, NAME, false)], &[None] ; "a_kept_profile_of_its_name")]
+    #[test_case(&[], &[(Kind::Skill, NAME, false), (Kind::Command, NAME, false)], &[Some((SKILL_COMMAND_CLASH_KIND, OWN_COMMAND_ID)), Some((SKILL_COMMAND_CLASH_KIND, OWN_SKILL_ID))] ; "an_own_skill_and_command")]
+    #[test_case(&[], &[(Kind::Skill, NAME, true), (Kind::Command, NAME, false)], &[Some((INVALID_PROBLEM, "")), None] ; "a_broken_skill_and_a_command")]
+    fn an_own_entry_clashes_with_what_would_load_in_its_place(
+        kept_entries: &[(Kind, &str)],
+        own_entries: &[(Kind, &str, bool)],
+        expected: &[Option<(&str, &str)>],
+    ) {
+        let stored = Stored {
+            entries: kept_entries
+                .iter()
+                .map(|(kind, name)| kept(*kind, name))
+                .collect(),
+            ..Stored::default()
+        };
+        let mut owned: Vec<OwnEntry> = own_entries
+            .iter()
+            .map(|(kind, name, broken)| own(*kind, name, *broken))
+            .collect();
+
+        resolve_clashes(&stored, &mut owned);
+
+        let problems: Vec<Option<(&str, &str)>> = owned
+            .iter()
+            .map(|own| {
+                own.problem
+                    .as_ref()
+                    .map(|problem| (problem.kind, problem.id.as_deref().unwrap_or_default()))
+            })
+            .collect();
+        assert_eq!(problems, expected);
     }
 
     #[test]

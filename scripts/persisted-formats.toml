@@ -56,7 +56,9 @@ const = "LIBRARY_VERSION"
 # v1 lists the skills, system prompt profiles and commands the hub keeps to
 # assign, by id, kind, name, description and the revision of their files,
 # which owner-only directories beside it hold under each entry's id and
-# revision.
+# revision. v2 adds the ids of the entries every managed node holds, stored
+# entries and the hub's own alike. Loading a v1 file gives every node none.
+# An older build refuses a v2 file.
 kind = "record"
 
 [[tracked]]
@@ -463,6 +465,11 @@ reason = "The hub-credentials.json version before library entries, which loading
 path = "caudra-serve/src/link/hub_credentials.rs"
 const = "PRE_VARIABLES_HUB_CREDENTIALS_VERSION"
 reason = "The hub-credentials.json version before lent shell variables, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/library_store.rs"
+const = "PRE_ALL_NODES_LIBRARY_VERSION"
+reason = "The serve library.json version before entries for every node, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-link/src/trust.rs"

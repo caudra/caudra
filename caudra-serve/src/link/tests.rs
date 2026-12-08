@@ -2459,7 +2459,7 @@ fn link_hub_until(state: &Path, stop: CancellationToken) -> LinkHub {
     )
     .unwrap();
     let auth = Arc::new(Auth::new(Secret::generate().unwrap(), devices));
-    LinkHub::open(state, auth, stop).unwrap()
+    LinkHub::open(state, auth, stop, test_library_roots(state)).unwrap()
 }
 
 /// A link the server's stop ends is saved as seen only once the stopped

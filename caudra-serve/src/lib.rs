@@ -717,16 +717,21 @@ impl Server {
             .iter()
             .filter_map(|interface| Url::parse(&format!("{HTTP_SCHEME}{}", interface.address)).ok())
             .collect();
-        let links = LinkHub::open(state_dir.persistent_path(), Arc::clone(&auth), stop.clone())
-            .and_then(|hub| {
-                hub.set_addresses(&link_addresses)?;
-                install_hub_side(Arc::clone(hub.lent_env()));
-                Ok(Arc::new(hub))
-            })
-            .inspect_err(|unavailable| {
-                tracing::warn!(reason = %unavailable, "the server starts without linking");
-                print_warning(format_args!("{WARNING}{unavailable}"));
-            });
+        let links = LinkHub::open(
+            state_dir.persistent_path(),
+            Arc::clone(&auth),
+            stop.clone(),
+            library.clone(),
+        )
+        .and_then(|hub| {
+            hub.set_addresses(&link_addresses)?;
+            install_hub_side(Arc::clone(hub.lent_env()));
+            Ok(Arc::new(hub))
+        })
+        .inspect_err(|unavailable| {
+            tracing::warn!(reason = %unavailable, "the server starts without linking");
+            print_warning(format_args!("{WARNING}{unavailable}"));
+        });
         if let (Ok(links), Some(messaging)) = (&links, &access.messaging) {
             links.route_mail(&messaging.config);
             if let Some(host) = &messaging.host {

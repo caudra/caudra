@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_agent::command::hub_commands;
+use caudra_agent::library::{LibraryRoots, notify_library_changed};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::tools::native::skill::{SKILL_FILE, SkillScope, SkillTool};
 use caudra_config::LinkService;
@@ -29,7 +30,7 @@ use super::headless::{parts, run, state_dir};
 use super::hub_assignments::{
     ASSIGNED, REFUSED, assignments, body, change, change_now, holding, nodes, outcome, outcomes,
 };
-use super::hub_credentials::{etag, managed, tell_management};
+use super::hub_credentials::{etag, manage, managed, tell_management};
 use super::relay::{Process, ended, refusal};
 use super::{HUB_LABEL, KIND_FIELD, Linked, Rig, TestNode, WAIT, eventually, link_hub, now_ms};
 use crate::link::LinkHub;
@@ -40,6 +41,7 @@ use crate::link::hub_library::{SKILL_COMMAND_CLASH_KIND, UNKNOWN_ENTRY_KIND};
 use crate::link::library_sync::{
     LIBRARY_SYNC_VERSION, LibraryFrame, MAX_LIBRARY_FRAME, Wanted, read_frame, write_frame,
 };
+use crate::manage::library::store::{Kind, OwnId};
 use crate::manage::library::{LIBRARY_PATH, test_library_roots};
 use crate::node::SELF_NODE;
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
@@ -85,6 +87,15 @@ const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
 const NEVER_ANSWERED: &str = "the hub never answered";
 const NEVER_STOPPED: &str = "the node never stopped";
 const NEVER_SET: &str = "the node's pins stayed busy";
+const ASSIGNED_VIA: &str = "assigned";
+const ALL_NODES_VIA: &str = "all_nodes";
+const OWN_SOURCE: &str = "own";
+const LIBRARY_SOURCE: &str = "library";
+const WITHHELD: &str = "withheld";
+const ALL_NODES_FIELD: &str = "all_nodes";
+const ALL_NODES_SEGMENT: &str = "/all-nodes";
+const NAME_CLASH: &str = "name_clash";
+const OWN_ENTRY: &str = "own_entry";
 
 fn files(path: &str, text: &str) -> Value {
     json!([{ "path": path, "content": text }])
@@ -94,16 +105,23 @@ fn single(name: &str, text: &str) -> Value {
     files(&format!("{name}{MD}"), text)
 }
 
-fn post_entry(rig: &Rig, kind: &str, name: &str, sent: Value, header: Option<&str>) -> Reply {
+fn post_body(rig: &Rig, sent: &Value, header: Option<&str>) -> Reply {
     rig.hub.send(Method::POST, ENTRIES_PATH, |request| {
-        let request = request
-            .bearer_auth(&rig.token)
-            .json(&json!({ "kind": kind, "name": name, "files": sent }));
+        let request = request.bearer_auth(&rig.token).json(sent);
         match header {
             Some(header) => request.header(IF_NONE_MATCH, header),
             None => request,
         }
     })
+}
+
+/// Posts an entry that goes to no node until it is given one.
+fn post_entry(rig: &Rig, kind: &str, name: &str, sent: Value, header: Option<&str>) -> Reply {
+    post_body(
+        rig,
+        &json!({ "kind": kind, "name": name, "files": sent, "all_nodes": false }),
+        header,
+    )
 }
 
 /// Adds an entry and answers its id and revision.
@@ -355,6 +373,7 @@ fn a_nodes_own_entry_is_imported() {
     let renamed = import(Some(RENAMED));
 
     assert_eq!(imported.status, StatusCode::CREATED, "{}", imported.body);
+    assert_eq!(body(&imported)[ALL_NODES_FIELD], true);
     let id = body(&imported)["id"].as_str().unwrap().to_owned();
     let read = linked.rig.send(Method::GET, &entry_path(&id), None);
     assert_eq!(body(&read)["files"][0]["content"], NODE_SKILL_TEXT);
@@ -451,7 +470,7 @@ fn the_hub_holds_what_it_gives_itself() {
         .clone();
     assert_eq!(
         held["holders"],
-        json!([{ "holder": SELF_NODE, "status": CURRENT }])
+        json!([{ "holder": SELF_NODE, "status": CURRENT, "via": ASSIGNED_VIA }])
     );
 
     let edited = replace(
@@ -495,15 +514,9 @@ fn a_holder_with_an_own_entry_of_the_name_is_warned_of() {
         (IF_NONE_MATCH, ANY_REVISION),
         Some(json!({ "files": files(SKILL_FILE, NODE_SKILL_TEXT) })),
     );
-    let hub_own = test_library_roots(rig.hub.state_dir.persistent_path())
-        .config
-        .unwrap()
-        .join(SKILLS_SEGMENT)
-        .join(SKILL_NAME);
-    fs::create_dir_all(&hub_own).unwrap();
-    fs::write(hub_own.join(SKILL_FILE), SKILL_TEXT).unwrap();
     let (skill, _) = create(rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
     let (other, _) = create(rig, SKILL, OTHER_SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    write_own(rig, Kind::Skill, SKILL_NAME, SKILL_TEXT);
 
     let given = change_now(
         rig,
@@ -618,7 +631,7 @@ fn listed(rig: &Rig, id: &str) -> Value {
         .unwrap()
         .iter()
         .find(|entry| entry["id"] == id)
-        .unwrap()
+        .unwrap_or_else(|| panic!("{id} is not listed in {}", listed.body))
         .clone()
 }
 
@@ -682,7 +695,7 @@ fn a_managed_node_holds_what_it_is_given_and_each_change() {
     );
     assert_eq!(
         holders(rig, &skill),
-        json!([{ "holder": id, "status": CURRENT }])
+        json!([{ "holder": id, "status": CURRENT, "via": ASSIGNED_VIA }])
     );
     assert_eq!(
         sent(rig),
@@ -736,7 +749,7 @@ fn an_offline_node_keeps_its_copies_and_catches_up_once_back() {
 
     assert_eq!(
         holders(&rig, &skill),
-        json!([{ "holder": id, "status": CURRENT }])
+        json!([{ "holder": id, "status": CURRENT, "via": ASSIGNED_VIA }])
     );
     let edited = replace(
         &rig,
@@ -747,7 +760,7 @@ fn an_offline_node_keeps_its_copies_and_catches_up_once_back() {
     assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
     assert_eq!(
         holders(&rig, &skill),
-        json!([{ "holder": id, "status": OFFLINE }])
+        json!([{ "holder": id, "status": OFFLINE, "via": ASSIGNED_VIA }])
     );
     assert_eq!(
         fs::read_to_string(node_skill(node.root())).unwrap(),
@@ -991,4 +1004,367 @@ async fn a_library_frame_out_of_turn_or_too_large_closes_the_channel(greet: bool
     channel.write_all(&said).await.unwrap();
 
     assert_eq!(ended(&mut channel).await, Some(CloseCode::ProtocolError));
+}
+
+fn own_roots(rig: &Rig) -> LibraryRoots {
+    test_library_roots(rig.hub.state_dir.persistent_path())
+}
+
+/// The file of the hub's own entry `name` of `kind`, in the directory its
+/// sessions read.
+fn own_file(rig: &Rig, kind: Kind, name: &str) -> PathBuf {
+    let roots = own_roots(rig);
+    let single = format!("{name}{MD}");
+    match kind {
+        Kind::Skill => roots.skill_dirs()[0].join(name).join(SKILL_FILE),
+        Kind::Profile => roots.profile_dir().unwrap().join(single),
+        Kind::Command => roots.command_dirs()[0].join(single),
+    }
+}
+
+/// Writes the hub's own entry `name` of `kind` as `text`, as an editor
+/// would, and answers its id.
+fn write_own(rig: &Rig, kind: Kind, name: &str, text: &str) -> String {
+    let file = own_file(rig, kind, name);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, text).unwrap();
+    own_id(kind, name)
+}
+
+/// The library's revision, as `If-Match` names it.
+fn library_etag(rig: &Rig) -> String {
+    rig.send(Method::GET, LIBRARY_PATH_ON_HUB, None).headers[ETAG]
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn switch_all_nodes(rig: &Rig, id: &str, revision: &str, on: bool) -> Reply {
+    at(
+        rig,
+        Method::PUT,
+        &format!("{}{ALL_NODES_SEGMENT}", entry_path(id)),
+        (IF_MATCH, revision),
+        Some(json!({ "on": on })),
+    )
+}
+
+/// Switches entry `id` to every node or off at the library's revision now.
+fn all_nodes(rig: &Rig, id: &str, on: bool) -> Reply {
+    let reply = switch_all_nodes(rig, id, &library_etag(rig), on);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    reply
+}
+
+/// Each holder of entry `id` with why it holds it.
+fn holders_via(rig: &Rig, id: &str) -> Vec<(String, String)> {
+    let mut holders: Vec<(String, String)> = holders(rig, id)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|holder| {
+            (
+                holder["holder"].as_str().unwrap().to_owned(),
+                holder["via"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    holders.sort();
+    holders
+}
+
+/// Entry `id`'s revision now, as `If-Match` names it.
+fn etag_of(rig: &Rig, id: &str) -> String {
+    format!("\"{}\"", revision_of(rig, id))
+}
+
+fn entry_etag(reply: &Reply) -> String {
+    reply.headers[ETAG].to_str().unwrap().to_owned()
+}
+
+/// The hub's own skills, profiles and commands join the library by id,
+/// go to no node until given, and read, change and delete through it as
+/// their files.
+#[test]
+fn the_hubs_own_entries_are_listed_and_changed_as_their_files() {
+    let rig = Rig::start();
+    let skill = write_own(&rig, Kind::Skill, SKILL_NAME, SKILL_TEXT);
+    let profile = write_own(&rig, Kind::Profile, PROFILE_NAME, PROFILE_TEXT);
+    let command = write_own(&rig, Kind::Command, COMMAND_NAME, COMMAND_TEXT);
+
+    let listed_skill = listed(&rig, &skill);
+    assert_eq!(listed_skill["source"], OWN_SOURCE);
+    assert_eq!(listed_skill[ALL_NODES_FIELD], false);
+    assert_eq!(listed_skill["description"], DESCRIPTION);
+    assert_eq!(listed_skill["holders"], json!([]));
+    assert!(listed_skill.get("problem").is_none(), "{listed_skill}");
+    assert_eq!(listed(&rig, &profile)["kind"], PROFILE);
+    assert_eq!(listed(&rig, &command)["kind"], COMMAND);
+
+    let read = rig.send(Method::GET, &entry_path(&skill), None);
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(body(&read)["files"][0]["content"], SKILL_TEXT);
+    let revision = entry_etag(&read);
+    let stale = replace(
+        &rig,
+        &skill,
+        STALE_REVISION,
+        json!({ "files": files(SKILL_FILE, EDITED_SKILL_TEXT) }),
+    );
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.body
+    );
+    let edited = replace(
+        &rig,
+        &skill,
+        &revision,
+        json!({ "files": files(SKILL_FILE, EDITED_SKILL_TEXT) }),
+    );
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+    assert_eq!(
+        fs::read_to_string(own_file(&rig, Kind::Skill, SKILL_NAME)).unwrap(),
+        EDITED_SKILL_TEXT
+    );
+    assert_ne!(entry_etag(&edited), revision);
+
+    let deleted = delete(&rig, &command, &etag_of(&rig, &command));
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert!(!own_file(&rig, Kind::Command, COMMAND_NAME).exists());
+    assert_eq!(
+        rig.send(Method::GET, &entry_path(&command), None).status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A node given one of the hub's own entries takes each change of its file,
+/// however it was made, and gives it up once the file is gone, which also
+/// takes it off the node's assignments.
+#[test]
+fn an_own_entry_follows_its_file_to_the_nodes_that_hold_it() {
+    let linked = syncing();
+    let (rig, node, id) = (&linked.rig, linked.node.root(), linked.id.as_str());
+    let skill = write_own(rig, Kind::Skill, SKILL_NAME, SKILL_TEXT);
+    let given = give(rig, library_entry(SKILL, &skill), id);
+    assert_eq!(outcomes(&given), [outcome(id, ASSIGNED, None)]);
+    until_held(rig, id, &[(&skill, &revision_of(rig, &skill))]);
+    assert_eq!(fs::read_to_string(node_skill(node)).unwrap(), SKILL_TEXT);
+
+    fs::write(own_file(rig, Kind::Skill, SKILL_NAME), EDITED_SKILL_TEXT).unwrap();
+    notify_library_changed();
+
+    until_held(rig, id, &[(&skill, &revision_of(rig, &skill))]);
+    assert_eq!(
+        fs::read_to_string(node_skill(node)).unwrap(),
+        EDITED_SKILL_TEXT
+    );
+
+    fs::remove_dir_all(own_file(rig, Kind::Skill, SKILL_NAME).parent().unwrap()).unwrap();
+    notify_library_changed();
+
+    until_held(rig, id, &[]);
+    assert!(!node_skill(node).exists());
+    assert_eq!(holding(&assignments(rig), id)["library"], json!([]));
+}
+
+/// A rename through the library moves the file, and the nodes given the
+/// entry and its All managed nodes switch go with it to the new id.
+#[test]
+fn renaming_an_own_entry_moves_who_holds_it() {
+    let linked = syncing();
+    let (rig, id) = (&linked.rig, linked.id.as_str());
+    let skill = write_own(rig, Kind::Skill, SKILL_NAME, SKILL_TEXT);
+    give(rig, library_entry(SKILL, &skill), id);
+    all_nodes(rig, &skill, true);
+
+    let renamed = replace(
+        rig,
+        &skill,
+        &etag_of(rig, &skill),
+        json!({ "files": files(SKILL_FILE, SKILL_TEXT), "rename": RENAMED }),
+    );
+
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    let moved = body(&renamed)["id"].as_str().unwrap().to_owned();
+    assert_eq!(moved, own_id(Kind::Skill, RENAMED));
+    assert_eq!(body(&renamed)[ALL_NODES_FIELD], true);
+    assert!(!own_file(rig, Kind::Skill, SKILL_NAME).exists());
+    assert!(own_file(rig, Kind::Skill, RENAMED).exists());
+    assert_eq!(holding(&assignments(rig), id)["library"], json!([moved]));
+    until_held(rig, id, &[(&moved, &revision_of(rig, &moved))]);
+    assert!(own_skill_file(&hub_managed_dir(linked.node.root()), RENAMED).exists());
+}
+
+fn own_id(kind: Kind, name: &str) -> String {
+    OwnId {
+        kind,
+        name: name.to_owned(),
+    }
+    .to_string()
+}
+
+fn problem(rig: &Rig, id: &str) -> (String, String) {
+    let problem = listed(rig, id)["problem"].clone();
+    (
+        problem[KIND_FIELD].as_str().unwrap().to_owned(),
+        problem["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// An own entry whose name a kept entry of its kind holds, or a skill and
+/// a command of the hub's own that share one, is listed with the clash and
+/// given to no holder, while the kept entry keeps sending. No entry is
+/// added, or renamed, onto a name another holds.
+#[test]
+fn own_entries_that_clash_are_listed_and_never_given() {
+    let linked = managed(TestNode::local(Arc::default()));
+    let (rig, node) = (&linked.rig, linked.id.as_str());
+    let (kept, _) = create(rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    let clashing = write_own(rig, Kind::Skill, SKILL_NAME, SKILL_TEXT);
+    let own_skill = write_own(rig, Kind::Skill, OTHER_SKILL_NAME, SKILL_TEXT);
+    let own_command = write_own(rig, Kind::Command, OTHER_SKILL_NAME, COMMAND_TEXT);
+
+    assert_eq!(
+        problem(rig, &clashing),
+        (NAME_CLASH.to_owned(), kept.clone())
+    );
+    assert_eq!(
+        problem(rig, &own_skill),
+        (SKILL_COMMAND_CLASH_KIND.to_owned(), own_command.clone())
+    );
+    assert_eq!(
+        problem(rig, &own_command),
+        (SKILL_COMMAND_CLASH_KIND.to_owned(), own_skill.clone())
+    );
+    assert!(listed(rig, &kept).get("problem").is_none());
+
+    let given = give(rig, library_entry(SKILL, &clashing), node);
+    assert_eq!(outcomes(&given), [outcome(node, REFUSED, Some(NAME_CLASH))]);
+    let switched = switch_all_nodes(rig, &own_skill, &library_etag(rig), true);
+    assert_eq!(switched.status, StatusCode::CONFLICT, "{}", switched.body);
+    assert_eq!(kind_of(&switched), SKILL_COMMAND_CLASH_KIND);
+
+    let onto_own = post_entry(
+        rig,
+        COMMAND,
+        OTHER_SKILL_NAME,
+        single(OTHER_SKILL_NAME, COMMAND_TEXT),
+        Some(ANY_REVISION),
+    );
+    assert_eq!(onto_own.status, StatusCode::CONFLICT, "{}", onto_own.body);
+    assert_eq!(kind_of(&onto_own), NAME_CONFLICT_KIND);
+    assert_eq!(body(&onto_own)["id"], own_command);
+    let own_onto_kept = replace(
+        rig,
+        &own_skill,
+        &etag_of(rig, &own_skill),
+        json!({ "files": files(SKILL_FILE, SKILL_TEXT), "rename": SKILL_NAME }),
+    );
+    assert_eq!(
+        own_onto_kept.status,
+        StatusCode::CONFLICT,
+        "{}",
+        own_onto_kept.body
+    );
+    assert_eq!(kind_of(&own_onto_kept), NAME_CONFLICT_KIND);
+    assert_eq!(body(&own_onto_kept)["id"], kept);
+}
+
+/// The hub uses its own entries already, so it never holds one as a hub
+/// entry.
+#[test]
+fn the_hub_never_holds_its_own_entry() {
+    let rig = Rig::start();
+    let skill = write_own(&rig, Kind::Skill, SKILL_NAME, SKILL_TEXT);
+
+    let given = give_self(&rig, library_entry(SKILL, &skill));
+
+    assert_eq!(
+        outcomes(&given),
+        [outcome(SELF_NODE, REFUSED, Some(OWN_ENTRY))]
+    );
+}
+
+/// An entry added to the library goes to every node the hub manages, one
+/// managed later too, never to a node it does not manage. Switched off, it
+/// stays only with the nodes given it.
+#[test]
+fn an_entry_for_all_nodes_reaches_every_managed_node() {
+    let linked = syncing();
+    let (rig, first) = (&linked.rig, linked.id.as_str());
+    let later = TestNode::local(Arc::default()).with_store();
+    let later_open = later.pair(&rig.invite()).unwrap();
+    let second = later.id();
+    rig.until_online(&second, true);
+    let created = post_body(
+        rig,
+        &json!({ "kind": SKILL, "name": SKILL_NAME, "files": files(SKILL_FILE, SKILL_TEXT) }),
+        Some(ANY_REVISION),
+    );
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(body(&created)[ALL_NODES_FIELD], true);
+    assert_eq!(body(&created)["source"], LIBRARY_SOURCE);
+    let skill = body(&created)["id"].as_str().unwrap().to_owned();
+    let revision = revision_of(rig, &skill);
+
+    until_held(rig, first, &[(&skill, &revision)]);
+    until_settled(&later, |settled| settled > 0);
+    assert!(!node_skill(later.root()).exists());
+    assert_eq!(
+        holders_via(rig, &skill),
+        [(first.to_owned(), ALL_NODES_VIA.to_owned())]
+    );
+
+    manage(rig, &later, &later_open);
+    until_held(rig, &second, &[(&skill, &revision)]);
+    assert!(node_skill(later.root()).exists());
+    give(rig, library_entry(SKILL, &skill), first);
+    let mut expected = vec![
+        (first.to_owned(), ASSIGNED_VIA.to_owned()),
+        (second.clone(), ALL_NODES_VIA.to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(holders_via(rig, &skill), expected);
+
+    let stale = switch_all_nodes(rig, &skill, STALE_REVISION, false);
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.body
+    );
+    let off = all_nodes(rig, &skill, false);
+    assert_eq!(body(&off)[ALL_NODES_FIELD], false);
+    until_held(rig, &second, &[]);
+    assert!(!node_skill(later.root()).exists());
+    assert_eq!(
+        holders_via(rig, &skill),
+        [(first.to_owned(), ASSIGNED_VIA.to_owned())]
+    );
+    assert!(node_skill(linked.node.root()).exists());
+}
+
+/// Taken off a node while it goes to every node, an entry stays with the
+/// node through the switch, and an entry with a problem is withheld from
+/// every holder.
+#[test]
+fn a_node_taken_off_an_entry_for_all_nodes_still_holds_it() {
+    let linked = managed(TestNode::local(Arc::default()));
+    let (rig, node) = (&linked.rig, linked.id.as_str());
+    let (skill, _) = create(rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    give(rig, library_entry(SKILL, &skill), node);
+    all_nodes(rig, &skill, true);
+
+    take(rig, library_entry(SKILL, &skill), node);
+
+    assert_eq!(
+        holders_via(rig, &skill),
+        [(node.to_owned(), ALL_NODES_VIA.to_owned())]
+    );
+    let own = write_own(rig, Kind::Skill, OTHER_SKILL_NAME, SKILL_TEXT);
+    give(rig, library_entry(SKILL, &own), node);
+    write_own(rig, Kind::Command, OTHER_SKILL_NAME, COMMAND_TEXT);
+    assert_eq!(holders(rig, &own)[0]["status"], WITHHELD);
 }
