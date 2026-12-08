@@ -35,7 +35,7 @@ pub(crate) mod snippets;
 pub const DESCRIPTION: &str =
     "Load a skill that provides instructions and workflows for specific tasks.";
 
-pub(crate) const SKILL_FILE: &str = "SKILL.md";
+pub const SKILL_FILE: &str = "SKILL.md";
 const NOT_FOUND: &str = "skill not found: ";
 const NO_SKILLS: &str = "No skills available.";
 pub(crate) const SKILLS_SUBDIR: &str = "skills";
@@ -44,6 +44,9 @@ const ADDRESS_SEPARATORS: [char; 2] = ['/', '?'];
 pub(crate) const PAGE_PREFIX: char = ADDRESS_SEPARATORS[0];
 const NAME_FIELD: &str = "name";
 const DESCRIPTION_FIELD: &str = "description";
+/// Starts the name of a directory no scan reads, such as one a writer stages
+/// a skill in before swapping it into place.
+const HIDDEN_PREFIX: char = '.';
 
 /// Tier lists, highest priority first. The first directory that exists is the
 /// only one read, so a Caudra directory shuts out the compatibility ones.
@@ -190,6 +193,17 @@ pub fn remove_builtin_skill(name: &str) {
 
 fn installed_builtins() -> Arc<Vec<Arc<BuiltinSkill>>> {
     BUILTINS.load_full()
+}
+
+/// The names of the builtin skills this process offers now, its skill packs
+/// among them, sorted.
+pub fn builtin_skill_names() -> Vec<String> {
+    let mut names: Vec<String> = installed_builtins()
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Where a skill or a search directory came from, so a report can say why one
@@ -554,7 +568,12 @@ fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, Skill>) {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if !entry.file_type().is_ok_and(|t| t.is_dir())
+            || entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(HIDDEN_PREFIX)
+        {
             continue;
         }
         let path = entry.path().join(SKILL_FILE);
@@ -638,7 +657,7 @@ pub fn host_skill(source: SkillSource) -> BuiltinSkill {
 /// Only the scalar `key: value` pairs are read: `name` and `description` are
 /// all a skill header is allowed to carry, and a full YAML parse would accept
 /// shapes the rest of the code cannot use.
-pub(crate) fn parse_frontmatter(content: &str) -> (BTreeMap<String, String>, String) {
+pub fn parse_frontmatter(content: &str) -> (BTreeMap<String, String>, String) {
     let Some(rest) = content.trim_start().strip_prefix("---\n") else {
         return (BTreeMap::new(), content.trim().to_owned());
     };
@@ -709,15 +728,7 @@ pub(crate) fn project_skill_dir(root: &Path) -> PathBuf {
 /// skills carry the `hub:` prefix, so it never shuts out or is shut out.
 fn global_skill_dirs(roots: &LibraryRoots) -> Vec<SkillDirCandidate> {
     let mut dirs = Vec::new();
-    let global = caudra_storage::paths::user_config_dir(roots.config.as_deref(), SKILLS_SUBDIR)
-        .into_iter()
-        .chain(
-            roots
-                .home
-                .iter()
-                .flat_map(|home| GLOBAL_SKILL_DIRS.iter().map(|rel| home.join(rel))),
-        );
-    resolve_group(global, SkillScope::User, &mut dirs);
+    resolve_group(roots.skill_dirs(), SkillScope::User, &mut dirs);
     if let Some(hub) = &roots.hub {
         let path = hub.join(hub_managed::SKILLS_DIR);
         let state = match path.is_dir() {
@@ -1277,6 +1288,23 @@ mod tests {
         );
         assert_eq!(found[name].scope, scope);
         assert_eq!(out.body, body);
+    }
+
+    #[test]
+    fn a_skill_staged_in_a_hidden_directory_is_not_listed() {
+        let (config, hub) = own_and_hub_skill();
+        write_skill(
+            &config.path().join(SKILLS_SUBDIR),
+            ".staging-0",
+            &format!("---\nname: staged\n---\n{OWN_BODY}\n"),
+        );
+
+        let found = discover(&global_skill_dirs(&config_and_hub(&config, &hub)), &[]);
+
+        assert_eq!(
+            found.keys().map(String::as_str).collect::<Vec<_>>(),
+            [HUB_SKILL, SHARED_SKILL]
+        );
     }
 
     #[test_case(true, Selected ; "an_existing_hub_directory_is_read")]

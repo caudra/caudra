@@ -14,6 +14,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use caudra_agent::library::LibraryRoots;
 use caudra_config::LinkService;
 #[cfg(test)]
 use caudra_link::LinkError;
@@ -435,6 +436,9 @@ pub(crate) struct NodeState {
     /// What the hub lends its nodes, told each time its own global
     /// `mcp.toml` changes here. `None` on a node that lends nothing.
     pub hub_lending: Option<Arc<HubCredentialsStore>>,
+    /// Where `manage/library` reads and writes the node's skills, profiles
+    /// and commands, and the copies its hub assigned it.
+    pub library: LibraryRoots,
 }
 
 impl NodeState {

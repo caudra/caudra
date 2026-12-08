@@ -7,7 +7,7 @@ use caudra_skillpack::{Library, Skill};
 
 use crate::command::{ARGUMENTS_PLACEHOLDER, CommandScope, CommandSource, CustomCommand};
 use crate::tools::native::skill::{
-    BuiltinSkill, SkillServe, install_builtin_skill, remove_builtin_skill,
+    BuiltinSkill, SkillServe, builtin_skill_names, install_builtin_skill, remove_builtin_skill,
 };
 
 const PACK_SEPARATOR: char = '/';
@@ -108,6 +108,19 @@ pub fn install_all(packs: &SkillPacks) {
     install(&MATTPOCOCK, packs.mattpocock);
     install(&EMIL, packs.emil);
     install(&KNOWLEDGE_WORK, packs.knowledge_work);
+}
+
+/// The packs whose skill this process offers now, as [`install_all`] last
+/// turned them on.
+pub fn installed_packs() -> SkillPacks {
+    let installed = builtin_skill_names();
+    let on = |pack: &Pack| installed.iter().any(|name| name == (pack.library)().name());
+    SkillPacks {
+        pstack: on(&crate::pstack::PSTACK),
+        mattpocock: on(&MATTPOCOCK),
+        emil: on(&EMIL),
+        knowledge_work: on(&KNOWLEDGE_WORK),
+    }
 }
 
 /// The `/<pack>:` commands of every pack that is on.

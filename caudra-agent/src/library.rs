@@ -18,14 +18,15 @@ use notify::Error as WatchError;
 use tracing::info;
 
 use crate::AgentConfig;
-use crate::command::{CustomCommand, discover_commands_in};
+use crate::command::{CustomCommand, discover_commands_in, global_command_dirs};
 use crate::config_watch::{ConfigSource, ConfigWatcher, LIBRARY_SOURCES, WatchRoots};
 use crate::headless::{Live, SessionShares};
 use crate::mcp::McpHandle;
-use crate::prompt::profile::PromptProfileCatalog;
+use crate::prompt::profile::{PROFILE_DIR, PromptProfileCatalog};
 use crate::session::control::SessionSettings;
 use crate::tools::ToolRegistry;
 use crate::tools::native::skill;
+use crate::{pstack, skill_pack};
 
 type Listener = Arc<dyn Fn(&BTreeSet<ConfigSource>) + Send + Sync>;
 
@@ -53,12 +54,63 @@ impl LibraryRoots {
         }
     }
 
+    /// The user's skill tier group, the Caudra directory first: the first
+    /// that exists is the only one read.
+    pub fn skill_dirs(&self) -> Vec<PathBuf> {
+        paths::user_config_dir(self.config.as_deref(), skill::SKILLS_SUBDIR)
+            .into_iter()
+            .chain(self.home.iter().flat_map(|home| {
+                skill::GLOBAL_SKILL_DIRS
+                    .iter()
+                    .map(|relative| home.join(relative))
+            }))
+            .collect()
+    }
+
+    /// The user's command tier group, the Caudra directory first.
+    pub fn command_dirs(&self) -> Vec<PathBuf> {
+        global_command_dirs(self.config.as_deref(), self.home.as_deref())
+    }
+
+    /// Where the user's own system prompt profiles live.
+    pub fn profile_dir(&self) -> Option<PathBuf> {
+        paths::user_config_dir(self.config.as_deref(), PROFILE_DIR)
+    }
+
     fn watch_roots(&self) -> WatchRoots {
         WatchRoots {
             global: self.config.clone(),
             home: self.home.clone(),
             project: Vec::new(),
             hub_managed: self.hub.clone(),
+        }
+    }
+}
+
+/// What Caudra ships rather than reads from the user's directories, by name,
+/// as this process offers it now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuiltinNames {
+    /// The builtin skills, the skill packs that are on among them.
+    pub skills: Vec<String>,
+    pub profiles: Vec<String>,
+    /// The `/<pack>:<skill>` commands of the packs that are on.
+    pub commands: Vec<String>,
+}
+
+impl BuiltinNames {
+    pub fn offered() -> Self {
+        let packs = skill_pack::installed_packs();
+        Self {
+            skills: skill::builtin_skill_names(),
+            profiles: pstack::profiles(packs.pstack)
+                .iter()
+                .map(|profile| profile.name().to_owned())
+                .collect(),
+            commands: skill_pack::all_commands(&packs)
+                .iter()
+                .map(CustomCommand::display_name)
+                .collect(),
         }
     }
 }

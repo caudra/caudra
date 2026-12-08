@@ -24,7 +24,7 @@ pub const BUILTIN_PROFILE_NAME: &str = "builtin";
 pub const PROFILE_DIR: &str = "system-prompts";
 /// A profile is the file `{name}.{PROFILE_EXTENSION}` in [`PROFILE_DIR`].
 pub const PROFILE_EXTENSION: &str = "md";
-const MAX_PROFILE_BYTES: usize = 64 * 1024;
+pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
 const MAX_PROFILE_NAME_BYTES: usize = 64;
 const MAX_TASK_SUMMARY_ENTRIES: usize = 20;
 const MAX_TASK_SUMMARY_DESCRIPTION_BYTES: usize = 160;
@@ -529,7 +529,7 @@ fn available_suffix(available: &str) -> String {
 }
 
 #[derive(Debug, Error)]
-enum PromptProfileError {
+pub enum PromptProfileError {
     #[error("invalid profile name")]
     InvalidName,
     #[error("the profile name 'builtin' is reserved")]
@@ -560,7 +560,9 @@ enum PromptProfileError {
     DefaultMixedWithComponents,
 }
 
-fn validate_profile_name(name: &str) -> Result<(), PromptProfileError> {
+/// The rule a user profile's file stem follows: 1 to 64 ASCII letters,
+/// digits, `-` or `_`, and never `builtin`.
+pub fn validate_profile_name(name: &str) -> Result<(), PromptProfileError> {
     if name == BUILTIN_PROFILE_NAME {
         return Err(PromptProfileError::ReservedName);
     }
@@ -628,6 +630,25 @@ fn load_profile(
     fs::File::open(path)?
         .take((MAX_PROFILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
+    profile_from_bytes(path, name, bytes)
+}
+
+/// The profile `bytes` hold, loaded as the user's own profile `stem` at
+/// `path` would load, so a writer refuses what the catalog would.
+pub fn parse_profile(
+    path: &Path,
+    stem: &str,
+    bytes: Vec<u8>,
+) -> Result<SystemPromptProfile, PromptProfileError> {
+    validate_profile_name(stem)?;
+    profile_from_bytes(path, Arc::from(stem), bytes)
+}
+
+fn profile_from_bytes(
+    path: &Path,
+    name: Arc<str>,
+    bytes: Vec<u8>,
+) -> Result<SystemPromptProfile, PromptProfileError> {
     if bytes.len() > MAX_PROFILE_BYTES {
         return Err(PromptProfileError::TooLarge);
     }

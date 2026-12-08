@@ -155,6 +155,25 @@ pub fn hub_commands(hub: &Path) -> Vec<CustomCommand> {
     result
 }
 
+/// The user's command tier group, the Caudra directory first.
+pub(crate) fn global_command_dirs(config: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    caudra_storage::paths::user_config_dir(config, COMMANDS_SUBDIR)
+        .into_iter()
+        .chain(home.iter().flat_map(|home| {
+            GLOBAL_THIRD_PARTY_COMMAND_DIRS
+                .iter()
+                .map(|rel| home.join(rel))
+        }))
+        .collect()
+}
+
+/// The description of the command `content` holds, `None` when it has no
+/// body, which the loader skips.
+pub fn command_description(content: &str) -> Option<String> {
+    let (frontmatter, body) = parse_frontmatter(content);
+    (!body.is_empty()).then(|| frontmatter.description.unwrap_or_default())
+}
+
 /// One tier group: the first directory that exists is the only one read.
 fn first_existing(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|dir| dir.is_dir())
@@ -168,14 +187,7 @@ fn discover_commands_inner(
     let mut commands: HashMap<String, CustomCommand> = HashMap::new();
     let mut scanned: Vec<PathBuf> = Vec::new();
 
-    let global = caudra_storage::paths::user_config_dir(xdg_config, COMMANDS_SUBDIR)
-        .into_iter()
-        .chain(home.iter().flat_map(|home| {
-            GLOBAL_THIRD_PARTY_COMMAND_DIRS
-                .iter()
-                .map(|rel| home.join(rel))
-        }));
-    if let Some(dir) = first_existing(global) {
+    if let Some(dir) = first_existing(global_command_dirs(xdg_config, home)) {
         scan_command_dir(&dir, CommandScope::User, &mut commands);
         scanned.push(dir);
     }

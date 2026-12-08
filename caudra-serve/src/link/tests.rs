@@ -87,6 +87,7 @@ use crate::events::{
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
 use crate::manage::credentials::{self, Credentials};
+use crate::manage::library::test_library_roots;
 use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
@@ -510,6 +511,7 @@ impl TestNode {
                 model_tests: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
+                library: test_library_roots(state_dir.persistent_path()),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -2641,6 +2643,7 @@ mod hub_credentials;
 mod hub_endpoints;
 mod hub_env;
 mod hub_mcp;
+mod library;
 mod limits;
 #[cfg(unix)]
 mod mail;

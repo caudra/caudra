@@ -368,7 +368,10 @@ async fn blocking(answer: impl FnOnce() -> Result<Response, Refusal> + Send + 's
 }
 
 /// `response`, naming in [`KEYS_HEADER`] the names a request named.
-fn with_keys<'a>(mut response: Response, names: impl IntoIterator<Item = &'a str>) -> Response {
+pub(super) fn with_keys<'a>(
+    mut response: Response,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Response {
     let names: Vec<&str> = names.into_iter().collect();
     if let Ok(keys) = HeaderValue::from_str(&names.join(KEYS_SEPARATOR)) {
         response.headers_mut().insert(KEYS_HEADER, keys);
