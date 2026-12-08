@@ -376,7 +376,7 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 71 to 60.
+/// Undoes schemas 74 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
     app_session_uses_downgrade!(),

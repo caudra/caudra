@@ -395,13 +395,15 @@ const RECORD_SESSION_USE: &str = "INSERT INTO app_session_uses (installation, se
 const TRIM_SESSION_USES: &str = "DELETE FROM app_session_uses WHERE installation = ?1 \
      AND session NOT IN (SELECT session FROM app_session_uses WHERE installation = ?1 \
      ORDER BY used_at DESC, session DESC LIMIT ?2)";
-/// SQLite takes the bare `kind` of a group from the row that holds its `max`.
-const SESSION_USERS: &str = "SELECT session, kind, max(used_at) AS last_used FROM ( \
+/// Each session's newest use, a publish before a checkout before a run at the same time.
+const SESSION_USERS: &str = "SELECT session, kind, used_at FROM ( \
+     SELECT session, kind, used_at, row_number() OVER (PARTITION BY session ORDER BY used_at DESC, \
+     CASE kind WHEN 'publish' THEN 0 WHEN 'checkout' THEN 1 ELSE 2 END) AS newest FROM ( \
      SELECT principal_id AS session, 'run' AS kind, max(started_at) AS used_at FROM app_runs \
      WHERE installation = ?1 AND principal = 'session' AND principal_id IS NOT NULL \
      GROUP BY principal_id \
-     UNION ALL SELECT session, kind, used_at FROM app_session_uses WHERE installation = ?1) \
-     GROUP BY session ORDER BY last_used DESC, session LIMIT ?2";
+     UNION ALL SELECT session, kind, used_at FROM app_session_uses WHERE installation = ?1)) \
+     WHERE newest = 1 ORDER BY used_at DESC, session LIMIT ?2";
 
 const UNBIND_ALL: &str = "DELETE FROM app_bindings WHERE installation = ?1";
 const BIND: &str = "INSERT INTO app_bindings (installation, role, service, connection, label, \
@@ -2143,6 +2145,8 @@ mod tests {
     const THIRD_SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1c1";
     const SESSION_USERS_ORDER: &str = "each session must list once by its newest call, checkout \
          or publish, newest first, and runs a trigger started must not count";
+    const SESSION_USERS_TIE: &str =
+        "a session's uses at the same time must name a publish, then a checkout, then a run";
     const SESSION_USES_CAPPED: &str =
         "an app must forget the sessions that used its source least recently past its cap";
     const UNDER_ITS_TRIGGER: &str =
@@ -3856,6 +3860,24 @@ mod tests {
         assert_eq!(
             database.app_session_users(app, 1).unwrap(),
             [user(THIRD_SESSION, SessionUse::Checkout, AT + 4)]
+        );
+    }
+
+    #[test_case(SourceUse::Publish, SessionUse::Publish ; "publish_wins_over_a_run")]
+    #[test_case(SourceUse::Checkout, SessionUse::Checkout ; "checkout_wins_over_a_run")]
+    fn session_users_name_a_source_use_over_a_run_at_the_same_time(
+        kind: SourceUse,
+        via: SessionUse,
+    ) {
+        let (_temp, database, app) = installed();
+        begin(&database, app);
+        session_run(&database, app, SESSION, AT);
+        source_use(&database, app, SESSION, kind, AT);
+
+        assert_eq!(
+            database.app_session_users(app, PAGE).unwrap(),
+            [user(SESSION, via, AT)],
+            "{SESSION_USERS_TIE}"
         );
     }
 
