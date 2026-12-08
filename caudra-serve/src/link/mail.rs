@@ -4,7 +4,6 @@
 //! to the hub that holds its mail, through which its [`PeerHost`] sends.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_agent::peers::PeerHost;
@@ -25,7 +24,7 @@ use futures_lite::io::{AsyncRead, AsyncWrite, split};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use tokio::runtime::Handle;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::dial::Hub;
@@ -36,10 +35,14 @@ use crate::access::{Action, Requester, Resource, Target, authorize};
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
 const MAX_MAIL_TASKS: usize = 256;
+/// Mail channels one link holds open at once. A node opens one for itself
+/// and one for each TUI it carries the mail of, which no machine runs this
+/// many of, while a link that opens channels without end holds no more.
+pub(super) const MAX_MAIL_CHANNELS_PER_LINK: usize = 16;
 const MAIL_OFF: &str = "agent messaging is off on this server";
 const MAIL_STORE_CLOSED: &str = "the server's mail store did not open";
 const MAIL_UNLINKED: &str = "the process is not linked";
-const MAIL_OPEN_ALREADY: &str = "the link has a mail channel already";
+const MAIL_CHANNELS_FULL: &str = "the link holds as many mail channels as it may";
 pub(super) const NO_WELCOME: &str = "The messaging hub did not welcome this machine";
 pub(crate) const MAIL_HUB_AMBIGUOUS: &str = "This machine links to several hubs, so messaging needs `mail_hub` under [link] to name the one that holds its mail";
 pub(crate) const MAIL_HUB_UNKNOWN: &str =
@@ -92,7 +95,8 @@ impl LinkHub {
 
     /// Serves a `mail` channel process `instance` of node `id` opened, unless
     /// the server routes no mail, the process does not list the service, or
-    /// its link has one already: `opened` says so.
+    /// its link holds [`MAX_MAIL_CHANNELS_PER_LINK`] already, one permit of
+    /// `slots` each.
     pub(super) async fn open_mail(
         self: Arc<Self>,
         id: String,
@@ -100,10 +104,10 @@ impl LinkHub {
         instance: Locator,
         responder: Responder,
         control: Control,
-        opened: Arc<AtomicBool>,
+        slots: Arc<Semaphore>,
     ) {
-        let router = match self.admit_mail(&id, kind, &instance, &opened) {
-            Ok(router) => router,
+        let (router, _slot) = match self.admit_mail(&id, kind, &instance, slots) {
+            Ok(admitted) => admitted,
             Err(reason) => {
                 tracing::debug!(node = %id, %reason, "refused a mail channel");
                 let _ = responder.refuse(CloseCode::PolicyDenied);
@@ -117,16 +121,16 @@ impl LinkHub {
         }
     }
 
-    /// The router for a mail channel `instance` of node `id` opens, while
-    /// the hub routes mail, grants the node `mail`, and the link opened none
-    /// before.
+    /// The router for a mail channel `instance` of node `id` opens, and the
+    /// slot it holds until it closes, while the hub routes mail, grants the
+    /// node `mail`, and the link has a slot left in `slots`.
     fn admit_mail(
         &self,
         id: &str,
         kind: NodeKind,
         instance: &Locator,
-        opened: &AtomicBool,
-    ) -> Result<HubRouter, String> {
+        slots: Arc<Semaphore>,
+    ) -> Result<(HubRouter, OwnedSemaphorePermit), String> {
         let router = match self.mail.get() {
             Some(Ok(router)) => router.clone(),
             Some(Err(_)) => return Err(MAIL_STORE_CLOSED.to_owned()),
@@ -152,10 +156,10 @@ impl LinkHub {
             authorize(requester, target, Resource::Mail, Action::Change)
                 .map_err(|refusal| refusal.to_string())?;
         }
-        if opened.swap(true, Ordering::SeqCst) {
-            return Err(MAIL_OPEN_ALREADY.to_owned());
-        }
-        Ok(router)
+        let slot = slots
+            .try_acquire_owned()
+            .map_err(|_| MAIL_CHANNELS_FULL.to_owned())?;
+        Ok((router, slot))
     }
 
     /// Node `id` as its mail names it: a process sharing the server's state

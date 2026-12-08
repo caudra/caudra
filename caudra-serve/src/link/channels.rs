@@ -23,7 +23,7 @@ use caudra_link::{
     PIPE_CAPACITY, PublicIdentity, Responder,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{NodeId, SessionId};
+use caudra_storage::id::{NodeId, SessionId, SessionRef};
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
@@ -37,6 +37,7 @@ use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use super::acp_scope;
 use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
 use super::hub_leases::{HubLeases, TERMS_CHECKED_EVERY};
@@ -305,6 +306,22 @@ async fn serve_channel(
     }
     let agent = kind == ChannelKind::Agent.as_str();
     let acp = agent || kind == ChannelKind::Acp.as_str();
+    let session = if kind == ChannelKind::Acp.as_str() && header.session.is_some() {
+        match acp_admitted(&header, Arc::clone(&served.sessions)).await {
+            Ok(session) => Some(session),
+            Err(code) => {
+                tracing::debug!(
+                    ?code,
+                    session = header.session,
+                    "refused an ACP channel for a session this process does not serve"
+                );
+                let _ = responder.refuse(code);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let paused = agent
         && policy.as_ref().is_some_and(|(policy, _)| {
             let snapshot = policy.subscribe().borrow().clone();
@@ -330,7 +347,7 @@ async fn serve_channel(
         .map(|(activity, hub)| activity.client(&hub));
     let serving = async {
         if acp {
-            serve_acp(channel, served.node.as_ref(), header, agent).await;
+            serve_acp(channel, served.node.as_ref(), header, session, agent).await;
         } else {
             let caller = HubCaller {
                 hub,
@@ -357,9 +374,16 @@ async fn serve_channel(
 }
 
 /// Bridges an ACP channel to the node's host through two pipes, as a
-/// browser socket is, until the host's side ends. An `agent` channel is the
-/// hub's agent host, which a host that opens no agent never serves.
-async fn serve_acp(channel: Channel, node: &dyn Node, header: OpenHeader, agent: bool) {
+/// browser socket is, until the host's side ends, kept to `session` when
+/// the hub opened it for one. An `agent` channel is the hub's agent host,
+/// which a host that opens no agent never serves.
+async fn serve_acp(
+    channel: Channel,
+    node: &dyn Node,
+    header: OpenHeader,
+    session: Option<SessionId>,
+    agent: bool,
+) {
     let (input, mut to_host) = piper::pipe(PIPE_CAPACITY);
     let (mut from_host, output) = piper::pipe(PIPE_CAPACITY);
     let client = AcpClient {
@@ -368,6 +392,7 @@ async fn serve_acp(channel: Channel, node: &dyn Node, header: OpenHeader, agent:
         max_line: SOCKET_LIMITS.max_frame_bytes,
         controller: header.controller,
         on_behalf_of: header.on_behalf_of,
+        session,
     };
     if agent {
         if !node.connect_agent(client) {
@@ -378,6 +403,15 @@ async fn serve_acp(channel: Channel, node: &dyn Node, header: OpenHeader, agent:
         node.connect_acp(client);
     }
     let (from_hub, mut to_hub) = split(channel);
+    if let Some(session) = session {
+        let max_line = SOCKET_LIMITS.max_frame_bytes;
+        let relayed =
+            acp_scope::relay(session, max_line, from_hub, to_host, from_host, &mut to_hub).await;
+        if relayed.is_ok() {
+            let _ = to_hub.close().await;
+        }
+        return;
+    }
     let upstream = async {
         let _ = copy(from_hub, &mut to_host).await;
         drop(to_host);
@@ -526,6 +560,34 @@ fn admit_native(
         }
         _ => Ok(session),
     }
+}
+
+/// Admits an ACP channel to the session its header names while it is one
+/// of `sessions` the node shows the hub. The host holds the channel to the
+/// link limits as it holds any ACP client.
+fn admit_acp(header: &OpenHeader, sessions: &[NodeSession]) -> Result<SessionId, CloseCode> {
+    header
+        .session
+        .as_deref()
+        .and_then(|session| session.parse::<SessionRef>().ok())
+        .map(|session| session.id())
+        .filter(|session| sessions.iter().any(|held| held.id == *session))
+        .ok_or(CloseCode::PolicyDenied)
+}
+
+/// [`admit_acp`] off the runtime's workers, against the sessions the node
+/// shows now.
+async fn acp_admitted(
+    header: &OpenHeader,
+    sessions: Arc<dyn SessionSource>,
+) -> Result<SessionId, CloseCode> {
+    let header = header.clone();
+    task::spawn_blocking(move || admit_acp(&header, &sessions.sessions()))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "could not admit an ACP channel");
+            Err(CloseCode::PolicyDenied)
+        })
 }
 
 /// [`admit_native`] off the runtime's workers, against the node's sessions

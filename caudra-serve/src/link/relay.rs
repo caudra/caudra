@@ -8,7 +8,6 @@
 //! mail router instead.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use caudra_link::control::{Control, Message};
 use caudra_link::identity::Locator;
@@ -16,9 +15,11 @@ use caudra_link::{Acting, ChannelKind, CloseCode, Link, LinkError, OpenHeader, R
 use caudra_storage::id::SessionId;
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, copy, split};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use super::channels::{NativeHost, SessionSource, native_target, serve_native};
+use super::mail::MAX_MAIL_CHANNELS_PER_LINK;
 use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
@@ -63,7 +64,7 @@ impl LinkHub {
         mail_only: bool,
     ) {
         let mut channels = JoinSet::new();
-        let mail = Arc::new(AtomicBool::new(false));
+        let mail_slots = Arc::new(Semaphore::new(MAX_MAIL_CHANNELS_PER_LINK));
         loop {
             let opened = tokio::select! {
                 opened = link.link.accept() => opened,
@@ -79,7 +80,7 @@ impl LinkHub {
                     instance.clone(),
                     responder,
                     link.link.control(),
-                    Arc::clone(&mail),
+                    Arc::clone(&mail_slots),
                 ));
                 continue;
             }

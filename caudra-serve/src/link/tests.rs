@@ -534,12 +534,14 @@ impl TestNode {
 
     /// A node that shows its hub the sessions `sessions` holds.
     fn showing(sessions: Arc<dyn SessionSource>) -> Self {
+        Self::probing_showing(Arc::default(), sessions)
+    }
+
+    /// A node that shows its hub the sessions `sessions` holds and only
+    /// notes what the hub sends it.
+    fn probing_showing(probe: Arc<Probe>, sessions: Arc<dyn SessionSource>) -> Self {
         Self::new(None, |state_dir, _| {
-            (
-                Arc::new(Probe::default()) as _,
-                sessions,
-                Arc::new(projects_of(state_dir)),
-            )
+            (probe as _, sessions, Arc::new(projects_of(state_dir)))
         })
     }
 
@@ -960,6 +962,8 @@ struct Probed {
     asked: BTreeMap<String, usize>,
     gate: Option<Arc<Semaphore>>,
     accepting: bool,
+    /// The session each ACP client the node took was kept to, in order.
+    acp_sessions: Vec<Option<SessionId>>,
 }
 
 impl Probe {
@@ -986,6 +990,10 @@ impl Probe {
         self.probed().acting.clone()
     }
 
+    fn acp_sessions(&self) -> Vec<Option<SessionId>> {
+        self.probed().acp_sessions.clone()
+    }
+
     /// How many requests for `path` the node answered.
     fn asked(&self, path: &str) -> usize {
         self.probed().asked.get(path).copied().unwrap_or_default()
@@ -997,7 +1005,8 @@ impl Probe {
 }
 
 impl Node for Probe {
-    fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+    fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        self.probed().acp_sessions.push(client.session);
         None
     }
 
@@ -2632,6 +2641,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
     assert!(kept.authorize(now_ms()).is_ok(), "{PIN_LOST}");
 }
 
+mod acp_session;
 #[cfg(unix)]
 mod agents;
 mod connect;

@@ -146,6 +146,8 @@ pub(crate) struct AcpClient {
     pub max_line: usize,
     pub controller: String,
     pub on_behalf_of: Option<Acting>,
+    /// The one session the client may reach, when its opener named one.
+    pub session: Option<SessionId>,
 }
 
 /// What the hub knows of a node id.

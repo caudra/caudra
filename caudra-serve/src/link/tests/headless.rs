@@ -21,7 +21,8 @@ use caudra_agent::worktree::Backend;
 use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest};
 use caudra_config::LinkService;
 use caudra_link::{
-    AddressKind, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity, TrustState,
+    AddressKind, CloseCode, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity,
+    TrustState,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -1570,12 +1571,16 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
         );
         body
     };
-    identifies(
+    let mut elsewhere = rig.open_acp_selected(
+        &id,
         &[
             (SESSION_FIELD, &first_session.to_string()),
             (INSTANCE_FIELD, second_instance),
         ],
-        second_session,
+    );
+    assert_eq!(
+        rig.close_code(&mut elsewhere),
+        Some(CloseCode::PolicyDenied.websocket_code())
     );
     refused(&[], StatusCode::CONFLICT, RoutingRefusal::AmbiguousInstance);
     let creation = [

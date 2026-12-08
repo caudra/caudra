@@ -14,7 +14,7 @@ use caudra_agent::mcp::McpServerSet;
 use caudra_link::Acting;
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_storage::StateDir;
-use caudra_storage::id::{ItemId, SessionId};
+use caudra_storage::id::{ItemId, SessionId, SessionRef};
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -59,6 +59,7 @@ const TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api
 pub(crate) const TOO_MANY_SOCKETS: &str = "Too many sockets are open; close a tab and try again\n";
 const NO_TICKET: &str = "No secure random source\n";
 const NO_NODE: &str = "Name the node to connect to, such as /api/acp?node=self\n";
+pub(crate) const NOT_A_SESSION: &str = "The session to connect to is not a session id\n";
 pub(crate) const BEARER_SCHEME: &str = "Bearer";
 /// What one socket may hold, in pipe buffer each way and in frames queued for
 /// the page, counted both one by one and in bytes. Beyond it, the host's own
@@ -347,6 +348,11 @@ pub(crate) async fn upgrade(
     let Some(node) = &target.node else {
         return (StatusCode::BAD_REQUEST, NO_NODE).into_response();
     };
+    let session = match target.session.as_deref().map(str::parse::<SessionRef>) {
+        None => None,
+        Some(Ok(session)) => Some(session.id()),
+        Some(Err(_)) => return (StatusCode::BAD_REQUEST, NOT_A_SESSION).into_response(),
+    };
     let Some(holder) = offered_ticket(request.headers())
         .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()))
     else {
@@ -392,6 +398,7 @@ pub(crate) async fn upgrade(
                     node.as_ref(),
                     controller,
                     on_behalf_of,
+                    session,
                     &limits,
                     closed,
                 )
@@ -487,11 +494,12 @@ async fn serve(
     node: &dyn Node,
     controller: String,
     on_behalf_of: Option<Acting>,
+    session: Option<SessionId>,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
     let socket = WebSocketStream::from_raw_socket(socket, Role::Server, Some(config(limits))).await;
-    bridge(socket, node, controller, on_behalf_of, limits, stop).await;
+    bridge(socket, node, controller, on_behalf_of, session, limits, stop).await;
 }
 
 /// The write buffer holds one frame past what the socket writes out at once,
@@ -510,12 +518,14 @@ fn config(limits: &SocketLimits) -> WebSocketConfig {
 /// which one write may carry several, becomes one text message out. Input
 /// and output run apart, so frames keep going out while the host is slow to
 /// take input, and either side ending ends both. A socket whose node's link
-/// ended closes with the code the link ended with.
+/// ended closes with the code the link ended with. A `session` the socket
+/// named is the one session the host lets it reach.
 async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     socket: WebSocketStream<S>,
     node: &dyn Node,
     controller: String,
     on_behalf_of: Option<Acting>,
+    session: Option<SessionId>,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
@@ -527,6 +537,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
         max_line: limits.max_frame_bytes,
         controller,
         on_behalf_of,
+        session,
     });
     let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
     let room = Arc::new(Semaphore::new(limits.queued_bytes));
@@ -1053,6 +1064,7 @@ mod tests {
                     socket,
                     &AcpOnly(host),
                     String::new(),
+                    None,
                     None,
                     &limits,
                     stopped,
@@ -1875,6 +1887,7 @@ mod tests {
                     socket,
                     &LinkEnded(ended),
                     String::new(),
+                    None,
                     None,
                     &SOCKET_LIMITS,
                     stop,

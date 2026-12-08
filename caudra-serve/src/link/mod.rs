@@ -4,6 +4,7 @@
 //! files and terminals to the hub through the same [`Node`] trait as the
 //! server's own node. `channels::serve_link` is the node's side of a link.
 
+mod acp_scope;
 mod api;
 mod channels;
 mod command;

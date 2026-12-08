@@ -10,6 +10,7 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_link::identity::random_id;
 use caudra_link::{Acting, Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader};
+use caudra_storage::id::SessionId;
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, copy, split};
 use futures_util::future::BoxFuture;
@@ -97,7 +98,8 @@ impl LinkedNode {
 }
 
 impl LinkedNode {
-    /// Relays `client` over a channel of `kind`, answering why it ended.
+    /// Relays `client` over a channel of `kind`, for the one session it
+    /// names if any, answering why it ended.
     fn relay(&self, kind: ChannelKind, client: AcpClient) -> oneshot::Receiver<CloseCode> {
         let (ended, end) = oneshot::channel();
         let link = self.link.clone();
@@ -107,9 +109,10 @@ impl LinkedNode {
                 mut output,
                 controller,
                 on_behalf_of,
+                session,
                 ..
             } = client;
-            let opened = open(&link.link, kind, controller, on_behalf_of);
+            let opened = open(&link.link, kind, controller, on_behalf_of, session);
             let code = match relay_acp(opened, input, &mut output).await {
                 CloseCode::Normal => CloseCode::Normal,
                 seen => link.ended(seen),
@@ -163,7 +166,7 @@ impl Node for LinkedNode {
         let link = self.link.clone();
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
-            match open(&link.link, ChannelKind::Http, controller, on_behalf_of).await {
+            match open(&link.link, ChannelKind::Http, controller, on_behalf_of, None).await {
                 Ok(channel) => exchange(channel, request, link, socket_held, signed_out).await,
                 Err(error) => refused(&link.ended(error.close_code())),
             }
@@ -172,16 +175,21 @@ impl Node for LinkedNode {
     }
 }
 
-/// Opens a channel of `kind` for `controller`, acting for `on_behalf_of`.
+/// Opens a channel of `kind` for `controller`, acting for `on_behalf_of`,
+/// to reach `session` alone when it names one.
 async fn open(
     link: &Link,
     kind: ChannelKind,
     controller: String,
     on_behalf_of: Option<Acting>,
+    session: Option<SessionId>,
 ) -> Result<Channel, LinkError> {
     let request_id = random_id()?.to_string();
-    link.open(OpenHeader::new(kind, request_id, controller).on_behalf_of(on_behalf_of))
-        .await
+    let header = OpenHeader {
+        session: session.map(|session| session.to_string()),
+        ..OpenHeader::new(kind, request_id, controller).on_behalf_of(on_behalf_of)
+    };
+    link.open(header).await
 }
 
 /// Sends `request` over `channel` as the one request of its HTTP connection,

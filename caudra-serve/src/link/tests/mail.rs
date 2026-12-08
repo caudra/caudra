@@ -26,6 +26,7 @@ use caudra_link::{
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
+use futures_lite::AsyncWriteExt;
 use futures_lite::future::block_on;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -38,6 +39,7 @@ use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, WEBSOCKET_SCHEME, eventually, lin
 use crate::access::Scope;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
+use crate::link::mail::MAX_MAIL_CHANNELS_PER_LINK;
 use crate::link::{LINK_PATH, LinkHub, mail_command};
 use crate::test_server::{TestServer, private_dir};
 use crate::{Access, Messaging};
@@ -56,6 +58,7 @@ const STILL_LISTED: &str = "the hub still lists the unlinked recipient";
 const NEVER_PINNED: &str = "the hub never pinned the recipient's alias";
 const NEVER_DELIVERED: &str = "the hub never delivered the queued mail";
 const NEVER_QUEUED: &str = "the recipient queued no message to claim";
+const NEVER_FREED: &str = "a closed mail channel never left its slot to the next";
 const COMMAND_ID: u64 = 1;
 /// Longer than the five minutes a sender may retry a message.
 const QUEUED_FOR: Duration = Duration::from_secs(10 * 60);
@@ -94,7 +97,19 @@ async fn open_mail(process: &Process) -> Result<Channel, LinkError> {
 
 /// Says hello on `channel`, and answers the node the hub's welcome names.
 async fn welcomed(channel: &mut Channel) -> String {
-    write_frame(channel, &hello()).await.unwrap();
+    welcomed_as(channel, HOST_TOKEN).await
+}
+
+/// [`welcomed`] for the host whose token is `host`.
+async fn welcomed_as(channel: &mut Channel, host: &str) -> String {
+    write_frame(
+        channel,
+        &MailFrame::Hello {
+            host: host.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
     match time::timeout(WAIT, read_frame(channel))
         .await
         .expect(NEVER_WELCOMED)
@@ -159,16 +174,46 @@ async fn linked_commands_have_hub_history(publish: bool) {
     }
 }
 
+/// A host token unlike every other `index` names, as a [`PeerHost`] of its
+/// own says it.
+fn host_token(index: usize) -> String {
+    format!("{index:032x}")
+}
+
+/// A link holds as many mail channels at once as one node opens for itself
+/// and for each TUI it carries, each welcomed as the link's node, and a
+/// channel that closes leaves its slot to the next.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_link_opens_one_mail_channel_welcomed_as_its_node() {
+async fn a_link_serves_mail_channels_up_to_its_limit_and_frees_a_closed_ones_slot() {
     let (hub, _state) = mail_hub(true);
     let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+    let mut channels = Vec::new();
+    let mut welcomes = Vec::new();
+    for index in 0..MAX_MAIL_CHANNELS_PER_LINK {
+        let mut channel = open_mail(&process).await.unwrap();
+        welcomes.push(welcomed_as(&mut channel, &host_token(index)).await);
+        channels.push(channel);
+    }
 
-    let mut first = open_mail(&process).await.unwrap();
-    let second = open_mail(&process).await;
+    let over = open_mail(&process).await;
+    let mut closed = channels.pop().unwrap();
+    closed.close().await.unwrap();
+    let reopened = time::timeout(WAIT, async {
+        loop {
+            if let Ok(channel) = open_mail(&process).await {
+                break channel;
+            }
+        }
+    })
+    .await;
 
-    assert_eq!(welcomed(&mut first).await, process.key);
-    assert_eq!(refusal(second), CloseCode::PolicyDenied);
+    assert!(welcomes.iter().all(|node| *node == process.key), "{welcomes:?}");
+    assert_eq!(refusal(over), CloseCode::PolicyDenied);
+    let mut reopened = reopened.expect(NEVER_FREED);
+    assert_eq!(
+        welcomed_as(&mut reopened, &host_token(MAX_MAIL_CHANNELS_PER_LINK)).await,
+        process.key
+    );
 }
 
 #[test_case(true, &[Scope::Sessions, Scope::MailWake]; "node_lacks_the_mail_scope")]
