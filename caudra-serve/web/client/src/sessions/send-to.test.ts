@@ -6,17 +6,20 @@ import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { Project, ProjectSession } from "@/projects/api"
 import type { SessionMatch } from "@/sessions/api"
 import {
-  appRunCallers,
+  appSessionUsers,
+  CHECKED_OUT_THIS_APP,
   CHOSEN_BEFORE,
   defaultProject,
   fileMentions,
   foundCandidates,
+  MADE_THIS,
   matchingCandidates,
   MAX_FINISHED,
   MAX_SUGGESTED,
   OPEN_NOW,
   outsideFiles,
   projectChoices,
+  PUBLISHED_THIS_APP,
   RAN_THIS_APP,
   SAME_PROJECT,
   SAME_WORKTREE,
@@ -29,7 +32,7 @@ import {
 import type { Source, WorktreeFile } from "@/sessions/source"
 import { TEST_PAGE } from "@/test/page"
 import { createAppStore, MAX_SEND_TARGETS, SEND_TARGETS_KEY, type AppState, type AppStore, type TokenStorage } from "@/store"
-import type { AppRun } from "@/apps/api"
+import type { AppSessionUser } from "@/apps/api"
 
 const ROOT = "/work/app"
 const OTHER_ROOT = "/work/other"
@@ -51,6 +54,7 @@ const BROWSER_ID = tabId(BROWSER_TAB)
 const BROWSER: Source = { kind: "browser", tab: BROWSER_ID, node: SELF_NODE, project: APP.id }
 const APP_SOURCE: Source = { kind: "app", app: "tracker" }
 const SIGNALS: Signals = { routed: ROUTED.id, visits: { [VISITED.id]: { count: 3, last: NOW } }, linked: [], now: NOW }
+const UNKNOWN_SESSION = "unknown"
 
 function memoryStorage(): TokenStorage & { items: Map<string, string> } {
   const items = new Map<string, string>()
@@ -103,14 +107,48 @@ test("the open session ranks with the rest when the file lies outside its folder
 })
 
 test("a source with no place puts the open session first, then the sessions it names", () => {
-  const runs = [CHOSEN.id, CHOSEN.id, null].map((id): Pick<AppRun, "principal" | "principal_id"> => ({ principal: id === null ? "device" : "session", principal_id: id }))
-
-  const candidates = targetCandidates(store().getState(), APP_SOURCE, { ...SIGNALS, linked: appRunCallers(runs) })
+  const candidates = targetCandidates(store().getState(), APP_SOURCE, { ...SIGNALS, linked: [{ id: CHOSEN.id, reason: MADE_THIS }] })
 
   expect(ids(candidates).slice(0, 2)).toEqual([ROUTED.id, CHOSEN.id])
   expect(reasons(candidates, ROUTED.id)).toEqual([OPEN_NOW])
-  expect(reasons(candidates, CHOSEN.id)).toEqual([RAN_THIS_APP])
+  expect(reasons(candidates, CHOSEN.id)).toEqual([MADE_THIS])
   expect(groups(candidates)[VISITED.id]).toBe("finished")
+})
+
+const user = (session: ProjectSession | string, via: AppSessionUser["via"], at: number): AppSessionUser => ({ session_id: typeof session === "string" ? session : session.id, last_used_ms: at, via })
+const USERS = [user(UNKNOWN_SESSION, "run", 4), user(OLDER, "publish", 3), user(CHOSEN, "checkout", 2), user(ELSEWHERE, "run", 1)]
+
+test.each([
+  ["no choice", null, [OLDER.id, CHOSEN.id, ELSEWHERE.id, ROUTED.id]],
+  ["a choice", VISITED.id, [VISITED.id, OLDER.id, CHOSEN.id, ELSEWHERE.id, ROUTED.id]],
+])("the sessions that used an app lead after %s, the latest first, ahead of the open one", (_, chosen, expected) => {
+  const app = store()
+  if (chosen !== null) app.getState().rememberTarget(APP_SOURCE, chosen)
+  app.setState({ appSessionUsers: { [APP_SOURCE.app]: USERS } })
+
+  const candidates = targetCandidates(app.getState(), APP_SOURCE, SIGNALS)
+
+  expect(ids(candidates).slice(0, expected.length)).toEqual(expected)
+  expect(ids(candidates)).not.toContain(UNKNOWN_SESSION)
+  expect(reasons(candidates, OLDER.id)).toEqual([PUBLISHED_THIS_APP])
+  expect(reasons(candidates, CHOSEN.id)).toEqual([CHECKED_OUT_THIS_APP])
+  expect(reasons(candidates, ELSEWHERE.id)).toEqual([RAN_THIS_APP])
+})
+
+test("only the app that a session used ranks it first", () => {
+  const app = store()
+  app.setState({ appSessionUsers: { other: USERS } })
+
+  expect(ids(targetCandidates(app.getState(), APP_SOURCE, SIGNALS))[0]).toBe(ROUTED.id)
+  expect(ids(targetCandidates(app.getState(), FILE, SIGNALS))[0]).toBe(ROUTED.id)
+})
+
+test.each([
+  ["run", RAN_THIS_APP],
+  ["checkout", CHECKED_OUT_THIS_APP],
+  ["publish", PUBLISHED_THIS_APP],
+] as const)("a session that used an app by %s says so", (via, reason) => {
+  expect(appSessionUsers([user(CHOSEN, via, NOW)])).toEqual([{ id: CHOSEN.id, reason, usedAt: NOW }])
 })
 
 test("a session left out lists nowhere, even when open or chosen before", () => {

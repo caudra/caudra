@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { appsApi, AppsOff, type AppsApi, type AppSummary } from "@/apps/api"
+import { appsApi, AppsOff, type AppsApi, type AppSessionUser, type AppSummary } from "@/apps/api"
 import type { AppChange } from "@/events/stream"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -18,9 +18,13 @@ export interface AppsState {
   appsError: string | null
   /** The last change the server told of each app it runs, by name. */
   appChanges: Record<string, AppChange>
+  /** The sessions that used each app, by name, as read last. */
+  appSessionUsers: Record<string, AppSessionUser[]>
   /** Lists the apps again, once more after a listing in flight when asked meanwhile. */
   refreshApps: () => Promise<void>
   hearAppChange: (change: AppChange) => void
+  /** Reads the sessions that used `app` again, keeping what was read before when that fails. */
+  readAppSessionUsers: (app: string) => Promise<void>
   /** Where every app stands as an events stream opens. */
   hearApps: (apps: AppChange[]) => void
 }
@@ -94,7 +98,16 @@ export function createAppsSlice(fetch: Fetch, storage: TokenStorage): StateCreat
       appsListing: null,
       appsError: null,
       appChanges: {},
+      appSessionUsers: {},
       refreshApps,
+      readAppSessionUsers: async (app) => {
+        try {
+          const users = await api.sessionUsers(app)
+          set({ appSessionUsers: { ...get().appSessionUsers, [app]: users } })
+        } catch (error) {
+          console.debug("Caudra did not read the sessions that used an app", error)
+        }
+      },
       hearAppChange: (change) => {
         const { [change.app]: _, ...others } = get().appChanges
         if (change.revision === null) set({ appChanges: others, appsListing: without(get().appsListing, (name) => name === change.app) })

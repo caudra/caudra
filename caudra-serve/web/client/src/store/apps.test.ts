@@ -116,3 +116,27 @@ test("an app opened just now is not opened again until a while later", () => {
     { kind: "app", app: APP },
   ])
 })
+
+const USERS = [{ session_id: SESSION, last_used_ms: 1, via: "publish" as const }]
+
+test.each([
+  ["keeps what it read when a later read fails", [Response.json(USERS), new Response("down", { status: 500 })], USERS],
+  ["reads again what moved", [Response.json([]), Response.json(USERS)], USERS],
+])("reading the sessions that used an app %s", async (_, answers, expected) => {
+  const pending = [...answers]
+  const app = createAppStore({
+    page: TEST_PAGE,
+    fetch: (input) => (String(input).endsWith(`/${APP}/sessions`) ? Promise.resolve(pending.shift()!) : new Promise(() => undefined)),
+    storage,
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+
+  await app.getState().readAppSessionUsers(APP)
+  await app.getState().readAppSessionUsers(APP)
+
+  expect(app.getState().appSessionUsers).toEqual({ [APP]: expected })
+})

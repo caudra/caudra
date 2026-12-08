@@ -3,6 +3,7 @@ import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
 import { chatTabId } from "@/center/model"
+import { useAppSessionUsers } from "@/headless/use-apps"
 import { errorMessage } from "@/lib/error-message"
 import { useKept } from "@/lib/use-kept"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -78,7 +79,7 @@ export interface SendTo {
 }
 
 /** The sessions `source` can add to, ranked by what the page knows and by `linked`, the sessions
- * the source names itself. */
+ * the source names itself, and for an app by the sessions that used it. */
 export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED, options: SendToOptions = NO_OPTIONS): SendTo {
   const store = useContext(StoreContext)!
   const phone = usePhoneLayout()
@@ -86,6 +87,7 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   const [now] = useState(Date.now)
   const visits = useMemo(() => readVisits(localStorage), [])
   useActiveOutside(NOT_LISTED)
+  useAppSessionUsers(source.kind === "app" ? source.app : null)
   const candidates = useApp(useKept((state) => targetCandidates(state, source, { routed, visits, linked, now, except: options.except })))
   const place = useApp(useKept((state) => sourcePlace(state, source)))
   const open = useApp((state) => state.open)

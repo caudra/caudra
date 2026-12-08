@@ -1,4 +1,4 @@
-import type { AppRun } from "@/apps/api"
+import type { AppSessionUser } from "@/apps/api"
 import { worktreeFileMention, type Attachment, type Context } from "@/composer/draft"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { within } from "@/lib/paths"
@@ -24,6 +24,8 @@ export const OPEN_NOW = "Open now"
 export const SAME_WORKTREE = "Same worktree"
 export const SAME_PROJECT = "Same project"
 export const RAN_THIS_APP = "Ran this app"
+export const CHECKED_OUT_THIS_APP = "Checked out this app"
+export const PUBLISHED_THIS_APP = "Published this app"
 export const MADE_THIS = "Made this"
 
 export type TargetGroup = "suggested" | "needs" | "working" | "finished" | "older" | "archived"
@@ -52,6 +54,9 @@ export interface Candidate {
 export interface Linked {
   id: string
   reason: string
+  /** When the session last used the source, unix milliseconds. Such a session ranks ahead of the
+   * open one, the latest first. */
+  usedAt?: number
 }
 
 /** What ranks the sessions beside the store: the session the address shows, the sessions this
@@ -81,7 +86,8 @@ export type Prepare = (target: Candidate, state: AppState) => Made | null | Prom
 export type Sent = { sent: true; title: string; label: string } | { sent: false; refused: string | null }
 
 /** How far ahead of what the source does not name a session ranks. */
-const TIER = { none: 0, linked: 1, routed: 2, remembered: 3 } as const
+const TIER = { none: 0, linked: 1, routed: 2, used: 3, remembered: 4 } as const
+const USED_VIA: Record<AppSessionUser["via"], string> = { run: RAN_THIS_APP, checkout: CHECKED_OUT_THIS_APP, publish: PUBLISHED_THIS_APP }
 
 function attachmentsLabel(attachments: Attachment[]): string {
   return attachments.length === 1 ? attachments[0]!.name : `${attachments.length} files`
@@ -168,23 +174,38 @@ export function rememberedTarget(state: AppState, source: Source): string | null
   return (tab?.kind === "browser" || tab?.kind === "browser-new") && tab.target !== undefined ? tab.target : null
 }
 
+/** The sessions that used `users`' app, as signals for {@link targetCandidates}. */
+export function appSessionUsers(users: readonly AppSessionUser[]): Linked[] {
+  return users.map((user) => ({ id: user.session_id, reason: USED_VIA[user.via], usedAt: user.last_used_ms }))
+}
+
+/** The sessions the source names: those `linked` names, and for an app those that used it last. */
+function sourceLinks(state: AppState, source: Source, linked: readonly Linked[]): readonly Linked[] {
+  const users = source.kind === "app" && Object.hasOwn(state.appSessionUsers, source.app) ? state.appSessionUsers[source.app]! : []
+  return users.length === 0 ? linked : [...appSessionUsers(users), ...linked]
+}
+
 /** The sessions `source` can add to, the one it adds to by default first. The session it chose
- * last leads, then the open one where it suits the source, then the sessions the source names or
- * that work where it is, then those this browser opened most and last, then the latest. The
- * leading few that suit it are Suggested; the rest list as what needs the user, what works, and
- * the latest that rest. */
+ * last leads, then those that used the source, the latest first, then the open one where it suits
+ * the source, then the sessions the source names or that work where it is, then those this browser
+ * opened most and last, then the latest. The leading few that suit it are Suggested; the rest list
+ * as what needs the user, what works, and the latest that rest. */
 export function targetCandidates(state: AppState, source: Source, signals: Signals): Candidate[] {
   const remembered = rememberedTarget(state, source)
   const suits = suitsFor(state, source)
-  const named = new Map<string, string[]>()
-  for (const { id, reason } of signals.linked) named.set(id, [...(named.get(id) ?? []), reason])
+  const named = new Map<string, { reasons: string[]; usedAt: number | null }>()
+  for (const { id, reason, usedAt } of sourceLinks(state, source, signals.linked)) {
+    const known = named.get(id) ?? { reasons: [], usedAt: null }
+    named.set(id, { reasons: [...known.reasons, reason], usedAt: usedAt === undefined ? known.usedAt : Math.max(usedAt, known.usedAt ?? usedAt) })
+  }
   const ranked = knownSessions(state)
     .filter((row) => row.id !== signals.except)
     .map((row) => {
       const suited = suits?.(row)
-      const linked = named.get(row.id) ?? []
+      const { reasons: linked, usedAt } = named.get(row.id) ?? { reasons: [], usedAt: null }
       const tier =
         row.id === remembered ? TIER.remembered
+        : usedAt !== null ? TIER.used
         : row.id === signals.routed && suited !== null ? TIER.routed
         : linked.length > 0 || suited ? TIER.linked
         : TIER.none
@@ -195,9 +216,9 @@ export function targetCandidates(state: AppState, source: Source, signals: Signa
         ...(suited ? [suited] : []),
       ]
       const visit = Object.hasOwn(signals.visits, row.id) ? signals.visits[row.id]! : null
-      return { row, tier, reasons, visited: visit ? visitScore(visit.last, visit.count, signals.now) : 0, changed: changedAt(row) }
+      return { row, tier, reasons, used: usedAt ?? 0, visited: visit ? visitScore(visit.last, visit.count, signals.now) : 0, changed: changedAt(row) }
     })
-    .sort((a, b) => b.tier - a.tier || b.visited - a.visited || b.changed - a.changed || a.row.id.localeCompare(b.row.id))
+    .sort((a, b) => b.tier - a.tier || b.used - a.used || b.visited - a.visited || b.changed - a.changed || a.row.id.localeCompare(b.row.id))
   let suggested = 0
   let finished = 0
   const listed = ranked.flatMap(({ row, tier, reasons }): Candidate[] => {
@@ -237,12 +258,6 @@ export function foundCandidates(matches: readonly SessionMatch[], archived: bool
       group: archived ? "archived" : "older",
       reasons: [],
     }))
-}
-
-/** The sessions that ran `runs` of an app, each once, as signals for {@link targetCandidates}. */
-export function appRunCallers(runs: readonly Pick<AppRun, "principal" | "principal_id">[]): Linked[] {
-  const callers = runs.flatMap((run) => (run.principal === "session" && run.principal_id !== null ? [run.principal_id] : []))
-  return [...new Set(callers)].map((id) => ({ id, reason: RAN_THIS_APP }))
 }
 
 /** The project and machine a candidate shows under its title. The machine is null on a server

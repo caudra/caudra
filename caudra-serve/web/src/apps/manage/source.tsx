@@ -8,7 +8,7 @@ import type { AppRevision, SourceFile } from "@/apps/api"
 import { sourceContext } from "@/apps/source"
 import { shortDigest } from "@/apps/text"
 import type { Context } from "@/composer/draft"
-import { useAppSource } from "@/headless/use-apps"
+import { useAppSessionUsers, useAppSource } from "@/headless/use-apps"
 import { byteSize } from "@/chat/tools/output"
 import { keyLabel, MAC } from "#web/annotate/keys"
 import { changeTree, type ChangeNode } from "#web/changes/tree"
@@ -157,6 +157,7 @@ export default function SourceSection({ app, revisions, active, address, show }:
   const missing = named !== undefined && !revisions.some((known) => known.revision === named)
   const revision = named ?? active
   const view = useAppSource(app, missing ? null : revision)
+  useAppSessionUsers(app)
   const files = view.state === "ready" && !missing ? view.source.files : null
   const tree = useMemo(() => (files ? changeTree(files) : []), [files])
   const fallback = files?.find((known) => known.path === ENTRY) ?? files?.[0]
