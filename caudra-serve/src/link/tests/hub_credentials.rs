@@ -236,6 +236,9 @@ pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, manag
         rig.node(&node.id())
             .is_some_and(|listed| listed[MANAGED_FIELD] == managed)
     });
+    if let Some(store) = &node.store {
+        store.management_changed();
+    }
 }
 
 /// A hub that manages a node it linked with.

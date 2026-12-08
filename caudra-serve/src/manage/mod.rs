@@ -1,7 +1,7 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
 //! workloads: which management operations it answers, its credentials, and
-//! its settings, its decision and embedding models, its link limits, and its
-//! shell environment and secrets.
+//! its settings, its decision and embedding models, its link limits, its
+//! shell environment and secrets, and its skills, profiles and commands.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
@@ -9,6 +9,7 @@
 
 pub(crate) mod credentials;
 pub(crate) mod env;
+pub(crate) mod library;
 pub(crate) mod limits;
 pub(crate) mod logins;
 pub(crate) mod mcp;
@@ -38,7 +39,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 22] = [
+const OPERATIONS: [&str; 24] = [
     credentials::READ_OPERATION,
     credentials::REFRESH_OPERATION,
     credentials::WRITE_OPERATION,
@@ -61,12 +62,14 @@ const OPERATIONS: [&str; 22] = [
     env::READ_OPERATION,
     env::WRITE_OPERATION,
     env::REVEAL_OPERATION,
+    library::READ_OPERATION,
+    library::WRITE_OPERATION,
 ];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 38] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 42] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
@@ -141,6 +144,14 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 38] = [
     (Method::DELETE, env::SECRETS_PATH, env::WRITE_OPERATION),
     (Method::POST, env::MOVE_PATH, env::WRITE_OPERATION),
     (Method::POST, env::RENEW_PATH, env::WRITE_OPERATION),
+    (Method::GET, library::LIBRARY_PATH, library::READ_OPERATION),
+    (Method::GET, library::ENTRY_PATH, library::READ_OPERATION),
+    (Method::PUT, library::ENTRY_PATH, library::WRITE_OPERATION),
+    (
+        Method::DELETE,
+        library::ENTRY_PATH,
+        library::WRITE_OPERATION,
+    ),
 ];
 const NOT_MANAGING: &str =
     "This node does not let the hub manage it. On the node, caudra link manage hands it management";
@@ -160,11 +171,11 @@ const PATH_SEPARATOR: char = '/';
 /// Every call reads them, so async code calls it off the runtime's
 /// workers.
 pub(crate) trait Enrollments: Send + Sync {
-    /// The enrollment under which the hub whose key has the fingerprint
-    /// `hub` manages this node now, `None` when it does not.
+    /// The enrollment under which the hub with the id `hub` manages this
+    /// node now, `None` when it does not.
     fn enrollment(&self, hub: &str) -> Result<Option<Enrollment>, LinkError>;
-    /// The fingerprint of the key of the hub that manages this node now,
-    /// with its enrollment, `None` when no hub does.
+    /// The id of the hub that manages this node now, with its enrollment,
+    /// `None` when no hub does.
     fn managing(&self) -> Result<Option<(String, Enrollment)>, LinkError>;
     /// Runs `commit` while `hub` still manages this node under
     /// `enrollment`, with every write of the pins held off until it
@@ -190,8 +201,8 @@ pub(crate) type Managers = Arc<dyn Enrollments>;
 pub(crate) enum ManageGuard {
     /// The hub's command line or a device, on the hub's own node.
     Own,
-    /// The hub whose key has the fingerprint `hub`, which managed this node
-    /// under `enrollment` when the request came in.
+    /// The hub with the id `hub`, which managed this node under
+    /// `enrollment` when the request came in.
     Hub {
         managers: Managers,
         hub: String,
@@ -290,6 +301,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(models::routes())
         .merge(mcp::routes())
         .merge(env::routes())
+        .merge(library::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
                 managed_only(managers.clone(), principal.0, request, next)
@@ -335,6 +347,7 @@ pub(crate) fn writes_key(operation: &str, key: &str) -> bool {
         credentials::WRITE_OPERATION => credentials::WRITE_FIELDS.contains(&key),
         mcp::WRITE_OPERATION => mcp::WRITE_FIELDS.contains(&key),
         env::WRITE_OPERATION | env::REVEAL_OPERATION => env::is_audited_name(key),
+        library::WRITE_OPERATION => library::is_audited_name(key),
         _ => false,
     }
 }
@@ -385,9 +398,7 @@ async fn managed_only(
 mod tests {
     use std::sync::Arc;
 
-    use caudra_link::{
-        AddressKind, HubPin, HubTrust, Management, NodeIdentity, PublicIdentity, TrustState,
-    };
+    use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
     use http::{Method, StatusCode};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -400,7 +411,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 22] = [
+    const OPERATIONS: [&str; 24] = [
         "credentials.read",
         "credentials.refresh",
         "credentials.write",
@@ -423,6 +434,8 @@ mod tests {
         "env.read",
         "env.write",
         "env.reveal",
+        "library.read",
+        "library.write",
     ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
@@ -508,6 +521,11 @@ mod tests {
     #[test_case(Method::DELETE, "manage/env/secrets", "env.write" ; "env_secret_delete")]
     #[test_case(Method::POST, "manage/env/secrets/move", "env.write" ; "env_secret_move")]
     #[test_case(Method::POST, "manage/env/secrets/renew", "env.write" ; "env_secret_renew")]
+    #[test_case(Method::GET, "manage/library", "library.read" ; "library_list")]
+    #[test_case(Method::GET, "manage/library/skills/review", "library.read" ; "library_read")]
+    #[test_case(Method::PUT, "manage/library/profiles/review", "library.write" ; "library_save")]
+    #[test_case(Method::DELETE, "manage/library/commands/review", "library.write" ; "library_delete")]
+    #[test_case(Method::PUT, "manage/library/skills", UNKNOWN ; "library_save_without_a_name")]
     #[test_case(Method::GET, "manage/env/reveal", UNKNOWN ; "env_reveal_by_the_wrong_method")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
     #[test_case(Method::GET, "manage/credentials/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
@@ -549,20 +567,16 @@ mod tests {
         let trust = Arc::new(HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap());
         trust.save(managing).unwrap();
         trust.save(other).unwrap();
-        let fingerprint = fingerprint(&managing.identity);
-        let enrollment = Enrollments::enrollment(trust.as_ref(), &fingerprint)
+        let hub = managing.identity.node_id().to_string();
+        let enrollment = Enrollments::enrollment(trust.as_ref(), &hub)
             .unwrap()
             .unwrap();
         let guard = ManageGuard::Hub {
             managers: Arc::clone(&trust) as _,
-            hub: fingerprint,
+            hub,
             enrollment,
         };
         (directory, trust, guard)
-    }
-
-    fn fingerprint(identity: &PublicIdentity) -> String {
-        identity.fingerprint().to_string()
     }
 
     #[test]

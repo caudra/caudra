@@ -1,4 +1,5 @@
 import { nodeOf, type NodeId } from "@/lib/node"
+import type { Made } from "@/sessions/send-to"
 
 /** A file an editor shows: its absolute path, and the node whose disk holds it. */
 type EditedFile = { path: string; node?: NodeId }
@@ -15,8 +16,9 @@ const open = new Map<Save, EditedFile>()
 const links = new Map<string, string>()
 const linkListeners = new Set<() => void>()
 let linkRevision = 0
-/** What adds the drawing each tab's editor shows to the chat, by the tab's id. */
-const attachers = new Map<string, () => void>()
+/** What draws the drawing each tab's editor shows for a session, by the tab's id. */
+type Attacher = () => Promise<Made | null> | null
+const attachers = new Map<string, Attacher>()
 
 /** Has the editor of `file` save through `save` whenever an agent call is about to read or write the
  * file, until the answer is called. */
@@ -27,17 +29,17 @@ export function openEditor(file: EditedFile, save: Save): () => void {
   }
 }
 
-/** Has the menu of the tab `tab` add the drawing it shows to the chat through `attach`, as the
+/** Has the menu of the tab `tab` add the drawing it shows to a session through `attach`, as the
  * drawing's toolbar does, until the answer is called. */
-export function offerAttach(tab: string, attach: () => void): () => void {
+export function offerAttach(tab: string, attach: Attacher): () => void {
   attachers.set(tab, attach)
   return () => {
     if (attachers.get(tab) === attach) attachers.delete(tab)
   }
 }
 
-/** What adds the drawing the tab `tab` shows to the chat, when it shows one. */
-export function tabAttacher(tab: string): (() => void) | undefined {
+/** What draws the drawing the tab `tab` shows for a session, when it shows one. */
+export function tabAttacher(tab: string): Attacher | undefined {
   return attachers.get(tab)
 }
 

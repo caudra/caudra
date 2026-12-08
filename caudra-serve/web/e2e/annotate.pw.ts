@@ -53,7 +53,7 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
     const session = sessionOf(page.url())
     await openBrowserTab(page, app.url)
     await expect(page.frameLocator('iframe[title="DOM browser page"]').locator("#save")).toBeVisible()
-    await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Send to / }).click()
+    await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Add to session/ }).click()
     await page.locator(`[role="menuitemradio"][data-session-id="${session}"]`).click()
 
     await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Visible page" }).click()

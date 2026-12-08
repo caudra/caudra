@@ -54,17 +54,17 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
   const { setPanel, sessionId } = usePanel()
   const worktree = useMediaWorktree(sessionId)
   const treeKey = useMediaWorktreeKey(sessionId)
-  const { node, instance } = useMediaTarget(sessionId)
+  const { node } = useMediaTarget(sessionId)
   const key = mediaKey(item)
   const source = useRef(item.source)
   source.current = item.source
   const resolved = useMemo<Resolved>(() => {
     try {
-      return { file: pageFile(source.current, worktree(), node, instance) }
+      return { file: pageFile(source.current, worktree(), node) }
     } catch (error) {
       return { error: mediaError(error) }
     }
-  }, [key, treeKey, worktree, node, instance])
+  }, [key, treeKey, worktree, node])
   const file = resolved.file ?? null
   const [state, setState] = useState<PageState>({ status: "loading" })
   const page = state.status === "ready" ? state.page : null

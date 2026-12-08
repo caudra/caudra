@@ -39,13 +39,13 @@ function CardChips({ named, tree }: { named: NamedCards; tree: Worktree }) {
 export function SessionCards({ sessionId }: { sessionId: string }) {
   const tree = useApp(state => {
     const session = state.sessions[sessionId]
-    return selectedWorktree(projectsOf(state, sessionNode(state, sessionId)), sessionId, session?.cwd ?? null, session?.instance)
+    return selectedWorktree(projectsOf(state, sessionNode(state, sessionId)), sessionId, session?.cwd ?? null)
   })
   return tree && <TreeSessionCards key={tree.id} tree={tree} sessionId={sessionId} />
 }
 
 function TreeSessionCards({ tree, sessionId }: { tree: Worktree; sessionId: string }) {
-  const client = useWorkbenchClient(tree.id, nodeOf(tree), tree.instance)
+  const client = useWorkbenchClient(tree.id, nodeOf(tree))
   const read = useCallback(() => boardApi(client).sessionCards(sessionId), [client, sessionId])
   const named = useNamedCards(read, nodeOf(tree))
   if (!named?.cards.length) return null

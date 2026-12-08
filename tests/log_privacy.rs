@@ -5,6 +5,9 @@
 //! still reaching the shell commands that use it. Owns the process-wide
 //! subscriber, so it lives in its own test binary.
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::io;

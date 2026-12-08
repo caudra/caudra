@@ -26,6 +26,7 @@ use caudra_agent::headless::{
 use caudra_agent::hooks::clock::SystemClock;
 use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::hooks::handle::HookHandle;
+use caudra_agent::library::{self, Library, LibraryFollow, LibraryRoots, LiveSession};
 use caudra_agent::mcp;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::{
@@ -1707,6 +1708,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         shared.permission_mode = permission_mode;
         shared.mode = mode;
     }
+    let _library = follow_library(&handle, config.clone());
 
     let (out_tx, out_rx) = flume::unbounded::<String>();
     let writer_thread = std::thread::spawn(move || {
@@ -1862,6 +1864,28 @@ pub fn run(params: SdkParams) -> Result<()> {
     drop(writer);
     let _ = writer_thread.join();
     input_result
+}
+
+/// Keeps the session on the skills and profiles as they change on disk, for as long as the
+/// returned follow lives. SDK sessions offer no custom commands.
+fn follow_library(handle: &InteractiveHandle, config: AgentConfig) -> LibraryFollow {
+    let library = Library {
+        roots: LibraryRoots::discover(),
+        commands: false,
+    };
+    let roots = library.roots.clone();
+    let (shares, mcp) = (handle.shares(), handle.mcp.clone());
+    library::follow(&roots, move |changed| {
+        library.reload(
+            changed,
+            LiveSession {
+                registry: ToolRegistry::global(),
+                config: &config,
+                shares: &shares,
+                mcp: &mcp,
+            },
+        );
+    })
 }
 
 struct ResolvedSession {

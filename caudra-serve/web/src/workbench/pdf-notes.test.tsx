@@ -16,7 +16,8 @@ import { goNoteLabel, noteLabel } from "#web/annotate/notes-list"
 import type PdfViewer from "#web/media/pdf-viewer"
 import { dragOnEditor, editorOpen } from "#web/test/annotate"
 import type { HostedWorkbench } from "./editors"
-import { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
+import { ANNOTATE, NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
+import { ADD_TO_TARGET, listTarget, targetFile } from "#web/test/send-target"
 import PdfNotes from "./pdf-notes"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import type { Workbench } from "./use-workbench"
@@ -137,10 +138,12 @@ async function mount(notes: string | null, { stream, changed, session = false, p
   const client = fakeClient(notes, bytes)
   const workbench = { batch: BATCH } as unknown as Workbench
   const mounted = await mountInApp(
-    <PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={stream} changed={changed} />,
-    (store) => store.setState({ serverFeatures: pdf ? [PDF_FEATURE] : [] })
+    <PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={stream} changed={changed} source={targetFile(PATH)} />,
+    (store) => {
+      store.setState({ serverFeatures: pdf ? [PDF_FEATURE] : [] })
+      if (session) listTarget(store, SESSION)
+    }
   )
-  if (session) await act(() => mounted.router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } } as never))
   await settle()
   return { client, ...mounted }
 }
@@ -255,7 +258,7 @@ test.each<[string, string, Original, unknown[][], string]>([
   const notes = sidecar({ source: { name: NAME, sha256, media: "pdf", pages: PAGES } })
   const { client, store } = await mount(JSON.stringify(notes), { session: true })
   strokes = []
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
 
   const attachments = await attached(store)
   expect(attachments.map(item => [item.kind, item.name])).toEqual([["resource", NAME], ["image", shot], ["text", notesName(NAME)]])
@@ -272,7 +275,7 @@ test.each([
   ["for a session that takes no PDFs", { pdf: false }],
 ])("a PDF %s stays out of what attaching adds", async (_case, options) => {
   const { client, store } = await mount(JSON.stringify(sidecar()), { session: true, ...options })
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
 
   expect((await attached(store)).map(item => item.name)).toEqual([`${pageName(NAME, 1)}${WITH_MARKS}`, notesName(NAME)])
   expect(client.send).not.toHaveBeenCalled()
@@ -283,7 +286,7 @@ test("a streamed PDF whose file left the version shown tells the tab", async () 
   const client = fakeClient(JSON.stringify(sidecar()), LARGE_BYTES)
   client.hash.mockImplementation(async () => { throw new WorkbenchError(CHANGED, "changed") })
   const workbench = { batch: BATCH } as unknown as Workbench
-  await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={{ version: STREAMED, bytes: LARGE_BYTES }} changed={changed} />)
+  await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} stream={{ version: STREAMED, bytes: LARGE_BYTES }} changed={changed} source={targetFile(PATH)} />)
   await until(() => changed.mock.calls.length > 0)
 
   expect(changed).toHaveBeenCalledTimes(1)
@@ -299,7 +302,7 @@ test("a PDF that left the version a probe found is probed again and shown at the
     return { version, bytes: PDF_BYTES.length, sha256: HASHES[version]! }
   })
   const workbench = { batch: BATCH } as unknown as Workbench
-  await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
+  await mountInApp(<PdfNotes item={ITEM} path={PATH} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} source={targetFile(PATH)} />)
   await until(() => status() === PDF_CHANGED)
 
   expect(client.probe).toHaveBeenCalledTimes(2)

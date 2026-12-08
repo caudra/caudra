@@ -377,13 +377,13 @@ export default function PdfViewer({
   )
   const selected = matches[match]
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const source = item.source
   const version = source?.type === "file" ? source.version : undefined
   let url: string | null = null
   let sourceError = UNAVAILABLE
   try {
-    url = source ? sourceUrl(source, worktree(), node, instance) : null
+    url = source ? sourceUrl(source, worktree(), node) : null
   } catch (error) {
     sourceError = mediaError(error)
   }
@@ -416,7 +416,7 @@ export default function PdfViewer({
       const bytes = data
         ? { data: pdfBytes(data) }
         : {
-            url: await rangedUrl(source!, controller.signal, worktree(), node, instance),
+            url: await rangedUrl(source!, controller.signal, worktree(), node),
             httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
             withCredentials: false
           }
@@ -653,7 +653,7 @@ export default function PdfViewer({
             setDownloading(true)
             void (
               source.type === "file"
-                ? downloadFile(source, worktree(), node, instance)
+                ? downloadFile(source, worktree(), node)
                 : mediaRequest(url)
                     .then((response) => response.blob())
                     .then((blob) => downloadBlob(blob, name))

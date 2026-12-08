@@ -72,6 +72,7 @@ test("a cleared link's output never runs, and the next link's writes get new num
 
 const ECHOED = { kind: "echoed", seq: 3 } as const
 const LIVE = { kind: "live" } as const
+const ANSWERING = { kind: "answering" } as const
 
 test("a mark crosses with the byte of the write it came after, and its drawn callback runs in order", () => {
   const { batches, frames, sent, marked } = rig()
@@ -90,6 +91,7 @@ test("a mark crosses with the byte of the write it came after, and its drawn cal
 
 test.each([
   ["marks in order within the output", [{ at: 0, mark: LIVE }, { at: 2, mark: ECHOED }], 2],
+  ["an answering mark before the live one", [{ at: 1, mark: ANSWERING }, { at: 2, mark: LIVE }], 2],
   ["no marks", [], 0],
 ])("the bridge's %s pass", (_, marks, length) => {
   expect(marksOf(marks, length)).toEqual(marks)

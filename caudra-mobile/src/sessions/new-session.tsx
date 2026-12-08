@@ -13,16 +13,15 @@ import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, SEARCH_MODELS } from "@/
 import { createHandoffs, HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { linkedPlace } from "@/navigation/prompt-link"
-import type { NodeInstance } from "@/nodes/api"
-import { soleInstance } from "@/nodes/routing"
 import { NO_PROJECTS, type Project, type Worktree } from "@/projects/api"
 import { MADE_BY, makerOf, worktreeOutline } from "@/projects/forest"
 import { attentionLabel, sessionAttention, sessionMode } from "@/sessions/organization"
 import { placeOptions } from "@/sessions/place"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
-import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
+import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp, type AppStore, type TargetRef } from "@/store"
 import { BottomSheet, OptionRow, SheetTitle } from "~/asks/controls"
 import { useHandoff } from "~/dispatch/use-handoff"
+import { SHARE_SOURCE } from "~/intents/shared-draft"
 import { useLeaveScreen } from "~/navigation/leave-screen"
 import { queueHref } from "~/navigation/routes"
 import { Button } from "~/ui/button"
@@ -36,7 +35,6 @@ export const NEW_SESSION = "New session"
 export const DEFAULT_MODEL = "Default"
 export const START = "Start session"
 const MACHINE = "Machine"
-const INSTANCE = "Instance"
 const PROJECT = "Project"
 const WORKTREE = "Worktree"
 const MODEL = "Model"
@@ -55,12 +53,10 @@ const TRY_AGAIN = "Try again"
 const CHOOSE_ONE = "Choose one"
 const LOADING = "Loading…"
 const FOOTER_GAP_PX = 12
-const PROCESS_KINDS: Record<NodeInstance["process_kind"], string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }
 const HANDOFF_NOTES: Partial<Record<HandoffOutcome["kind"], string>> = { busy: HANDOFF_BUSY, done: HANDOFF_DONE, interrupted: HANDOFF_INTERRUPTED }
 
-type Picking = "machine" | "instance" | "project" | "worktree" | "model"
+type Picking = "machine" | "project" | "worktree" | "model"
 
-const instanceLabel = (row: NodeInstance) => `${PROCESS_KINDS[row.process_kind]} · PID ${row.pid}`
 
 /** Each card or issue starts one session per app run, whichever screen starts it. */
 const startHandoff = createHandoffs()
@@ -149,6 +145,9 @@ export interface NewSessionStart {
   project?: string
   /** A board card or an issue to start from, whose checkout is offered first. */
   handoff?: HandoffSource
+  /** Opened for what another app shared: it offers the project the last share's new session
+   * started in first, and the session it starts leads the next share. */
+  share?: true
 }
 
 const BLANK_START: NewSessionStart = { draft: EMPTY_DRAFT }
@@ -197,6 +196,14 @@ function HandedOver({ handoff }: { handoff: ReturnType<typeof useHandoff> }) {
   )
 }
 
+/** Keeps `session`, which a share started, as where the next share goes, and `root` as the project
+ * the next share's new session starts in. */
+function rememberShare(store: AppStore, session: TargetRef, root: string) {
+  const state = store.getState()
+  state.rememberTarget(SHARE_SOURCE, session)
+  state.rememberProject({ node: session.node, root })
+}
+
 /** Picks a machine, a project, its worktree and a model, then starts a session there and leaves for its chat,
  * where `start`'s draft waits unsent. */
 export function NewSession({ start: opening = BLANK_START }: { start?: NewSessionStart }) {
@@ -210,20 +217,19 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const [source] = useState(opening.handoff)
   const handoff = useHandoff(source)
   const pinned = source?.kind === "card"
-  const [chosenNode, setNode] = useState<NodeId>(source?.place.node ?? opening.node ?? SELF_NODE)
+  const lastShare = useApp((state) => (opening.share ? state.lastProject : null))
+  const [chosenNode, setNode] = useState<NodeId>(source?.place.node ?? opening.node ?? lastShare?.node ?? SELF_NODE)
   const node = chosenNode === SELF_NODE || chosenNode === source?.place.node || remotes.some((remote) => remote.id === chosenNode) ? chosenNode : SELF_NODE
   const machine = remotes.find((remote) => remote.id === node)
-  const [chosenInstance, setInstance] = useState(source?.place.instance)
-  const instance = chosenInstance ?? soleInstance(machine)?.instance
-  const refusal = machine === undefined ? null : newSessionRefusal(machine, instance)
-  const { needsInstance, projects, roots } = placeOptions(machine, instance, useApp((state) => projectsOf(state, node)))
+  const refusal = machine === undefined ? null : newSessionRefusal(machine)
+  const { projects, roots } = placeOptions(machine, useApp((state) => projectsOf(state, node)))
   const places: Place[] = [
     ...(projects ?? []).map((project) => ({ key: project.id, label: project.name, cwd: project.root, project })),
     ...roots.map((root) => ({ key: `${ROOT}${root}`, label: root, cwd: root })),
   ]
   const [chosenPlace, setPlace] = useState<string>()
   const handed = projects?.find((project) => project.worktrees?.some((tree) => tree.id === source?.place.worktree))
-  const linked = handed ?? linkedPlace(projects ?? [], opening.project)
+  const linked = handed ?? linkedPlace(projects ?? [], opening.project ?? lastShare?.root)
   const place = pinned
     ? places.find((candidate) => candidate.key === handed?.id)
     : (places.find((candidate) => candidate.key === chosenPlace) ?? places.find((candidate) => candidate.key === linked?.id) ?? places[0])
@@ -233,7 +239,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const worktree = worktrees.find((tree) => tree.id === chosenWorktree) ?? (onSource ? undefined : worktrees.find((tree) => tree.main))
   const cwd = onSource ? worktree?.root : (worktree?.root ?? place?.cwd)
   const checkoutGone = onSource && worktree === undefined && projects !== undefined
-  const catalog = useApp((state) => startModels(state, node, instance))
+  const catalog = useApp((state) => startModels(state, node))
   const [model, setModel] = useState<string>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -244,7 +250,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const mounted = useRef(false)
   const connections = useRef(0)
   const leave = useLeaveScreen()
-  const reachable = online && refusal === null && !needsInstance
+  const reachable = online && refusal === null
 
   useEffect(() => {
     mounted.current = true
@@ -264,12 +270,11 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   }, [online, refreshNodes, refreshProjects])
 
   useEffect(() => {
-    if (reachable) void refreshModels(node, instance)
-  }, [reachable, node, instance, refreshModels])
+    if (reachable) void refreshModels({ node })
+  }, [reachable, node, refreshModels])
 
   function chooseNode(chosen: NodeId) {
     setNode(chosen)
-    setInstance(undefined)
     setPlace(undefined)
     setWorktree(undefined)
     setModel(undefined)
@@ -286,10 +291,11 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
     setError(null)
     setNote(null)
     const startHere = (text: string, attachments = opening.draft.attachments) =>
-      startSession(store, { node, instance, cwd }, { model, placement: "route", text, attachments, sends: false })
+      startSession(store, { node, cwd }, { model, placement: "route", text, attachments, sends: false })
     try {
       if (source === undefined) {
-        await startHere(expandedText(opening.draft).text)
+        const session = await startHere(expandedText(opening.draft).text)
+        if (opening.share) rememberShare(store, { id: session, title: NEW_SESSION, node, cwd }, place?.cwd ?? cwd)
         leave()
       } else if (handoff.shown !== null) {
         const connection = connections.current
@@ -317,7 +323,6 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const ready = reachable && cwd !== undefined && !busy && (source === undefined || handoff.shown !== null)
   const defaultName = catalog?.models.find((candidate) => candidate.id === catalog.defaultModel)?.name
   const chosenModel = catalog?.models.find((candidate) => candidate.id === model)?.name
-  const chosenRow = machine?.instances.find((row) => row.instance === instance)
   const loadingPlaces = projects === undefined && roots.length === 0
   return (
     <View className="flex-1">
@@ -334,22 +339,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
               })}
             </Pick>
           )}
-          {machine !== undefined && machine.instances.length > 1 && !pinned && (
-            <Pick kind="instance" title={INSTANCE} icon={icons.terminal} value={chosenRow === undefined ? CHOOSE_ONE : instanceLabel(chosenRow)}
-              open={picking === "instance" || (needsInstance && picking === null)} onPress={() => toggle("instance")}>
-              {machine.instances.map((row) => (
-                <ChoiceRow key={row.instance} testID={`instance-${row.instance}`} label={instanceLabel(row)} selected={instance === row.instance}
-                  disabled={newSessionRefusal(machine, row.instance) !== null}
-                  onPress={() => {
-                    setInstance(row.instance)
-                    setPlace(undefined)
-                    setWorktree(undefined)
-                    setPicking(null)
-                  }} />
-              ))}
-            </Pick>
-          )}
-          {!needsInstance && refusal === null && !pinned && (
+          {refusal === null && !pinned && (
             <Pick kind="project" title={PROJECT} icon={icons.folder} value={place?.label ?? (loadingPlaces ? LOADING : NO_PROJECTS)} loading={loadingPlaces}
               open={picking === "project"} onPress={() => toggle("project")}>
               {places.map((candidate) => (
@@ -386,7 +376,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
         {worktree !== undefined && source === undefined && (
           <View className="flex-row">
             <Button testID="open-queue" icon={icons.board} label={PROJECT_QUEUE}
-              onPress={() => router.push(queueHref({ node, instance: worktree.instance ?? instance, worktree: worktree.id }))} />
+              onPress={() => router.push(queueHref({ node, worktree: worktree.id }))} />
           </View>
         )}
       </ScrollView>

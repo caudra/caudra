@@ -36,6 +36,9 @@ const HUB_SEPARATOR: &str = " · ";
 const OVER: &str = " over ";
 const COLUMN_GAP: &str = "  ";
 const HUBS_SECTION: &str = "Hubs";
+const NODE_SECTION: &str = "Node";
+const NODE_LABEL: &str = "caudra node";
+const NODE_CONNECTED: &str = "connected";
 const ROOTS: &str = "Roots";
 const SERVICES: &str = "Services";
 const PERMISSION_CAP: &str = "Permission cap";
@@ -45,8 +48,10 @@ const NONE: &str = "none";
 const ALLOWED: &str = "allowed";
 const NOT_ALLOWED: &str = "not allowed";
 const LIST_SEPARATOR: &str = ", ";
-pub(crate) const NO_HUBS: &str =
-    "No hubs selected. /link <invitation> pairs this machine with a hub.";
+pub(crate) const NO_NODE: &str =
+    "No caudra node runs for this state. Start caudra node to reach paired hubs.";
+pub(crate) const NODE_UNSUPPORTED: &str =
+    "A TUI on Windows links to no hub. caudra node links this machine to paired hubs.";
 pub(crate) const LINK_UNAVAILABLE: &str =
     "Linking is unavailable in this TUI; check its startup warnings";
 pub(crate) const PRIVATE_TAB: &str = "This tab is private. /link public shares it again.";
@@ -104,9 +109,45 @@ impl LinkedHub {
     }
 }
 
+/// The link to the `caudra node` of the TUI's state, the only way its
+/// sessions reach paired hubs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeLink {
+    Connected {
+        clients: usize,
+    },
+    /// The TUI's linking is off.
+    Off,
+    /// No node runs for the state, so the TUI looks for one quietly.
+    Missing,
+    /// The platform gives a TUI no way to reach a node.
+    Unsupported,
+}
+
+impl NodeLink {
+    fn clients(&self) -> usize {
+        match self {
+            Self::Connected { clients } => *clients,
+            Self::Off | Self::Missing | Self::Unsupported => 0,
+        }
+    }
+
+    fn line(&self) -> String {
+        match self {
+            Self::Connected { clients } => {
+                format!("{NODE_LABEL}: {NODE_CONNECTED}, {}", client_count(*clients))
+            }
+            Self::Off => format!("{NODE_LABEL}: {OFF}"),
+            Self::Missing => NO_NODE.to_owned(),
+            Self::Unsupported => NODE_UNSUPPORTED.to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkStatus {
     pub condition: LinkCondition,
+    pub node: NodeLink,
     pub hubs: Vec<LinkedHub>,
     pub roots: Vec<PathBuf>,
     pub services: Vec<String>,
@@ -136,7 +177,7 @@ impl ClientsSeen {
 
 impl LinkStatus {
     fn clients(&self) -> usize {
-        self.hubs.iter().map(|hub| hub.clients).sum()
+        self.node.clients() + self.hubs.iter().map(|hub| hub.clients).sum::<usize>()
     }
 
     /// The status bar chip. A private tab says so whatever the links are
@@ -159,24 +200,18 @@ impl LinkStatus {
         format!("{LABEL_PREFIX}{condition}")
     }
 
-    /// What the chip's tooltip shows: each hub's connection. The policy waits
-    /// for the modal a click opens.
+    /// What the chip's tooltip shows: the node's connection and each hub's.
+    /// The policy waits for the modal a click opens.
     pub(crate) fn summary(&self) -> String {
-        let mut lines: Vec<String> = if self.hubs.is_empty() {
-            vec![NO_HUBS.to_owned()]
-        } else {
-            self.hubs
-                .iter()
-                .map(|hub| {
-                    format!(
-                        "{}: {}, {}",
-                        escape_terminal_controls(&hub.label),
-                        hub.state(),
-                        client_count(hub.clients)
-                    )
-                })
-                .collect()
-        };
+        let mut lines = vec![self.node.line()];
+        lines.extend(self.hubs.iter().map(|hub| {
+            format!(
+                "{}: {}, {}",
+                escape_terminal_controls(&hub.label),
+                hub.state(),
+                client_count(hub.clients)
+            )
+        }));
         if self.private {
             lines.push(PRIVATE_TAB.to_owned());
         }
@@ -383,7 +418,11 @@ fn build_lines(status: &LinkStatus, theme: &Theme) -> Vec<Line<'static>> {
         Line::from(Span::styled(status.condition_label(), theme.accent)),
         Line::default(),
     ];
-    lines.extend(hub_lines(&status.hubs, theme));
+    lines.extend(node_lines(&status.node, theme));
+    if !status.hubs.is_empty() {
+        lines.push(Line::default());
+        lines.extend(hub_lines(&status.hubs, theme));
+    }
     lines.push(Line::default());
     lines.extend(policy_lines(status, theme));
     if status.private {
@@ -393,12 +432,32 @@ fn build_lines(status: &LinkStatus, theme: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
+fn node_lines(node: &NodeLink, theme: &Theme) -> Vec<Line<'static>> {
+    let state = match node {
+        NodeLink::Connected { clients } => Line::from(vec![
+            Span::raw(format!("{COLUMN_GAP}{NODE_LABEL}{COLUMN_GAP}")),
+            Span::styled(NODE_CONNECTED, theme.tool_success),
+            Span::styled(
+                format!("{HUB_SEPARATOR}{}", client_count(*clients)),
+                theme.status_dim,
+            ),
+        ]),
+        NodeLink::Off => Line::from(vec![
+            Span::raw(format!("{COLUMN_GAP}{NODE_LABEL}{COLUMN_GAP}")),
+            Span::styled(OFF, theme.status_dim),
+        ]),
+        NodeLink::Missing | NodeLink::Unsupported => {
+            Line::from(Span::styled(node.line(), theme.status_dim))
+        }
+    };
+    vec![
+        Line::from(Span::styled(NODE_SECTION, theme.keybind_key)),
+        state,
+    ]
+}
+
 fn hub_lines(hubs: &[LinkedHub], theme: &Theme) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(Span::styled(HUBS_SECTION, theme.keybind_key))];
-    if hubs.is_empty() {
-        lines.push(Line::from(Span::styled(NO_HUBS, theme.status_dim)));
-        return lines;
-    }
     let labels: Vec<String> = hubs
         .iter()
         .map(|hub| escape_terminal_controls(&hub.label))
@@ -500,12 +559,12 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::{
-        ALLOWED, ClientsSeen, HubPhase, LinkCondition, LinkModal, LinkStatus, LinkedHub,
-        NEW_SESSIONS, NO_HUBS, NONE, NOT_ALLOWED, PERMISSION_CAP, PRIVATE_TAB, ROOTS, SERVICES,
-        client_count,
+        ALLOWED, ClientsSeen, HUBS_SECTION, HubPhase, LinkCondition, LinkModal, LinkStatus,
+        LinkedHub, NEW_SESSIONS, NO_NODE, NODE_UNSUPPORTED, NONE, NOT_ALLOWED, NodeLink,
+        PERMISSION_CAP, PRIVATE_TAB, ROOTS, SERVICES, client_count,
     };
 
-    const WIDTH: u16 = 140;
+    const WIDTH: u16 = 180;
     const HEIGHT: u16 = 24;
     const BORDER: char = '│';
     const HUB: &str = "local server";
@@ -522,6 +581,7 @@ pub(crate) mod tests {
     pub(crate) fn status() -> LinkStatus {
         LinkStatus {
             condition: LinkCondition::Connected,
+            node: NodeLink::Missing,
             hubs: vec![
                 LinkedHub {
                     label: HUB.to_owned(),
@@ -671,16 +731,42 @@ pub(crate) mod tests {
         row_with(&rows, PRIVATE_TAB);
     }
 
-    #[test]
-    fn no_hubs_and_no_roots_say_so() {
-        let rows = rows(&LinkStatus {
+    #[test_case(NodeLink::Missing, NO_NODE; "no_node_says_to_start_one")]
+    #[test_case(NodeLink::Unsupported, NODE_UNSUPPORTED; "windows_says_it_links_to_no_hub")]
+    #[test_case(NodeLink::Connected { clients: 2 }, "caudra node  connected · 2 clients"; "a_linked_node_counts_its_clients")]
+    #[test_case(NodeLink::Off, "caudra node  off"; "linking_off")]
+    fn the_modal_shows_how_the_node_links(node: NodeLink, expected: &str) {
+        let status = LinkStatus {
+            node,
             hubs: Vec::new(),
+            ..status()
+        };
+
+        let rows = rows(&status);
+
+        row_with(&rows, expected);
+        assert!(!rows.iter().any(|row| row.contains(HUBS_SECTION)));
+        assert_eq!(status.summary(), status.node.line());
+    }
+
+    #[test]
+    fn the_chip_counts_the_clients_the_node_carries() {
+        let status = LinkStatus {
+            node: NodeLink::Connected { clients: 2 },
+            ..status()
+        };
+
+        assert_eq!(status.label(), "ADE · 3 clients");
+    }
+
+    #[test]
+    fn no_roots_and_no_services_say_so() {
+        let rows = rows(&LinkStatus {
             roots: Vec::new(),
             services: Vec::new(),
             allow_new_sessions: true,
             ..status()
         });
-        row_with(&rows, NO_HUBS);
         assert!(row_with(&rows, ROOTS).ends_with(NONE));
         assert!(row_with(&rows, SERVICES).ends_with(NONE));
         let new_sessions = row_with(&rows, NEW_SESSIONS);
@@ -689,7 +775,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_tooltip_summarises_hubs_without_the_policy() {
+    fn the_tooltip_summarises_the_links_without_the_policy() {
         let summary = LinkStatus {
             private: true,
             ..status()
@@ -698,7 +784,7 @@ pub(crate) mod tests {
         assert_eq!(
             summary,
             format!(
-                "{HUB}: {CONNECTED}, 1 client\n{OTHER_HUB}: {FAILED}, 0 clients\n{PRIVATE_TAB}"
+                "{NO_NODE}\n{HUB}: {CONNECTED}, 1 client\n{OTHER_HUB}: {FAILED}, 0 clients\n{PRIVATE_TAB}"
             )
         );
     }

@@ -4,6 +4,9 @@
 //! The dump runs with isolated home, XDG and temp directories. Catalog lookups
 //! use the current snapshot, without config or network access.
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

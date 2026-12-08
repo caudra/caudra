@@ -4,8 +4,9 @@ import { createStore } from "zustand/vanilla"
 import { browserProjectKey } from "@/center/model"
 import type { BrowserNews } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { createAppStore, type AppState, type TokenStorage } from "@/store"
-import { createBrowserSlice, MAX_RECENTS } from "@/store/browser"
+import { createBrowserSlice, MAX_RECENTS, RECENTS_KEY } from "@/store/browser"
 import { TEST_PAGE } from "@/test/page"
 
 const PROJECT = "/repo"
@@ -54,7 +55,7 @@ test("news of a retitled page keeps the install it repeats", () => {
   expect(after!.tabs[0]!.title).toBe("Retitled")
   expect(after!.install).toBe(before!.install)
 })
-const REMOTE = nodeIdSchema.parse("r".repeat(43))
+const REMOTE = testNodeId("remote")
 const HOME = { url: "http://localhost:5173/", title: "App" }
 const DOCS = { url: "http://localhost:3000/docs", title: "Docs" }
 
@@ -104,6 +105,14 @@ test("each machine's project keeps its own pages", () => {
   expect(recents(store, REMOTE)).toEqual([DOCS])
 })
 
+test("a list saved under a machine's key fingerprint comes back under its node id", () => {
+  const fingerprint = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0"
+  const storage = memoryStorage()
+  storage.setItem(RECENTS_KEY, JSON.stringify({ [`${fingerprint}/${encodeURIComponent(PROJECT)}`]: [DOCS] }))
+
+  expect(recents(browserStore(storage), nodeIdSchema.parse(fingerprint))).toEqual([DOCS])
+})
+
 test("storage that refuses reads and writes keeps the list in memory", () => {
   const refusing: TokenStorage = {
     getItem: () => {
@@ -121,6 +130,6 @@ test("storage that refuses reads and writes keeps the list in memory", () => {
 
 test("a stored list in another shape reads as empty", () => {
   const storage = memoryStorage()
-  storage.setItem("caudra-browser-recent", JSON.stringify({ [browserProjectKey(SELF_NODE, PROJECT)]: "not a list" }))
+  storage.setItem(RECENTS_KEY, JSON.stringify({ [browserProjectKey(SELF_NODE, PROJECT)]: "not a list" }))
   expect(browserStore(storage).getState().browserRecents).toEqual({})
 })

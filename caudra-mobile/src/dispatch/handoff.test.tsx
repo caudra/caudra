@@ -8,7 +8,8 @@ import type { WorktreeRef } from "@/center/model"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, issueDraft, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
 import type { Integrations, IssueDetail } from "@/integrations/schema"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { StoreContext, type AppState, type AppStore } from "@/store"
@@ -30,14 +31,14 @@ const REPO = "team/app"
 const CONNECTION = "gh-1"
 const CATALOG_FAILED = "Integrations are unavailable"
 const ISSUE_URL = "https://github.com/team/app/issues/7"
-const REMOTE = nodeIdSchema.parse("r".repeat(43))
+const REMOTE = testNodeId("remote")
 const LOCAL_MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [] }
-const REMOTE_MAIN: Worktree = { ...LOCAL_MAIN, root: "/home/laptop/app", instance: INSTANCE }
-const REMOTE_FEATURE: Worktree = { id: "feature", root: "/home/laptop/app-feature", branch: "feature", main: false, sessions: [], instance: INSTANCE }
-const OTHER_MAIN: Worktree = { id: "other-main", root: "/home/laptop/other", branch: "main", main: true, sessions: [], instance: INSTANCE }
+const REMOTE_MAIN: Worktree = { ...LOCAL_MAIN, root: "/home/laptop/app" }
+const REMOTE_FEATURE: Worktree = { id: "feature", root: "/home/laptop/app-feature", branch: "feature", main: false, sessions: [] }
+const OTHER_MAIN: Worktree = { id: "other-main", root: "/home/laptop/other", branch: "main", main: true, sessions: [] }
 const LOCAL_APP: Project = { id: "app", root: LOCAL_MAIN.root, name: "app", worktrees: [LOCAL_MAIN], sessions: [] }
-const REMOTE_APP: Project = { ...LOCAL_APP, root: REMOTE_MAIN.root, instance: INSTANCE, worktrees: [REMOTE_MAIN] }
-const REMOTE_OTHER: Project = { id: "other", root: OTHER_MAIN.root, name: "other", instance: INSTANCE, worktrees: [OTHER_MAIN], sessions: [] }
+const REMOTE_APP: Project = { ...LOCAL_APP, root: REMOTE_MAIN.root, worktrees: [REMOTE_MAIN] }
+const REMOTE_OTHER: Project = { id: "other", root: OTHER_MAIN.root, name: "other", worktrees: [OTHER_MAIN], sessions: [] }
 const LAPTOP: LinkedNode = {
   id: REMOTE, label: "Laptop", kind: "remote", online: true,
   instances: [{
@@ -46,7 +47,7 @@ const LAPTOP: LinkedNode = {
   }],
   sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
 }
-const ON_LAPTOP: WorktreeRef = { node: REMOTE, instance: INSTANCE, worktree: REMOTE_MAIN.id }
+const ON_LAPTOP: WorktreeRef = { node: REMOTE, worktree: REMOTE_MAIN.id }
 const CARD_SOURCE: HandoffSource = { kind: "card", place: ON_LAPTOP, card: CARD }
 const ISSUE: IssueDetail = {
   key: "#7", title: "Crash on start", state: "open", done: false, kind: null, url: ISSUE_URL, assignee: null, updated_at: "2026-11-19T10:00:00Z", labels: [],
@@ -122,7 +123,7 @@ function storeAnswering(answer: (path: string) => unknown, state: Partial<AppSta
     refreshProjects: idle,
     refreshModels: idle,
     refreshIntegrations: idle,
-    worktreeClient: ({ worktree, node, instance }) => workbenchClient(worktree, { node, instance, token: () => null, fetch }),
+    worktreeClient: ({ worktree, node }) => workbenchClient(worktree, { node, token: () => null, fetch }),
     ...state,
   })
   return { store, asked }
@@ -172,7 +173,7 @@ test("a card from another machine starts there in its checkout, waits unsent, an
 
   await waitFor(() => expect(mockLeave).toHaveBeenCalled())
   expect(newSession).toHaveBeenCalledTimes(1)
-  expect(newSession).toHaveBeenCalledWith(REMOTE_MAIN.root, undefined, REMOTE, INSTANCE, "route")
+  expect(newSession).toHaveBeenCalledWith(REMOTE_MAIN.root, undefined, REMOTE, "route")
   expect(asked.every((path) => path.startsWith(`/api/n/${REMOTE}/worktrees/main/board`))).toBe(true)
   expect(store.getState().drafts[STARTED]?.text).toBe(launchDraft([shown.cards[0]!], shown.lanes))
   expect(submitDraft).not.toHaveBeenCalled()
@@ -375,7 +376,7 @@ test("a card offers only its own project's checkouts", async () => {
   await fireEvent.press(screen.getByTestId(`worktree-${REMOTE_FEATURE.id}`))
   await fireEvent.press(screen.getByTestId("start-session"))
 
-  await waitFor(() => expect(newSession).toHaveBeenCalledWith(REMOTE_FEATURE.root, undefined, REMOTE, INSTANCE, "route"))
+  await waitFor(() => expect(newSession).toHaveBeenCalledWith(REMOTE_FEATURE.root, undefined, REMOTE, "route"))
 })
 
 test("an issue starts with its title, link and body, and owes no card a link", async () => {
@@ -389,7 +390,7 @@ test("an issue starts with its title, link and body, and owes no card a link", a
 
   await waitFor(() => expect(mockLeave).toHaveBeenCalled())
   expect(issue).toHaveBeenCalledWith(CONNECTION, ISSUE.key, REPO)
-  expect(newSession).toHaveBeenCalledWith(LOCAL_MAIN.root, undefined, SELF_NODE, undefined, "route")
+  expect(newSession).toHaveBeenCalledWith(LOCAL_MAIN.root, undefined, SELF_NODE, "route")
   expect(store.getState().drafts[STARTED]?.text).toBe(issueDraft(ISSUE))
   expect(store.getState().cardLinks).toEqual({})
 })

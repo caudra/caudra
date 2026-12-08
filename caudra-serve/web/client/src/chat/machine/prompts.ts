@@ -7,7 +7,6 @@ import { emptySession, withoutPrompt } from "@/chat/reducer"
 import { PROMPT_KEY } from "@/chat/turns"
 import type { Draft } from "@/composer/draft"
 import { promptDefers } from "@/composer/lanes"
-import { selectTarget } from "@/nodes/routing"
 import type { OutboxEntry } from "@/chat/outbox"
 import type { Msg } from "@/chat/machine/messages"
 import type { HeldPrompt, Outgoing } from "@/chat/machine/model"
@@ -63,17 +62,10 @@ export function failStart(ctx: Ctx, request: string, failure: string | null) {
   emit(ctx, { type: "Done", request })
 }
 
-/** Asks for a fresh session in `cwd`, again after a wait while the instance
+/** Asks for a fresh session in `cwd`, again after a wait while the node
  * cannot start one yet, on the next socket when this one drops meanwhile. */
 function startedNewSession(ctx: Ctx, msg: Extract<Msg, { type: "StartedNewSession" }>) {
-  let target
-  try {
-    target = selectTarget(ctx.world, msg.node, { instance: msg.instance, cwd: msg.cwd, newSession: true })
-  } catch (error) {
-    ctx.m.chatError = error instanceof Error ? error.message : String(error)
-    emit(ctx, { type: "Done", request: msg.request })
-    return
-  }
+  const target = { node: msg.node }
   const key = keyOf(target)
   ctx.m.starts = {
     ...ctx.m.starts,
@@ -92,13 +84,12 @@ function newSessionAnswered(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionAnswe
     ...ctx.m.sessions,
     [msg.sessionId]: {
       ...emptySession(msg.sessionId, start.cwd, start.node),
-      instance: start.target.instance,
       configOptions: msg.configOptions,
       configOmitted: omittedCount(msg.meta),
       readiness: "ready",
     },
   }
-  ctx.m.activeSessionId = msg.sessionId
+  if (start.placement !== "background") ctx.m.activeSessionId = msg.sessionId
   ctx.m.chatError = null
   emit(ctx, { type: "ShowSession", sessionId: msg.sessionId, placement: start.placement })
   emit(ctx, { type: "RefreshProjects", cwd: start.cwd, node: start.node })
@@ -154,7 +145,7 @@ function sentPrompt(ctx: Ctx, msg: Extract<Msg, { type: "SentPrompt" }>) {
     createdAt: ctx.now ?? 0,
     sentOn: null,
     cwd: session.cwd,
-    ...defined({ node: session.node, instance: session.instance }),
+    node: session.node,
   }
   const first = !ctx.m.outbox.some((held) => held.sessionId === msg.sessionId)
   ctx.m.outbox = [...ctx.m.outbox, entry]

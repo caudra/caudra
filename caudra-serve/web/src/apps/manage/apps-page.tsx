@@ -76,6 +76,7 @@ function AppCard({ app }: { app: AppSummary }) {
       icon={app.ui ? AppWindowIcon : BlocksIcon}
       title={app.name}
       onOpen={() => void navigate({ to: "/hub/apps/$name", params: { name: app.name } })}
+      wholeCard
       pills={
         <>
           <HealthPill health={app.health} reasons={app.reasons} />

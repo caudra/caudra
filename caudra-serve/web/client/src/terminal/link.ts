@@ -50,6 +50,9 @@ export type ScreenMark =
   | { kind: "echoed"; seq: number }
   /** The link's first replay ends here, and live output starts. */
   | { kind: "live" }
+  /** Output no page received starts here: the screen answers its queries,
+   * and fires no other side effect until the `live` mark. */
+  | { kind: "answering" }
 
 /** A mark at byte `at` of one write's output. */
 export interface PlacedMark {
@@ -105,7 +108,7 @@ export interface LinkDeps {
 
 /** A control frame from the server. */
 type Control =
-  | { kind: "resumed"; cursor: number; truncated: boolean }
+  | { kind: "resumed"; cursor: number; truncated: boolean; unanswered: number }
   | { kind: "inputAck"; seq: number }
   | { kind: "echoAck"; seq: number }
   | { kind: "pong"; clock: number }
@@ -473,7 +476,7 @@ export class TerminalLink {
       case "resumed": {
         this.retryMs = RETRY_FIRST_MS
         const replaying = this.flow.replay !== null
-        this.dispatch({ kind: "control", cursor: control.cursor, truncated: control.truncated })
+        this.dispatch({ kind: "control", cursor: control.cursor, truncated: control.truncated, unanswered: control.unanswered })
         if (replaying) {
           this.wentLive()
         }
@@ -532,6 +535,9 @@ export class TerminalLink {
         this.retryMs = RETRY_FIRST_MS
         const { socket } = this
         const ack = controlFrame({ ack: effect.number })
+        if (!this.replayed) {
+          this.screen.mark?.({ kind: "answering" }, () => undefined)
+        }
         this.screen.write(effect.body, () => {
           if (this.socket === socket) {
             socket?.send(ack)
@@ -542,6 +548,9 @@ export class TerminalLink {
       }
       case "reset":
         this.screen.write(SCREEN_RESET, () => undefined)
+        break
+      case "answering":
+        this.screen.mark?.({ kind: "answering" }, () => undefined)
         break
       case "close": {
         const socket = this.socket
@@ -606,8 +615,8 @@ function controlOf(body: Uint8Array): Control | null {
     return null
   }
   if ("cursor" in parsed) {
-    const { cursor, truncated } = parsed as { cursor: unknown; truncated?: unknown }
-    return isCount(cursor) && typeof truncated === "boolean" ? { kind: "resumed", cursor, truncated } : null
+    const { cursor, truncated, unanswered = 0 } = parsed as { cursor: unknown; truncated?: unknown; unanswered?: unknown }
+    return isCount(cursor) && typeof truncated === "boolean" && isCount(unanswered) ? { kind: "resumed", cursor, truncated, unanswered } : null
   }
   const [notice, ...rest] = Object.entries(parsed)
   if (notice === undefined || rest.length > 0) {

@@ -17,7 +17,7 @@ export const CARD_LINK_TTL_MS = 24 * 60 * 60 * 1000
 const SERVER_ERROR_STATUS = 500
 
 const pendingLinkSchema = z.object({
-  worktree: z.object({ node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }),
+  worktree: z.object({ node: nodeIdSchema, worktree: z.string().min(1) }),
   card: z.string().min(1),
   at: z.number(),
 })
@@ -56,7 +56,7 @@ export interface BoardState {
   launchedSession: (tab: TabId, session: string) => void
   /** Links `session`, started from `origin`'s card outside a new session tab, to the card once its node saves it. */
   owesCardLink: (origin: CardOrigin, session: string) => void
-  /** The workbench API of `worktree`, on its node and instance. */
+  /** The workbench API of `worktree`, on its node. */
   worktreeClient: (worktree: WorktreeRef) => WorktreeClient
   /** Sessions started from a card that the server has not linked yet, by
    * session id, kept across reloads until it does. */
@@ -87,8 +87,8 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: No
       const { [session]: _linked, ...rest } = get().cardLinks
       keep(rest)
     }
-    const worktreeClient = ({ worktree, node, instance }: WorktreeRef) =>
-      workbenchClient(worktree, { node, instance, token: () => storage.getItem(DEVICE_TOKEN), fetch })
+    const worktreeClient = ({ worktree, node }: WorktreeRef) =>
+      workbenchClient(worktree, { node, token: () => storage.getItem(DEVICE_TOKEN), fetch })
     const owe = (origin: CardOrigin, session: string) => keep({ ...get().cardLinks, [session]: { ...origin, at: Date.now() } })
     const link = async ({ worktree, card }: CardOrigin, session: string) => {
       try {
@@ -115,8 +115,7 @@ export function createBoardSlice(fetch: Fetch, storage: TokenStorage, notify: No
       },
       cardLaunches: {},
       launchFromCard: (origin, cwd, text) => {
-        const { node, instance } = origin.worktree
-        const tab: CenterTab = { kind: "chat-new", nonce: randomId(), node, ...(instance === undefined ? {} : { instance }), cwd }
+        const tab: CenterTab = { kind: "chat-new", nonce: randomId(), node: origin.worktree.node, cwd }
         set({ cardLaunches: { ...get().cardLaunches, [tabId(tab)]: { ...origin, text } } })
         get().openCenterTab(tab, { focus: true })
       },

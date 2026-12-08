@@ -23,41 +23,55 @@ use super::{HubLink, LinkHub, Linked, NodeKind, duration_ms, now_ms};
 use crate::take_over::Releaser;
 
 /// The tenure of each session a process holds, numbered anew each time it
-/// comes to hold one, so a Move asked of an earlier tenure is refused.
+/// comes to hold one or another process comes to run it, so a Move asked of
+/// an earlier tenure is refused.
 #[derive(Default)]
 pub(crate) struct Tenures(Mutex<Book>);
 
 #[derive(Default)]
 struct Book {
     last: u64,
-    held: HashMap<SessionId, Counter>,
+    held: HashMap<SessionId, (Option<Runner>, Counter)>,
+}
+
+/// The TUI linked to a node that runs a session the node holds for it, and
+/// that TUI's own tenure of the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Runner {
+    pub instance: Locator,
+    pub tenure: Counter,
 }
 
 impl Tenures {
-    /// Notes that the process holds `held` now and nothing else, and answers
-    /// the tenure of each.
+    /// Notes that the process holds `held` now and nothing else, each run by
+    /// the process itself or by the TUI it names, and answers the tenure of
+    /// each.
     pub(super) fn hold(
         &self,
-        held: impl IntoIterator<Item = SessionId>,
+        held: impl IntoIterator<Item = (SessionId, Option<Runner>)>,
     ) -> HashMap<SessionId, Counter> {
         let mut book = self.book();
-        let mut current = HashMap::new();
-        for session in held {
+        let mut kept = HashMap::new();
+        for (session, runner) in held {
             let tenure = match book.held.get(&session) {
-                Some(&tenure) => tenure,
-                None => {
+                Some((before, tenure)) if *before == runner => *tenure,
+                _ => {
                     book.last += 1;
                     Counter(book.last)
                 }
             };
-            current.insert(session, tenure);
+            kept.insert(session, (runner, tenure));
         }
-        book.held.clone_from(&current);
+        let current = kept
+            .iter()
+            .map(|(session, (_, tenure))| (*session, *tenure))
+            .collect();
+        book.held = kept;
         current
     }
 
     fn of(&self, session: SessionId) -> Option<Counter> {
-        self.book().held.get(&session).copied()
+        self.book().held.get(&session).map(|(_, tenure)| *tenure)
     }
 
     fn book(&self) -> MutexGuard<'_, Book> {
@@ -300,7 +314,7 @@ mod tests {
     use caudra_storage::id::SessionId;
     use test_case::test_case;
 
-    use super::{Asked, Moves, Releases, Tenures};
+    use super::{Asked, Moves, Releases, Runner, Tenures};
     use crate::link::{duration_ms, now_ms};
 
     const WRITE_VERSION: i64 = 17;
@@ -334,7 +348,7 @@ mod tests {
             tenures: Arc::default(),
             releases: Some(Arc::clone(&terminal) as Arc<dyn Releases>),
         };
-        moves.tenures.hold([session]);
+        moves.tenures.hold([(session, None)]);
         (moves, terminal)
     }
 
@@ -353,13 +367,39 @@ mod tests {
         let tenures = Tenures::default();
         let (session, other) = (SessionId::generate(), SessionId::generate());
 
-        let first = tenures.hold([session])[&session];
-        let kept = tenures.hold([session, other])[&session];
-        tenures.hold([other]);
-        let again = tenures.hold([session, other])[&session];
+        let first = tenures.hold([(session, None)])[&session];
+        let kept = tenures.hold([(session, None), (other, None)])[&session];
+        tenures.hold([(other, None)]);
+        let again = tenures.hold([(session, None), (other, None)])[&session];
 
         assert_eq!(kept, first);
         assert!(again > first, "{again:?} {first:?}");
+    }
+
+    #[test_case(Some((0, 1)), Some((0, 1)), false ; "the_same_tui_in_the_same_tenure")]
+    #[test_case(Some((0, 1)), Some((1, 1)), true ; "another_tui")]
+    #[test_case(Some((0, 1)), Some((0, 2)), true ; "the_same_tui_in_a_later_tenure")]
+    #[test_case(Some((0, 1)), None, true ; "the_process_itself_after_a_tui")]
+    #[test_case(None, Some((0, 1)), true ; "a_tui_after_the_process_itself")]
+    fn a_session_whose_runner_changes_gets_a_later_tenure(
+        before: Option<(usize, u64)>,
+        after: Option<(usize, u64)>,
+        later: bool,
+    ) {
+        let tenures = Tenures::default();
+        let session = SessionId::generate();
+        let tuis = [random_id().unwrap(), random_id().unwrap()];
+        let runner = |run: Option<(usize, u64)>| {
+            run.map(|(tui, tenure)| Runner {
+                instance: tuis[tui].clone(),
+                tenure: Counter(tenure),
+            })
+        };
+
+        let first = tenures.hold([(session, runner(before))])[&session];
+        let then = tenures.hold([(session, runner(after))])[&session];
+
+        assert_eq!(then > first, later, "{then:?} {first:?}");
     }
 
     #[tokio::test]

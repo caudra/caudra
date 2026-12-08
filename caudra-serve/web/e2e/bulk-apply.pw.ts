@@ -8,6 +8,7 @@ import { OUTCOME_LABELS } from "../client/src/bulk/outcomes"
 import { STRATEGY_LABELS } from "../client/src/credentials/pool"
 import { applyKeyLabel, chosenCount, SHOW_NODES } from "../client/src/bulk/words"
 import { selectNode } from "../client/src/nodes/fleet"
+import { testNodeId } from "../client/src/test/ids"
 import { stepBackUnderHeaders } from "./sticky"
 
 const exec = promisify(execFile)
@@ -38,9 +39,9 @@ interface FakeNode {
   stale: number
 }
 
-const GPU: FakeNode = { id: "g".repeat(43), label: "gpu", online: true, theme: null, strategy: "drain", revision: 1, stale: 0 }
-const LAB: FakeNode = { id: "l".repeat(43), label: "lab", online: true, theme: "solarized", strategy: "paced", revision: 1, stale: 0 }
-const NAS: FakeNode = { id: "n".repeat(43), label: "nas", online: false, theme: null, strategy: "drain", revision: 1, stale: 0 }
+const GPU: FakeNode = { id: testNodeId("gpu"), label: "gpu", online: true, theme: null, strategy: "drain", revision: 1, stale: 0 }
+const LAB: FakeNode = { id: testNodeId("lab"), label: "lab", online: true, theme: "solarized", strategy: "paced", revision: 1, stale: 0 }
+const NAS: FakeNode = { id: testNodeId("nas"), label: "nas", online: false, theme: null, strategy: "drain", revision: 1, stale: 0 }
 
 function paired(node: FakeNode) {
   return {

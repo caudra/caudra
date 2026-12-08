@@ -20,6 +20,6 @@ test.each<[string, string[], number]>([
   expect(cardSummary(summary)).toEqual({ lines, more })
 })
 
-test("a summary is read beside the stored version, for the session that shows it, on its instance", () => {
-  expect(summaryUrl(AFTER, BEFORE, "drawing", { session: "s1", instance: "i1" })).toBe(`${mediaUrl(AFTER)}/summary?before=${BEFORE}&kind=drawing&in_session=s1&instance=i1`)
+test("a summary is read beside the stored version, for the session that shows it", () => {
+  expect(summaryUrl(AFTER, BEFORE, "drawing", { session: "s1" })).toBe(`${mediaUrl(AFTER)}/summary?before=${BEFORE}&kind=drawing&in_session=s1`)
 })

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { appPath, appsApi, NoApp, RevisionChanged, RollbackConfirmNeeded } from "@/apps/api"
+import { appPath, appsApi, NoApp, RevisionChanged, RollbackConfirmNeeded, type AppSessionUser } from "@/apps/api"
 import { ACTIVE_REVISION, APP, DAILY, detail, OLDER_REVISION, run, RUN_ID } from "@/apps/fixture"
 import { Refused } from "@/lib/api"
 import type { TokenStorage } from "@/store"
@@ -47,6 +47,26 @@ test("pages runs and occurrences from the cursor it is given", async () => {
   expect(await client.runs(APP, "aprun_y")).toEqual({ items: [run()], next: "aprun_x" })
   expect(await client.occurrences(APP, DAILY, OCCURRENCE_CURSOR)).toEqual({ items: [], next: null })
   expect(sent.map((request) => request.path)).toEqual([`${appPath(APP)}/runs?before=aprun_y`, `${appPath(APP)}/triggers/${DAILY}/occurrences?before=${OCCURRENCE_CURSOR}`])
+})
+
+const SESSION_USERS: AppSessionUser[] = [
+  { session_id: "s-publisher", last_used_ms: 2, via: "publish" },
+  { session_id: "s-caller", last_used_ms: 1, via: "run" },
+]
+
+test("reads the sessions that used an app in the order the server lists them", async () => {
+  const { client, sent } = api(() => Response.json(SESSION_USERS))
+  expect(await client.sessionUsers(APP)).toEqual(SESSION_USERS)
+  expect(sent.map((request) => request.path)).toEqual([`${appPath(APP)}/sessions`])
+})
+
+test.each([
+  ["an unknown use", [{ ...SESSION_USERS[0], via: "edit" }]],
+  ["no session", [{ last_used_ms: 1, via: "run" }]],
+  ["no list", { sessions: SESSION_USERS }],
+])("a list of session users with %s is refused", async (_, answer) => {
+  const { client } = api(() => Response.json(answer))
+  await expect(client.sessionUsers(APP)).rejects.toThrow()
 })
 
 test("dismissing a run posts to the run's dismiss route", async () => {

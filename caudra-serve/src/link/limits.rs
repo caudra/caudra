@@ -459,12 +459,12 @@ fn describe(
     ))
 }
 
-/// How `caudra link list` names the hub whose key has the fingerprint `hub`.
+/// How `caudra link list` names the hub with the id `hub`.
 fn hub_label(store: &LinkStore, hub: &str) -> Result<String, LinkError> {
     Ok(store
         .pins()?
         .into_iter()
-        .find(|pin| pin.identity.fingerprint().to_string() == hub)
+        .find(|pin| pin.identity.node_id().to_string() == hub)
         .map_or_else(
             || hub.to_owned(),
             |pin| format!("{} ({})", pin.label, pin.id),

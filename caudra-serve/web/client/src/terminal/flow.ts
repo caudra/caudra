@@ -63,7 +63,9 @@ export interface FrameParts {
 export type FlowEvent =
   | { kind: "opened" }
   | { kind: "output"; body: Uint8Array }
-  | { kind: "control"; cursor: number; truncated: boolean }
+  /** A replay ended at `cursor`, and its last `unanswered` bytes are output
+   * no page received. */
+  | { kind: "control"; cursor: number; truncated: boolean; unanswered: number }
   /** A part of a sync socket's frame number `number`, which shows the
    * screen up to output offset `at`, and whether it is the frame's last. */
   | { kind: "frame"; number: number; at: number; body: Uint8Array; last: boolean }
@@ -80,6 +82,8 @@ export type FlowEffect =
   /** Draw a frame, then tell the socket that sent it. */
   | { kind: "frame"; number: number; body: Uint8Array }
   | { kind: "reset" }
+  /** Answer the queries in the output shown from here on. */
+  | { kind: "answering" }
   /** Stop reading the socket; the ring keeps the output for the reconnect. */
   | { kind: "close" }
   /** The screen fell so far behind the output that the page closed the socket. */
@@ -114,7 +118,7 @@ export function step(flow: Flow, event: FlowEvent): [Flow, FlowEffect[]] {
     case "output":
       return flow.mode === "raw" ? output(flow, event.body) : refused(flow)
     case "control":
-      return flow.mode === "raw" ? control(flow, event.cursor, event.truncated) : refused(flow)
+      return flow.mode === "raw" ? control(flow, event.cursor, event.truncated, event.unanswered) : refused(flow)
     case "frame":
       return frame(flow, event.number, event.at, event.body, event.last)
     case "mode":
@@ -148,13 +152,28 @@ function output(flow: Flow, body: Uint8Array): [Flow, FlowEffect[]] {
   return drained({ ...flow, held: null, socket: "drain" }, [{ kind: "close" }, { kind: "behind" }])
 }
 
-function control(flow: Flow, cursor: number, truncated: boolean): [Flow, FlowEffect[]] {
+/** Shows the replay, with an `answering` mark before its last `unanswered`
+ * bytes. */
+function control(flow: Flow, cursor: number, truncated: boolean, unanswered: number): [Flow, FlowEffect[]] {
   if (flow.replay === null) {
     return [flow, []]
   }
+  let answeredFrom = bytesOf(flow.replay) - unanswered
+  if (answeredFrom < 0) {
+    return refused(flow)
+  }
   const effects: FlowEffect[] = truncated ? [{ kind: "reset" }] : []
   for (const output of flow.replay) {
-    effects.push({ kind: "show", output })
+    if (answeredFrom >= 0 && answeredFrom < output.length) {
+      if (answeredFrom > 0) {
+        effects.push({ kind: "show", output: output.subarray(0, answeredFrom) })
+      }
+      effects.push({ kind: "answering" })
+      effects.push({ kind: "show", output: output.subarray(answeredFrom) })
+    } else {
+      effects.push({ kind: "show", output })
+    }
+    answeredFrom -= output.length
   }
   return [{ ...flow, replay: null, cursor }, effects]
 }

@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -48,6 +49,8 @@ use caudra_browser::wire::{
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
+#[cfg(unix)]
+use caudra_storage::try_node_lock;
 use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
 use futures_lite::future::poll_once;
 use futures_util::{SinkExt, StreamExt};
@@ -85,6 +88,8 @@ use super::{
     DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, DOWNLOAD_TICKET_PATH, NO_SUCH_DOWNLOAD, NO_TICKET,
     NOT_A_PROJECT, PROFILES_NEED_SERVE, SERVED_ELSEWHERE, browser_profiles, delete_browser_profile,
 };
+#[cfg(unix)]
+use super::{NODE_UNREACHABLE, RUN_BY_NODE};
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::auth::{Principal, SocketScope};
 use crate::instance::{RECORD_MODE, record_path};
@@ -916,6 +921,22 @@ fn served_by_another(state_dir: &StateDir) -> ServeLock {
     lock
 }
 
+enum Beside {
+    Server,
+    #[cfg(unix)]
+    Node,
+}
+
+/// Holds the lock of the process `beside` names until the guard drops, as that process running
+/// beside this one does.
+fn running_beside(beside: Beside, state_dir: &StateDir) -> Box<dyn Any> {
+    match beside {
+        Beside::Server => Box::new(served_by_another(state_dir)),
+        #[cfg(unix)]
+        Beside::Node => Box::new(try_node_lock(state_dir).unwrap().unwrap()),
+    }
+}
+
 /// A linked process's reach to the browsers of `state`, which `executable` would run, on a
 /// runtime of its own.
 fn linked_reach(state: &TempDir, executable: PathBuf) -> (Linked, Arc<Browsers>, Runtime) {
@@ -935,6 +956,7 @@ fn linked_reach(state: &TempDir, executable: PathBuf) -> (Linked, Arc<Browsers>,
             state_dir: storage,
             places: browsers.own_places(),
         },
+        node_here: false,
     };
     (reach, browsers, runtime)
 }
@@ -966,15 +988,43 @@ fn a_linked_process_reaches_the_server_only_while_another_process_serves(served:
     }
 }
 
-#[test]
-fn a_linked_process_stops_its_browsers_once_another_process_serves() {
+#[cfg(unix)]
+#[test_case(false ; "beside_the_node")]
+#[test_case(true ; "as_the_node")]
+fn a_linked_process_reaches_the_node_unless_it_is_that_node(node_here: bool) {
+    let state = TempDir::new().unwrap();
+    let (mut reach, browsers, _runtime) = linked_reach(&state, state.path().join(NO_BROWSER));
+    reach.node_here = node_here;
+    let _node = try_node_lock(&reach.served.state_dir).unwrap().unwrap();
+    let call = AgentCall {
+        version: AGENT_PROTOCOL_VERSION,
+        directory: state.path().to_owned(),
+        session: None,
+        request: AgentRequest::Status,
+    };
+
+    let answered = futures_lite::future::block_on(reach.call(call.clone()));
+
+    if node_here {
+        let in_process = futures_lite::future::block_on(reach.here.call(call));
+        assert_eq!(answered, in_process);
+        assert_eq!(reach.unavailable(), browsers.unavailable());
+    } else {
+        assert_eq!(answered, AgentReply::Error(NODE_UNREACHABLE.to_owned()));
+        assert_eq!(reach.unavailable().as_deref(), Some(NODE_UNREACHABLE));
+    }
+}
+
+#[test_case(Beside::Server ; "a_server")]
+#[cfg_attr(unix, test_case(Beside::Node ; "a_node"))]
+fn a_linked_process_stops_its_browsers_once_another_process_runs_them(beside: Beside) {
     let state = TempDir::new().unwrap();
     let (reach, browsers, runtime) = linked_reach(&state, env::current_exe().unwrap());
     runtime.block_on(browsers.supervisor(PROJECT_ID)).unwrap();
 
     reach.unavailable();
     let kept = browsers.supervises();
-    let _server = served_by_another(&reach.served.state_dir);
+    let _beside = running_beside(beside, &reach.served.state_dir);
     reach.unavailable();
 
     assert!(kept);
@@ -1030,14 +1080,17 @@ fn dropping_an_in_process_call_withdraws_the_approval_it_asked_for() {
     }
 }
 
-#[test]
-fn a_node_refuses_its_browser_but_its_status_while_another_process_serves_its_state() {
+#[test_case(Beside::Server => SERVED_ELSEWHERE ; "a_server")]
+#[cfg_attr(unix, test_case(Beside::Node => RUN_BY_NODE ; "a_node"))]
+fn a_node_refuses_its_browser_but_its_status_while_another_process_runs_it(
+    beside: Beside,
+) -> String {
     let fixture = Fixture::without_browser();
     let status = self_path(&super::status_path(&fixture.id));
     let ports = self_path(super::PORTS_PATH);
 
     let (refused, stopped) = {
-        let _server = served_by_another(&fixture.server.state_dir);
+        let _beside = running_beside(beside, &fixture.server.state_dir);
         (
             fixture.device(Method::GET, &ports, None),
             fixture.device(Method::GET, &status, None),
@@ -1045,14 +1098,12 @@ fn a_node_refuses_its_browser_but_its_status_while_another_process_serves_its_st
     };
     let answered = fixture.device(Method::GET, &ports, None);
 
-    assert_eq!(
-        (refused.status, error_of(&refused)),
-        (StatusCode::CONFLICT, SERVED_ELSEWHERE.to_owned())
-    );
+    assert_eq!(refused.status, StatusCode::CONFLICT);
     assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
     let stopped: BrowserStatus = serde_json::from_str(&stopped.body).unwrap();
     assert!(!stopped.running && stopped.tabs.is_empty(), "{stopped:?}");
     assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
+    error_of(&refused)
 }
 
 #[test]

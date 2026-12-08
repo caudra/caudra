@@ -266,7 +266,7 @@ test("a session the status says a linked TUI holds moves there, and the load it 
     effects.expect("OpenSocket", { key: LINKED_KEY }),
     loadFails(SESSION_IN_USE),
     effects.none(),
-    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, instance: INSTANCE, readiness: "loading" }))
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, readiness: "loading" }))
   )
 })
 
@@ -276,7 +276,7 @@ test("the address naming a session on a linked node opens it there before the st
     message({ type: "Resumed", sessionId: SESSION, node: LINKED }),
     effects.expect("ShowSession", { sessionId: SESSION }),
     effects.expect("OpenSocket", { key: LINKED_KEY }),
-    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, instance: INSTANCE }))
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED }))
   )
 })
 

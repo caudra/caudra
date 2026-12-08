@@ -20,11 +20,13 @@ use std::time::{Duration, Instant};
 
 use caudra_docs::DocsLibrary;
 use caudra_integrations::default_transport;
+#[cfg(unix)]
+use caudra_storage::node_lock_held;
 use caudra_storage::serve_record::{
     SERVE_RECORD_FILE, ServeRecordError, read_serve_record, serve_record_path,
 };
 use caudra_storage::{
-    ServeLock, StateDir, atomic_write_permissions, serve_lock_held, try_serve_lock,
+    ServeLock, StateDir, StorageError, atomic_write_permissions, serve_lock_held, try_serve_lock,
 };
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, statat, unlinkat};
@@ -32,11 +34,12 @@ use rustix::fs::{AtFlags, FileType, statat, unlinkat};
 use rustix::io::Errno;
 #[cfg(unix)]
 use rustix::process::geteuid;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::{PairingId, Secret};
-use crate::client::Client;
+use crate::client::{Client, Endpoint};
 use crate::interfaces::PairChoice;
 use crate::{
     Access, AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION,
@@ -71,6 +74,9 @@ const LEAST_ATTEMPT: Duration = Duration::from_millis(50);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HTTP_SCHEME: &str = "http://";
 const NOT_SERVER_URL: &str = "is not an http:// URL of an IP address and port";
+const SERVE_PROCESS: &str = "caudra serve";
+#[cfg(unix)]
+const NODE_PROCESS: &str = "caudra node";
 
 /// How many serve claims this process holds: a process that holds one is `caudra serve`.
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);
@@ -138,6 +144,26 @@ pub struct ServeRecord {
     pub(crate) secret: Secret,
 }
 
+impl Endpoint for ServeRecord {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn secret(&self) -> &Secret {
+        &self.secret
+    }
+
+    #[cfg(unix)]
+    fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    #[cfg(windows)]
+    fn url(&self) -> &ServerUrl {
+        &self.url
+    }
+}
+
 /// A server that answered as the process its record names, and the sign-in
 /// link it minted while answering, on this machine and on each address
 /// another device may reach it at.
@@ -175,9 +201,9 @@ pub struct Instance {
     record_path: PathBuf,
     #[cfg(unix)]
     socket_directory: PathBuf,
-    /// Where this instance bound its socket, the only socket it removes.
+    /// The only socket this instance removes.
     #[cfg(unix)]
-    bound_in: Option<File>,
+    bound: Option<PrivateSocket>,
 }
 
 impl Instance {
@@ -322,33 +348,20 @@ impl Instance {
             #[cfg(unix)]
             socket_directory: socket_directory(state_dir),
             #[cfg(unix)]
-            bound_in: None,
+            bound: None,
         };
         CLAIMS.fetch_add(1, Ordering::Relaxed);
         remove_if_present(&instance.record_path)?;
         Ok(Some(instance))
     }
 
-    /// Binds the socket the command line reaches this server over, in a
-    /// directory only this user may enter. The umask sets the socket's own
-    /// mode, so that directory is what keeps other users from connecting,
-    /// from the moment the socket exists. Nothing names it until
+    /// Binds the socket the command line reaches this server over, as
+    /// [`PrivateSocket::bind`] does. Nothing names it until
     /// [`Self::publish`].
     #[cfg(unix)]
     pub(crate) fn listen(&mut self) -> Result<UnixListener, ServeError> {
-        let path = self.socket_path();
-        if path.as_os_str().len() > MAX_SOCKET_PATH {
-            return Err(ServeError::SocketPathTooLong {
-                path,
-                max: MAX_SOCKET_PATH,
-            });
-        }
-        let directory = open_private_directory(&self.socket_directory)?;
-        remove_own_socket(&directory, &path)?;
-        let listener =
-            UnixListener::bind(&path).map_err(|source| ServeError::BindSocket { path, source })?;
-        self.bound_in = Some(directory);
-        listener.set_nonblocking(true)?;
+        let (socket, listener) = PrivateSocket::bind(&self.socket_directory)?;
+        self.bound = Some(socket);
         Ok(listener)
     }
 
@@ -382,15 +395,53 @@ impl Instance {
     }
 
     pub(crate) fn withdraw(&self) {
-        if let Err(error) = remove_own_record(&self.record_path) {
+        if let Err(error) = remove_own_record::<ServeRecord>(&self.record_path) {
             tracing::warn!(path = %self.record_path.display(), %error, "serve record left in place");
         }
         #[cfg(unix)]
-        if let Some(directory) = &self.bound_in {
-            let socket = self.socket_path();
-            if let Err(error) = remove_own_socket(directory, &socket) {
-                tracing::warn!(path = %socket.display(), %error, "serve socket left in place");
-            }
+        if let Some(socket) = &self.bound {
+            socket.remove();
+        }
+    }
+}
+
+/// A socket bound in a directory only this user may enter, by the process
+/// that removes it.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct PrivateSocket {
+    directory: File,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl PrivateSocket {
+    /// Binds [`SOCKET_FILE`] in `directory`, which it creates or checks as
+    /// [`open_private_directory`] does, in place of a socket of this user's
+    /// that a process that died left there. The umask sets the socket's own
+    /// mode, so that directory is what keeps other users from connecting,
+    /// from the moment the socket exists.
+    pub(crate) fn bind(directory: &Path) -> Result<(Self, UnixListener), ServeError> {
+        let path = directory.join(SOCKET_FILE);
+        if path.as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(ServeError::SocketPathTooLong {
+                path,
+                max: MAX_SOCKET_PATH,
+            });
+        }
+        let directory = open_private_directory(directory)?;
+        remove_own_socket(&directory, &path)?;
+        let listener = UnixListener::bind(&path).map_err(|source| ServeError::BindSocket {
+            path: path.clone(),
+            source,
+        })?;
+        listener.set_nonblocking(true)?;
+        Ok((Self { directory, path }, listener))
+    }
+
+    pub(crate) fn remove(&self) {
+        if let Err(error) = remove_own_socket(&self.directory, &self.path) {
+            tracing::warn!(path = %self.path.display(), %error, "socket left in place");
         }
     }
 }
@@ -414,7 +465,7 @@ fn socket_directory(state_dir: &StateDir) -> PathBuf {
 /// Whoever may write to the state directory may replace what the server
 /// keeps there, so it must be this user's and closed to other writers.
 #[cfg(unix)]
-fn ensure_state_dir_private(path: &Path) -> Result<(), ServeError> {
+pub(crate) fn ensure_state_dir_private(path: &Path) -> Result<(), ServeError> {
     let metadata = fs::metadata(path)?;
     let uid = metadata.uid();
     if uid != geteuid().as_raw() {
@@ -522,8 +573,14 @@ fn confirm(
     })
 }
 
-/// The record at `path`, read as [`read_serve_record`] does.
 pub(crate) fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError> {
+    read_private_record(path)
+}
+
+/// The record at `path`, read as [`read_serve_record`] does.
+pub(crate) fn read_private_record<R: DeserializeOwned>(
+    path: &Path,
+) -> Result<Option<R>, ServeError> {
     read_serve_record(path).map_err(|error| match error {
         ServeRecordError::Json { path, source } => ServeError::Record { path, source },
         ServeRecordError::NotYours { path, uid } => ServeError::RecordNotYours { path, uid },
@@ -533,14 +590,38 @@ pub(crate) fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError
     })
 }
 
-/// Whether a `caudra serve` other than this process serves `state_dir` now. A process that holds
-/// a serve claim is that server, and answers without touching the disk.
-pub(crate) fn served_elsewhere(state_dir: &StateDir) -> bool {
+/// The process that runs the browsers of a state directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserHost {
+    Here,
+    Serve,
+    #[cfg(unix)]
+    Node,
+}
+
+/// Which process runs the browsers of `state_dir` now: its `caudra serve`, else its `caudra
+/// node` unless this process is that node (`node_here`), else this process. A process that
+/// holds a serve claim is that server, and answers without touching the disk.
+pub(crate) fn browser_host(
+    state_dir: &StateDir,
+    #[cfg_attr(not(unix), expect(unused_variables))] node_here: bool,
+) -> BrowserHost {
     if serves_here() {
-        return false;
+        return BrowserHost::Here;
     }
-    serve_lock_held(state_dir).unwrap_or_else(|error| {
-        tracing::debug!(%error, "could not tell whether `caudra serve` runs");
+    if held(serve_lock_held(state_dir), SERVE_PROCESS) {
+        return BrowserHost::Serve;
+    }
+    #[cfg(unix)]
+    if !node_here && held(node_lock_held(state_dir), NODE_PROCESS) {
+        return BrowserHost::Node;
+    }
+    BrowserHost::Here
+}
+
+fn held(probed: Result<bool, StorageError>, process: &str) -> bool {
+    probed.unwrap_or_else(|error| {
+        tracing::debug!(%error, process, "could not tell whether the process runs");
         false
     })
 }
@@ -550,14 +631,17 @@ pub(crate) fn serves_here() -> bool {
     CLAIMS.load(Ordering::Relaxed) > 0
 }
 
-fn remove_own_record(path: &Path) -> Result<(), ServeError> {
-    if read_record(path)?.is_some_and(|record| record.pid == process::id()) {
+/// Removes the record at `path` while it names this process.
+pub(crate) fn remove_own_record<R: Endpoint + DeserializeOwned>(
+    path: &Path,
+) -> Result<(), ServeError> {
+    if read_private_record::<R>(path)?.is_some_and(|record| record.pid() == process::id()) {
         fs::remove_file(path)?;
     }
     Ok(())
 }
 
-fn remove_if_present(path: &Path) -> Result<(), ServeError> {
+pub(crate) fn remove_if_present(path: &Path) -> Result<(), ServeError> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
@@ -600,6 +684,7 @@ mod tests {
     use caudra_agent::peers::ReleaseWhen;
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::OpenSession;
+    use caudra_storage::try_node_lock;
     #[cfg(unix)]
     use caudra_terminal_host::bounded_process::{ProcessError, ProcessGroups, run_apart};
     use http::StatusCode;
@@ -633,6 +718,11 @@ mod tests {
     const STOP_REFUSED: &str = "a session would not stop";
     #[cfg(unix)]
     const GIT_LEFT_RUNNING: &str = "a claimant won while worktree git the kill left ran on";
+    /// Only on Unix does a node publish the socket its browsers answer on.
+    #[cfg(unix)]
+    const BESIDE_A_NODE: BrowserHost = BrowserHost::Node;
+    #[cfg(not(unix))]
+    const BESIDE_A_NODE: BrowserHost = BrowserHost::Here;
     #[cfg(unix)]
     const NOTHING_LEFT: &str = "the timed-out command was no longer tracked";
     #[cfg(unix)]
@@ -781,11 +871,14 @@ mod tests {
         AnotherProcess,
     }
 
-    #[test_case(Serving::Nobody => false; "no_server")]
-    #[test_case(Serving::DeadServer => false; "a_record_a_dead_server_left")]
-    #[test_case(Serving::ThisProcess => false; "this_process")]
-    #[test_case(Serving::AnotherProcess => true; "another_process")]
-    fn only_another_live_server_serves_elsewhere(serving: Serving) -> bool {
+    enum NodeRuns {
+        Nowhere,
+        InAnotherProcess,
+        InThisProcess,
+    }
+
+    /// The browser host of a state directory as `serving` and `node` describe it.
+    fn host_beside(serving: Serving, node: NodeRuns) -> BrowserHost {
         let (_temp, state_dir) = state_dir();
         if matches!(serving, Serving::DeadServer) {
             write_record(&state_dir, &closed().record(process::id().wrapping_add(1)));
@@ -793,8 +886,31 @@ mod tests {
         let _claim = matches!(serving, Serving::ThisProcess).then(|| won(&state_dir));
         let _other = matches!(serving, Serving::AnotherProcess)
             .then(|| try_serve_lock(&state_dir).unwrap().unwrap());
+        let _node = (!matches!(node, NodeRuns::Nowhere))
+            .then(|| try_node_lock(&state_dir).unwrap().unwrap());
 
-        served_elsewhere(&state_dir)
+        browser_host(&state_dir, matches!(node, NodeRuns::InThisProcess))
+    }
+
+    #[test_case(Serving::Nobody => BrowserHost::Here; "no_server")]
+    #[test_case(Serving::DeadServer => BrowserHost::Here; "a_record_a_dead_server_left")]
+    #[test_case(Serving::ThisProcess => BrowserHost::Here; "this_process")]
+    #[test_case(Serving::AnotherProcess => BrowserHost::Serve; "another_process")]
+    fn only_another_live_server_runs_the_browsers_elsewhere(serving: Serving) -> BrowserHost {
+        host_beside(serving, NodeRuns::Nowhere)
+    }
+
+    #[test_case(Serving::Nobody, NodeRuns::InAnotherProcess => BESIDE_A_NODE; "a_node_beside")]
+    #[test_case(Serving::Nobody, NodeRuns::InThisProcess => BrowserHost::Here; "the_node_itself")]
+    #[test_case(Serving::AnotherProcess, NodeRuns::InAnotherProcess => BrowserHost::Serve; "a_server_and_a_node_beside")]
+    #[test_case(Serving::AnotherProcess, NodeRuns::InThisProcess => BrowserHost::Serve; "the_node_beside_a_server")]
+    #[test_case(Serving::ThisProcess, NodeRuns::InAnotherProcess => BrowserHost::Here; "the_server_beside_a_node")]
+    #[test_case(Serving::DeadServer, NodeRuns::Nowhere => BrowserHost::Here; "no_node")]
+    fn a_node_runs_the_browsers_only_where_no_server_runs(
+        serving: Serving,
+        node: NodeRuns,
+    ) -> BrowserHost {
+        host_beside(serving, node)
     }
 
     #[test_case(false; "absent")]

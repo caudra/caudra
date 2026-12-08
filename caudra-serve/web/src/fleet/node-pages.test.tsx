@@ -9,7 +9,9 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { NO_SUCH_NODE, NodeCredentialsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
 import { LOADING_CREDENTIALS, LOADING_SETTINGS, REVOKED_CREDENTIALS, selectAll } from "@/nodes/fleet"
 import { PAGE_SIZE } from "@/lib/pages"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
+import { LIBRARY_READ_OPERATION } from "@/library/api"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath, schemaPath, settingsPath, type SettingField } from "@/settings/api"
 import { USES_REFERENCE } from "@/settings/form"
@@ -24,15 +26,15 @@ const READING_POLL_MS = 1_000
 const MICROTASK_TURNS = 20
 const FIRST_READING = "5h · 88% used"
 const NEW_READING = "5h · 40% used"
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const UNKNOWN = nodeIdSchema.parse("u".repeat(43))
+const GPU = testNodeId("gpu")
+const UNKNOWN = testNodeId("unknown")
 const NODE: LinkedNode = {
   id: GPU, label: "gpu", kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
   scopes: [], created_at: null, last_seen: null, revoked_at: null,
 }
 
-const NAS: LinkedNode = { ...NODE, id: nodeIdSchema.parse("n".repeat(43)), label: "nas" }
-const REVOKED: LinkedNode = { ...NODE, id: nodeIdSchema.parse("r".repeat(43)), label: "old", online: false, revoked_at: 1 }
+const NAS: LinkedNode = { ...NODE, id: testNodeId("nas"), label: "nas" }
+const REVOKED: LinkedNode = { ...NODE, id: testNodeId("revoked"), label: "old", online: false, revoked_at: 1 }
 const SERVER_ERROR = 500
 const LISTING_FAILED = "listing failed"
 const MANY = 500
@@ -57,7 +59,7 @@ const SETTINGS: Record<string, unknown> = {
   },
 }
 /** `count` paired nodes named in order. */
-const fleet = (count: number) => Array.from({ length: count }, (_, index): LinkedNode => ({ ...NODE, id: nodeIdSchema.parse(index.toString(36).padStart(43, "0")), label: `node ${String(index).padStart(3, "0")}` }))
+const fleet = (count: number) => Array.from({ length: count }, (_, index): LinkedNode => ({ ...NODE, id: testNodeId(String(index)), label: `node ${String(index).padStart(3, "0")}` }))
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -118,7 +120,7 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
 }
 
 test("a node's pages name it and mark the section shown", async () => {
-  await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>)
+  await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>, [NODE], CREDENTIALS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [LIBRARY_READ_OPERATION] } })
 
   expect(document.querySelector("h1")?.textContent).toBe(NODE.label)
   const tabs = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Node pages"] a')]
@@ -129,8 +131,18 @@ test("a node's pages name it and mark the section shown", async () => {
     [`/nodes/${GPU}/models`, null],
     [`/nodes/${GPU}/mcp`, null],
     [`/nodes/${GPU}/env`, null],
+    [`/nodes/${GPU}/library`, null],
     [`/nodes/${GPU}/settings`, null],
   ])
+})
+
+test.each([
+  ["hides it elsewhere", "credentials", false],
+  ["keeps it on its own address", "library", true],
+] as const)("a node that does not let the page read its library %s", async (_, section, shown) => {
+  await mountAt(`/nodes/${GPU}/${section}`, <NodePage>{null}</NodePage>, [NODE], CREDENTIALS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [] } })
+
+  expect(document.querySelector('nav[aria-label="Node pages"] a[data-testid="node-section-library"]') !== null).toBe(shown)
 })
 
 test("a settings section's address marks the Settings tab", async () => {

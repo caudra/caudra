@@ -1,9 +1,9 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { LinkEnd } from "@/lib/link-end"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
 import { LinkingUnavailable, nodesApi, type Invitation, type LinkedNode } from "@/nodes/api"
-import { instanceKey, instancePolicy, NO_INSTANCE, sessionTarget } from "@/nodes/routing"
+import { instancePolicy, NO_INSTANCE, sessionOn, targetKey } from "@/nodes/routing"
 import type { NodePresence } from "@/events/stream"
 import type { AppState } from "@/store"
 import { chatOpenFor, sessionNode, waitsForChat } from "@/store/chat"
@@ -24,7 +24,6 @@ export interface Machine {
   hub?: true
 }
 
-const SHORT_ID = 8
 const TERMINAL_SERVICE = "terminal"
 const NO_NODES: LinkedNode[] = []
 
@@ -104,6 +103,14 @@ export function linkedMachines(state: Pick<NodesState, "nodeListing">): LinkedNo
   return remoteMachines(state).filter((node) => node.online)
 }
 
+/** Whether the page cannot reach `node` now: once the hub listed its nodes, one it lists offline,
+ * revoked, or not at all. The server's own is always reachable. */
+export function nodeOffline(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
+  if (node === SELF_NODE || state.nodeListing === null) return false
+  const listed = listedNode(state, node)
+  return listed === undefined || !listed.online || listed.revoked_at !== null
+}
+
 /** Whether the hub revoked `node`. */
 export function isRevoked(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
   return (listedNode(state, node)?.revoked_at ?? null) !== null
@@ -115,9 +122,9 @@ export function servesTerminals(node: LinkedNode): boolean {
 }
 
 /** Why `node` starts no session for this server now, or null when it does. */
-export function newSessionRefusal(node: LinkedNode, instance?: string): string | null {
+export function newSessionRefusal(node: LinkedNode): string | null {
   if (!node.online) return OFFLINE
-  const policies = node.instances.filter((row) => instance === undefined || row.instance === instance).map(({ policy }) => policy)
+  const policies = node.instances.map(({ policy }) => policy)
   if (policies.length === 0) return NO_INSTANCE
   if (policies.every((policy) => policy.paused)) return PAUSED
   return policies.some((policy) => !policy.paused && policy.allow_new_sessions) ? null : NO_NEW_SESSIONS
@@ -125,7 +132,7 @@ export function newSessionRefusal(node: LinkedNode, instance?: string): string |
 
 /** The node's name as the hub lists it, or the start of its id until listed. */
 export function nodeLabel(state: Pick<NodesState, "nodeListing">, node: NodeId): string {
-  return listedNode(state, node)?.label ?? `${node.slice(0, SHORT_ID)}…`
+  return listedNode(state, node)?.label ?? shortNodeId(node)
 }
 
 /** The name the hub goes by. */
@@ -172,15 +179,14 @@ export function sendsLater(state: AppState, sessionId: string): boolean {
 }
 
 function reachOf(state: AppState, node: NodeId, sessionId: string | null): Reach {
-  const instance = sessionId === null ? undefined : sessionTarget(state, sessionId).instance ?? state.statuses[sessionId]?.held_by?.instance
-  const chat = state.nodeChats[instanceKey(node, instance)]
+  const chat = state.nodeChats[targetKey(sessionId === null ? { node } : sessionOn(node, sessionId))]
   const listed = listedNode(state, node)
   if (listed?.revoked_at != null) return "revoked"
   if (chat?.ended) return chat.ended
   if (listed?.online === false && listed.incompatible === true) return "version"
   if ((sessionId !== null && state.statuses[sessionId]?.offline) || listed?.online === false) return "offline"
   if (chat?.connection === "reconnecting" || chat?.connection === "connecting") return "reconnecting"
-  if (instancePolicy(listed, instance)?.paused) return "paused"
+  if (instancePolicy(listed, sessionId === null ? undefined : state.statuses[sessionId]?.held_by?.instance)?.paused) return "paused"
   return "online"
 }
 

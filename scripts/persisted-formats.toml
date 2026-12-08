@@ -21,7 +21,9 @@ path = "caudra-config/src/link_limits.rs"
 const = "LIMITS_VERSION"
 # v1 keeps a node's workload limits beside its hub pins: its own, and the
 # managing hub's with the management revision it set them under. caudra.toml
-# version 9 moved the node's own out of [link].
+# version 9 moved the node's own out of [link]. v2 names the managing hub by its
+# `node_` id. Loading a v1 file reads its fingerprint id as that node id. An
+# older build refuses a v2 file.
 kind = "record"
 
 [[tracked]]
@@ -30,6 +32,8 @@ path = "caudra-link/src/trust.rs"
 const = "HUBS_VERSION"
 # v2 adds the revision a managing hub's enrollment is checked against.
 # Loading a v1 file starts it at 0. An older build refuses a v2 file.
+# v3 names each hub by its `node_` id. Loading a v1 or v2 file reads each
+# fingerprint id as that node id. An older build refuses a v3 file.
 kind = "record"
 
 [[tracked]]
@@ -38,7 +42,30 @@ path = "caudra-serve/src/link/hub_credentials.rs"
 const = "HUB_CREDENTIALS_VERSION"
 # v1 lists which of the hub's credentials each node may lease, with no secrets.
 # v2 adds the ids of the hub's shell variable entries each node holds. Loading
-# a v1 file gives every node none. An older build refuses a v2 file.
+# a v1 file gives every node none. An older build refuses a v2 file. v3 keys
+# nodes by `node_` id. Loading a v1 or v2 file reads each fingerprint id as
+# that node id. An older build refuses a v3 file. v4 adds the ids of the hub
+# library entries each node and the hub itself hold. Loading a v3 file gives
+# every holder none. An older build refuses a v4 file.
+kind = "record"
+
+[[tracked]]
+name = "serve-library"
+path = "caudra-serve/src/link/library_store.rs"
+const = "LIBRARY_VERSION"
+# v1 lists the skills, system prompt profiles and commands the hub keeps to
+# assign, by id, kind, name, description and the revision of their files,
+# which owner-only directories beside it hold under each entry's id and
+# revision.
+kind = "record"
+
+[[tracked]]
+name = "hub-managed-manifest"
+path = "caudra-serve/src/manage/library/mirror.rs"
+const = "HUB_MANAGED_MANIFEST_VERSION"
+# v1 is the node's list of the hub library entries its managing hub assigned
+# it, under `<state>/hub-managed/`: the hub's node id, and each entry's id,
+# kind, name, revision and files with their sizes and SHA-256 digests.
 kind = "record"
 
 [[tracked]]
@@ -56,7 +83,9 @@ name = "link-hub-credentials"
 path = "caudra-serve/src/link/hub_leases.rs"
 const = "HUB_LEASES_VERSION"
 # v1 is the node's copy of the hub credentials each paired hub lets it use,
-# names only, so they stay listed while the hub is unreachable.
+# names only, so they stay listed while the hub is unreachable. v2 keys hubs
+# by `node_` id. Loading a v1 file reads each fingerprint id as that node id.
+# An older build drops a v2 file's list until the hub tells it again.
 kind = "record"
 
 [[tracked]]
@@ -69,7 +98,9 @@ const = "NODES_VERSION"
 # v4 adds the ids of removed nodes, whose links the hub refuses as removed
 # until a new invitation pairs them, with whether the hub still has to take
 # back what it lent one and when the hub revoked one during its removal.
-# Loading a v3 file removes none.
+# Loading a v3 file removes none. v5 names nodes, removed ones too, by
+# `node_` id. Loading an older file reads each fingerprint id as that node id.
+# An older build refuses a v5 file.
 kind = "record"
 
 [[tracked]]
@@ -90,7 +121,9 @@ const = "WIRE_VERSION"
 # adds the hello's `management` and the `management` message, by which a node
 # tells each hub whether it manages the node. v9 adds the shell variables a
 # hub lends (`hub_lending`'s `variables`, the `shell_variable` lease and its
-# `value` grant), which a node that predates it refuses as unknown.
+# `value` grant), which a node that predates it refuses as unknown. v10 names
+# nodes and hubs by `node_` TypeIDs instead of their key's fingerprint,
+# including the ids the `mail` channel's frames carry, so MAIL_VERSION stays.
 kind = "protocol"
 
 [[tracked]]
@@ -177,6 +210,15 @@ path = "caudra-agent/src/memory/sync.rs"
 const = "MEMORY_SYNC_VERSION"
 # The `memory` channel's frames, negotiated through the `memory` hello feature
 # rather than WIRE_VERSION; another version closes the channel, not the link.
+kind = "protocol"
+
+[[tracked]]
+name = "library-sync-frames"
+path = "caudra-serve/src/link/library_sync.rs"
+const = "LIBRARY_SYNC_VERSION"
+# The `library` channel's frames, negotiated through the `library` hello
+# feature rather than WIRE_VERSION; another version closes the channel, not
+# the link.
 kind = "protocol"
 
 [[tracked]]
@@ -388,6 +430,36 @@ const = "PRE_REMOVAL_NODES_VERSION"
 reason = "The nodes.json version before removed nodes, which loading upgrades, fixed history and never written"
 
 [[exempt]]
+path = "caudra-serve/src/link/registry.rs"
+const = "PRE_NODE_ID_NODES_VERSION"
+reason = "The nodes.json version before node_ ids, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/hub_credentials.rs"
+const = "PRE_NODE_ID_HUB_CREDENTIALS_VERSION"
+reason = "The hub-credentials.json version before node_ ids, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/hub_leases.rs"
+const = "PRE_NODE_ID_HUB_LEASES_VERSION"
+reason = "The node's hub-credentials.json version before node_ ids, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-link/src/trust.rs"
+const = "PRE_NODE_ID_HUBS_VERSION"
+reason = "The hubs.json version before node_ ids, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-config/src/link_limits.rs"
+const = "PRE_NODE_ID_LIMITS_VERSION"
+reason = "The link-limits.json version before node_ ids, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/hub_credentials.rs"
+const = "PRE_LIBRARY_HUB_CREDENTIALS_VERSION"
+reason = "The hub-credentials.json version before library entries, which loading upgrades, fixed history and never written"
+
+[[exempt]]
 path = "caudra-serve/src/link/hub_credentials.rs"
 const = "PRE_VARIABLES_HUB_CREDENTIALS_VERSION"
 reason = "The hub-credentials.json version before lent shell variables, which loading upgrades, fixed history and never written"
@@ -406,6 +478,16 @@ reason = "Old protocol fixture for the version rejection test, compiled only und
 path = "caudra-link/src/conformance.rs"
 const = "PRE_LENT_VARIABLES_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_NODE_ID_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/node_ids.rs"
+const = "VERSION"
+reason = "The caudra.db schema version whose migration step this module runs, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

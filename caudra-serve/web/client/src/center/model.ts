@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 import { APP_NAME } from "@/apps/name"
-import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { canonicalNodePath, nodeIdSchema, type NodeId } from "@/lib/node"
 import type { SessionGroup } from "@/projects/api"
 
 /** Where a browser kept its one layout before each scope had its own. */
@@ -35,10 +35,9 @@ export type GroupId = string
 export type Orientation = "horizontal" | "vertical"
 export type Edge = "left" | "right" | "top" | "bottom"
 
-/** A checkout files and diffs come from, on the machine and instance that listed it. */
+/** A checkout files and diffs come from, on the machine that listed it. */
 export interface WorktreeRef {
   node: NodeId
-  instance?: string
   worktree: string
 }
 
@@ -55,10 +54,10 @@ export interface CompareSide {
 export type CenterTab =
   /** The overview of what goes on in the scope, and where new sessions start. */
   | { kind: "home" }
-  /** A session's chat, on the machine and instance it was shown on. */
-  | { kind: "chat"; session: string; node: NodeId; instance?: string }
-  /** A chat yet to start, which asks where, beside `cwd` on `node` and `instance` when given, offering `prompt` as its first. */
-  | { kind: "chat-new"; nonce: string; node?: NodeId; instance?: string; cwd?: string; prompt?: string }
+  /** A session's chat, on the machine it was shown on. */
+  | { kind: "chat"; session: string; node: NodeId }
+  /** A chat yet to start, which asks where, beside `cwd` on `node` when given, offering `prompt` as its first. */
+  | { kind: "chat-new"; nonce: string; node?: NodeId; cwd?: string; prompt?: string }
   | { kind: "change-request"; host: string; repo: string; number: number }
   | { kind: "pull-requests"; host?: string; repo?: string }
   /** An app's UI, at the revision the server runs. */
@@ -106,9 +105,11 @@ export type ChatTab = Extract<CenterTab, { kind: "chat" }>
  *   it is a new chat, else a new tab opens
  * - `group`: in that pane, at `index` among its tabs when given
  * - `split`: in a new pane on the `split` edge of pane `beside`
- * - `bind`: in place of the new chat tab that started it */
+ * - `bind`: in place of the new chat tab that started it
+ * - `background`: nowhere, leaving the address and the tabs as they are */
 export type ChatPlacement =
   | "route"
+  | "background"
   | "follow"
   | "retarget"
   | "tab"
@@ -176,7 +177,7 @@ export type SavedLayouts = Record<string, SavedLayout>
 
 /** Tells a project row from its main checkout's row, which share a root. */
 export function scopeKey(scope: SessionGroup | null): string {
-  return scope === null ? ALL_SCOPE : `${scope.instance ?? ""}:${scope.sessions}`
+  return scope === null ? ALL_SCOPE : scope.sessions
 }
 
 /** `layouts` with `layout` kept for `scope`, less the ones shown longest
@@ -195,8 +196,8 @@ export function savedTabs(layouts: SavedLayouts): CenterTab[] {
   return Object.values(layouts).flatMap(({ layout }) => Object.values(layout.tabs))
 }
 
-export function chatTab(session: string, node: NodeId, instance?: string): ChatTab {
-  return instance === undefined ? { kind: "chat", session, node } : { kind: "chat", session, node, instance }
+export function chatTab(session: string, node: NodeId): ChatTab {
+  return { kind: "chat", session, node }
 }
 
 export function chatTabId(session: string): TabId {
@@ -225,8 +226,8 @@ export function browserProjectKey(node: NodeId, project: string): string {
   return `${node}/${encodeURIComponent(project)}`
 }
 
-export function worktreeKey({ node, instance, worktree }: WorktreeRef): string {
-  return [node, instance ?? "", worktree].map(encodeURIComponent).join("/")
+export function worktreeKey({ node, worktree }: WorktreeRef): string {
+  return [node, worktree].map(encodeURIComponent).join("/")
 }
 
 export function isWorktreeTab(tab: CenterTab): tab is WorktreeTab {
@@ -242,8 +243,8 @@ function diffRevisions({ target, base, revision }: Extract<CenterTab, { kind: "d
   return revision ? `@${base ? `${base}..` : ""}${revision}` : ""
 }
 
-export function worktreeRef({ node, instance, worktree }: WorktreeRef): WorktreeRef {
-  return instance === undefined ? { node, worktree } : { node, instance, worktree }
+export function worktreeRef({ node, worktree }: WorktreeRef): WorktreeRef {
+  return { node, worktree }
 }
 
 export function tabId(tab: CenterTab): TabId {
@@ -593,7 +594,7 @@ export function splitWith(layout: CenterLayout, id: TabId, target: GroupId, edge
 
 /** Shows the chat `tab` as `placement` says. */
 export function placeChat(layout: CenterLayout, tab: ChatTab, placement: ChatPlacement, newId: () => string): CenterLayout {
-  if (placement === "route") return layout
+  if (placement === "route" || placement === "background") return layout
   const id = tabId(tab)
   const open = layout.tabs[id] !== undefined
   if (typeof placement === "object") {
@@ -742,13 +743,13 @@ export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => bo
 }
 
 const commitId = z.string().regex(/^[0-9a-f]+$/)
-const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }
+const worktreeRefFields = { node: nodeIdSchema, worktree: z.string().min(1) }
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const compareSide = z.strictObject({ rev: z.string().min(1).max(MAX_REVISION_SPEC).optional(), path: z.string().min(1).optional() })
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("home") }),
-  z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema, instance: z.string().min(1).optional() }),
-  z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional(), cwd: z.string().min(1).optional(), prompt: z.string().optional() }),
+  z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema }),
+  z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), cwd: z.string().min(1).optional(), prompt: z.string().optional() }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("app"), app: z.string().regex(APP_NAME) }),
@@ -811,6 +812,20 @@ function upgradeSingleChat(stored: unknown): unknown {
   return { ...layout, version: LAYOUT_VERSION, groups, tabs }
 }
 
+/** `stored` less the process of its node it named, which tabs and scopes
+ * saved before the hub routed each session to its holder did. */
+function withoutInstance(stored: unknown): unknown {
+  if (stored === null || typeof stored !== "object" || !("instance" in stored)) return stored
+  const { instance: _, ...rest } = stored
+  return rest
+}
+
+function withoutInstances(stored: unknown): unknown {
+  const layout = stored as { tabs?: unknown } | null
+  if (layout?.tabs === null || typeof layout?.tabs !== "object") return stored
+  return { ...layout, tabs: Object.fromEntries(Object.entries(layout.tabs).map(([id, tab]) => [id, withoutInstance(tab)])) }
+}
+
 /** The layout `text` holds, repaired to keep every rule the operations
  * keep, or the default one. A placeholder for a page never made goes, since
  * opening it again would make another page. */
@@ -823,7 +838,7 @@ export function parseLayout(text: string | null): CenterLayout {
   }
 }
 
-const scopeSchema = z.strictObject({ root: z.string().min(1), sessions: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional() })
+const scopeSchema = z.preprocess(withoutInstance, z.strictObject({ root: z.string().min(1), sessions: z.string().min(1), node: nodeIdSchema.optional() }))
 const layoutsSchema = z.strictObject({
   version: z.literal(LAYOUTS_VERSION),
   sets: z.record(z.string(), z.strictObject({ scope: scopeSchema.nullable(), layout: z.unknown(), used: z.number() })),
@@ -842,11 +857,13 @@ export function parseLayouts(text: string | null): SavedLayouts {
     return {}
   }
   const layouts: SavedLayouts = {}
-  const kept = Object.entries(parsed.sets)
-    .filter(([key, { scope }]) => key === scopeKey(scope))
-    .sort(([, a], [, b]) => b.used - a.used)
+  const kept = Object.values(parsed.sets)
+    .sort((a, b) => b.used - a.used)
     .slice(0, MAX_SAVED_SCOPES)
-  for (const [key, { scope, layout, used }] of kept) layouts[key] = { scope, layout: repairLayout(layout), used }
+  for (const { scope: stored, layout, used } of kept) {
+    const scope = stored && { ...stored, sessions: canonicalNodePath(stored.sessions) }
+    layouts[scopeKey(scope)] ??= { scope, layout: repairLayout(layout), used }
+  }
   return layouts
 }
 
@@ -857,7 +874,7 @@ export function storedLayouts(layouts: SavedLayouts): string {
 function repairLayout(stored: unknown): CenterLayout {
   let parsed: z.infer<typeof layoutSchema>
   try {
-    const result = layoutSchema.safeParse(upgradeSingleChat(stored))
+    const result = layoutSchema.safeParse(withoutInstances(upgradeSingleChat(stored)))
     if (!result.success) return DEFAULT_LAYOUT
     parsed = result.data
   } catch {
@@ -865,21 +882,32 @@ function repairLayout(stored: unknown): CenterLayout {
   }
   const tabs: Record<TabId, CenterTab> = {}
   const groups: Record<GroupId, TabGroup> = {}
+  /** The id the tab saved under `key` has now, which a key saved before node ids took their `node_` form lacks. */
+  const idOf = (key: TabId | undefined) => {
+    const tab = key === undefined ? undefined : parsed.tabs[key]
+    return tab && tabId(tab)
+  }
   for (const group of groupOrder(parsed.root)) {
     const stored = parsed.groups[group]
     if (stored === undefined || groups[group] !== undefined) continue
-    const kept = stored.tabs.filter((id) => {
-      const tab = parsed.tabs[id]
-      if (tab === undefined || tab.kind === "browser-new" || tabs[id] !== undefined || tabId(tab) !== id) return false
+    const kept: TabId[] = []
+    let pinned = 0
+    stored.tabs.forEach((key, index) => {
+      const tab = parsed.tabs[key]
+      if (tab === undefined || tab.kind === "browser-new") return
+      const id = tabId(tab)
+      if (tabs[id] !== undefined) return
       tabs[id] = tab
-      return true
+      kept.push(id)
+      if (index < (stored.pinned ?? 0)) pinned++
     })
     if (kept.length === 0) continue
-    const recent = stored.recent.filter((id) => kept.includes(id))
-    const active = kept.includes(stored.active) ? stored.active : (recent[0] ?? kept[0]!)
-    const pinned = kept.filter((id) => stored.tabs.indexOf(id) < (stored.pinned ?? 0)).length
+    const recent = stored.recent.map(idOf).filter((id): id is TabId => id !== undefined && kept.includes(id))
+    const storedActive = idOf(stored.active)
+    const active = storedActive !== undefined && kept.includes(storedActive) ? storedActive : (recent[0] ?? kept[0]!)
     const repaired = withPinned({ tabs: kept, active, recent: remember(recent, active) }, pinned)
-    groups[group] = stored.preview !== undefined && kept.indexOf(stored.preview) >= pinned ? { ...repaired, preview: stored.preview } : repaired
+    const preview = idOf(stored.preview)
+    groups[group] = preview !== undefined && kept.indexOf(preview) >= pinned ? { ...repaired, preview } : repaired
   }
   const placed = new Set<GroupId>()
   const placeOnce = (group: GroupId) => {

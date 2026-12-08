@@ -116,7 +116,7 @@ export default function PlaybackPreview({
   const player = useRef<HTMLMediaElement | null>(null)
   const session = useRef<ReturnType<typeof playbackSession> | null>(null)
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const [error, setError] = useState("")
   const key = mediaKey(item)
   const source = useRef(item.source)
@@ -136,7 +136,7 @@ export default function PlaybackPreview({
       session.current = null
       const controller = new AbortController()
       let url = ""
-      sourceObjectUrl(source.current, controller.signal, worktree(), node, instance).then(
+      sourceObjectUrl(source.current, controller.signal, worktree(), node).then(
         (made) => {
           url = made
           if (controller.signal.aborted) URL.revokeObjectURL(made)
@@ -155,7 +155,7 @@ export default function PlaybackPreview({
     const playback = playbackSession(
       element,
       (signal) =>
-        playTicket(source.current, signal, worktree(), mediaRequest, node, instance).catch((error: unknown) => {
+        playTicket(source.current, signal, worktree(), mediaRequest, node).catch((error: unknown) => {
           if (changedSince(error)) heard.current?.()
           throw error
         }),
@@ -163,7 +163,7 @@ export default function PlaybackPreview({
     )
     session.current = playback
     return () => playback.dispose()
-  }, [key, item.kind, worktree, node, instance])
+  }, [key, item.kind, worktree, node])
   return (
     <section
       className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-auto p-4"

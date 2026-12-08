@@ -6,6 +6,8 @@ import DomView, { type DomViewConnection } from "./dom-view"
 import type { ClientMessage } from "@/browser/schema"
 import type { DomMessage, ToFrame } from "./dom-messages"
 
+const SESSION_TITLE = "Fix the login form"
+
 const TARGET = { doc: "d", generation: 2, node: 7, fx: 0.5, fy: 0.5 }
 const INPUT = { type: "input", input: { kind: "focus", target: TARGET } } as const
 const BATCH: DomMessage = { type: "domBatch", doc: "d", generation: 2, events: [] }
@@ -141,6 +143,7 @@ test("the DOM bridge grabs on a pick, highlights only while grabbing, and grabs 
           subscribe={() => () => {}}
           grab={{ on, pick: (keep) => picks.push(keep), cancel: () => canceled++ }}
           quote={() => {}}
+          target={SESSION_TITLE}
         />
       )
     })
@@ -170,7 +173,7 @@ test("the DOM bridge grabs on a pick, highlights only while grabbing, and grabs 
     receive({ type: "menu", x: 5, y: 6, target: TARGET, link: null, text: "Save", selection: "" })
     const item = await waitFor(() =>
       Array.from(document.querySelectorAll("[role=menuitem]")).find(
-        (node) => node.textContent === "Add element to chat"
+        (node) => node.textContent === `Add element to ${SESSION_TITLE}`
       )
     )
     act(() => {

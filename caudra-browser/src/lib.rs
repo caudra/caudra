@@ -34,6 +34,7 @@ pub mod screenshot;
 mod shown;
 pub mod supervisor;
 pub mod tabs;
+pub mod upload;
 pub mod viewer;
 pub mod wire;
 

@@ -19,6 +19,7 @@ import {
   SelectTrigger,
   SelectValue
 } from "#web/components/ui/select"
+import { sessionOn } from "@/nodes/routing"
 import { modelsOf, sessionNode, useApp } from "@/store"
 
 export const omittedNote = (count: number, groups: boolean) =>
@@ -86,8 +87,8 @@ function Picker({ sessionId, option, ready }: PickerProps) {
 
 function ModelPicker({ sessionId, option, ready }: PickerProps) {
   const node = useApp((state) => sessionNode(state, sessionId))
-  const instance = useApp((state) => state.sessions[sessionId]?.instance)
-  const catalog = useApp((state) => modelsOf(state, node, instance))
+  const target = sessionOn(node, sessionId)
+  const catalog = useApp((state) => modelsOf(state, target))
   const refreshModels = useApp((state) => state.refreshModels)
   const favoriteModel = useApp((state) => state.favoriteModel)
   const setOption = useApp((state) => state.setOption)
@@ -102,7 +103,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
       onOpenChange={(value) => {
         setOpen(value)
         setSearch("")
-        if (value) void refreshModels(node, instance)
+        if (value) void refreshModels(target)
       }}
     >
       <DialogTrigger asChild>
@@ -159,7 +160,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
                         aria-label={`${model.favorite ? "Unstar" : "Star"} ${model.name}`}
                         aria-pressed={model.favorite ?? false}
                         onClick={() => {
-                          void favoriteModel(model.id, !model.favorite, node, instance).catch((error) =>
+                          void favoriteModel(model.id, !model.favorite, target).catch((error) =>
                             toast.error(error instanceof Error ? error.message : "Could not update favorites.")
                           )
                         }}

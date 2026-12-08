@@ -4,7 +4,6 @@ import { Refused, signedIn, type Send } from "@/lib/api"
 import { fromBase64 } from "@/lib/base64"
 import { clip } from "@/lib/clip"
 import { framePath, type NodeId } from "@/lib/node"
-import { instancePath } from "@/nodes/routing"
 import { SignedOut } from "@/store/shell"
 import {
   downloadTicketSchema,
@@ -39,11 +38,10 @@ export const MAX_REFUSAL_BYTES = 16 * 1024
 export const MAX_ERROR_CHARS = 300
 const NO_REVISION_TICKET = "A file from a revision opens from its bytes, not a ticket."
 /** Where an image source is read from: the worktree its file paths resolve
- * in, the node and instance, and the root session that shows it. */
+ * in, the node, and the root session that shows it. */
 export type ImageTarget = {
   tree?: MediaWorktree | null
   node?: NodeId
-  instance?: string
   session?: string
 }
 export type ImageRead = { blob: Blob; etag: string | null }
@@ -76,15 +74,11 @@ export async function frameTicket(
   hash: string,
   signal: AbortSignal,
   send: Send = mediaRequest,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ): Promise<string> {
-  const response = await send(frameTicketUrl(hash, node, instance), { method: "POST", signal })
+  const response = await send(frameTicketUrl(hash, node), { method: "POST", signal })
   const { url } = frameTicketSchema.parse(await response.json())
-  if (
-    !url.startsWith(`${framePath(mediaUrl(hash, node))}/frame?`) ||
-    new URL(url, location.origin).searchParams.get("instance") !== (instance ?? null)
-  )
+  if (!url.startsWith(`${framePath(mediaUrl(hash, node))}/frame?`))
     throw new Error("The preview ticket belongs to another media item.")
   return url
 }
@@ -96,17 +90,15 @@ async function sourceTicket<T extends { url: string }>(
   signal: AbortSignal | undefined,
   tree: MediaWorktree | null,
   send: Send,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ): Promise<T> {
   if (source.type === "revision") throw new Error(NO_REVISION_TICKET)
-  const sourcePath = new URL(sourceUrl(source, tree, node, instance), location.origin)
+  const sourcePath = new URL(sourceUrl(source, tree, node), location.origin)
   const base =
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
   const path = sourcePath.searchParams.get("path")
   const version = kind === "play" && source.type === "file" ? source.version : undefined
-  const selected = sourcePath.searchParams.get("instance")
-  const response = await send(instancePath(`${base}/${kind}-ticket`, selected ?? undefined), {
+  const response = await send(`${base}/${kind}-ticket`, {
     method: "POST",
     signal,
     ...(source.type === "file" && {
@@ -121,7 +113,6 @@ async function sourceTicket<T extends { url: string }>(
   const url = new URL(ticket.url, location.origin)
   if (
     url.pathname !== framePath(`${base}/${kind}`) ||
-    url.searchParams.get("instance") !== selected ||
     url.searchParams.get("path") !== path ||
     url.searchParams.get(VERSION_FIELD) !== (version ?? null)
   )
@@ -136,16 +127,15 @@ export async function rangedUrl(
   source: MediaSource,
   signal: AbortSignal,
   tree: MediaWorktree | null = null,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ): Promise<string> {
-  if (source.type !== "file") return sourceUrl(source, tree, node, instance)
-  if (source.version !== undefined) return previewSourceUrl(source, tree, node, instance, source.version)
+  if (source.type !== "file") return sourceUrl(source, tree, node)
+  if (source.version !== undefined) return previewSourceUrl(source, tree, node, source.version)
   try {
-    const { headers } = await mediaRequest(previewSourceUrl(source, tree, node, instance), { method: "HEAD", signal })
-    return previewSourceUrl(source, tree, node, instance, taggedVersionSchema.parse(headers.get("ETag")))
+    const { headers } = await mediaRequest(previewSourceUrl(source, tree, node), { method: "HEAD", signal })
+    return previewSourceUrl(source, tree, node, taggedVersionSchema.parse(headers.get("ETag")))
   } catch (error) {
-    if (statusOf(error) === NOT_STREAMED) return sourceUrl(source, tree, node, instance)
+    if (statusOf(error) === NOT_STREAMED) return sourceUrl(source, tree, node)
     throw error
   }
 }
@@ -156,10 +146,9 @@ export async function downloadFile(
   source: FileSource,
   tree: MediaWorktree | null,
   node?: NodeId,
-  instance?: string,
   signal?: AbortSignal
 ) {
-  const ticket = await sourceTicket(source, "download", downloadTicketSchema, signal, tree, mediaRequest, node, instance)
+  const ticket = await sourceTicket(source, "download", downloadTicketSchema, signal, tree, mediaRequest, node)
   downloadUrl(ticket.url)
 }
 
@@ -168,10 +157,9 @@ export function playTicket(
   signal: AbortSignal,
   tree: MediaWorktree | null = null,
   send: Send = mediaRequest,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ) {
-  return sourceTicket(source, "play", playTicketSchema, signal, tree, send, node, instance)
+  return sourceTicket(source, "play", playTicketSchema, signal, tree, send, node)
 }
 
 export async function svgFrameTicket(
@@ -179,10 +167,9 @@ export async function svgFrameTicket(
   signal: AbortSignal,
   tree: MediaWorktree | null = null,
   send: Send = mediaRequest,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ) {
-  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node, instance)).url
+  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node)).url
 }
 
 /** Fetches the image `source` names, or null when the server says the copy
@@ -191,7 +178,7 @@ export async function svgFrameTicket(
 export async function fetchImage(
   source: ImageSource,
   signal: AbortSignal,
-  { tree = null, node, instance, session }: ImageTarget,
+  { tree = null, node, session }: ImageTarget,
   etag: string | null = null
 ): Promise<ImageRead | null> {
   if (source.type === "base64") {
@@ -205,7 +192,7 @@ export async function fetchImage(
     })
     return { blob, etag: null }
   }
-  let url = sourceUrl(source, tree, node, instance)
+  let url = sourceUrl(source, tree, node)
   if (source.type === "media" && session)
     url += `${url.includes("?") ? "&" : "?"}${new URLSearchParams({ [SESSION_FIELD]: session })}`
   let response: Response
@@ -225,10 +212,9 @@ export async function sourceObjectUrl(
   source: MediaSource,
   signal: AbortSignal,
   tree: MediaWorktree | null = null,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ): Promise<string> {
-  const response = await mediaRequest(sourceUrl(source, tree, node, instance), { signal })
+  const response = await mediaRequest(sourceUrl(source, tree, node), { signal })
   return URL.createObjectURL(await response.blob())
 }
 

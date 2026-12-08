@@ -69,7 +69,8 @@ impl LinkFileConfig {
 /// Which hubs this process links to, and which holds its mail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkConfig {
-    /// The paired hubs to link to, by id or label; empty links to all of them.
+    /// The paired hubs `caudra node` and mail-only processes link to, by id
+    /// or label; empty links to all of them.
     pub hubs: Vec<String>,
     pub auto_local: bool,
     pub mail_hub: Option<String>,
@@ -95,7 +96,7 @@ impl LinkConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "The hubs paired with `caudra link` that this process links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked",
+            description: "The hubs paired with `caudra link` that `caudra node` links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked. A process that only sends mail, such as `caudra --print`, chooses among the same hubs, and a TUI reaches them through its node",
             ..ConfigField::GLOBAL
         },
         ConfigField {

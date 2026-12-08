@@ -41,6 +41,6 @@ export function usePlacesActivity(node: NodeId, roots: string[]): Activity {
 export function useProjectActivity(project: Project): Activity {
   return useActivityWhere(nodeOf(project), (cwd, projects) => {
     const found = checkoutAt(cwd, projects)?.project
-    return found?.id === project.id && found.instance === project.instance
+    return found?.id === project.id
   })
 }

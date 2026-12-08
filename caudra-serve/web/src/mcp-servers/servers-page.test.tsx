@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { MCP_UNSUPPORTED, McpServersPage } from "#web/mcp-servers/servers-page"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { authPath, finishPath, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type McpReply } from "@/mcp-servers/api"
 import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
 import { cleanupSkipped, FROM_HUB, lentRefused, READ_ONLY_MCP, replacedByHub, savedText, signedInText, signedOutText, signInStayed, STALE_FORM, TRUST_LABELS, turnedText, URL_HIDDEN_BY_HUB } from "@/mcp-servers/text"
@@ -13,7 +13,7 @@ import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
+const GPU = testNodeId("gpu")
 const REVISION = "rev-1"
 const STALE_STATUS = 412
 const CODE_CANARY = "code-canary-7781"

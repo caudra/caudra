@@ -36,7 +36,6 @@ use crate::link::quic::testing::{
     CONNECT_SETTINGS, PLAIN_SETTINGS, WINDOW, hollow, resolve_udp, scripted_hub,
 };
 use crate::link::quic::{Lead, LinkTransport};
-use crate::link::registry::node_id;
 use crate::node::NODES_PREFIX;
 #[cfg(unix)]
 use crate::terminal::TERMINAL_PROTOCOL;
@@ -105,7 +104,7 @@ fn linked_over(
         id: pin.id,
         label: pin.label,
     }));
-    let id = node_id(dialer.store.identity().public());
+    let id = dialer.store.identity().public().node_id().to_string();
     rig.until_online(&id, true);
 
     let probed = rig.send(
@@ -169,8 +168,10 @@ fn a_node_links_to_a_connect_address_over_quic_unless_udp_is_blocked(
             None => store,
         },
         |store| {
-            pairing_accepted =
-                accepted::within(&node_id(store.identity().public()), PAIRING_ACCEPTED_WITHIN);
+            pairing_accepted = accepted::within(
+                &store.identity().public().node_id().to_string(),
+                PAIRING_ACCEPTED_WITHIN,
+            );
         },
     );
 

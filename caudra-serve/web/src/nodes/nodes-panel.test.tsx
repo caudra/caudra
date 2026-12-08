@@ -2,7 +2,8 @@ import { afterEach, expect, jest, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import {
   HUB_PATH,
   INVITATIONS_PATH,
@@ -15,7 +16,7 @@ import {
   type LinkedNode,
   type NodePolicy,
 } from "@/nodes/api"
-import { connectionText, HUB, HubOverview, LOCAL_PROCESSES_DETAIL, NodeList, NodeOverview, NO_NODES, PAUSED, REVOKED, versionSkew } from "#web/nodes/nodes-panel"
+import { connectionText, HUB, HUB_ID, HubOverview, LOCAL_PROCESSES_DETAIL, NODE_ID, NodeList, NodeOverview, NO_NODES, PAUSED, REVOKED, versionSkew } from "#web/nodes/nodes-panel"
 import type { NodeCredentials } from "@/credentials/fleet"
 import { PROVIDER } from "@/credentials/fixture"
 import { CREDENTIAL_LOW, MANAGEMENT_TEXT, NEEDS_ATTENTION } from "@/nodes/fleet"
@@ -39,6 +40,7 @@ const NOT_FOUND = 404
 const NODE_CARD = '[data-testid="node-card"]'
 const HUB_CARD = '[data-testid="hub-card"]'
 const HUB_HOST = "gpu-01"
+const HUB_NODE_ID = testNodeId("hub")
 const INFO = { version: HUB_VERSION, pid: 1, started_at: "", ephemeral: false, host: HUB_HOST }
 const RELAY_QUIC: Route = { path: "relay", transport: "quic", protocol: "h3", since: SEEN }
 const LAN_TCP: Route = { path: "lan", transport: "tcp", protocol: "http/1.1", since: SEEN }
@@ -46,7 +48,7 @@ const LOCAL_UNIX: Route = { path: "local", transport: "unix", protocol: "http/1.
 const CLOSED_POLICY: NodePolicy = { revision: 0, paused: true, allow_new_sessions: false, roots: [], services: [], max_permission_mode: "ask" }
 
 const REMOTE: LinkedNode = {
-  id: nodeIdSchema.parse("r".repeat(43)),
+  id: testNodeId("remote"),
   label: LABEL,
   kind: "remote",
   online: true,
@@ -69,7 +71,7 @@ const REMOTE: LinkedNode = {
 }
 const LOCAL: LinkedNode = {
   ...REMOTE,
-  id: nodeIdSchema.parse("l".repeat(43)),
+  id: testNodeId("local"),
   label: "laptop",
   kind: "local",
   instances: [{ instance: "i-local", process_kind: "tui", pid: 3, app_version: HUB_VERSION, linked_at: SEEN, policy: CLOSED_POLICY }],
@@ -89,8 +91,12 @@ const CONNECT_QR = { size: 21, path: "M2 2h3v1h-3z" }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
+/** The clipboard the page has, which {@link keptClipboard} replaces for one test. */
+const CLIPBOARD = Object.getOwnPropertyDescriptor(navigator, "clipboard")
 
 afterEach(() => {
+  if (CLIPBOARD) Object.defineProperty(navigator, "clipboard", CLIPBOARD)
+  else Reflect.deleteProperty(navigator, "clipboard")
   jest.useRealTimers()
   localStorage.clear()
   for (const root of mounted.splice(0)) {
@@ -261,7 +267,54 @@ test("a paired node's menu offers its actions", async () => {
   const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
-  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "rename-node", "remove-node", "revoke-node"])
+  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "copy-node-id", "rename-node", "remove-node", "revoke-node"])
+})
+
+/** What the page copies, through a clipboard that keeps it. */
+function keptClipboard(): string[] {
+  const copied: string[] = []
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void copied.push(text) } })
+  return copied
+}
+
+test("a node's menu and its overview copy its id", async () => {
+  const copied = keptClipboard()
+  const store = hubStore(fakeHub([REMOTE]).fetch)
+  const container = mountList(store)
+  await act(() => store.getState().refreshNodes())
+
+  await menuOf(cardOf(container, REMOTE))
+  await click(document.querySelector('[data-testid="copy-node-id"]'))
+  const details = overviewOf(store, REMOTE)
+  await click(details.querySelector('[data-testid="node-id-copy"]'))
+
+  expect(details.querySelector('[data-testid="node-id"]')?.textContent).toBe(REMOTE.id)
+  expect(copied).toEqual([REMOTE.id, REMOTE.id])
+  expect(details.querySelector('[data-testid="node-id-copy"]')?.getAttribute("aria-label")).toBe(`${NODE_ID} copied`)
+})
+
+test("the hub's menu and its overview copy the id the server names, never self", async () => {
+  const copied = keptClipboard()
+  const store = hubStore(fakeHub([]).fetch)
+  store.setState({ info: { ...INFO, name: HUB_HOST, node_id: HUB_NODE_ID } })
+  const container = mountList(store)
+
+  expect(await menuOf(container.querySelector<HTMLElement>(HUB_CARD)!)).toEqual([undefined, "copy-hub-id", "rename-hub"])
+  await click(document.querySelector('[data-testid="copy-hub-id"]'))
+  mount(store, <HubOverview />)
+  const details = document.querySelector<HTMLElement>('[data-testid="hub-details"]')!
+  await click(details.querySelector('[data-testid="hub-id-copy"]'))
+
+  expect(details.querySelector('[data-testid="hub-id"]')?.textContent).toBe(HUB_NODE_ID)
+  expect(copied).toEqual([HUB_NODE_ID, HUB_NODE_ID])
+  expect(details.querySelector('[data-testid="hub-id-copy"]')?.getAttribute("aria-label")).toBe(`${HUB_ID} copied`)
+})
+
+test("a server without a link key shows no hub id to copy", () => {
+  const store = hubStore(fakeHub([]).fetch)
+  mount(store, <HubOverview />)
+
+  expect(document.querySelector('[data-testid="hub-id"]')).toBeNull()
 })
 
 test("the processes of the hub's own machine fold into the hub's card, whose details list them", async () => {
@@ -348,7 +401,7 @@ test("two TUIs share one machine card but keep their own policies and tab counts
   const store = hubStore(fakeHub([node]).fetch)
   store.setState({ statuses: Object.fromEntries([first, second].map((instance) => [instance.instance, {
     session: instance.instance, node: node.id, state: "idle", subagents: [], more: 0, holder: "terminal",
-    held_by: { node: node.id, instance: instance.instance, kind: "tui", pid: instance.pid },
+    held_by: { node: node.id, instance: instance.instance, kind: "tui", pid: instance.pid, tenure: 1 },
   }])) })
   const container = mountList(store)
   await act(() => store.getState().refreshNodes())
@@ -417,7 +470,7 @@ test("revoking a node asks first, then lists it revoked without actions", async 
 
   expect(hub.asked).toContainEqual({ method: "DELETE", path: nodePath(REMOTE.id) })
   expect(cardOf(container, REMOTE).textContent).toContain(REVOKED)
-  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined])
+  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "copy-node-id"])
 })
 
 test("removing a node asks first, then lists it no more", async () => {

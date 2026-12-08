@@ -4,7 +4,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { emptySession } from "@/chat/reducer"
-import { nodeIdSchema, nodePrefix, SELF_NODE } from "@/lib/node"
+import { nodePrefix, SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { appRouter } from "#web/router"
@@ -14,8 +15,7 @@ import golden from "./fixtures/golden.json"
 import { useWorkbenchClient, useWorktree } from "./use-worktree"
 
 const WORKTREE = "w1"
-const INSTANCE = "i1"
-const NODE = nodeIdSchema.parse("n".repeat(43))
+const NODE = testNodeId("node")
 const SESSION = "ses_01m7xcgkxdexaadrxdjna40jna"
 const MAIN = "/work/app"
 const LINKED = "/work/app.worktrees/login"
@@ -60,7 +60,7 @@ async function clientOf(kind: LinkedNode["kind"]) {
   const store = storeWith(kind)
   const shown: { current: ReturnType<typeof workbenchClient> | null } = { current: null }
   function Probe() {
-    shown.current = useWorkbenchClient(WORKTREE, NODE, INSTANCE)
+    shown.current = useWorkbenchClient(WORKTREE, NODE)
     return null
   }
   const root = createRoot(document.createElement("div"))
@@ -83,17 +83,17 @@ test.each([
   expect(origins).toEqual(kind === "local" ? golden.origins.origins : {})
 })
 
-type Shown = Pick<Worktree, "id" | "node" | "instance"> | null
+type Shown = Pick<Worktree, "id" | "node"> | null
 
 test.each<[string, LinkedNode["kind"], boolean, Shown]>([
-  ["a terminal of this machine that listed none browses the server's", "local", false, { id: "login", node: undefined, instance: undefined }],
-  ["a terminal of this machine browses the one it listed", "local", true, { id: "login", node: NODE, instance: INSTANCE }],
+  ["a terminal of this machine that listed none browses the server's", "local", false, { id: "login", node: undefined }],
+  ["a terminal of this machine browses the one it listed", "local", true, { id: "login", node: NODE }],
   ["a linked machine that listed none waits for its list", "remote", false, null],
 ])("the worktree of a session held by %s", async (_, kind, listed, expected) => {
   const store = storeWith(kind)
   store.getState().hearProjects(SELF_NODE, [APP])
-  if (listed) store.getState().hearProjects(NODE, [{ ...APP, instance: INSTANCE }])
-  store.setState({ sessions: { [SESSION]: { ...emptySession(SESSION, LINKED, NODE), instance: INSTANCE } } })
+  if (listed) store.getState().hearProjects(NODE, [APP])
+  store.setState({ sessions: { [SESSION]: emptySession(SESSION, LINKED, NODE) } })
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
   await router.load()
   const shown: { current: Worktree | null } = { current: null }
@@ -109,7 +109,7 @@ test.each<[string, LinkedNode["kind"], boolean, Shown]>([
     </RouterContextProvider>
   ))
 
-  const found: Shown = shown.current && { id: shown.current.id, node: shown.current.node, instance: shown.current.instance }
+  const found: Shown = shown.current && { id: shown.current.id, node: shown.current.node }
   expect(found).toEqual(expected)
 })
 

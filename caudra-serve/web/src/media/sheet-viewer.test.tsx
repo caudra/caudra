@@ -12,7 +12,9 @@ import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
 import { appRouter } from "#web/router"
 import { shownEngine, STAND_IN_SHEETS, type StandInModel } from "#web/test/ironcalc"
 import type { HostedWorkbench } from "#web/workbench/editors"
-import { ATTACH_TO_CHAT, notesName } from "#web/workbench/image-notes"
+import { notesName } from "#web/workbench/image-notes"
+import { addToLabel, SELECTION } from "#web/sessions/send-to-session"
+import { listTarget, TARGET_TITLE } from "#web/test/send-target"
 import { MAX_MARKS } from "@/annotate/marks"
 import { NOTES_FULL } from "@/annotate/playback"
 import { SIDECAR_FORMAT, SIDECAR_VERSION, parseSidecar, serializeSidecar, sidecarPath, type Sidecar } from "@/annotate/sidecar"
@@ -20,6 +22,7 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
 import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { saveEditors } from "@/media/editors"
 import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
@@ -40,7 +43,6 @@ import SheetViewer, { RELOAD_DELAY_MS } from "./sheet-viewer"
 import {
   ADD_NOTE,
   AGENT_EDITING,
-  ASK_ABOUT_SELECTION,
   CHANGED_ON_DISK,
   CHANGES,
   DISCARD,
@@ -52,6 +54,7 @@ import {
   KEPT_HINT,
   LOADING_WORKBOOK,
   NOT_ATTACHED,
+  NOTES,
   NOT_OPENED,
   NOT_SAVED,
   NOTES_STALE,
@@ -100,6 +103,8 @@ const DEEP_FORMULA = `=${Array.from({ length: BROWSER_FORMULA_DEPTH + 1 }, (_, i
 const READ_ONLY_NOTICE = "These formulas nest or recurse too deeply for the browser's spreadsheet engine: Q1!A1."
 const SETTLE_ROUNDS = 50
 const SESSION = "s"
+const ADD_SELECTION = addToLabel({ title: TARGET_TITLE }, SELECTION)
+const ADD_NOTES = addToLabel({ title: TARGET_TITLE }, NOTES)
 const PROMPT = "p"
 const CALL = "code"
 const ROOT = "/project"
@@ -161,6 +166,7 @@ beforeEach(async () => {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
+  listTarget(store, SESSION)
   router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
   await router.load()
   for (const entry of keptEdits.all()) keptEdits.drop(entry)
@@ -945,7 +951,7 @@ test("a view whose engine traps says so in place of the grid, never says Saved f
   await elapse(SAVE_DELAY_MS)
 
   expect([status(), engine(), stoppedText()?.includes(STOPPED_LOST)]).toEqual([STOPPED, null, true])
-  expect(() => button(ASK_ABOUT_SELECTION)).toThrow()
+  expect(() => button(ADD_SELECTION)).toThrow()
   expect(disk.saves).toEqual([])
   expect([trapped.forgotten, shownEngine.freed]).toEqual([true, 0])
   await act(async () => button(RELOAD, stoppedPanel()!).click())
@@ -1289,7 +1295,7 @@ test("a prompt sent while a going view's save is on its way is refused when the 
 })
 
 /** Edits the workbook, edits it again while the save of the first edit is held, and shows the file
- * from another source, such as another instance of its node, until the engine shows what it loaded. Answers
+ * from another source, such as another node, until the engine shows what it loaded. Answers
  * how to let the held saves answer, and how to tell the view the file changed to a version. */
 async function reopenedDuringSave(disk: Disk) {
   const show = await opened(disk)
@@ -1298,7 +1304,7 @@ async function reopenedDuringSave(disk: Disk) {
   await elapse(SAVE_DELAY_MS)
   await edit(8)
   const edited = shownModel()
-  const elsewhere = { ...FILE, instance: "other-instance" }
+  const elsewhere = { ...FILE, node: testNodeId("other") }
   show(disk.hash(), true, elsewhere)
   await settled(() => shownModel() !== edited)
   return { answer, changed: (version: string) => show(version, true, elsewhere) }
@@ -1485,28 +1491,28 @@ test("on a phone, a turn's changes show with no revert, and notes still take new
   expect(button(ADD_NOTE).disabled).toBe(false)
 })
 
-test("Ask about selection attaches the selected cells to the chat, each with what is typed in it and what it shows", async () => {
+test("Add selection adds the selected cells to the session, each with what is typed in it and what it shows", async () => {
   await opened(new Disk())
   const model = shownModel()!
   model.fill(1, 4, 3, "Rent")
   model.fill(1, 5, 4, "=C5*12", "14,400")
   model.fill(1, 9, 9, "Outside")
   model.view = PICKED_VIEW
-  await act(async () => button(ASK_ABOUT_SELECTION).click())
+  await act(async () => button(ADD_SELECTION).click())
   await settle()
 
   const block = [`Cells ${PICKED_RANGE} of "${ROOT}/${BOOK}". ${DATA_NOTE}:`, '- C4: "Rent"', "- D5: =C5*12 → 14,400"].join("\n")
   expect(attached()).toMatchObject([{ kind: "text", name: cellsName(BOOK, PICKED_RANGE), text: block }])
 })
 
-test("Ask about selection saves the view's edits before it attaches the cells", async () => {
+test("Add selection saves the view's edits before it adds the cells", async () => {
   const disk = new Disk()
   const savesWhenAttached: number[] = []
   const { addAttachments } = store.getState()
   store.setState({ addAttachments: (session, list) => (savesWhenAttached.push(disk.saves.length), addAttachments(session, list)) })
   await opened(disk)
   await edit(7)
-  await act(async () => button(ASK_ABOUT_SELECTION).click())
+  await act(async () => button(ADD_SELECTION).click())
   await settle()
 
   expect(disk.saves).toEqual([{ path: BOOK, base: "h1", bytes: [...LOADED, 7] }])
@@ -1514,11 +1520,11 @@ test("Ask about selection saves the view's edits before it attaches the cells", 
   expect(attached()).toHaveLength(1)
 })
 
-test("Ask about selection attaches nothing while the file refuses the view's edits, and says why", async () => {
+test("Add selection adds nothing while the file refuses the view's edits, and says why", async () => {
   const disk = new Disk()
   await conflicted(disk)
   const shown = toastsFromNow()
-  await act(async () => button(ASK_ABOUT_SELECTION).click())
+  await act(async () => button(ADD_SELECTION).click())
   await settle()
 
   expect(attached()).toEqual([])
@@ -1568,7 +1574,7 @@ test("Add note on a workbook whose notes file holds the most notes it takes says
   expect(notes.sidecar()).toEqual(full)
 })
 
-test("once the workbook changes after its notes, they say so in a quiet line, and Attach to chat tells the model", async () => {
+test("once the workbook changes after its notes, they say so in a quiet line, and adding them tells the model", async () => {
   const notes = notesFile()
   const disk = new Disk()
   disk.files.set(BOOK, { bytes: LOADED, hash: HASH })
@@ -1581,7 +1587,7 @@ test("once the workbook changes after its notes, they say so in a quiet line, an
   show(disk.write(BOOK, OUTSIDE_EDIT))
   await elapse(RELOAD_DELAY_MS)
   expect(sheetNotes()?.textContent).toContain(NOTES_STALE)
-  await act(async () => button(ATTACH_TO_CHAT).click())
+  await act(async () => button(ADD_NOTES).click())
   await settle()
 
   const [words] = attached()

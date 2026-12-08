@@ -1,3 +1,6 @@
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;

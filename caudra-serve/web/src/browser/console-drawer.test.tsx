@@ -28,7 +28,7 @@ afterEach(() => {
 
 function Console() {
   const [open, setOpen] = useState(true)
-  return <ConsoleSheet open={open} setOpen={setOpen} feed={FEED} tab={TAB} clear={() => {}} cite={() => {}} citeBlocked={null} />
+  return <ConsoleSheet open={open} setOpen={setOpen} feed={FEED} tab={TAB} clear={() => {}} cite={() => {}} citeBlocked={null} citeTo={null} />
 }
 
 async function mountOpen() {

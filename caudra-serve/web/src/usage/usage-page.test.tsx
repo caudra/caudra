@@ -7,7 +7,8 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { NodePage } from "#web/fleet/node-pages"
 import { appRouter } from "#web/router"
 import { NodeUsagePage, UsagePage } from "#web/usage/usage-page"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { USAGE_VERSION, usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, type UsageReport } from "@/usage/api"
@@ -17,8 +18,8 @@ import { browserZone } from "@/usage/query"
 import { ALL_WORKTREES, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, WORKTREE } from "@/usage/text"
 
 const HUB = "home"
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const NAS = nodeIdSchema.parse("n".repeat(43))
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
 const NODE: LinkedNode = {
   id: GPU, label: "gpu", kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
   scopes: [], created_at: null, last_seen: null, revoked_at: null,

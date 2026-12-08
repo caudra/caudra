@@ -18,16 +18,15 @@ use caudra_link::control::{NodeLabel, Policy, ProcessKind};
 use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{LinkError, Session};
+use caudra_storage::id::{Node, canonical_id};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
 use super::registry::Grant;
-#[cfg(test)]
-use super::registry::node_id;
 use super::{
-    LinkHub, NodeKind, Removal, hub_assignments, hub_credentials, hub_endpoints, hub_env, hub_mcp,
-    memory_api,
+    LinkHub, NodeKind, Removal, hub_assignments, hub_credentials, hub_endpoints, hub_env,
+    hub_library, hub_mcp, memory_api,
 };
 use crate::Peer;
 use crate::access::Scope;
@@ -234,6 +233,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .merge(hub_assignments::routes())
         .merge(hub_mcp::routes())
         .merge(hub_env::routes())
+        .merge(hub_library::routes())
 }
 
 pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
@@ -328,6 +328,7 @@ async fn change(
     Path(id): Path<String>,
     Json(change): Json<NodeChange>,
 ) -> Response {
+    let id = canonical_id::<Node>(&id);
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
@@ -352,6 +353,7 @@ async fn revoke(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Response {
+    let id = canonical_id::<Node>(&id);
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
@@ -376,6 +378,7 @@ async fn remove(
     Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Response {
+    let id = canonical_id::<Node>(&id);
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
@@ -474,7 +477,7 @@ async fn serve_session(
 ) {
     #[cfg(test)]
     if let Ok(session) = &session {
-        accepted::note(node_id(session.peer_identity()));
+        accepted::note(session.peer_identity().node_id().to_string());
     }
     match session {
         Ok(session) => links.serve(session, route, seen).await,
@@ -511,10 +514,10 @@ pub(crate) mod accepted {
     }
 }
 
-/// Links over the server's socket, which only this user can open: the
-/// process's uid is checked again before the handshake, which then proves
-/// either the state's own key, for a process sharing the server's state, or
-/// a paired node's.
+/// Links over the socket of the server or of the node, which only this user
+/// can open: the process's uid is checked again before the handshake, which
+/// then proves either the state's own key, for a process sharing the
+/// server's state, or a paired node's, which only the server takes.
 #[cfg(unix)]
 pub(crate) mod local {
     use std::io;
@@ -543,8 +546,30 @@ pub(crate) mod local {
     const MODE_OFFSET: usize = 10;
     const LOCAL_MODE: u8 = 3;
     const SENT_EARLY: &str = "a process sent link records before the upgrade";
+    /// Takes link records only from a process that runs as this user.
+    pub(crate) const TRANSPORT: UnixTransport<fn(u32) -> Result<(), LinkError>> = UnixTransport {
+        verify_uid: own_uid,
+    };
 
-    pub(super) fn upgrade(links: Arc<LinkHub>, mut request: Request, route: Route) -> Response {
+    pub(super) fn upgrade(links: Arc<LinkHub>, request: Request, route: Route) -> Response {
+        switch(request, move |upgraded| async move {
+            let session = match upgraded {
+                Ok(upgraded) => accept(&links, upgraded).await,
+                Err(error) => Err(error),
+            };
+            serve_session(links, session, route, None).await;
+        })
+    }
+
+    /// Switches `request` to link records and hands the switched connection
+    /// to `serve` on a task of its own, or answers why it does not switch.
+    pub(crate) fn switch<F>(
+        mut request: Request,
+        serve: impl FnOnce(Result<Upgraded, LinkError>) -> F + Send + 'static,
+    ) -> Response
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let upgrades = single(request.headers(), UPGRADE) == Some(LINK_PROTOCOL);
         let connection = single(request.headers(), CONNECTION)
             .is_some_and(|value| value.eq_ignore_ascii_case(CONNECTION_UPGRADE));
@@ -553,31 +578,35 @@ pub(crate) mod local {
         }
         let upgrading = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {
-            let session = match upgrading.await {
-                Ok(upgraded) => accept(&links, upgraded).await,
-                Err(error) => Err(LinkError::Io(io::Error::other(error))),
-            };
-            serve_session(links, session, route, None).await;
+            serve(
+                upgrading
+                    .await
+                    .map_err(|error| LinkError::Io(io::Error::other(error))),
+            )
+            .await;
         });
         switching(LINK_PROTOCOL)
     }
 
     async fn accept(links: &LinkHub, upgraded: Upgraded) -> Result<Session, LinkError> {
+        let (stream, local) = switched(upgraded).await?;
+        if local {
+            links.accept_local(TRANSPORT.local(stream).await?).await
+        } else {
+            links.accept(TRANSPORT.accept(stream).await?).await
+        }
+    }
+
+    /// The stream `upgraded` switched, and whether its first record asks for
+    /// a link of the state's own key.
+    pub(crate) async fn switched(upgraded: Upgraded) -> Result<(UnixStream, bool), LinkError> {
         let parts = upgraded
             .downcast::<TokioIo<UnixStream>>()
             .map_err(|_| LinkError::Protocol(SENT_EARLY))?;
         if !parts.read_buf.is_empty() {
             return Err(LinkError::Protocol(SENT_EARLY));
         }
-        let (stream, local) = peek_mode(parts.io.into_inner()).await?;
-        let transport = UnixTransport {
-            verify_uid: own_uid,
-        };
-        if local {
-            links.accept_local(transport.local(stream).await?).await
-        } else {
-            links.accept(transport.accept(stream).await?).await
-        }
+        peek_mode(parts.io.into_inner()).await
     }
 
     /// Admits only a peer that runs as this user.

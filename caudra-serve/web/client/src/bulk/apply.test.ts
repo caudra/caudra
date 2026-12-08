@@ -43,9 +43,10 @@ import { READ_ONLY_CREDENTIALS } from "@/credentials/pool"
 import { NOT_SENT_DETAIL, receiptText, type ItemResult } from "@/bulk/outcomes"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { Envelope, SettingField, Stored } from "@/settings/api"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
+const GPU = testNodeId("gpu")
 const ROW = { id: GPU, label: "gpu" }
 const BUSY = new Refused("busy", 503, { error: "busy", kind: "credentials_busy" })
 const OFFLINE = new Refused("This node is paired but not linked now", 503)

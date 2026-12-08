@@ -18,8 +18,6 @@ use serde::Deserialize;
 
 use super::{ANY_ORIGIN, ApiError, known};
 use crate::auth::{Principal, random_token, request_host};
-use crate::link::Selection;
-use crate::media::ticketed;
 use crate::node::NodeState;
 
 pub(super) const FRAME_TICKET_PATH: &str = "/browser/{project}/dom/frame-ticket";
@@ -85,7 +83,6 @@ pub(super) async fn frame_ticket(
     State(state): State<Arc<NodeState>>,
     Path(project): Path<String>,
     Extension(holder): Extension<Principal>,
-    Query(selection): Query<Selection>,
     Json(request): Json<DomFrameTicketRequest>,
 ) -> Result<Json<DomFrameTicketReply>, ApiError> {
     known(&state, &project).await?;
@@ -99,12 +96,13 @@ pub(super) async fn frame_ticket(
             Instant::now(),
         )
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    let frame = format!(
-        "{}/browser/{project}/dom/frame/{}",
-        state.frame_prefix, request.capability
-    );
     Ok(Json(DomFrameTicketReply {
-        url: ticketed(&frame, ticket.expose(), selection.instance.as_deref()),
+        url: format!(
+            "{}/browser/{project}/dom/frame/{}?ticket={}",
+            state.frame_prefix,
+            request.capability,
+            ticket.expose()
+        ),
     }))
 }
 

@@ -2,6 +2,9 @@
 //! a request's deadline, reloaded when its file changes, and evicted to make room for another.
 #![cfg(debug_assertions)]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

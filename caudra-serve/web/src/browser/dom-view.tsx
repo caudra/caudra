@@ -63,6 +63,7 @@ export default function DomView({
   selection,
   grab,
   quote,
+  target,
   area
 }: BrowserViewProps & { dom: DomViewConnection }) {
   const frame = useRef<HTMLIFrameElement>(null)
@@ -192,6 +193,7 @@ export default function DomView({
             <DomMenu
               menu={menu}
               quote={quote ?? null}
+              target={target ?? null}
               grab={(target) => send({ type: "domGrab", target })}
               close={() => setMenu(null)}
             />

@@ -57,6 +57,13 @@ pub const MAX_PRINCIPAL_REQUESTS: u64 = 10_000;
 pub const MAX_REQUEST_KEY_BYTES: usize = 128;
 pub const INVALID_REQUEST_KEY: &str =
     "A retry key is 1 to 128 bytes of text, not only whitespace, with no control characters";
+/// A principal of a session the hub attested: `session:<node>:<session>`.
+pub const SESSION_PRINCIPAL: &str = "session:";
+/// A principal of a script on a machine the transport attested:
+/// `script:<node>:<label>`.
+pub const SCRIPT_PRINCIPAL: &str = "script:";
+/// What follows the node a session or script principal names.
+pub const PRINCIPAL_NODE_SEPARATOR: char = ':';
 const TIME_FIELD: &str = "mail_requests time";
 const BYTES_FIELD: &str = "mail_requests.charged_bytes";
 const COUNT_FIELD: &str = "mail_requests count";

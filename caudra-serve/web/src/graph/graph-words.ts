@@ -124,13 +124,12 @@ export const NAMESAKES = "Same name as"
 export const SUGGESTED = "Suggested"
 export const VERDICT_NAMES: Record<Verdict, string> = { accept: "Accept", reject: "Reject", dispute: "Dispute", reopen: "Reopen" }
 
-export const ADD_TO_CHAT = "Add to chat"
+export const ADD_SELECTION = "Add to session…"
 export const CLEAR_SELECTION = "Clear selection"
 export const SELECTION_LABEL = "Selection"
-export const SEND_TITLE = "Add the selection to chat"
+export const SEND_TITLE = "Add the selection to a session"
 export const SEND_DESCRIPTION = "The model reads this text. The graph engine wrote it, and it marks the file's lines as data."
 export const PREPARING = "Preparing the selection…"
-export const NO_SESSION = "Open a chat first. The selection goes into its message box."
 
 /** `count` with the noun that fits it. */
 export function counted(count: number, one: string, many: string): string {

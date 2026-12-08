@@ -1,10 +1,11 @@
 import { z } from "zod"
-import { NODE_ID } from "./node-id"
-export { NODE_ID_SOURCE } from "./node-id"
+import { canonicalNodeId, canonicalNodeKey, NODE_ID } from "./node-id"
+export { NODE_ID_SOURCE, shortNodeId } from "./node-id"
 
-/** A node's id as a URL holds it: `self`, the server's own, or the 43
- * characters of a linked process's key fingerprint. */
-export const nodeIdSchema = z.string().regex(NODE_ID).brand<"NodeId">()
+/** A node's id as a URL holds it: `self`, the server's own, or a linked
+ * process's `node_` id. A 43-character key fingerprint, the form node ids
+ * once had, parses as the node id it stands for. */
+export const nodeIdSchema = z.string().regex(NODE_ID).transform(canonicalNodeId).brand<"NodeId">()
 /** A node that holds sessions: the server itself, or a process linked to it. */
 export type NodeId = z.infer<typeof nodeIdSchema>
 /** The node the server holds in its own process. */
@@ -17,6 +18,12 @@ const FRAMES_PREFIX = "/f/"
  * media and browser. */
 export function nodePrefix(node: NodeId = SELF_NODE): string {
   return `${NODES_PREFIX}${node}`
+}
+
+/** `path` with the node id after the node prefix in its canonical form, so a
+ * path saved before node ids took their `node_` form names the same node. */
+export function canonicalNodePath(path: string): string {
+  return path.startsWith(NODES_PREFIX) ? `${NODES_PREFIX}${canonicalNodeKey(path.slice(NODES_PREFIX.length))}` : path
 }
 
 /** Where the server serves the frame content at `path`, a path under a

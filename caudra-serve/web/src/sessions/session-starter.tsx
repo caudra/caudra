@@ -48,7 +48,7 @@ export default function SessionStarter({
     const machine = machineLabel(state, target.node)
     return machine === null ? where : `${where} · ${machine}`
   })
-  const refusal = useApp((state) => (target === null ? null : placeRefusal(state, target)))
+  const refusal = useApp((state) => (target === null ? null : placeRefusal(state, target.node)))
   const [text, setText] = useState(initialText)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)

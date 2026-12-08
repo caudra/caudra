@@ -27,11 +27,11 @@ use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::mail::mail_only_policy;
 use crate::link::mail_client::FIRST_TRY_WAIT;
-use crate::link::registry::node_id;
 use crate::link::{LimitsChange, MailLink, change_limits};
 use crate::test_server::{TestServer, private_dir};
 
 const NOT_LINKED: &str = "the process found no hub to link to";
+const KEPT_MAIL_LINK: &str = "the process kept its mail link";
 
 /// A messaging host with one session in `workspace`.
 struct Messenger {
@@ -97,7 +97,9 @@ async fn only_a_link_that_carries_channels_opens_a_session(
     };
     let opener = Process::sharing_under(&hub, &state, policy).await;
 
-    let opened = opener.open(&node_id(hub.acceptor.identity()), shown).await;
+    let opened = opener
+        .open(&hub.acceptor.identity().node_id().to_string(), shown)
+        .await;
 
     assert_eq!(
         opened.map(drop).map_err(|error| error.close_code()),
@@ -112,7 +114,7 @@ fn a_process_and_a_tui_message_each_other_through_their_local_server() {
     let workspace = private_dir();
     let tui = Messenger::new(workspace.path());
     let store = LinkStore::open(rig.hub.state_dir.persistent_path()).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let root = private_dir();
     let _tui_link = LinkedProcess::tui(
         store,
@@ -138,10 +140,8 @@ fn a_process_and_a_tui_message_each_other_through_their_local_server() {
 }
 
 #[test]
-fn a_tui_sends_through_its_paired_hub_until_a_server_of_its_own_state_runs() {
+fn a_tui_without_a_node_mails_no_paired_hub_until_a_server_of_its_own_state_runs() {
     let rig = routing_mail(None);
-    let elsewhere = Machine::linked(&rig);
-    let in_elsewhere = elsewhere.register(None);
     let (state, workspace, root) = (private_dir(), private_dir(), private_dir());
     let store = LinkStore::open(state.path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
@@ -159,7 +159,7 @@ fn a_tui_sends_through_its_paired_hub_until_a_server_of_its_own_state_runs() {
         },
     )
     .unwrap();
-    listed(&tui.session, in_elsewhere.session_id());
+    let before = block_on(tui.session.list()).map(drop);
     let server = Messenger::new(workspace.path());
 
     let _own = Rig::around(TestServer::start_claimed_in(
@@ -167,6 +167,7 @@ fn a_tui_sends_through_its_paired_hub_until_a_server_of_its_own_state_runs() {
         messaging(Some(server.host.clone())),
     ));
 
+    assert_eq!(before, Err(NO_HUB.to_owned()));
     assert_eq!(
         tui.exchange(&server.session),
         [STATUS_QUEUED, STATUS_QUEUED]
@@ -189,7 +190,9 @@ fn a_process_messages_through_its_paired_hub_without_showing_as_a_node(link: Lin
     let statuses = process.exchange(&in_tui);
 
     assert_eq!(statuses, [STATUS_QUEUED, STATUS_QUEUED]);
-    let node = rig.node(&node_id(store.identity().public())).unwrap();
+    let node = rig
+        .node(&store.identity().public().node_id().to_string())
+        .unwrap();
     assert_eq!(
         (&node[ONLINE_FIELD], &node[INSTANCES_FIELD]),
         (&json!(false), &json!([]))
@@ -217,10 +220,32 @@ fn a_process_drops_its_mail_link_while_the_limits_leave_out_mail() {
     assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
 
     limit_services(BTreeSet::new());
-    eventually("the process kept its mail link", || {
+    eventually(KEPT_MAIL_LINK, || {
         block_on(process.session.list()).map(drop) == Err(NO_HUB.to_owned())
     });
     limit_services(BTreeSet::from([LinkService::Mail]));
+
+    assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
+}
+
+#[test]
+fn a_mail_link_turned_off_drops_its_link_until_turned_on() {
+    let rig = routing_mail(None);
+    let machine = Machine::linked(&rig);
+    let in_tui = machine.register(None);
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), false).unwrap();
+    let workspace = private_dir();
+    let process = Messenger::new(workspace.path());
+    let link = process.link(&state_dir(&state), &paired_only());
+    assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
+
+    link.set_enabled(false).unwrap();
+    eventually(KEPT_MAIL_LINK, || {
+        block_on(process.session.list()).map(drop) == Err(NO_HUB.to_owned())
+    });
+    link.set_enabled(true).unwrap();
 
     assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
 }

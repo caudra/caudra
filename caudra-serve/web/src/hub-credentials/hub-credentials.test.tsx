@@ -13,13 +13,14 @@ import { FLEET_HUB_CREDENTIALS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubEndpoin
 import { signedInAs } from "#web/hub-credentials/login-dialog"
 import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo } from "@/hub-credentials/text"
 import { LEND_ONLY } from "@/credentials/usage"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const NAS = nodeIdSchema.parse("n".repeat(43))
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
 const NODE: LinkedNode = {
   id: GPU, label: "gpu", kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
   scopes: [], created_at: null, last_seen: null, revoked_at: null,

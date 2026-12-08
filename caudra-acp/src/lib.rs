@@ -1,3 +1,6 @@
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 mod activity;
 mod agent_open;
 mod anchor;
@@ -64,6 +67,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(test)]
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_agent::command::CustomCommand;
+use caudra_agent::library::Library;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -171,8 +175,12 @@ pub struct AcpRuntime {
     /// The process's agent messaging, which a local session registers with for the
     /// peer tools and peer wakes.
     pub peer_host: Option<Arc<PeerHost>>,
-    /// The custom commands the session offers as slash commands, discovered once as it opens.
+    /// The custom commands the session offers as slash commands, discovered as it opens and
+    /// again whenever its `library` changes.
     pub custom_commands: Arc<[CustomCommand]>,
+    /// Where the session reads its skills, profiles and commands again when they change:
+    /// `None` keeps what it opened with.
+    pub library: Option<Library>,
     /// Answers in place of the provider the session's model names.
     #[cfg(debug_assertions)]
     pub provider: Option<Arc<dyn Provider>>,

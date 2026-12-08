@@ -26,6 +26,7 @@ use caudra_link::{
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
+use futures_lite::AsyncWriteExt;
 use futures_lite::future::block_on;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -38,7 +39,7 @@ use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, WEBSOCKET_SCHEME, eventually, lin
 use crate::access::Scope;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
-use crate::link::registry::node_id;
+use crate::link::mail::MAX_MAIL_CHANNELS_PER_LINK;
 use crate::link::{LINK_PATH, LinkHub, mail_command};
 use crate::test_server::{TestServer, private_dir};
 use crate::{Access, Messaging};
@@ -57,6 +58,7 @@ const STILL_LISTED: &str = "the hub still lists the unlinked recipient";
 const NEVER_PINNED: &str = "the hub never pinned the recipient's alias";
 const NEVER_DELIVERED: &str = "the hub never delivered the queued mail";
 const NEVER_QUEUED: &str = "the recipient queued no message to claim";
+const NEVER_FREED: &str = "a closed mail channel never left its slot to the next";
 const COMMAND_ID: u64 = 1;
 /// Longer than the five minutes a sender may retry a message.
 const QUEUED_FOR: Duration = Duration::from_secs(10 * 60);
@@ -95,7 +97,19 @@ async fn open_mail(process: &Process) -> Result<Channel, LinkError> {
 
 /// Says hello on `channel`, and answers the node the hub's welcome names.
 async fn welcomed(channel: &mut Channel) -> String {
-    write_frame(channel, &hello()).await.unwrap();
+    welcomed_as(channel, HOST_TOKEN).await
+}
+
+/// [`welcomed`] for the host whose token is `host`.
+async fn welcomed_as(channel: &mut Channel, host: &str) -> String {
+    write_frame(
+        channel,
+        &MailFrame::Hello {
+            host: host.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
     match time::timeout(WAIT, read_frame(channel))
         .await
         .expect(NEVER_WELCOMED)
@@ -160,16 +174,49 @@ async fn linked_commands_have_hub_history(publish: bool) {
     }
 }
 
+/// A host token unlike every other `index` names, as a [`PeerHost`] of its
+/// own says it.
+fn host_token(index: usize) -> String {
+    format!("{index:032x}")
+}
+
+/// A link holds as many mail channels at once as one node opens for itself
+/// and for each TUI it carries, each welcomed as the link's node, and a
+/// channel that closes leaves its slot to the next.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_link_opens_one_mail_channel_welcomed_as_its_node() {
+async fn a_link_serves_mail_channels_up_to_its_limit_and_frees_a_closed_ones_slot() {
     let (hub, _state) = mail_hub(true);
     let process = Process::link_under(&hub, mail_policy(&[LinkService::Mail])).await;
+    let mut channels = Vec::new();
+    let mut welcomes = Vec::new();
+    for index in 0..MAX_MAIL_CHANNELS_PER_LINK {
+        let mut channel = open_mail(&process).await.unwrap();
+        welcomes.push(welcomed_as(&mut channel, &host_token(index)).await);
+        channels.push(channel);
+    }
 
-    let mut first = open_mail(&process).await.unwrap();
-    let second = open_mail(&process).await;
+    let over = open_mail(&process).await;
+    let mut closed = channels.pop().unwrap();
+    closed.close().await.unwrap();
+    let reopened = time::timeout(WAIT, async {
+        loop {
+            if let Ok(channel) = open_mail(&process).await {
+                break channel;
+            }
+        }
+    })
+    .await;
 
-    assert_eq!(welcomed(&mut first).await, process.key);
-    assert_eq!(refusal(second), CloseCode::PolicyDenied);
+    assert!(
+        welcomes.iter().all(|node| *node == process.key),
+        "{welcomes:?}"
+    );
+    assert_eq!(refusal(over), CloseCode::PolicyDenied);
+    let mut reopened = reopened.expect(NEVER_FREED);
+    assert_eq!(
+        welcomed_as(&mut reopened, &host_token(MAX_MAIL_CHANNELS_PER_LINK)).await,
+        process.key
+    );
 }
 
 #[test_case(true, &[Scope::Sessions, Scope::MailWake]; "node_lacks_the_mail_scope")]
@@ -219,7 +266,7 @@ async fn a_frame_that_breaks_the_protocol_closes_the_mail_channel() {
     assert_eq!(ended(&mut channel).await, Some(CloseCode::ProtocolError));
 }
 
-/// A machine paired with a hub, whose TUI links there with messaging of
+/// A machine paired with a hub, whose node links there with messaging of
 /// its own.
 pub(super) struct Machine {
     id: String,
@@ -235,7 +282,7 @@ impl Machine {
         Self::linked_with(rig, false)
     }
 
-    /// A machine whose TUI links to the server of its own state too when
+    /// A machine whose node links to the server of its own state too when
     /// `auto_local` says so, though none runs there.
     fn linked_with(rig: &Rig, auto_local: bool) -> Self {
         let state = private_dir();
@@ -245,7 +292,7 @@ impl Machine {
         let host =
             PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
         let mut machine = Self {
-            id: node_id(store.identity().public()),
+            id: store.identity().public().node_id().to_string(),
             host,
             linked: None,
             auto_local,
@@ -264,7 +311,7 @@ impl Machine {
             self.auto_local,
         );
         let store = LinkStore::open(self.state.path()).unwrap();
-        let process = LinkedProcess::tui(
+        let process = LinkedProcess::headless(
             store,
             NodeParts {
                 peer_host: Some(self.host.clone()),
@@ -282,24 +329,30 @@ impl Machine {
     }
 
     /// Dials the hub at the address it listens on after a restart.
-    fn follow(&self, rig: &Rig) {
-        let trust = HubTrust::open(&self.state.path().canonicalize().unwrap()).unwrap();
-        let mut pin = trust.list().unwrap().pop().unwrap();
-        pin.url = format!(
-            "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
-            rig.hub.server.url().addr()
-        );
-        pin.addresses = vec![HubAddress {
-            url: pin.url.clone(),
-            kind: AddressKind::Direct,
-        }];
-        pin.url_kind = AddressKind::Direct;
-        trust.save(&pin).unwrap();
+    pub(super) fn follow(&self, rig: &Rig) {
+        follow(self.state.path(), rig);
     }
 
     pub(super) fn register(&self, alias: Option<&str>) -> PeerSession {
         register(&self.host, self.peers.path(), alias)
     }
+}
+
+/// Points the pin of the state at `root` to the address `rig`'s hub
+/// listens on after a restart.
+pub(super) fn follow(root: &Path, rig: &Rig) {
+    let trust = HubTrust::open(&root.canonicalize().unwrap()).unwrap();
+    let mut pin = trust.list().unwrap().pop().unwrap();
+    pin.url = format!(
+        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+        rig.hub.server.url().addr()
+    );
+    pin.addresses = vec![HubAddress {
+        url: pin.url.clone(),
+        kind: AddressKind::Direct,
+    }];
+    pin.url_kind = AddressKind::Direct;
+    trust.save(&pin).unwrap();
 }
 
 pub(super) fn register(host: &PeerHost, cwd: &Path, alias: Option<&str>) -> PeerSession {
@@ -432,7 +485,7 @@ fn a_process_sharing_the_servers_state_mails_the_servers_sessions_as_this_machin
         PeerHost::unlinked_in(process_peers.path().canonicalize().unwrap(), Arc::default())
             .unwrap();
     let store = LinkStore::open(rig.hub.state_dir.persistent_path()).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let _linked = LinkedProcess::tui(
         store,
         NodeParts {

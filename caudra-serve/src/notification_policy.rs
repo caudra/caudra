@@ -27,7 +27,7 @@ use axum::extract::{Path as RoutePath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use axum::{Extension, Json, Router};
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{Node, SessionId, canonical_id};
 use http::StatusCode;
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -279,6 +279,7 @@ async fn set_session(
     RoutePath((node, session)): RoutePath<(String, String)>,
     setting: Result<Json<SessionSetting>, JsonRejection>,
 ) -> Response {
+    let node = canonical_id::<Node>(&node);
     let id = match device(principal) {
         Ok(id) => id,
         Err(refusal) => return refusal.into_response(),

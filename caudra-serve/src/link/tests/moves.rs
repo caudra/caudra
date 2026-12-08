@@ -13,8 +13,10 @@ use caudra_agent::peers::{
     ReleaseFailure, ReleaseRequest, ReleaseWhen, TERMINAL_GONE, UNKNOWN_SESSION,
 };
 use caudra_config::LinkService;
-use caudra_link::control::{Counter, Hello, Holder, LOCAL_CONTROL_SERVICE, Policy, ProcessKind};
-use caudra_link::identity::random_id;
+use caudra_link::control::{
+    Counter, Hello, Holder, InventorySession, LOCAL_CONTROL_SERVICE, Message, Policy, ProcessKind,
+};
+use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::UnixTransport;
 use caudra_link::{
@@ -42,13 +44,14 @@ use super::{
 };
 use crate::Access;
 use crate::acp_socket::NODE_FIELD;
+use crate::events::SessionStatus;
 use crate::link::api::local::own_uid;
 use crate::link::channels::{HostedSessions, Served, open_native, serve_control};
 use crate::link::dial::{self, Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeParts};
 use crate::link::moves::{Holding, Moves, Releases};
-use crate::link::registry::{Grant, node_id};
-use crate::link::{LINK_PATH, LinkHub, hello};
+use crate::link::registry::Grant;
+use crate::link::{LINK_PATH, LinkHub, WORKING, hello};
 use crate::node::{NODES_PREFIX, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
 use crate::route::tests::loopback;
@@ -58,6 +61,8 @@ use crate::test_server::{TestServer, no_status, private_dir, projects_of};
 
 const WRITE_VERSION: i64 = 17;
 const STALE_EPOCH: Counter = Counter(u64::MAX);
+const FIRST_TENURE: Counter = Counter(1);
+const NEXT_TENURE: Counter = Counter(2);
 /// Past this a Move the holder never answers times out.
 const SHORT_DEADLINE: Duration = Duration::from_millis(200);
 const CONTROLLER: &str = "controller";
@@ -92,33 +97,8 @@ impl Sharing {
     /// its terminal lists when `listed`, and waits until the hub heard it.
     async fn link(hub: &Arc<LinkHub>, root: &Path, session: SessionId, listed: bool) -> Self {
         let identity = NodeIdentity::load_or_create(root).unwrap();
-        let (node_end, hub_end) = UnixStream::pair().unwrap();
-        let transport = UnixTransport {
-            verify_uid: own_uid,
-        };
-        let (node_frames, hub_frames) =
-            futures_util::try_join!(transport.local(node_end), transport.local(hub_end)).unwrap();
-        let (node_session, hub_session) = futures_util::try_join!(
-            Session::local(node_frames, &identity, true),
-            hub.accept_local(hub_frames),
-        )
-        .unwrap();
-        tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
         let instance = random_id().unwrap();
-        let options = LinkOptions {
-            addresses: Vec::new(),
-            hello: Hello {
-                policy: Policy {
-                    services: [LOCAL_CONTROL_SERVICE.to_owned()].into(),
-                    ..Policy::default()
-                },
-                ..hello(identity.public(), instance.clone(), ProcessKind::Tui)
-            },
-            link_epoch: Counter(FIRST_EPOCH),
-            authorize: Arc::new(|_| Ok(())),
-        };
-        let (link, driver) = Link::start(node_session, options).unwrap();
-        let driven = tokio::spawn(driver);
+        let (link, driven) = linked_for_control(hub, &identity, &instance).await;
         let host = PeerHost::listed().unwrap();
         let mut presence = host.show(session).unwrap();
         if listed {
@@ -137,19 +117,20 @@ impl Sharing {
                 kind: ProcessKind::Tui,
             },
             projects: Arc::new(projects_of(&StateDir::from_path(root.to_owned()))),
-            node_key: node_id(identity.public()),
+            node_key: identity.public().node_id(),
             moves: Moves {
                 instance,
                 tenures: Arc::default(),
                 releases: Some(Arc::new(host.clone()) as Arc<dyn Releases>),
             },
+            relayed: None,
         };
         let serving = link.clone();
         tokio::spawn(async move { serve_control(&serving, &served).await });
         until_announced(hub, session).await;
         Self {
             link,
-            key: node_id(identity.public()),
+            key: identity.public().node_id().to_string(),
             driven,
             asked,
             _host: host,
@@ -165,13 +146,49 @@ impl Sharing {
     }
 }
 
+/// Links TUI `instance` of the hub's state, whose key is `identity`, to the
+/// hub for local control over its socket: its link and that link's driver.
+async fn linked_for_control(
+    hub: &Arc<LinkHub>,
+    identity: &NodeIdentity,
+    instance: &Locator,
+) -> (Link, JoinHandle<caudra_link::Result<()>>) {
+    let (node_end, hub_end) = UnixStream::pair().unwrap();
+    let transport = UnixTransport {
+        verify_uid: own_uid,
+    };
+    let (node_frames, hub_frames) =
+        futures_util::try_join!(transport.local(node_end), transport.local(hub_end)).unwrap();
+    let (node_session, hub_session) = futures_util::try_join!(
+        Session::local(node_frames, identity, true),
+        hub.accept_local(hub_frames),
+    )
+    .unwrap();
+    tokio::spawn(Arc::clone(hub).serve(hub_session, loopback(), None));
+    let options = LinkOptions {
+        addresses: Vec::new(),
+        hello: Hello {
+            policy: Policy {
+                services: [LOCAL_CONTROL_SERVICE.to_owned()].into(),
+                ..Policy::default()
+            },
+            ..hello(identity.public(), instance.clone(), ProcessKind::Tui)
+        },
+        link_epoch: Counter(FIRST_EPOCH),
+        authorize: Arc::new(|_| Ok(())),
+    };
+    let (link, driver) = Link::start(node_session, options).unwrap();
+    (link, tokio::spawn(driver))
+}
+
 async fn until_announced(hub: &LinkHub, session: SessionId) {
+    until_told(hub, |status| status.session == session).await;
+}
+
+/// Waits until the hub tells a session as `wanted` accepts.
+async fn until_told(hub: &LinkHub, wanted: impl Fn(&SessionStatus) -> bool) {
     time::timeout(WAIT, async {
-        while !hub
-            .statuses()
-            .iter()
-            .any(|status| status.session == session)
-        {
+        while !hub.statuses().iter().any(&wanted) {
             time::sleep(POLL).await;
         }
     })
@@ -256,12 +273,12 @@ fn a_tuis_sessions_reach_the_status_of_its_server_with_messaging_off(
     let root = private_dir();
     let session = SessionId::generate();
     let storage = rig.hub.state_dir.clone();
-    let id = node_id(
-        LinkStore::open(storage.persistent_path())
-            .unwrap()
-            .identity()
-            .public(),
-    );
+    let id = (LinkStore::open(storage.persistent_path())
+        .unwrap()
+        .identity()
+        .public())
+    .node_id()
+    .to_string();
 
     let process = tui(&storage, root.path(), &[session], auto_local, enabled);
 
@@ -386,6 +403,84 @@ async fn a_move_of_an_earlier_tenure_is_refused() {
     assert!(holder.asked.is_empty());
 }
 
+/// What TUI `instance` tells as its inventory of `revision`: `held`, each
+/// under its tenure.
+fn inventory(instance: &Locator, revision: u64, held: &[(SessionId, Counter)]) -> Message {
+    Message::Inventory {
+        revision: Counter(revision),
+        part: Counter(0),
+        last: true,
+        sessions: held
+            .iter()
+            .map(|(session, tenure)| InventorySession {
+                session: session.to_string(),
+                title: String::new(),
+                prompt: None,
+                project: String::new(),
+                holder: Holder {
+                    instance: instance.clone(),
+                    kind: ProcessKind::Tui,
+                },
+                private: false,
+                epoch: *tenure,
+            })
+            .collect(),
+    }
+}
+
+/// What a holder told a session does lasts while its tenure of the session
+/// does, as a node that hands the session to another of its TUIs announces
+/// it under a new tenure.
+#[test_case(FIRST_TENURE, Some(PaneState::Working) ; "under_the_same_tenure")]
+#[test_case(NEXT_TENURE, None ; "under_a_new_tenure")]
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_holder_told_of_a_session_lasts_while_its_tenure_does(
+    tenure: Counter,
+    expected: Option<PaneState>,
+) {
+    let (hub, state) = sharing_hub();
+    let identity = NodeIdentity::load_or_create(state.path()).unwrap();
+    let instance = random_id().unwrap();
+    let (link, _driven) = linked_for_control(&hub, &identity, &instance).await;
+    let (session, beside) = (SessionId::generate(), SessionId::generate());
+    let control = link.control();
+
+    control
+        .send(inventory(&instance, 1, &[(session, FIRST_TENURE)]))
+        .unwrap();
+    control
+        .send(Message::Status {
+            session: session.to_string(),
+            revision: Counter(2),
+            run_id: Counter(0),
+            epoch: Counter(0),
+            state: WORKING.to_owned(),
+            needs_attention: false,
+            queue_revision: Counter(0),
+            activity: None,
+        })
+        .unwrap();
+    until_told(&hub, |status| {
+        status.session == session && status.state == Some(PaneState::Working)
+    })
+    .await;
+    control
+        .send(inventory(
+            &instance,
+            3,
+            &[(session, tenure), (beside, FIRST_TENURE)],
+        ))
+        .unwrap();
+    until_announced(&hub, beside).await;
+    let told = hub
+        .statuses()
+        .into_iter()
+        .find(|status| status.session == session)
+        .and_then(|status| status.state);
+
+    assert_eq!(told, expected);
+}
+
 #[test_case(true, Err(ReleaseFailure::NotListed); "announced_by_no_process")]
 #[test_case(false, Err(ReleaseFailure::Refused(UNKNOWN_SESSION.to_owned())); "not_shown_by_the_terminal")]
 #[tokio::test(flavor = "multi_thread")]
@@ -452,7 +547,7 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
             hub.accept(accepted(&listener).await).await
         });
     let (pin, _) = (pin.unwrap(), accepted_pairing.unwrap());
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let held = SessionId::generate();
     let terminal = PeerHost::listed().unwrap();
     let mut presence = terminal.show(held).unwrap();
@@ -469,6 +564,7 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
             StateDir::from_path(node_state.path().to_owned()),
         )),
         Some(Arc::new(terminal.clone())),
+        None,
     );
     let _linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
         id: pin.id,

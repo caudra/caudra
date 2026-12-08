@@ -5,7 +5,8 @@ import { credentialsPath, credentialsRefreshPath } from "@/credentials/api"
 import { NODE_OFFLINE, NOT_MANAGED } from "@/credentials/fleet"
 import { PROVIDER } from "@/credentials/fixture"
 import { credentialName, credentialStates, LEND_ONLY, NO_CREDENTIALS, NODE_NO_CREDENTIALS } from "@/credentials/usage"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH } from "@/nodes/api"
 import CredentialsPanel from "#web/credentials/panel"
 import { cleanup, click, mount } from "#web/integrations/testing"
@@ -14,10 +15,10 @@ const ACCEPTED = 202
 const OFFLINE = 503
 const NOT_FOUND = 404
 const NOT_FOUND_TEXT = "Not found"
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const OLD = nodeIdSchema.parse("o".repeat(43))
-const NAS = nodeIdSchema.parse("n".repeat(43))
-const WORK = nodeIdSchema.parse("w".repeat(43))
+const GPU = testNodeId("gpu")
+const OLD = testNodeId("old")
+const NAS = testNodeId("nas")
+const WORK = testNodeId("work")
 const MACHINES = ["This server", "gpu", "old", "nas", "work"]
 
 afterEach(cleanup)

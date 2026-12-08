@@ -5,7 +5,8 @@ import { tabId, worktreeKey } from "@/center/model"
 import type { Repo } from "@/integrations/schema"
 import { stackLabel } from "#web/components/badge-stack"
 import { CONNECTION, DESCRIPTOR, HOST, REPO, REQUEST } from "#web/integrations/testing"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { AppStore } from "@/store"
 import { WorkbenchError } from "@/workbench/client"
 import { HEAD, SELECT_A_FOLDER } from "@/workbench/compare"
@@ -204,11 +205,11 @@ test("a commit a session made shows a chip that opens the session in a tab of it
   expect(open.mock.calls).toEqual([[{ id: ORIGIN.session, title: ORIGIN.title, cwd: ORIGIN.cwd }, "tab"]])
 })
 
-const LINKED_NODE = nodeIdSchema.parse("n".repeat(43))
+const LINKED_NODE = testNodeId("linked_node")
 test.each([
-  ["a terminal of another machine", { node: LINKED_NODE, instance: "i1", originsFromHub: false }, { node: LINKED_NODE, instance: "i1" }],
-  ["a terminal of the hub's machine", { node: LINKED_NODE, instance: "i1", originsFromHub: true }, {}],
-  ["the hub", { node: undefined, instance: undefined, originsFromHub: false }, {}],
+  ["a terminal of another machine", { node: LINKED_NODE, originsFromHub: false }, { node: LINKED_NODE }],
+  ["a terminal of the hub's machine", { node: LINKED_NODE, originsFromHub: true }, {}],
+  ["the hub", { node: undefined, originsFromHub: false }, {}],
 ])("a session named for a worktree %s serves opens there", (_, client, where) => {
   expect(originTarget(ORIGIN, client)).toEqual({ id: ORIGIN.session, title: ORIGIN.title, cwd: ORIGIN.cwd, ...where })
 })

@@ -471,10 +471,12 @@ pub fn run(
         params,
         storage,
         worktrees,
-        guards: ServedGuards {
-            ephemeral_root,
-            logging,
-        },
+        guards:
+            ServedGuards {
+                ephemeral_root,
+                logging,
+                library: _library,
+            },
         serve,
         browser,
         code_intel,

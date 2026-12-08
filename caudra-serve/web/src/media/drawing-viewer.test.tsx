@@ -8,6 +8,8 @@ import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
 import { appRouter } from "#web/router"
 import { BROKEN_PNG_URL, DRAWING_ASSETS, GLYPH_WIDTH, PNG_URL, resetShownDrawings, shownDrawings, TALL_PNG_URL, type EditorProps } from "#web/test/excalidraw"
 import { toastsFromNow } from "#web/test/toasts"
+import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
+import { addToLabel, PICKER_TITLE } from "#web/sessions/send-to-session"
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import { DRAWING_LIMITS } from "@/drawing/limits"
@@ -27,7 +29,6 @@ import { keptDrawings, SAVE_DELAY_MS } from "./drawing-saver"
 import DrawingViewer, { AGENT_ANSWER_WAIT_MS } from "./drawing-viewer"
 import {
   ADD_SELECTION,
-  ADD_TO_CHAT,
   DROP_REFUSED,
   DROP_WHILE_AGENT_EDITS,
   EMBED_REFUSED,
@@ -38,7 +39,6 @@ import {
   LOADING_DRAWING,
   MERGE_REFUSED,
   NO_EXPORT,
-  NO_SESSION,
   PASTE_REFUSED,
   PAINT_FAILED,
   LEAVE_PRESENTING,
@@ -1393,11 +1393,12 @@ test("an editor whose save the file showed opens again when another program puts
 const attached = () => store.getState().drafts[SESSION]?.attachments ?? []
 const drawnIds = () => shownDrawings.pictures.at(-1)!.data.elements.map(({ id }) => id)
 
-test("Add to chat saves the editor's edits, then adds a picture of the drawing and a block that names its file", async () => {
+test("Add to session saves the editor's edits, then adds a picture of the drawing and a block that names its file", async () => {
+  listTarget(store, SESSION)
   const disk = new Disk()
   const { change } = await editingAt([BOX, NOTE])
   change([MOVED, NOTE])
-  await act(async () => button(ADD_TO_CHAT).click())
+  await act(async () => button(ADD_TO_TARGET).click())
   await settled(() => attached().length === 2)
 
   expect(disk.writes.map(({ base }) => base)).toEqual([HASH])
@@ -1408,19 +1409,19 @@ test("Add to chat saves the editor's edits, then adds a picture of the drawing a
   expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: NOTE.id }])
 })
 
-test("Add to chat in the menu of the drawing's tab saves the editor's edits, then adds the picture and block the toolbar's does", async () => {
+test("the menu of the drawing's tab saves the editor's edits, then draws the picture and block the toolbar adds", async () => {
   const disk = new Disk()
   const { change } = await editingAt([BOX, NOTE])
   change([MOVED, NOTE])
-  await act(async () => tabAttacher(TAB)!())
-  await settled(() => attached().length === 2)
+  const made = await act(async () => tabAttacher(TAB)!())
 
   expect(disk.writes.map(({ base }) => base)).toEqual([HASH])
-  expect(attached()).toMatchObject([{ kind: "image", name: `${NAME}.png` }, { kind: "text", name: NAME, text: drawingBlock(FILE_PATH) }])
+  expect(made).toMatchObject({ attachments: [{ kind: "image", name: `${NAME}.png` }, { kind: "text", name: NAME, text: drawingBlock(FILE_PATH) }] })
   expect(shownDrawings.pictures.at(-1)!.data.elements).toMatchObject([{ id: BOX.id, x: MOVED.x }, { id: NOTE.id }])
 })
 
-test("Add selection to chat adds a picture of only the selected elements and a block that names each by id", async () => {
+test("Add selection adds a picture of only the selected elements and a block that names each by id", async () => {
+  listTarget(store, SESSION)
   new Disk()
   const { select } = await editingAt([BOX, NOTE])
   expect(button(ADD_SELECTION).disabled, "nothing is selected yet").toBe(true)
@@ -1435,7 +1436,8 @@ test("Add selection to chat adds a picture of only the selected elements and a b
   expect(drawnIds()).toEqual([NOTE.id])
 })
 
-test("the context menu of selected elements offers to add them to the chat", async () => {
+test("the context menu of selected elements offers to add them to the session", async () => {
+  listTarget(store, SESSION)
   new Disk()
   const { offers } = await editingAt([BOX, NOTE])
   const offer = offers.at(-1)!
@@ -1448,6 +1450,7 @@ test("the context menu of selected elements offers to add them to the chat", asy
 })
 
 test("a selection whose one id holds a comma draws apart from the selection of the ids it joins", async () => {
+  listTarget(store, SESSION)
   new Disk()
   const [first, second, joined] = [{ ...BOX, id: "a" }, { ...NOTE, id: "b" }, { ...ADDED, id: "a,b" }]
   const { offers } = await editingAt([first, second, joined])
@@ -1459,24 +1462,23 @@ test("a selection whose one id holds a comma draws apart from the selection of t
   expect(drawnIds()).toEqual([first.id, second.id])
 })
 
-test("without a session, Add to chat says to open one, and the context menu offers nothing", async () => {
-  router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
-  await router.load()
+test("without a session to add to, the toolbar opens the picker, and the context menu still offers the selection", async () => {
   new Disk()
-  const { offers, select } = await editingAt([BOX])
-  select(BOX.id)
+  const { offers } = await editingAt([BOX])
+  await act(async () => button(addToLabel(null)).click())
 
-  for (const text of [ADD_TO_CHAT, ADD_SELECTION]) expect([button(text).disabled, button(text).title]).toEqual([true, NO_SESSION])
-  expect(offers.at(-1)).toBeNull()
+  expect(document.querySelector(`[aria-label="${PICKER_TITLE}"]`)).not.toBeNull()
+  expect(offers.at(-1)?.label).toBe(ADD_SELECTION)
 })
 
-test("an edit the file refuses keeps Add to chat from adding a drawing the agent would not read", async () => {
+test("an edit the file refuses keeps Add to session from adding a drawing the agent would not read", async () => {
+  listTarget(store, SESSION)
   const disk = new Disk()
   const shown = toastsFromNow()
   const { change } = await editingAt([BOX])
   disk.files.set(NAME, OUTSIDE_HASH)
   change([MOVED])
-  await act(async () => button(ADD_TO_CHAT).click())
+  await act(async () => button(ADD_TO_TARGET).click())
   await settled(() => shown().length > 0)
 
   expect(attached()).toEqual([])

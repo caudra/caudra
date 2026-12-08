@@ -40,7 +40,6 @@ use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::hub_credentials::Pause;
 use crate::link::memory::{MAX_MANIFEST_NOTES, NodeMemory};
 use crate::link::memory_api::{COLLECTIONS_PATH, CollectionView, NoteText};
-use crate::link::registry::node_id;
 use crate::link::{LinkHub, hello};
 use crate::test_server::{TestServer, private_dir};
 use crate::{
@@ -132,7 +131,7 @@ impl Node {
         let store = LinkStore::open(state.path()).unwrap();
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
         let mut node = Self {
-            id: node_id(store.identity().public()),
+            id: store.identity().public().node_id().to_string(),
             linked: None,
             state,
         };
@@ -147,7 +146,7 @@ impl Node {
     fn link_serving(&mut self, rig: &Rig, services: BTreeSet<LinkService>) {
         let parts = parts(&state_dir(&self.state), self.state.path(), services, false);
         let store = LinkStore::open(self.state.path()).unwrap();
-        let process = LinkedProcess::tui(
+        let process = LinkedProcess::headless(
             store,
             NodeParts {
                 memory: true,

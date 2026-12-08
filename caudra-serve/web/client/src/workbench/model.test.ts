@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { Project, Worktree } from "@/projects/api"
 import { WorkbenchError } from "./client"
-import { boardWorktree, dirty, fileLocation, folderOf, notListed, noWorktreeReason, OUTSIDE_PROJECTS, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
+import { boardWorktree, dirty, fileLocation, folderHolding, folderOf, notListed, noWorktreeReason, OUTSIDE_PROJECTS, pathBelow, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
 import type { GitStatus, Tree, TreeEntry } from "./schema"
 
 const HASH = "a".repeat(64)
@@ -14,8 +14,6 @@ const ORIGINAL = "original\n"
 const EDITED = "edited\n"
 const EXTERNAL = "external\n"
 const FAILURE = "The disk is full"
-const FIRST_INSTANCE = "first-instance"
-const SECOND_INSTANCE = "second-instance"
 const text = (contents = ORIGINAL, hash = HASH) => ({ kind: "text" as const, contents, hash })
 const doc = (draft = ORIGINAL): Document => ({ path: "src/main.rs", snapshot: text(), draft, revision: 0, saving: false, issue: null, error: null })
 const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0, ignored: false })
@@ -130,6 +128,25 @@ test.each([["src/a.ts:42", "src/a.ts", 42], ["file:with:colon:2", "file:with:col
   expect(fileLocation(String(value))).toEqual({ path, line })
 })
 
+test.each([
+  ["a relative path", "src/a.ts", "src/a.ts"],
+  ["an absolute path inside", "/repo/src/a.ts", "src/a.ts"],
+  ["an absolute path elsewhere", "/tmp/caudra/a.ts", null],
+  ["a sibling sharing the root's prefix", "/repository/a.ts", null],
+  ["the root itself", "/repo", null],
+])("pathBelow takes %s", (_, path, below) => {
+  expect(pathBelow("/repo", path)).toBe(below)
+})
+
+test("folderHolding picks the folder that holds an absolute path most closely", () => {
+  const scratch = { id: "scratch", root: "/tmp/caudra/repo-a-b" }
+  const nested = { id: "nested", root: "/tmp/caudra/repo-a-b/apps" }
+  expect(folderHolding("/tmp/caudra/repo-a-b/apps/todo/ui/index.tsx", [scratch, nested])).toEqual({ folder: nested, path: "todo/ui/index.tsx" })
+  expect(folderHolding("/tmp/caudra/repo-a-b/notes.md", [scratch, nested])).toEqual({ folder: scratch, path: "notes.md" })
+  expect(folderHolding("/etc/hosts", [scratch])).toBeNull()
+  expect(folderHolding("notes.md", [scratch])).toBeNull()
+})
+
 test("resolves the server-listed session worktree before directory heuristics", () => {
   const projects: Project[] = [{ id: "p", name: "project", root: "/main", sessions: [], worktrees: [
     { id: "main", main: true, root: "/main", branch: "main", sessions: [] },
@@ -141,15 +158,6 @@ test("resolves the server-listed session worktree before directory heuristics", 
 })
 
 const OUTSIDE: Project = { id: "notes", name: "notes", root: "/notes", sessions: [], worktrees: null }
-
-test.each([null, "s"])("worktree selection for session %s stays within its instance", sessionId => {
-  const projects: Project[] = [{ id: "p", name: "project", root: "/main", sessions: [], worktrees: [
-    { id: "tree", main: true, root: "/main", branch: "main", instance: FIRST_INSTANCE, sessions: [{ id: "s", title: "Session", cwd: "/main", updated_at: 1 }] },
-    { id: "tree", main: true, root: "/main", branch: "main", instance: SECOND_INSTANCE, sessions: [] },
-  ] }]
-  expect(selectedWorktree(projects, sessionId, "/main/src", SECOND_INSTANCE)?.instance).toBe(SECOND_INSTANCE)
-  expect(selectedWorktree(projects, sessionId, "/main/src", "missing-instance")).toBeNull()
-})
 
 test("a project outside git is browsed as a folder, and a worktree inside it wins", () => {
   const nested: Project = { id: "app", name: "app", root: "/notes/app", sessions: [], worktrees: [{ id: "main", main: true, root: "/notes/app", branch: "main", sessions: [] }] }

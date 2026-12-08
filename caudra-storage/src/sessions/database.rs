@@ -181,6 +181,14 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 74.
+#[cfg(test)]
+macro_rules! app_session_uses_downgrade {
+    () => {
+        "DROP INDEX app_runs_sessions; DROP TABLE app_session_uses;\n"
+    };
+}
+
 /// Undoes schema 72.
 #[cfg(test)]
 macro_rules! app_activity_downgrade {
@@ -205,9 +213,10 @@ macro_rules! apps_downgrade {
     };
 }
 
-/// Undoes schemas 72, 71 and 70, for tests outside this module.
+/// Undoes schemas 74, 72, 71 and 70, for tests outside this module.
 #[cfg(test)]
 pub(crate) const APPS_DOWNGRADE: &str = concat!(
+    app_session_uses_downgrade!(),
     app_activity_downgrade!(),
     hooks_downgrade!(),
     apps_downgrade!()
@@ -367,9 +376,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 71 to 60.
+/// Undoes schemas 74 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    app_session_uses_downgrade!(),
     app_activity_downgrade!(),
     hooks_downgrade!(),
     apps_downgrade!(),
@@ -466,6 +476,7 @@ macro_rules! tool_call_record_downgrade {
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            app_session_uses_downgrade!(),
             app_activity_downgrade!(),
             hooks_downgrade!(),
             apps_downgrade!(),
@@ -499,6 +510,8 @@ mod fresh_database;
 mod local_sessions;
 #[path = "media_payloads.rs"]
 mod media_payloads;
+#[path = "node_ids.rs"]
+mod node_ids;
 #[path = "prefixed_ids.rs"]
 mod prefixed_ids;
 #[path = "runtime_pool.rs"]
@@ -578,7 +591,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, pu
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 72;
+const SCHEMA_VERSION: i64 = 74;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1560,6 +1573,16 @@ const MIGRATIONS: &[Migration] = &[
         to: 72,
         sql: crate::apps::ACTIVITY_SCHEMA,
     },
+    Migration {
+        from: 72,
+        to: node_ids::VERSION,
+        sql: "",
+    },
+    Migration {
+        from: node_ids::VERSION,
+        to: 74,
+        sql: crate::apps::SESSION_USES_SCHEMA,
+    },
 ];
 
 /// Schema 67: provider accounts are now credentials. Every table that named one
@@ -1972,7 +1995,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -2012,7 +2035,8 @@ fn full_schema() -> String {
         crate::remote_content::TABLE,
         crate::apps::TABLES,
         HOOKS_SCHEMA.concat(),
-        crate::apps::ACTIVITY_SCHEMA
+        crate::apps::ACTIVITY_SCHEMA,
+        crate::apps::SESSION_USES_SCHEMA
     )
 }
 
@@ -7432,6 +7456,9 @@ fn migrate_to_current(
                 transaction.execute_batch(sql)?;
             }
         }
+        if step.to == node_ids::VERSION {
+            node_ids::rename_stored(&transaction)?;
+        }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
             label: COMMIT_PHASE,
@@ -9148,6 +9175,7 @@ mod tests {
     use std::sync::{Barrier, mpsc};
 
     use super::*;
+    use crate::apps::{Principal as AppPrincipal, RunStart, SessionUse};
     use crate::automation::session_dir;
     use crate::autopilot::{DECISIONS_TABLE_V24, StoredAutopilotDecision};
     use crate::background::{JobPayload, ShellJobMetadata, TaskEvent, TaskRecord};
@@ -9300,6 +9328,17 @@ mod tests {
     const LEGACY_AUTOMATION_RUN: &str = "run_legacy-automation";
     const HOOKS_PREVIOUS_SCHEMA: i64 = 70;
     const APP_ACTIVITY_PREVIOUS_SCHEMA: i64 = 71;
+    const NODE_IDS_PREVIOUS_SCHEMA: i64 = 72;
+    const APP_SESSION_USES_PREVIOUS_SCHEMA: i64 = 73;
+    const APP_SESSION: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
+    const SESSION_RUNS_KEPT: &str =
+        "a session's calls logged before schema 74 must still name it as using the app";
+    const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const NODE_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const OWN_NODE: &str = "self";
+    const NODE_AGENT: &str = "agt_linked";
+    const NODE_COLLECTION: &str = "notes";
+    const NODE_SELECTIONS_KEY: &str = "accounts.active";
     const INSTALLED_APP: &str = "ticker";
     const PAUSED_TRIGGER: &str = "hourly";
     const APP_KEPT_AT_ZERO: &str =
@@ -9330,6 +9369,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9347,6 +9387,7 @@ mod tests {
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const MAIL_REQUESTS_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9359,6 +9400,7 @@ mod tests {
     );
     const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
     const BROWSER_PROFILES_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9372,6 +9414,7 @@ mod tests {
     );
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
     const CALL_STATE_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9434,6 +9477,7 @@ mod tests {
     const OLD_CALL_KEPT: &str =
         "a call journaled before schema 65 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9454,6 +9498,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9478,6 +9523,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9498,6 +9544,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -9519,6 +9566,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        app_session_uses_downgrade!(),
         app_activity_downgrade!(),
         hooks_downgrade!(),
         apps_downgrade!(),
@@ -17017,6 +17065,124 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn node_ids_migration_renames_legacy_node_ids_and_keeps_every_other_value() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let connection = &database.connection;
+        connection
+            .execute(
+                "INSERT INTO agents (agent_id, node, origin_hub, persistent, generated, lifecycle, \
+                 created_ms, seen_ms) VALUES (?1, ?2, ?3, 0, 0, 'active', 0, 0)",
+                params![NODE_AGENT, LEGACY_NODE, LEGACY_NODE],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO memory_sync_members (collection, node) VALUES (?1, ?2), (?1, ?3)",
+                params![NODE_COLLECTION, LEGACY_NODE, OWN_NODE],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO state (scope, key, value, updated_at) \
+                 VALUES (?1, ?2, json_object(?3, ?4, ?5, ?6), 0)",
+                params![
+                    STATE_SCOPE_GLOBAL,
+                    NODE_SELECTIONS_KEY,
+                    LEDGER_PROVIDER,
+                    format!("hub:{LEGACY_NODE}/{LEDGER_CREDENTIAL}"),
+                    OTHER_LEDGER_PROVIDER,
+                    OTHER_LEDGER_CREDENTIAL
+                ],
+            )
+            .unwrap();
+        connection
+            .execute_batch(app_session_uses_downgrade!())
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", NODE_IDS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let connection = &migrated.connection;
+
+        let agent: (String, String) = connection
+            .query_row(
+                "SELECT node, origin_hub FROM agents WHERE agent_id = ?1",
+                [NODE_AGENT],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let members: Vec<String> = connection
+            .prepare("SELECT node FROM memory_sync_members ORDER BY node")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let selections: Value = migrated
+            .state_get(STATE_SCOPE_GLOBAL, NODE_SELECTIONS_KEY)
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent, (NODE_ID.to_owned(), NODE_ID.to_owned()));
+        assert_eq!(members, [NODE_ID, OWN_NODE]);
+        assert_eq!(
+            selections,
+            json!({
+                LEDGER_PROVIDER: format!("hub:{NODE_ID}/{LEDGER_CREDENTIAL}"),
+                OTHER_LEDGER_PROVIDER: OTHER_LEDGER_CREDENTIAL,
+            })
+        );
+    }
+
+    #[test]
+    fn app_session_uses_migration_keeps_session_runs_and_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let app = database.install_app(INSTALLED_APP).unwrap();
+        database
+            .begin_app_run(RunStart {
+                installation: app,
+                revision: INSTALLED_APP,
+                tool: INSTALLED_APP,
+                principal: AppPrincipal::Session,
+                principal_id: Some(APP_SESSION),
+                input_digest: None,
+            })
+            .unwrap();
+        database
+            .connection
+            .execute_batch(app_session_uses_downgrade!())
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", APP_SESSION_USES_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let users = migrated.app_session_users(app, 1).unwrap();
+        assert_eq!(
+            users
+                .iter()
+                .map(|user| (user.session.as_str(), user.via))
+                .collect::<Vec<_>>(),
+            [(APP_SESSION, SessionUse::Run)],
+            "{SESSION_RUNS_KEPT}"
+        );
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
     fn app_activity_migration_keeps_installed_apps_at_zero_and_matches_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -17027,7 +17193,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .unwrap();
         database
             .connection
-            .execute_batch(app_activity_downgrade!())
+            .execute_batch(concat!(
+                app_session_uses_downgrade!(),
+                app_activity_downgrade!()
+            ))
             .unwrap();
         database
             .connection
@@ -17060,7 +17229,11 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database.save(&session, None).unwrap();
         let connection = &database.connection;
         connection
-            .execute_batch(concat!(app_activity_downgrade!(), hooks_downgrade!()))
+            .execute_batch(concat!(
+                app_session_uses_downgrade!(),
+                app_activity_downgrade!(),
+                hooks_downgrade!()
+            ))
             .unwrap();
         let session_id = session.id.as_bytes();
         connection
@@ -17300,6 +17473,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let connection = &database.connection;
         connection
             .execute_batch(concat!(
+                app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
                 hooks_downgrade!(),
                 apps_downgrade!(),
@@ -17695,6 +17869,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
                 hooks_downgrade!(),
                 apps_downgrade!(),
@@ -17983,6 +18158,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
                 hooks_downgrade!(),
                 apps_downgrade!(),
@@ -18782,6 +18958,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::apps::SESSION_USES_SCHEMA, "")
                     .replace(crate::apps::ACTIVITY_SCHEMA, "")
                     .replace(&HOOKS_SCHEMA.concat(), "")
                     .replace(crate::apps::TABLES, "")
@@ -18924,6 +19101,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::apps::SESSION_USES_SCHEMA, "")
                     .replace(crate::apps::ACTIVITY_SCHEMA, "")
                     .replace(&HOOKS_SCHEMA.concat(), "")
                     .replace(crate::apps::TABLES, "")
@@ -19972,6 +20150,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
                 hooks_downgrade!(),
                 apps_downgrade!(),
@@ -20035,6 +20214,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
                 hooks_downgrade!(),
                 apps_downgrade!(),

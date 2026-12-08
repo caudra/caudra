@@ -39,7 +39,8 @@ import { usePanel } from "#web/router"
 import { shownOrder } from "@/sessions/organization"
 import { SESSION_ROW, SessionRow } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
-import { chatConnectionOf, openChildOf, openShellOf, sessionFeatures, sessionNode, StoreContext, useApp } from "@/store"
+import { sessionTarget } from "@/nodes/routing"
+import { chatConnectionOf, openChildOf, openShellOf, sessionFeatures, StoreContext, useApp } from "@/store"
 import {
   BACK_TO_TASKS,
   BACKGROUND,
@@ -541,7 +542,7 @@ function NoSession() {
 export default function OrchestrationPanel() {
   const sessionId = useApp((state) => state.activeSessionId)
   const supported = useApp((state) => sessionFeatures(state, sessionId).includes(LIST_FEATURE))
-  const connection = useApp((state) => chatConnectionOf(state, sessionNode(state, sessionId), sessionId === null ? undefined : state.sessions[sessionId]?.instance))
+  const connection = useApp((state) => chatConnectionOf(state, sessionTarget(state, sessionId)))
   const readiness = useApp((state) =>
     sessionId ? state.sessions[sessionId]?.readiness : undefined
   )

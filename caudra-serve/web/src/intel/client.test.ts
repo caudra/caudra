@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test"
 import { workbenchClient } from "@/workbench/client"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { INVALID_MESSAGE_CLOSE } from "@/transport/socket"
 import { fileInfo, intelClient } from "./client"
 
 const STATUS = { enabled: false, state: "disabled" } as const
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const TICKET = { ticket: "AAAA" }
 const NOT_AN_EVENT = "not an event"
 const NORMAL_CLOSURE = 1000
@@ -37,12 +37,11 @@ afterEach(() => {
   globalThis.WebSocket = realWebSocket
   BrowserSocket.opened = []
 })
-test("intel uses the workbench's node, instance, bearer headers and cancellation", async () => {
+test("intel uses the workbench's node, bearer headers and cancellation", async () => {
   const calls: { path: string; init?: RequestInit }[] = []
-  const client = intelClient(workbenchClient("tree /", { node: NODE, instance: "process", token: () => "device", fetch: async (path, init) => { calls.push({ path, init }); return Response.json(STATUS) } }))
+  const client = intelClient(workbenchClient("tree /", { node: NODE, token: () => "device", fetch: async (path, init) => { calls.push({ path, init }); return Response.json(STATUS) } }))
   expect(await client.status()).toEqual(STATUS)
   expect(calls[0].path).toContain(`/n/${NODE}/worktrees/tree%20%2F/intel/status`)
-  expect(calls[0].path).toContain("instance=process")
   expect(new Headers(calls[0].init?.headers).get("Authorization")).toBe("Bearer device")
   const cancel = new AbortController()
   await expect(client.query("hover", { path: "a.ts", line: 0, character: 2, connection: "private" }, cancel.signal)).rejects.toThrow()

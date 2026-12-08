@@ -16,6 +16,7 @@ import { PlanLineage } from "#web/sessions/plan-line"
 import { Glyph, modelShortName, useSessionLabel } from "#web/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
 import { Gauge } from "#web/status/strip"
+import { sessionOn } from "@/nodes/routing"
 import { projectsOf, useApp } from "@/store"
 
 /** The most subagents a card names before it counts the rest. */
@@ -75,7 +76,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
   const updated = session.updatedAt && age(session.updatedAt, now)
   const title = useSessionLabel(session)
   const model = useApp((state) =>
-    session.model ? modelShortName(session.model, modelsOf(state, nodeOf(session), session.instance)) : null
+    session.model ? modelShortName(session.model, modelsOf(state, sessionOn(nodeOf(session), session.id))) : null
   )
   const first = session.firstPrompt?.trim()
   const last = session.lastPrompt?.trim()

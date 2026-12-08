@@ -17,7 +17,7 @@ export function workbenchBinarySource(client: ReturnType<typeof workbenchClient>
       return new Uint8Array(await response.arrayBuffer())
     },
     media: (side: BinarySideName): RevisionSource => ({
-      type: "revision", worktreeId: client.worktreeId, side, node: client.node, instance: client.instance,
+      type: "revision", worktreeId: client.worktreeId, side, node: client.node,
       path: query.path, from: query.from, target: query.target ?? "working",
       revision: "revision" in query ? query.revision : undefined, base: "base" in query ? query.base : undefined,
     }),

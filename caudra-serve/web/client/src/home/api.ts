@@ -1,8 +1,7 @@
 import { z } from "zod"
 
 import { Refused, type Send } from "@/lib/api"
-import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
-import { instancePath } from "@/nodes/routing"
+import { nodePrefix, type NodeId } from "@/lib/node"
 
 const NOT_FOUND = 404
 
@@ -33,10 +32,9 @@ const cardSchema = z.object({
 
 const overviewSchema = z.object({ commits: z.array(commitSchema), cards: z.array(cardSchema) })
 
-/** Where a node's overview item lives: its machine and instance. */
+/** Where a node's overview item lives: its machine. */
 export interface Located {
   node: NodeId
-  instance?: string
 }
 
 export type OverviewCommit = z.infer<typeof commitSchema> & Located
@@ -53,9 +51,9 @@ export type OverviewScope = { project: string } | { worktree: string } | null
 export async function fetchOverview(send: Send, where: Located, scope: OverviewScope, limit: number, commits = limit): Promise<Overview> {
   const query = new URLSearchParams({ commits: String(commits), cards: String(limit), ...scope })
   try {
-    const response = await send(instancePath(`${nodePrefix(where.node)}/overview?${query}`, where.instance))
+    const response = await send(`${nodePrefix(where.node)}/overview?${query}`)
     const overview = overviewSchema.parse(await response.json())
-    const placed = where.node === SELF_NODE ? { node: SELF_NODE } : where
+    const placed = { node: where.node }
     return { commits: overview.commits.map((commit) => ({ ...commit, ...placed })), cards: overview.cards.map((card) => ({ ...card, ...placed })) }
   } catch (error) {
     if (error instanceof Refused && error.status === NOT_FOUND) return EMPTY_OVERVIEW

@@ -31,11 +31,11 @@ import { readOutbox, type OutboxEntry } from "@/chat/outbox"
 import { initialView, type ChatConnection, type HeldPrompt, type NodeChat } from "@/chat/machine/model"
 import type { OpenTarget } from "@/chat/machine/messages"
 import { NOT_CONNECTED } from "@/chat/machine/links"
-import { chatOpenFor, sessionFeatures, waitsForChat } from "@/chat/machine/selectors"
+import { chatOpenFor, sessionFeatures, sessionNode, waitsForChat } from "@/chat/machine/selectors"
 import { splitChildSession } from "@/chat/children/session"
 import { keyOf } from "@/chat/machine/ctx"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { selectTarget, sessionTarget, type InstanceTarget } from "@/nodes/routing"
+import { sessionOn, sessionTarget, type SocketTarget } from "@/nodes/routing"
 import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TaskRun, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
@@ -62,6 +62,7 @@ export {
   modelsOf,
   sessionFeatures,
   sessionNode,
+  targetFeatures,
   waitsForChat,
 } from "@/chat/machine/selectors"
 export { CLOSE_UNANSWERED, explained, type ChatDeps, type SessionRoute } from "@/store/chat-runtime"
@@ -114,7 +115,7 @@ export interface ChatState {
   keepEditing: (sessionId: string) => void
   /** Lists the session's queue and its tasks' waiting guidance, where it offers them. */
   refreshQueue: (sessionId: string) => Promise<void>
-  favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
+  favoriteModel: (modelId: string, favorite: boolean, target?: SocketTarget) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
   /** Implements the plan `sessionId` finished in Plan: in it, or with `clearContext` in a fresh
    * session that opens in a tab. Answers why the plan did not come over whole, when it did not. */
@@ -155,7 +156,7 @@ export interface ChatState {
    * given, on `model` when given, and shows it as `placement` says, in a new
    * tab unless given. Resolves to the session it started, or null when it
    * started none. */
-  newSession: (cwd: string, model?: string, node?: NodeId, instance?: string, placement?: ChatPlacement) => Promise<string | null>
+  newSession: (cwd: string, model?: string, node?: NodeId, placement?: ChatPlacement) => Promise<string | null>
   /** Prompts kept until their server takes them, oldest first. */
   outbox: readonly OutboxEntry[]
   /** Why the last change to the held prompts did not happen: the device could not save it. */
@@ -185,7 +186,7 @@ export interface ChatState {
   sendContent: (sessionId: string, text: string, content: ContentBlock[], draft?: Draft) => boolean
   /** Lists the models of `node`, the server's own unless given, which a
    * linked node's channel opens to list. */
-  refreshModels: (node?: NodeId, instance?: string) => Promise<void>
+  refreshModels: (target?: SocketTarget) => Promise<void>
   /** Stops the session's run: the run the page last saw, where the session
    * fences a cancel, which says so in the chat when that run ended. */
   stop: (sessionId: string) => void
@@ -216,7 +217,7 @@ export interface ChatState {
   /** Loads a session a chat tab shows, leaving the address as it is. */
   openInBackground: (session: OpenTarget) => void
   /** Connects again to a linked node whose link ended for good. */
-  reconnectNode: (node: NodeId, instance?: string) => void
+  reconnectNode: (target: SocketTarget) => void
   /** Closes a session the page shows and stops showing it, so another
    * program may open it. */
   release: (sessionId: string) => Promise<void>
@@ -229,7 +230,7 @@ export interface ChatState {
   takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
   /** A page of the server's sessions, or of the linked process `target`
    * names, newest first: the newest page, or the one `cursor` starts. */
-  listSessions: (cursor?: string, archived?: boolean, target?: InstanceTarget) => Promise<SessionPage>
+  listSessions: (cursor?: string, archived?: boolean, target?: SocketTarget) => Promise<SessionPage>
 }
 
 /** The chat: a pure update in `chat/machine`, which a runtime runs, and the
@@ -312,8 +313,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           listed(TASK_QUEUE_FEATURE, () => through.taskQueues(sessionId), (tasks) => get().receiveTaskQueues(sessionId, tasks)),
         ])
       },
-      favoriteModel: async (modelId, favorite, node = SELF_NODE, instance) => {
-        const through = runtime.channel(keyOf(selectTarget(get(), node, { instance })))
+      favoriteModel: async (modelId, favorite, target = { node: SELF_NODE }) => {
+        const through = runtime.channel(keyOf(target))
         if (!through) throw new Error(NOT_CONNECTED)
         const catalog = await through.favoriteModel(modelId, favorite)
         if (catalog) runtime.receiveModels(through, catalog)
@@ -328,9 +329,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!supports(sessionId, IMPLEMENT_PLAN_FEATURE)) throw new Error(NEWER_SERVER)
         const answer = implementedSchema.parse(await explained(through.control(sessionId, SESSION_IMPLEMENT_PLAN, { clearContext })))
         if (answer.sessionId !== undefined) {
-          const target = sessionTarget(get(), sessionId)
-          const cwd = get().sessions[sessionId]?.cwd ?? (await runtime.api(target).directory(sessionId)).cwd
-          get().open({ id: answer.sessionId, cwd, title: null, ...target }, "tab")
+          const node = sessionNode(get(), sessionId)
+          const cwd = get().sessions[sessionId]?.cwd ?? (await runtime.api(node).directory(sessionId)).cwd
+          get().open({ id: answer.sessionId, cwd, title: null, node }, "tab")
           void get().refreshSessions()
         }
         return answer.warning ?? null
@@ -344,7 +345,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       forkSession: (id, at, placement) => {
         const target = sessionTarget(get(), id)
         return runtime.withChannel(target, async (through) => {
-          const cwd = get().sessions[id]?.cwd ?? (await runtime.api(target).directory(id)).cwd
+          const cwd = get().sessions[id]?.cwd ?? (await runtime.api(target.node).directory(id)).cwd
           const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(typeof at === "string" ? { messageId: at } : at ? { at } : {}) })
           get().receiveFork(forked.sessionId, forked._meta)
           const { center } = get()
@@ -441,7 +442,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return through.backgroundShell(sessionId, call)
       },
       readyChannel: opened,
-      composeChangeRequest: async (session, request, signal) => runtime.withChannel(selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd }), async through => {
+      composeChangeRequest: async (session, request, signal) => runtime.withChannel(sessionOn(session.node ?? SELF_NODE, session.id), async through => {
         if (signal.aborted) throw signal.reason
         const features = ready(session.id) ? sessionFeatures(get(), session.id) : loadedFeatures((await through.loadSession(session.id, session.cwd))._meta)
         if (!features.includes(CHANGE_REQUEST_COMPOSE_FEATURE)) throw new Error(NEWER_SERVER)
@@ -462,8 +463,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const through = ready(sessionId)
         return through && supports(sessionId, TOKENS_ESTIMATE_FEATURE) ? through.estimateTokens(sessionId, items) : null
       },
-      newSession: (cwd, model, node = SELF_NODE, instance, placement = "tab") =>
-        runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }), ...(instance === undefined ? {} : { instance }) })),
+      newSession: (cwd, model, node = SELF_NODE, placement = "tab") =>
+        runtime.startSession((request) => ({ type: "StartedNewSession", request, cwd, node, placement, ...(model === undefined ? {} : { model }) })),
       send: (sessionId, text, draft) => {
         if (!takes(sessionId)) return false
         return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, ...(draft === undefined ? { content: [{ type: "text", text }] } : { content: promptBlocks(draft), draft }) })
@@ -472,14 +473,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!takes(sessionId) || (ready(sessionId) !== null && !chatOpenFor(get(), sessionId))) return false
         return dispatch({ type: "SentPrompt", sessionId, promptId: deps.newPromptId(), messageId: messageId(), text, content, draft: draft ?? draftFromBlocks(content) })
       },
-      refreshModels: async (node = SELF_NODE, instance) => {
+      refreshModels: async (target = { node: SELF_NODE }) => {
         try {
-          const target = selectTarget(get(), node, { instance })
           const list = async (through: AcpChannel) => {
             const models = await through.listModels()
             if (models) runtime.receiveModels(through, models)
           }
-          if (node !== SELF_NODE) await runtime.withChannel(target, list)
+          if (target.node !== SELF_NODE) await runtime.withChannel(target, list)
           else {
             const through = runtime.channel(keyOf(target))
             if (through) await list(through)
@@ -505,12 +505,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       openIn: (sessionId, cwd) => dispatch({ type: "PickedDirectory", sessionId, cwd }),
       open: (listed, placement = "retarget") => dispatch({ type: "OpenedSession", listed, placement }),
       openInBackground: (listed) => dispatch({ type: "OpenedInBackground", listed }),
-      reconnectNode: (node, instance) => dispatch({ type: "ClickedReconnectNode", target: { node, instance } }),
+      reconnectNode: (target) => dispatch({ type: "ClickedReconnectNode", target }),
       release: (sessionId) => runtime.request((request) => ({ type: "ReleasedSession", request, sessionId })),
       deleteSession: (session) => {
-        const target = get().sessions[session.id] === undefined
-          ? selectTarget(get(), session.node ?? SELF_NODE, { instance: session.instance, cwd: session.cwd })
-          : sessionTarget(get(), session.id)
+        const target = get().sessions[session.id] === undefined ? sessionOn(session.node ?? SELF_NODE, session.id) : sessionTarget(get(), session.id)
         return runtime.withChannel(target, async (through) => {
           if (ready(session.id) === null && get().statuses[session.id]?.holder === "server") await explained(through.loadSession(session.id, session.cwd))
           await explained(through.deleteSession(session.id))
@@ -518,18 +516,18 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         })
       },
       takeOver: async (sessionId, when) => {
-        const sessions = runtime.api(sessionTarget(get(), sessionId))
+        const sessions = runtime.api(sessionNode(get(), sessionId))
         await sessions.takeOver(sessionId, when)
         const session = get().sessions[sessionId]
         if (session === undefined) return
         const cwd = session.cwd ?? (await sessions.directory(sessionId)).cwd
-        get().open({ id: sessionId, cwd, title: session.title, node: session.node, instance: session.instance })
+        get().open({ id: sessionId, cwd, title: session.title, node: session.node })
       },
       listSessions: (cursor, archived, target = { node: SELF_NODE }) =>
         runtime.withChannel(target, async (through) => {
           if (archived && !through.supportsSessionArrangement()) throw new Error("Select a project to view archived sessions on this server")
           const listed = await through.listSessions(cursor, undefined, archived)
-          const placed = target.node === SELF_NODE ? {} : { node: target.node, instance: target.instance }
+          const placed = target.node === SELF_NODE ? {} : { node: target.node }
           return { sessions: listed.sessions.map((info) => ({ ...listedSession(info), ...placed })), nextCursor: listed.nextCursor ?? null }
         }),
     }

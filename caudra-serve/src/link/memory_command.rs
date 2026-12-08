@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use caudra_agent::memory::sync::{self, HubSync, SyncError, tell_changed};
 use caudra_storage::StateDir;
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::memory_collections::{Collection, CollectionError};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
 use caudra_storage::memory_sync::Membership;
@@ -118,6 +119,7 @@ pub fn share_collection(
     node: &str,
     member: bool,
 ) -> Result<String, CollectionsError> {
+    let node = &canonical_id::<Node>(node);
     let collection = Collection::new(collection)?;
     let sync = HubSync::open(state.clone())?;
     if !member {
@@ -135,7 +137,7 @@ pub fn share_collection(
     let paired = NodeRegistry::open(&root.join(SERVE_DIRECTORY))?
         .list()?
         .into_iter()
-        .any(|record| record.id == node && record.revoked_at.is_none());
+        .any(|record| record.id == *node && record.revoked_at.is_none());
     if !paired {
         return Err(CollectionsError::NoSuchNode(node.to_owned()));
     }

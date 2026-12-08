@@ -18,6 +18,7 @@ import { Markdown, WHOLE_PARSE_MS } from "#web/chat/markdown"
 import { CLOSED_PLACEHOLDER, closedNotice, HELD_PLACEHOLDER, REOPEN } from "@/headless/composer"
 import { MessageList } from "#web/chat/message-list"
 import { instanceRow, linkedNode, permission, INSTANCE, LINKED } from "@/chat/machine/fixtures"
+import { sessionOn, targetKey } from "@/nodes/routing"
 import { LOAD_FULL, readablePreview } from "@/chat/deferred-output"
 import { DeferredBody } from "#web/chat/deferred-output"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -25,7 +26,7 @@ import { ServicesContext } from "@/chat/transcript"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import type { Draft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import type { LinkedNode } from "@/nodes/api"
 import {
@@ -363,7 +364,7 @@ describe("a session's composer", () => {
   const prompt = (container: HTMLElement) => container.querySelector<HTMLTextAreaElement>(PROMPT)!.value
   const sendDisabled = (container: HTMLElement) => container.querySelector<HTMLButtonElement>(SEND)!.disabled
 
-  test.each(["policy_denied", "paused"] as const)("a %s permission refusal leaves controls enabled only while the instance permits control", (kind) => {
+  test.each(["policy_denied", "paused"] as const)("a %s permission refusal leaves controls enabled only while the node permits control", (kind) => {
     const store = sessionStore("ready", () => true)
     const ask = permission()
     const message = kind === "paused" ? PAUSED : POLICY_DENIED
@@ -376,7 +377,7 @@ describe("a session's composer", () => {
     ])
     store.setState({
       sessions: { [SESSION]: session },
-      nodeChats: { [LINKED]: { connection: "open", ended: null, features: [], models: null } },
+      nodeChats: { [targetKey(sessionOn(LINKED, SESSION))]: { connection: "open", ended: null, features: [], models: null } },
       nodeListing: { kind: "listed", nodes: [linkedNode([{ ...instance, policy: { ...instance.policy, paused: kind === "paused" } }])] },
     })
     const { container } = mount(
@@ -490,7 +491,7 @@ describe("a session's composer", () => {
   })
 
   test("a session on a machine that went offline says so, sends nothing, and keeps the draft until it links again", () => {
-    const node = nodeIdSchema.parse("r".repeat(43))
+    const node = testNodeId("node")
     const linked: LinkedNode = {
       id: node,
       label: "build box",

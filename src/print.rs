@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::autopilot::{ActionName, AutopilotHandle};
 use caudra_agent::headless::{HeadlessHandle, HeadlessParams};
+use caudra_agent::library::{LibraryRoots, follow_skills};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::session::changes::ChangeStores;
@@ -387,6 +388,7 @@ pub fn run(
         }
     }
 
+    let _library = follow_skills(&LibraryRoots::discover());
     let handle = caudra_agent::headless::spawn(HeadlessParams {
         model: model.clone(),
         config,

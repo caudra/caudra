@@ -6,6 +6,7 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
 import { envClient, type EnvClient } from "@/env/api"
+import { libraryClient, type LibraryClient } from "@/library/api"
 import { credentialsWriter, fetchCredentials, refreshCredentials, type CredentialsWriter } from "@/credentials/api"
 import type { CredentialsClient } from "@/credentials/fleet"
 import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
@@ -39,6 +40,7 @@ import { createOfflineSlice, type OfflineState } from "@/store/offline"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createRecentFilesSlice, type RecentFilesState } from "@/store/recent-files"
 import { createReviewSlice, type ReviewState } from "@/store/review"
+import { createSendTargetsSlice, type SendTargetsState } from "@/store/send-targets"
 import { createSeenSlice, heardWaiting, lookedSessions, type SeenState } from "@/store/seen"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
@@ -70,6 +72,7 @@ export * from "@/store/offline"
 export * from "@/store/projects"
 export * from "@/store/recent-files"
 export * from "@/store/seen"
+export * from "@/store/send-targets"
 export * from "@/store/sessions"
 export * from "@/store/shell"
 export * from "@/store/status"
@@ -99,6 +102,7 @@ export type AppState = ShellState &
   ProjectsState &
   RecentFilesState &
   ReviewState &
+  SendTargetsState &
   SeenState &
   StatusState &
   TerminalsState &
@@ -120,6 +124,7 @@ export type AppState = ShellState &
     hubCredentialsClient: HubCredentialsClient
     mcpClient: McpClient
     envClient: EnvClient
+    libraryClient: LibraryClient
     usageClient: UsageClient
   }
 export type AppStore = StoreApi<AppState>
@@ -160,6 +165,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     hubCredentialsClient: hubCredentialsClient(deps.fetch, deps.storage),
     mcpClient: mcpClient(deps.fetch, deps.storage),
     envClient: envClient(deps.fetch, deps.storage),
+    libraryClient: libraryClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
@@ -178,6 +184,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createRecentFilesSlice(deps.storage)(...slice),
     ...createReviewSlice(...slice),
+    ...createSendTargetsSlice(deps.storage)(...slice),
     ...createSeenSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice({ bundleVersion: BUNDLE_VERSION, bundleBuild: null, announceUpdate: notify.update, ...deps })(...slice),
     ...createTerminalsSlice(deps)(...slice),

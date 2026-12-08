@@ -7,7 +7,6 @@ import {
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "@/browser/schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
-import { instancePath } from "@/nodes/routing"
 import { INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE, openSocket } from "@/transport/socket"
 
 export const VIEWER_PROTOCOL = "caudra.browser"
@@ -64,16 +63,13 @@ function socketScheme(location: Pick<Location, "protocol">) {
   return location.protocol === "https:" ? "wss" : "ws"
 }
 
-/** The built-in browser of one project, as the signed-in browser sees it, through `instance`
- * of a linked machine when it names the one that listed the project. */
+/** The built-in browser of one project, as the signed-in browser sees it. */
 export function browserClient(
   project: string,
-  sendAny: Send,
+  send: Send,
   location: Pick<Location, "protocol" | "host"> = globalThis.location,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ) {
-  const send: Send = (path, init) => sendAny(instancePath(path, instance), init)
   const browser = `${nodePrefix(node)}/browser`
   const prefix = `${browser}/${encodeURIComponent(project)}/`
   const json = (method: string) => (path: string, body: unknown) => send(path, {
@@ -129,7 +125,7 @@ export function browserClient(
       const viewer = `${prefix}viewer/${kind}`
       const { ticket } = ticketReplySchema.parse(await (await send(`${viewer}/ticket`, { method: "POST" })).json())
       const query = tab ? `?tab=${encodeURIComponent(tab)}` : ""
-      const url = `${socketScheme(location)}://${location.host}${instancePath(`${viewer}/connect${query}`, instance)}`
+      const url = `${socketScheme(location)}://${location.host}${viewer}/connect${query}`
       const socket = openSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
       socket.binaryType = "arraybuffer"
       socket.addEventListener("message", event => {

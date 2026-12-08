@@ -23,7 +23,6 @@ const QUEUE_ROUTE = "/queue/[node]/[worktree]" as const
 
 export interface FilePlace {
   node: NodeId
-  instance?: string
   worktree: string
   /** The file's path in the worktree, as the workbench API names it. */
   path: string
@@ -71,14 +70,14 @@ export function queuePlaceOf(params: Record<string, string | string[] | undefine
 }
 
 /** The open board cards and issues of the project `place` checks out. */
-export function queueHref({ node, instance, worktree }: WorktreeRef) {
-  return { pathname: QUEUE_ROUTE, params: { node, worktree, ...(instance === undefined ? {} : { instance }) } }
+export function queueHref({ node, worktree }: WorktreeRef) {
+  return { pathname: QUEUE_ROUTE, params: { node, worktree } }
 }
 
-export function fileHref({ node, instance, worktree, path, line }: FilePlace) {
+export function fileHref({ node, worktree, path, line }: FilePlace) {
   return {
     pathname: FILE_ROUTE,
-    params: { node, worktree, path, ...(instance === undefined ? {} : { instance }), ...(line === undefined ? {} : { line: String(line) }) },
+    params: { node, worktree, path, ...(line === undefined ? {} : { line: String(line) }) },
   }
 }
 

@@ -2827,7 +2827,7 @@ mod tests {
 
     use super::*;
     use crate::repaint::expect::QUIET;
-    use crate::{HubPhase, LinkCondition, LinkedHub};
+    use crate::{HubPhase, LinkCondition, LinkedHub, NodeLink};
     use caudra_storage::thinking::EFFORT_LEVELS;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -3225,6 +3225,7 @@ mod tests {
     fn link_status(clients_seen: bool) -> LinkStatus {
         LinkStatus {
             condition: LinkCondition::Connected,
+            node: NodeLink::Missing,
             hubs: vec![LinkedHub {
                 label: LINK_HUB.into(),
                 phase: HubPhase::Connected,

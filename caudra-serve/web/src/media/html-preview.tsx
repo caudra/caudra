@@ -42,7 +42,6 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
   const { setPanel, sessionId } = usePanel()
   const target = useMediaTarget(sessionId)
   const node = item.source.node ?? target.node
-  const instance = item.source.instance ?? target.instance
   const frame = useRef<HTMLIFrameElement>(null)
   const box = useRef<HTMLDivElement>(null)
   const manualHeight = useRef(false)
@@ -84,7 +83,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
     manualHeight.current = false
     setHeight(FRAME_DEFAULT_HEIGHT)
     if (box.current) box.current.style.height = `${FRAME_DEFAULT_HEIGHT}px`
-    void frameTicket(hash, controller.signal, mediaRequest, node, instance)
+    void frameTicket(hash, controller.signal, mediaRequest, node)
       .then((url) => {
         if (!controller.signal.aborted) setState({ status: "ready", url })
       })
@@ -92,7 +91,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
         if (!controller.signal.aborted) setState({ status: "failed", message: mediaError(error) })
       })
     return () => controller.abort()
-  }, [hash, generation, node, instance])
+  }, [hash, generation, node])
   const askAgainIfUnavailable = useEffectEvent(() => {
     if (state.status === "failed" && state.message === UNAVAILABLE) setGeneration((value) => value + 1)
   })
@@ -116,7 +115,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
     if (!sourceOpen) return
     const controller = new AbortController()
     setSource(null)
-    void mediaRequest(mediaUrl(hash, node, instance), { signal: controller.signal })
+    void mediaRequest(mediaUrl(hash, node), { signal: controller.signal })
       .then((response) => response.text())
       .then((text) => {
         if (!controller.signal.aborted) setSource(text)
@@ -125,7 +124,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
         if (!controller.signal.aborted) setSource(mediaError(error))
       })
     return () => controller.abort()
-  }, [hash, sourceOpen, node, instance])
+  }, [hash, sourceOpen, node])
   return (
     <section
       aria-label={item.title}

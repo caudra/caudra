@@ -13,15 +13,14 @@ use tracing::warn;
 use super::{
     AUTO_SELECTION, CredentialName, CredentialNameError, NameError, validate_provider_slug,
 };
+use crate::active_endpoint::{HUB_SELECTION_PREFIX, HUB_SELECTION_SEPARATOR};
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
 use crate::{StateClass, StateDir, StorageError};
 
-const ACTIVE: StateKey = StateKey {
+pub(crate) const ACTIVE: StateKey = StateKey {
     name: "accounts.active",
     class: StateClass::Persistent,
 };
-const HUB_PIN_PREFIX: &str = "hub:";
-const HUB_PIN_SEPARATOR: char = '/';
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -87,10 +86,12 @@ impl FromStr for SavedSelection {
     type Err = CredentialNameError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let Some(pinned) = value.strip_prefix(HUB_PIN_PREFIX) else {
+        let Some(pinned) = value.strip_prefix(HUB_SELECTION_PREFIX) else {
             return value.parse().map(Self::Own);
         };
-        let (hub, credential) = pinned.split_once(HUB_PIN_SEPARATOR).unwrap_or_default();
+        let (hub, credential) = pinned
+            .split_once(HUB_SELECTION_SEPARATOR)
+            .unwrap_or_default();
         let credential = CredentialName::new(credential)?;
         if hub.is_empty() {
             return Err(CredentialNameError::Invalid(NameError::Empty));
@@ -109,7 +110,7 @@ impl fmt::Display for SavedSelection {
             Self::Hub { hub, credential } => {
                 write!(
                     formatter,
-                    "{HUB_PIN_PREFIX}{hub}{HUB_PIN_SEPARATOR}{credential}"
+                    "{HUB_SELECTION_PREFIX}{hub}{HUB_SELECTION_SEPARATOR}{credential}"
                 )
             }
         }

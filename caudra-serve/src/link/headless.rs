@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use caudra_agent::mcp::McpCommand;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
+#[cfg(test)]
+use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_config::LinkService;
 use caudra_config::link_limits::LimitsError;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
@@ -25,6 +27,7 @@ use caudra_link::{
 use caudra_providers::credentials::hub::{HubLeases, install_hub_leases};
 use caudra_storage::StateDir;
 use caudra_storage::backups::back_up_link;
+use caudra_storage::id::{Node as NodeKind, canonical_id};
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
@@ -35,17 +38,21 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::channels::{HostedSessions, Served};
+use super::channels::{HostedSessions, Relayed, Served};
 use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+#[cfg(unix)]
+use super::lending_relay::LendingRelay;
 use super::lent_env::install_node_side;
 use super::limits::{LimitDefaults, NodeLimits};
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
-use super::registry::{NodeRegistry, node_id};
+use super::registry::NodeRegistry;
+#[cfg(unix)]
+use super::tui_links::TuiLinks;
 use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
@@ -56,8 +63,10 @@ use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::credentials::{self, Credentials};
+use crate::manage::library;
 use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
+use crate::node_instance::NodeClaim;
 use crate::projects::Changing;
 use crate::roots::Roots;
 use crate::take_over::TakeOvers;
@@ -104,10 +113,13 @@ const NOT_MANAGING_LINE: &str =
 const NO_MANAGE_LINE: &str = "It may not manage this machine.";
 const NO_MANAGING_HUB_LINE: &str = "No hub manages this machine.";
 pub(crate) const ALREADY_PAIRED_LINE: &str = "This machine is already paired with hub";
+pub(crate) const NODE_RUNNING: &str = "caudra node already runs for this state directory";
 const SPENT_LINE: &str =
     "The hub refused this invitation because it expired or another node used it.";
 #[cfg(not(unix))]
 const HOST_NAME_VAR: &str = "COMPUTERNAME";
+#[cfg(unix)]
+const NOT_A_NODE: &str = "only caudra node takes the links of the TUIs of its state";
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -151,6 +163,8 @@ pub enum NodeError {
         "hub {0} manages this machine and sets its link limits. Change them on the hub, or run caudra link manage --none first"
     )]
     ManagedLimits(String),
+    #[error("{NODE_RUNNING}{}", holder(.0))]
+    NodeRunning(Option<u32>),
     #[error(transparent)]
     Limits(#[from] LimitsError),
     #[error(transparent)]
@@ -175,6 +189,11 @@ impl NodeError {
     pub fn sessions_may_run(&self) -> bool {
         matches!(self, Self::Serve(_))
     }
+}
+
+/// How [`NodeError::NodeRunning`] names the node, when its lock says.
+fn holder(pid: &Option<u32>) -> String {
+    pid.map(|pid| format!(" (PID {pid})")).unwrap_or_default()
 }
 
 /// Pairs this machine with the hub the invitation `url` names, labelled
@@ -223,7 +242,7 @@ pub(super) fn pair_pin(
     label: Option<&str>,
     manage: bool,
 ) -> Result<HubPin, NodeError> {
-    if let Some(pin) = store.pin(&invitation.hub.to_string())?
+    if let Some(pin) = store.pin(&invitation.hub_id().to_string())?
         && pin.revoked_at.is_some()
     {
         return Err(NodeError::RevokedHub(pin.label));
@@ -254,9 +273,9 @@ pub(super) fn pair_pin(
 /// The pin of the hub `invitation` names, when this machine paired with it
 /// and may still link to it.
 fn linkable_pin(store: &LinkStore, invitation: &Invitation) -> Result<Option<HubPin>, NodeError> {
-    Ok(store
-        .pin(&invitation.hub.to_string())?
-        .filter(|pin| pin.authorize(now_ms()).is_ok()))
+    Ok(store.pin(&invitation.hub_id().to_string())?.filter(|pin| {
+        pin.identity.fingerprint() == invitation.hub && pin.authorize(now_ms()).is_ok()
+    }))
 }
 
 /// Pairs this machine with the hub the invitation `url` names, as `caudra
@@ -272,8 +291,8 @@ pub fn pair_unless_paired(store: &LinkStore, url: &str) -> Result<Option<String>
     Ok(Some(format!("Paired with hub {} ({}).", pin.label, pin.id)))
 }
 
-/// This machine's node id, as its hubs list it: the fingerprint of its
-/// link key. Makes no key.
+/// This machine's node id, as its hubs list it, which its link key names.
+/// Makes no key.
 pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
     let root = match state_dir.persistent_path().canonicalize() {
         Ok(root) => root,
@@ -281,7 +300,7 @@ pub fn own_node_id(state_dir: &StateDir) -> Result<String, NodeError> {
         Err(error) => return Err(error.into()),
     };
     let identity = NodeIdentity::existing(&root)?.ok_or(NodeError::NoKey)?;
-    Ok(node_id(&identity))
+    Ok(identity.node_id().to_string())
 }
 
 /// Hands management of this machine to hub `name`, or with `None` stops
@@ -453,7 +472,7 @@ fn served_nodes_line(
         match old {
             Some(old) => format!(
                 "{told} On each, run caudra link remove {}, then pair it again with caudra serve pair --node.",
-                old.fingerprint()
+                old.node_id()
             ),
             None => told,
         }
@@ -469,14 +488,41 @@ fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, 
 
 /// The pin `name` names, by id or else by its one label.
 pub(super) fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
-    if let Some(pin) = pins.iter().find(|pin| pin.id == name) {
-        return Ok(pin);
+    named_among(pins, name, |pin| Some((&pin.id, &pin.label))).map_err(|unnamed| match unnamed {
+        Unnamed::Unknown => NodeError::NoSuchHub(name.to_owned()),
+        Unnamed::Ambiguous => NodeError::AmbiguousHub(name.to_owned()),
+    })
+}
+
+/// Why a hub's name, as a user gives it, names none of the hubs looked at.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unnamed {
+    Unknown,
+    Ambiguous,
+}
+
+/// The hub of `hubs` that `name` names: the one whose id it is, in either
+/// form, else the only one it labels. `id_and_label` answers a hub's id and
+/// label, `None` for one that no name names.
+pub(super) fn named_among<'a, T>(
+    hubs: &'a [T],
+    name: &str,
+    id_and_label: impl Fn(&T) -> Option<(&str, &str)>,
+) -> Result<&'a T, Unnamed> {
+    let id = canonical_id::<NodeKind>(name);
+    if let Some(hub) = hubs
+        .iter()
+        .find(|hub| id_and_label(hub).is_some_and(|(hub_id, _)| hub_id == id))
+    {
+        return Ok(hub);
     }
-    let mut labelled = pins.iter().filter(|pin| pin.label == name);
+    let mut labelled = hubs
+        .iter()
+        .filter(|hub| id_and_label(hub).is_some_and(|(_, label)| label == name));
     match (labelled.next(), labelled.next()) {
-        (Some(pin), None) => Ok(pin),
-        (Some(_), Some(_)) => Err(NodeError::AmbiguousHub(name.to_owned())),
-        (None, _) => Err(NodeError::NoSuchHub(name.to_owned())),
+        (Some(hub), None) => Ok(hub),
+        (Some(_), Some(_)) => Err(Unnamed::Ambiguous),
+        (None, _) => Err(Unnamed::Unknown),
     }
 }
 
@@ -528,8 +574,8 @@ pub struct NodeParts {
     pub projects: Projects,
     pub status: StatusFeed,
     pub policy: LiveNodePolicy,
-    /// The paired hubs to link to, by id or label; every one not revoked
-    /// when empty.
+    /// The paired hubs a `caudra node` links to, by id or label; every one
+    /// not revoked when empty. A TUI links to none.
     pub hubs: Vec<String>,
     /// Links to the server of this state on this machine too.
     pub auto_local: bool,
@@ -564,16 +610,31 @@ pub struct LinkedProcess {
     changing: Arc<Changing>,
     browsers: Arc<Browsers>,
     policy: LiveNodePolicy,
+    /// What takes the links of the TUIs of a node's state.
+    #[cfg(unix)]
+    tui_links: Option<Arc<TuiLinks>>,
 }
 
 impl LinkedProcess {
     /// Serves a TUI's adopted host without taking ownership of its sessions
     /// or process signals. Having no selected hubs is allowed.
     pub fn tui(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
-        Self::start(store, parts, ProcessKind::Tui)
+        Self::start(store, parts, ProcessKind::Tui).map(|(process, _)| process)
     }
 
-    fn start(store: LinkStore, parts: NodeParts, kind: ProcessKind) -> Result<Self, NodeError> {
+    /// Serves the paired hubs `parts` selects as a `caudra node` does,
+    /// without the claim on its state directory or the TUIs' socket.
+    #[cfg(test)]
+    pub(crate) fn headless(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
+        Self::start(store, parts, ProcessKind::Headless).map(|(process, _)| process)
+    }
+
+    /// Starts serving, and answers what the process's node services share.
+    fn start(
+        store: LinkStore,
+        parts: NodeParts,
+        kind: ProcessKind,
+    ) -> Result<(Self, Arc<NodeState>), NodeError> {
         let NodeParts {
             state_dir,
             acp,
@@ -588,11 +649,16 @@ impl LinkedProcess {
             memory,
             limits,
         } = parts;
-        let selected = hubs;
-        let hubs = chosen(&store, &selected, auto_local, &state_dir)?;
-        if hubs.is_empty() && kind == ProcessKind::Headless {
-            return Err(NodeError::NoHubs);
-        }
+        let hubs = match kind {
+            ProcessKind::Tui => tui_hubs(auto_local, &state_dir),
+            _ => {
+                let hubs = chosen(&store, &hubs, auto_local, &state_dir)?;
+                if hubs.is_empty() {
+                    return Err(NodeError::NoHubs);
+                }
+                hubs
+            }
+        };
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name(THREAD_NAME)
@@ -625,6 +691,8 @@ impl LinkedProcess {
             Arc::clone(&browsers),
             runtime.handle().clone(),
             state_dir.clone(),
+            kind == ProcessKind::Headless,
+            stop.clone(),
         );
         let limits = limits
             .map(|defaults| {
@@ -648,28 +716,6 @@ impl LinkedProcess {
             Timestamp::now(),
         )?;
         let identity = store.identity().public().clone();
-        let node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
-            auth: Arc::new(Auth::new(Secret::generate()?, devices)),
-            stop: stop.clone(),
-            sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
-            host: Arc::clone(&acp),
-            terminals: Arc::clone(&terminals),
-            state_dir: state_dir.clone(),
-            take_overs: TakeOvers::new(None),
-            projects: Arc::clone(&projects),
-            frame_prefix: format!("{FRAMES_PREFIX}{}", node_id(&identity)),
-            policy: Some(policy.clone()),
-            diffs: Arc::default(),
-            pages: Default::default(),
-            merges: Arc::default(),
-            credentials: Arc::new(Credentials::new(credentials::registry())),
-            config_path: caudra_config::global_config_path(),
-            managers: Some(store.managers()),
-            limits,
-            model_tests: Arc::default(),
-            mcp_sign_ins: McpSignIns::default(),
-            hub_lending: None,
-        }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),
             status,
@@ -693,12 +739,72 @@ impl LinkedProcess {
             Arc::clone(&acp),
             stop.clone(),
         ));
+        let headless = kind == ProcessKind::Headless;
+        let hello = Hello {
+            label: label.or_else(host_label),
+            policy: policy.snapshot().wire(),
+            ..hello(&identity, holder.instance.clone(), kind.clone())
+        };
+        let messaging = peer_host.filter(PeerHost::messaging);
+        let mail = (headless || messaging.is_some())
+            .then(|| Arc::new(NodeMail::new(messaging, mail_hub, runtime.handle().clone())));
+        #[cfg(unix)]
+        let tui_links = mail
+            .as_ref()
+            .filter(|_| headless)
+            .map(|mail| {
+                let lending = Arc::new(LendingRelay::new(Arc::clone(store.hub_leases())));
+                store.load_identity().map(|identity| {
+                    let tuis = TuiLinks::new(
+                        identity,
+                        hello.clone(),
+                        policy.clone(),
+                        Arc::clone(mail),
+                        Arc::clone(&lending),
+                        stop.clone(),
+                    );
+                    (Arc::new(tuis), lending)
+                })
+            })
+            .transpose()?;
+        #[cfg(unix)]
+        let relayed = tui_links.as_ref().map(|(tuis, lending)| Relayed {
+            tuis: Arc::clone(tuis) as _,
+            tenures: Arc::default(),
+            lending: Arc::clone(lending),
+        });
+        #[cfg(unix)]
+        let tui_links = tui_links.map(|(tuis, _)| tuis);
+        #[cfg(not(unix))]
+        let relayed: Option<Relayed> = None;
+        let node_state = Arc::new(NodeState {
+            auth: Arc::new(Auth::new(Secret::generate()?, devices)),
+            stop: stop.clone(),
+            sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
+            host: Arc::clone(&acp),
+            terminals: Arc::clone(&terminals),
+            state_dir: state_dir.clone(),
+            take_overs: TakeOvers::new(None),
+            projects: Arc::clone(&projects),
+            frame_prefix: format!("{FRAMES_PREFIX}{}", identity.node_id()),
+            policy: Some(policy.clone()),
+            kind,
+            diffs: Arc::default(),
+            pages: Default::default(),
+            merges: Arc::default(),
+            credentials: Arc::new(Credentials::new(credentials::registry())),
+            config_path: caudra_config::global_config_path(),
+            managers: Some(store.managers()),
+            limits,
+            model_tests: Arc::default(),
+            mcp_sign_ins: McpSignIns::default(),
+            hub_lending: None,
+            tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
+            library: library::own_roots(&state_dir),
+        });
+        let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let dialer = Arc::new(Dialer {
-            hello: Hello {
-                label: label.or_else(host_label),
-                policy: policy.snapshot().wire(),
-                ..hello(&identity, holder.instance.clone(), kind)
-            },
+            hello,
             store: Arc::new(store),
             policy: policy.clone(),
             activity: LinkActivity::default(),
@@ -707,12 +813,11 @@ impl LinkedProcess {
                 sessions: Arc::clone(&sessions) as _,
                 holder: holder.clone(),
                 projects: Arc::clone(&projects),
-                node_key: node_id(&identity),
+                node_key: identity.node_id(),
                 moves: moves.clone(),
+                relayed: relayed.clone(),
             }),
-            mail: peer_host
-                .filter(PeerHost::messaging)
-                .map(|host| NodeMail::new(host, mail_hub, runtime.handle().clone())),
+            mail,
             memory: memory.then(|| NodeMemory::new(state_dir.clone())),
             stop: stop.clone(),
         });
@@ -722,12 +827,10 @@ impl LinkedProcess {
             dialer,
             runtime: runtime.handle().clone(),
             tasks: Arc::new(Mutex::new(Vec::new())),
-            selected,
-            auto_local,
             state_dir,
         };
         control.start(hubs);
-        Ok(Self {
+        let process = Self {
             runtime,
             stop,
             cause,
@@ -738,11 +841,26 @@ impl LinkedProcess {
             changing,
             browsers,
             policy,
-        })
+            #[cfg(unix)]
+            tui_links,
+        };
+        Ok((process, node_state))
     }
 
     pub fn policy(&self) -> LiveNodePolicy {
         self.policy.clone()
+    }
+
+    /// The reach a TUI's sessions have to a browser, as [`browser::serve_linked_sessions`]
+    /// installs it.
+    #[cfg(test)]
+    pub(crate) fn tui_browser_reach(&self) -> Arc<dyn BrowserReach> {
+        browser::linked_reach(
+            Arc::clone(&self.browsers),
+            self.runtime.handle().clone(),
+            self.control.state_dir.clone(),
+            false,
+        )
     }
 
     pub fn control(&self) -> LinkedControl {
@@ -790,28 +908,81 @@ impl LinkedProcess {
     }
 }
 
-/// A headless process that owns its sessions and stops them when its links end.
-pub struct HeadlessNode(LinkedProcess);
+/// A headless process that owns its sessions and stops them when its links
+/// end, and the claim it holds on its state directory meanwhile.
+pub struct HeadlessNode {
+    process: LinkedProcess,
+    claim: NodeClaim,
+    #[cfg(all(unix, test))]
+    tui_links: Arc<TuiLinks>,
+}
 
 impl HeadlessNode {
-    /// Dials the selected hubs and serves them within `parts.policy`. Fails
-    /// before dialing if a named hub is unknown or revoked, or none is selected.
-    pub fn start(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
-        LinkedProcess::start(store, parts, ProcessKind::Headless).map(Self)
+    /// Dials the selected hubs and serves them within `parts.policy`, and on
+    /// Unix serves this user's agent browser calls and the links of the TUIs
+    /// of its state on the socket of `claim`. Fails before dialing if a
+    /// named hub is unknown or revoked, or none is selected.
+    pub fn start(store: LinkStore, parts: NodeParts, claim: NodeClaim) -> Result<Self, NodeError> {
+        #[cfg(unix)]
+        let mut claim = claim;
+        #[cfg(unix)]
+        let listener = claim.local.listen()?;
+        let (process, node_state) = LinkedProcess::start(store, parts, ProcessKind::Headless)?;
+        #[cfg(unix)]
+        let served = match process.tui_links.clone() {
+            Some(tui_links) => claim
+                .local
+                .serve(
+                    listener,
+                    node_state,
+                    Arc::clone(&tui_links),
+                    process.runtime.handle(),
+                    process.stop.clone(),
+                )
+                .map(|()| tui_links)
+                .map_err(NodeError::from),
+            None => Err(io::Error::other(NOT_A_NODE).into()),
+        };
+        #[cfg(unix)]
+        let tui_links = match served {
+            Ok(tui_links) => tui_links,
+            Err(error) => {
+                if let Err(unclean) = process.disconnect() {
+                    tracing::error!(%unclean, "a node that could not publish its record stopped unclean");
+                }
+                return Err(error);
+            }
+        };
+        #[cfg(not(unix))]
+        drop(node_state);
+        #[cfg(all(unix, not(test)))]
+        drop(tui_links);
+        Ok(Self {
+            process,
+            claim,
+            #[cfg(all(unix, test))]
+            tui_links,
+        })
+    }
+
+    /// The TUIs linked to the node.
+    #[cfg(all(unix, test))]
+    pub(crate) fn tui_links(&self) -> Arc<TuiLinks> {
+        Arc::clone(&self.tui_links)
     }
 
     /// What a started node prints: [`NODE_READY_LINE`], then the hubs it
     /// links to and the directories those hubs reach, aligned.
     pub fn ready_lines(&self) -> String {
         let hubs = self
-            .0
+            .process
             .control
             .hubs()
             .iter()
             .map(|hub| hub.name().to_owned())
             .collect();
         let roots = self
-            .0
+            .process
             .roots
             .paths()
             .iter()
@@ -829,7 +1000,14 @@ impl HeadlessNode {
     /// it or was removed, or its link storage refused, then stops its
     /// sessions, terminals, and browsers.
     pub fn wait(self) -> Result<(), NodeError> {
-        let process = self.0;
+        let outcome = Self::stopped(self.process);
+        if outcome.as_ref().is_err_and(NodeError::sessions_may_run) {
+            self.claim.hold_until_exit();
+        }
+        outcome
+    }
+
+    fn stopped(process: LinkedProcess) -> Result<(), NodeError> {
         let links = process.control.take_tasks();
         let refused = process.runtime.block_on(ended(links, process.stop.clone()));
         process.runtime.block_on(process.browsers.stop_all());
@@ -850,13 +1028,13 @@ impl HeadlessNode {
 
     /// Requests the stop [`Self::wait`] waits for.
     pub fn stopper(&self) -> CancellationToken {
-        self.0.stop.clone()
+        self.process.stop.clone()
     }
 
     /// What tells, once [`Self::wait`] returned, the signal that stopped
     /// the node.
     pub fn stop_cause(&self) -> StopCause {
-        self.0.cause.clone()
+        self.process.cause.clone()
     }
 }
 
@@ -898,6 +1076,24 @@ pub(super) fn chosen(
     #[cfg(not(unix))]
     let _ = (auto_local, state_dir);
     Ok(hubs)
+}
+
+/// The hubs a TUI links to: with `auto_local` the server of `state_dir` on
+/// this machine, and the `caudra node` of `state_dir`, which carries its
+/// sessions to the paired hubs. A TUI never dials a paired hub itself, so on
+/// Windows, where neither has a socket, it links to none.
+#[cfg(unix)]
+fn tui_hubs(auto_local: bool, state_dir: &StateDir) -> Vec<Hub> {
+    let local = auto_local.then(|| Hub::Local(local_socket(state_dir)));
+    local
+        .into_iter()
+        .chain([Hub::Node(state_dir.clone())])
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn tui_hubs(_: bool, _: &StateDir) -> Vec<Hub> {
+    Vec::new()
 }
 
 /// The socket of the server of `state_dir` on this machine.
@@ -1003,7 +1199,7 @@ mod tests {
     fn pin(label: &str) -> HubPin {
         let identity = NodeIdentity::generate().unwrap();
         HubPin {
-            id: identity.public().fingerprint().to_string(),
+            id: identity.public().node_id().to_string(),
             identity: identity.public().clone(),
             label: label.to_owned(),
             url: HUB_URL.to_owned(),
@@ -1043,7 +1239,7 @@ mod tests {
             .map(|hub| match hub {
                 Hub::Paired { label, .. } => label,
                 #[cfg(unix)]
-                Hub::Local(_) => panic!("auto_local is disabled"),
+                Hub::Local(_) | Hub::Node(_) => panic!("auto_local is disabled"),
             })
             .collect();
         let expected = if explicit {

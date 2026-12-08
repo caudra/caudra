@@ -8,7 +8,7 @@ import { lastLogged, loggedSince } from "./actions"
 import { checkMachineChip } from "./menus"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
-import { instanceKey } from "../client/src/nodes/routing"
+import { targetKey } from "../client/src/nodes/routing"
 import { HOLD_PROMPT, HOLD_STATUS, IMAGE_PROMPT, IMAGE_REPLY, NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -111,7 +111,8 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
     expect(sockets.flatMap((socket) => socket.methods)).not.toContain("_caudra/session/read")
     const route = sockets.find((socket) => socket.methods.includes("session/prompt"))!
     expect(new URL(route.url).searchParams.get("node")).toBe(status.node)
-    expect(new URL(route.url).searchParams.get("instance")).toBe(status.held_by!.instance)
+    expect(new URL(route.url).searchParams.get("session")).toBe(status.session)
+    expect(new URL(route.url).searchParams.has("instance")).toBe(false)
     await expect(page.getByTestId("held-banner")).toHaveCount(0)
 
     const row = page.locator(`[data-testid="session-row"][data-session-id="${status.session}"]`)
@@ -147,21 +148,23 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
     await expect(page.getByTestId("held-banner")).toHaveCount(0)
     await expect(page.getByText(IMAGE_REPLY, { exact: true })).toHaveCount(0)
 
+    const loads = () => sockets.filter((socket) => new URL(socket.url).searchParams.get("session") === status.session && socket.methods.includes("session/load")).length
+    const loadedBefore = loads()
     tui.command("/link public")
     await expect.poll(owner).toMatchObject({ session: status.session, held_by: { pid } })
     expect((await owner())!.held_by!.instance).toBe(reloaded)
     await page.goto(`/sessions/${status.session}`)
     await expect(page.getByText(NODE_REPLY, { exact: true })).toBeVisible()
     await expect
-      .poll(() => sockets.some((socket) => new URL(socket.url).searchParams.get("instance") === reloaded && socket.methods.includes("session/load")))
-      .toBe(true)
+      .poll(loads)
+      .toBeGreaterThan(loadedBefore)
 
     const beforeOff = await lastLogged(page)
     tui.command("/link off")
     await expect.poll(() => page.evaluate((id) => window.linkStatuses[id], status.session)).toMatchObject({ node: "self", holder: "terminal" })
     const fallback = await page.evaluate((id) => window.linkStatuses[id], status.session)
     expect(fallback!.held_by).toBeUndefined()
-    const linkedKey = instanceKey(status.held_by!.node, reloaded)
+    const linkedKey = targetKey({ node: status.held_by!.node, session: status.session })
     await checkMachineChip(page, (chip) => expect(chip).toHaveAttribute("data-reach", "offline"))
     await expect
       .poll(async () => (await loggedSince(page, beforeOff)).map((entry) => entry.msg))

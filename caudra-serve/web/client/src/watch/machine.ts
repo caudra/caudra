@@ -3,9 +3,9 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
 import type { Failure } from "@/chat/machine/messages"
 import type { CommissionView } from "@/inbox/api"
-import { isNodeId } from "@/lib/node-id"
+import { parseNodeId, shortNodeId } from "@/lib/node-id"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { chooseInstance, type InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import type { NodeListing } from "@/store/nodes"
 
 /** What the live view says before a reason it cannot show the work. */
@@ -18,8 +18,6 @@ export const UNREAD = "the hub did not say where it runs"
 export const notLinked = (machine: string) => `${machine} is not linked to the hub`
 export const offline = (machine: string) => `${machine} is offline`
 export const tooOld = (machine: string) => `the Caudra on ${machine} cannot show a live view yet; update it there`
-/** How many characters of an unnamed node's id stand for it. */
-const SHORT_ID = 8
 const OBSERVER_SESSION = "observed"
 
 /** Only the commission's part of the session, or the whole conversation. */
@@ -35,7 +33,7 @@ export interface Watch {
   scope: WatchScope
   /** The socket this scope opened, once it opened one. */
   channel: number | null
-  target: InstanceTarget | null
+  target: SocketTarget | null
   availability: Availability
   transcript: ChatSession
   spans: readonly Span[]
@@ -48,7 +46,7 @@ export interface WatchModel {
 }
 
 /** Where the view opens, as the hub and the linked nodes tell it, or why it cannot. */
-export type Place = { machine: string; target: InstanceTarget } | { machine: string | null; reason: string }
+export type Place = { machine: string; target: SocketTarget } | { machine: string | null; reason: string }
 
 export type WatchMsg =
   | { type: "Watch"; commission: string }
@@ -66,7 +64,7 @@ export type WatchMsg =
 
 export type WatchEffect =
   | { type: "Read"; commission: string }
-  | { type: "Open"; channel: number; target: InstanceTarget }
+  | { type: "Open"; channel: number; target: SocketTarget }
   | { type: "Observe"; channel: number; sessionId: string; commission?: string }
   | { type: "Shut"; channel: number }
 
@@ -76,13 +74,16 @@ function freshTranscript(): ChatSession {
   return emptySession(OBSERVER_SESSION, null)
 }
 
+function listedAt(listing: NodeListing | null, node: NodeId | null) {
+  return listing?.kind === "listed" && node !== null ? listing.nodes.find((listed) => listed.id === node) : undefined
+}
+
 /** The name a node goes by: the hub's word, the linked node's label, or the start of its id. */
 function machineName(view: CommissionView, listing: NodeListing | null): string | null {
   const place = view.watch
   if (place === undefined) return null
   if (place.machine !== undefined) return place.machine
-  const listed = listing?.kind === "listed" ? listing.nodes.find((node) => node.id === place.node) : undefined
-  return listed?.label ?? place.node.slice(0, SHORT_ID)
+  return listedAt(listing, parseNodeId(place.node))?.label ?? shortNodeId(place.node)
 }
 
 /** Where the live view of `view` opens on the nodes `listing` lists, or why it cannot. */
@@ -91,14 +92,12 @@ export function placeOf(view: CommissionView, listing: NodeListing | null): Plac
   const place = view.watch
   if (place === undefined || machine === null) return { machine, reason: view.live === undefined ? NOT_CLAIMED : UNREAD }
   if (place.node === SELF_NODE) return { machine, target: { node: SELF_NODE } }
-  const listed = listing?.kind === "listed" ? listing.nodes.find((node) => node.id === place.node) : undefined
-  if (listed === undefined || listed.revoked_at !== null || !isNodeId(place.node)) return { machine, reason: notLinked(machine) }
+  const node = parseNodeId(place.node)
+  const listed = listedAt(listing, node)
+  if (node === null || listed === undefined || listed.revoked_at !== null) return { machine, reason: notLinked(machine) }
   if (!listed.online || listed.instances.length === 0) return { machine, reason: offline(machine) }
-  try {
-    return { machine, target: { node: place.node as NodeId, instance: chooseInstance(listed, { savedSession: true }) } }
-  } catch (error) {
-    return { machine, reason: error instanceof Error ? error.message : String(error) }
-  }
+  const session = view.live?.session
+  return { machine, target: session === undefined ? { node } : { node, session } }
 }
 
 const SPAN_WORDS: Record<Span["kind"], string> = {

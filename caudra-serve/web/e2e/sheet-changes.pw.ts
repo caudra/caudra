@@ -7,8 +7,8 @@ import { SHEET_ROUTE } from "../client/src/media/sheet"
 import { DATA_NOTE } from "../client/src/sheet/ask"
 import {
   ADD_NOTE,
-  ASK_ABOUT_SELECTION,
   EMPTY_CELL,
+  NOTES,
   NOTES_STALE,
   REVERT,
   REVERT_BLOCKS,
@@ -20,6 +20,7 @@ import {
   VALUE,
   cellsName,
 } from "../src/media/sheet-words"
+import { addedToast, addToSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import {
   SHEET_AGAIN_PROMPT,
@@ -47,10 +48,9 @@ const ASK_PROMPT = "What do the selected budget cells hold?"
 const NOTE_TEXT = "Check the rent against the lease"
 const NOTES_PROMPT = "Read my notes on the budget."
 const NOTES_FILE = `${SHEET_BOOK}.caudra.json`
-/** What the notes' controls and the attach toast's button are called. */
-const ATTACH_TO_CHAT = "Attach to chat"
 const FIRST_NOTE = "Note 1"
-const OPEN_CHAT = "Open chat"
+/** What the viewer's Add to session control adds when it adds only the selected cells. */
+const SELECTION = "selection"
 
 interface ModelRequest {
   turn: { text?: string }
@@ -91,10 +91,9 @@ async function stretch(viewer: Locator, keys: string[]) {
   for (const key of keys) await viewer.page().keyboard.press(`Shift+${key}`)
 }
 
-/** Opens the chat from the toast that says `name` was added to it. */
-async function openChatFrom(page: Page, name: string) {
-  const added = page.locator("[data-sonner-toast]").filter({ hasText: `Added ${name} to the chat` })
-  await added.getByRole("button", { name: OPEN_CHAT, exact: true }).click()
+/** Checks the toast that says `name` was added to the session, and the chat it opened. */
+async function expectAdded(page: Page, name: string) {
+  await expect(addedToast(page, name)).toBeVisible()
   await expect(page.getByTestId("attachment-chip").filter({ visible: true }).filter({ hasText: name })).toHaveCount(1)
 }
 
@@ -197,7 +196,7 @@ async function editThenRevert(viewer: Locator, rows: Locator, revert: Locator, f
   }
 }
 
-test("Ask about selection attaches the selected cells, which the next prompt carries", async ({ page, context }, info) => {
+test("Add selection adds the selected cells to the session, whose next prompt carries them", async ({ page, context }, info) => {
   const { file, errors, external } = await editBudget(page, context, info, "sheet-ask")
   const prompts = recordPrompts(page)
   const viewer = await openInFiles(page)
@@ -206,8 +205,8 @@ test("Ask about selection attaches the selected cells, which the next prompt car
   await stretch(viewer, ["ArrowRight", "ArrowDown"])
   const range = `${SHEET}!A2:B3`
 
-  await viewer.getByRole("button", { name: ASK_ABOUT_SELECTION, exact: true }).click()
-  await openChatFrom(page, cellsName(SHEET_BOOK, range))
+  await addToSession(viewer, SELECTION).click()
+  await expectAdded(page, cellsName(SHEET_BOOK, range))
   expect(await sendWithAttachments(page, prompts, ASK_PROMPT)).toEqual([
     [
       `Cells ${range} of ${JSON.stringify(file)}. ${DATA_NOTE}:`,
@@ -257,8 +256,8 @@ test("a note on a range of cells saves beside the workbook, selects its range af
     await expect(viewer.getByText(NOTES_STALE, { exact: true }), "notes made on an earlier version say so").toBeVisible()
   }
 
-  await viewer.getByRole("button", { name: ATTACH_TO_CHAT, exact: true }).click()
-  await openChatFrom(page, `Notes on ${SHEET_BOOK}`)
+  await addToSession(viewer, NOTES).click()
+  await expectAdded(page, `Notes on ${SHEET_BOOK}`)
   expect(await sendWithAttachments(page, prompts, NOTES_PROMPT)).toEqual([
     [
       ...(phone ? [] : ["The spreadsheet changed after these notes were made, so they may not line up with it."]),

@@ -50,10 +50,10 @@ export interface BoardRepository {
   main: Worktree
 }
 
-/** The repositories among `projects` listed by `tree`'s instance, and the one `tree` checks out. */
-export function boardRepositories(projects: Project[], tree: Pick<Worktree, "id" | "instance">): { repositories: BoardRepository[]; current?: BoardRepository } {
+/** The repositories among `projects`, and the one `tree` checks out. */
+export function boardRepositories(projects: Project[], tree: Pick<Worktree, "id">): { repositories: BoardRepository[]; current?: BoardRepository } {
   const repositories = projects.flatMap(project => {
-    const main = project.instance === tree.instance ? project.worktrees?.find(worktree => worktree.main) : undefined
+    const main = project.worktrees?.find(worktree => worktree.main)
     return main === undefined ? [] : [{ project, main }]
   })
   return { repositories, current: repositories.find(({ project }) => project.worktrees?.some(worktree => worktree.id === tree.id)) }

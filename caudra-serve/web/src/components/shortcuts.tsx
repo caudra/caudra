@@ -8,7 +8,7 @@ import { NEW_PICKER_TITLE, NewTabPicker } from "#web/center/new-tab-picker"
 import { newChatTab, useChatActions, useTabBindings } from "#web/center/tab-menu"
 import { ASK_KEYS } from "#web/chat/attention"
 import { cite } from "#web/chat/cite"
-import { CITE_KEYS, selectedContext } from "#web/chat/cite-source"
+import { CITE_KEYS, citedRange } from "#web/chat/cite-source"
 import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
 import { showTodoSheet, todoSource, useTodoPanel } from "#web/chat/todos/panel-setting"
 import { useDocumentTitle } from "#web/components/document-title"
@@ -54,7 +54,7 @@ import { openChildOf, StoreContext, useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "#web/lib/toast"
 import type { PaletteAction } from "#web/palette/palette"
-import { recordVisit } from "#web/palette/ranking"
+import { recordVisit } from "@/sessions/visits"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { RENAME_KEY } from "#web/sessions/rename-form"
 import { ARCHIVE_KEY } from "#web/sessions/session-row"
@@ -79,8 +79,9 @@ const IssuesDialog = lazy(() => import("#web/integrations/issues/dialog"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
 const PALETTE_SKIPS = new Set(["palette", "new-tab-alt", "new-tab-app"])
-/** Bindings that work on a fleet page as they are. Any other returns to the workspace first. */
-const FLEET_BINDINGS = new Set(["help", "palette"])
+/** Bindings that work on a fleet page as they are, or decide themselves whether to leave it. Any other returns to the
+ * workspace first. */
+const FLEET_BINDINGS = new Set(["help", "palette", "cite"])
 /** What the keyboard does on a focused sidebar row, on a question, or in a text field, beside the shell's keys. */
 const FIELD_KEYS: [string, [string, string][]][] = [
   ["Sidebar", [
@@ -418,10 +419,20 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     {
       id: "cite",
       keys: CITE_KEYS,
-      label: "Cite selection in composer",
-      when: (context) => !context.terminal && !context.dialog && active !== null && selectedContext() !== null,
+      label: "Cite selection",
+      when: (context) => {
+        if (context.terminal || context.dialog) return false
+        const cited = citedRange()
+        return cited !== null && (cited.destination !== null || active !== null)
+      },
       run: () => {
-        if (active) cite(addContext, active)
+        const cited = citedRange()
+        if (cited?.destination) {
+          cited.destination(cited.context)
+          return
+        }
+        leave()
+        if (active) cite(addContext, active, cited?.context)
       },
     },
     ...tabBindings,

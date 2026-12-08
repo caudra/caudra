@@ -358,6 +358,7 @@ fn mail_only_options(store: &LinkStore, instance: Locator, epoch: u64) -> LinkOp
 /// Dropping it ends the link.
 pub struct MailLink {
     runtime: Option<Runtime>,
+    policy: LiveNodePolicy,
 }
 
 impl MailLink {
@@ -426,7 +427,15 @@ impl MailLink {
         );
         Some(Self {
             runtime: Some(runtime),
+            policy,
         })
+    }
+
+    /// Closes the link and keeps it closed while `enabled` is false, as
+    /// `/link off` does in a TUI whose mail goes over this link, and links
+    /// again once it is true.
+    pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
+        self.policy.set_enabled(enabled)
     }
 }
 
@@ -527,7 +536,10 @@ async fn carry_mail(
         }
     };
     let driven = tokio::spawn(driver);
-    let carrying = attach_mail(&link, host, controller).await;
+    let carrying = attach_mail(&link, host, controller, None)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "messaging did not attach to its hub"))
+        .ok();
     let attached = carrying.is_some();
     let _ = tried.try_send(attached);
     if let Some(carrying) = carrying {
@@ -545,12 +557,10 @@ async fn carry_mail(
     attached
 }
 
+/// Whether `policy` is on and serves mail.
 fn serves_mail(policy: &mut watch::Receiver<Arc<PolicySnapshot>>) -> bool {
-    policy
-        .borrow_and_update()
-        .policy
-        .services
-        .contains(&LinkService::Mail)
+    let snapshot = policy.borrow_and_update();
+    snapshot.enabled && snapshot.policy.services.contains(&LinkService::Mail)
 }
 
 /// Returns once `policy` serves mail as `served` says.
@@ -612,11 +622,13 @@ mod tests {
     const HUB_URL: &str = "ws://127.0.0.1:9/link";
     #[cfg(unix)]
     const LOCAL_HUB: &str = "the server of this machine";
+    #[cfg(unix)]
+    const NODE_NEVER_HOLDS_MAIL: &str = "the node of this state held the mail";
 
     fn pin(label: &str) -> HubPin {
         let identity = NodeIdentity::generate().unwrap();
         HubPin {
-            id: identity.public().fingerprint().to_string(),
+            id: identity.public().node_id().to_string(),
             identity: identity.public().clone(),
             label: label.to_owned(),
             url: HUB_URL.to_owned(),
@@ -645,6 +657,7 @@ mod tests {
         match hub {
             Hub::Paired { label, .. } => label,
             Hub::Local(_) => LOCAL_HUB.to_owned(),
+            Hub::Node(_) => unreachable!("{NODE_NEVER_HOLDS_MAIL}"),
         }
     }
 

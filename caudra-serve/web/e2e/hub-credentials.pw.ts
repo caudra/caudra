@@ -7,11 +7,12 @@ import { promisify } from "node:util"
 import { ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-credentials"
 import { LEND_ONLY } from "../client/src/credentials/usage"
 import { HUB_CREDENTIAL_WORDS, hubOwnCredentialsFailed, LENT_TO_NONE, NEVER_LENT, NO_READING, sendsTo } from "../client/src/hub-credentials/text"
+import { testNodeId } from "../client/src/test/ids"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
-const GPU = "g".repeat(43)
+const GPU = testNodeId("gpu")
 const GPU_HUB_CREDENTIALS = `/api/nodes/${GPU}/hub-credentials`
 const GPU_CREDENTIALS = `/api/n/${GPU}/manage/credentials`
 const GPU_REFRESH = `${GPU_CREDENTIALS}/refresh`
@@ -147,8 +148,8 @@ test("a node's Credentials page chooses the hub credentials it may borrow, again
   await expect(form.locator('[data-credential="anthropic/work"]')).toBeChecked()
 })
 
-const NAS = "n".repeat(43)
-const LAB = "l".repeat(43)
+const NAS = testNodeId("nas")
+const LAB = testNodeId("lab")
 const linkedNode = (id: string, label: string, online: boolean) => ({
   id, label, kind: "remote", online, managed: true, no_manage: false, incompatible: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
   created_at: null, last_seen: null, revoked_at: null,

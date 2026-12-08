@@ -1,6 +1,7 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 import { setStringAsync } from "expo-clipboard"
+import { router } from "expo-router"
 import { AccessibilityInfo } from "react-native"
 
 import { FORK_FEATURE, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
@@ -18,10 +19,12 @@ import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import { TURN_LABELS } from "@/chat/turn/facts"
 import type { ChatItem, Decision, ToolCallState, ToolItem } from "@/chat/types"
 import { RESTORE_MODES } from "@/controls/model"
-import type { NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { messageCreatedAt } from "@/lib/typeid"
+import type { ListedSession } from "@/sessions/api"
 import { StoreContext, type AppState, type AppStore } from "@/store"
 import { MediaScopeContext } from "~/chat/media"
+import { chatHref } from "~/navigation/routes"
 import { REVEAL_PX, SWIPE_SLOP } from "~/chat/reveal"
 import { TimelineItem } from "~/chat/rows"
 import { RowSheet } from "~/chat/row-sheet"
@@ -52,6 +55,7 @@ const CHILD_SESSION = `${SESSION}/${CHILD}`
 const IN_CHILD_SESSION: RowScope = { sessionId: SESSION, callSessionId: CHILD_SESSION, nested: true }
 const QUIET: Decision = { subject: "reply", feature: "shell", label: "shell_effect", chip: "no matches", state: "quiet", details: [] }
 const MEDIA = { session: SESSION, node: "local" as NodeId }
+const ELSEWHERE: ListedSession = { id: "s-elsewhere", cwd: "/work/app", title: "Write the notes", name: "Write the notes", updatedAt: "2026-02-01T00:00:00Z" }
 const TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" })
 
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
@@ -207,6 +211,21 @@ test("a reply names its model, and Cite in composer quotes it into the draft", a
   expect(addContext).toHaveBeenCalledWith(SESSION, { label: CITE_REPLY, text: REPLY.type === "message" ? REPLY.text : "", source: { kind: "selection" } })
   expect(onClose).toHaveBeenCalled()
   expect(notice).toHaveBeenCalledWith(CITED_OUT_OF_VIEW)
+})
+
+test("Quote in another session adds a reply to the session picked and opens it", async () => {
+  const store = storeWith([REPLY])
+  store.setState({ listed: [ELSEWHERE] })
+  const addContext = jest.fn<AppState["addContext"]>(() => true)
+  store.setState({ addContext })
+  const navigate = jest.spyOn(router, "navigate").mockImplementation(() => {})
+  const { onClose } = await renderSheet(store, REPLY.key, { label: ROW_LABELS.reply })
+  await fireEvent.press(screen.getByTestId("row-quote-elsewhere"))
+  expect(screen.queryByTestId(`quote-session-${SESSION}`)).toBeNull()
+  await fireEvent.press(await screen.findByTestId(`quote-session-${ELSEWHERE.id}`))
+  expect(addContext).toHaveBeenCalledWith(ELSEWHERE.id, { label: CITE_REPLY, text: REPLY.type === "message" ? REPLY.text : "", source: { kind: "selection" } })
+  expect(onClose).toHaveBeenCalled()
+  expect(navigate).toHaveBeenCalledWith(chatHref(SELF_NODE, ELSEWHERE.id))
 })
 
 test("a command copies what it ran and what it printed, says how long it took, and forks or reverts at itself", async () => {

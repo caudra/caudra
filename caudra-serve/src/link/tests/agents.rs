@@ -19,6 +19,7 @@ use caudra_agent::peers::{
     STATUS_HELD, handle_address, history_retention,
 };
 use caudra_config::{InboundPolicy, LinkService, MessagingConfig};
+use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, AgentRegistry, WakeLimits};
 use caudra_storage::id::{AgentId, CommissionId, SessionRef};
 use caudra_storage::messages::{
@@ -34,7 +35,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::headless::{StopOnDrop, parts, run, state_dir};
+use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::mail::{Machine, REQUEST, TEXT, listing, messaging, routing_mail};
 use super::{
     HUB_LABEL, INSTANCES_FIELD, PAUSED_FIELD, POLICY_FIELD, Rig, StatusStream, eventually,
@@ -54,14 +55,14 @@ use crate::inbox::{
     InboxItem, InboxList, ItemKind, REVIEW_PATH, ReviewReply, STALE_REVIEW, Unlisted,
     WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
-use crate::link::registry::node_id;
 use crate::link::routing::CONTROL_PAUSED;
-use crate::link::wake::{AMBIGUOUS_HOST, NODE_REVOKED, NODE_STOPPED};
+use crate::link::wake::{NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
 use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
 };
+use crate::node_instance::NodeClaim;
 use crate::test_server::{Reply, TestServer, private_dir};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
@@ -260,7 +261,7 @@ impl AgentMachine {
         let peers = PeerHost::unlinked_in(peers_dir.path().canonicalize().unwrap(), Arc::default())
             .unwrap();
         Self {
-            id: node_id(store.identity().public()),
+            id: store.identity().public().node_id().to_string(),
             state,
             peers_dir,
             peers,
@@ -278,6 +279,17 @@ impl AgentMachine {
 
     /// [`Self::start`], with the process's live policy.
     fn started(&self, host: &Arc<AgentHost>) -> (StopOnDrop, LiveNodePolicy) {
+        self.started_claiming(host, &state_dir(&self.state))
+    }
+
+    /// [`Self::started`] with the node's claim on `claimed`, so a second
+    /// process of this machine's key runs beside the first, as one on a copy
+    /// of its state directory would.
+    fn started_claiming(
+        &self,
+        host: &Arc<AgentHost>,
+        claimed: &StateDir,
+    ) -> (StopOnDrop, LiveNodePolicy) {
         let parts = parts(
             &state_dir(&self.state),
             &self.cwd(),
@@ -285,13 +297,14 @@ impl AgentMachine {
             false,
         );
         let policy = parts.policy.clone();
-        let (stop, _, _) = run(
+        let (stop, _, _) = run_claimed(
             LinkStore::open(self.state.path()).unwrap(),
             NodeParts {
                 acp: Arc::clone(host) as Arc<dyn AcpConnector>,
                 peer_host: Some(self.peers.clone()),
                 ..parts
             },
+            NodeClaim::take(claimed).unwrap(),
         );
         (stop, policy)
     }
@@ -526,13 +539,11 @@ fn a_paused_hub_wakes_no_agent_until_it_resumes() {
 enum Unavailable {
     Stopped,
     Revoked,
-    Ambiguous,
     WakeNotGranted,
 }
 
 #[test_case(Unavailable::Stopped, NODE_STOPPED; "stopped_node")]
 #[test_case(Unavailable::Revoked, NODE_REVOKED; "revoked_node")]
-#[test_case(Unavailable::Ambiguous, AMBIGUOUS_HOST; "ambiguous_node")]
 #[test_case(Unavailable::WakeNotGranted, &Refusal::NotGranted { scope: Scope::MailWake }.to_string(); "node_without_the_wake_scope")]
 fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
     unavailable: Unavailable,
@@ -547,17 +558,6 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
         Unavailable::Revoked => {
             assert_eq!(rig.revoke(&machine.id), StatusCode::NO_CONTENT);
             Vec::new()
-        }
-        Unavailable::Ambiguous => {
-            let nodes = vec![machine.start(&host), machine.start(&host)];
-            eventually(NEVER_WOKEN, || {
-                rig.node(&machine.id).is_some_and(|node| {
-                    node[INSTANCES_FIELD]
-                        .as_array()
-                        .is_some_and(|all| all.len() == 2)
-                })
-            });
-            nodes
         }
         Unavailable::WakeNotGranted => {
             let node = machine.start(&host);
@@ -894,12 +894,12 @@ fn mail_wakes_an_agent_pinned_to_the_hubs_own_node_on_its_own_host() {
         Arc::clone(&host) as Arc<dyn AcpConnector>,
         messaging(Some(own)),
     ));
-    let hub = node_id(
-        LinkStore::open(rig.hub.state_dir.persistent_path())
-            .unwrap()
-            .identity()
-            .public(),
-    );
+    let hub = (LinkStore::open(rig.hub.state_dir.persistent_path())
+        .unwrap()
+        .identity()
+        .public())
+    .node_id()
+    .to_string();
     let agent = create(&rig, Some(ALIAS), None, holding(&cwd));
     let sender = Machine::linked(&rig);
 

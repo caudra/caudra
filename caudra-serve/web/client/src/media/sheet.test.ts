@@ -39,7 +39,6 @@ const RELATIVE_PATH = "books/budget.xlsx"
 const FIRST_COPY = "books/budget (copy).xlsx"
 const SECOND_COPY = "books/budget (copy 2).xlsx"
 const SESSION = "session-1"
-const INSTANCE = "second"
 const TREE = { id: "tree 1", root: "/project" }
 const TARGET: SheetTarget = { tree: TREE, session: SESSION }
 const FILE: FileSource = { type: "file", path: RELATIVE_PATH, worktreeId: TREE.id }
@@ -84,8 +83,8 @@ describe("sheetUrl", () => {
   })
 
   test("a worktree file converts beside where it is read, keeping its query", () => {
-    const source: MediaSource = { type: "file", path: "books/budget.xlsx", worktreeId: TREE.id, instance: INSTANCE }
-    expect(sheetUrl(source, TARGET)).toBe(`/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx&instance=${INSTANCE}`)
+    const source: MediaSource = { type: "file", path: "books/budget.xlsx", worktreeId: TREE.id }
+    expect(sheetUrl(source, TARGET)).toBe("/api/n/self/worktrees/tree%201/sheet?path=books%2Fbudget.xlsx")
   })
 
   test("a workbook in a revision has no converted form", () => {

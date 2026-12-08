@@ -3,14 +3,13 @@ import type { Send } from "@/lib/api"
 import type { FileSource, RevisionSource } from "@/media/model"
 import { pageReplySchema, rememberedRemoteSchema, type RemoteContent } from "@/media/schema"
 import { sourceUrl, type MediaWorktree } from "@/media/source"
-import { instancePath } from "@/nodes/routing"
 import { mediaRequest } from "./client"
 
 /** What `remote` asks of a page: the file's remembered choice, or remote content for this page alone. */
 export type RemoteChoice = "default" | "once"
 export type PageSource = FileSource | RevisionSource
-/** Where a node serves one worktree's routes, and the instance that holds it. */
-type PageWorktree = { base: string; instance?: string }
+/** Where a node serves one worktree's routes. */
+type PageWorktree = { base: string }
 /** A worktree file a page shows: the file at `path`, or one side of a diff of it. */
 export type PageFile = {
   worktree: PageWorktree
@@ -21,29 +20,29 @@ export type Page = { url: string; capability: string; remote: RemoteContent; wor
 
 const JSON_HEADERS = { "Content-Type": "application/json" }
 const TEXT_HEADERS = { "Content-Type": "text/plain;charset=utf-8" }
+/** The segment of a page's path that names no process of the node. */
 const OWN_INSTANCE = "_"
 const FOREIGN_PAGE = "The preview address belongs to another file."
 
 /** The worktree file `source` names, its path relative to the worktree, resolved as other viewers
  * resolve it: through its own worktree, else the one the media is shown in. */
-export function pageFile(source: PageSource, tree: MediaWorktree | null, node?: NodeId, instance?: string): PageFile {
-  const url = new URL(sourceUrl(source, tree, node, instance), location.origin)
+export function pageFile(source: PageSource, tree: MediaWorktree | null, node?: NodeId): PageFile {
+  const url = new URL(sourceUrl(source, tree, node), location.origin)
   const route = source.type === "file" ? /\/read$/ : /\/git\/blob$/
-  const worktree = { base: url.pathname.replace(route, ""), instance: url.searchParams.get("instance") ?? undefined }
+  const worktree = { base: url.pathname.replace(route, "") }
   const path = url.searchParams.get("path") ?? source.path
   if (source.type === "file") return { worktree, path }
   const { target, revision, base, from, side } = source
   return { worktree, path, revision: { target, revision, base, from, side } }
 }
 
-function worktreeRoute({ base, instance }: PageWorktree, route: string): string {
-  return instancePath(`${base}/${route}`, instance)
+function worktreeRoute({ base }: PageWorktree, route: string): string {
+  return `${base}/${route}`
 }
 
 /** Whether `url` serves `capability`'s page of `file` in its worktree's frame content. */
 function servesFile(url: string, capability: string, { worktree, path }: PageFile): boolean {
-  const instance = worktree.instance === undefined ? OWN_INSTANCE : encodeURIComponent(worktree.instance)
-  const prefix = `${framePath(worktree.base)}/page/${capability}/${instance}/`
+  const prefix = `${framePath(worktree.base)}/page/${capability}/${OWN_INSTANCE}/`
   if (!url.startsWith(prefix)) return false
   try {
     return url.slice(prefix.length).split("/").map(decodeURIComponent).join("/") === path

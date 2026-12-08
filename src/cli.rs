@@ -195,10 +195,6 @@ pub struct Cli {
     #[arg(long)]
     pub exit_on_done: bool,
 
-    /// Link this TUI only to the named paired hub; repeat for more hubs. Keeps the local auto-link setting
-    #[arg(long, value_name = "HUB", conflicts_with = "print")]
-    pub link: Vec<String>,
-
     /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a server running on this machine with this state directory
     #[arg(
         long,
@@ -340,7 +336,6 @@ impl Cli {
             .mut_arg("receive_broadcasts", |arg| {
                 arg.hide(off(Feature::AgentMessaging))
             })
-            .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::AgentMessaging))
             })
@@ -2253,7 +2248,10 @@ mod tests {
     const TRIM_NOT_PARSED: &str = "expected the storage trim subcommand";
     const SNAPSHOTS_NOT_PARSED: &str = "expected the storage snapshots subcommand";
     const MODEL_SPEC: &str = "openai/gpt-5";
-    const NODE_ID: &str = "2jmj7l5rSw0yVb_vlWAYkK_YBwk";
+    const NODE_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const LEGACY_NODE_ID: &str = "-AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
+    const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const COLLECTION: &str = "team";
     const PROFILE: &str = "work";
     const PROJECT_DIR: &str = "/work/app";
@@ -2274,8 +2272,6 @@ mod tests {
     const WORK_CREDENTIAL: &str = "work";
     const CREDENTIAL_LOGOUT_NOT_PARSED: &str = "expected a credential logout";
     const MESSAGING_LAUNCH_FLAGS: [&str; 4] = ["name", "topics", "groups", "receive_broadcasts"];
-    const FIRST_HUB: &str = "work";
-    const SECOND_HUB: &str = "home";
     const AGENT_ALIAS: &str = "builder";
     const AGENT_CWD: &str = "/tmp/builder";
     const AGENT_PROFILE: &str = "reviewer";
@@ -2284,12 +2280,8 @@ mod tests {
     const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
 
     #[test]
-    fn tui_hub_selection_is_repeatable_and_keeps_the_link_subcommand() {
-        let cli =
-            Cli::try_parse_from(["caudra", "--link", FIRST_HUB, "--link", SECOND_HUB]).unwrap();
-        assert_eq!(cli.link, [FIRST_HUB, SECOND_HUB]);
-        assert!(cli.command.is_none());
-        assert!(Cli::try_parse_from(["caudra", "--print", "--link", FIRST_HUB]).is_err());
+    fn a_tui_selects_no_hub_and_keeps_the_link_subcommand() {
+        assert!(Cli::try_parse_from(["caudra", "--link", HUB]).is_err());
         let cli = Cli::try_parse_from(["caudra", "link", "list"]).unwrap();
         assert!(matches!(
             cli.command,
@@ -3305,17 +3297,18 @@ mod tests {
         assert_eq!(cli.prompt.as_deref(), Some("-v is broken"));
     }
 
-    #[test_case("DnQx3vK/ses_01m232df0he19brhpvqh0g0vnj" ; "plain_node")]
-    #[test_case("-DnQx3vK/ses_01m232df0he19brhpvqh0g0vnj" ; "node_with_a_leading_hyphen")]
-    fn attach_takes_any_node_id(address: &str) {
-        let cli = Cli::try_parse_from(["caudra", "--attach", address]).unwrap();
+    #[test_case(NODE_ID, NODE_ID ; "node_id")]
+    #[test_case(LEGACY_NODE_ID, LEGACY_NODE_AS_NODE_ID ; "legacy_node_id_with_a_leading_hyphen")]
+    fn attach_takes_a_node_id_in_either_form(node: &str, attached: &str) {
+        let address = format!("{node}/{ATTACHED_SESSION}");
+        let cli = Cli::try_parse_from(["caudra", "--attach", &address]).unwrap();
 
         assert_eq!(
             cli.attach
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            [address]
+            [format!("{attached}/{ATTACHED_SESSION}")]
         );
     }
 

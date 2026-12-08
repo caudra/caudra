@@ -1,7 +1,7 @@
 import { isSidecar, originalPath, sidecarPath } from "@/annotate/sidecar"
 import type { DiffTarget } from "@/center/model"
 import { errorMessage } from "@/lib/error-message"
-import { within } from "@/lib/paths"
+import { isAbsolute, within } from "@/lib/paths"
 import { inProject, placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Stream, Tree, TreeEntry } from "./schema"
@@ -29,7 +29,7 @@ const folders = new WeakMap<Project, Worktree>()
 export function folderOf(project: Project): Worktree {
   let folder = folders.get(project)
   if (!folder) {
-    folder = { id: project.id, root: project.root, branch: null, main: true, sessions: project.sessions, node: project.node, instance: project.instance, folder: true }
+    folder = { id: project.id, root: project.root, branch: null, main: true, sessions: project.sessions, node: project.node, folder: true }
     folders.set(project, folder)
   }
   return folder
@@ -56,8 +56,8 @@ export type Document = {
   error: string | null
 }
 
-export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null, instance?: string): Worktree | null {
-  const worktrees = projects?.flatMap(browsable).filter(tree => instance === undefined || tree.instance === instance) ?? []
+export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null): Worktree | null {
+  const worktrees = projects?.flatMap(browsable) ?? []
   const listed = worktrees.find(tree => sessionId !== null && tree.sessions.some(session => session.id === sessionId))
   if (listed) return listed
   return worktrees.filter(tree => cwd !== null && within(tree.root, cwd))
@@ -85,6 +85,23 @@ export function noWorktreeReason(projects: Project[] | null, sessionId: string |
 export function fileLocation(value: string): { path: string; line: number } {
   const match = /^(.*):(\d+)$/.exec(value)
   return match && match[1] ? { path: match[1], line: Math.max(1, Math.min(Number(match[2]), Number.MAX_SAFE_INTEGER)) } : { path: value, line: 1 }
+}
+
+/** `path` relative to `root`: a relative path as it is, an absolute one inside `root` without it,
+ * and null for an absolute path elsewhere or `root` itself. */
+export function pathBelow(root: string, path: string): string | null {
+  if (!isAbsolute(path)) return path
+  return within(root, path) ? path.slice(root.length).replace(/^\/+/, "") || null : null
+}
+
+/** The folder among `folders` that holds absolute `path` most closely, and `path` below it. */
+export function folderHolding<T extends { root: string }>(path: string, folders: readonly T[]): { folder: T; path: string } | null {
+  if (!isAbsolute(path)) return null
+  for (const folder of [...folders].sort((a, b) => b.root.length - a.root.length)) {
+    const below = pathBelow(folder.root, path)
+    if (below !== null) return { folder, path: below }
+  }
+  return null
 }
 
 /** Every changed file with the diff it opens, in the order the Changes panel lists them. */

@@ -36,6 +36,7 @@ use caudra_providers::credentials::hub::{
 use caudra_providers::credentials::invalidate;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::paths::config_dir_path;
 use caudra_storage::private_file::PrivateFile;
 use serde::de::DeserializeOwned;
@@ -51,8 +52,9 @@ use crate::manage::Managers;
 mod mcp;
 mod variables;
 
-/// The first version of the file.
-pub(crate) const HUB_LEASES_VERSION: u32 = 1;
+/// The version of the file: 2 keys hubs by `node_` ids.
+pub(crate) const HUB_LEASES_VERSION: u32 = 2;
+const PRE_NODE_ID_HUB_LEASES_VERSION: u32 = 1;
 const HUB_LEASES_FILE: &str = "link/hub-credentials.json";
 /// What builds before the credentials rename called [`HUB_LEASES_FILE`].
 const RETIRED_HUB_LEASES_FILE: &str = "link/hub-accounts.json";
@@ -85,6 +87,12 @@ struct Stored {
     version: u32,
     /// The managing hub's credentials, by the hub's id.
     hubs: BTreeMap<String, Told>,
+}
+
+/// The version a file of any version names.
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
 }
 
 /// What a hub told while it managed this node in the tenure `tenure`.
@@ -144,6 +152,10 @@ struct Leasing {
     /// The link each hub is linked over now, by a token its end names.
     links: HashMap<String, (u64, Control)>,
     next_link: u64,
+    /// The token of the link to the node of this state, over which a TUI
+    /// hears what the hub that manages the machine lends. A link of that
+    /// hub's own never takes its place.
+    through_node: Option<u64>,
     /// Moves for a hub each time it withdraws a credential, so no answer to
     /// a request asked before reaches a caller or the pool.
     generations: HashMap<String, u64>,
@@ -355,10 +367,40 @@ impl LinkedHub<'_> {
     }
 }
 
+/// Refuses `data` of a version newer than this build knows, which it must
+/// neither read as empty nor write over.
+fn known(data: &[u8]) -> Result<(), LinkError> {
+    match serde_json::from_slice::<Versioned>(data) {
+        Ok(Versioned { version }) if version > HUB_LEASES_VERSION => Err(LinkError::StoreVersion {
+            file: HUB_LEASES_FILE,
+            version,
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// What each hub told, as `data` keeps it, `None` when it is unreadable or
+/// of a version this build does not know.
+fn decode(data: &[u8]) -> Option<BTreeMap<String, Told>> {
+    let stored: Stored = serde_json::from_slice(data).ok()?;
+    match stored.version {
+        HUB_LEASES_VERSION => Some(stored.hubs),
+        PRE_NODE_ID_HUB_LEASES_VERSION => Some(
+            stored
+                .hubs
+                .into_iter()
+                .map(|(hub, told)| (canonical_id::<Node>(&hub), told))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 impl HubLeases {
     /// Opens the list the node keeps under the state's persistent root, an
     /// empty one when it cannot be read, keeping only what the hub that
-    /// manages the node now told in its current tenure.
+    /// manages the node now told in its current tenure. A list a newer build
+    /// wrote is refused.
     pub(crate) fn open(root: &Path, managers: Managers) -> Result<Self, LinkError> {
         adopt_retired(
             &root.join(RETIRED_HUB_LEASES_FILE),
@@ -366,13 +408,13 @@ impl HubLeases {
         );
         let file = PrivateFile::new(root.join(HUB_LEASES_FILE), HUB_LEASES_LIMIT)?;
         let mut assigned = match file.load() {
-            Ok(snapshot) => snapshot
-                .data
-                .as_deref()
-                .and_then(|data| serde_json::from_slice::<Stored>(data).ok())
-                .filter(|stored| stored.version == HUB_LEASES_VERSION)
-                .map(|stored| stored.hubs)
-                .unwrap_or_default(),
+            Ok(snapshot) => match snapshot.data.as_deref() {
+                Some(data) => {
+                    known(data)?;
+                    decode(data).unwrap_or_default()
+                }
+                None => BTreeMap::new(),
+            },
             Err(error) => {
                 tracing::warn!(%error, "could not read which hub credentials this node may use");
                 BTreeMap::new()
@@ -412,12 +454,43 @@ impl HubLeases {
         }
     }
 
+    /// The hub that manages this node now, `None` when none does or the
+    /// pins cannot be read.
+    pub(super) fn managing_hub(&self) -> Option<String> {
+        managing(&self.managers)
+            .inspect_err(
+                |error| tracing::warn!(%error, "could not read which hub manages this node"),
+            )
+            .ok()
+            .flatten()
+            .map(|(hub, _)| hub)
+    }
+
     /// Takes `control` as the way to `hub` until the returned guard drops.
     pub(super) fn linked(&self, hub: &str, control: Control) -> LinkedHub<'_> {
+        self.link(hub, control, false)
+    }
+
+    /// Takes `control`, a link to the node of this state that relays what
+    /// `hub` lends, as the way to `hub` until the returned guard drops.
+    pub(super) fn linked_through_node(&self, hub: &str, control: Control) -> LinkedHub<'_> {
+        self.link(hub, control, true)
+    }
+
+    fn link(&self, hub: &str, control: Control, through_node: bool) -> LinkedHub<'_> {
         let mut leasing = self.leasing();
         leasing.next_link += 1;
         let token = leasing.next_link;
-        leasing.links.insert(hub.to_owned(), (token, control));
+        let relayed = leasing
+            .links
+            .get(hub)
+            .is_some_and(|(held, _)| leasing.through_node == Some(*held));
+        if through_node {
+            leasing.through_node = Some(token);
+        }
+        if through_node || !relayed {
+            leasing.links.insert(hub.to_owned(), (token, control));
+        }
         LinkedHub {
             leases: self,
             hub: hub.to_owned(),
@@ -440,6 +513,9 @@ impl HubLeases {
                 return;
             }
             leasing.links.remove(hub);
+            if leasing.through_node == Some(token) {
+                leasing.through_node = None;
+            }
             if leasing.mcp_by(hub).is_some() {
                 let before = leasing.mcp_servers().to_vec();
                 leasing.mcp = None;
@@ -858,6 +934,7 @@ impl HubLeases {
     fn save(&self, stored: &Stored) -> Result<(), LinkError> {
         let bytes = serde_json::to_vec(stored)?;
         let snapshot = self.file.load()?;
+        snapshot.data.as_deref().map(known).transpose()?;
         self.file
             .compare_exchange(&snapshot.revision, Some(&bytes))?;
         Ok(())
@@ -1068,7 +1145,7 @@ impl HubLeases {
         Ok(key)
     }
 
-    fn control(&self, hub: &str) -> Option<Control> {
+    pub(super) fn control(&self, hub: &str) -> Option<Control> {
         self.leasing()
             .links
             .get(hub)
@@ -1519,6 +1596,7 @@ impl hub::HubLeases for HubLeases {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::io::{self, ErrorKind};
     use std::path::Path;
@@ -1535,15 +1613,18 @@ mod tests {
         REFUSED_STALE_DEFINITION, REFUSED_TAKEN, REFUSED_TOO_MANY,
     };
     use caudra_link::identity::{Locator, random_id};
-    use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
+    use caudra_link::{
+        AddressKind, HubPin, HubTrust, LinkError, Management, NodeIdentity, TrustState,
+    };
     use caudra_providers::credentials::hub::HubLeases as _;
     use caudra_storage::credentials::CredentialName;
     use caudra_storage::paths::config_dir_path;
     use tempfile::TempDir;
 
     use super::{
-        Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HubLeases, LEASE_BUSY, LEASE_TERM,
-        LEASE_WITHDRAWN, millis, screen, screen_endpoints, withdrawn,
+        Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HUB_LEASES_FILE, HUB_LEASES_VERSION, HubLeases,
+        LEASE_BUSY, LEASE_TERM, LEASE_WITHDRAWN, PRE_NODE_ID_HUB_LEASES_VERSION, Stored, Told,
+        decode, millis, screen, screen_endpoints, withdrawn,
     };
     use crate::manage::Managers;
     use crate::test_server::private_dir;
@@ -1577,6 +1658,45 @@ mod tests {
     /// A lent endpoint whose name an endpoint of the node's own takes
     /// later, which no other test in the run defines.
     const LATE: &str = "late-tunnel";
+    const LEGACY_HUB: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const HUB_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+
+    #[test]
+    fn a_v1_file_keys_its_hubs_by_node_ids() {
+        let told = Told {
+            tenure: random_id().unwrap(),
+            credentials: Vec::new(),
+        };
+        let old = Stored {
+            version: PRE_NODE_ID_HUB_LEASES_VERSION,
+            hubs: BTreeMap::from([(LEGACY_HUB.to_owned(), told)]),
+        };
+
+        let hubs = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+
+        assert_eq!(hubs.keys().collect::<Vec<_>>(), [HUB_ID]);
+    }
+
+    /// A list a newer build wrote is neither read as empty nor written over.
+    #[test]
+    fn a_newer_file_is_refused_and_kept() {
+        let node = Node::managed();
+        let root = node.state.path().canonicalize().unwrap();
+        let newer = format!(r#"{{"version":{},"hubs":{{}}}}"#, HUB_LEASES_VERSION + 1);
+        let file = &node.leases.file;
+        file.compare_exchange(&file.load().unwrap().revision, Some(newer.as_bytes()))
+            .unwrap();
+
+        let opened = HubLeases::open(&root, Arc::clone(&node.trust) as Managers);
+        let saved = node.leases.save(&Stored::default());
+
+        assert!(matches!(opened, Err(LinkError::StoreVersion { .. })));
+        assert!(matches!(saved, Err(LinkError::StoreVersion { .. })));
+        assert_eq!(
+            fs::read_to_string(root.join(HUB_LEASES_FILE)).unwrap(),
+            newer
+        );
+    }
 
     /// A node whose pins name a managing hub and another, and its leases.
     struct Node {
@@ -1600,7 +1720,7 @@ mod tests {
                 state,
                 trust,
                 leases,
-                hub: managing.identity.fingerprint().to_string(),
+                hub: managing.identity.node_id().to_string(),
             }
         }
 

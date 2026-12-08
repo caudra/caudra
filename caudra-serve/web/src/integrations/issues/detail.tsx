@@ -3,7 +3,7 @@ import { useRouter } from "@tanstack/react-router"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
-import { AddToChat, textAttachment } from "../change-requests/add-to-chat"
+import { AddToSession, textAttachment } from "../change-requests/add-to-session"
 import { ExternalLink, IntegrationFailure, IntegrationMarkdown, PersonLabel } from "../parts"
 import { useIntegrationRead } from "../use-read"
 import { issueText } from "./model"
@@ -39,7 +39,7 @@ export function IssueDetailPane({ connection, issueKey, repo, close, onBusyChang
           else { setCreating(false); setAttachmentError(new Error(ATTACHMENT_REFUSED)) }
         }} /></Suspense>
       </> : <>
-        <div className="flex flex-wrap gap-2"><AddToChat name={data.key} text={issueText(data)} onAdded={close} /><Button onClick={() => setCreating(true)}>Start a session</Button></div>
+        <div className="flex flex-wrap gap-2"><AddToSession source={{ kind: "integration", connection, ref: repo === undefined ? issueKey : `${repo}#${issueKey}` }} name={data.key} text={issueText(data)} onSent={close} /><Button onClick={() => setCreating(true)}>Start a session</Button></div>
         <IntegrationMarkdown text={data.body} />
         {data.comments_list.map(comment => <article key={comment.id} className="space-y-2 rounded border p-3">
           <header className="flex flex-wrap items-center gap-2"><PersonLabel person={comment.author} /><time dateTime={comment.created_at} className="text-xs text-muted-foreground">{new Date(comment.created_at).toLocaleString()}</time></header>

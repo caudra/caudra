@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { ListedSession } from "@/sessions/api"
 import { appShortcuts, NEW_SESSION_SHORTCUT, recentSessions } from "./shortcuts"
 
-const LINKED = nodeIdSchema.parse("L".repeat(43))
+const LINKED = testNodeId("linked")
 const SERVER = "server-a"
 
 function listed(id: string, updatedAt?: string, extra: Partial<ListedSession> = {}): ListedSession {

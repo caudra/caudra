@@ -378,7 +378,7 @@ pub fn generate() -> String {
     .unwrap();
     writeln!(
         out,
-        "- **`/restart`**: stop every session and start Caudra again on the same tabs, with the flags it was started with, such as `--yolo` or `--link`. It leaves out the flags for the first session, such as `--prompt` and `--model`, because the sessions keep their own. Caudra runs the binary at the path it started from, or the first `caudra` on `PATH` when you started it by name, so a binary you rebuilt or updated there takes over. It first runs that binary with `--version`, and when that fails or takes more than 5 seconds, the sessions reopen with a warning that says why. Work that was running is interrupted, and `agent.resume_interrupted` decides whether it resumes. An `--ephemeral` run refuses, because its sessions end with it."
+        "- **`/restart`**: stop every session and start Caudra again on the same tabs, with the flags it was started with, such as `--yolo` or `--no-plugins`. It leaves out the flags for the first session, such as `--prompt` and `--model`, because the sessions keep their own. Caudra runs the binary at the path it started from, or the first `caudra` on `PATH` when you started it by name, so a binary you rebuilt or updated there takes over. It first runs that binary with `--version`, and when that fails or takes more than 5 seconds, the sessions reopen with a warning that says why. Work that was running is interrupted, and `agent.resume_interrupted` decides whether it resumes. An `--ephemeral` run refuses, because its sessions end with it."
     )
     .unwrap();
     writeln!(
@@ -451,6 +451,12 @@ pub fn generate() -> String {
     writeln!(
         out,
         "Levels still combine. Later sources override earlier ones when the command **name** matches (the stem of the file, or `name` in frontmatter). Because the walk goes cwd → … → git root, a command at the **repository root overrides** the same name found only under a nested cwd. Project commands override user commands. Palette names are `/project:<name>` or `/user:<name>` depending on which scope won."
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
+        "A machine that a hub manages also lists the commands its [hub library](/docs/skills/#hub-library) gave it, as `/hub:<name>`. They sit beside your own, so `/user:review` and `/hub:review` both work. A change made to a hub copy on the machine lasts only until the next sync."
     )
     .unwrap();
     writeln!(out).unwrap();

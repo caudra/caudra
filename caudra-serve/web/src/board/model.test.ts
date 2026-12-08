@@ -247,18 +247,17 @@ describe("reading a board again", () => {
   })
 })
 
-const checkout = (id: string, root: string, main: boolean, instance?: string): Worktree => ({ id, root, branch: id, main, sessions: [], instance })
+const checkout = (id: string, root: string, main: boolean): Worktree => ({ id, root, branch: id, main, sessions: [] })
 const APP: Project = { id: "app", root: "/work/app", name: "app", sessions: [], worktrees: [checkout("app", "/work/app", true), checkout("login", "/elsewhere/login", false)] }
 const DOCS: Project = { id: "docs", root: "/work/docs", name: "docs", sessions: [], worktrees: [checkout("docs", "/work/docs", true)] }
 const NOTES: Project = { id: "notes", root: "/work/notes", name: "notes", sessions: [], worktrees: null }
-const ELSEWHERE: Project = { ...DOCS, id: "other", instance: "i-other", worktrees: [checkout("other", "/work/docs", true, "i-other")] }
 
 test.each([
   ["a linked worktree", "login", "app"],
   ["a main checkout", "docs", "docs"],
   ["a folder outside the listed projects", "loose", undefined],
-])("a board of %s offers the git repositories of its instance, and marks its own", (_, tree, current) => {
-  const { repositories, current: own } = boardRepositories([APP, NOTES, DOCS, ELSEWHERE], { id: tree })
+])("a board of %s offers the git repositories of its node, and marks its own", (_, tree, current) => {
+  const { repositories, current: own } = boardRepositories([APP, NOTES, DOCS], { id: tree })
   expect(repositories.map(({ project, main }) => [project.id, main.id])).toEqual([["app", "app"], ["docs", "docs"]])
   expect(own?.project.id).toBe(current)
 })

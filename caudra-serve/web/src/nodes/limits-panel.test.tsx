@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { limitsPath, type LimitsReply, type LinkLimits } from "@/limits/api"
 import { LIMITS_NOT_APPLIED, LIMITS_SAVED, MANAGED_ELSEWHERE_LIMITS, READ_ONLY_LIMITS, STALE_LIMITS } from "@/limits/form"
 import { LIMITS_UNSUPPORTED, NodeLimits, OWN_LIMITS_HOLD } from "#web/nodes/limits-panel"
@@ -11,7 +11,7 @@ import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 import { Routed } from "#web/test/router"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
+const GPU = testNodeId("gpu")
 const REVISION = "4"
 const STALE_STATUS = 412
 const OWN: LinkLimits = { roots: ["/srv/projects"], allow_new_sessions: null, max_permission_mode: null, services: ["workbench", "terminal"] }

@@ -144,7 +144,7 @@ function useRemoteImages() {
 function useRemoteTarget(item: FileMedia): RemoteTarget | null {
   const worktree = useMediaWorktree()
   const treeKey = useMediaWorktreeKey()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const key = mediaKey(item)
   const source = useRef(item.source)
   source.current = item.source
@@ -152,11 +152,11 @@ function useRemoteTarget(item: FileMedia): RemoteTarget | null {
     const shown = source.current
     if (shown.type === "media") return null
     try {
-      return pageFile(shown, worktree(), node, instance)
+      return pageFile(shown, worktree(), node)
     } catch {
       return null
     }
-  }, [key, treeKey, worktree, node, instance])
+  }, [key, treeKey, worktree, node])
 }
 
 /** Scrolls to the place a link from another file asked for, once it shows. */

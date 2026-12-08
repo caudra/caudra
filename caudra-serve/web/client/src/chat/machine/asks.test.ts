@@ -16,7 +16,6 @@ import {
   given,
   linkedNode,
   linkedReady,
-  LINKED_KEY,
   listing,
   message,
   model,
@@ -24,6 +23,7 @@ import {
   permissionWith,
   REJECTS,
   says,
+  SECOND_KEY,
   SECOND_SESSION,
   SELF,
   selfReady,
@@ -97,14 +97,14 @@ test("a question over a socket that is no longer open is answered as cancelled",
   )
 })
 
-test("two instances asking under one id are answered apart", () => {
-  const linkedAsk = String(scopedRequestId(LINKED_KEY, ASKED))
+test("two sockets asking under one id are answered apart", () => {
+  const linkedAsk = String(scopedRequestId(SECOND_KEY, ASKED))
   chatStory(
     given({}, { nodeListing: listing(linkedNode()) }),
     ...selfReady(),
     ...linkedReady(SECOND_SESSION),
     message({ type: "AskArrived", key: SELF, channel: 1, sessionId: SESSION, ask: permission() }),
-    message({ type: "AskArrived", key: LINKED_KEY, channel: 2, sessionId: SECOND_SESSION, ask: permission() }),
+    message({ type: "AskArrived", key: SECOND_KEY, channel: 2, sessionId: SECOND_SESSION, ask: permission() }),
     effects.ignore("ScheduleFlush"),
     model((current) => expect(Object.keys(current.pendingAsks).sort()).toEqual([ASKED, linkedAsk].sort())),
     message({ type: "AnsweredAsk", requestId: linkedAsk, answer: ALLOWED }),

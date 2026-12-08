@@ -64,7 +64,7 @@ export function HeldNote({ session, holder }: { session: ChatSession; holder: Ho
       {holder.takeOver && <TakeOverActions sessionId={session.id} />}
       {cwd !== null && (
         <Buttons>
-          <SheetButton testID="open-here" label={OPEN_HERE} onPress={() => open({ id: session.id, cwd, title: session.title, node: session.node, instance: session.instance })} />
+          <SheetButton testID="open-here" label={OPEN_HERE} onPress={() => open({ id: session.id, cwd, title: session.title, node: session.node })} />
         </Buttons>
       )}
     </View>

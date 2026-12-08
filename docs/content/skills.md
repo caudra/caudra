@@ -24,9 +24,11 @@ The `.claude`, `.opencode` and `.agents` directories are there so skills you alr
 
 A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
-Run `caudra skills --dirs` or `/skills` to see every candidate directory and which one won.
+A machine that a hub manages also reads the skills its [hub library](#hub-library) gave it, under the `hub` scope. Their names start with `hub:`, such as `hub:git-release`, so they never replace a skill of yours or get replaced by one. Caudra skips a skill of your own whose name starts with `hub:`.
 
-Only `SKILL.md` is read. If you want extra notes, put them in files next to it and link them from the body, like `./notes.md`.
+Run `caudra skills --dirs` or `/skills` to see every candidate directory and which one won. The hub's directory is listed with the scope `hub`.
+
+Only `SKILL.md` is read. If you want extra notes, put them in files next to it and link them from the body, like `./notes.md`. A directory whose name starts with `.` is never read as a skill.
 
 ## Writing one
 
@@ -74,6 +76,26 @@ caudra skills --names         # names, one per line
 caudra skills --json          # full records
 caudra skills --dirs          # candidate directories: selected, superseded, or missing
 ```
+
+## Hub library
+
+With [linked processes](/docs/serve/#linked-processes-experimental), which are experimental, a hub can keep skills, [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) in one library. It gives them to the machines it [manages](/docs/serve/#manage-a-node) and to itself. You write and assign them on the hub's [Skills & prompts](/docs/serve/#hub-library) page.
+
+Each machine keeps its copies in `hub-managed/` in its state directory, with `skills/`, `system-prompts/`, and `commands/` inside, and loads them under their own scope:
+
+| Kind | Your own | The hub's copy |
+|---|---|---|
+| Skill | `review` | `hub:review` |
+| System prompt profile | `review` | `hub:review` |
+| Custom command | `/user:review` or `/project:review` | `/hub:review` |
+
+A bare name always means the machine's own entry, so a machine can hold both `review` and `hub:review`. Select a hub profile by its full name, as [Select a profile](/docs/system-prompts/#select-a-profile) shows.
+
+The hub keeps the copies in step, and sends only the files that changed. A file the hub marks executable stays executable on the machine, so a skill's scripts run as they do on the hub. Windows keeps no executable bit. Only your user can read the copies. Every Caudra process on the machine picks up the change without a restart, as [Hot reload](/docs/configuration/#hot-reload) describes. A change you make to a copy on the machine lasts only until the next sync, so change the entry on the hub instead.
+
+The machine empties `hub-managed/` when the hub stops managing it. That happens when you hand management to another hub or run `caudra link manage --none` on the machine, and when the hub removes or revokes it. A machine that is offline, or whose link dropped, keeps its copies and goes on using them.
+
+To edit a machine's own skills, profiles, and commands from the browser, use its [Skills & prompts tab](/docs/serve/#node-skills-and-prompts).
 
 ## The builtins
 

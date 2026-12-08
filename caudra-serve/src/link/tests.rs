@@ -60,13 +60,15 @@ use tokio_util::sync::CancellationToken;
 use url::{Url, form_urlencoded};
 
 use super::api::{INVITATIONS_PATH, NODES_PATH, node_remove_path};
-use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
+use super::channels::{
+    HostedSessions, NodeSession, Relayed, Served, SessionSource, serve_link, state_name,
+};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
 use super::moves::{Moves, Releases};
-use super::registry::{Grant, node_id};
+use super::registry::Grant;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
     punchable, round_targets,
@@ -87,9 +89,11 @@ use crate::events::{
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
 use crate::manage::credentials::{self, Credentials};
+use crate::manage::library::test_library_roots;
 use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
+    TUI_SERVES_SESSIONS,
 };
 use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
@@ -106,6 +110,7 @@ use crate::terminal::{
 use crate::test_server::{
     RAW_MODE, Reply, TestServer, no_status, private_dir, projects_of, self_path, terminal_hello,
 };
+use crate::workbench::OVERVIEW_PATH;
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
 const INTEL_SOURCE: &str = "intel.rs";
@@ -151,6 +156,8 @@ const REMOTE_NODE: &str = "remote";
 const RENAMED_TITLE: &str = "renamed on its node";
 const TOLD_TITLE: &str = "told in its projects list";
 const HOLDER_PID: u32 = 7;
+/// The tenure [`announce_title`] announces its session under.
+const ANNOUNCED_TENURE: Counter = Counter(3);
 const SELF_FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 const LINK_LOST: u16 = 4001;
 const REVOKED: u16 = 4003;
@@ -170,6 +177,7 @@ const INSTANCES_FIELD: &str = "instances";
 const ROUTE_FIELD: &str = "route";
 const PATH_FIELD: &str = "path";
 const INSTANCE_FIELD: &str = "instance";
+const SECOND_NEVER_ALONE: &str = "the process that linked last never served the node alone";
 const LINKED_AT_FIELD: &str = "linked_at";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
@@ -439,6 +447,7 @@ struct TestNode {
     /// The node's link store, which keeps what its hubs lend, when it
     /// serves its hub through one.
     store: Option<Arc<LinkStore>>,
+    kind: ProcessKind,
 }
 
 impl TestNode {
@@ -449,16 +458,32 @@ impl TestNode {
         self
     }
 
+    /// The node linking as a TUI does.
+    fn linking_as_a_tui(mut self) -> Self {
+        self.kind = ProcessKind::Tui;
+        self
+    }
+
     /// A node whose own projects, files and terminals it serves, with
     /// `agent` as its ACP host.
     fn local(agent: Arc<Agent>) -> Self {
-        Self::local_with(None, agent)
+        Self::local_with(None, agent, ProcessKind::Headless)
+    }
+
+    /// A node whose services are a TUI's, linking as a `caudra node` does,
+    /// so the hub routes it what it would never route a TUI.
+    fn serving_as_a_tui(agent: Arc<Agent>) -> Self {
+        Self::local_with(None, agent, ProcessKind::Tui)
     }
 
     /// A process that shares the state at `shared`, and so its key.
     fn sharing(shared: &StateDir, agent: Arc<Agent>) -> Self {
         let root = shared.persistent_path().canonicalize().unwrap();
-        Self::local_with(Some(NodeIdentity::load_or_create(&root).unwrap()), agent)
+        Self::local_with(
+            Some(NodeIdentity::load_or_create(&root).unwrap()),
+            agent,
+            ProcessKind::Headless,
+        )
     }
 
     /// A process that shares the state at `shared`, and so its key, and only notes the requests
@@ -477,7 +502,7 @@ impl TestNode {
         )
     }
 
-    fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>) -> Self {
+    fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>, kind: ProcessKind) -> Self {
         Self::new(identity, |state_dir, prefix| {
             let feed = no_status();
             let pins = state_dir.persistent_path().to_path_buf();
@@ -489,7 +514,7 @@ impl TestNode {
             )
             .and_then(|devices| Ok(Auth::new(Secret::generate()?, devices)))
             .unwrap();
-            let node = LocalNode::new(NodeState {
+            let node = LocalNode::new(Arc::new(NodeState {
                 auth: Arc::new(auth),
                 stop: CancellationToken::new(),
                 sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
@@ -499,6 +524,7 @@ impl TestNode {
                 projects: Arc::clone(&projects),
                 take_overs: TakeOvers::new(None),
                 frame_prefix: prefix,
+                kind,
                 policy: None,
                 diffs: Arc::default(),
                 pages: Default::default(),
@@ -510,7 +536,9 @@ impl TestNode {
                 model_tests: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
-            });
+                tuis: None,
+                library: test_library_roots(state_dir.persistent_path()),
+            }));
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
                 Arc::new(node) as Arc<dyn Node>,
@@ -533,12 +561,14 @@ impl TestNode {
 
     /// A node that shows its hub the sessions `sessions` holds.
     fn showing(sessions: Arc<dyn SessionSource>) -> Self {
+        Self::probing_showing(Arc::default(), sessions)
+    }
+
+    /// A node that shows its hub the sessions `sessions` holds and only
+    /// notes what the hub sends it.
+    fn probing_showing(probe: Arc<Probe>, sessions: Arc<dyn SessionSource>) -> Self {
         Self::new(None, |state_dir, _| {
-            (
-                Arc::new(Probe::default()) as _,
-                sessions,
-                Arc::new(projects_of(state_dir)),
-            )
+            (probe as _, sessions, Arc::new(projects_of(state_dir)))
         })
     }
 
@@ -549,7 +579,7 @@ impl TestNode {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
-        let prefix = format!("{FRAMES_PREFIX}{}", node_id(identity.public()));
+        let prefix = format!("{FRAMES_PREFIX}{}", identity.public().node_id());
         let (node, sessions, projects) = serves(&StateDir::from_path(root.clone()), prefix);
         Self {
             identity,
@@ -565,11 +595,12 @@ impl TestNode {
                 .unwrap(),
             state,
             store: None,
+            kind: ProcessKind::Headless,
         }
     }
 
     fn id(&self) -> String {
-        node_id(self.identity.public())
+        self.identity.public().node_id().to_string()
     }
 
     fn root(&self) -> &Path {
@@ -634,18 +665,23 @@ impl TestNode {
         link_versions: BTreeSet<u16>,
     ) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
-        let management = self
+        let pin = self
             .trust
             .list()?
             .into_iter()
-            .find(|pin| pin.identity == hub)
-            .map(|pin| pin.management)
-            .unwrap_or_default();
+            .find(|pin| pin.identity == hub);
+        let management = pin.as_ref().map(|pin| pin.management).unwrap_or_default();
+        let tenure = self
+            .trust
+            .managing_hub(now_ms())?
+            .filter(|(managing, _)| pin.as_ref().is_some_and(|pin| pin.id == *managing))
+            .map(|(_, enrollment)| enrollment.tenure().clone());
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
                 link_versions,
                 management,
+                tenure,
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
                     allow_new_sessions: true,
@@ -660,7 +696,7 @@ impl TestNode {
                 ..hello(
                     self.identity.public(),
                     self.instance.clone(),
-                    ProcessKind::Headless,
+                    self.kind.clone(),
                 )
             },
             link_epoch: Counter(FIRST_EPOCH),
@@ -674,19 +710,20 @@ impl TestNode {
             sessions: Arc::clone(&self.sessions),
             holder: Holder {
                 instance: self.instance.clone(),
-                kind: ProcessKind::Headless,
+                kind: self.kind.clone(),
             },
             projects: Arc::clone(&self.projects),
-            node_key: node_id(self.identity.public()),
+            node_key: self.identity.public().node_id(),
             moves: Moves {
                 instance: self.instance.clone(),
                 tenures: Arc::default(),
                 releases: None,
             },
+            relayed: None,
         };
         let store = self.store.clone();
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None, None, store).await });
+            .spawn(async move { serve_link(link, &hub, served, None, None, store, None).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -849,6 +886,8 @@ struct Agent {
     stopped: AtomicBool,
     connections: AtomicUsize,
     marker: Option<SessionId>,
+    /// Lists none of `open` once set, as a host whose sessions went private.
+    hidden: AtomicBool,
 }
 
 impl Agent {
@@ -865,6 +904,9 @@ impl Agent {
 
 impl HostSessions for Agent {
     fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        if self.hidden.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
         Some(self.open.clone())
     }
 
@@ -959,6 +1001,8 @@ struct Probed {
     asked: BTreeMap<String, usize>,
     gate: Option<Arc<Semaphore>>,
     accepting: bool,
+    /// The session each ACP client the node took was kept to, in order.
+    acp_sessions: Vec<Option<SessionId>>,
 }
 
 impl Probe {
@@ -985,6 +1029,10 @@ impl Probe {
         self.probed().acting.clone()
     }
 
+    fn acp_sessions(&self) -> Vec<Option<SessionId>> {
+        self.probed().acp_sessions.clone()
+    }
+
     /// How many requests for `path` the node answered.
     fn asked(&self, path: &str) -> usize {
         self.probed().asked.get(path).copied().unwrap_or_default()
@@ -996,7 +1044,8 @@ impl Probe {
 }
 
 impl Node for Probe {
-    fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+    fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        self.probed().acp_sessions.push(client.session);
         None
     }
 
@@ -1249,6 +1298,24 @@ fn paired_node_terminal_streams_over_its_ticketed_socket() {
     let echoed = linked.rig.hub.block_on(echoes(&mut socket));
 
     assert!(echoed, "{NEVER_ECHOED}");
+}
+
+#[test_case(TERMINALS_PATH, LinkService::Terminal ; "terminals")]
+#[test_case(OVERVIEW_PATH, LinkService::Workbench ; "workbench")]
+#[test_case(&status_path(PROJECT_DIRECTORY), LinkService::Browser ; "browser")]
+fn a_tui_serves_a_hub_none_of_its_machines_services(path: &str, service: LinkService) {
+    let linked = Linked::start_with(TestNode::serving_as_a_tui(Arc::default()));
+
+    let reply = linked.rig.send(Method::GET, &linked.path(path), None);
+
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert!(
+        reply
+            .body
+            .contains(&format!("{TUI_SERVES_SESSIONS} {}", service.name())),
+        "{}",
+        reply.body
+    );
 }
 
 #[cfg(unix)]
@@ -2097,6 +2164,44 @@ fn an_instance_is_first_listed_online_with_its_hello_policy() {
 }
 
 #[test]
+fn a_hub_refuses_a_tui_from_another_machine() {
+    let rig = Rig::start();
+    let tui = TestNode::local(Arc::default()).linking_as_a_tui();
+
+    let open = tui.pair(&rig.invite()).unwrap();
+
+    tui.ended(open);
+    assert_eq!(rig.node(&tui.id()).unwrap()[INSTANCES_FIELD], json!([]));
+}
+
+#[test]
+fn a_paired_node_serves_through_the_process_that_linked_last_alone() {
+    let rig = Rig::start();
+    let first = TestNode::local(Arc::default());
+    let first_open = first.pair(&rig.invite()).unwrap();
+    rig.until_online(&first.id(), true);
+    let second = TestNode::sharing(
+        &StateDir::from_path(first.root().to_owned()),
+        Arc::default(),
+    );
+    second
+        .trust
+        .save(&first.trust.list().unwrap().pop().unwrap())
+        .unwrap();
+
+    let _second_open = second.reconnect(&rig.hub).unwrap();
+
+    first.ended(first_open);
+    eventually(SECOND_NEVER_ALONE, || {
+        rig.node(&first.id()).unwrap()[INSTANCES_FIELD]
+            .as_array()
+            .is_some_and(|instances| {
+                instances.len() == 1 && instances[0][INSTANCE_FIELD] == second.instance.to_string()
+            })
+    });
+}
+
+#[test]
 fn a_key_the_hub_never_paired_is_dropped_without_a_word() {
     let Linked { rig, node, .. } = Linked::start(Arc::default());
     let stranger = TestNode::local(Arc::default());
@@ -2403,6 +2508,25 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
     assert_eq!(hub.sharing_state(), [shared]);
 }
 
+/// A page hears which tenure of its holder a session is in, so it can tell
+/// a move between two TUIs behind one node instance.
+#[tokio::test]
+async fn a_status_names_the_tenure_its_holder_announced() {
+    let state = private_dir();
+    let hub = link_hub(&state.path().canonicalize().unwrap());
+    let session = SessionId::generate();
+    announce_title(&hub, REMOTE_NODE, NodeKind::Remote, session);
+
+    let told = hub
+        .statuses()
+        .into_iter()
+        .find(|status| status.session == session)
+        .and_then(|status| status.held_by)
+        .map(|held_by| held_by.tenure);
+
+    assert_eq!(told, Some(ANNOUNCED_TENURE.0));
+}
+
 fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId) {
     let announced = Announced {
         name: SessionName::Title(node.to_owned()),
@@ -2415,7 +2539,7 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         activity: None,
         offline: false,
         saved: false,
-        epoch: Counter(1),
+        epoch: ANNOUNCED_TENURE,
     };
     hub.linked().insert(
         node.to_owned(),
@@ -2522,21 +2646,22 @@ async fn accepted(listener: &TcpListener) -> Frames {
 /// A headless node of the state in `state` that dials with `store` until
 /// `stop`, serving nothing.
 fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer> {
-    dialer_holding(store, state, stop, Arc::new(NoSessions), None)
+    dialer_holding(store, state, stop, Arc::new(NoSessions), None, None)
 }
 
 /// [`dialer`] holding `sessions`, which hands each Move a hub of its state
-/// asks to `releases`.
+/// asks to `releases`, and showing the sessions of its TUIs `relayed`.
 fn dialer_holding(
     store: LinkStore,
     state: &Path,
     stop: CancellationToken,
     sessions: Arc<dyn SessionSource>,
     releases: Option<Arc<dyn Releases>>,
+    relayed: Option<Relayed>,
 ) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
-    let node_key = node_id(store.identity().public());
+    let node_key = store.identity().public().node_id();
     let moves = Moves {
         instance: instance.clone(),
         tenures: Arc::default(),
@@ -2565,8 +2690,9 @@ fn dialer_holding(
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&projects),
-            node_key: node_key.clone(),
+            node_key,
             moves: moves.clone(),
+            relayed: relayed.clone(),
         }),
         mail: None,
         memory: None,
@@ -2631,6 +2757,7 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
     assert!(kept.authorize(now_ms()).is_ok(), "{PIN_LOST}");
 }
 
+mod acp_session;
 #[cfg(unix)]
 mod agents;
 mod connect;
@@ -2640,7 +2767,9 @@ mod hub_assignments;
 mod hub_credentials;
 mod hub_endpoints;
 mod hub_env;
+mod hub_library;
 mod hub_mcp;
+mod library;
 mod limits;
 #[cfg(unix)]
 mod mail;
@@ -2652,9 +2781,15 @@ mod memory;
 #[cfg(unix)]
 mod moves;
 mod native;
+#[cfg(unix)]
+mod node_relay;
+#[cfg(unix)]
+mod node_tuis;
 mod quic;
 mod relay;
 mod stalled_disk;
+#[cfg(unix)]
+mod tui_links;
 
 #[test_case(4, false ; "post_handshake_load_retries_io")]
 #[test_case(5, false ; "post_handshake_save_retries_io")]
@@ -2758,10 +2893,10 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        FRAMES_PREFIX, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD,
-        LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH, NODES_PREFIX,
-        OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH,
-        TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
+        FRAMES_PREFIX, GRANTED_LABEL, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH,
+        KIND_FIELD, LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH,
+        NODES_PREFIX, OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED,
+        TERMINALS_PATH, TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
     };
     use crate::access::{Refusal, Scope};
     use crate::browser;
@@ -3196,6 +3331,30 @@ mod over_the_socket {
         });
 
         assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 4]);
+    }
+
+    #[test]
+    fn a_node_is_reached_and_changed_by_its_legacy_id() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        let legacy = node.identity.public().fingerprint().to_string();
+        rig.until_online(&id, true);
+        let relabel = json!({ LABEL_FIELD: GRANTED_LABEL });
+
+        let reached = rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{legacy}{PROJECTS_PATH}"),
+            None,
+        );
+        let changed = rig.send(Method::PATCH, &node_path(&legacy), Some(relabel));
+
+        assert_eq!(reached.status, StatusCode::OK, "{}", reached.body);
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let changed: Value = serde_json::from_str(&changed.body).unwrap();
+        assert_eq!(changed[ID_FIELD], id.as_str());
+        assert_eq!(changed[LABEL_FIELD], GRANTED_LABEL);
     }
 
     #[test]

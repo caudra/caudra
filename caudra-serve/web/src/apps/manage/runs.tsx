@@ -2,7 +2,7 @@ import { useState } from "react"
 
 import type { AppRun, RunStatus } from "@/apps/api"
 import { outcomeUnknown, runEffects, runOutcome } from "@/apps/runs"
-import { durationText, errorKindText, PRINCIPAL, RUN_STATUS, UNKNOWN_OUTCOME_ADVICE } from "@/apps/text"
+import { durationText, errorKindText, PRINCIPAL, RUN_STATUS, shortDigest, UNKNOWN_OUTCOME_ADVICE } from "@/apps/text"
 import { byteSize } from "@/chat/tools/output"
 import { formatTime } from "@/devices/text"
 import { useAppRun, type useAppRuns } from "@/headless/use-apps"
@@ -26,13 +26,8 @@ export const STILL_STARTED_DETAIL =
 export const NO_EFFECTS = "It sent no requests and opened no sessions."
 export const EFFECTS_UNRECORDED = "Caudra records what a run sent only when the run finishes, so it does not know what this run sent."
 const STATUS_FILTERS: RunStatus[] = ["completed", "failed", "refused", "started"]
-const SHORT_DIGEST = 12
 
 export type RunsFeed = ReturnType<typeof useAppRuns>
-
-export function shortDigest(digest: string): string {
-  return digest.slice(0, SHORT_DIGEST)
-}
 
 function noneShown(status: RunStatus, loaded: number): string {
   return `No ${RUN_STATUS[status].label.toLowerCase()} runs among the ${loaded} loaded.`

@@ -56,7 +56,7 @@ function languagePath(attachment: Attachment): string | undefined {
 function useFilePreview(sessionId: string, uri: string): Preview | null {
   const worktree = useMediaWorktree(sessionId)
   const worktreeKey = useMediaWorktreeKey(sessionId)
-  const { node, instance } = useMediaTarget(sessionId)
+  const { node } = useMediaTarget(sessionId)
   const [preview, setPreview] = useState<Preview | null>(null)
   useEffect(() => {
     const path = fileUriPath(uri)
@@ -64,7 +64,7 @@ function useFilePreview(sessionId: string, uri: string): Preview | null {
     if (!path || !tree) return setPreview({ note: OUTSIDE_WORKTREE })
     const controller = new AbortController()
     void (async () => {
-      const response = await mediaRequest(sourceUrl({ type: "file", path }, tree, node, instance), { signal: controller.signal })
+      const response = await mediaRequest(sourceUrl({ type: "file", path }, tree, node), { signal: controller.signal })
       if (response.headers.get(BINARY_HEADER) === "true") return { note: BINARY_FILE }
       const { blob, truncated } = await boundedBlob(response, TEXT_PREVIEW_BYTES)
       return { text: await blob.text(), truncated }
@@ -74,7 +74,7 @@ function useFilePreview(sessionId: string, uri: string): Preview | null {
         if (!controller.signal.aborted) setPreview(next)
       })
     return () => controller.abort()
-  }, [uri, worktree, worktreeKey, node, instance])
+  }, [uri, worktree, worktreeKey, node])
   return preview
 }
 

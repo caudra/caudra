@@ -5,8 +5,9 @@ import { StoreContext } from "@/store"
 import QueueScreen from "~/app/queue/[node]/[worktree]"
 import { INVALID_QUEUE_LINK } from "~/dispatch/project-queue"
 import { quietStore } from "~/test/quiet-store"
+import { testNodeId } from "@/test/ids"
 
-const NODE = "r".repeat(43)
+const NODE = testNodeId("node")
 const WORKTREE = "main"
 
 let mockParams: Record<string, string | string[]> = {}
@@ -16,7 +17,7 @@ jest.mock("~/servers/connection-note", () => ({ ConnectionNote: () => null }))
 
 test.each([
   ["a malformed machine", { node: "not a node", worktree: WORKTREE }],
-  ["a repeated instance", { node: NODE, worktree: WORKTREE, instance: ["first", "second"] }],
+  ["a repeated worktree", { node: NODE, worktree: [WORKTREE, "other"] }],
 ])("a queue link naming %s says so and asks nothing", async (_case, params) => {
   mockParams = params
   const store = quietStore()

@@ -44,8 +44,8 @@ export function deckOptions(kind: DeckExport, theme: PrintOptions["theme"]): Pri
 }
 
 /** Where the worktree that holds `file` exports it, and the path it names the file by. */
-export function exportRoute(file: FileSource, { tree, node, instance }: DrawingTarget): { url: string; path: string } {
-  const [read, query] = sourceUrl(file, tree, node, instance).split("?")
+export function exportRoute(file: FileSource, { tree, node }: DrawingTarget): { url: string; path: string } {
+  const [read, query] = sourceUrl(file, tree, node).split("?")
   const fields = new URLSearchParams(query)
   const path = fields.get(PATH_FIELD) ?? file.path
   fields.delete(PATH_FIELD)

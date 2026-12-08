@@ -1,0 +1,21 @@
+[package]
+name = "dev-dylib"
+description = "caudra-agent and its dependencies as one shared library that test binaries on Linux link instead of a copy each."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.cargo-machete]
+ignored = ["workspace-hack"]
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+caudra-agent = { workspace = true }
+workspace-hack = { workspace = true }
+
+[lints]
+workspace = true

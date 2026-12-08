@@ -10,7 +10,6 @@ const SESSION = "launched-session"
 const CARD = "card-1"
 const ORIGIN: CardOrigin = { worktree: { node: SELF_NODE, worktree: "main" }, card: CARD }
 const CWD = "/work/app"
-const INSTANCE = "i-second"
 const DRAFT = "Work on the card"
 const LINK_PATH = "/board/card/link"
 const UNAVAILABLE = 503
@@ -89,14 +88,6 @@ test("a link the server refuses for good is dropped", async () => {
 
   expect(links).toHaveLength(1)
   expect(app.getState().cardLinks).toEqual({})
-})
-
-test("a session started from a card on another instance asks where on that instance", () => {
-  const { app } = store(memoryStorage(), () => Response.json(BOARD))
-  app.getState().launchFromCard({ ...ORIGIN, worktree: { ...ORIGIN.worktree, instance: INSTANCE } }, CWD, DRAFT)
-  const tab = Object.keys(app.getState().cardLaunches)[0]!
-
-  expect(app.getState().center.tabs[tab]).toMatchObject({ kind: "chat-new", node: SELF_NODE, instance: INSTANCE, cwd: CWD })
 })
 
 test("a deleted session's waiting link is forgotten and never sent", async () => {

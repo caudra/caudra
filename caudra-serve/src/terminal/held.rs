@@ -444,12 +444,13 @@ impl Holding {
             ..START_SIZE
         };
         shared.restart_at(info.start, &info.restore);
+        let output = shared
+            .output
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        output.unseen_from(scan_from);
         if scan_from <= info.start {
-            shared
-                .output
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .scanner = scanner.take().map(|(_, scanner)| scanner);
+            output.scanner = scanner.take().map(|(_, scanner)| scanner);
         }
         let shared = Arc::new(shared);
         let backend = Arc::new(Backend::Held(Held {
@@ -1039,7 +1040,7 @@ mod tests {
     };
     use crate::node::NodeChanges;
     use crate::terminal::acks::InputSources;
-    use crate::terminal::{Shared, TerminalId};
+    use crate::terminal::{Attended, Shared, TerminalId};
 
     const PERMISSION_BITS: u32 = 0o777;
     const PATH_VARIABLE: &str = "PATH";
@@ -1282,11 +1283,29 @@ mod tests {
         shared.restart_at(KEPT_FROM, ALTERNATE_SET);
         shared.push_at(KEPT_FROM, MORE);
 
-        let resume = shared.resume(Some(0));
+        let (resume, _) = shared.resume(Some(0));
 
         assert_eq!(resume.from, KEPT_FROM);
         assert_eq!(resume.restore, ALTERNATE_SET);
         assert!(resume.redraw);
+    }
+
+    /// The holder's backlog went to the pages of the server before.
+    #[test]
+    fn only_output_after_an_adopted_holders_backlog_is_answered() {
+        let shared = Arc::new(Shared::new());
+        let backlog_end = KEPT_FROM + MORE.len() as u64;
+        shared.restart_at(KEPT_FROM, &[]);
+        shared.output().unseen_from(backlog_end);
+        shared.push_at(KEPT_FROM, MORE);
+
+        let (backlog, left) = shared.resume(Some(KEPT_FROM));
+        drop(Attended::new(&shared, left));
+        shared.push_at(backlog_end, MORE);
+        let (after, _) = shared.resume(Some(KEPT_FROM));
+
+        assert_eq!(backlog.unanswered, 0);
+        assert_eq!(after.unanswered, MORE.len() as u64);
     }
 
     fn kept(shared: &Shared) -> (u64, u64) {

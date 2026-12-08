@@ -9,6 +9,10 @@ use caudra_providers::model_registry::Binding;
 use caudra_providers::{
     AgentError, Model, ModelError, ModelPurpose, ThinkingConfig, Timeouts, provider,
 };
+use caudra_storage::hub_managed::{
+    self, HUB_SCOPE_PREFIX, default_hub_managed_dir, strip_hub_prefix,
+};
+use caudra_storage::paths;
 use caudra_storage::thinking::{StoredThinking, ThinkingParseError};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -21,7 +25,7 @@ pub const BUILTIN_PROFILE_NAME: &str = "builtin";
 pub const PROFILE_DIR: &str = "system-prompts";
 /// A profile is the file `{name}.{PROFILE_EXTENSION}` in [`PROFILE_DIR`].
 pub const PROFILE_EXTENSION: &str = "md";
-const MAX_PROFILE_BYTES: usize = 64 * 1024;
+pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
 const MAX_PROFILE_NAME_BYTES: usize = 64;
 const MAX_TASK_SUMMARY_ENTRIES: usize = 20;
 const MAX_TASK_SUMMARY_DESCRIPTION_BYTES: usize = 160;
@@ -191,13 +195,31 @@ impl TaskProfileBindings {
 impl PromptProfileCatalog {
     /// `pstack` is `builtin_skills.pstack` from the caller's config.
     pub fn discover_user(pstack: bool) -> Self {
-        Self::discover_with(caudra_storage::paths::config_dir().ok().as_deref(), pstack)
+        Self::discover_with_hub(
+            paths::config_dir().ok().as_deref(),
+            default_hub_managed_dir().as_deref(),
+            pstack,
+        )
     }
 
     pub fn discover_with(config_dir: Option<&Path>, pstack: bool) -> Self {
+        Self::discover_with_hub(config_dir, None, pstack)
+    }
+
+    /// `hub_dir` is the hub-managed root, whose profiles load as `hub:<name>`
+    /// beside the user's own of the same name. It loads first, so a user file
+    /// misnamed `hub:<name>.md` never shadows it.
+    pub fn discover_with_hub(
+        config_dir: Option<&Path>,
+        hub_dir: Option<&Path>,
+        pstack: bool,
+    ) -> Self {
         let mut catalog = Self::default();
-        if let Some(dir) = caudra_storage::paths::user_config_dir(config_dir, PROFILE_DIR) {
-            catalog.load_dir(&dir);
+        if let Some(hub) = hub_dir {
+            catalog.load_dir(&hub.join(hub_managed::SYSTEM_PROMPTS_DIR), HUB_SCOPE_PREFIX);
+        }
+        if let Some(dir) = paths::user_config_dir(config_dir, PROFILE_DIR) {
+            catalog.load_dir(&dir, "");
         }
         catalog.add_builtins(crate::pstack::profiles(pstack));
         catalog
@@ -265,8 +287,10 @@ impl PromptProfileCatalog {
         let Some(name) = name.filter(|name| *name != BUILTIN_PROFILE_NAME) else {
             return Ok(None);
         };
-        validate_profile_name(name).map_err(|_| PromptProfileSelectionError::InvalidName {
-            name: name.to_owned(),
+        validate_profile_name(strip_hub_prefix(name).unwrap_or(name)).map_err(|_| {
+            PromptProfileSelectionError::InvalidName {
+                name: name.to_owned(),
+            }
         })?;
         if let Some(profile) = self.get(name) {
             return Ok(Some(profile));
@@ -375,7 +399,9 @@ impl PromptProfileCatalog {
         }
     }
 
-    fn load_dir(&mut self, dir: &Path) {
+    /// Each file's stem must be a valid profile name, and loads as
+    /// `{prefix}{stem}`.
+    fn load_dir(&mut self, dir: &Path, prefix: &str) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -391,14 +417,14 @@ impl PromptProfileCatalog {
         paths.sort();
 
         for path in paths {
-            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+            let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if self.profiles.contains_key(name) || self.invalid.contains_key(name) {
+            let name: Arc<str> = Arc::from(format!("{prefix}{stem}"));
+            if self.profiles.contains_key(&name) || self.invalid.contains_key(&name) {
                 continue;
             }
-            let name: Arc<str> = Arc::from(name);
-            match load_profile(&path, Arc::clone(&name)) {
+            match load_profile(&path, stem, Arc::clone(&name)) {
                 Ok(profile) => {
                     self.profiles.insert(name, Arc::new(profile));
                 }
@@ -484,7 +510,7 @@ fn warn_task_profile_once(name: &str, model: &Model, reason: &str) {
 #[derive(Debug, Error)]
 pub enum PromptProfileSelectionError {
     #[error(
-        "invalid system prompt profile name {name:?}; expected 1-64 ASCII letters, digits, '-' or '_'"
+        "invalid system prompt profile name {name:?}; expected 1-64 ASCII letters, digits, '-' or '_', optionally after 'hub:'"
     )]
     InvalidName { name: String },
     #[error("system prompt profile {name:?} is invalid: {reason}")]
@@ -504,7 +530,7 @@ fn available_suffix(available: &str) -> String {
 }
 
 #[derive(Debug, Error)]
-enum PromptProfileError {
+pub enum PromptProfileError {
     #[error("invalid profile name")]
     InvalidName,
     #[error("the profile name 'builtin' is reserved")]
@@ -535,7 +561,9 @@ enum PromptProfileError {
     DefaultMixedWithComponents,
 }
 
-fn validate_profile_name(name: &str) -> Result<(), PromptProfileError> {
+/// The rule a user profile's file stem follows: 1 to 64 ASCII letters,
+/// digits, `-` or `_`, and never `builtin`.
+pub fn validate_profile_name(name: &str) -> Result<(), PromptProfileError> {
     if name == BUILTIN_PROFILE_NAME {
         return Err(PromptProfileError::ReservedName);
     }
@@ -593,12 +621,35 @@ fn bounded_summary_description(description: &str) -> String {
     description
 }
 
-fn load_profile(path: &Path, name: Arc<str>) -> Result<SystemPromptProfile, PromptProfileError> {
-    validate_profile_name(&name)?;
+fn load_profile(
+    path: &Path,
+    stem: &str,
+    name: Arc<str>,
+) -> Result<SystemPromptProfile, PromptProfileError> {
+    validate_profile_name(stem)?;
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take((MAX_PROFILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
+    profile_from_bytes(path, name, bytes)
+}
+
+/// The profile `bytes` hold, loaded as the user's own profile `stem` at
+/// `path` would load, so a writer refuses what the catalog would.
+pub fn parse_profile(
+    path: &Path,
+    stem: &str,
+    bytes: Vec<u8>,
+) -> Result<SystemPromptProfile, PromptProfileError> {
+    validate_profile_name(stem)?;
+    profile_from_bytes(path, Arc::from(stem), bytes)
+}
+
+fn profile_from_bytes(
+    path: &Path,
+    name: Arc<str>,
+    bytes: Vec<u8>,
+) -> Result<SystemPromptProfile, PromptProfileError> {
     if bytes.len() > MAX_PROFILE_BYTES {
         return Err(PromptProfileError::TooLarge);
     }
@@ -1562,11 +1613,107 @@ mod tests {
         assert!(general.ends_with(crate::prompt::REMINDERS_PROMPT));
     }
 
+    const HUB_REVIEW: &str = "hub:review";
+    const HUB_BODY: &str = "Review as the hub says.";
+
+    /// A config dir and a hub-managed root, each holding `review.md` when given its text.
+    fn own_and_hub(own: Option<&str>, hub: Option<&str>) -> (TempDir, TempDir) {
+        let config = TempDir::new().unwrap();
+        let hub_root = TempDir::new().unwrap();
+        for (dir, text) in [
+            (config.path().join(PROFILE_DIR), own),
+            (hub_root.path().join(hub_managed::SYSTEM_PROMPTS_DIR), hub),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(text) = text {
+                fs::write(dir.join(REVIEW_FILE), text).unwrap();
+            }
+        }
+        (config, hub_root)
+    }
+
+    fn discover_both(config: &TempDir, hub: &TempDir) -> PromptProfileCatalog {
+        PromptProfileCatalog::discover_with_hub(Some(config.path()), Some(hub.path()), false)
+    }
+
+    #[test_case(REVIEW, LOADED_BODY ; "a_bare_name_is_the_users_own")]
+    #[test_case(HUB_REVIEW, HUB_BODY ; "the_hub_copy_is_reached_by_its_full_name")]
+    fn a_hub_profile_resolves_beside_the_users_own(name: &str, body: &str) {
+        let (config, hub) = own_and_hub(Some(LOADED_BODY), Some(HUB_BODY));
+        let catalog = discover_both(&config, &hub);
+
+        let profile = catalog.resolve(Some(name)).unwrap().unwrap();
+
+        assert_eq!(profile.name(), name);
+        assert_eq!(profile.body(), body);
+        assert_eq!(
+            catalog.profiles().map(|p| p.name()).collect::<Vec<_>>(),
+            [HUB_REVIEW, REVIEW]
+        );
+    }
+
+    #[test]
+    fn an_invalid_hub_profile_is_listed_under_its_hub_name() {
+        let (config, hub) = own_and_hub(Some(LOADED_BODY), Some(BROKEN_PROFILE));
+        let catalog = discover_both(&config, &hub);
+
+        assert_eq!(
+            catalog.invalid().map(|(name, _)| name).collect::<Vec<_>>(),
+            [HUB_REVIEW]
+        );
+        assert!(matches!(
+            catalog.resolve(Some(HUB_REVIEW)),
+            Err(PromptProfileSelectionError::InvalidProfile { .. })
+        ));
+        assert_eq!(catalog.get(REVIEW).unwrap().body(), LOADED_BODY);
+    }
+
+    #[test_case(None, None ; "alone_it_is_reported_broken")]
+    #[test_case(Some(HUB_BODY), Some(HUB_BODY) ; "it_never_shadows_the_hubs_copy")]
+    fn a_user_file_named_with_the_hub_prefix_is_never_a_profile(
+        hub_text: Option<&str>,
+        expected: Option<&str>,
+    ) {
+        let (config, hub) = own_and_hub(None, hub_text);
+        fs::write(
+            config
+                .path()
+                .join(PROFILE_DIR)
+                .join(format!("{HUB_REVIEW}.{PROFILE_EXTENSION}")),
+            LOADED_BODY,
+        )
+        .unwrap();
+        let catalog = discover_both(&config, &hub);
+
+        assert_eq!(
+            catalog
+                .get(HUB_REVIEW)
+                .map(|profile| profile.body().to_owned()),
+            expected.map(str::to_owned)
+        );
+        assert_eq!(
+            catalog.invalid().any(|(name, _)| name == HUB_REVIEW),
+            expected.is_none()
+        );
+    }
+
+    #[test_case("hub:" ; "an_empty_hub_name")]
+    #[test_case("hub:bad:name" ; "a_colon_after_the_prefix")]
+    #[test_case("user:review" ; "another_scope")]
+    #[test_case("hub:builtin" ; "the_reserved_name")]
+    fn a_malformed_selection_is_an_invalid_name(name: &str) {
+        let (config, hub) = own_and_hub(Some(LOADED_BODY), Some(HUB_BODY));
+        assert!(matches!(
+            discover_both(&config, &hub).resolve(Some(name)),
+            Err(PromptProfileSelectionError::InvalidName { .. })
+        ));
+    }
+
     fn load_frontmatter(frontmatter: &str) -> Result<SystemPromptProfile, PromptProfileError> {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(format!("{WORKER_PROFILE}.md"));
         fs::write(&path, format!("---\n{frontmatter}\n---\nWork the queue.")).unwrap();
-        load_profile(&path, Arc::from(WORKER_PROFILE))
+        load_profile(&path, WORKER_PROFILE, Arc::from(WORKER_PROFILE))
     }
 
     #[test]

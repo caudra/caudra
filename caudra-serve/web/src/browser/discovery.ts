@@ -4,9 +4,9 @@ import { useShallow } from "zustand/react/shallow"
 import { browserProjectKey } from "@/center/model"
 import type { BrowserNews } from "@/events/stream"
 import { signedIn } from "@/lib/api"
-import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 import { usePanel } from "#web/router"
-import { projectInstance, projectNode, projectsOf, sessionNode, useApp, type AppState } from "@/store"
+import { projectNode, projectsOf, sessionNode, useApp, type AppState } from "@/store"
 import { browserClient, type Viewer } from "./client"
 import { selectedProject } from "./model"
 
@@ -42,8 +42,8 @@ export function holdDiscovery(node: NodeId, project: string): () => void {
   }
 }
 
-export function browserFor(project: string, node: NodeId, instance?: string) {
-  return browserClient(project, signedIn(fetch, localStorage), location, node, instance)
+export function browserFor(project: string, node: NodeId) {
+  return browserClient(project, signedIn(fetch, localStorage), location, node)
 }
 
 export interface SessionBrowserProject {
@@ -94,7 +94,6 @@ export function useBrowserDiscovery() {
   const news = useApp(
     useShallow((state) => projects.map(({ node, project }) => state.browserNews[browserProjectKey(node, project)] ?? null))
   )
-  const instances = useApp(useShallow((state) => projects.map(({ node, project }) => projectInstance(state, node, project))))
   const report = useApp((state) => state.reportBrowserPages)
   const asked = useRef(new Set<string>())
   const reported = useRef(new Map<string, BrowserNews>())
@@ -113,11 +112,10 @@ export function useBrowserDiscovery() {
         report(node, project, told.tabs)
         return
       }
-      const instance = instances[index]
-      if (watching.open > 0 || asked.current.has(key) || (node !== SELF_NODE && instance === undefined)) return
+      if (watching.open > 0 || asked.current.has(key)) return
       asked.current.add(key)
       const generation = watching.generation
-      browserFor(project, node, instance)
+      browserFor(project, node)
         .status()
         .then((status) => {
           if (!disposed && watching.open === 0 && watching.generation === generation) report(node, project, status.tabs)
@@ -127,7 +125,7 @@ export function useBrowserDiscovery() {
     return () => {
       disposed = true
     }
-  }, [online, projects, news, instances, report])
+  }, [online, projects, news, report])
 }
 
 /** Runs {@link useBrowserDiscovery} on its own, so the browser news it
@@ -140,7 +138,7 @@ export function BrowserDiscovery() {
 /** Closes `page` in `project`'s browser over a viewer of its own, which
  * attaches to no page, and lets the viewer go once the page is gone.
  * Polling the project waits meanwhile, so it cannot reopen the tab. */
-export function closeBrowserPage(project: string, node: NodeId, page: string, instance?: string) {
+export function closeBrowserPage(project: string, node: NodeId, page: string) {
   const release = holdDiscovery(node, project)
   let viewer: Viewer | null = null
   let done = false
@@ -152,7 +150,7 @@ export function closeBrowserPage(project: string, node: NodeId, page: string, in
     release()
   }
   const timer = setTimeout(finish, CLOSE_TIMEOUT_MS)
-  browserFor(project, node, instance)
+  browserFor(project, node)
     .connect("screencast", {
       message: (message) => {
         if (message.type === "hello") viewer?.send({ type: "closeTab", id: page })

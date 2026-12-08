@@ -19,7 +19,8 @@ import {
   type CredentialsSource,
 } from "@/credentials/fleet"
 import { Refused } from "@/lib/api"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 
 const HUB = "home"
@@ -31,7 +32,7 @@ const NOT_FOUND = 404
 const FORBIDDEN = 403
 const MACHINES = 10
 
-const id = (letter: string) => nodeIdSchema.parse(letter.repeat(43))
+const id = (letter: string) => testNodeId(letter)
 const GPU = id("g")
 const OLD = id("o")
 

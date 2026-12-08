@@ -3,8 +3,9 @@ import type { ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "#web/components/ui/sidebar"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import { IN_TERMINAL, SessionHolder, shellsLabel, subagentsLabel } from "#web/status/session-status"
+import { SELF_NODE, shortNodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
+import { IN_TERMINAL, SessionHolder, shellsLabel, subagentsLabel, terminalOn } from "#web/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
@@ -12,8 +13,8 @@ import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 const ID = "s1"
 const STATUS_LINE = 'data-testid="session-status"'
 const NOT_LISTED = 3
-const NODE = nodeIdSchema.parse("r".repeat(43))
-const NODE_SHORT = "rrrrrrrr…"
+const NODE = testNodeId("node")
+const NODE_SHORT = shortNodeId(NODE)
 const NODE_NAME = 'data-testid="status-node"'
 const LOCAL_NODE: LinkedNode = {
   id: NODE,
@@ -89,17 +90,24 @@ const heldOnNode = (state: PaneState | null, kind: "tui" | "headless", offline =
     subagents: [],
     more: 0,
     holder: kind === "tui" ? ("terminal" as const) : ("server" as const),
-    held_by: { node: NODE, instance: "i1", kind, pid: 1 },
+    held_by: { node: NODE, instance: "i1", kind, pid: 1, tenure: 1 },
     offline,
   },
 })
 
-test("a session a linked node holds names that node until the hub lists its label", () => {
-  const markup = render(store(heldOnNode("working", "tui")), <SessionHolder id={ID} node={SELF_NODE} />)
+test.each([false, true])("a session a terminal on a linked node holds reads as that terminal, naming the node until the hub lists its label (quiet %p)", (quiet) => {
+  const markup = render(store(heldOnNode("working", "tui")), <SessionHolder id={ID} node={SELF_NODE} quiet={quiet} />)
 
-  expect(markup).toContain(IN_TERMINAL)
   expect(markup).toContain(NODE_NAME)
+  expect(markup).toContain(terminalOn(NODE_SHORT))
+  expect(markup).not.toContain(IN_TERMINAL)
+})
+
+test("a session a linked node's own process holds names only that node", () => {
+  const markup = render(store(heldOnNode("working", "headless")), <SessionHolder id={ID} node={SELF_NODE} />)
+
   expect(markup).toContain(NODE_SHORT)
+  expect(markup).not.toContain(terminalOn(NODE_SHORT))
 })
 
 test("a terminal of the server's own machine marks the terminal and names no machine", () => {

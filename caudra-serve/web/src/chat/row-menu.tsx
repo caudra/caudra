@@ -1,12 +1,12 @@
-import { ArrowDownToLineIcon, CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, HighlighterIcon, PanelRightOpenIcon, PencilIcon, Redo2Icon, RotateCcwIcon, SquareIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
+import { ArrowDownToLineIcon, CopyIcon, ExternalLinkIcon, FolderOpenIcon, GitForkIcon, HighlighterIcon, MessageSquareQuoteIcon, PanelRightOpenIcon, PencilIcon, Redo2Icon, RotateCcwIcon, SquareIcon, TextQuoteIcon, Undo2Icon } from "lucide-react"
 import { useContext, useState, type ComponentProps } from "react"
 import { toast } from "sonner"
 
 import { CenterContext } from "#web/center/context"
 import { useDelegated } from "#web/chat/children/source"
-import { cite } from "#web/chat/cite"
+import { cite, quoteElsewhere } from "#web/chat/cite"
 import { CITE_KEYS } from "#web/chat/cite-source"
-import { CITE_LABEL, CITE_PROMPT, CITE_REPLY } from "@/chat/cite-words"
+import { CITE_LABEL, CITE_PROMPT, CITE_REPLY, QUOTE_ELSEWHERE } from "@/chat/cite-words"
 import { PlaceLink } from "#web/chat/file-link"
 import { RowDetails } from "#web/chat/row-details"
 import { REVIEW_PASSAGES } from "@/chat/review"
@@ -23,6 +23,7 @@ import { callFile, copyValue, shownCommand, toolOutputText } from "@/chat/tools/
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
 import type { ToolItem } from "@/chat/types"
+import type { Context } from "@/composer/draft"
 import { canFork as forkable, COPY_LABELS, forkPoint, idle, NESTED_NOTE, OPEN_FULL_OUTPUT, OPEN_SUBAGENT, PROMPT_ACTION_LABELS, promptLabel, rowActions, rowAnchor, rowTime, type RowItem } from "@/chat/row-actions"
 import type { RowAction } from "#web/components/surfaces/list-card"
 import { DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut } from "#web/components/ui/dropdown-menu"
@@ -108,15 +109,17 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
   const actions = rowActions(item, { features, ready, canFork, last, nested, pending, side })
   const anchor = rowAnchor(item)
   const forkAt = forkPoint(anchor, features)
+  const quoted: Context = { label: prompt ? CITE_PROMPT : CITE_REPLY, text: item.type === "message" ? item.text : "", source: { kind: "selection" } }
   return <>
     {item.type === "tool" && <ShellItems item={item} dialog={dialog} />}
     <CopyItems item={item} />
     <DropdownMenuItem onSelect={() => dialog("review")}><HighlighterIcon />{ACTION_LABELS.review}</DropdownMenuItem>
-    {actions.includes("cite") && item.type === "message" && (
-      <DropdownMenuItem onSelect={() => cite(addContext, sessionId, { label: prompt ? CITE_PROMPT : CITE_REPLY, text: item.text, source: { kind: "selection" } })}>
+    {actions.includes("cite") && item.type === "message" && <>
+      <DropdownMenuItem onSelect={() => cite(addContext, sessionId, quoted)}>
         <TextQuoteIcon />{ACTION_LABELS.cite}<DropdownMenuShortcut>{CITE_KEYS}</DropdownMenuShortcut>
       </DropdownMenuItem>
-    )}
+      <DropdownMenuItem onSelect={() => quoteElsewhere(sessionId, quoted)}><MessageSquareQuoteIcon />{QUOTE_ELSEWHERE}</DropdownMenuItem>
+    </>}
     {!nested && item.type === "tool" && <ToolLinks item={item} />}
     {actions.some((action) => action !== "cite") && <DropdownMenuSeparator />}
     {actions.includes("edit") && <DropdownMenuItem onSelect={() => dialog("edit")}><PencilIcon />{ACTION_LABELS.edit}</DropdownMenuItem>}

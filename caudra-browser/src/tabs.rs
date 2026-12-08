@@ -2714,17 +2714,7 @@ impl Browser {
             .with_tab(id, |tab| tab.file_chooser.take())
             .flatten()
             .ok_or_else(|| BrowserError::Refused("no file chooser is open".to_owned()))?;
-        let directory = self.files.uploads.join(now_millis().to_string());
-        fs::create_dir_all(&directory).map_err(|error| BrowserError::Refused(error.to_string()))?;
-        let mut paths = Vec::with_capacity(files.len());
-        for file in files {
-            let bytes = STANDARD
-                .decode(&file.data)
-                .map_err(|error| BrowserError::Refused(error.to_string()))?;
-            let path = directory.join(upload_name(&file.name));
-            fs::write(&path, bytes).map_err(|error| BrowserError::Refused(error.to_string()))?;
-            paths.push(path);
-        }
+        let paths = self.staged(files)?;
         let session = self.session_of(id)?;
         let chosen = self
             .cdp
@@ -2736,6 +2726,23 @@ impl Browser {
             .await;
         self.publish_tabs();
         chosen.map(|_| ()).map_err(BrowserError::from)
+    }
+
+    /// Writes `files` into a directory of their own under the uploads directory, where Chromium
+    /// reads them from.
+    pub(crate) fn staged(&self, files: &[UploadFile]) -> Result<Vec<PathBuf>, BrowserError> {
+        let directory = self.files.uploads.join(now_millis().to_string());
+        fs::create_dir_all(&directory).map_err(|error| BrowserError::Refused(error.to_string()))?;
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            let bytes = STANDARD
+                .decode(&file.data)
+                .map_err(|error| BrowserError::Refused(error.to_string()))?;
+            let path = directory.join(upload_name(&file.name));
+            fs::write(&path, bytes).map_err(|error| BrowserError::Refused(error.to_string()))?;
+            paths.push(path);
+        }
+        Ok(paths)
     }
 
     /// Chooses option `index` of the `<select>` a [`Picker`] showed.

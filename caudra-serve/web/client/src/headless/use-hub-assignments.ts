@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react"
 
 import { Refused } from "@/lib/api"
-import type { AssignmentChange, AssignmentsReply, HubResource, NodeHolding, NodeOutcome } from "@/hub-credentials/api"
+import { SELF_NODE, shortNodeId } from "@/lib/node"
+import { libraryResourceId, type AssignmentChange, type AssignmentsReply, type HubResource, type NodeHolding, type NodeOutcome } from "@/hub-credentials/api"
+import { OUTCOME_LABELS, outcomeReason } from "@/hub-credentials/text"
 import { listedNodes, useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -39,11 +41,15 @@ export interface HubSide {
   changeable: boolean
   /** Why the user may not change it, when they may not. */
   fixed?: string
-  /** Sets whether this hub uses it, against what the page read. */
-  set: (on: boolean) => Promise<HubSet>
+  /** Sets whether this hub uses it, against what the page read. Without it, the hub holds the resource as one more
+   * holder, `self`, which the same assignment change gives or takes, and `on` follows what the assignments read. */
+  set?: (on: boolean) => Promise<HubSet>
   /** Reads again whether this hub uses it, once `set` found it changed. */
-  reread: () => Promise<unknown>
+  reread?: () => Promise<unknown>
 }
+
+/** A library entry a change gave to holders that keep their own of its kind and name. */
+export type SameName = NonNullable<AssignmentsReply["same_name_on_node"]>[number]
 
 /** How setting this hub's own use ended: done, refused as changed since it was read, or refused with why. */
 export type HubSet = { outcome: "done" } | { outcome: "stale" } | { outcome: "refused"; reason: string }
@@ -60,13 +66,13 @@ export interface Plan {
   remove: NodeRow[]
 }
 
-const SHORT_ID = 8
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 function heldBy(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "credential") return holding.credentials.find((held) => held.provider === resource.provider && held.credential === resource.credential && (held.keyless ?? false) === (resource.keyless ?? false))
   if (resource.kind === "mcp") return holding.mcp?.find((held) => held.name === resource.name)
   if (resource.kind === "variable") return holding.variables?.includes(resource.id) ? { keyless: false } : undefined
+  if (resource.kind !== "endpoint") return holding.library?.includes(resource.id) ? { keyless: false } : undefined
   return holding.endpoints.find((held) => held.class === resource.class && held.name === resource.name)
 }
 
@@ -74,6 +80,7 @@ function refusalOf(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "credential") return holding.refused?.find((refusal) => refusal.slug === resource.provider)?.code
   if (resource.kind === "mcp") return holding.refused_mcp?.find((refusal) => refusal.name === resource.name)?.code
   if (resource.kind === "variable") return holding.refused_variables?.find((refusal) => refusal.id === resource.id)?.code
+  if (resource.kind !== "endpoint") return undefined
   return holding.refused_endpoints?.find((refusal) => refusal.class === resource.class && refusal.name === resource.name)?.code
 }
 
@@ -117,6 +124,15 @@ export function changesOf(resource: HubResource, plan: Plan): AssignmentChange[]
   const switched = new Map<string, string[]>()
   for (const { id, held } of plan.add) for (const sibling of held ?? []) switched.set(sibling.id, [...(switched.get(sibling.id) ?? []), id])
   return [own, ...[...switched].map(([id, nodes]): AssignmentChange => ({ resource: { kind: "variable", id }, add: [], remove: nodes.map((node) => ({ node })) }))]
+}
+
+/** `changes` with the hub itself, as the holder `self`, given the resource of the first change or taken off it as `on`
+ * says, or as they are when `on` is null. Only a library entry has the hub as a holder. */
+export function withSelf(changes: AssignmentChange[], on: boolean | null): AssignmentChange[] {
+  const [own, ...rest] = changes
+  if (on === null || own === undefined) return changes
+  const self = { node: SELF_NODE }
+  return [on ? { ...own, add: [...own.add, self] } : { ...own, remove: [...own.remove, self] }, ...rest]
 }
 
 /** Whether `result` answers for `resource` rather than for a sibling a switch took off. */
@@ -171,11 +187,13 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const [hubEdit, setHubEdit] = useState<boolean | null>(null)
   const [hubResult, setHubResult] = useState<HubOutcome | null>(null)
   const [hubSubmitted, setHubSubmitted] = useState<boolean | null>(null)
+  const [sameNames, setSameNames] = useState<SameName[]>([])
 
   useEffect(() => {
     if (!open) return
     const cancel = new AbortController()
     setReply(null)
+    setSameNames([])
     setFailure(null)
     setEdits(new Map())
     setQuery("")
@@ -198,13 +216,17 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const rows = reply === null ? [] : rowsOf(reply, resource, online, siblings)
   const plan = planOf(rows, edits)
   const chosen = (row: NodeRow) => edits.get(row.id) ?? row.holds
-  const label = (node: string) => reply?.nodes.find((holding) => holding.node === node)?.label ?? node.slice(0, SHORT_ID)
+  const label = (node: string) => reply?.nodes.find((holding) => holding.node === node)?.label ?? shortNodeId(node)
 
   const choose = (row: NodeRow, on: boolean) => setEdits(edited(edits, row, on))
-  const hubChosen = hub !== undefined && (hubEdit ?? hub.on)
+  /** Whether the hub's own row rides in the assignment change, as the holder `self`. */
+  const inline = hub !== undefined && hub.set === undefined
+  const selfHolds = (read: AssignmentsReply | null) => read?.hub_library?.includes(libraryResourceId(resource) ?? "")
+  const hubOn = hub !== undefined && (inline ? (selfHolds(reply) ?? hub.on) : hub.on)
+  const hubChosen = hub !== undefined && (hubEdit ?? hubOn)
   /** What saving sets this hub's own use to, or null when it changes nothing there. */
-  const hubChange = hub !== undefined && hubEdit !== null && hubEdit !== hub.on ? hubEdit : null
-  const chooseHub = (on: boolean) => setHubEdit(hub === undefined || on === hub.on ? null : on)
+  const hubChange = hub !== undefined && hubEdit !== null && hubEdit !== hubOn ? hubEdit : null
+  const chooseHub = (on: boolean) => setHubEdit(hub === undefined || on === hubOn ? null : on)
 
   /** Chooses every changeable row matching the search, and this hub's, or none of them once all are chosen. */
   const chooseMatching = (lendable: boolean) => {
@@ -218,11 +240,11 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   /** Sets this hub's own use to `on`, answering what it did, or null once it changed since it was read, after reading
    * it again and going back to review with `delta` still to save. */
   const submitHub = async (on: boolean, delta: ReadonlyMap<string, boolean>): Promise<HubOutcome | null> => {
-    if (hub === undefined) return null
+    if (hub?.set === undefined) return null
     const set = await hub.set(on)
     if (set.outcome === "done") return { on }
     if (set.outcome === "refused") return { on, refused: set.reason }
-    await hub.reread()
+    await hub.reread?.()
     setHubMoved(true)
     setMoved([])
     setHubEdit(on)
@@ -235,12 +257,13 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
     if (reply === null) return
     const planned = planOf(rows, wanted)
     const delta = editsOf(planned)
-    const changes = changesOf(resource, planned)
+    const inlineHub = inline ? wantedHub : null
+    const changes = withSelf(changesOf(resource, planned), inlineHub)
     setSaving(true)
     setSaveFailure(null)
     setHubMoved(false)
     try {
-      if (wantedHub !== null) {
+      if (wantedHub !== null && !inline) {
         const hubDone = await submitHub(wantedHub, delta)
         if (hubDone === null) return
         setHubResult(hubDone)
@@ -248,7 +271,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
         setHubSubmitted(wantedHub)
         if (hubDone.refused === undefined) onChanged?.()
       }
-      if (planned.add.length + planned.remove.length === 0) {
+      if (planned.add.length + planned.remove.length === 0 && inlineHub === null) {
         setEdits(new Map())
         setMoved(null)
         setStep("results")
@@ -256,7 +279,14 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
       }
       const answer = await client.changeAssignments(reply.revision, changes)
       setReply(answer)
-      const answered = answer.results ?? []
+      const answered = (answer.results ?? []).filter((result) => result.node !== SELF_NODE)
+      const selfResult = answer.results?.find((result) => result.node === SELF_NODE)
+      if (inlineHub !== null) {
+        setHubResult({ on: inlineHub, ...(selfResult?.outcome === "refused" ? { refused: outcomeReason(selfResult) ?? OUTCOME_LABELS.refused } : {}) })
+        setHubEdit(null)
+        setHubSubmitted(inlineHub)
+      }
+      setSameNames(answer.same_name_on_node ?? [])
       setResults((earlier) => mergedOutcomes(earlier, answered.filter((result) => answersFor(result, resource))))
       setSwitched((earlier) => mergedOutcomes(earlier, answered.filter((result) => !answersFor(result, resource))))
       setSubmitted((earlier) => new Map([...earlier, ...delta]))
@@ -269,6 +299,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
         try {
           const fresh = await client.assignments()
           setMoved(movedBetween(reply, fresh, resource))
+          if (inline) setHubMoved(selfHolds(reply) !== selfHolds(fresh))
           setReply(fresh)
           setEdits(delta)
           setStep("review")
@@ -294,6 +325,6 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
 
   return {
     reply, failure, rows, plan, changes, chosen, label, choose, chooseMatching, query, setQuery, step, setStep, save: () => submit(edits, hubChange), retryFailed, results, switched,
-    failed, hubFailed, saving, saveFailure, moved, hubMoved, hubChosen, hubChange, chooseHub, hubResult,
+    failed, hubFailed, saving, saveFailure, moved, hubMoved, hubChosen, hubChange, chooseHub, hubResult, sameNames,
   }
 }

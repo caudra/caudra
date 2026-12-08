@@ -30,8 +30,9 @@ pub use groups::{
 pub(crate) use groups::{COMMISSION_GROUP_SCHEMA, SCHEMA as GROUP_SCHEMA};
 pub use requests::{
     Attempt, Freeze, INVALID_REQUEST_KEY, MAX_MAIL_REQUESTS, MAX_PRINCIPAL_REQUESTS,
-    MAX_REQUEST_KEY_BYTES, MailRequests, REQUEST_RETENTION_MS, RequestEnvelope, RequestError,
-    RequestKey, RequestNamespace, Reserved, STALE_ATTEMPT_MS, check_request_key, process_run,
+    MAX_REQUEST_KEY_BYTES, MailRequests, PRINCIPAL_NODE_SEPARATOR, REQUEST_RETENTION_MS,
+    RequestEnvelope, RequestError, RequestKey, RequestNamespace, Reserved, SCRIPT_PRINCIPAL,
+    SESSION_PRINCIPAL, STALE_ATTEMPT_MS, check_request_key, process_run,
 };
 
 use crate::StateDir;

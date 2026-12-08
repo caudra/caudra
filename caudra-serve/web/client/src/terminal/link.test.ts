@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_REMOVED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { type ModeSetting, SLOW_ABOVE_MS, SLOW_FOR_MS } from "@/terminal/adapt"
 import { HIGH_WATERMARK, LOW_WATERMARK, type Mode, REPLAY_ALL } from "@/terminal/flow"
 import { FIRST_INPUT, inputFrames, MAX_INPUT_BODY, MAX_INPUT_BYTES, MAX_PENDING_INPUT, PENDING_INPUT_TTL_MS } from "@/terminal/inputs"
@@ -582,6 +582,9 @@ test.each([
   ["a cursor in quotes", '{"cursor":"7","truncated":false}'],
   ["no truncated", '{"cursor":7}'],
   ["truncated in words", '{"cursor":7,"truncated":"yes"}'],
+  ["a negative unanswered count", '{"cursor":7,"truncated":false,"unanswered":-1}'],
+  ["an unanswered count in quotes", '{"cursor":7,"truncated":false,"unanswered":"7"}'],
+  ["more unanswered bytes than the replay", `{"cursor":7,"truncated":false,"unanswered":${EARLIER.length + 1}}`],
   ["an array", "[7,false]"],
   ["null", "null"],
   ["nothing in it", "{}"],
@@ -650,7 +653,7 @@ test.each([
 
 test("a terminal's socket is addressed through its node", () => {
   const location = { protocol: "https:", host: "hub.test" }
-  const linked = nodeIdSchema.parse("n".repeat(43))
+  const linked = testNodeId("linked")
 
   expect(terminalSocketUrl(location, TERMINAL)).toBe(`wss://hub.test/api/n/self/terminals/${TERMINAL}/connect`)
   expect(terminalSocketUrl(location, TERMINAL, linked)).toBe(`wss://hub.test/api/n/${linked}/terminals/${TERMINAL}/connect`)
@@ -757,7 +760,31 @@ test("only the first replay of a link ends with a live mark", async () => {
   expect(handed).toEqual([EARLIER, { kind: "live" }, LIVE, MORE])
 })
 
-test("a sync link's first frame is where live output starts", async () => {
+test("the replay's unanswered bytes follow an answering mark, and the replay ends with the live mark", async () => {
+  const { screen, handed } = markingScreen()
+  const { opened, settled } = rig(undefined, false, screen)
+  await settled()
+  opened[0]!.events.frame(output(EARLIER))
+  opened[0]!.events.frame(output(STALE))
+
+  opened[0]!.events.frame(notice({ cursor: EARLIER.length + STALE.length, truncated: true, unanswered: STALE.length + 1 }))
+  opened[0]!.events.frame(output(LIVE))
+
+  expect(handed).toEqual([RESET, EARLIER.slice(0, -1), { kind: "answering" }, EARLIER.slice(-1), STALE, { kind: "live" }, LIVE])
+})
+
+test("a control frame without an unanswered count answers nothing of the replay", async () => {
+  const { screen, handed } = markingScreen()
+  const { opened, settled } = rig(undefined, false, screen)
+  await settled()
+  opened[0]!.events.frame(output(EARLIER))
+
+  opened[0]!.events.frame(control(EARLIER.length, false))
+
+  expect(handed).toEqual([EARLIER, { kind: "live" }])
+})
+
+test("a sync link's first frame answers its queries, and is where live output starts", async () => {
   const { screen, handed } = markingScreen()
   const { opened, settled } = rig(undefined, false, screen, false, "sync")
   await settled()
@@ -765,7 +792,7 @@ test("a sync link's first frame is where live output starts", async () => {
   opened[0]!.events.frame(screenFrame(SCREEN))
   opened[0]!.events.frame(screenFrame(SCREEN, FRAME_NUMBER + 1))
 
-  expect(handed).toEqual([SCREEN, { kind: "live" }, SCREEN])
+  expect(handed).toEqual([{ kind: "answering" }, SCREEN, { kind: "live" }, SCREEN])
 })
 
 test("a file a program asked to open, and one refused, reach the screen as the server told them", async () => {
@@ -945,7 +972,7 @@ test("an echo ack on a sync socket reaches the screen as a mark after the frame 
   opened[0]!.events.frame(screenFrame(TYPED))
   opened[0]!.events.frame(notice({ echoAck: FIRST_INPUT }))
 
-  expect(handed).toEqual([TYPED, { kind: "live" }, { kind: "echoed", seq: FIRST_INPUT }])
+  expect(handed).toEqual([{ kind: "answering" }, TYPED, { kind: "live" }, { kind: "echoed", seq: FIRST_INPUT }])
 })
 
 test("a switch to sync closes the socket and connects one that asks for sync from what the screen shows", async () => {

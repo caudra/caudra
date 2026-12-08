@@ -11,11 +11,11 @@ type Commit = GitGraph["commits"][number]
 
 export function composeSession(tree: Worktree | null, active: string | null, sessions: Record<string, ChatSession>, known: Record<string, ListedSession>): ListedSession | null {
   if (!tree) return null
-  const matches = (session: { cwd: string | null; node?: NodeId; instance?: string }) => session.cwd === tree.root && nodeOf(session) === nodeOf(tree) && session.instance === tree.instance
+  const matches = (session: { cwd: string | null; node?: NodeId }) => session.cwd === tree.root && nodeOf(session) === nodeOf(tree)
   const open = Object.values(sessions).filter(session => matches(session) && session.readiness === "ready")
   const chosen = open.find(session => session.id === active) ?? open[0]
-  if (chosen) return { id: chosen.id, cwd: tree.root, title: chosen.title, name: chosen.title ?? chosen.id, node: chosen.node, instance: chosen.instance }
-  const listed = tree.sessions.map(session => ({ id: session.id, cwd: session.cwd, title: session.title, name: session.title, updatedAt: new Date(session.updated_at * 1000).toISOString(), node: tree.node, instance: tree.instance }))
+  if (chosen) return { id: chosen.id, cwd: tree.root, title: chosen.title, name: chosen.title ?? chosen.id, node: chosen.node }
+  const listed = tree.sessions.map(session => ({ id: session.id, cwd: session.cwd, title: session.title, name: session.title, updatedAt: new Date(session.updated_at * 1000).toISOString(), node: tree.node }))
   return [...listed, ...Object.values(known).filter(matches)].sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))[0] ?? null
 }
 

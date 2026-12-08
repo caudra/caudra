@@ -23,7 +23,7 @@ export type RemoteContentState = {
 }
 
 function targetKey(target: RemoteTarget | null): string {
-  return target ? `${target.worktree.base}\n${target.worktree.instance ?? ""}\n${target.path}` : ""
+  return target ? `${target.worktree.base}\n${target.path}` : ""
 }
 
 /** Whether the file `target` names may load remote content, and the person's choices about it.

@@ -6,6 +6,7 @@ import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION } from "@/acp/wire"
 import { modelGroups } from "@/composer/catalog"
 import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pendingMode, pendingModeText, SEARCH_MODELS, SETTINGS_NOTE, SWITCH_NOW, SWITCHED_TEXT, type SelectOption } from "@/controls/model"
 import { useControl } from "@/headless/use-control"
+import { sessionOn } from "@/nodes/routing"
 import { modelsOf, sessionFeatures, sessionNode, sessionWritable, StoreContext, useApp, type AppState } from "@/store"
 import { OptionRow, SaidLine, SheetButton, SheetFooter, SheetFrame, SheetTitle } from "~/asks/controls"
 
@@ -45,8 +46,7 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
   const store = useContext(StoreContext)!
   const model = option.id === MODEL_OPTION
   const node = useApp((state) => sessionNode(state, sessionId))
-  const instance = useApp((state) => state.sessions[sessionId]?.instance)
-  const catalog = useApp((state) => (model ? modelsOf(state, node, instance) : null))
+  const catalog = useApp((state) => (model ? modelsOf(state, sessionOn(node, sessionId)) : null))
   const live = useApp((state) => switchable(state, sessionId, option.id))
   const inForce = useApp((state) => state.sessions[sessionId]?.inForce ?? null)
   const waiting = option.id === MODE_OPTION ? pendingMode([option], inForce) : null
@@ -57,8 +57,8 @@ export function OptionSheet({ sessionId, option, ready, onClose }: { sessionId: 
   const disabled = !ready || pending
 
   useEffect(() => {
-    if (model) void store.getState().refreshModels(node, instance)
-  }, [model, store, node, instance])
+    if (model) void store.getState().refreshModels(sessionOn(node, sessionId))
+  }, [model, store, node, sessionId])
 
   const groups: ChoiceGroup[] = catalog
     ? modelGroups(catalog, search).map((group) => ({

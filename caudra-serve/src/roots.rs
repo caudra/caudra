@@ -42,9 +42,7 @@ impl Roots {
     pub fn paths(&self) -> Cow<'_, [PathBuf]> {
         match &self.0 {
             RootSource::Fixed(roots) => Cow::Borrowed(roots),
-            RootSource::Live(policy) => {
-                Cow::Owned(policy.in_effect().policy.roots.paths().into_owned())
-            }
+            RootSource::Live(policy) => Cow::Owned(policy.in_effect().roots()),
         }
     }
 

@@ -6,7 +6,7 @@ import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { JumpLink } from "#web/projects/jump"
-import { projectInstance, StoreContext, useApp } from "@/store"
+import { StoreContext, useApp } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import { WorkbenchDialog } from "#web/workbench/dialogs"
 import { hostedWorkbench } from "#web/workbench/editors"
@@ -50,14 +50,13 @@ function useCloseNow(): (id: TabId, tab: CenterTab) => void {
   const closeTerminal = useApp((state) => state.closeTerminal)
   const drop = useApp((state) => state.dropCenterTab)
   const untitled = useApp((state) => state.untitled)
-  const store = useContext(StoreContext)!
   return (id, tab) => {
     switch (tab.kind) {
       case "terminal":
         void closeTerminal(tab.id, tab.node)
         return
       case "browser":
-        closeBrowserPage(tab.project, tab.node, tab.page, projectInstance(store.getState(), tab.node, tab.project))
+        closeBrowserPage(tab.project, tab.node, tab.page)
         break
       case "file":
       case "merge":

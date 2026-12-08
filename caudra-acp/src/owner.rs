@@ -3,11 +3,13 @@ use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use agent_client_protocol_schema::v1::Error as AcpError;
+use arc_swap::ArcSwap;
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::context::ContextStore;
 use caudra_agent::headless::{InteractiveHandle, Live, SessionRun, SessionShares, SharedSession};
+use caudra_agent::library::Library;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::native::{CopiedReads, TabReportChannels};
 use caudra_agent::permissions::PermissionManager;
@@ -42,15 +44,22 @@ use crate::{AcpRuntime, AcpRuntimeGuard};
 
 pub(crate) type OwnerFuture<T> = Pin<Box<dyn Future<Output = Result<T, AcpError>> + Send>>;
 
+/// The profiles a session resolves selections from, which a change to its library replaces
+/// for everyone holding them.
+pub type LiveProfiles = Arc<ArcSwap<PromptProfileCatalog>>;
+
 /// ACP's view of a session's tools and workspace, without its shutdown guard or lease.
 #[derive(Default)]
 pub struct SessionView {
     pub config: AgentConfig,
     pub registry: Arc<ToolRegistry>,
-    pub prompt_profiles: Arc<PromptProfileCatalog>,
+    pub prompt_profiles: LiveProfiles,
     /// Runs what only the host's own Lua runs for a controller across a link.
     pub host_lua: Option<Arc<dyn HostLua>>,
     pub custom_commands: Arc<[CustomCommand]>,
+    /// Where the session reads its skills, profiles and commands again when they change:
+    /// `None` keeps what it opened with.
+    pub library: Option<Library>,
 }
 
 impl From<&AcpRuntime> for SessionView {
@@ -58,9 +67,10 @@ impl From<&AcpRuntime> for SessionView {
         Self {
             config: runtime.config.clone(),
             registry: Arc::clone(&runtime.registry),
-            prompt_profiles: Arc::clone(&runtime.prompt_profiles),
+            prompt_profiles: Arc::new(ArcSwap::new(Arc::clone(&runtime.prompt_profiles))),
             host_lua: runtime.host_lua.clone(),
             custom_commands: Arc::clone(&runtime.custom_commands),
+            library: runtime.library.clone(),
         }
     }
 }

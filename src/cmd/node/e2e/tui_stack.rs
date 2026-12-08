@@ -1,5 +1,5 @@
-//! A linked TUI starts, links, and exits on a thread with a small stack, as
-//! a platform whose main thread has 1 MiB (Windows) runs it.
+//! A TUI starts, links to the server of its state, and exits on a thread with
+//! a small stack, as a platform whose main thread has 1 MiB (Windows) runs it.
 
 use std::env;
 use std::fs::{self, DirBuilder};
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::providers::PROVIDERS_FORMAT;
-use caudra_serve::{LinkStore, pair_hub};
 use caudra_storage::StateDir;
 use clap::Parser;
 use flume::Sender;
@@ -63,7 +62,7 @@ update_check = false
 changelog_on_update = false
 splash_animation = false
 [link]
-auto_local = false
+auto_local = true
 "#
         ),
     )
@@ -141,23 +140,11 @@ fn a_linked_tui_starts_and_exits_within_a_one_mebibyte_stack() {
         mkdir(&home.path().join(directory));
     }
     configure(&home.path().join("config"));
-    let hub_root = private_dir();
-    super::keep_server_log();
-    let mut hub = Hub::start(
-        &StateDir::from_path(hub_root.path().to_owned()),
-        super::ANY_PORT,
-    );
-    hub.http = super::loopback_http(None);
     let state = home.path().join("state").join(NAMESPACE);
     mkdir(&state);
-    let invitation = hub.json(Method::POST, super::INVITATIONS_PATH, None);
-    pair_hub(
-        &LinkStore::open(&state).unwrap(),
-        invitation["urls"][0].as_str().unwrap(),
-        Some(super::HUB_LABEL),
-        true,
-    )
-    .unwrap();
+    super::keep_server_log();
+    let mut hub = Hub::start(&StateDir::from_path(state), super::ANY_PORT);
+    hub.http = super::loopback_http(None);
 
     let mut command = CommandBuilder::new(env::current_exe().unwrap());
     command.args(["--exact", thread::current().name().unwrap(), "--nocapture"]);

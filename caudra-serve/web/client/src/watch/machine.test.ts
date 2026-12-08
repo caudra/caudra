@@ -4,7 +4,8 @@ import { OBSERVE_FEATURE, PRIVATE_KIND, type Span } from "@/acp/observe"
 import { itemsOf } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import type { CommissionView } from "@/inbox/api"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE, shortNodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode, NodeInstance } from "@/nodes/api"
 import type { NodeListing } from "@/store/nodes"
 import {
@@ -32,7 +33,7 @@ const OTHER_COMMISSION = "com_02"
 const SESSION = "worker-session"
 const HUB = "hub-box"
 const MACHINE = "build-box"
-const NODE_ID = nodeIdSchema.parse("n".repeat(43))
+const NODE_ID = testNodeId("node")
 const REPLY = "Looking at the failing test now."
 const PRIVATE_MESSAGE = "The session is private"
 const INSTANCE: NodeInstance = {
@@ -187,8 +188,8 @@ test.each([
   ["no attempt yet", commission({ live: undefined, watch: undefined }), LISTED, { machine: null, reason: NOT_CLAIMED }],
   ["an attempt the hub cannot place", commission({ watch: undefined }), LISTED, { machine: null, reason: UNREAD }],
   ["the hub itself", commission(), null, ON_THE_HUB],
-  ["a linked node", commission(ON_THE_NODE), LISTED, { machine: MACHINE, target: { node: NODE_ID, instance: INSTANCE.instance } }],
-  ["an unlisted node", commission(ON_THE_NODE), NOTHING_LISTED, { machine: NODE_ID.slice(0, 8), reason: notLinked(NODE_ID.slice(0, 8)) }],
+  ["a linked node", commission(ON_THE_NODE), LISTED, { machine: MACHINE, target: { node: NODE_ID, session: SESSION } }],
+  ["an unlisted node", commission(ON_THE_NODE), NOTHING_LISTED, { machine: shortNodeId(NODE_ID), reason: notLinked(shortNodeId(NODE_ID)) }],
   ["a revoked node", commission(ON_THE_NODE), LISTED_REVOKED, { machine: MACHINE, reason: notLinked(MACHINE) }],
   ["an offline node", commission(ON_THE_NODE), LISTED_OFFLINE, { machine: MACHINE, reason: offline(MACHINE) }],
 ] as const)("the view of a commission on %s opens where it runs, or says why not", (_, view, listing, place) => {

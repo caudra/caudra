@@ -23,9 +23,10 @@ import {
   type TokenStorage,
 } from "@/store"
 import { LINK_LOST_CLOSE } from "@/lib/link-end"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
-import { instanceKey } from "@/nodes/routing"
+import { sessionOn, targetKey, type SocketTarget } from "@/nodes/routing"
 import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessions/api"
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
@@ -43,7 +44,7 @@ import { MESSAGE_ID } from "@/test/ids"
 
 const HELD_PATH = heldPath()
 const TERMINALS_PATH = terminalsPath()
-const LINKED = nodeIdSchema.parse("L".repeat(43))
+const LINKED = testNodeId("linked")
 const INSTANCE = "i-linked"
 const SECOND_INSTANCE = "i-second"
 
@@ -821,18 +822,18 @@ test("listing the same sessions again keeps the list and its rows, and a new row
   expect(store.getState().listed![1]).toBe(first![0])
 })
 
-test("a linked process's list comes through its socket and places each session there", async () => {
+test("a linked node's list comes through its socket and places each session there", async () => {
   const own = new ScriptedAgent()
   const linked = new ScriptedAgent()
   linked.listed = [[{ sessionId: SESSION, cwd: DIR }]]
   const { store } = start(own, {
-    openSocket: async (_, node) => (node === LINKED ? linked : own).socket(),
+    openSocket: async (_, { node }) => (node === LINKED ? linked : own).socket(),
   })
   store.setState({ nodeListing: { kind: "listed", nodes: [LINKED_NODE] } })
 
-  const page = await store.getState().listSessions(undefined, undefined, { node: LINKED, instance: INSTANCE })
+  const page = await store.getState().listSessions(undefined, undefined, { node: LINKED })
 
-  expect(page.sessions).toEqual([{ id: SESSION, cwd: DIR, title: null, name: SESSION, firstPrompt: null, lastPrompt: null, node: LINKED, instance: INSTANCE }])
+  expect(page.sessions).toEqual([{ id: SESSION, cwd: DIR, title: null, name: SESSION, firstPrompt: null, lastPrompt: null, node: LINKED }])
   expect(own.requests("session/list")).toEqual([])
 })
 
@@ -876,16 +877,15 @@ test("signing out clears what failed while signed in", async () => {
   expect(store.getState()).toMatchObject({ connection: "signed-out", chatError: null, listError: null, devicesError: null })
 })
 
-test("two TUI instances keep separate sockets, questions, and reconnect loads", async () => {
+test("two sessions on one node keep separate sockets, questions, and reconnect loads", async () => {
   const own = new ScriptedAgent()
   const first = new ScriptedAgent()
   const second = new ScriptedAgent()
-  const opened: (string | undefined)[] = []
+  const opened: SocketTarget[] = []
   const { store, fireTimers, retries } = start(own, {
-    openSocket: async (_, node, instance) => {
-      expect(node).toBe(LINKED)
-      opened.push(instance)
-      return (instance === INSTANCE ? first : second).socket()
+    openSocket: async (_, target) => {
+      opened.push(target)
+      return (target.session === SESSION ? first : second).socket()
     },
     fetch: async (path) => String(path).includes("projects") ? Response.json([]) : Response.json({ ticket: "ticket", cwd: DIR }),
   })
@@ -896,11 +896,11 @@ test("two TUI instances keep separate sockets, questions, and reconnect loads", 
     ] }] },
     statuses: Object.fromEntries([[SESSION, INSTANCE], [SECOND_SESSION, SECOND_INSTANCE]].map(([session, instance]) => [session!, {
       session: session!, node: LINKED, state: "idle", subagents: [], more: 0, holder: "terminal",
-      held_by: { node: LINKED, instance: instance!, kind: "tui", pid: 1 },
+      held_by: { node: LINKED, instance: instance!, kind: "tui", pid: 1, tenure: 1 },
     }])),
   })
   store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })
-  store.getState().open({ id: SECOND_SESSION, cwd: DIR, title: null, node: LINKED })
+  store.getState().open({ id: SECOND_SESSION, cwd: DIR, title: null, node: LINKED }, { split: "right", beside: "main" })
   await until(() => [SESSION, SECOND_SESSION].every((id) => store.getState().sessions[id]?.readiness === "ready"))
   first.push(permission(SESSION))
   second.push(permission(SECOND_SESSION))
@@ -913,10 +913,10 @@ test("two TUI instances keep separate sockets, questions, and reconnect loads", 
   expect(second.answers).toEqual([])
   first.dropLatest(LINK_LOST_CLOSE)
   await until(() => retries.length === 1)
-  expect(store.getState().nodeChats[instanceKey(LINKED, SECOND_INSTANCE)]?.connection).toBe("open")
+  expect(store.getState().nodeChats[targetKey(sessionOn(LINKED, SECOND_SESSION))]?.connection).toBe("open")
   fireTimers()
   await until(() => first.loads().length === 2)
-  expect(opened).toEqual([INSTANCE, SECOND_INSTANCE, INSTANCE])
+  expect(opened).toEqual([SESSION, SECOND_SESSION, SESSION].map((session) => sessionOn(LINKED, session)))
   expect(first.loads().map(({ sessionId }) => sessionId)).toEqual([SESSION, SESSION])
   expect(second.loads().map(({ sessionId }) => sessionId)).toEqual([SECOND_SESSION])
   expect(store.getState().sessions[SECOND_SESSION]!.asks).toHaveLength(1)

@@ -2,7 +2,8 @@ import { expect, mock, test } from "bun:test"
 
 import type { ChatPlacement } from "@/center/model"
 import { textAttachment, type Draft } from "@/composer/draft"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
 import { createAppStore, OFFLINE, type AppState } from "@/store"
@@ -18,7 +19,7 @@ const OTHER_PROMPT = "Update the docs"
 const REFUSED = "The directory is outside the shared roots"
 const CATALOG = { defaultModel: MODEL, models: [] }
 const REMOTE: LinkedNode = {
-  id: nodeIdSchema.parse("r".repeat(43)), label: "Machine", kind: "remote", online: false,
+  id: testNodeId("r"), label: "Machine", kind: "remote", online: false,
   instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
   created_at: null, last_seen: null, revoked_at: null,
 }
@@ -35,7 +36,7 @@ function storeAnswering(outcome: Partial<AppState>) {
     setTimeout: () => () => undefined,
     page: { protocol: "https:", host: "caudra.test", assign: () => undefined },
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement) => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement) => {
     store.setState(outcome)
     return outcome.activeSessionId ?? null
   })
@@ -50,7 +51,7 @@ test("a session starts on the model chosen, sends the first prompt, and answers 
 
   expect(await startSession(store, { node: SELF_NODE, cwd: CWD }, { model: MODEL, placement: "route", text: ` ${PROMPT}\n` })).toBe(STARTED)
 
-  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, undefined, "route"]])
+  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, "route"]])
   expect(submitDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }, "queue"]])
 })
 

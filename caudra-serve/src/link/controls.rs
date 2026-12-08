@@ -15,14 +15,19 @@ use url::{Host, Url};
 use super::channels::open_native;
 use super::dial::{Dialer, Hub, HubEnd};
 use super::directory::{merge, read_directory};
-use super::headless::{NodeError, chosen, hub_lines, pair_pin};
+use super::headless::{NodeError, hub_lines, pair_pin};
 use super::policy::PolicySnapshot;
 use super::quic::LinkTransport;
-use super::registry::node_id;
 
 #[cfg(unix)]
 const LOCAL_ID: &str = "local";
+/// What names the link to the node of this state among the open ones. The
+/// hub statuses leave it out, since a TUI reaches its paired hubs through it.
+#[cfg(unix)]
+const NODE_ID: &str = "node";
 const LOCAL_LABEL: &str = "local server";
+#[cfg(unix)]
+const NODE_LABEL: &str = "caudra node";
 #[cfg(unix)]
 pub const NOT_ON_HUB: &str =
     "attaching needs a Caudra server running on this machine. From another machine, use the web UI";
@@ -134,6 +139,9 @@ pub struct ProcessLinkStatus {
     pub enabled: bool,
     pub paused: bool,
     pub hubs: Vec<LinkedHubStatus>,
+    /// The link to the `caudra node` of this state, which a TUI reaches its
+    /// paired hubs through. `None` for a process that never links to one.
+    pub node: Option<LinkedHubStatus>,
 }
 
 /// How each hub's link stands, and the link open to each now.
@@ -158,7 +166,19 @@ fn hub_id(hub: &Hub) -> String {
         Hub::Paired { id, .. } => id.clone(),
         #[cfg(unix)]
         Hub::Local(_) => LOCAL_ID.to_owned(),
+        #[cfg(unix)]
+        Hub::Node(_) => NODE_ID.to_owned(),
     }
+}
+
+#[cfg(unix)]
+fn is_node(status: &LinkedHubStatus) -> bool {
+    status.id == NODE_ID
+}
+
+#[cfg(not(unix))]
+fn is_node(_: &LinkedHubStatus) -> bool {
+    false
 }
 
 impl LinkActivity {
@@ -172,8 +192,23 @@ impl LinkActivity {
         self.note(hub, LinkPhase::Connected, Some(path), transport);
     }
 
+    /// Each hub's link but the node's.
     pub(super) fn hubs(&self) -> Vec<LinkedHubStatus> {
-        self.statuses.borrow().clone()
+        self.statuses
+            .borrow()
+            .iter()
+            .filter(|hub| !is_node(hub))
+            .cloned()
+            .collect()
+    }
+
+    /// The link to the node of this state, once the process dialed it.
+    pub(super) fn node(&self) -> Option<LinkedHubStatus> {
+        self.statuses
+            .borrow()
+            .iter()
+            .find(|hub| is_node(hub))
+            .cloned()
     }
 
     fn note(
@@ -183,12 +218,14 @@ impl LinkActivity {
         path: Option<LinkPath>,
         transport: Option<LinkTransport>,
     ) {
-        let id = hub_id(hub);
         let label = match hub {
             Hub::Paired { label, .. } => label.clone(),
             #[cfg(unix)]
             Hub::Local(_) => LOCAL_LABEL.to_owned(),
+            #[cfg(unix)]
+            Hub::Node(_) => NODE_LABEL.to_owned(),
         };
+        let id = hub_id(hub);
         self.statuses.send_if_modified(|hubs| {
             if let Some(status) = hubs.iter_mut().find(|hub| hub.id == id) {
                 if status.phase == phase && status.path == path && status.transport == transport {
@@ -286,8 +323,6 @@ pub struct LinkedControl {
     pub(super) dialer: Arc<Dialer>,
     pub(super) runtime: Handle,
     pub(super) tasks: Arc<Mutex<DialTasks>>,
-    pub(super) selected: Vec<String>,
-    pub(super) auto_local: bool,
     pub(super) state_dir: StateDir,
 }
 
@@ -305,8 +340,9 @@ impl LinkedControl {
     pub fn status(&self) -> ProcessLinkStatus {
         let policy = self.dialer.policy.snapshot();
         let mut hubs = self.dialer.activity.hubs();
+        let mut node = self.dialer.activity.node();
         if !policy.enabled {
-            for hub in &mut hubs {
+            for hub in hubs.iter_mut().chain(&mut node) {
                 hub.phase = LinkPhase::Disabled;
                 hub.path = None;
                 hub.transport = None;
@@ -316,6 +352,7 @@ impl LinkedControl {
             enabled: policy.enabled,
             paused: policy.paused,
             hubs,
+            node,
         }
     }
 
@@ -398,14 +435,17 @@ impl LinkedControl {
     /// The key this process's sessions are addressed under, which the server of this machine
     /// shares.
     pub fn node_key(&self) -> String {
-        node_id(self.dialer.store.identity().public())
+        self.dialer.store.identity().public().node_id().to_string()
     }
 
     pub fn list(&self) -> Result<String, NodeError> {
         hub_lines(&self.dialer.store)
     }
 
-    /// Pairs and starts any newly selected hub. Blocks; run off the UI executor.
+    /// Pairs this machine with the hub `invitation` names, and answers its
+    /// label. A TUI links to no paired hub, so nothing dials it here: the
+    /// `caudra node` of this state links to it once it starts again.
+    /// Blocks; run off the UI executor.
     pub fn pair(&self, invitation: &str) -> Result<String, NodeError> {
         let pin = pair_pin(
             &self.dialer.store,
@@ -413,13 +453,6 @@ impl LinkedControl {
             None,
             true,
         )?;
-        let hubs = chosen(
-            &self.dialer.store,
-            &self.selected,
-            self.auto_local,
-            &self.state_dir,
-        )?;
-        self.start(hubs);
         Ok(pin.label)
     }
 

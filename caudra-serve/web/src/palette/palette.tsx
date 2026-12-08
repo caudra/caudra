@@ -12,7 +12,8 @@ import { Input } from "#web/components/ui/input"
 import { docsApi, hitPlace, hitTitle, PALETTE_HITS, type DocsHit } from "@/docs/api"
 import { useDocsNavigation } from "#web/docs/navigation"
 import { SELF_NODE } from "@/lib/node"
-import { rankSessions, readVisits } from "#web/palette/ranking"
+import { rankSessions } from "#web/palette/ranking"
+import { readVisits } from "@/sessions/visits"
 import { checkouts } from "@/projects/api"
 import { usePick } from "#web/projects/project-tree"
 import {
@@ -61,7 +62,7 @@ export default function Palette({
   const worktree = useWorktree()
   const projects = useApp(useShallow(everyProject))
   const pick = usePick()
-  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
+  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node)
   const openInTab = useOpenInTab()
   const docs = useDocsNavigation()
   const [query, setQuery] = useState("")
@@ -215,7 +216,7 @@ export default function Palette({
                 .filter(({ project, label }) => project.worktrees !== null && label.toLowerCase().includes(query.trim().toLowerCase()))
                 .slice(0, GROUP_LIMIT)
                 .map(({ label, group }) => ({
-                  id: `project-${group.instance ?? ""}${group.sessions}`,
+                  id: `project-${group.sessions}`,
                   label,
                   detail: group.root,
                   run: () => pick(group),

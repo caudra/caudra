@@ -1,6 +1,9 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 mod access;
 mod acp_socket;
 mod addresses;
@@ -39,6 +42,7 @@ pub mod mail_tokens;
 mod manage;
 mod media;
 mod node;
+mod node_instance;
 mod notification_policy;
 mod pairing;
 #[cfg(not(feature = "web-ui"))]
@@ -76,6 +80,8 @@ use std::io;
 #[cfg(unix)]
 use std::mem::MaybeUninit;
 use std::net::{self, IpAddr, SocketAddr};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener as StdUnixListener;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use std::panic;
@@ -84,6 +90,8 @@ use std::pin::{Pin, pin};
 use std::process;
 #[cfg(unix)]
 use std::ptr;
+#[cfg(test)]
+use std::sync::Weak;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -91,6 +99,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
+#[cfg(test)]
+use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::{ConnectConfig, MessagingConfig, PushConfig};
@@ -98,6 +108,7 @@ use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
 use caudra_integrations::transport::Transport;
+use caudra_link::control::ProcessKind;
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::{StateDir, StorageError};
 pub use client::Client as ServeClient;
@@ -109,6 +120,8 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use mail_ingress::MailIngress;
+#[cfg(unix)]
+use rustix::process::geteuid;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -149,7 +162,7 @@ use link::{HostedSessions, LinkHub, VaultQuota, install_hub_side, node_deadlines
 use manage::credentials::PoolSource;
 use manage::credentials::{self, Credentials};
 use manage::mcp::McpSignIns;
-use manage::settings;
+use manage::{library, settings};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::{print_assets, web_ui_build};
@@ -162,8 +175,8 @@ use take_over::{Releaser, TakeOvers};
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, PairingState};
 pub use browser::{
-    BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles,
-    create_browser_profile, delete_browser_profile, import_browser_cookies, over_socket_reach,
+    BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles, browser_reach,
+    create_browser_profile, delete_browser_profile, import_browser_cookies,
     preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
     use_browser_profile,
 };
@@ -194,6 +207,9 @@ pub use link::{
     pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
     reset_key_preview, revoke_mail_token, revoke_node, services_in_force, share_collection,
 };
+pub use node_instance::NodeClaim;
+#[cfg(unix)]
+pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record};
 pub use pairing::settled_pairing;
 pub use projects::Projects;
 pub use push::MobileSession;
@@ -399,12 +415,12 @@ pub enum ServeError {
     #[error("{} is not a regular file, so it is not a serve record", .path.display())]
     RecordNotFile { path: PathBuf },
     #[error(
-        "the state directory {} belongs to user {uid}, so caudra serve keeps no secret or socket there; set XDG_STATE_HOME to a directory of your own",
+        "the state directory {} belongs to user {uid}, so Caudra keeps no secret or socket there; set XDG_STATE_HOME to a directory of your own",
         .path.display()
     )]
     StateDirNotYours { path: PathBuf, uid: u32 },
     #[error(
-        "other users may write to the state directory {} (mode {mode:o}), so caudra serve keeps no secret or socket there; run: chmod go-w {}",
+        "other users may write to the state directory {} (mode {mode:o}), so Caudra keeps no secret or socket there; run: chmod go-w {}",
         .path.display(),
         .path.display()
     )]
@@ -561,6 +577,8 @@ pub struct Server {
     links: Option<Arc<LinkHub>>,
     #[cfg(test)]
     triggers: Option<Arc<Triggers>>,
+    #[cfg(test)]
+    state: Weak<AppState>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -603,6 +621,10 @@ pub struct Access {
     /// user's.
     #[cfg(test)]
     pub(crate) config_path: Option<PathBuf>,
+    /// Where the library routes read and write, in place of the user's
+    /// directories.
+    #[cfg(test)]
+    pub(crate) library: Option<LibraryRoots>,
     /// How long a quota refresh waits on the nodes it asks, in place of
     /// the defaults.
     #[cfg(test)]
@@ -692,6 +714,7 @@ impl Server {
             node_deadlines(&access),
         ));
         let config_path = settings::config_path(&access);
+        let library = library::roots(&access, &state_dir);
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces
             .iter()
@@ -748,6 +771,7 @@ impl Server {
             web_ui: web_ui_build(),
             host: link::machine_name(),
             name: None,
+            node_id: links.as_ref().ok().map(|links| links.own_id().to_string()),
         };
         let hub_name = HubName::open(&state_dir.persistent_path().join(SERVE_DIRECTORY), info)?;
         let runtime = Builder::new_multi_thread()
@@ -818,10 +842,7 @@ impl Server {
             let serving = Serving {
                 web: Pool::new(web_listener(TcpListener::from_std(listener)?), limits),
                 #[cfg(unix)]
-                control: control
-                    .map(UnixListener::from_std)
-                    .transpose()?
-                    .map(|control| Pool::new(control, CONTROL_LIMITS)),
+                control: control.map(control_pool).transpose()?,
                 claim,
                 sockets: Arc::clone(&sockets),
                 stop: stop.clone(),
@@ -840,7 +861,7 @@ impl Server {
             cause.clone(),
             access.restarts.clone(),
         ));
-        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(NodeState {
+        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::new(NodeState {
             auth: Arc::clone(&auth),
             stop: stop.clone(),
             sockets: Arc::clone(&sockets),
@@ -850,6 +871,7 @@ impl Server {
             projects,
             take_overs,
             frame_prefix: SELF_FRAME_PREFIX.to_owned(),
+            kind: ProcessKind::Server,
             policy: None,
             diffs: Arc::default(),
             pages: Default::default(),
@@ -864,7 +886,9 @@ impl Server {
                 .as_ref()
                 .ok()
                 .map(|links| Arc::clone(links.hub_credentials())),
-        }));
+            tuis: None,
+            library,
+        })));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
@@ -907,7 +931,7 @@ impl Server {
         });
         #[cfg(test)]
         let triggers_held = triggers.clone();
-        let router = routes::router(AppState {
+        let state = Arc::new(AppState {
             host: Arc::clone(&acp),
             mail,
             auth: Arc::clone(&auth),
@@ -933,6 +957,9 @@ impl Server {
             apps,
             triggers,
         });
+        #[cfg(test)]
+        let state_held = Arc::downgrade(&state);
+        let router = routes::router(state);
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
@@ -981,7 +1008,15 @@ impl Server {
             links: links_held,
             #[cfg(test)]
             triggers: triggers_held,
+            #[cfg(test)]
+            state: state_held,
         })
+    }
+
+    /// What the routes serve from, while the server runs.
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> Arc<AppState> {
+        self.state.upgrade().expect("the server stopped")
     }
 
     /// The apps' scheduler, unless apps are off.
@@ -1451,6 +1486,32 @@ impl LocalAddr for UnixStream {
     }
 }
 
+/// A Unix socket listener that drops each connection from a process of
+/// another user before reading anything from it.
+#[cfg(unix)]
+struct OwnUser(UnixListener);
+
+#[cfg(unix)]
+impl Listener for OwnUser {
+    type Io = UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, addr) = Listener::accept(&mut self.0).await;
+            match stream.peer_cred() {
+                Ok(peer) if peer.uid() == geteuid().as_raw() => return (stream, addr),
+                Ok(peer) => tracing::warn!(uid = peer.uid(), "refused another user's connection"),
+                Err(error) => tracing::debug!(%error, "dropped a connection with no peer"),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Listener::local_addr(&self.0)
+    }
+}
+
 /// How a connection reached the server: at one of its own listeners, or
 /// through the `caudra connect` tunnel, whose clients may be anyone on the
 /// internet.
@@ -1640,7 +1701,7 @@ pub(crate) async fn wound_down(lifetime: &Lifetime, stop: &CancellationToken) {
 struct Serving {
     web: Pool<WebListener>,
     #[cfg(unix)]
-    control: Option<Pool<UnixListener>>,
+    control: Option<Pool<OwnUser>>,
     claim: Option<Instance>,
     sockets: Arc<Sockets>,
     stop: CancellationToken,
@@ -1693,6 +1754,16 @@ fn without_delay(stream: &mut TcpStream) {
     if let Err(error) = stream.set_nodelay(true) {
         tracing::debug!(%error, "a connection kept Nagle on");
     }
+}
+
+/// Serves this user's command line on `listener`, a socket a
+/// [`instance::PrivateSocket`] bound, once a runtime runs.
+#[cfg(unix)]
+fn control_pool(listener: StdUnixListener) -> io::Result<Pool<OwnUser>> {
+    Ok(Pool::new(
+        OwnUser(UnixListener::from_std(listener)?),
+        CONTROL_LIMITS,
+    ))
 }
 
 /// A listener and the connection slots its clients share.

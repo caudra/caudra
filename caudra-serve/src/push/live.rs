@@ -489,6 +489,7 @@ mod tests {
             instance: TERMINAL_INSTANCE.to_owned(),
             kind: ProcessKind::Tui,
             pid: TERMINAL_PID,
+            tenure: 0,
         };
         SessionStatus::held(session, held_by, Some(PaneState::Working), offline)
             .running(Vec::new(), 0, SHELLS, Vec::new(), None, None)

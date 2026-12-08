@@ -1,8 +1,7 @@
 import type { AnyMessage, Stream } from "@agentclientprotocol/sdk"
 
 import { ACP_PATH, ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
-import type { NodeId } from "@/lib/node"
-import { instancePath } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import { openSocket } from "@/transport/socket"
 
 /** The code a socket closes with when the server had a frame too large to
@@ -19,7 +18,7 @@ export interface AcpSocket {
   close: () => void
 }
 
-export type OpenSocket = (ticket: string, node: NodeId, instance?: string) => Promise<AcpSocket>
+export type OpenSocket = (ticket: string, target: SocketTarget) => Promise<AcpSocket>
 
 /** The server a page or app reaches: the page's own location on the web. */
 export interface ServerAddress {
@@ -27,9 +26,10 @@ export interface ServerAddress {
   readonly host: string
 }
 
-export function socketUrl(server: ServerAddress, node: NodeId, instance?: string): string {
+export function socketUrl(server: ServerAddress, { node, session }: SocketTarget): string {
   const scheme = server.protocol === "https:" ? "wss:" : "ws:"
-  return instancePath(`${scheme}//${server.host}${ACP_PATH}?node=${node}`, instance)
+  const query = new URLSearchParams(session === undefined ? { node } : { node, session })
+  return `${scheme}//${server.host}${ACP_PATH}?${query}`
 }
 
 /** Opens the socket with a one-time ticket, offered as a subprotocol. A

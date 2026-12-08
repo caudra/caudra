@@ -12,6 +12,7 @@ use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_link::Acting;
+use caudra_storage::id::{Node as NodeKind, canonical_id};
 use http::header::InvalidHeaderValue;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
@@ -200,6 +201,9 @@ pub(crate) struct ServerInfo {
     /// The name the hub goes by, chosen or its host name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The hub's own node id, while it has a link key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -273,8 +277,7 @@ pub(crate) struct AppState {
     pub triggers: Option<Arc<Triggers>>,
 }
 
-pub(crate) fn router(state: AppState) -> Router {
-    let state = Arc::new(state);
+pub(crate) fn router(state: Arc<AppState>) -> Router {
     let command_line = Router::new()
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
@@ -513,8 +516,30 @@ pub(crate) async fn post_to_node(
     path: &str,
     within: Duration,
 ) -> Response {
+    ask_node(nodes, caller, Method::POST, id, path, within).await
+}
+
+/// [`post_to_node`] for a `GET`.
+pub(crate) async fn get_from_node(
+    nodes: &Nodes,
+    caller: Caller,
+    id: &str,
+    path: &str,
+    within: Duration,
+) -> Response {
+    ask_node(nodes, caller, Method::GET, id, path, within).await
+}
+
+async fn ask_node(
+    nodes: &Nodes,
+    caller: Caller,
+    method: Method,
+    id: &str,
+    path: &str,
+    within: Duration,
+) -> Response {
     let mut request = Request::new(Body::empty());
-    *request.method_mut() = Method::POST;
+    *request.method_mut() = method;
     match format!("{NODES_PREFIX}{id}{path}").parse() {
         Ok(uri) => *request.uri_mut() = uri,
         Err(_) => return (StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response(),
@@ -757,10 +782,11 @@ pub(crate) async fn reach(
         tracing::debug!(service = ?selection.service, "{NO_CREDENTIAL_REFUSED}");
         return Err(Box::new(auth::unauthorized()));
     };
-    let refusal = match (nodes.lookup(id, selection).await, requester.credentialed()) {
+    let id = canonical_id::<NodeKind>(id);
+    let refusal = match (nodes.lookup(&id, selection).await, requester.credentialed()) {
         (NodeLookup::Found(node, scopes), _) => {
             let target = Target {
-                id,
+                id: &id,
                 scopes: &scopes,
             };
             return authorize(requester, target, resource, action)
@@ -999,6 +1025,7 @@ mod tests {
 
     const EPHEMERAL_FIELD: &str = "ephemeral";
     const HOST_FIELD: &str = "host";
+    const NODE_ID_FIELD: &str = "node_id";
     const TICKET_FIELD: &str = "ticket";
     const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
     const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
@@ -1111,6 +1138,19 @@ mod tests {
 
         let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
         assert_eq!(info[HOST_FIELD].as_str(), link::machine_name().as_deref());
+    }
+
+    #[test]
+    fn info_names_the_hub_by_its_node_id() {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, INFO_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        let own = link::own_node_id(&server.state_dir).unwrap();
+        assert_eq!(info[NODE_ID_FIELD].as_str(), Some(own.as_str()));
     }
 
     #[test]

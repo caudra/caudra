@@ -9,7 +9,7 @@ import type { OpenTarget } from "@/chat/machine/messages"
 import type { ChatTarget } from "@/chat/reveal"
 import type { ChatSession } from "@/chat/types"
 import type { RunningShell, SessionStatus } from "@/events/stream"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { appRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
 import { ATTENTION_LABELS, planProgress } from "@/sessions/organization"
@@ -22,7 +22,7 @@ const SESSION: ListedSession = { id: "s1", cwd: APP, title: null, name: "fix the
 const LISTED = CARD_SUBAGENTS + 1
 const UNLISTED = 2
 const SHELLS = 2
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const SUBAGENTS = '[data-testid="card-subagents"]'
 const SHELL_LINE = 'data-testid="card-shells"'
 const PLAN_LINE = 'data-testid="card-plan"'
@@ -98,7 +98,7 @@ test("a session the page has not loaded, whose node went offline, says so and le
     holder: "server",
     subagents: [],
     more: 0,
-    held_by: { node: NODE, instance: "i1", kind: "headless", pid: 1 },
+    held_by: { node: NODE, instance: "i1", kind: "headless", pid: 1, tenure: 1 },
     offline: true,
   }
 

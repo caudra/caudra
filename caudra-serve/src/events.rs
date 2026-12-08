@@ -339,6 +339,10 @@ pub(crate) struct HeldBy {
     pub instance: String,
     pub kind: ProcessKind,
     pub pid: u32,
+    /// The holder's tenure of the session. It rises when another process
+    /// behind the same instance takes the session over, as another TUI of a
+    /// `caudra node` does.
+    pub tenure: u64,
 }
 
 /// One session, as a stream tells it.
@@ -1562,6 +1566,7 @@ mod tests {
                 instance: LINKED_INSTANCE.into(),
                 kind: ProcessKind::Tui,
                 pid: LINKED_PID,
+                tenure: 0,
             },
             Some(PaneState::Working),
             false,
@@ -2092,6 +2097,7 @@ mod tests {
             instance: String::new(),
             kind: ProcessKind::Server,
             pid: 0,
+            tenure: 0,
         };
         let shells: Vec<PaneShell> = [SHELL_CALL, OTHER_SHELL_CALL]
             .into_iter()

@@ -14,7 +14,7 @@ import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
-import type { InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 
 /** What went wrong, as plain data: the message names the server's reason,
@@ -30,7 +30,7 @@ export interface Failure {
 }
 
 /** A session to show, as a list or the address names it. */
-export type OpenTarget = { id: string; title: string | null; cwd: string | null } & Partial<InstanceTarget>
+export type OpenTarget = { id: string; title: string | null; cwd: string | null; node?: NodeId }
 
 export interface ListedEntry {
   sessionId: string
@@ -49,7 +49,7 @@ export type Intent =
   | { type: "OpenedSession"; listed: OpenTarget; placement: ChatPlacement }
   | { type: "OpenedInBackground"; listed: OpenTarget }
   | { type: "Resumed"; sessionId: string | null; node?: NodeId }
-  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; instance?: string; placement: ChatPlacement }
+  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; node: NodeId; placement: ChatPlacement }
   | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[]; draft?: Draft }
   /** Edit on a prompt waiting to go out: it waits no more, and its draft goes back to the composer. */
   | { type: "EditedHeld"; messageId: string }
@@ -71,7 +71,7 @@ export type Intent =
   | { type: "StoppedFromAsk"; sessionId: string; requestId: RequestId; asker: string | null }
   | { type: "ClickedReopen"; sessionId: string }
   | { type: "PickedDirectory"; sessionId: string; cwd: string }
-  | { type: "ClickedReconnectNode"; target: InstanceTarget }
+  | { type: "ClickedReconnectNode"; target: SocketTarget }
   | { type: "ReleasedSession"; request: string; sessionId: string }
   | { type: "DeletedSession"; sessionId: string }
   | { type: "ChangedOption"; request: string; sessionId: string; configId: string; value: string }
@@ -81,7 +81,7 @@ export type Intent =
   | { type: "StoppingChild"; sessionId: string; subagentId: string; stopping: boolean }
   | { type: "BackgroundingChild"; sessionId: string; subagentId: string; standing: ChildBackground }
   | { type: "TaskOutputRead"; sessionId: string; output: TaskOutput }
-  | { type: "TookLease"; lease: string; target: InstanceTarget }
+  | { type: "TookLease"; lease: string; target: SocketTarget }
   | { type: "ReleasedLease"; lease: string }
   | { type: "WorldChanged" }
   /** The sessions' controls changed, which may let a held prompt go: its session's queue emptied, or its features arrived. */
@@ -97,7 +97,7 @@ export type SocketMsg =
   | { type: "RouteOpened" }
   | { type: "FlushDue" }
 
-/** What an instance says unasked. */
+/** What a socket's ACP host says unasked. */
 export type Inbound = Over &
   (
     | { type: "ReceivedUpdate"; sessionId: string; update: SessionUpdate; meta?: unknown }

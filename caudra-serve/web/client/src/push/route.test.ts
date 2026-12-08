@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test"
 
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { legacyNodeId } from "@/lib/node-id"
+import { testNodeId } from "@/test/ids"
 import { alertOptions, alertTarget, appAlert, parsePushRoute, pushApp, pushTarget, REVIEW_PUSH_ID } from "@/push/route"
 
-const LINKED = nodeIdSchema.parse("L".repeat(43))
+const LINKED = testNodeId("linked")
+const LEGACY_FINGERPRINT = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0"
 
 describe("push routes", () => {
   test.each(["caudra://n/self/s/session", "caudra-debug://n/self/s/session", "caudra-dev:///n/self/s/session", "/n/self/s/session"])("parses %s independently of the installed scheme", (url) => {
@@ -14,6 +17,9 @@ describe("push routes", () => {
   })
   test("decodes each path segment once", () => {
     expect(parsePushRoute(`caudra://n/${LINKED}/s/a%20session`)).toEqual({ node: LINKED, session: "a session" })
+  })
+  test("a push that names its node by key fingerprint, as older servers sent, leads to that node's id", () => {
+    expect(parsePushRoute(`caudra://n/${LEGACY_FINGERPRINT}/s/session`)).toEqual({ node: nodeIdSchema.parse(legacyNodeId(LEGACY_FINGERPRINT)), session: "session" })
   })
   test("rejects a node that is not a node id", () => {
     expect(parsePushRoute("caudra://n/linked%20node/s/session")).toBeNull()

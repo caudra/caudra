@@ -41,7 +41,7 @@ export function IssuePicker({ remote, close, busy, onBusyChange }: { remote: Rem
 
 export default function IssuesDialog({ close, onCloseAutoFocus }: { close: () => void; onCloseAutoFocus: (event: Event) => void }) {
   const worktree = useWorktree()
-  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
+  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node)
   const load = useCallback(() => client.status(), [client])
   const { data, error } = useIntegrationRead(load, worktree !== null && !worktree.folder)
   const [busy, setBusy] = useState(false)

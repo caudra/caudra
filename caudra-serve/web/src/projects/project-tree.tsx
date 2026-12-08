@@ -15,7 +15,7 @@ import { cn } from "cn"
 import { Fragment, useContext, useState, type ComponentProps, type FormEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
-import { UNTITLED } from "#web/browser/target"
+import { UNTITLED } from "@/sessions/send-to"
 import { scopeKey, type WorktreeRef } from "@/center/model"
 import { terminalLabel } from "@/terminal/api"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
@@ -385,7 +385,7 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
         </RowButton>
       </RowMenus>
       {removing && reachable && <RemoveWorktreeDialog worktree={worktree} close={() => setRemoving(false)} />}
-      <Refusal row={refusalRow(worktree.id, nodeOf(worktree), worktree.instance)} at={{ node: nodeOf(worktree), root: worktree.root, worktree: worktreeRefOf(worktree) }} />
+      <Refusal row={refusalRow(worktree.id, nodeOf(worktree))} at={{ node: nodeOf(worktree), root: worktree.root, worktree: worktreeRefOf(worktree) }} />
       {children.length > 0 && !folded && (
         <SidebarMenuSub data-testid="worktrees-under" className={cn(node.depth + 1 >= MAX_INDENT_DEPTH && "mx-0 translate-x-0 border-l-0 px-0")}>
           {children.map((child) => (
@@ -468,14 +468,14 @@ function ProjectRow({ project, reachable }: { project: Project; reachable: boole
                 action={NEW_WORKTREE}
                 testId="new-worktree-form"
                 required={false}
-                submit={(branch) => createWorktree(project.id, branch, nodeOf(project), project.instance)}
+                submit={(branch) => createWorktree(project.id, branch, nodeOf(project))}
                 close={() => setCreating(false)}
               />
             </SidebarMenuSubItem>
           )}
         </SidebarMenuSub>
       )}
-      <Refusal row={refusalRow(project.id, nodeOf(project), project.instance)} at={{ node: nodeOf(project), root: project.root }} />
+      <Refusal row={refusalRow(project.id, nodeOf(project))} at={{ node: nodeOf(project), root: project.root }} />
       {publishable && publishing && <PublishForm tree={publishable} destination={publishing} close={() => setPublishing(null)} />}
     </SidebarMenuItem>
   )
@@ -557,7 +557,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
               </SidebarMenuItem>
             )}
             {projects.map((project) => (
-              <ProjectRow key={`${project.instance ?? ""}/${project.id}`} project={project} reachable={reachable} />
+              <ProjectRow key={project.id} project={project} reachable={reachable} />
             ))}
           </SidebarMenu>
         )}

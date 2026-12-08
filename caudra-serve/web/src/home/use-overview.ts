@@ -15,26 +15,23 @@ interface Asked extends Located {
 /** What the picked row covers on its node: its project, or one of its checkouts. */
 function scopeOf(state: AppState, group: SessionGroup): Asked {
   const node = nodeOf(group)
-  const located = group.instance === undefined ? { node } : { node, instance: group.instance }
   const project = groupProject(group, everyProject(state))
   if (project === undefined || projectGroup(project).sessions === group.sessions) {
-    return { ...located, scope: project === undefined ? null : { project: project.id } }
+    return { node, scope: project === undefined ? null : { project: project.id } }
   }
   const tree = project.worktrees?.find((worktree) => worktree.root === group.root)
-  return { ...located, scope: tree === undefined ? { project: project.id } : { worktree: tree.id } }
+  return { node, scope: tree === undefined ? { project: project.id } : { worktree: tree.id } }
 }
 
-/** The nodes to ask: the picked row's, else every reachable node and
- * instance that lists projects, the server's own always. */
+/** The nodes to ask: the picked row's, else every reachable node that
+ * lists projects, the server's own always. */
 function askedOf(state: AppState): Asked[] {
   if (state.group !== null) return [scopeOf(state, state.group)]
-  const keyOf = (node: string, instance?: string) => `${node}/${instance ?? ""}`
-  const seen = new Map<string, Asked>([[keyOf(SELF_NODE), { node: SELF_NODE, scope: null }]])
+  const seen = new Map<string, Asked>([[SELF_NODE, { node: SELF_NODE, scope: null }]])
   for (const project of everyProject(state)) {
     const node = nodeOf(project)
     if (!machineReachable(state, node)) continue
-    const key = keyOf(node, project.instance)
-    if (!seen.has(key)) seen.set(key, project.instance === undefined ? { node, scope: null } : { node, instance: project.instance, scope: null })
+    if (!seen.has(node)) seen.set(node, { node, scope: null })
   }
   return [...seen.values()]
 }

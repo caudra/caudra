@@ -12,6 +12,8 @@ import { copy } from "#web/lib/clipboard"
 import { language } from "#web/workbench/language"
 import { COMPARE_TITLES, CompareItems } from "../compare-selection"
 import { DiffBody, useFileDiff } from "../diff-body"
+import type { Worktree } from "@/projects/api"
+import { worktreeFile } from "@/sessions/source"
 import type { DiffQuery, RangeFiles } from "@/workbench/schema"
 import type { Client } from "./commit-detail"
 import { changeTitle, STATUS_NAMES, toggled } from "./model"
@@ -32,6 +34,8 @@ export type RowCommands = Pick<FileCommands, "present" | "openFile" | "openChang
 type ChangesetFilesProps = {
   files: readonly ChangedFile[]
   client: Client
+  /** The worktree the files are of. */
+  worktree: Worktree
   /** The diff each file's section reads. */
   query: (file: ChangedFile) => DiffQuery
   commands: RowCommands
@@ -41,21 +45,21 @@ type ChangesetFilesProps = {
 
 /** Every changed file's diff, stacked, each folding away under its header. A
  * `NearRoot` above it names the scroller they load as they near. */
-export function ChangesetFiles({ files, client, query, commands, refresh }: ChangesetFilesProps) {
+export function ChangesetFiles({ files, client, worktree, query, commands, refresh }: ChangesetFilesProps) {
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set())
-  return files.map(file => <FileSection key={file.path} file={file} client={client} query={query(file)} commands={commands} refresh={refresh}
+  return files.map(file => <FileSection key={file.path} file={file} client={client} worktree={worktree} query={query(file)} commands={commands} refresh={refresh}
     open={!closed.has(file.path)} toggle={() => setClosed(previous => toggled(previous, file.path))} />)
 }
 
 /** The height a file's diff holds until it draws: its changed lines and their context. */
 export const placeholderHeight = (file: ChangedFile) => diffHeight((file.stats?.additions ?? 0) + (file.stats?.deletions ?? 0) + 2 * CONTEXT_LINES)
 
-type FileSectionProps = { file: ChangedFile; client: Client; query: DiffQuery; commands: RowCommands; refresh: string | undefined; open: boolean; toggle: () => void }
+type FileSectionProps = { file: ChangedFile; client: Client; worktree: Worktree; query: DiffQuery; commands: RowCommands; refresh: string | undefined; open: boolean; toggle: () => void }
 
 /** A changed file under a header that folds it away. Its diff is read once
  * it nears the view and drawn once nearer, in its turn among the files
  * that came near together, and stays drawn. */
-function FileSection({ file, client, query, commands, refresh, open, toggle }: FileSectionProps) {
+function FileSection({ file, client, worktree, query, commands, refresh, open, toggle }: FileSectionProps) {
   const { ref, element, near: approaching } = useNear<HTMLElement>(`${READ_MARGIN_PX}px`)
   const near = useNearOf(element)
   const root = useContext(NearRoot)
@@ -72,7 +76,7 @@ function FileSection({ file, client, query, commands, refresh, open, toggle }: F
   return <section ref={ref} aria-label={changeTitle(file)} className="border-b">
     <FileRow file={file} open={open} toggle={toggle} commands={commands} full={approached} />
     {open && <div className="flex flex-col [content-visibility:auto]" style={{ containIntrinsicHeight: `auto ${reserve}px`, minHeight: drawn ? undefined : reserve }}>
-      {drawn ? <DiffBody path={file.path} diff={diff} origin={{ client, query }} fit reserve={reserve} /> : seen && <DiffPending reserve={reserve} />}
+      {drawn ? <DiffBody path={file.path} diff={diff} origin={{ client, query, file: worktreeFile(worktree, file.path) }} fit reserve={reserve} /> : seen && <DiffPending reserve={reserve} />}
     </div>}
   </section>
 }

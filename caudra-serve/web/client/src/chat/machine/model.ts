@@ -11,9 +11,9 @@ import type { Draft } from "@/composer/draft"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { LinkEnd } from "@/lib/link-end"
 import type { NodeId } from "@/lib/node"
-import type { InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import type { TranscriptSaved } from "@/orchestration/model"
-import type { SessionStatus } from "@/events/stream"
+import type { HeldBy, SessionStatus } from "@/events/stream"
 import type { SessionControls } from "@/store/controls"
 import type { NodeListing } from "@/store/nodes"
 import type { Connection } from "@/store/shell"
@@ -42,7 +42,7 @@ export interface ChatView {
   chatError: string | null
   /** The chat socket to the server's own node. */
   chatConnection: ChatConnection
-  /** The chat sockets to linked nodes, by instance key. */
+  /** The chat sockets to linked nodes, by target key. */
   nodeChats: Record<string, NodeChat>
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
@@ -82,14 +82,19 @@ export interface World {
   statuses: Record<string, SessionStatus>
   sessionControls: Record<string, SessionControls>
   serverFeatures: string[]
+  /** The sessions whose chats the page shows. */
+  shown: readonly string[]
 }
 
 /** Events in reverse order of arrival, so holding one more copies nothing. */
 export type EventList = { sessionId: string; event: ChatEvent; next: EventList } | null
 
-/** The page's socket to one instance. */
+/** Which process holds a session, and under which of its tenures. */
+export type Holding = Pick<HeldBy, "instance" | "tenure">
+
+/** One of the page's chat sockets. */
 export interface LinkModel {
-  target: InstanceTarget
+  target: SocketTarget
   /** The channel opening or open, or null while there is none. */
   channel: number | null
   open: boolean
@@ -99,22 +104,26 @@ export interface LinkModel {
   retryMs: number
   /** A reconnect waits for its timer. */
   retrying: boolean
+  /** The process and its tenure the status named holding the link's
+   * session as its reconnect began to wait: a new holder or tenure meanwhile
+   * is connected to at once. */
+  heldBy: Holding | null
   /** The node turned its link off while the hub listed `listing`: the page
    * connects again once the hub lists anew, not on a timer. */
   off: { listing: NodeListing | null } | null
 }
 
-/** A request that needs the socket to an instance open while it runs. */
+/** A request that needs a socket open while it runs. */
 export interface Lease {
   key: string
-  target: InstanceTarget
+  target: SocketTarget
   ready: boolean
 }
 
-/** A new session the page is asking an instance to start. */
+/** A new session the page is asking a node to start. */
 export interface Start {
   key: string
-  target: InstanceTarget
+  target: SocketTarget
   node: NodeId
   cwd: string
   model?: string
@@ -273,5 +282,5 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
 }
 
 export function initialWorld(): World {
-  return { connection: "connecting", nodeListing: null, statuses: {}, sessionControls: {}, serverFeatures: [] }
+  return { connection: "connecting", nodeListing: null, statuses: {}, sessionControls: {}, serverFeatures: [], shown: [] }
 }

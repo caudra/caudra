@@ -421,7 +421,7 @@ pub(crate) fn playable(kind: Kind) -> bool {
         .any(|prefix| kind.0.starts_with(prefix))
 }
 
-pub(crate) fn ticketed(scope: &str, ticket: &str, instance: Option<&str>) -> String {
+fn ticketed(scope: &str, ticket: &str, instance: Option<&str>) -> String {
     let separator = if scope.contains('?') { '&' } else { '?' };
     let mut url = format!("{scope}{separator}ticket={ticket}");
     if let Some(instance) = instance {

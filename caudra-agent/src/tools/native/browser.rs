@@ -7,7 +7,7 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,6 +20,8 @@ use caudra_browser::agent::{
 use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::marks::JPEG;
 use caudra_browser::prerender::NetworkRules;
+use caudra_browser::upload::{MAX_UPLOAD_BYTES, NO_FILES};
+use caudra_browser::wire::UploadFile;
 use caudra_config::Feature;
 use futures_lite::future;
 use serde::de::DeserializeOwned;
@@ -32,17 +34,19 @@ use workcell_web::{
     truncate_model_output,
 };
 
+use super::typst::{canonical, filesystem_intent};
 use crate::background::BrowserWaitMetadata;
 use crate::browser_run::{Clock, Driver, RunSpec, SideComposer, Sleep};
 use crate::cancel::CancelToken;
 use crate::code::pdf::engine::IsolatedPdfExtractor;
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
 use crate::scratch;
 use crate::tools::registry::{
-    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
-    ToolEffect, ToolExecResult, ToolFailure, ToolInvocation,
+    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
+    PermissionScopes, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{DescriptionContext, ToolAudience, ToolContext};
+use crate::tools::{DescriptionContext, ToolAudience, ToolContext, resolve_path};
 use crate::types::{AgentEvent, TaskCard, TextOutput, ToolDoneEvent, ToolOutput};
 
 pub const NAME: &str = "browser";
@@ -56,6 +60,9 @@ const TAB_FIELD: &str = "tab";
 const HOLD_FIELD: &str = "hold";
 const SCREENSHOT_ACTION: &str = "screenshot";
 const SAVE_ACTION: &str = "save";
+const UPLOAD_ACTION: &str = "upload";
+const FILES_FIELD: &str = "files";
+const TOO_LARGE_TO_UPLOAD: &str = "the files are larger than one upload takes, 16 MiB together";
 const PATH_REQUIRED: &str = "screenshot needs `path`, where to save the PNG";
 const SAVE_PATH_REQUIRED: &str = "save needs `path`, where in the project to copy the download";
 const PATH_ONLY_FOR_FILES: &str = "`path` is for screenshot and save only";
@@ -126,6 +133,7 @@ const ACTIONS: &[&str] = &[
     "network",
     "wait_for",
     "dialog",
+    UPLOAD_ACTION,
     RUN_ACTION,
     STEP_ACTION,
     "handoff",
@@ -173,15 +181,15 @@ static OP_PARAM: ParamSchema = ParamSchema::Enum {
 };
 static ELEMENT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Element id from the latest observe, such as e12, for perform; the page when omitted.",
+    description: "Element id from the latest observe, such as e12, for perform and upload; the page when omitted.",
 };
 static GUARD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "The element's guard from the same observe, for perform.",
+    description: "The element's guard from the same observe, for perform and upload.",
 };
 static LABEL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For perform, the element's label in place of element and guard. Perform acts on the one element with that label, or else the one whose label starts with it, ignoring case.",
+    description: "For perform and upload, the element's label in place of element and guard. Perform acts on the one element with that label, or else the one whose label starts with it, ignoring case.",
 };
 static ROLE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -252,7 +260,7 @@ static GUIDANCE_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static SELECTOR_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "CSS selector to wait for, for wait_for; of the element whose HTML read reads alone.",
+    description: "CSS selector to wait for, for wait_for; of the element whose HTML read reads alone; of the file input upload attaches to.",
 };
 static TIMEOUT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
@@ -293,6 +301,14 @@ static PATH_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "Where screenshot saves the PNG, or save copies the download, relative to the project unless absolute.",
 };
+static FILE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "A local file path.",
+};
+static FILES_PARAM: ParamSchema = ParamSchema::Array {
+    items: &FILE_PARAM,
+    description: "Files upload attaches, relative to the project unless absolute.",
+};
 static PROFILE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "Named profile from status to open the tab in, for open; the project's profile when omitted.",
@@ -331,6 +347,7 @@ static PROPERTIES: &[Property] = &[
     ("wait_for", &WAIT_FOR_PARAM, false, &[]),
     ("accept", &ACCEPT_PARAM, false, &[]),
     (PATH_FIELD, &PATH_PARAM, false, &[]),
+    (FILES_FIELD, &FILES_PARAM, false, &[]),
     ("profile", &PROFILE_PARAM, false, &[]),
     ("incognito", &INCOGNITO_PARAM, false, &[]),
     ("name", &NAME_PARAM, false, &[]),
@@ -436,6 +453,14 @@ impl Tool for BrowserTool {
                 let Save { download } = parsed(fields)?;
                 Request::Save { download, path }
             }
+            Some(UPLOAD_ACTION) => {
+                fields.remove(ACTION_FIELD);
+                let upload: Upload = parsed(fields)?;
+                if upload.files.is_empty() {
+                    return Err(ParseError::custom(NO_FILES));
+                }
+                Request::Upload(upload)
+            }
             Some(action @ (RUN_ACTION | STEP_ACTION)) => {
                 let once = action == STEP_ACTION;
                 fields.remove(ACTION_FIELD);
@@ -458,12 +483,22 @@ fn parsed<T: DeserializeOwned>(fields: Map<String, Value>) -> Result<T, ParseErr
 enum Request {
     Agent(AgentRequest),
     /// A screenshot the agent saves to `path`.
-    Screenshot { request: AgentRequest, path: String },
+    Screenshot {
+        request: AgentRequest,
+        path: String,
+    },
     /// Copies finished download `download` to `path`.
-    Save { download: String, path: String },
+    Save {
+        download: String,
+        path: String,
+    },
     Read(Read),
+    Upload(Upload),
     /// `run`, or `step` when `once`: the decision engine drives the page toward a goal.
-    Run { spec: RunSpec, once: bool },
+    Run {
+        spec: RunSpec,
+        once: bool,
+    },
 }
 
 /// A `read`: the agent extracts what the page or PDF says, after the server sent it over.
@@ -478,6 +513,51 @@ struct Read {
     download: Option<String>,
     #[serde(default)]
     selector: Option<String>,
+}
+
+/// An `upload`: the agent reads `files`, and the server attaches them to a file input of the page.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Upload {
+    #[serde(default)]
+    tab: Option<String>,
+    #[serde(default)]
+    element: Option<String>,
+    #[serde(default)]
+    guard: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    selector: Option<String>,
+    files: Vec<String>,
+    /// `files` resolved once against the session's directory, so the permission asked and the
+    /// read agree on one file each.
+    #[serde(skip)]
+    local: OnceLock<Vec<PathBuf>>,
+}
+
+impl Upload {
+    async fn local(&self, ctx: &ToolContext) -> Result<&[PathBuf], ToolError> {
+        if let Some(local) = self.local.get() {
+            return Ok(local);
+        }
+        let cwd = ctx.permissions.project_cwd();
+        let files = self.files.clone();
+        let resolved = smol::unblock(move || {
+            files
+                .iter()
+                .map(|file| {
+                    let named = resolve_path(file, &cwd)
+                        .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
+                    canonical(&named)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await?;
+        Ok(self.local.get_or_init(|| resolved))
+    }
 }
 
 #[derive(Deserialize)]
@@ -503,7 +583,7 @@ impl BrowserCall {
     fn writes(&self) -> Option<&str> {
         match &self.request {
             Request::Screenshot { path, .. } | Request::Save { path, .. } => Some(path),
-            Request::Agent(_) | Request::Read(_) | Request::Run { .. } => None,
+            Request::Agent(_) | Request::Read(_) | Request::Upload(_) | Request::Run { .. } => None,
         }
     }
 }
@@ -517,7 +597,10 @@ impl ToolInvocation for BrowserCall {
         let read_only = match &self.request {
             Request::Agent(request) => request.is_read_only(),
             Request::Read(_) => true,
-            Request::Screenshot { .. } | Request::Save { .. } | Request::Run { .. } => false,
+            Request::Screenshot { .. }
+            | Request::Save { .. }
+            | Request::Upload(_)
+            | Request::Run { .. } => false,
         };
         match read_only {
             true => ToolEffect::ReadOnly,
@@ -533,6 +616,39 @@ impl ToolInvocation for BrowserCall {
             self.writes()
                 .map(|path| PermissionScopes::single(path.to_owned())),
         ))
+    }
+
+    /// Asks to read each file an upload sends, as the file tools ask, at the risk of a write since
+    /// the page can send it anywhere.
+    fn preflight<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
+        Box::pin(async move {
+            let Request::Upload(upload) = &self.request else {
+                return Ok(None);
+            };
+            let accesses: Vec<(&Path, PermissionResourceAccess)> = upload
+                .local(ctx)
+                .await?
+                .iter()
+                .map(|path| (path.as_path(), PermissionResourceAccess::Read))
+                .collect();
+            let mut intent = filesystem_intent(
+                PermissionResourceKind::File,
+                &accesses,
+                &ctx.permissions.project_cwd(),
+            );
+            intent.risk = PermissionRisk::High;
+            Ok(Some(intent))
+        })
+    }
+
+    fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
+        match &self.request {
+            Request::Upload(upload) => upload.local.get().cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -566,6 +682,7 @@ impl ToolInvocation for BrowserCall {
                     save_download(ctx, download, written.clone().unwrap_or_default()).await
                 }
                 Request::Read(read) => self::read(ctx, read).await,
+                Request::Upload(upload) => attach(ctx, upload).await,
                 Request::Run { spec, once } => match drive(ctx, spec, once).await {
                     Ok(result) if result[STATUS_FIELD] == WAITING_STATUS => {
                         run_waits(ctx, result).await.map_err(AgentError::from)
@@ -592,6 +709,56 @@ impl ToolInvocation for BrowserCall {
             }
         })
     }
+}
+
+/// Reads the files `upload` names and has the server attach them to the page.
+async fn attach(ctx: &ToolContext, upload: Upload) -> Result<Value, AgentError> {
+    let paths = upload
+        .local(ctx)
+        .await
+        .map_err(|error| error.message)?
+        .to_vec();
+    let files = smol::unblock(move || encoded(&paths)).await?;
+    ask(
+        ctx,
+        AgentRequest::Upload {
+            tab: upload.tab,
+            element: upload.element,
+            guard: upload.guard,
+            label: upload.label,
+            role: upload.role,
+            selector: upload.selector,
+            files,
+        },
+    )
+    .await
+}
+
+/// The files at `paths` as an upload carries them, refused past [`MAX_UPLOAD_BYTES`] together.
+fn encoded(paths: &[PathBuf]) -> Result<Vec<UploadFile>, String> {
+    let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+    let mut total = 0;
+    for path in paths {
+        total += fs::metadata(path)
+            .map_err(|error| failed(path, error))?
+            .len();
+    }
+    if total > MAX_UPLOAD_BYTES as u64 {
+        return Err(TOO_LARGE_TO_UPLOAD.to_owned());
+    }
+    paths
+        .iter()
+        .map(|path| {
+            let bytes = fs::read(path).map_err(|error| failed(path, error))?;
+            Ok(UploadFile {
+                name: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                data: STANDARD.encode(bytes),
+            })
+        })
+        .collect()
 }
 
 /// Sends `request` to the browser of the session's project and returns the server's answer.
@@ -1196,6 +1363,13 @@ fn header(request: &Request) -> String {
         Request::Read(read) => {
             json!({ ACTION_FIELD: READ_ACTION, TAB_FIELD: read.tab, "download": read.download })
         }
+        Request::Upload(upload) => json!({
+            ACTION_FIELD: UPLOAD_ACTION,
+            "element": upload.element,
+            "label": upload.label,
+            TAB_FIELD: upload.tab,
+            PATH_FIELD: upload.files.first(),
+        }),
         Request::Run { spec, once } => json!({
             ACTION_FIELD: if *once { STEP_ACTION } else { RUN_ACTION },
             "goal": spec.goal,
@@ -1338,6 +1512,9 @@ mod tests {
 
     const NO_SERVER: &str = "no server runs";
     const SHOT_FILE: &str = "shots/page.png";
+    const UPLOAD_SELECTOR: &str = "#resume";
+    const UPLOAD_NAME: &str = "resume.pdf";
+    const UPLOAD_BYTES: &[u8] = b"%PDF-1.7 \xff\xfe";
     const PNG: &[u8] = b"\x89PNG fixture";
     const TAB: &str = "tab_docs-login";
     const TAB_NAME: &str = "docs login";
@@ -1870,6 +2047,7 @@ mod tests {
     #[test_case(json!({"action": "perform", "op": "click", "element": "e1", "guard": "g"}), ToolEffect::Mutating ; "perform_changes")]
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), ToolEffect::Mutating ; "screenshot_writes")]
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), ToolEffect::Mutating ; "save_writes")]
+    #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
 
@@ -1888,6 +2066,78 @@ mod tests {
         assert_eq!(
             scopes.map(|scopes| scopes.scopes),
             scope.map(|scope| vec![scope.to_owned()])
+        );
+    }
+
+    #[test]
+    fn an_upload_without_files_is_refused() {
+        let input = json!({"action": "upload", "files": [], "selector": UPLOAD_SELECTOR});
+
+        let Err(refusal) = BrowserTool.parse(&input) else {
+            panic!("{input} parsed");
+        };
+
+        assert!(refusal.to_string().contains(NO_FILES), "{refusal}");
+    }
+
+    /// A file at its canonical path in a directory of its own, and the input of an upload of it.
+    fn upload_input(directory: &TempDir) -> (PathBuf, Value) {
+        let file = directory.path().canonicalize().unwrap().join(UPLOAD_NAME);
+        fs::write(&file, UPLOAD_BYTES).unwrap();
+        let input =
+            json!({"action": "upload", "tab": TAB, "files": [file], "selector": UPLOAD_SELECTOR});
+        (file, input)
+    }
+
+    #[test]
+    fn an_upload_asks_to_read_each_file_it_sends_at_the_risk_of_a_write() {
+        let directory = TempDir::new().unwrap();
+        let (file, input) = upload_input(&directory);
+        let ctx = served_ctx(true);
+        let call = BrowserTool.parse(&input).unwrap();
+
+        let intent = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
+
+        assert_eq!(intent.risk, PermissionRisk::High);
+        let asked: Vec<_> = intent
+            .resources
+            .iter()
+            .map(|resource| (&resource.kind, &resource.access))
+            .collect();
+        assert_eq!(
+            asked,
+            [(
+                &PermissionResourceKind::File,
+                &Some(PermissionResourceAccess::Read)
+            )]
+        );
+        assert_eq!(call.read_targets(&ctx), [file]);
+    }
+
+    #[test]
+    fn an_upload_sends_the_files_bytes_under_their_names() {
+        let directory = TempDir::new().unwrap();
+        let (_, input) = upload_input(&directory);
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB, "files": [] })));
+        let ctx = served_ctx(true);
+
+        let result = smol::block_on(BrowserTool.parse(&input).unwrap().execute(&ctx));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(
+            fake.calls.lock().unwrap()[0].request,
+            AgentRequest::Upload {
+                tab: Some(TAB.to_owned()),
+                element: None,
+                guard: None,
+                label: None,
+                role: None,
+                selector: Some(UPLOAD_SELECTOR.to_owned()),
+                files: vec![UploadFile {
+                    name: UPLOAD_NAME.to_owned(),
+                    data: STANDARD.encode(UPLOAD_BYTES),
+                }],
+            }
         );
     }
 
@@ -2247,7 +2497,11 @@ mod tests {
         let rendered = smol::block_on(renderer.render(render_request())).unwrap();
 
         assert_eq!(
-            (rendered.url.as_str(), rendered.html.as_str(), rendered.truncated),
+            (
+                rendered.url.as_str(),
+                rendered.html.as_str(),
+                rendered.truncated
+            ),
             (URL, RENDERED_ARTICLE, true)
         );
         let calls = fake.calls.lock().unwrap();

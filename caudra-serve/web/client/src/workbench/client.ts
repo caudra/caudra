@@ -9,7 +9,6 @@ import {
 import { TYPST_HEAD_HEADER, typstCreatedSchema, typstPlanSchema, typstReply, typstTemplatesSchema, type TypstPlan } from "./typst"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
-import { instancePath } from "@/nodes/routing"
 import { INVALID_MESSAGE_CLOSE, openSocket, type Socket } from "@/transport/socket"
 
 const PROTOCOL = "caudra.workbench"
@@ -48,7 +47,6 @@ type Options = {
   token: () => string | null
   /** The node whose worktree it is, the server's own when absent. */
   node?: NodeId
-  instance?: string
   fetch?: (path: string, init?: RequestInit) => Promise<Response>
   /** The sessions the hub's own node says made `commits`, for a worktree a
    * terminal on the hub's machine serves: it names only the sessions it has
@@ -66,7 +64,7 @@ export function workbenchClient(id: string, options: Options) {
     const parameters = new URLSearchParams()
     for (const [name, value] of Object.entries(query)) if (value !== undefined) parameters.set(name, String(value))
     const encoded = parameters.toString()
-    return instancePath(`${prefix}${suffix}${encoded ? `?${encoded}` : ""}`, options.instance)
+    return `${prefix}${suffix}${encoded ? `?${encoded}` : ""}`
   }
   const authorization = () => {
     const token = options.token()
@@ -108,7 +106,6 @@ export function workbenchClient(id: string, options: Options) {
   return {
     worktreeId: id,
     node: options.node,
-    instance: options.instance,
     /** Whether the hub's own node fills in the sessions that made commits. */
     originsFromHub: originsFrom !== undefined,
     templates: (base: string, locations: { files: string[]; directories: string[]; preferred: string | null }) => get(z.object({ items: z.array(z.object({ name: z.string(), path: z.string(), body: z.string() })) }), "change-request-templates", { base, files: JSON.stringify(locations.files), directories: JSON.stringify(locations.directories), preferred: locations.preferred ?? undefined }),

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react"
-import { ArrowLeftIcon, AtSignIcon, FolderInputIcon, LayersIcon } from "lucide-react"
+import { ArrowLeftIcon, FolderInputIcon, LayersIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { isSignedIn } from "#web/lib/server-status"
@@ -14,9 +14,11 @@ import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactFileName, selectArtif
 import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
 import { liveSheet, previewText } from "@/media/sheet"
+import type { Made } from "@/sessions/send-to"
+import type { Source } from "@/sessions/source"
 import { sourceUrl } from "@/media/source"
 import { SaveToDialog } from "#web/workbench/save-as-dialog"
-import { useAddToChat } from "#web/workbench/open"
+import { SendToSession } from "#web/sessions/send-to-session"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { ARTIFACTS_PANEL_ATTRIBUTE } from "./auto-open"
 import { MediaProvider, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
@@ -25,12 +27,12 @@ import { Download } from "./download"
 import { boundedBlob } from "./resource"
 import { attachedPicture, NotDrawn } from "./drawing-render"
 import { notDrawn, pictureNote } from "./drawing-words"
+import { useMediaSendTo } from "./use-media-send-to"
 
 const Preview = lazy(() => import("./preview"))
 
 export const ARTIFACTS = "Artifacts"
 export const SAVE_TO_PROJECT = "Save to project"
-export const ATTACH_TO_CHAT = "Attach to chat"
 export const SHOW_LATEST = "Show latest"
 export const NO_ARTIFACTS = "Pages, images, and files from this conversation show here."
 /** The most a project copy holds, as the workbench writes files; a drawing may hold more. */
@@ -46,7 +48,7 @@ type StrayMedia = { item?: MediaItem; error?: string }
 /** The session's artifacts, one at a time in a viewer, or all of them in a list. */
 export default function ArtifactsPanel() {
   const { search, sessionId, setPanel } = usePanel()
-  const { node, instance } = useMediaTarget(sessionId)
+  const { node } = useMediaTarget(sessionId)
   const worktree = useMediaWorktree(sessionId)
   // Renders again once the session's worktree is known, so its workbooks open live.
   useMediaWorktreeKey(sessionId)
@@ -55,13 +57,13 @@ export default function ArtifactsPanel() {
   const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
   const artifacts = useMemo(() => sessionArtifacts(itemsOf({ entities, turns })), [entities, turns])
   const selection = selectArtifact(artifacts, search)
-  const stray = useStrayMedia(selection === null ? search.media : undefined, node, instance)
+  const stray = useStrayMedia(selection === null ? search.media : undefined, node)
   const [listing, setListing] = useState(false)
   if (!signedIn) return <p className="media-placeholder">Sign in to view media.</p>
   const version = selection?.artifact.versions[selection.version]
   const shown = version?.item ?? stray.item
   const item = shown?.source?.type === "media"
-    ? { ...shown, source: { ...shown.source, node: shown.source.node ?? node, instance: shown.source.instance ?? instance } }
+    ? { ...shown, source: { ...shown.source, node: shown.source.node ?? node } }
     : shown
   const onDisk = item?.kind === "sheet" ? liveSheet(item, worktree()) : null
   const live = selection?.pinned === false ? onDisk : null
@@ -97,7 +99,7 @@ export default function ArtifactsPanel() {
             )}
           </>
         )}
-        {!listing && item && <ArtifactActions item={item} />}
+        {!listing && item && <ArtifactActions item={item} sentFrom={selection ? { kind: "other", key: `artifact:${sessionId}:${selection.artifact.id}` } : undefined} />}
       </div>
       {listing ? (
         <ArtifactList artifacts={artifacts} current={selection?.artifact.id ?? null} show={show} />
@@ -138,21 +140,22 @@ function ArtifactList({ artifacts, current, show }: { artifacts: Artifact[]; cur
   )
 }
 
-/** Download, Save to project, and Attach to chat, as far as the kind of `item` allows. */
-function ArtifactActions({ item }: { item: MediaItem }) {
+/** Download, Save to project, and adding to a session, as far as the kind of `item` allows.
+ * `sentFrom` names the artifact, as what it adds to a session came from. */
+function ArtifactActions({ item, sentFrom }: { item: MediaItem; sentFrom?: Source }) {
   const source = item.source
   const capabilities = MEDIA_CAPABILITIES[item.kind]
   const { sessionId } = usePanel()
   const worktree = useMediaWorktree(sessionId)
-  const { node, instance } = useMediaTarget(sessionId)
-  const addToChat = useAddToChat()
+  const { node } = useMediaTarget(sessionId)
+  const sendTo = useMediaSendTo(item, sentFrom)
   const openFile = useApp((state) => state.openFile)
   const [saving, setSaving] = useState<Saving | null>(null)
   const [busy, setBusy] = useState(false)
   const shownCells = item.kind === "sheet" ? previewText(item) : undefined
   if (!source || source.type === "base64") return null
   const read = async (limit: number, tooLarge: string) => {
-    const { blob, truncated } = await boundedBlob(await mediaRequest(sourceUrl(source, worktree(), node, instance)), limit)
+    const { blob, truncated } = await boundedBlob(await mediaRequest(sourceUrl(source, worktree(), node)), limit)
     if (truncated) throw new Error(tooLarge)
     return blob
   }
@@ -162,15 +165,12 @@ function ArtifactActions({ item }: { item: MediaItem }) {
       .catch((error: unknown) => toast.error(error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)))
       .finally(() => setBusy(false))
   }
-  const attach = async () => {
-    if (shownCells) {
-      addToChat({ ...textAttachment(shownCells), name: artifactFileName(item) })
-      return
-    }
+  const attach = async (): Promise<Made> => {
+    if (shownCells) return { attachments: [{ ...textAttachment(shownCells), name: artifactFileName(item) }] }
     const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
     const { blob, omitted } =
       item.kind === "drawing"
-        ? await attachedPicture(item, { tree: worktree(), node, instance, session: sessionId ?? undefined }, limit)
+        ? await attachedPicture(item, { tree: worktree(), node, session: sessionId ?? undefined }, limit)
         : { blob: await read(limit + 1, TOO_LARGE_TO_ATTACH), omitted: [] }
     const name = item.kind === "drawing" ? `${artifactFileName(item)}${PICTURE_EXTENSION}` : artifactFileName(item, blob.type)
     let attachment: Attachment
@@ -182,7 +182,13 @@ function ArtifactActions({ item }: { item: MediaItem }) {
     } else {
       attachment = { ...textAttachment(await blob.text()), name }
     }
-    addToChat(attachment)
+    return { attachments: [attachment] }
+  }
+  const prepare = () => {
+    setBusy(true)
+    return attach()
+      .catch((error: unknown) => ({ refused: error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error) }))
+      .finally(() => setBusy(false))
   }
   return (
     <div className="ml-auto flex flex-wrap items-center gap-1">
@@ -197,12 +203,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
           {SAVE_TO_PROJECT}
         </button>
       )}
-      {capabilities.attach && sessionId && shownCells !== null && (
-        <button className="media-action" disabled={busy} onClick={run(attach)}>
-          <AtSignIcon className="size-4" />
-          {ATTACH_TO_CHAT}
-        </button>
-      )}
+      {capabilities.attach && shownCells !== null && <SendToSession media sendTo={sendTo} build={prepare} disabled={busy} />}
       {saving && (
         <SaveToDialog
           title={SAVE_TO_PROJECT}
@@ -222,15 +223,15 @@ function ArtifactActions({ item }: { item: MediaItem }) {
 
 /** A stored media hash a link names that this session's artifacts do not hold, read from the
  * media store. */
-function useStrayMedia(hash: string | undefined, node: MediaSource["node"], instance: string | undefined): StrayMedia {
+function useStrayMedia(hash: string | undefined, node: MediaSource["node"]): StrayMedia {
   const online = useApp((state) => state.connection === "online")
   const [resolved, setResolved] = useState<({ hash: string } & StrayMedia) | null>(null)
   useEffect(() => {
     if (!hash || !online) return
     const controller = new AbortController()
-    void mediaRequest(mediaUrl(hash, node, instance), { method: "HEAD", signal: controller.signal })
+    void mediaRequest(mediaUrl(hash, node), { method: "HEAD", signal: controller.signal })
       .then((response) => {
-        const source = { type: "media" as const, node, instance, sha256: hash, bytes: Number(response.headers.get("content-length")) || 0 }
+        const source = { type: "media" as const, node, sha256: hash, bytes: Number(response.headers.get("content-length")) || 0 }
         const kind = previewKind({ contentType: response.headers.get("content-type")?.split(";")[0] })
         if (!kind) throw new Error("This media format cannot be previewed.")
         const title = `${kind.toUpperCase()} preview`
@@ -241,7 +242,7 @@ function useStrayMedia(hash: string | undefined, node: MediaSource["node"], inst
         if (!controller.signal.aborted) setResolved({ hash, error: mediaError(error) })
       })
     return () => controller.abort()
-  }, [hash, online, node, instance])
+  }, [hash, online, node])
   return resolved !== null && resolved.hash === hash ? resolved : {}
 }
 

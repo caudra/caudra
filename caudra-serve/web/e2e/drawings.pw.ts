@@ -11,11 +11,11 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, COUNTDOWN_MINUTES, DRAW, DROP_REFUSED, EDIT_NOTES, KEEP_INK, EXPORT_HANDOUT, EXPORT_PDF, LEAVE_PRESENTING, NOTES, PRESENT, PRESENTER, REDO_INK, RIVAL_PRESENTER, SAVE_MY_NOTES, SAVE_NOTES, STEP_SCRUBBER, UNDO_INK, USE_THEIR_NOTES, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, slidePosition, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, COUNTDOWN_MINUTES, DRAW, DROP_REFUSED, EDIT_NOTES, KEEP_INK, EXPORT_HANDOUT, EXPORT_PDF, LEAVE_PRESENTING, NOTES, PRESENT, PRESENTER, REDO_INK, RIVAL_PRESENTER, SAVE_MY_NOTES, SAVE_NOTES, STEP_SCRUBBER, UNDO_INK, USE_THEIR_NOTES, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, slidePosition, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
-import { startSession } from "./actions"
+import { addedToast, addToSession, startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import {
   DRAWING_AGENT_FILL,
@@ -191,7 +191,7 @@ const FILLED_BOX = { ...BOX, backgroundColor: "#a5d8ff", fillStyle: "solid" }
 const FILLED_NOTE = { ...NOTE, backgroundColor: "#ffc9c9", fillStyle: "solid" }
 const SHAPE_OFFSET = 80
 const CORNER = 10
-const ADDED_TWO = "Added 2 files to the chat"
+const ADDED_TWO = "2 files"
 const ADDED_DRAWING = "What does the attached drawing show?"
 const ADDED_BOX = "What does the selected box show?"
 const ADDED_NOTE = "What does the selected note show?"
@@ -266,12 +266,11 @@ function pngSize({ data }: Block): Size {
   return { width: header.readUInt32BE(PNG_WIDTH_AT), height: header.readUInt32BE(PNG_HEIGHT_AT) }
 }
 
-/** Attaches the drawing the Artifacts panel shows, sends `ATTACHED_PROMPT` with it, and answers the
- * images that prompt carried among the `prompts` the page sent. */
+/** Adds the drawing the Artifacts panel shows to the session, sends `ATTACHED_PROMPT` with it, and
+ * answers the images that prompt carried among the `prompts` the page sent. */
 async function attachAndSend(page: Page, prompts: Block[][], panel: Locator, name: string): Promise<Block[]> {
-  await panel.getByRole("button", { name: "Attach to chat", exact: true }).click()
-  const added = page.locator("[data-sonner-toast]").filter({ hasText: `Added ${name}${PICTURE_EXTENSION} to the chat` })
-  await added.getByRole("button", { name: "Open chat", exact: true }).click()
+  await addToSession(panel).click()
+  await expect(addedToast(page, `${name}${PICTURE_EXTENSION}`)).toBeVisible()
   await expect(page.getByTestId("attachment-chip").filter({ visible: true }).filter({ hasText: `${name}${PICTURE_EXTENSION}` })).toHaveCount(1)
   const input = page.getByTestId("prompt")
   await input.fill(ATTACHED_PROMPT)
@@ -700,7 +699,7 @@ test("a drawing in a Files tab opens straight in the editor, which saves a shape
   }
 
   await expect(canvas).toBeVisible()
-  await expect(viewer.locator(".media-toolbar button"), "nothing to press to start or end editing").toHaveText([ADD_TO_CHAT, ADD_SELECTION])
+  await expect(viewer.locator(".media-toolbar button"), "nothing to press to start or end editing").toHaveText([/^Add to /, "", ADD_SELECTION])
   await expect(page.locator(".default-sidebar-trigger"), "the Library stays out").toBeHidden()
   await closeTab(page)
   await expect(viewer).toHaveCount(0)
@@ -847,11 +846,11 @@ test("the editor's Search sidebar, context menu, and keys reach no library, expo
   expect(external).toEqual([])
 })
 
-/** Has `add` add a picture and its block to the chat, opens the chat from the toast, sends `prompt`
- * there, and answers the texts and the sizes of the pictures that prompt carried. */
+/** Has `add` add a picture and its block to the session, which opens its chat, sends `prompt` there,
+ * and answers the texts and the sizes of the pictures that prompt carried. */
 async function addAndSend(page: Page, prompts: Block[][], add: () => Promise<void>, prompt: string): Promise<{ texts: string[]; pictures: Size[] }> {
   await add()
-  await toast(page, ADDED_TWO).last().getByRole("button", { name: "Open chat", exact: true }).click()
+  await expect(addedToast(page, ADDED_TWO).last()).toBeVisible()
   await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toHaveCount(2)
   const input = page.getByTestId("prompt")
   await input.fill(prompt)
@@ -862,14 +861,14 @@ async function addAndSend(page: Page, prompts: Block[][], add: () => Promise<voi
   return { texts: sent()!.flatMap((block) => block.resource?.text ?? []), pictures: sent()!.filter((block) => block.type === "image").map(pngSize) }
 }
 
-test("Add to chat in a drawing's tab adds a picture of the drawing and a block that names its file, and Add selection to chat, from the toolbar or the context menu, a picture of the selected shapes and a block that names each", async ({ page, context }, info) => {
+test("Add to session in a drawing's tab adds a picture of the drawing and a block that names its file, and Add selection, from the toolbar or the context menu, a picture of the selected shapes and a block that names each", async ({ page, context }, info) => {
   const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-add-to-chat")
   const original = drawingFile([FILLED_BOX, FILLED_NOTE])
   const path = join(root, EDITED_FILE)
   await writeFile(path, original)
   const viewer = await openInFiles(page, EDITED_FILE)
   const addSelection = viewer.getByRole("button", { name: ADD_SELECTION, exact: true })
-  const addDrawing = () => viewer.getByRole("button", { name: ADD_TO_CHAT, exact: true }).click()
+  const addDrawing = () => addToSession(viewer).click()
   if (info.project.name !== "desktop") {
     await expectDrawn(viewer.locator("img"))
     await expect(addSelection, "a picture has no selection").toHaveCount(0)
@@ -910,12 +909,12 @@ test("Add to chat in a drawing's tab adds a picture of the drawing and a block t
   await expect(offered, "offers no selection").toHaveCount(0)
   await page.keyboard.press("Escape")
   await closeTab(page)
-  expect(await readFile(path, "utf8"), "adding to the chat writes nothing").toBe(original)
+  expect(await readFile(path, "utf8"), "adding to a session writes nothing").toBe(original)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })
 
-test("Add to chat in a drawing tab's menu adds the picture of the drawing and the block the toolbar's does, with the shape just drawn", async ({ page, context }, info) => {
+test("Add to session in a drawing tab's menu adds the picture of the drawing and the block the toolbar's does, with the shape just drawn", async ({ page, context }, info) => {
   const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-tab-add-to-chat")
   const path = join(root, EDITED_FILE)
   await writeFile(path, drawingFile([FILLED_BOX, FILLED_NOTE]))
@@ -925,13 +924,14 @@ test("Add to chat in a drawing tab's menu adds the picture of the drawing and th
   await expect(canvas).toBeVisible()
   await expect(page.getByTestId("chat"), "the drawing's turn ended, so the prompts below go at once").toHaveAttribute("data-busy", "false")
   const tab = page.locator(`[data-testid="file-tab"][data-path="${EDITED_FILE}"]`)
-  const fromToolbar = await addAndSend(page, prompts, () => viewer.getByRole("button", { name: ADD_TO_CHAT, exact: true }).click(), ADDED_DRAWING)
+  const fromToolbar = await addAndSend(page, prompts, () => addToSession(viewer).click(), ADDED_DRAWING)
   await tab.click()
   await expect(canvas).toBeVisible()
   await drawRectangle(viewer, canvas)
   const fromMenu = await addAndSend(page, prompts, async () => {
     await tab.click({ button: "right" })
-    await page.getByRole("menuitem", { name: ADD_TO_CHAT, exact: true }).click()
+    await page.getByRole("menuitem", { name: /^Add to session/ }).click()
+    await page.locator('[role="menuitem"][data-session-id]').first().click()
   }, ADDED_EDITED)
 
   expect(fromMenu.texts).toEqual(fromToolbar.texts)
@@ -1672,7 +1672,7 @@ const LASER_HELD_MS = 400
 const OTHER_FILE = "agenda.md"
 const OTHER_TEXT = "# Agenda\n"
 
-test("Present shows a drawing's frames as slides in number order, moved by keys, taps and swipes, with a laser that leaves the file alone, and Add slide to chat adds the slide", async ({ page, context }, info) => {
+test("Present shows a drawing's frames as slides in number order, moved by keys, taps and swipes, with a laser that leaves the file alone, and Add slide adds the slide to the session", async ({ page, context }, info) => {
   const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-present")
   const path = join(root, DECK_FILE)
   const text = drawingFile(DECK)

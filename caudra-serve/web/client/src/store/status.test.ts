@@ -2,7 +2,8 @@ import { expect, test } from "bun:test"
 
 import { TEST_PAGE } from "@/test/page"
 import { browserProjectKey, chatTab, HOME_TAB } from "@/center/model"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
 import type { Project } from "@/projects/api"
 import {
@@ -43,9 +44,8 @@ const BUSY_REASON = "too many Caudra tabs are open on this server. Close one and
 const TURNS = 50
 const NOT_REACHED = "the store never got there"
 const CUT_SHORT = "network error"
-const NODE = nodeIdSchema.parse("r".repeat(43))
-const UNLISTED = nodeIdSchema.parse("u".repeat(43))
-const LISTED_BY = "instance-1"
+const NODE = testNodeId("node")
+const UNLISTED = testNodeId("unlisted")
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const LINKED: LinkedNode = {
   id: NODE,
@@ -243,17 +243,17 @@ test("what the stream tells of the server, its projects, terminals and browsers 
   })
 })
 
-test("a linked node's projects name the node and the process that listed them", async () => {
+test("a linked node's projects name the node", async () => {
   const opened = stream()
   const { store } = statusStore([async () => opened.response])
   store.getState().followEvents()
   const worktree = { id: "w1", root: PROJECT.root, branch: "main", main: true, sessions: [] }
   opened.send(frame(SNAPSHOT_EVENT, []))
-  opened.send(frame(PROJECTS_EVENT, { node: NODE, tree: [{ ...PROJECT, instance: LISTED_BY, worktrees: [worktree] }] }))
+  opened.send(frame(PROJECTS_EVENT, { node: NODE, tree: [{ ...PROJECT, worktrees: [worktree] }] }))
   await until(() => store.getState().nodeProjects[NODE] !== undefined)
 
   expect(store.getState().nodeProjects[NODE]).toEqual([
-    { ...PROJECT, node: NODE, instance: LISTED_BY, worktrees: [{ ...worktree, node: NODE, instance: LISTED_BY }] },
+    { ...PROJECT, node: NODE, worktrees: [{ ...worktree, node: NODE }] },
   ])
 })
 

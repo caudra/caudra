@@ -30,13 +30,13 @@ const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "m
 const TOOL = "min-h-9 text-xs pointer-coarse:min-h-11"
 
 /** The viewer a file tab's document opens in, if any. */
-export function documentMedia(path: string, document: Document | null, client: Pick<HostedWorkbench["client"], "worktreeId" | "node" | "instance">): MediaItem | null {
+export function documentMedia(path: string, document: Document | null, client: Pick<HostedWorkbench["client"], "worktreeId" | "node">): MediaItem | null {
   const snapshot = document?.snapshot
   if (!snapshot) return null
   return fileMedia(path, {
     contentType: snapshot.kind === "text" ? undefined : snapshot.contentType,
     version: snapshot.kind === "stream" ? snapshot.version : undefined,
-    worktreeId: client.worktreeId, node: client.node, instance: client.instance,
+    worktreeId: client.worktreeId, node: client.node,
   })
 }
 
