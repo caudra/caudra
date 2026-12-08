@@ -1,0 +1,284 @@
+import type { AppRun } from "@/apps/api"
+import { worktreeFileMention, type Attachment, type Context } from "@/composer/draft"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import { within } from "@/lib/paths"
+import { checkoutAt, inProject, placeLabel, type Project, type ProjectSession } from "@/projects/api"
+import type { ListedSession, SessionMatch } from "@/sessions/api"
+import { needsUser, sessionAttention } from "@/sessions/organization"
+import { sourceKey, type Source } from "@/sessions/source"
+import { changedAt, TRIAGE_LABELS } from "@/sessions/triage"
+import { visitScore, type Visits } from "@/sessions/visits"
+import type { AppState } from "@/store"
+import { machineLabel, projectNode, remoteMachines } from "@/store/nodes"
+import { projectsOf } from "@/store/projects"
+import type { ProjectChoice } from "@/store/send-targets"
+
+export const UNTITLED = "Untitled session"
+export const NEW_SESSION = "New session"
+/** How many of the sessions that suit the source lead the list. */
+export const MAX_SUGGESTED = 5
+/** How many sessions that rest list before a search finds older ones. */
+export const MAX_FINISHED = 20
+export const CHOSEN_BEFORE = "Chosen before"
+export const OPEN_NOW = "Open now"
+export const SAME_WORKTREE = "Same worktree"
+export const SAME_PROJECT = "Same project"
+export const RAN_THIS_APP = "Ran this app"
+
+export type TargetGroup = "suggested" | "needs" | "working" | "finished" | "older" | "archived"
+export const TARGET_GROUPS: readonly TargetGroup[] = ["suggested", "needs", "working", "finished", "older", "archived"]
+export const GROUP_LABELS: Record<TargetGroup, string> = {
+  suggested: "Suggested",
+  needs: TRIAGE_LABELS.needs,
+  working: TRIAGE_LABELS.working,
+  finished: "Finished",
+  older: "Older",
+  archived: "Archived",
+}
+
+/** A session a source can add to, the group the picker lists it under, and why it suits the source. */
+export interface Candidate {
+  id: string
+  title: string
+  node: NodeId
+  instance?: string
+  cwd: string
+  group: TargetGroup
+  reasons: string[]
+}
+
+/** A session the source names itself, such as the one that drives a browser tab, and why. */
+export interface Linked {
+  id: string
+  reason: string
+}
+
+/** What ranks the sessions beside the store: the session the address shows, the sessions this
+ * browser opened, and the ones the source names. */
+export interface Signals {
+  routed: string | null
+  visits: Visits
+  linked: readonly Linked[]
+  now: number
+}
+
+/** Where a new session for a source starts. */
+export interface SessionPlace extends ProjectChoice {
+  name: string
+}
+
+export type Payload = { attachments: Attachment[] } | { context: Context }
+/** What goes to `target`, or why it cannot take it. */
+export type Build = (target: Candidate) => Payload | { refused: string }
+export type Sent = { sent: true; title: string; label: string } | { sent: false; refused: string | null }
+
+/** How far ahead of what the source does not name a session ranks. */
+const TIER = { none: 0, linked: 1, routed: 2, remembered: 3 } as const
+
+function attachmentsLabel(attachments: Attachment[]): string {
+  return attachments.length === 1 ? attachments[0]!.name : `${attachments.length} files`
+}
+
+export function payloadLabel(payload: Payload): string {
+  return "context" in payload ? payload.context.label : attachmentsLabel(payload.attachments)
+}
+
+export function attachmentsWaiting(count: number): string {
+  return `${count} attachment${count === 1 ? "" : "s"} waiting`
+}
+
+function projectRow(session: ProjectSession, project: Project, node: NodeId): ListedSession {
+  return {
+    id: session.id,
+    cwd: session.cwd,
+    title: session.title || null,
+    name: session.title || UNTITLED,
+    updatedAt: new Date(session.updated_at * 1000).toISOString(),
+    ...(node === SELF_NODE ? {} : { node, instance: project.instance }),
+  }
+}
+
+/** Every session the page knows of and could add to: those lists showed, those the projects of
+ * each machine hold, and those the page opened, each once and none archived. */
+function knownSessions(state: AppState): ListedSession[] {
+  const rows = new Map<string, ListedSession | null>()
+  const add = (row: ListedSession) => {
+    if (!rows.has(row.id)) rows.set(row.id, row.archivedAt == null ? row : null)
+  }
+  for (const row of state.listed ?? []) add(row)
+  for (const row of Object.values(state.known)) add(row)
+  for (const node of [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)]) {
+    for (const project of projectsOf(state, node) ?? []) {
+      for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) add(projectRow(session, project, node))
+    }
+  }
+  for (const session of Object.values(state.sessions)) {
+    if (session.cwd !== null && !session.missing) add({ id: session.id, cwd: session.cwd, title: session.title, name: session.title ?? UNTITLED, node: session.node, instance: session.instance })
+  }
+  return [...rows.values()].filter((row) => row !== null)
+}
+
+/** Why `row` suits `source` by where it works, null when it cannot, or undefined for a source
+ * that is nowhere. */
+function suitsFor(state: AppState, source: Source): ((row: ListedSession) => string | null) | undefined {
+  const sameNode = (node: NodeId, row: ListedSession) => projectNode(state, nodeOf(row)) === projectNode(state, node)
+  switch (source.kind) {
+    case "file":
+      return (row) => (sameNode(source.node, row) && worktreeFileMention(row.cwd, source.root, source.path) !== null ? SAME_WORKTREE : null)
+    case "media":
+      return (row) => (sameNode(source.node, row) && within(row.cwd, source.path) ? SAME_WORKTREE : null)
+    case "browser": {
+      const project = projectsOf(state, projectNode(state, source.node))?.find((listed) => listed.id === source.project)
+      return (row) => (project !== undefined && sameNode(source.node, row) && inProject(project, row.cwd) ? SAME_PROJECT : null)
+    }
+    default:
+      return undefined
+  }
+}
+
+/** The session `source` added to last, if it chose one. */
+export function rememberedTarget(state: AppState, source: Source): string | null {
+  if (source.kind !== "browser") {
+    const key = sourceKey(source)
+    return Object.hasOwn(state.sendTargets, key) ? state.sendTargets[key]! : null
+  }
+  const tab = state.center.tabs[source.tab]
+  return (tab?.kind === "browser" || tab?.kind === "browser-new") && tab.target !== undefined ? tab.target : null
+}
+
+/** The sessions `source` can add to, the one it adds to by default first. The session it chose
+ * last leads, then the open one where it suits the source, then the sessions the source names or
+ * that work where it is, then those this browser opened most and last, then the latest. The
+ * leading few that suit it are Suggested; the rest list as what needs the user, what works, and
+ * the latest that rest. */
+export function targetCandidates(state: AppState, source: Source, signals: Signals): Candidate[] {
+  const remembered = rememberedTarget(state, source)
+  const suits = suitsFor(state, source)
+  const named = new Map<string, string[]>()
+  for (const { id, reason } of signals.linked) named.set(id, [...(named.get(id) ?? []), reason])
+  const ranked = knownSessions(state)
+    .map((row) => {
+      const suited = suits?.(row)
+      const linked = named.get(row.id) ?? []
+      const tier =
+        row.id === remembered ? TIER.remembered
+        : row.id === signals.routed && suited !== null ? TIER.routed
+        : linked.length > 0 || suited ? TIER.linked
+        : TIER.none
+      const reasons = [
+        ...(row.id === remembered ? [CHOSEN_BEFORE] : []),
+        ...(row.id === signals.routed && suited !== null ? [OPEN_NOW] : []),
+        ...linked,
+        ...(suited ? [suited] : []),
+      ]
+      const visit = Object.hasOwn(signals.visits, row.id) ? signals.visits[row.id]! : null
+      return { row, tier, reasons, visited: visit ? visitScore(visit.last, visit.count, signals.now) : 0, changed: changedAt(row) }
+    })
+    .sort((a, b) => b.tier - a.tier || b.visited - a.visited || b.changed - a.changed || a.row.id.localeCompare(b.row.id))
+  let suggested = 0
+  let finished = 0
+  const listed = ranked.flatMap(({ row, tier, reasons }): Candidate[] => {
+    const pill = sessionAttention(state, row.id)
+    let group: TargetGroup
+    if (tier !== TIER.none && suggested < MAX_SUGGESTED) {
+      suggested++
+      group = "suggested"
+    } else if (needsUser(pill)) group = "needs"
+    else if (pill === "working") group = "working"
+    else if (finished++ < MAX_FINISHED) group = "finished"
+    else return []
+    return [{ id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), ...(row.instance === undefined ? {} : { instance: row.instance }), cwd: row.cwd, group, reasons }]
+  })
+  return listed.sort((a, b) => TARGET_GROUPS.indexOf(a.group) - TARGET_GROUPS.indexOf(b.group))
+}
+
+/** The `candidates` whose title or folder holds every word of `query`. */
+export function matchingCandidates(candidates: readonly Candidate[], query: string): Candidate[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return candidates.filter((candidate) => {
+    const text = `${candidate.title}\n${candidate.cwd}`.toLowerCase()
+    return words.every((word) => text.includes(word))
+  })
+}
+
+/** What a server search found that `shown` leaves out, as Older or Archived candidates. */
+export function foundCandidates(matches: readonly SessionMatch[], archived: boolean, shown: ReadonlySet<string>): Candidate[] {
+  return matches
+    .filter((match) => !shown.has(match.id))
+    .map((match) => ({
+      id: match.id,
+      title: match.title || UNTITLED,
+      node: nodeOf(match),
+      ...(match.instance === undefined ? {} : { instance: match.instance }),
+      cwd: match.cwd,
+      group: archived ? "archived" : "older",
+      reasons: [],
+    }))
+}
+
+/** The sessions that ran `runs` of an app, each once, as signals for {@link targetCandidates}. */
+export function appRunCallers(runs: readonly Pick<AppRun, "principal" | "principal_id">[]): Linked[] {
+  const callers = runs.flatMap((run) => (run.principal === "session" && run.principal_id !== null ? [run.principal_id] : []))
+  return [...new Set(callers)].map((id) => ({ id, reason: RAN_THIS_APP }))
+}
+
+/** The project and machine a candidate shows under its title. The machine is null on a server
+ * that links none. */
+export function candidatePlace(state: AppState, candidate: Candidate): { project: string; machine: string | null } {
+  const node = projectNode(state, candidate.node)
+  return { project: placeLabel(candidate.cwd, projectsOf(state, node) ?? []), machine: machineLabel(state, node) }
+}
+
+function placeOf(project: Project, node: NodeId, root: string, name: string): SessionPlace {
+  return { node, ...(project.instance === undefined ? {} : { instance: project.instance }), root, name }
+}
+
+/** Where a new session for `source` starts, or null for a source with no project, whose user picks one. */
+export function sourcePlace(state: AppState, source: Source): SessionPlace | null {
+  switch (source.kind) {
+    case "file":
+    case "media": {
+      const node = projectNode(state, source.node)
+      const projects = projectsOf(state, node) ?? []
+      const directory = source.kind === "file" ? source.root : source.path
+      const found = checkoutAt(directory, projects)
+      if (found === undefined) return null
+      const root = source.kind === "file" ? source.root : (found.worktree?.root ?? found.project.root)
+      return placeOf(found.project, node, root, placeLabel(root, projects))
+    }
+    case "browser": {
+      const node = projectNode(state, source.node)
+      const project = projectsOf(state, node)?.find((listed) => listed.id === source.project)
+      return project === undefined ? null : placeOf(project, node, project.root, project.name)
+    }
+    default:
+      return null
+  }
+}
+
+/** Every project a new session can start in, the server's own first, each named with its machine
+ * where the server links any. */
+export function projectChoices(state: AppState): SessionPlace[] {
+  return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)].flatMap((node) => {
+    const machine = node === SELF_NODE ? null : machineLabel(state, node)
+    return (projectsOf(state, node) ?? []).map((project) => placeOf(project, node, project.root, machine === null ? project.name : `${project.name} · ${machine}`))
+  })
+}
+
+/** The project a new session for a source with no project starts in by default: the one used
+ * last while it is still listed, else the first. */
+export function defaultProject(state: AppState, choices: readonly SessionPlace[]): SessionPlace | null {
+  const last = state.lastProject
+  return choices.find((choice) => last !== null && choice.node === last.node && choice.root === last.root && choice.instance === last.instance) ?? choices[0] ?? null
+}
+
+/** Adds what `build` makes for `target` to its draft and keeps `target` as the session `source`
+ * adds to next. A refusal from `build` comes back to show; one from the composer it showed. */
+export function sendTo(state: Pick<AppState, "addAttachments" | "addContext" | "rememberTarget">, source: Source, target: Candidate, build: Build): Sent {
+  const payload = build(target)
+  if ("refused" in payload) return { sent: false, refused: payload.refused }
+  const added = "context" in payload ? state.addContext(target.id, payload.context) : state.addAttachments(target.id, payload.attachments)
+  if (!added) return { sent: false, refused: null }
+  state.rememberTarget(source, target.id)
+  return { sent: true, title: target.title, label: payloadLabel(payload) }
+}
