@@ -19,16 +19,22 @@ import {
 import type { Source } from "@/sessions/source"
 import { useCandidates } from "@/sessions/use-candidates"
 import { readVisits } from "@/sessions/visits"
-import { StoreContext, useApp } from "@/store"
+import { StoreContext, useApp, type TargetRef } from "@/store"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useOpenSession, usePanel } from "#web/router"
 
 export const OPEN_CHAT = "Open chat"
 const NOT_LINKED: readonly Linked[] = []
 const NO_OPTIONS: SendToOptions = {}
+/** The options of a source that adds mentions of its files. */
+export const MENTIONS: SendToOptions = { mentions: true }
 
 export function addedText(label: string, title: string): string {
   return `Added ${label} to ${title}`
+}
+
+export function startedText(place: string): string {
+  return `Started a session in ${place}`
 }
 
 /** The notes the model reads beside the images of `made`, as one line. */
@@ -40,11 +46,13 @@ function imageNotes(made: Payload): string | undefined {
 type SendOptions = { to?: Candidate; stay?: boolean }
 
 /** How a source adds beyond what it is: `except` leaves out a session, such as the one a quote
- * comes from, and `stay` keeps the source in front after every add, as a browser tab does, with
- * Open chat on the toast to show the session. */
+ * comes from, `stay` keeps the source in front after every add, as a browser tab does, with
+ * Open chat on the toast to show the session, and `mentions` says that what it adds names files of
+ * its worktree, which only a session working there takes. */
 export interface SendToOptions {
   except?: string
   stay?: boolean
+  mentions?: boolean
 }
 
 /** Where a source adds, and how. */
@@ -52,8 +60,11 @@ export interface SendTo {
   source: Source
   linked: readonly Linked[]
   options: SendToOptions
-  /** The session it adds to in one click: the first of `candidates`. */
+  /** The session it adds to in one click, or null when none suits it or the one it chose is out of
+   * reach, when adding opens the picker. */
   target: Candidate | null
+  /** The session it chose before that is out of reach now, while the page knows its name. */
+  lost: TargetRef | null
   candidates: Candidate[]
   /** Where a new session for it starts, or null when the user picks the project. */
   place: SessionPlace | null
@@ -66,7 +77,7 @@ export interface SendTo {
   /** Makes `to` the session the source adds to next, adding nothing. */
   choose: (to: Candidate) => void
   /** Starts a session in `place`, and adds what `prepare` makes to it when given, answering
-   * whether it started, and added what it was given. */
+   * whether it started, and added what it was given. With `stay` the session starts behind the page. */
   newSession: (place: SessionPlace, prepare?: Prepare) => Promise<boolean>
 }
 
@@ -77,7 +88,7 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   const phone = usePhoneLayout()
   const { sessionId: routed, setPanel } = usePanel()
   const visits = useMemo(() => readVisits(localStorage), [])
-  const candidates = useCandidates(source, { routed, visits, linked, except: options.except })
+  const { candidates, target, lost } = useCandidates(source, { routed, visits, linked, except: options.except, mentions: options.mentions })
   const place = useApp(useKept((state) => sourcePlace(state, source)))
   const open = useApp((state) => state.open)
   const focusTab = useApp((state) => state.focusCenterTab)
@@ -85,7 +96,6 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   const startSession = useApp((state) => state.newSession)
   const rememberTarget = useApp((state) => state.rememberTarget)
   const rememberProject = useApp((state) => state.rememberProject)
-  const target = candidates[0] ?? null
   const show = (to: Candidate) => {
     open({ id: to.id, title: to.title, cwd: to.cwd, node: to.node, ...(to.instance === undefined ? {} : { instance: to.instance }) }, "tab")
     focusTab(chatTabId(to.id))
@@ -119,18 +129,20 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
     linked,
     options,
     target,
+    lost,
     candidates,
     place,
     send,
     sendPrepared,
-    choose: (to) => rememberTarget(source, to.id),
+    choose: (to) => rememberTarget(source, to),
     newSession: async (at, prepare) => {
-      const id = await startSession(at.root, undefined, at.node, at.instance)
+      const id = await startSession(at.root, undefined, at.node, at.instance, stays ? "background" : "tab")
       if (id === null) return false
       if (place === null) rememberProject({ node: at.node, root: at.root, ...(at.instance === undefined ? {} : { instance: at.instance }) })
       const started: Candidate = { id, title: NEW_SESSION, node: at.node, ...(at.instance === undefined ? {} : { instance: at.instance }), cwd: at.root, group: "suggested", reasons: [] }
       if (prepare) return sendPrepared(prepare, { to: started })
-      rememberTarget(source, id)
+      rememberTarget(source, started)
+      if (stays) toast.success(startedText(at.name), { action: { label: OPEN_CHAT, onClick: (event) => { event.currentTarget.blur(); show(started) } } })
       return true
     },
   }

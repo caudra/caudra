@@ -13,7 +13,7 @@ import {
 } from "#web/chat/cite-source"
 import { CITE_LABEL, CITED_OUT_OF_VIEW, QUOTE_ELSEWHERE } from "@/chat/cite-words"
 import type { Context } from "@/composer/draft"
-import type { Source } from "@/sessions/source"
+import { quoteSource } from "@/sessions/source"
 import { Button } from "#web/components/ui/button"
 import { COARSE_POINTER } from "#web/lib/soft-keyboard"
 import { pickSessionFor } from "#web/sessions/send-to-session"
@@ -160,12 +160,6 @@ export function OfferButtons({ label, icon: Icon, add, more }: { label: string; 
       )}
     </>
   )
-}
-
-/** Where quotes from `sessionId` go when they go to another session, remembered apart from other
- * sources. */
-export function quoteSource(sessionId: string): Source {
-  return { kind: "other", key: `quote:${sessionId}` }
 }
 
 /** Opens the picker to quote `context` from `sessionId` in another session, which it leaves out. */

@@ -10,6 +10,7 @@ import { DiffSummary } from "./diff-summary"
 import type { CachedDiff, workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
 import type { BinarySides, DiffQuery, FileDiff } from "@/workbench/schema"
+import type { WorktreeFile } from "@/sessions/source"
 import { summarized } from "@/workbench/summary"
 
 const DiffView = lazy(() => import("./diff-view"))
@@ -52,7 +53,8 @@ export function useFileDiff(client: Client, query: DiffQuery | null, refresh?: s
 export type DiffEdit = Required<Pick<DiffViewProps, "next" | "structure" | "onChange" | "save" | "updating">>
 
 /** Where a diff was read from, which a binary file's previews read its sides from too. */
-export type DiffOrigin = { client: Client; query: DiffQuery }
+/** Where a diff is read from, and the file of the worktree it shows, which its summary adds from. */
+export type DiffOrigin = { client: Client; query: DiffQuery; file: WorktreeFile }
 
 type DiffBodyProps = { path: string; diff: DiffState; origin?: DiffOrigin; split?: boolean; fit?: boolean; reserve?: string; edit?: DiffEdit; actions?: Pick<DiffViewProps, "hunkActions" | "onHunkKey"> }
 
@@ -73,15 +75,16 @@ export function DiffBody({ path, diff, origin, split = false, fit = false, reser
 /** The summary of a drawing's or a workbook's diff read from `origin`, read again when `refresh`
  * changes, or none for a file of another kind. */
 function changesOf(origin: DiffOrigin | undefined, refresh: unknown) {
-  return origin && summarized(origin.query.path) ? <DiffSummary client={origin.client} query={origin.query} refresh={refresh} /> : undefined
+  return origin && summarized(origin.query.path) ? <DiffSummary client={origin.client} query={origin.query} file={origin.file} refresh={refresh} /> : undefined
 }
 
-function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: DiffOrigin; sides: BinarySides }) {
+function WorkbenchBinaryDiff({ origin, sides }: { origin: DiffOrigin; sides: BinarySides }) {
+  const { client, query } = origin
   const key = JSON.stringify(query)
   const source = useMemo(() => workbenchBinarySource(client, JSON.parse(key) as DiffQuery, sides), [client, key, sides])
   const kind = visualKindOf(query.path, [sides.old?.kind, sides.new?.kind])
   const hex = source.read ? hexView : undefined
-  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} changes={changesOf({ client, query }, sides)} hex={hex} summary />
+  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} changes={changesOf(origin, sides)} hex={hex} summary />
     : <BinaryDiff source={source} hex={hex} />}</Suspense>
 }
 

@@ -130,9 +130,9 @@ export interface SessionsState {
   showMore: () => Promise<void>
   searchSessions: (words: string) => Promise<void>
   clearSearch: () => void
-  /** What `node`'s server finds for `words` in every project, among the archived sessions when
-   * `archived`, without showing it. */
-  findSessions: (node: NodeId, words: string, archived: boolean) => Promise<SessionSearch>
+  /** What `node`'s server, or its process `instance`, finds for `words` in every project, among the
+   * archived sessions when `archived`, without showing it. */
+  findSessions: (node: NodeId, instance: string | undefined, words: string, archived: boolean) => Promise<SessionSearch>
 }
 
 const rowId = (row: ListedSession) => row.id
@@ -631,7 +631,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         }
       },
       clearSearch,
-      findSessions: (node, words, archived) => sessionsApi(fetch, storage, node).search(words, null, archived),
+      findSessions: (node, instance, words, archived) => sessionsApi(fetch, storage, node, instance).search(words, null, archived),
     }
   }
 }

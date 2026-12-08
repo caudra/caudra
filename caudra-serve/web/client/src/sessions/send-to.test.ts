@@ -3,7 +3,9 @@ import { expect, test } from "bun:test"
 import { tabId, type CenterTab } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { nodeIdSchema, SELF_NODE } from "@/lib/node"
-import type { Project, ProjectSession } from "@/projects/api"
+import { emptySession } from "@/chat/reducer"
+import type { LinkedNode } from "@/nodes/api"
+import type { Project, ProjectSession, Worktree } from "@/projects/api"
 import type { SessionMatch } from "@/sessions/api"
 import {
   appSessionUsers,
@@ -25,6 +27,7 @@ import {
   SAME_WORKTREE,
   sendTo,
   sourcePlace,
+  noLongerAvailable,
   targetCandidates,
   type Candidate,
   type Signals,
@@ -85,12 +88,14 @@ const status = (id: string, state: SessionStatus["state"]): SessionStatus => ({ 
 const ids = (candidates: Candidate[]) => candidates.map((candidate) => candidate.id)
 const groups = (candidates: Candidate[]) => Object.fromEntries(candidates.map((candidate) => [candidate.id, candidate.group]))
 const reasons = (candidates: Candidate[], id: string) => candidates.find((candidate) => candidate.id === id)?.reasons
+const ranked = (state: AppState, source: Source, signals: Signals) => targetCandidates(state, source, signals).candidates
+const remember = (app: AppStore, source: Source, id: string, node = SELF_NODE) => app.getState().rememberTarget(source, { id, title: `Session ${id}`, node, cwd: ROOT })
 
 test("the session chosen before leads, then the open one, then those that suit the file by visits and then change", () => {
   const app = store()
-  app.getState().rememberTarget(FILE, CHOSEN.id)
+  remember(app, FILE, CHOSEN.id)
 
-  const candidates = targetCandidates(app.getState(), FILE, SIGNALS)
+  const candidates = ranked(app.getState(), FILE, SIGNALS)
 
   expect(ids(candidates)).toEqual([CHOSEN.id, ROUTED.id, VISITED.id, OLDER.id, ELSEWHERE.id])
   expect(groups(candidates)).toEqual({ chosen: "suggested", routed: "suggested", visited: "suggested", older: "suggested", elsewhere: "finished" })
@@ -100,14 +105,14 @@ test("the session chosen before leads, then the open one, then those that suit t
 })
 
 test("the open session ranks with the rest when the file lies outside its folder", () => {
-  const candidates = targetCandidates(store().getState(), FILE, { ...SIGNALS, routed: ELSEWHERE.id })
+  const candidates = ranked(store().getState(), FILE, { ...SIGNALS, routed: ELSEWHERE.id })
 
   expect(ids(candidates).at(-1)).toBe(ELSEWHERE.id)
   expect(reasons(candidates, ELSEWHERE.id)).toEqual([])
 })
 
 test("a source with no place puts the open session first, then the sessions it names", () => {
-  const candidates = targetCandidates(store().getState(), APP_SOURCE, { ...SIGNALS, linked: [{ id: CHOSEN.id, reason: MADE_THIS }] })
+  const candidates = ranked(store().getState(), APP_SOURCE, { ...SIGNALS, linked: [{ id: CHOSEN.id, reason: MADE_THIS }] })
 
   expect(ids(candidates).slice(0, 2)).toEqual([ROUTED.id, CHOSEN.id])
   expect(reasons(candidates, ROUTED.id)).toEqual([OPEN_NOW])
@@ -123,10 +128,10 @@ test.each([
   ["a choice", VISITED.id, [VISITED.id, OLDER.id, CHOSEN.id, ELSEWHERE.id, ROUTED.id]],
 ])("the sessions that used an app lead after %s, the latest first, ahead of the open one", (_, chosen, expected) => {
   const app = store()
-  if (chosen !== null) app.getState().rememberTarget(APP_SOURCE, chosen)
+  if (chosen !== null) remember(app, APP_SOURCE, chosen)
   app.setState({ appSessionUsers: { [APP_SOURCE.app]: USERS } })
 
-  const candidates = targetCandidates(app.getState(), APP_SOURCE, SIGNALS)
+  const candidates = ranked(app.getState(), APP_SOURCE, SIGNALS)
 
   expect(ids(candidates).slice(0, expected.length)).toEqual(expected)
   expect(ids(candidates)).not.toContain(UNKNOWN_SESSION)
@@ -139,8 +144,8 @@ test("only the app that a session used ranks it first", () => {
   const app = store()
   app.setState({ appSessionUsers: { other: USERS } })
 
-  expect(ids(targetCandidates(app.getState(), APP_SOURCE, SIGNALS))[0]).toBe(ROUTED.id)
-  expect(ids(targetCandidates(app.getState(), FILE, SIGNALS))[0]).toBe(ROUTED.id)
+  expect(ids(ranked(app.getState(), APP_SOURCE, SIGNALS))[0]).toBe(ROUTED.id)
+  expect(ids(ranked(app.getState(), FILE, SIGNALS))[0]).toBe(ROUTED.id)
 })
 
 test.each([
@@ -153,9 +158,9 @@ test.each([
 
 test("a session left out lists nowhere, even when open or chosen before", () => {
   const app = store()
-  app.getState().rememberTarget(FILE, ROUTED.id)
+  remember(app, FILE, ROUTED.id)
 
-  const candidates = targetCandidates(app.getState(), FILE, { ...SIGNALS, except: ROUTED.id })
+  const candidates = ranked(app.getState(), FILE, { ...SIGNALS, except: ROUTED.id })
 
   expect(ids(candidates)).toEqual([VISITED.id, OLDER.id, CHOSEN.id, ELSEWHERE.id])
 })
@@ -163,9 +168,9 @@ test("a session left out lists nowhere, even when open or chosen before", () => 
 test("a browser tab names the sessions of its project, and keeps its choice on the tab", () => {
   const app = store()
   app.getState().openCenterTab(BROWSER_TAB)
-  app.getState().rememberTarget(BROWSER, OLDER.id)
+  remember(app, BROWSER, OLDER.id)
 
-  const candidates = targetCandidates(app.getState(), BROWSER, { ...SIGNALS, routed: null })
+  const candidates = ranked(app.getState(), BROWSER, { ...SIGNALS, routed: null })
 
   expect(app.getState().center.tabs[BROWSER_ID]).toEqual({ ...BROWSER_TAB, target: OLDER.id })
   expect(app.getState().sendTargets).toEqual({})
@@ -184,7 +189,7 @@ test("sessions that need the user or work list under their own groups, and archi
     },
   } as Partial<AppState>)
 
-  const candidates = targetCandidates(app.getState(), FILE, SIGNALS)
+  const candidates = ranked(app.getState(), FILE, SIGNALS)
 
   expect(groups(candidates)).toMatchObject({ elsewhere: "needs", working: "working" })
   expect(ids(candidates)).not.toContain("archived")
@@ -195,7 +200,7 @@ test("only the leading few suggest themselves, and only the latest that rest are
   const many = Array.from({ length: MAX_SUGGESTED + MAX_FINISHED + 2 }, (_, index) => session(`many-${index}`, index))
   const crowded = { ...APP, sessions: many }
 
-  const candidates = targetCandidates(store([crowded]).getState(), FILE, { ...SIGNALS, routed: null })
+  const candidates = ranked(store([crowded]).getState(), FILE, { ...SIGNALS, routed: null })
 
   expect(candidates.filter((candidate) => candidate.group === "suggested")).toHaveLength(MAX_SUGGESTED)
   expect(candidates.filter((candidate) => candidate.group === "finished")).toHaveLength(MAX_FINISHED)
@@ -204,8 +209,8 @@ test("only the leading few suggest themselves, and only the latest that rest are
 test("a choice outlives the page, and the oldest choices go once there are too many", () => {
   const storage = memoryStorage()
   const app = store([APP], storage)
-  for (let index = 0; index <= MAX_SEND_TARGETS; index++) app.getState().rememberTarget({ kind: "other", key: `item-${index}` }, CHOSEN.id)
-  app.getState().rememberTarget(FILE, ROUTED.id)
+  for (let index = 0; index <= MAX_SEND_TARGETS; index++) remember(app, { kind: "other", key: `item-${index}` }, CHOSEN.id)
+  remember(app, FILE, ROUTED.id)
   app.getState().rememberProject({ node: SELF_NODE, root: ROOT })
 
   const reloaded = store([APP], storage).getState()
@@ -213,6 +218,7 @@ test("a choice outlives the page, and the oldest choices go once there are too m
   expect(Object.keys(reloaded.sendTargets)).toHaveLength(MAX_SEND_TARGETS)
   expect(reloaded.sendTargets).not.toHaveProperty("other:item-0")
   expect(Object.values(reloaded.sendTargets).at(-1)).toBe(ROUTED.id)
+  expect(reloaded.targetSessions[ROUTED.id]).toEqual({ id: ROUTED.id, title: `Session ${ROUTED.id}`, node: SELF_NODE, cwd: ROOT })
   expect(reloaded.lastProject).toEqual({ node: SELF_NODE, root: ROOT })
   storage.setItem(SEND_TARGETS_KEY, "broken")
   expect(store([APP], storage).getState().sendTargets).toEqual({})
@@ -220,7 +226,7 @@ test("a choice outlives the page, and the oldest choices go once there are too m
 
 test("a target that cannot take the file refuses it, and one that can keeps it and becomes the choice", () => {
   const app = store()
-  const candidates = targetCandidates(app.getState(), FILE, SIGNALS)
+  const candidates = ranked(app.getState(), FILE, SIGNALS)
   const outside = candidates.find((candidate) => candidate.id === ELSEWHERE.id)!
   const inside = candidates.find((candidate) => candidate.id === OLDER.id)!
   const fileBuild = fileMentions(FILE, [PATH])
@@ -230,12 +236,12 @@ test("a target that cannot take the file refuses it, and one that can keeps it a
   expect(app.getState().drafts[ELSEWHERE.id]).toBeUndefined()
   expect(sendTo(app.getState(), FILE, inside, fileBuild)).toEqual({ sent: true, title: inside.title, label: PATH })
   expect(app.getState().drafts[OLDER.id]?.attachments.map((attachment) => attachment.name)).toEqual([PATH])
-  expect(ids(targetCandidates(app.getState(), FILE, SIGNALS))[0]).toBe(OLDER.id)
+  expect(ids(ranked(app.getState(), FILE, SIGNALS))[0]).toBe(OLDER.id)
 })
 
 test("a context goes through the composer, which refuses an empty one", () => {
   const app = store()
-  const target = targetCandidates(app.getState(), APP_SOURCE, SIGNALS)[0]!
+  const target = targetCandidates(app.getState(), APP_SOURCE, SIGNALS).target!
 
   expect(sendTo(app.getState(), APP_SOURCE, target, () => ({ context: { label: "Run log", text: " " } }))).toEqual({ sent: false, refused: null })
   expect(sendTo(app.getState(), APP_SOURCE, target, () => ({ context: { label: "Run log", text: "Done" } }))).toEqual({ sent: true, title: target.title, label: "Run log" })
@@ -246,7 +252,7 @@ test("a search adds what the page did not list, older or archived, and filtering
   const found = foundCandidates([match(OLDER.id), match("gone")], true, new Set([OLDER.id]))
 
   expect(found).toEqual([{ id: "gone", title: "Untitled session", node: SELF_NODE, cwd: OTHER_ROOT, group: "archived", reasons: [] }])
-  const candidates = targetCandidates(store().getState(), FILE, SIGNALS)
+  const candidates = ranked(store().getState(), FILE, SIGNALS)
   expect(ids(matchingCandidates(candidates, "other session"))).toEqual([ELSEWHERE.id])
 })
 
@@ -260,4 +266,66 @@ test("a new session starts where the source is, or in the project used last", ()
   expect(defaultProject(app.getState(), choices)?.root).toBe(ROOT)
   app.getState().rememberProject({ node: SELF_NODE, root: OTHER_ROOT })
   expect(defaultProject(app.getState(), choices)?.root).toBe(OTHER_ROOT)
+})
+
+const FOUND = "found"
+const LINKED_MACHINE = { id: OTHER_NODE, kind: "remote", label: "Lab", online: true, revoked_at: null, instances: [], sessions: { total: 0, offline: 0 } } as unknown as LinkedNode
+
+test("a session chosen from a search stays the target though no list shows it", () => {
+  const app = store()
+  app.getState().rememberTarget(APP_SOURCE, { id: FOUND, title: "Found by search", node: SELF_NODE, cwd: OTHER_ROOT })
+
+  const { candidates, target, lost } = targetCandidates(app.getState(), APP_SOURCE, SIGNALS)
+
+  expect(target).toMatchObject({ id: FOUND, title: "Found by search", cwd: OTHER_ROOT, reasons: [CHOSEN_BEFORE] })
+  expect(ids(candidates)[0]).toBe(FOUND)
+  expect(lost).toBeNull()
+})
+
+const GONE = "gone"
+
+test.each([
+  ["archived", SELF_NODE, (app: AppStore) => app.setState({ archived: [{ id: GONE, cwd: ROOT, title: null, name: "Put away", archivedAt: 1 }] })],
+  ["deleted", SELF_NODE, (app: AppStore) => app.setState({ sessions: { [GONE]: { ...emptySession(GONE, ROOT), missing: true } } })],
+  ["on a machine that went offline", OTHER_NODE, (app: AppStore) => app.setState({ nodeListing: { kind: "listed", nodes: [{ ...LINKED_MACHINE, online: false }] } })],
+] as const)("a chosen session that is %s is not replaced by another, and takes nothing", (_, node, lose) => {
+  const app = store()
+  const chosen: Candidate = { id: GONE, title: "Gone away", node, cwd: ROOT, group: "suggested", reasons: [] }
+  app.getState().rememberTarget(FILE, chosen)
+  lose(app)
+
+  const { candidates, target, lost } = targetCandidates(app.getState(), FILE, SIGNALS)
+
+  expect(target).toBeNull()
+  expect(lost).toEqual({ id: GONE, title: chosen.title, node, cwd: ROOT })
+  expect(ids(candidates)).toContain(ROUTED.id)
+  expect(sendTo(app.getState(), FILE, chosen, fileMentions(FILE, [PATH]))).toEqual({ sent: false, refused: noLongerAvailable(chosen.title) })
+})
+
+test("without a session that suits the file, nothing is added to in one click", () => {
+  const { candidates, target } = targetCandidates(store([OTHER]).getState(), FILE, { ...SIGNALS, routed: ELSEWHERE.id })
+
+  expect(ids(candidates)).toEqual([ELSEWHERE.id])
+  expect(target).toBeNull()
+})
+
+test("a session on a machine that is offline is never the default", () => {
+  const app = store([])
+  app.setState({ nodeListing: { kind: "listed", nodes: [{ ...LINKED_MACHINE, online: false }] }, nodeProjects: { [OTHER_NODE]: [{ ...APP, node: OTHER_NODE }] } })
+
+  const { candidates, target } = targetCandidates(app.getState(), APP_SOURCE, { ...SIGNALS, routed: null })
+
+  expect(candidates.length).toBeGreaterThan(0)
+  expect(target).toBeNull()
+})
+
+test("a session in another worktree of the project suits a picture of the file, but not a mention of it", () => {
+  const tree = (root: string, sessions: ProjectSession[], main: boolean): Worktree => ({ id: root, root, branch: null, main, sessions })
+  const linked = session("linked", 9, `${ROOT}-feature`)
+  const project: Project = { ...APP, sessions: [], worktrees: [tree(ROOT, [], true), tree(`${ROOT}-feature`, [linked], false)] }
+  const state = store([project]).getState()
+
+  expect(targetCandidates(state, FILE, { ...SIGNALS, routed: null }).target?.id).toBe(linked.id)
+  expect(reasons(ranked(state, FILE, { ...SIGNALS, routed: null }), linked.id)).toEqual([SAME_PROJECT])
+  expect(targetCandidates(state, FILE, { ...SIGNALS, routed: null, mentions: true }).target).toBeNull()
 })

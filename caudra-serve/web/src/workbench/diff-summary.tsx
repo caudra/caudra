@@ -7,6 +7,7 @@ import { COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
 import { SendToSession } from "#web/sessions/send-to-session"
 import { useSendTo } from "#web/sessions/use-send-to"
 import { errorMessage } from "@/lib/error-message"
+import type { WorktreeFile } from "@/sessions/source"
 import type { workbenchClient } from "@/workbench/client"
 import type { DiffQuery } from "@/workbench/schema"
 import { summaryAttachment } from "@/workbench/summary"
@@ -17,10 +18,11 @@ const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
 type Summary = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; text: string }
 
 /** What changed in the drawing or workbook of the diff `query` names, told by the server as the
- * agent reads it, read again when `refresh` changes, with ways to copy it or add it to a session. */
-export function DiffSummary({ client, query, refresh }: { client: ReturnType<typeof workbenchClient>; query: DiffQuery; refresh: unknown }) {
+ * agent reads it, read again when `refresh` changes, with ways to copy it or add it to a session
+ * that works where `file` is. */
+export function DiffSummary({ client, query, file, refresh }: { client: ReturnType<typeof workbenchClient>; query: DiffQuery; file: WorktreeFile; refresh: unknown }) {
   const [summary, setSummary] = useState<Summary>({ kind: "loading" })
-  const sendTo = useSendTo({ kind: "other", key: `summary:${query.path}` })
+  const sendTo = useSendTo(file)
   const copied = useCopied()
   const key = JSON.stringify(query)
   useEffect(() => {

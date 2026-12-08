@@ -106,9 +106,11 @@ export type ChatTab = Extract<CenterTab, { kind: "chat" }>
  *   it is a new chat, else a new tab opens
  * - `group`: in that pane, at `index` among its tabs when given
  * - `split`: in a new pane on the `split` edge of pane `beside`
- * - `bind`: in place of the new chat tab that started it */
+ * - `bind`: in place of the new chat tab that started it
+ * - `background`: nowhere, leaving the address and the tabs as they are */
 export type ChatPlacement =
   | "route"
+  | "background"
   | "follow"
   | "retarget"
   | "tab"
@@ -593,7 +595,7 @@ export function splitWith(layout: CenterLayout, id: TabId, target: GroupId, edge
 
 /** Shows the chat `tab` as `placement` says. */
 export function placeChat(layout: CenterLayout, tab: ChatTab, placement: ChatPlacement, newId: () => string): CenterLayout {
-  if (placement === "route") return layout
+  if (placement === "route" || placement === "background") return layout
   const id = tabId(tab)
   const open = layout.tabs[id] !== undefined
   if (typeof placement === "object") {

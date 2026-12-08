@@ -133,7 +133,7 @@ function Diff({ id, tab, hosted: { workbench, client, worktree } }: DiffTabProps
         : <Suspense fallback={<p className="wb-empty">Loading file…</p>}><CodeEditor path={path} value={diff.value.new} line={1} reveal={0} /></Suspense>
       : rendered && rendersAs !== null && diff.kind === "ready"
         ? <Suspense fallback={<p className="wb-empty">Loading preview…</p>}><RenderedDiff kind={rendersAs} client={client} query={query} old={diff.value.old} next={diff.value.new} draft={draft} /></Suspense>
-        : <DiffBody path={path} diff={diff} origin={{ client, query }} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
+        : <DiffBody path={path} diff={diff} origin={{ client, query, file: source }} split={!smallScreen && split && fits} edit={edit} actions={hunks} />}
     {dialog && <WorkbenchDialog action={dialog} close={() => setDialog(null)} />}
   </CiteToSession>
 }

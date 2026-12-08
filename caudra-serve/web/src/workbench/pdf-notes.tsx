@@ -13,7 +13,7 @@ import { randomId } from "@/lib/random-id"
 import type { PdfMedia } from "@/media/model"
 import type { Made, Prepare } from "@/sessions/send-to"
 import type { WorktreeFile } from "@/sessions/source"
-import { sessionFeatures } from "@/store"
+import { targetFeatures } from "@/store"
 import type { Stream } from "@/workbench/schema"
 import { NotesList, type NoteAction } from "#web/annotate/notes-list"
 import { MARKS_FAILED, canvasPicture, drawMarks, type Picture } from "#web/annotate/render"
@@ -197,7 +197,7 @@ export default function PdfNotes({
   }
   const prepare: Prepare = (target, state) =>
     loaded &&
-    attach(loaded, sessionFeatures(state, target.id).includes(PDF_FEATURE)).catch((error: unknown) => {
+    attach(loaded, targetFeatures(state, target).includes(PDF_FEATURE)).catch((error: unknown) => {
       if (!changedSince(error)) throw error
       left()
       return null

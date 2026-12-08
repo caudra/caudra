@@ -506,3 +506,12 @@
   display: block;
   color: var(--muted-foreground);
 }
+.browser-target {
+  max-width: 12rem;
+  overflow: hidden;
+  padding: 0 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}

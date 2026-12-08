@@ -9,7 +9,7 @@ import type { workbenchClient } from "@/workbench/client"
 import type { DiffQuery } from "@/workbench/schema"
 import { SENT_SUMMARY_NAME, summaryBlock, summaryName } from "@/workbench/summary"
 import { COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
-import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
+import { ADD_TO_TARGET, listTarget, targetFile } from "#web/test/send-target"
 import { DiffSummary } from "./diff-summary"
 
 const SESSION = "s"
@@ -54,7 +54,7 @@ async function shown(read: () => Promise<{ text: string }>) {
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><DiffSummary client={client} query={QUERY} refresh={null} /></StoreContext.Provider>
+      <StoreContext.Provider value={store}><DiffSummary client={client} query={QUERY} file={targetFile(PATH)} refresh={null} /></StoreContext.Provider>
     </RouterContextProvider>,
   ))
   return { host, asked }

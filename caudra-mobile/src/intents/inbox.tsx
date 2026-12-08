@@ -8,13 +8,13 @@ import { featureNotice } from "@/connection/compatibility"
 import { errorMessage } from "@/lib/error-message"
 import { PROMPT_LINK_SCHEME } from "@/navigation/prompt-link"
 import type { ListedSession } from "@/sessions/api"
-import { sessionFeatures, StoreContext, type AppStore } from "@/store"
+import { StoreContext, targetFeatures, type AppStore } from "@/store"
 import { fileAttachment } from "~/composer/pick-attachment"
 import { handOff } from "~/intents/handoff"
 import { tookLaunchShare } from "~/intents/launch-share"
-import { SendToSheet, SHARE_SOURCE, type ShareTarget } from "~/intents/send-to"
+import { SendToSheet, type ShareTarget } from "~/intents/send-to"
 import { createShareQueue, type ShareQueue } from "~/intents/share-queue"
-import { SHARE_LIMITS, sharedDraft } from "~/intents/shared-draft"
+import { SHARE_LIMITS, SHARE_SOURCE, sharedDraft } from "~/intents/shared-draft"
 import { appShortcuts } from "~/intents/shortcuts"
 import { chatHref, newSessionHref } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
@@ -56,14 +56,14 @@ function useAppShortcuts(server: ServerConnection | null) {
 /** Fills the composer `target` names with `shared`, then opens it. A session it fills leads the next share. */
 async function deliver(store: AppStore, shared: SharedContent, target: ShareTarget) {
   const state = store.getState()
-  const features = target.kind === "session" ? sessionFeatures(state, target.session.id) : state.serverFeatures
+  const features = target.kind === "session" ? targetFeatures(state, target.session) : state.serverFeatures
   const pdfNotice = featureNotice(features, PDF_FEATURE, PDF_LABEL)
   const { draft, problems } = await sharedDraft(shared, (file) => fileAttachment(file, pdfNotice))
   const refusal = target.kind === "new" ? draftRefusal(draft) : store.getState().updateOutsideDraft(target.session.id, (current) => joinedDrafts(current, draft))
   if (target.kind === "new") {
     router.navigate(newSessionHref(handOff(draft)))
   } else {
-    if (refusal === null) state.rememberTarget(SHARE_SOURCE, target.session.id)
+    if (refusal === null) state.rememberTarget(SHARE_SOURCE, target.session)
     router.navigate(chatHref(target.session.node, target.session.id))
   }
   return refusal === null ? problems : [...problems, refusal]

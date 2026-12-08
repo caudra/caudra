@@ -12,7 +12,7 @@ import { NEW_SESSION, NewSession, type NewSessionStart } from "~/sessions/new-se
 function opening(params: LinkParams): NewSessionStart {
   const { prompt, node, project } = newSessionLink(params)
   const share = typeof params.share === "string" ? handedOff(params.share) : undefined
-  return { draft: share ?? { text: prompt, attachments: [] }, node, project, handoff: handoffOf(params) }
+  return { draft: share ?? { text: prompt, attachments: [] }, node, project, handoff: handoffOf(params), ...(share === undefined ? {} : { share: true }) }
 }
 
 export default function NewSessionScreen() {

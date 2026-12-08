@@ -50,6 +50,7 @@ import { RENAME_SESSION } from "@/sessions/rename"
 import { fileMentions } from "@/sessions/send-to"
 import type { WorktreeFile } from "@/sessions/source"
 import { SessionMenuFor } from "#web/sessions/send-to-session"
+import { MENTIONS } from "#web/sessions/use-send-to"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
 import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-directory"
@@ -393,7 +394,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
       {changes !== null && <Item onSelect={() => open.diff(tab, tab.path, changes)}><FileDiffIcon />Open changes</Item>}
       {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</Item>}
       {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}><FileIcon />Open file</Item>}
-      {source && (attachDrawing || !drawing) && <SessionMenuFor kind={kind} source={source} build={attachDrawing ?? fileMentions(source, [tab.path])} />}
+      {source && (attachDrawing || !drawing) && <SessionMenuFor kind={kind} source={source} options={attachDrawing ? undefined : MENTIONS} build={attachDrawing ?? fileMentions(source, [tab.path])} />}
       <Separator />
       <CompareItems target={tabCompareItem(tab)} kind={kind} revision />
     </>

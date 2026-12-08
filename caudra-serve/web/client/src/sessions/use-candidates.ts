@@ -1,43 +1,72 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
+import { shallow } from "zustand/shallow"
 
 import { useAppSessionUsers } from "@/headless/use-apps"
-import { useKept } from "@/lib/use-kept"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { shared } from "@/lib/share"
+import { SELF_NODE, nodeIdSchema, type NodeId } from "@/lib/node"
 import type { SessionMatch } from "@/sessions/api"
 import {
   foundCandidates,
   INDEXING,
   matchingCandidates,
   NO_MATCHES,
+  rankState,
+  rankTargets,
   SEARCHING,
   TARGET_GROUPS,
-  targetCandidates,
   type Candidate,
+  type Ranked,
+  type RankState,
   type Signals,
 } from "@/sessions/send-to"
-import type { Source } from "@/sessions/source"
+import { sourceKey, type Source } from "@/sessions/source"
 import { NOT_LISTED, useActiveOutside } from "@/sessions/use-organized"
 import { linkedMachines, useApp } from "@/store"
 
 export const SEARCH_DELAY_MS = 250
 const NOTHING_FOUND: Candidate[] = []
 
-type Answer = { node: NodeId; archived: boolean; matches: SessionMatch[]; indexing: boolean }
+type Searched = { node: NodeId; instance?: string }
+type Answer = Searched & { archived: boolean; matches: SessionMatch[]; indexing: boolean }
 
-/** The sessions `source` can add to, as {@link targetCandidates} ranks them, with the sessions that
- * wait or work outside the list and, for an app, those that used it learned first. */
-export function useCandidates(source: Source, signals: Omit<Signals, "now">): Candidate[] {
+type Ranking = { key: string; inputs: RankState; signals: Signals; ranked: Ranked }
+
+/** The sessions `source` can add to, as {@link rankTargets} ranks them, and for an app with the
+ * sessions that used it learned first. It ranks them again only as what ranks them changes, and an
+ * answer equal to the last keeps its identity. */
+export function useCandidates(source: Source, { routed, visits, linked, except, mentions }: Omit<Signals, "now">): Ranked {
   const [now] = useState(Date.now)
-  useActiveOutside(NOT_LISTED)
+  const last = useRef<Ranking | null>(null)
   useAppSessionUsers(source.kind === "app" ? source.app : null)
-  return useApp(useKept((state) => targetCandidates(state, source, { ...signals, now })))
+  return useApp((state) => {
+    const key = sourceKey(source)
+    const inputs = rankState(state, source)
+    const signals: Signals = { routed, visits, linked, except, mentions, now }
+    const previous = last.current
+    if (previous !== null && previous.key === key && shallow(previous.inputs, inputs) && shallow(previous.signals, signals)) return previous.ranked
+    const ranked = shared(previous?.ranked, rankTargets(inputs, source, signals))
+    last.current = { key, inputs, signals, ranked }
+    return ranked
+  })
 }
 
-/** What the server of each linked machine finds for `query` beyond `shown` and `except`, older and archived
- * sessions alike, asked once the typing pauses and again while an index catches up. */
+function searchedKey({ node, instance }: Searched): string {
+  return instance === undefined ? node : `${node}\n${instance}`
+}
+
+function searchedOf(key: string): Searched {
+  const [node, instance] = key.split("\n")
+  return { node: nodeIdSchema.parse(node), ...(instance === undefined ? {} : { instance }) }
+}
+
+/** What the server finds for `query` beyond `shown` and `except`, and each process of every linked
+ * machine, older and archived sessions alike, asked once the typing pauses and again while an index
+ * catches up. */
 function useFoundSessions(query: string, shown: readonly Candidate[], except?: string): { found: Candidate[]; searching: boolean; indexing: boolean } {
-  const nodes = useApp(useShallow((state) => [SELF_NODE, ...linkedMachines(state).map((machine) => machine.id)]))
+  const searched = useApp(
+    useShallow((state) => [SELF_NODE, ...linkedMachines(state).flatMap((machine) => machine.instances.map(({ instance }) => searchedKey({ node: machine.id, instance })))])
+  )
   const findSessions = useApp((state) => state.findSessions)
   const [answers, setAnswers] = useState<Answer[]>([])
   const [searching, setSearching] = useState(false)
@@ -47,16 +76,17 @@ function useFoundSessions(query: string, shown: readonly Candidate[], except?: s
     setSearching(words !== "")
     if (words === "") return
     let disposed = false
-    const ask = async (node: NodeId, archived: boolean) => {
+    const ask = async (key: string, archived: boolean) => {
+      const where = searchedOf(key)
       for (let indexing = true; indexing && !disposed; ) {
-        const answer = await findSessions(node, words, archived)
+        const answer = await findSessions(where.node, where.instance, words, archived)
         if (disposed) return
         indexing = answer.indexing
-        setAnswers((previous) => [...previous.filter((other) => other.node !== node || other.archived !== archived), { node, archived, ...answer }])
+        setAnswers((previous) => [...previous.filter((other) => searchedKey(other) !== key || other.archived !== archived), { ...where, archived, ...answer }])
       }
     }
     const timer = setTimeout(() => {
-      const asked = nodes.flatMap((node) => [false, true].map((archived) => ask(node, archived).catch((error: unknown) => console.debug("Caudra did not search a machine's sessions", error))))
+      const asked = searched.flatMap((key) => [false, true].map((archived) => ask(key, archived).catch((error: unknown) => console.debug("Caudra did not search a machine's sessions", error))))
       void Promise.all(asked).then(() => {
         if (!disposed) setSearching(false)
       })
@@ -65,7 +95,7 @@ function useFoundSessions(query: string, shown: readonly Candidate[], except?: s
       disposed = true
       clearTimeout(timer)
     }
-  }, [words, nodes, findSessions])
+  }, [words, searched, findSessions])
   if (words === "") return { found: NOTHING_FOUND, searching: false, indexing: false }
   const seen = new Set(shown.map((candidate) => candidate.id))
   if (except !== undefined) seen.add(except)
@@ -80,11 +110,16 @@ function useFoundSessions(query: string, shown: readonly Candidate[], except?: s
 }
 
 /** What a picker lists for `query`, by group: the `candidates` that match it, then what servers find
- * beyond them and `except`, and what it says under them while it searches or finds nothing. */
+ * beyond them and `except`, such as a session that matches only by what was said in it, which lists
+ * as its candidate where it is one, and what it says under them while it searches or finds nothing.
+ * The sessions that wait or work outside the page's lists are learned while it shows. */
 export function usePickerRows(query: string, candidates: readonly Candidate[], except?: string): { rows: Candidate[]; status: string | null } {
+  useActiveOutside(NOT_LISTED)
   const local = matchingCandidates(candidates, query)
-  const { found, searching, indexing } = useFoundSessions(query, candidates, except)
-  const rows = TARGET_GROUPS.flatMap((group) => [...local, ...found].filter((candidate) => candidate.group === group))
+  const { found, searching, indexing } = useFoundSessions(query, local, except)
+  const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]))
+  const listed = [...local, ...found.map((candidate) => byId.get(candidate.id) ?? candidate)]
+  const rows = TARGET_GROUPS.flatMap((group) => listed.filter((candidate) => candidate.group === group))
   const status = searching ? SEARCHING : indexing ? INDEXING : rows.length === 0 && query.trim() !== "" ? NO_MATCHES : null
   return { rows, status }
 }

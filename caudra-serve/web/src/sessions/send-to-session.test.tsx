@@ -3,17 +3,20 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, type MouseEvent as ReactMouseEvent } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import type { ChatPlacement } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project, ProjectSession } from "@/projects/api"
 import type { SessionMatch } from "@/sessions/api"
 import { GROUP_LABELS, SEARCH_SESSIONS, SEARCHING, type Build } from "@/sessions/send-to"
+import type { LinkedNode } from "@/nodes/api"
+import { nodeIdSchema } from "@/lib/node"
 import { sourceKey, type Source } from "@/sessions/source"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { appRouter } from "#web/router"
 import { toastsFromNow } from "#web/test/toasts"
 import { SEARCH_DELAY_MS } from "@/sessions/use-candidates"
-import { CHOOSE_SESSION, NEW_SESSION_PROJECT, SendToSession } from "./send-to-session"
+import { ADD_TO_SESSION, CHOOSE_SESSION, NEW_SESSION_PROJECT, SendToSession } from "./send-to-session"
 import { addedText, OPEN_CHAT, useSendTo, type SendToOptions } from "./use-send-to"
 
 declare global {
@@ -69,7 +72,7 @@ async function mount(source: Source, build: Build, setup: Partial<AppState> = {}
   })
   const open = mock((_session: unknown, _placement?: unknown) => undefined)
   const focusCenterTab = mock((_id: string) => undefined)
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string): Promise<string | null> => STARTED)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement): Promise<string | null> => STARTED)
   store.setState({ projectTree: [APP, SECOND], open, focusCenterTab, newSession, ...setup } as Partial<AppState>)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${OPEN.id}`] }))
   await router.load()
@@ -170,7 +173,7 @@ test("a session that cannot take the file says why and shows nothing", async () 
 test("typing filters the sessions and adds what the server finds, older and archived, once each", async () => {
   jest.useFakeTimers()
   const asked: boolean[] = []
-  const findSessions = async (_node: NodeId, _words: string, archived: boolean) => {
+  const findSessions = async (_node: NodeId, _instance: string | undefined, _words: string, archived: boolean) => {
     asked.push(archived)
     return { matches: archived ? [PUT_AWAY] : [OLDER, { ...OLDER, id: OPEN.id }], indexing: false }
   }
@@ -201,7 +204,100 @@ test("Ctrl+Enter starts a session in the project picked for a source with none, 
   })
   await press("Enter", { ctrlKey: true })
 
-  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined]])
+  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined, "tab"]])
   expect(store.getState().drafts[STARTED]?.attachments.map((attachment) => attachment.name)).toEqual([RUN_LOG.label])
   expect(store.getState().lastProject).toEqual({ node: SELF_NODE, root: ROOT })
+})
+
+const LAB = nodeIdSchema.parse("node_38phrs88j1p40fz73ewyzqpehv")
+const LAB_INSTANCE = "lab-1"
+const LAB_MACHINE = { id: LAB, kind: "remote", label: "Lab", online: true, revoked_at: null, instances: [{ instance: LAB_INSTANCE }], sessions: { total: 1, offline: 0 } } as unknown as LinkedNode
+const REMOTE: SessionMatch = { id: "remote", title: "Bench the parser", cwd: ROOT, time: "", snippet: [] }
+
+async function searchFor(words: string) {
+  await type(words)
+  await act(async () => jest.advanceTimersByTime(SEARCH_DELAY_MS))
+  await act(async () => {})
+}
+
+test("a session that matches only by what was said in it lists, from each process of a linked machine too", async () => {
+  jest.useFakeTimers()
+  const asked: string[] = []
+  const findSessions = async (node: NodeId, instance: string | undefined, _words: string, archived: boolean) => {
+    asked.push(`${node}/${instance ?? ""}`)
+    const placed = (match: SessionMatch): SessionMatch => (node === SELF_NODE ? match : { ...match, node, instance })
+    return { matches: archived ? [] : node === SELF_NODE ? [placed({ ...OLDER, id: OTHER.id, title: OTHER.title })] : [placed(REMOTE)], indexing: false }
+  }
+  await mount(FILE, fileBuild, { findSessions, nodeListing: { kind: "listed", nodes: [LAB_MACHINE] } })
+  await openPicker()
+
+  await searchFor("tokenizer")
+
+  expect(asked.toSorted()).toEqual([`${LAB}/${LAB_INSTANCE}`, `${LAB}/${LAB_INSTANCE}`, `${SELF_NODE}/`, `${SELF_NODE}/`])
+  expect(rows()).toEqual([OTHER.id, REMOTE.id])
+  expect(groupLabels()).toEqual([GROUP_LABELS.suggested, GROUP_LABELS.older])
+})
+
+test("a session picked from a search stays the one the source adds to", async () => {
+  jest.useFakeTimers()
+  const findSessions = async (_node: NodeId, _instance: string | undefined, _words: string, archived: boolean) => ({ matches: archived ? [] : [OLDER], indexing: false })
+  const { store } = await mount(FILE, fileBuild, { findSessions })
+  await openPicker()
+  await searchFor("old")
+
+  await act(async () => document.querySelector<HTMLElement>(`[data-session-id="${OLDER.id}"]`)!.click())
+
+  expect(store.getState().drafts[OLDER.id]?.attachments).toHaveLength(1)
+  expect(store.getState().targetSessions[OLDER.id]).toEqual({ id: OLDER.id, title: OLDER.title, node: SELF_NODE, cwd: ROOT })
+  expect(button(`Add to ${OLDER.title}`)).toBeDefined()
+})
+
+test("Enter while a search runs and nothing matches yet starts no session", async () => {
+  jest.useFakeTimers()
+  const { newSession } = await mount(APP_SOURCE, () => ({ context: RUN_LOG }), { findSessions: () => new Promise(() => undefined) })
+  await openPicker()
+
+  await type("nothing like it")
+  await press("Enter")
+
+  expect(rows()).toEqual([])
+  expect(newSession).not.toHaveBeenCalled()
+  expect(search()).not.toBeNull()
+})
+
+test("without a session that suits the file, the button names none and opens the picker", async () => {
+  await mount(FILE, fileBuild, { projectTree: [SECOND] })
+
+  await act(async () => button(ADD_TO_SESSION).click())
+
+  expect(search()).not.toBeNull()
+  expect(rows()).toEqual([ELSEWHERE.id])
+})
+
+test("the picker gives the focus back to the chevron as it closes, which also closes it", async () => {
+  await mount(FILE, fileBuild)
+  await openPicker()
+
+  await press("Escape")
+  // Radix gives the focus back in a task of its own once the picker leaves.
+  await act(() => new Promise((resolve) => setTimeout(resolve)))
+  expect(search()).toBeNull()
+  expect(document.activeElement).toBe(button(CHOOSE_SESSION))
+  await openPicker()
+  await openPicker()
+  expect(search()).toBeNull()
+})
+
+test("a source that stays in front starts a new session behind the page, with Open chat on the toast", async () => {
+  const { store, newSession, open } = await mount(FILE, fileBuild, {}, STAYS)
+  const toasts = toastsFromNow()
+  await openPicker()
+
+  await press("Enter", { ctrlKey: true })
+
+  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined, "background"]])
+  expect(store.getState().drafts[STARTED]?.attachments).toHaveLength(1)
+  expect(open).not.toHaveBeenCalled()
+  const actions = toasts().flatMap((entry) => ("action" in entry && entry.action && typeof entry.action === "object" && "label" in entry.action ? [entry.action.label] : []))
+  expect(actions).toEqual([OPEN_CHAT])
 })

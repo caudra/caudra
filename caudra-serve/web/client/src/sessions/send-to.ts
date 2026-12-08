@@ -1,5 +1,5 @@
 import type { AppSessionUser } from "@/apps/api"
-import { worktreeFileMention, type Attachment, type Context } from "@/composer/draft"
+import { worktreeFileMention, worktreePathIn, type Attachment, type Context } from "@/composer/draft"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { within } from "@/lib/paths"
 import { checkoutAt, inProject, placeLabel, type Project, type ProjectSession } from "@/projects/api"
@@ -9,9 +9,9 @@ import { sourceKey, type Source, type WorktreeFile } from "@/sessions/source"
 import { changedAt, TRIAGE_LABELS } from "@/sessions/triage"
 import { visitScore, type Visits } from "@/sessions/visits"
 import type { AppState } from "@/store"
-import { machineLabel, projectNode, remoteMachines } from "@/store/nodes"
+import { machineLabel, nodeOffline, projectNode, remoteMachines } from "@/store/nodes"
 import { projectsOf } from "@/store/projects"
-import type { ProjectChoice } from "@/store/send-targets"
+import type { ProjectChoice, TargetRef } from "@/store/send-targets"
 
 export const UNTITLED = "Untitled session"
 export const NEW_SESSION = "New session"
@@ -72,6 +72,24 @@ export interface Signals {
   now: number
   /** A session left out, such as the one a quote comes from. */
   except?: string
+  /** What the source adds names files of its worktree, so only a session working where they are
+   * can take it. */
+  mentions?: boolean
+}
+
+/** What of the store ranks the sessions for a source, so a control ranks them again only once
+ * this changes: the session the source chose before, and for an app the sessions that used it. */
+export type RankState = Pick<
+  AppState,
+  "listed" | "known" | "archived" | "sessions" | "statuses" | "unseenSessions" | "projectTree" | "nodeProjects" | "nodeListing" | "targetSessions"
+> & { remembered: string | null; users: readonly AppSessionUser[] }
+
+/** The sessions a source can add to, and the one it adds to in one click: null when none suits
+ * it, or while the one it chose before is out of reach, which `lost` names when the page knows it. */
+export interface Ranked {
+  candidates: Candidate[]
+  target: Candidate | null
+  lost: TargetRef | null
 }
 
 /** Where a new session for a source starts. */
@@ -105,12 +123,22 @@ export function outsideFiles(title: string, count: number): string {
   return `${title} works in another folder, so it cannot open ${count === 1 ? "this file" : "these files"}.`
 }
 
+export function noLongerAvailable(title: string): string {
+  return `${title} is no longer available. Pick another session.`
+}
+
+/** Whether a session working in `cwd` on `node` can name `path`, a file of the worktree at
+ * `source.root`: it works in that worktree, on the same machine. */
+function canMention(state: Pick<AppState, "nodeListing">, source: WorktreeFile, node: NodeId, cwd: string, path = source.path): boolean {
+  return projectNode(state, node) === projectNode(state, source.node) && worktreePathIn(cwd, source.root, path) !== null
+}
+
 /** Mentions of `paths`, files of the worktree at `source.root`, for a session that works in that
  * worktree on the same machine. Any other refuses them. */
 export function fileMentions(source: WorktreeFile, paths: readonly string[]): Build {
   return (target, state) => {
-    const here = projectNode(state, target.node) === projectNode(state, source.node)
-    const mentions = paths.map((path) => (here ? worktreeFileMention(target.cwd, source.root, path) : null))
+    if (!paths.every((path) => canMention(state, source, target.node, target.cwd, path))) return { refused: outsideFiles(target.title, paths.length) }
+    const mentions = paths.map((path) => worktreeFileMention(target.cwd, source.root, path))
     return mentions.every((mention) => mention !== null) ? { attachments: mentions } : { refused: outsideFiles(target.title, paths.length) }
   }
 }
@@ -130,12 +158,29 @@ function projectRow(session: ProjectSession, project: Project, node: NodeId): Li
   }
 }
 
+/** The sessions the store says are archived or deleted, whatever a row cached before says. */
+function goneSessions(state: Pick<AppState, "listed" | "known" | "archived" | "sessions">): Set<string> {
+  const archived = [...(state.listed ?? []), ...Object.values(state.known)].filter((row) => row.archivedAt != null)
+  const missing = Object.values(state.sessions).filter((session) => session.missing)
+  return new Set([...(state.archived ?? []), ...archived, ...missing].map((row) => row.id))
+}
+
+/** Whether `target` is out of reach now: archived, deleted, or on a machine that is offline. */
+export function targetGone(state: AppState, target: Pick<TargetRef, "id" | "node">): boolean {
+  return goneSessions(state).has(target.id) || nodeOffline(state, target.node)
+}
+
+function refRow(ref: TargetRef): ListedSession {
+  return { id: ref.id, cwd: ref.cwd, title: ref.title, name: ref.title, node: ref.node, ...(ref.instance === undefined ? {} : { instance: ref.instance }) }
+}
+
 /** Every session the page knows of and could add to: those lists showed, those the projects of
- * each machine hold, and those the page opened, each once and none archived. */
-function knownSessions(state: AppState): ListedSession[] {
-  const rows = new Map<string, ListedSession | null>()
+ * each machine hold, those the page opened, and the one the source chose before as it was chosen,
+ * each once and none of `gone`. */
+function knownSessions(state: RankState, gone: ReadonlySet<string>): ListedSession[] {
+  const rows = new Map<string, ListedSession>()
   const add = (row: ListedSession) => {
-    if (!rows.has(row.id)) rows.set(row.id, row.archivedAt == null ? row : null)
+    if (!gone.has(row.id) && !rows.has(row.id)) rows.set(row.id, row)
   }
   for (const row of state.listed ?? []) add(row)
   for (const row of Object.values(state.known)) add(row)
@@ -145,18 +190,25 @@ function knownSessions(state: AppState): ListedSession[] {
     }
   }
   for (const session of Object.values(state.sessions)) {
-    if (session.cwd !== null && !session.missing) add({ id: session.id, cwd: session.cwd, title: session.title, name: session.title ?? UNTITLED, node: session.node, instance: session.instance })
+    if (session.cwd !== null) add({ id: session.id, cwd: session.cwd, title: session.title, name: session.title ?? UNTITLED, node: session.node, instance: session.instance })
   }
-  return [...rows.values()].filter((row) => row !== null)
+  const { remembered } = state
+  if (remembered !== null && Object.hasOwn(state.targetSessions, remembered)) add(refRow(state.targetSessions[remembered]!))
+  return [...rows.values()]
 }
 
-/** Why `row` suits `source` by where it works, null when it cannot, or undefined for a source
+/** Why `row` suits `source` by where it works, null when it does not, or undefined for a source
  * that is nowhere. */
-function suitsFor(state: AppState, source: Source): ((row: ListedSession) => string | null) | undefined {
+function suitsFor(state: RankState, source: Source): ((row: ListedSession) => string | null) | undefined {
   const sameNode = (node: NodeId, row: ListedSession) => projectNode(state, nodeOf(row)) === projectNode(state, node)
   switch (source.kind) {
-    case "file":
-      return (row) => (sameNode(source.node, row) && worktreeFileMention(row.cwd, source.root, source.path) !== null ? SAME_WORKTREE : null)
+    case "file": {
+      const project = checkoutAt(source.root, projectsOf(state, projectNode(state, source.node)) ?? [])?.project
+      return (row) =>
+        canMention(state, source, nodeOf(row), row.cwd) ? SAME_WORKTREE
+        : project !== undefined && sameNode(source.node, row) && inProject(project, row.cwd) ? SAME_PROJECT
+        : null
+    }
     case "media":
       return (row) => (sameNode(source.node, row) && within(row.cwd, source.path) ? SAME_WORKTREE : null)
     case "browser": {
@@ -178,31 +230,39 @@ export function rememberedTarget(state: AppState, source: Source): string | null
   return (tab?.kind === "browser" || tab?.kind === "browser-new") && tab.target !== undefined ? tab.target : null
 }
 
-/** The sessions that used `users`' app, as signals for {@link targetCandidates}. */
-export function appSessionUsers(users: readonly AppSessionUser[]): Linked[] {
-  return users.map((user) => ({ id: user.session_id, reason: USED_VIA[user.via], usedAt: user.last_used_ms }))
+const NO_USERS: readonly AppSessionUser[] = []
+
+/** What of `state` ranks the sessions for `source`, as {@link RankState} says. */
+export function rankState(state: AppState, source: Source): RankState {
+  const { listed, known, archived, sessions, statuses, unseenSessions, projectTree, nodeProjects, nodeListing, targetSessions } = state
+  const users = source.kind === "app" && Object.hasOwn(state.appSessionUsers, source.app) ? state.appSessionUsers[source.app]! : NO_USERS
+  return { listed, known, archived, sessions, statuses, unseenSessions, projectTree, nodeProjects, nodeListing, targetSessions, remembered: rememberedTarget(state, source), users }
 }
 
-/** The sessions the source names: those `linked` names, and for an app those that used it last. */
-function sourceLinks(state: AppState, source: Source, linked: readonly Linked[]): readonly Linked[] {
-  const users = source.kind === "app" && Object.hasOwn(state.appSessionUsers, source.app) ? state.appSessionUsers[source.app]! : []
-  return users.length === 0 ? linked : [...appSessionUsers(users), ...linked]
+/** The sessions that used `users`' app, as signals for {@link rankTargets}. */
+export function appSessionUsers(users: readonly AppSessionUser[]): Linked[] {
+  return users.map((user) => ({ id: user.session_id, reason: USED_VIA[user.via], usedAt: user.last_used_ms }))
 }
 
 /** The sessions `source` can add to, the one it adds to by default first. The session it chose
  * last leads, then those that used the source, the latest first, then the open one where it suits
  * the source, then the sessions the source names or that work where it is, then those this browser
  * opened most and last, then the latest. The leading few that suit it are Suggested; the rest list
- * as what needs the user, what works, and the latest that rest. */
-export function targetCandidates(state: AppState, source: Source, signals: Signals): Candidate[] {
-  const remembered = rememberedTarget(state, source)
+ * as what needs the user, what works, and the latest that rest.
+ *
+ * The one it adds to in one click is the session it chose last while that is in reach and can take
+ * what it adds, else the first that suits it and works on a machine in reach. */
+export function rankTargets(state: RankState, source: Source, signals: Signals): Ranked {
+  const gone = goneSessions(state)
+  const remembered = state.remembered === signals.except ? null : state.remembered
   const suits = suitsFor(state, source)
+  const takes = (row: Pick<Candidate, "node" | "cwd">) => !signals.mentions || source.kind !== "file" || canMention(state, source, row.node, row.cwd)
   const named = new Map<string, { reasons: string[]; usedAt: number | null }>()
-  for (const { id, reason, usedAt } of sourceLinks(state, source, signals.linked)) {
+  for (const { id, reason, usedAt } of [...appSessionUsers(state.users), ...signals.linked]) {
     const known = named.get(id) ?? { reasons: [], usedAt: null }
     named.set(id, { reasons: [...known.reasons, reason], usedAt: usedAt === undefined ? known.usedAt : Math.max(usedAt, known.usedAt ?? usedAt) })
   }
-  const ranked = knownSessions(state)
+  const ranked = knownSessions(state, gone)
     .filter((row) => row.id !== signals.except)
     .map((row) => {
       const suited = suits?.(row)
@@ -220,12 +280,13 @@ export function targetCandidates(state: AppState, source: Source, signals: Signa
         ...(suited ? [suited] : []),
       ]
       const visit = Object.hasOwn(signals.visits, row.id) ? signals.visits[row.id]! : null
-      return { row, tier, reasons, used: usedAt ?? 0, visited: visit ? visitScore(visit.last, visit.count, signals.now) : 0, changed: changedAt(row) }
+      return { row, tier, reasons, suited, used: usedAt ?? 0, visited: visit ? visitScore(visit.last, visit.count, signals.now) : 0, changed: changedAt(row) }
     })
     .sort((a, b) => b.tier - a.tier || b.used - a.used || b.visited - a.visited || b.changed - a.changed || a.row.id.localeCompare(b.row.id))
   let suggested = 0
   let finished = 0
-  const listed = ranked.flatMap(({ row, tier, reasons }): Candidate[] => {
+  let target: Candidate | null = null
+  const listed = ranked.flatMap(({ row, tier, reasons, suited }): Candidate[] => {
     const pill = sessionAttention(state, row.id)
     let group: TargetGroup
     if (tier !== TIER.none && suggested < MAX_SUGGESTED) {
@@ -235,9 +296,19 @@ export function targetCandidates(state: AppState, source: Source, signals: Signa
     else if (pill === "working") group = "working"
     else if (finished++ < MAX_FINISHED) group = "finished"
     else return []
-    return [{ id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), ...(row.instance === undefined ? {} : { instance: row.instance }), cwd: row.cwd, group, reasons }]
+    const candidate: Candidate = { id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), ...(row.instance === undefined ? {} : { instance: row.instance }), cwd: row.cwd, group, reasons }
+    const reachable = !nodeOffline(state, candidate.node) && takes(candidate)
+    if (remembered === null && target === null && reachable && suited !== null) target = candidate
+    if (row.id === remembered && reachable) target = candidate
+    return [candidate]
   })
-  return listed.sort((a, b) => TARGET_GROUPS.indexOf(a.group) - TARGET_GROUPS.indexOf(b.group))
+  const lost = remembered !== null && target === null && Object.hasOwn(state.targetSessions, remembered) ? state.targetSessions[remembered]! : null
+  return { candidates: listed.sort((a, b) => TARGET_GROUPS.indexOf(a.group) - TARGET_GROUPS.indexOf(b.group)), target, lost }
+}
+
+/** {@link rankTargets} on the whole of `state`. */
+export function targetCandidates(state: AppState, source: Source, signals: Signals): Ranked {
+  return rankTargets(rankState(state, source), source, signals)
 }
 
 /** The `candidates` whose title or folder holds every word of `query`. */
@@ -315,12 +386,14 @@ export function defaultProject(state: AppState, choices: readonly SessionPlace[]
 }
 
 /** Adds what `build` makes for `target` to its draft and keeps `target` as the session `source`
- * adds to next. A refusal from `build` comes back to show; one from the composer it showed. */
+ * adds to next. A refusal from `build`, or a target out of reach by now, comes back to show; one
+ * from the composer it showed. */
 export function sendTo(state: AppState, source: Source, target: Candidate, build: Build): Sent {
+  if (targetGone(state, target)) return { sent: false, refused: noLongerAvailable(target.title) }
   const payload = build(target, state)
   if ("refused" in payload) return { sent: false, refused: payload.refused }
   const added = "context" in payload ? state.addContext(target.id, payload.context) : state.addAttachments(target.id, payload.attachments)
   if (!added) return { sent: false, refused: null }
-  state.rememberTarget(source, target.id)
+  state.rememberTarget(source, target)
   return { sent: true, title: target.title, label: payloadLabel(payload) }
 }

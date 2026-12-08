@@ -120,7 +120,7 @@ test("browser grabs an element into the composer and shows the page console", as
     await page.emulateMedia({ colorScheme: "dark" })
     await shot(page, `${info.project.name}-w8a-console-dark`)
     await page.emulateMedia({ colorScheme: "light" })
-    await messages.getByRole("button", { name: "Cite error in the composer" }).click()
+    await messages.getByRole("button", { name: /^Cite error in / }).click()
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Added Console error" })).toBeVisible()
     await expect(messages.locator("li"), "citing an error leaves the browser tab in front with its console as it was").toHaveCount(1)
     if (!phone) await expect(page.getByTestId("console-badge")).toHaveText("2")

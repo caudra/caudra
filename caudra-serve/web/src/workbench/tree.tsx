@@ -24,6 +24,7 @@ import { nodeOf } from "@/lib/node"
 import { fileMentions } from "@/sessions/send-to"
 import type { WorktreeFile } from "@/sessions/source"
 import { SessionMenuFor } from "#web/sessions/send-to-session"
+import { MENTIONS } from "#web/sessions/use-send-to"
 import { downloadUrl } from "#web/media/client"
 import { useApp } from "@/store"
 import type { CompareItem } from "@/workbench/compare"
@@ -76,7 +77,7 @@ async function settling(change: () => Promise<void>, settle: () => Promise<void>
  * first naming what they came from. */
 function AddFiles({ kind, worktree, paths }: { kind: MenuKind; worktree: HostedWorkbench["worktree"]; paths: string[] }) {
   const source: WorktreeFile = { kind: "file", node: nodeOf(worktree), ...(worktree.instance === undefined ? {} : { instance: worktree.instance }), root: worktree.root, path: paths[0]! }
-  return <SessionMenuFor kind={kind} source={source} build={fileMentions(source, paths)} />
+  return <SessionMenuFor kind={kind} source={source} options={MENTIONS} build={fileMentions(source, paths)} />
 }
 
 /** A file tree drawn as a collapsible part of a panel, its actions in its header. */

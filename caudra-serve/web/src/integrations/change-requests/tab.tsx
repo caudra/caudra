@@ -10,7 +10,7 @@ import type { Check, RequestRef } from "@/integrations/schema"
 import { failedCheck } from "@/receipt/review"
 import { useIntegrationRead } from "../use-read"
 import { useIntegrations } from "../use-integrations"
-import { AddToSession, checkText, requestSource, requestText } from "./add-to-session"
+import { AddRequestToSession, checkText, requestText } from "./add-to-session"
 import { Conversation } from "./conversation"
 import { Files } from "./files"
 import { MergeControls } from "./merge"
@@ -33,7 +33,7 @@ function Checks({ data, error, retry, request }: { data: { items: Check[] } | nu
       return <li key={`${check.name}:${index}`} className="space-y-2 rounded border p-3">
         <div className="flex items-center gap-2"><Icon aria-hidden className="size-4" /><ExternalLink url={check.url}>{check.name}</ExternalLink><span className="text-xs">{(check.conclusion ?? check.status).replaceAll("_", " ")}</span></div>
         {check.summary && <IntegrationMarkdown text={check.summary} />}
-        {failedCheck(check) && <AddToSession source={requestSource(request, `check:${check.name}`)} name={`Check ${check.name}`} text={checkText(check)} />}
+        {failedCheck(check) && <AddRequestToSession request={request} name={`Check ${check.name}`} text={checkText(check)} />}
       </li>
     })}</ul>
   </>
@@ -73,7 +73,7 @@ export default function ChangeRequestTab({ id, tab, shown = true }: { id: string
         {capabilities && <BranchUpdate request={tab} detail={data} capabilities={capabilities} write={write} />}
         {capabilities && checks.data && <WorkflowApproval request={tab} detail={data} capabilities={capabilities} write={write} checks={checks.data.items} />}
         <div className="flex flex-wrap items-center gap-2">
-          <AddToSession source={requestSource(tab)} name={`${short} ${sigil}${data.number}`} text={requestText(data, capabilities)} />
+          <AddRequestToSession request={tab} name={`${short} ${sigil}${data.number}`} text={requestText(data, capabilities)} />
           <CheckoutRequest request={tab} capabilities={capabilities} />
         </div>
         {descriptor && (descriptor.capabilities.reviewers || descriptor.capabilities.labels) && <DetailList>

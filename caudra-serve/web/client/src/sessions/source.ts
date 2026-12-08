@@ -1,5 +1,5 @@
 import type { TabId } from "@/center/model"
-import type { NodeId } from "@/lib/node"
+import { nodeOf, type NodeId } from "@/lib/node"
 
 /** What a person adds to a session from outside its chat. */
 export type Source =
@@ -12,6 +12,11 @@ export type Source =
   | { kind: "other"; key: string }
 
 export type WorktreeFile = Extract<Source, { kind: "file" }>
+
+/** File `path` of `worktree`, as a source. */
+export function worktreeFile(worktree: { node?: NodeId; instance?: string; root: string }, path: string): WorktreeFile {
+  return { kind: "file", node: nodeOf(worktree), ...(worktree.instance === undefined ? {} : { instance: worktree.instance }), root: worktree.root, path }
+}
 
 /** One key per source, stable across loads, under which its chosen session is kept. */
 export function sourceKey(source: Source): string {
@@ -29,4 +34,10 @@ export function sourceKey(source: Source): string {
     case "other":
       return `other:${source.key}`
   }
+}
+
+/** Where quotes from `sessionId` go when they go to another session, remembered apart from other
+ * sources. */
+export function quoteSource(sessionId: string): Source {
+  return { kind: "other", key: `quote:${sessionId}` }
 }
