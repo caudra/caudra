@@ -1,10 +1,11 @@
-import { useRef, type HTMLAttributes, type ReactNode } from "react"
+import { useRef, type HTMLAttributes, type MouseEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import { EllipsisIcon, type LucideIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { MenuActions } from "#web/components/ui/menu-parts"
+import { INTERACTIVE } from "#web/lib/soft-keyboard"
 
 export interface RowAction {
   label: string
@@ -52,6 +53,8 @@ interface ListCardProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
   meta?: ReactNode
   /** Opens the row's details when its title is pressed. */
   onOpen?: () => void
+  /** A press anywhere on the card outside its controls opens it too. The title stays its one keyboard stop. */
+  wholeCard?: boolean
   /** A control before the icon, such as a box that chooses the row. */
   leading?: ReactNode
   /** Buttons before the menu that must stay in reach, such as a retry. */
@@ -60,9 +63,16 @@ interface ListCardProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
 }
 
 /** One item of a list as a card: an icon, its title and statuses, one line about it, and a menu. Anything more goes in `children`, under the line. */
-export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOpen, leading, aside, menu, children, className, ...props }: ListCardProps) {
+export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOpen, wholeCard = false, leading, aside, menu, children, className, ...props }: ListCardProps) {
+  const openCard = wholeCard && onOpen ? (event: MouseEvent<HTMLElement>) => {
+    const card = event.currentTarget
+    if (!(event.target instanceof Element) || !card.contains(event.target)) return
+    const control = event.target.closest(INTERACTIVE)
+    if ((control && card.contains(control)) || document.getSelection()?.isCollapsed === false) return
+    onOpen()
+  } : undefined
   return (
-    <Root className={cn("flex items-start gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs animate-in fade-in-0 duration-200 motion-reduce:animate-none", className)} {...props}>
+    <Root className={cn("flex items-start gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs animate-in fade-in-0 duration-200 motion-reduce:animate-none", openCard && "cursor-pointer transition-colors hover:bg-accent/40", className)} onClick={openCard} {...props}>
       {leading}
       <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
         <Icon className="size-4" />

@@ -4,7 +4,7 @@ import { EditorView, drawSelection, highlightActiveLine, lineNumbers } from "@co
 import { openSearchPanel } from "@codemirror/search"
 import { getNonce } from "get-nonce"
 
-import { watchEditorSelection } from "#web/chat/cite-source"
+import { watchEditorSelection, type EditorCite } from "#web/chat/cite-source"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { configureIntel, intelSlot, updateDiagnostics, type IntelBinding, type Problems } from "#web/intel/extensions"
 import { positionAt } from "#web/intel/positions"
@@ -27,13 +27,14 @@ import { useWordWrap } from "./word-wrap-setting"
 const minimapSlot = new Compartment()
 const compareSlot = new Compartment()
 
-/** `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
+/** `cite` makes what the person selects into the context the composer quotes, in place of lines of `path`.
+ * `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
  * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it.
  * `language` names the syntax to show over the one `path` suggests, and `onLanguage` hears the name of the one shown.
  * `autoFocus` takes the keyboard on mount. `problems` marks what an owner found beside the code intelligence.
  * `onTopLine` hears the first line shown each time the person scrolls, at most once a frame, and
  * `scrollTo` brings its line to the top whenever its nonce changes, leaving the cursor and focus alone. */
-type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding; problems?: Problems; onTopLine?: (line: number) => void; scrollTo?: { line: number; nonce: number } }
+type Props = { path: string; cite?: EditorCite; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding; problems?: Problems; onTopLine?: (line: number) => void; scrollTo?: { line: number; nonce: number } }
 
 export default function CodeEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null)
@@ -69,7 +70,7 @@ export default function CodeEditor(props: Props) {
       const { from, to, empty } = editor.state.selection.main
       const { doc } = editor.state
       return empty ? null : { text: editor.state.sliceDoc(from, to), from: doc.lineAt(from).number, to: doc.lineAt(Math.max(from, to - 1)).number }
-    })
+    }, picked => current.current.cite?.(picked) ?? null)
     const unfollow = followTheme(editor, highlight)
     let scrolled = 0
     const onScroll = () => {

@@ -1,6 +1,7 @@
 import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect, useRouter, useRouterState, type ParsedLocation, type RouterHistory } from "@tanstack/react-router"
 
 import { App } from "#web/App"
+import { appSearch } from "#web/apps/manage/address"
 import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
 import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
@@ -64,7 +65,7 @@ const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: 
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
 const pushRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/push", component: PushPage })
 const appsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps", component: lazyRouteComponent(() => import("#web/apps/manage/apps-page"), "AppsPage") })
-const appRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps/$name", component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
+const appRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps/$name", validateSearch: appSearch, component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
 /** An app's UI on a page of its own, which the workspace stays behind as it does for a fleet page. */
 const appPageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/app/$name", component: lazyRouteComponent(() => import("#web/apps/app-page"), "AppPage") })
 const routeTree = rootRoute.addChildren([

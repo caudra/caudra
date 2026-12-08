@@ -14,6 +14,8 @@ import { DISMISS } from "./parts"
 import { AppsPage, APPS_OFF, NO_APPS } from "./apps-page"
 import { triggerSwitchLabel } from "./triggers"
 import { EFFECTS_UNRECORDED, RunTrace, UNKNOWN_OUTCOME } from "./runs"
+import { CHANGE_KINDS } from "./revision-diff"
+import { NOT_TEXT } from "./source"
 
 const APPS_OFF_TEXT = "Apps are experimental and off on the running server."
 const NOT_FOUND = 404
@@ -22,6 +24,26 @@ const CONTEXT = "+ http https://wider.example.com"
 const APPROVAL = "approval-1"
 const NEWER_REVISION = "9a8b7c6d5e4f3a2b1c0d"
 const NO_CONTENT = 204
+const ENTRY = "app.ts"
+const NOTES = "tests/notes.json"
+const LOGO = "ui/logo.png"
+const OLD_SOURCE = "export const app = {}\n"
+const NEW_SOURCE = "export const app = { name: \"standup\" }\n"
+
+function sourceFile(path: string, text: string | null) {
+  return { path, bytes: text?.length ?? 4, sha256: text ?? path, text, omitted: text === null ? "binary" : null }
+}
+
+const SOURCES: Record<string, unknown> = {
+  [ACTIVE_REVISION]: { revision: ACTIVE_REVISION, files: [sourceFile(ENTRY, NEW_SOURCE), sourceFile(NOTES, "[]"), sourceFile(LOGO, null)] },
+  [OLDER_REVISION]: { revision: OLDER_REVISION, files: [sourceFile(ENTRY, OLD_SOURCE), sourceFile(NOTES, "[]")] },
+}
+
+/** The detail page's server with each revision's source. */
+function sourceServer(path: string, method: string): Response | undefined {
+  const revision = Object.keys(SOURCES).find((known) => path === `${appPath(APP)}/revisions/${known}/source`)
+  return revision ? Response.json(SOURCES[revision]) : detailServer()(path, method)
+}
 
 interface Sent {
   path: string
@@ -71,7 +93,7 @@ async function mount(page: ReactNode, address: string, answer: Answer) {
     </RouterContextProvider>,
   ))
   await settled()
-  return { sent, store }
+  return { sent, store, router }
 }
 
 const listing = (apps: unknown[]): Answer => (path) => (path === APPS_PATH ? Response.json({ apps }) : undefined)
@@ -196,4 +218,38 @@ test("uninstall removes the revision the dialog opened on, even after the app mo
 test("a run that never finished says what it sent is not known", async () => {
   await mount(<RunTrace run={run({ status: "started", finished_at: null, outcome: null, effects: null })} />, "/hub/apps", () => undefined)
   expect(testId("run-no-effects")?.textContent).toBe(EFFECTS_UNRECORDED)
+})
+
+test("a press anywhere on an app's card outside its buttons opens its page", async () => {
+  const { router } = await mount(<AppsPage />, "/hub/apps", listing([summary({ ui: true })]))
+  await act(async () => testId("app-open")!.click())
+  expect(router.state.location.pathname).toBe("/hub/apps")
+  await act(async () => testId("app-activity")!.click())
+  await settled()
+  expect(router.state.location.pathname).toBe(`/hub/apps/${APP}`)
+})
+
+test("the Source tab shows the active revision's files and keeps the chosen file in the address", async () => {
+  const { router } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}?tab=source`, sourceServer)
+  await settled()
+  const files = [...document.querySelectorAll<HTMLElement>('[data-testid="source-file"]')].map((file) => file.dataset.path)
+  expect(files).toEqual([NOTES, LOGO, ENTRY])
+  expect(testId("app-source")?.dataset.revision).toBe(ACTIVE_REVISION)
+  expect(testId("source-path")?.textContent).toBe(ENTRY)
+  await act(async () => document.querySelector<HTMLElement>(`[data-testid="source-file"][data-path="${LOGO}"]`)!.click())
+  await settled()
+  expect(router.state.location.search).toMatchObject({ tab: "source", file: LOGO })
+  expect(testId("source-omitted")?.textContent).toBe(NOT_TEXT)
+})
+
+test("a revision's changes list each file it changed against the revision before it", async () => {
+  await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}?tab=revisions`, sourceServer)
+  const active = document.querySelector<HTMLElement>(`[data-testid="revision"][data-revision="${ACTIVE_REVISION}"]`)!
+  await act(async () => testId("revision-changes-toggle", active)!.click())
+  await settled()
+  await settled()
+  const changes = [...active.querySelectorAll<HTMLElement>('[data-testid="revision-change"]')].map((change) => [change.dataset.path, change.dataset.kind])
+  expect(changes).toEqual([[ENTRY, "changed"], [LOGO, "added"]])
+  expect(testId("revision-change", active)?.textContent).toContain(`${CHANGE_KINDS.changed}+1−1`)
+  expect(testId("revision-diff-summary", active)?.textContent).toBe("2 files changed (+1 −1)")
 })

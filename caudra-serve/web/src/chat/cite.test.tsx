@@ -3,6 +3,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CiteSelection } from "#web/chat/cite"
+import { editorSelectionContext, selectedContext, watchEditorSelection } from "#web/chat/cite-source"
 import { CITE_LABEL } from "@/chat/cite-words"
 import { seated } from "#web/test/seat"
 
@@ -11,6 +12,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const SESSION = "session"
 const QUOTE = "a line worth citing"
 const SCROLLS = 3
+const OWN_LABEL = "app standup@a1b2c3:app.ts:2"
 const mounted: Root[] = []
 
 afterEach(() => {
@@ -61,4 +63,17 @@ test("a shown offer follows a scroll", async () => {
 
   expect(selections).toHaveBeenCalledTimes(SCROLLS)
   expect(offer()).not.toBeNull()
+})
+
+test("an editor that cites its own way names what the composer quotes, from the page's selection or the editor's", () => {
+  const host = document.body.appendChild(document.createElement("div"))
+  host.dataset.cite = "app.ts"
+  host.textContent = QUOTE
+  const own = { label: OWN_LABEL, text: QUOTE }
+  const unwatch = watchEditorSelection(host, () => ({ text: QUOTE, from: 2, to: 2 }), () => own)
+  document.getSelection()!.selectAllChildren(host)
+
+  expect(selectedContext()).toEqual(own)
+  expect(editorSelectionContext(document.body)).toEqual(own)
+  unwatch()
 })

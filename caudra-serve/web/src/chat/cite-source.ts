@@ -6,12 +6,20 @@ export const CITE_THINKING = "Thinking"
 export const CITE_CONVERSATION = "Conversation"
 export const NOTHING_TO_CITE = "Select text in the conversation or an open file first."
 const CITE_SOURCE = "[data-cite]"
-const editors = new WeakMap<Element, () => EditorSelection | null>()
+const editors = new WeakMap<Element, CitedEditor>()
 
 export interface EditorSelection {
   text: string
   from: number
   to: number
+}
+
+/** The context an editor's selection cites, or null to cite it as lines of the file its source names. */
+export type EditorCite = (picked: EditorSelection) => Context | null
+
+interface CitedEditor {
+  read: () => EditorSelection | null
+  cite?: EditorCite
 }
 
 export function toolCiteLabel(tool: string | null | undefined): string {
@@ -20,14 +28,18 @@ export function toolCiteLabel(tool: string | null | undefined): string {
 
 export function watchEditorSelection(
   host: Element,
-  read: () => EditorSelection | null
+  read: () => EditorSelection | null,
+  cite?: EditorCite
 ): () => void {
-  editors.set(host, read)
+  editors.set(host, { read, cite })
   return () => editors.delete(host)
 }
 
-function editorContext(path: string, picked: EditorSelection | null): Context | null {
+function editorContext(path: string, { read, cite }: CitedEditor): Context | null {
+  const picked = read()
   if (!picked?.text.trim()) return null
+  const cited = cite?.(picked)
+  if (cited) return cited
   const lines = picked.from === picked.to ? `${picked.from}` : `${picked.from}-${picked.to}`
   return {
     label: `${path}:${lines}`,
@@ -62,9 +74,16 @@ export function citedRange(): { range: Range; context: Context } | null {
   const source = start && holds(start, range) ? start : sourceOf(range.commonAncestorContainer)
   const label = source?.dataset.cite
   if (!source || !label) return null
-  const read = editors.get(source)
-  const context = read ? editorContext(label, read()) : selectionContext(label, source, range, selection)
+  const editor = editors.get(source)
+  const context = editor ? editorContext(label, editor) : selectionContext(label, source, range, selection)
   return context && { range, context }
+}
+
+/** What the editor inside `within` has selected, as `citedRange` would cite it, wherever the page's selection is. */
+export function editorSelectionContext(within: Element): Context | null {
+  const source = within.querySelector<HTMLElement>(CITE_SOURCE)
+  const editor = source && editors.get(source)
+  return editor && source.dataset.cite ? editorContext(source.dataset.cite, editor) : null
 }
 
 /** The selection in a cited source as text, or as Markdown in the conversation. */

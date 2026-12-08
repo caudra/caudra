@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { FORM_BLOCKED } from "../src/app-frame/blocked"
 import { startSession } from "./actions"
 import { appAction } from "./menus"
+import { openServerPage } from "./settings"
 import { APPS_DRAFT, APPS_PROMPT, APPS_REPUBLISH_PROMPT, APPS_REPUBLISH_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -23,6 +24,8 @@ const DENIED = "denied"
 const UNKNOWN_TOOL = "unknown_tool"
 const LEFT_PAGE = "The app's UI left its page. Reload it to try again."
 const REVISED = "Revised"
+const DESCRIPTION = "Counts the presses of one button."
+const SHORT_DIGEST = 12
 /** The frame's window, as an app's UI sees it. */
 type AppWindow = { caudra: { call: (tool: string) => Promise<unknown> } }
 const UI_SOURCE = `import { Button, Stack, Text, ToolError, useTool } from "@caudra/app-ui";
@@ -48,7 +51,7 @@ export default function Tally() {
 function appSource(name: string): string {
   return `export const meta = {
   name: ${JSON.stringify(name)},
-  description: "Counts the presses of one button.",
+  description: ${JSON.stringify(DESCRIPTION)},
   tools: {
     count: { description: "Reads the count.", input: { type: "object", additionalProperties: false }, read_only: true },
     bump: { description: "Adds one to the count.", input: { type: "object", additionalProperties: false }, destructive: true },
@@ -206,4 +209,24 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
   await expect(appView(own, name).getByRole("status").filter({ hasText: LEFT_PAGE }), "a frame that speaks outside its port is let go").toBeVisible()
   await expect(appView(own, name).locator("iframe")).toHaveCount(0)
   await own.page().close()
+
+  if (info.project.name === "phone") return
+  await openServerPage(page, "apps")
+  await page.locator(`[data-testid="app-row"][data-app="${name}"]`).getByText(DESCRIPTION).click()
+  await expect.poll(() => new URL(page.url()).pathname, "a press on the card's text opens the app's page").toBe(`/hub/apps/${name}`)
+  await page.getByRole("tab", { name: "Source", exact: true }).click()
+  const source = page.getByTestId("app-source")
+  await expect(page.getByTestId("source-path")).toHaveText("app.ts")
+  const revision = (await source.getAttribute("data-revision"))!
+  const editor = page.getByRole("textbox", { name: "Editor for app.ts" })
+  await editor.click()
+  await page.keyboard.press("ControlOrMeta+Home")
+  await page.keyboard.press("Shift+ArrowDown")
+  await page.keyboard.press("Shift+ArrowDown")
+  await editor.locator(".cm-line").first().click({ button: "right", position: { x: 4, y: 4 } })
+  await page.getByRole("menuitem", { name: /^Add to chat/ }).click()
+  await page.getByRole("button", { name: "Open chat", exact: true }).click()
+  await expect(page.getByTestId("context-chip").filter({ visible: true }), "the selected lines join the session's message box, named by app, revision, file, and lines").toContainText(
+    `app ${name}@${revision.slice(0, SHORT_DIGEST)}:app.ts:1-2`
+  )
 })
