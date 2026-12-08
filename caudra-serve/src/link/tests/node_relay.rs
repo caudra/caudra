@@ -33,7 +33,9 @@ use crate::manage::Managers;
 use crate::test_server::private_dir;
 
 const HELD: &str = "held";
+const HELD_ID: &str = "held-id";
 const OTHER: &str = "other";
+const SHADOW: &str = "shadow";
 const REQUEST: &str = "request";
 const CONTROLLER: &str = "controller";
 const PROVIDER: &str = "anthropic";
@@ -107,9 +109,10 @@ fn paired(name: &str) -> Hub {
     }
 }
 
-/// A node that sends its mail to hub [`HELD`] beside [`OTHER`], and the
-/// hub's end of its link there, which takes every channel and holds each
-/// open until the test ends.
+/// A node that sends its mail to hub [`HELD`] beside [`OTHER`] and
+/// [`SHADOW`], whose id is [`HELD`]'s label, and the hub's end of its link
+/// there, which takes every channel and holds each open until the test
+/// ends.
 struct MailNode {
     mail: Arc<NodeMail>,
     up: Link,
@@ -121,10 +124,17 @@ impl MailNode {
     async fn start() -> Self {
         let mail = Arc::new(NodeMail::new(
             None,
-            Some(HELD.to_owned()),
+            Some(HELD_ID.to_owned()),
             Handle::current(),
         ));
-        mail.choose(&[paired(HELD), paired(OTHER)]);
+        mail.choose(&[
+            paired(HELD),
+            paired(OTHER),
+            Hub::Paired {
+                id: HELD.to_owned(),
+                label: SHADOW.to_owned(),
+            },
+        ]);
         let (up, hub_end) = linked(admit_all).await;
         let (opening, opened) = flume::unbounded();
         let hub = tokio::spawn(async move {
@@ -159,9 +169,10 @@ fn mail_header(mail_hub: Option<&str>) -> OpenHeader {
     }
 }
 
-#[test_case(Some(HELD), true ; "the_hub_that_holds_the_mail")]
+#[test_case(Some(HELD_ID), true ; "the_hub_that_holds_the_mail")]
 #[test_case(None, true ; "no_hub")]
 #[test_case(Some(OTHER), false ; "another_hub")]
+#[test_case(Some(HELD), false ; "a_hub_whose_id_the_holder_has_as_its_label")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_relays_a_tuis_mail_only_to_the_hub_it_names(named: Option<&str>, relayed: bool) {
     let node = MailNode::start().await;

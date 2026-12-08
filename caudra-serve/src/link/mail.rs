@@ -21,7 +21,6 @@ use caudra_link::control::{Control, Message, Policy};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::StateDir;
-use caudra_storage::id::{Node, canonical_id};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, split};
 use futures_util::FutureExt;
@@ -32,7 +31,7 @@ use tokio::task::JoinHandle;
 use tokio::time;
 
 use super::dial::Hub;
-use super::headless::host_label;
+use super::headless::{Unnamed, host_label, named_among};
 #[cfg(unix)]
 use super::relay::relay;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
@@ -60,6 +59,7 @@ const MAIL_UNLINKED: &str = "the process is not linked";
 pub(super) const MAIL_CHANNELS_FULL: &str = "the link holds as many mail channels as it may";
 pub(super) const NO_WELCOME: &str = "The messaging hub did not welcome this machine";
 pub(crate) const MAIL_HUB_AMBIGUOUS: &str = "This machine links to several hubs, so messaging needs `mail_hub` under [link] to name the one that holds its mail";
+pub(crate) const MAIL_HUB_LABEL_SHARED: &str = "`mail_hub` under [link] names a label several hubs share, so messaging needs the hub's id there, as caudra link list shows it";
 pub(crate) const MAIL_HUB_UNKNOWN: &str =
     "`mail_hub` under [link] names no hub this machine links to, so messaging has no hub";
 
@@ -345,6 +345,13 @@ impl NodeMail {
         }
     }
 
+    /// Whether `name`, a TUI's `mail_hub` under [link], names `hub` among
+    /// the hubs this process links to, as [`mail_hub`] resolves it.
+    #[cfg(unix)]
+    fn names(&self, name: &str, hub: &Hub) -> bool {
+        mail_hub(&self.routes().selected, Some(name), false) == Ok(Some(hub))
+    }
+
     fn routes(&self) -> MutexGuard<'_, MailRoutes> {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -413,7 +420,7 @@ impl NodeMail {
             return;
         };
         if let Some(wanted) = wanted
-            && !named_by(&route.hub, &wanted)
+            && !self.names(&wanted, &route.hub)
         {
             tracing::debug!(%wanted, holder = %route.hub, "{OTHER_MAIL_HOLDER}");
             let _ = responder.refuse(CloseCode::PolicyDenied);
@@ -459,11 +466,15 @@ pub(super) fn mail_hub<'a>(
     local_runs: bool,
 ) -> Result<Option<&'a Hub>, &'static str> {
     if let Some(name) = named {
-        return hubs
-            .iter()
-            .find(|hub| named_by(hub, name))
-            .map(Some)
-            .ok_or(MAIL_HUB_UNKNOWN);
+        return named_among(hubs, name, |hub| match hub {
+            Hub::Paired { id, label } => Some((id, label)),
+            _ => None,
+        })
+        .map(Some)
+        .map_err(|unnamed| match unnamed {
+            Unnamed::Unknown => MAIL_HUB_UNKNOWN,
+            Unnamed::Ambiguous => MAIL_HUB_LABEL_SHARED,
+        });
     }
     let (paired, local): (Vec<&Hub>, Vec<&Hub>) = hubs
         .iter()
@@ -479,12 +490,6 @@ pub(super) fn mail_hub<'a>(
         [only] => Ok(Some(only)),
         _ => Err(MAIL_HUB_AMBIGUOUS),
     }
-}
-
-/// Whether `name`, as `[link] mail_hub` gives it, names `hub`: a paired
-/// hub by its id in either form or its label.
-fn named_by(hub: &Hub, name: &str) -> bool {
-    matches!(hub, Hub::Paired { id, label } if *id == canonical_id::<Node>(name) || label == name)
 }
 
 /// Whether a process's hello `policy` asks for a link that carries only its
@@ -602,7 +607,7 @@ mod tests {
     use caudra_storage::StateDir;
     use test_case::test_case;
 
-    use super::{MAIL_HUB_AMBIGUOUS, MAIL_HUB_UNKNOWN, mail_hub};
+    use super::{MAIL_HUB_AMBIGUOUS, MAIL_HUB_LABEL_SHARED, MAIL_HUB_UNKNOWN, mail_hub};
     use crate::link::dial::Hub;
 
     #[cfg(unix)]
@@ -649,6 +654,36 @@ mod tests {
         assert_eq!(
             mail_hub(&hubs, Some(&id_of(SECOND)), false),
             Ok(Some(&hubs[1]))
+        );
+    }
+
+    #[test]
+    fn an_id_names_its_hub_over_a_hub_labelled_with_it() {
+        let hubs = [
+            Hub::Paired {
+                id: id_of(FIRST),
+                label: id_of(SECOND),
+            },
+            paired(SECOND),
+        ];
+        assert_eq!(
+            mail_hub(&hubs, Some(&id_of(SECOND)), false),
+            Ok(Some(&hubs[1]))
+        );
+    }
+
+    #[test]
+    fn a_label_several_hubs_share_names_none() {
+        let hubs = [
+            paired(FIRST),
+            Hub::Paired {
+                id: id_of(SECOND),
+                label: FIRST.to_owned(),
+            },
+        ];
+        assert_eq!(
+            mail_hub(&hubs, Some(FIRST), false),
+            Err(MAIL_HUB_LABEL_SHARED)
         );
     }
 

@@ -487,15 +487,41 @@ fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, 
 
 /// The pin `name` names, by id or else by its one label.
 pub(super) fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, NodeError> {
+    named_among(pins, name, |pin| Some((&pin.id, &pin.label))).map_err(|unnamed| match unnamed {
+        Unnamed::Unknown => NodeError::NoSuchHub(name.to_owned()),
+        Unnamed::Ambiguous => NodeError::AmbiguousHub(name.to_owned()),
+    })
+}
+
+/// Why a hub's name, as a user gives it, names none of the hubs looked at.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Unnamed {
+    Unknown,
+    Ambiguous,
+}
+
+/// The hub of `hubs` that `name` names: the one whose id it is, in either
+/// form, else the only one it labels. `id_and_label` answers a hub's id and
+/// label, `None` for one that no name names.
+pub(super) fn named_among<'a, T>(
+    hubs: &'a [T],
+    name: &str,
+    id_and_label: impl Fn(&T) -> Option<(&str, &str)>,
+) -> Result<&'a T, Unnamed> {
     let id = canonical_id::<NodeKind>(name);
-    if let Some(pin) = pins.iter().find(|pin| pin.id == id) {
-        return Ok(pin);
+    if let Some(hub) = hubs
+        .iter()
+        .find(|hub| id_and_label(hub).is_some_and(|(hub_id, _)| hub_id == id))
+    {
+        return Ok(hub);
     }
-    let mut labelled = pins.iter().filter(|pin| pin.label == name);
+    let mut labelled = hubs
+        .iter()
+        .filter(|hub| id_and_label(hub).is_some_and(|(_, label)| label == name));
     match (labelled.next(), labelled.next()) {
-        (Some(pin), None) => Ok(pin),
-        (Some(_), Some(_)) => Err(NodeError::AmbiguousHub(name.to_owned())),
-        (None, _) => Err(NodeError::NoSuchHub(name.to_owned())),
+        (Some(hub), None) => Ok(hub),
+        (Some(_), Some(_)) => Err(Unnamed::Ambiguous),
+        (None, _) => Err(Unnamed::Unknown),
     }
 }
 
