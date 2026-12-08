@@ -612,6 +612,8 @@ mod tests {
     const HUB_URL: &str = "ws://127.0.0.1:9/link";
     #[cfg(unix)]
     const LOCAL_HUB: &str = "the server of this machine";
+    #[cfg(unix)]
+    const NODE_NEVER_HOLDS_MAIL: &str = "the node of this state held the mail";
 
     fn pin(label: &str) -> HubPin {
         let identity = NodeIdentity::generate().unwrap();
@@ -645,6 +647,7 @@ mod tests {
         match hub {
             Hub::Paired { label, .. } => label,
             Hub::Local(_) => LOCAL_HUB.to_owned(),
+            Hub::Node(_) => unreachable!("{NODE_NEVER_HOLDS_MAIL}"),
         }
     }
 

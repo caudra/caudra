@@ -1,0 +1,428 @@
+//! The links the TUIs of a `caudra node`'s state open to it over its socket,
+//! with the state's own key. The node keeps which TUIs link, lends hubs the
+//! folders each TUI's policy names while it links, and notes which sessions
+//! each holds. It opens no channel over these links yet, and takes none a
+//! TUI opens.
+//!
+//! Two TUIs may announce one session. The first to announce it holds it
+//! until it stops announcing it or its link ends. Then the next to have
+//! announced it holds it, in the order they did.
+
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use caudra_link::control::{
+    Counter, Hello, Inventory, InventorySession, Message, Policy, ProcessKind,
+};
+use caudra_link::identity::Locator;
+use caudra_link::{
+    Acceptor, CloseCode, HubAuthenticator, Link, LinkError, LinkOptions, NodeIdentity, OpenHeader,
+    PublicIdentity, Session,
+};
+use caudra_storage::id::SessionId;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+use hyper::upgrade::Upgraded;
+use tokio_util::sync::CancellationToken;
+
+use super::LINK_PATH;
+use super::api::local::{TRANSPORT, switch, switched};
+use super::policy::LiveNodePolicy;
+
+const NOT_A_TUI: &str = "refused a link from a process other than a TUI";
+const NO_CHANNELS: &str = "refused a channel a TUI opened: the node takes none yet";
+const SHARED_SESSION: &str = "two TUIs announce one session; the first to announce it holds it";
+
+/// The TUIs linked to the node, and the sessions they hold.
+pub(crate) struct TuiLinks {
+    acceptor: Acceptor<StateKeyOnly>,
+    hello: Hello,
+    policy: LiveNodePolicy,
+    stop: CancellationToken,
+    generations: AtomicU64,
+    tuis: Mutex<Tuis>,
+}
+
+/// Admits no pairing and no paired node: only the state's own key links.
+struct StateKeyOnly;
+
+impl HubAuthenticator for StateKeyOnly {
+    fn invitation<'a>(&'a self, _: &'a Locator) -> BoxFuture<'a, caudra_link::Result<[u8; 32]>> {
+        async { Err(LinkError::Closed(CloseCode::PolicyDenied)) }.boxed()
+    }
+
+    fn commit_pair<'a>(
+        &'a self,
+        _: &'a Locator,
+        _: &'a PublicIdentity,
+    ) -> BoxFuture<'a, caudra_link::Result<()>> {
+        async { Err(LinkError::Closed(CloseCode::PolicyDenied)) }.boxed()
+    }
+
+    fn authorize<'a>(&'a self, _: &'a PublicIdentity) -> BoxFuture<'a, caudra_link::Result<()>> {
+        async { Err(LinkError::Closed(CloseCode::PolicyDenied)) }.boxed()
+    }
+}
+
+#[derive(Default)]
+struct Tuis {
+    linked: HashMap<Locator, LinkedTui>,
+    /// Each session a TUI announced, with every TUI that announces it, in
+    /// the order they did. The first holds it.
+    claims: BTreeMap<SessionId, Vec<SessionHolder>>,
+}
+
+struct LinkedTui {
+    generation: u64,
+    pid: u32,
+    policy: Policy,
+    link: Link,
+}
+
+/// The TUI that holds a session: its instance, the link it holds it over,
+/// and its tenure of the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionHolder {
+    pub instance: Locator,
+    pub generation: u64,
+    pub tenure: Counter,
+}
+
+/// A TUI linked to the node, as it last told it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "phase 3 announces them"))]
+pub(crate) struct LinkedTuiView {
+    pub instance: Locator,
+    pub pid: u32,
+    pub generation: u64,
+    pub policy: Policy,
+    /// What it announced, whether or not it holds each.
+    pub sessions: Vec<SessionId>,
+}
+
+impl TuiLinks {
+    /// Takes links of `identity`, the state's own key, saying `hello`, and
+    /// lends the folders of each TUI to `policy`, until `stop`.
+    pub(crate) fn new(
+        identity: NodeIdentity,
+        hello: Hello,
+        policy: LiveNodePolicy,
+        stop: CancellationToken,
+    ) -> Self {
+        Self {
+            acceptor: Acceptor::new(identity, StateKeyOnly),
+            hello,
+            policy,
+            stop,
+            generations: AtomicU64::default(),
+            tuis: Mutex::default(),
+        }
+    }
+
+    /// `GET /link`, where TUIs link, outside the secret the node's other
+    /// routes ask for: the uid check and the handshake guard it.
+    pub(crate) fn routes(self: Arc<Self>) -> Router {
+        Router::new()
+            .route(LINK_PATH, get(upgrade))
+            .with_state(self)
+    }
+
+    /// Every TUI linked now.
+    #[cfg_attr(not(test), expect(dead_code, reason = "phase 3 announces them"))]
+    pub(crate) fn tuis(&self) -> Vec<LinkedTuiView> {
+        let tuis = self.lock();
+        tuis.linked
+            .iter()
+            .map(|(instance, tui)| LinkedTuiView {
+                instance: instance.clone(),
+                pid: tui.pid,
+                generation: tui.generation,
+                policy: tui.policy.clone(),
+                sessions: tuis
+                    .claims
+                    .iter()
+                    .filter(|(_, claims)| claims.iter().any(|claim| claim.instance == *instance))
+                    .map(|(session, _)| *session)
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// The TUI that holds `session`, if a linked one does.
+    #[cfg_attr(not(test), expect(dead_code, reason = "phase 4 routes by it"))]
+    pub(crate) fn holder(&self, session: SessionId) -> Option<SessionHolder> {
+        self.lock().claims.get(&session)?.first().cloned()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Tuis> {
+        self.tuis.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session `upgraded` proves the state's own key on. A link of any
+    /// other mode is refused before its handshake.
+    async fn accept(&self, upgraded: Upgraded) -> Result<Session, LinkError> {
+        let (stream, local) = switched(upgraded).await?;
+        if !local {
+            return Err(LinkError::Closed(CloseCode::PolicyDenied));
+        }
+        self.acceptor
+            .accept_local(TRANSPORT.local(stream).await?, true)
+            .await
+    }
+
+    /// Serves the link `session` opened until it ends or the node stops,
+    /// then forgets what its TUI lent and announced unless a later link of
+    /// the same TUI superseded it.
+    async fn serve(self: Arc<Self>, session: Session) {
+        let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
+        let options = LinkOptions {
+            addresses: Vec::new(),
+            hello: self.hello.clone(),
+            link_epoch: Counter(generation),
+            authorize: Arc::new(refuse_channel),
+        };
+        let (link, driver) = match Link::start(session, options) {
+            Ok(started) => started,
+            Err(error) => {
+                tracing::warn!(%error, "a TUI's link did not start");
+                return;
+            }
+        };
+        let driven = tokio::spawn(driver);
+        let instance = match link.ready().await {
+            Ok(negotiated)
+                if negotiated.peer.process_kind != ProcessKind::Tui
+                    || negotiated.selected.is_local_control() =>
+            {
+                tracing::warn!(process = ?negotiated.peer.process_kind, pid = negotiated.peer.pid, "{NOT_A_TUI}");
+                link.close(CloseCode::PolicyDenied);
+                None
+            }
+            Ok(negotiated) => {
+                let instance = negotiated.peer.instance.clone();
+                self.attach(&negotiated.peer, generation, &link);
+                self.listen(&instance, generation, &link).await;
+                Some(instance)
+            }
+            Err(error) => {
+                tracing::debug!(%error, "a TUI's link ended before its hello");
+                None
+            }
+        };
+        let code = match driven.await {
+            Ok(Ok(())) => CloseCode::Normal,
+            Ok(Err(error)) => error.close_code(),
+            Err(_) => CloseCode::LinkLost,
+        };
+        link.close(code.clone());
+        if let Some(instance) = instance {
+            self.detach(&instance, generation, &code);
+        }
+    }
+
+    /// Notes the TUI `hello` names as linked over `link`, in place of any
+    /// earlier link of the same TUI, and lends its folders.
+    fn attach(&self, hello: &Hello, generation: u64, link: &Link) {
+        let roots = canonical_roots(&hello.policy);
+        let mut tuis = self.lock();
+        let superseded = tuis.linked.insert(
+            hello.instance.clone(),
+            LinkedTui {
+                generation,
+                pid: hello.pid,
+                policy: hello.policy.clone(),
+                link: link.clone(),
+            },
+        );
+        if let Some(old) = superseded {
+            old.link.close(CloseCode::Superseded);
+            self.withdraw(old.generation);
+            forget_claims(&mut tuis.claims, &hello.instance);
+        }
+        self.lend(generation, roots);
+        drop(tuis);
+        tracing::info!(pid = hello.pid, "a TUI linked");
+    }
+
+    /// Forgets the TUI `instance` linked over the link of `generation`,
+    /// which ended with `code`, unless a later link of it superseded that
+    /// one.
+    pub(super) fn detach(&self, instance: &Locator, generation: u64, code: &CloseCode) {
+        let mut tuis = self.lock();
+        let Entry::Occupied(linked) = tuis.linked.entry(instance.clone()) else {
+            return;
+        };
+        if linked.get().generation != generation {
+            return;
+        }
+        let gone = linked.remove();
+        forget_claims(&mut tuis.claims, instance);
+        self.withdraw(generation);
+        drop(tuis);
+        tracing::info!(pid = gone.pid, ?code, "a TUI's link ended");
+    }
+
+    /// Hears what TUI `instance` tells over `link` until it ends, it turns
+    /// linking off, or the node stops.
+    async fn listen(&self, instance: &Locator, generation: u64, link: &Link) {
+        let mut control = link.control();
+        let mut inventory = Inventory::default();
+        loop {
+            let message = tokio::select! {
+                message = control.recv() => message,
+                () = self.stop.cancelled() => {
+                    link.close(CloseCode::Normal);
+                    return;
+                }
+            };
+            let heard = match message {
+                Ok(message @ Message::Inventory { .. }) => {
+                    inventory.push(&message).map(|complete| {
+                        if let Some((_, sessions)) = complete {
+                            self.note_sessions(instance, generation, &sessions);
+                        }
+                    })
+                }
+                Ok(Message::Policy(policy)) => {
+                    let revision = policy.revision;
+                    self.note_policy(instance, generation, policy);
+                    control.send(Message::PolicyAck { revision })
+                }
+                Ok(Message::Unlink { .. }) => {
+                    link.close(CloseCode::LinkDisabled);
+                    return;
+                }
+                Ok(Message::Status { .. } | Message::Saved { .. } | Message::Changed { .. }) => {
+                    Ok(())
+                }
+                Ok(message) => {
+                    tracing::debug!(?message, "ignored a TUI's control message");
+                    Ok(())
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "a TUI's control channel ended");
+                    return;
+                }
+            };
+            if let Err(error) = heard {
+                tracing::warn!(%error, "closed a TUI's link that broke its protocol");
+                link.close(error.close_code());
+                return;
+            }
+        }
+    }
+
+    /// Takes `policy` as what TUI `instance` allows now, lending its
+    /// folders in place of those it lent before, unless a later link of it
+    /// superseded the one of `generation`.
+    pub(super) fn note_policy(&self, instance: &Locator, generation: u64, policy: Policy) {
+        let roots = canonical_roots(&policy);
+        let mut tuis = self.lock();
+        let Some(tui) = tuis
+            .linked
+            .get_mut(instance)
+            .filter(|tui| tui.generation == generation)
+        else {
+            return;
+        };
+        tui.policy = policy;
+        self.lend(generation, roots);
+    }
+
+    /// Takes `sessions` as all TUI `instance` holds now, unless a later
+    /// link of it superseded the one of `generation`.
+    fn note_sessions(&self, instance: &Locator, generation: u64, sessions: &[InventorySession]) {
+        let held: BTreeMap<SessionId, Counter> = sessions
+            .iter()
+            .filter_map(|announced| match announced.session.parse() {
+                Ok(session) => Some((session, announced.epoch)),
+                Err(error) => {
+                    tracing::debug!(%error, "ignored a session a TUI announced");
+                    None
+                }
+            })
+            .collect();
+        let mut tuis = self.lock();
+        if tuis
+            .linked
+            .get(instance)
+            .is_none_or(|tui| tui.generation != generation)
+        {
+            return;
+        }
+        for (session, claims) in &mut tuis.claims {
+            claims.retain(|claim| claim.instance != *instance || held.contains_key(session));
+        }
+        tuis.claims.retain(|_, claims| !claims.is_empty());
+        for (session, tenure) in held {
+            let claims = tuis.claims.entry(session).or_default();
+            if let Some(claim) = claims.iter_mut().find(|claim| claim.instance == *instance) {
+                claim.tenure = tenure;
+                continue;
+            }
+            if let Some(first) = claims.first() {
+                tracing::warn!(%session, holder = %first.instance, claimant = %instance, "{SHARED_SESSION}");
+            }
+            claims.push(SessionHolder {
+                instance: instance.clone(),
+                generation,
+                tenure,
+            });
+        }
+    }
+
+    fn lend(&self, lender: u64, roots: Vec<PathBuf>) {
+        if let Err(error) = self.policy.lend_roots(lender, roots) {
+            tracing::warn!(%error, "could not reach the folders of a TUI");
+        }
+    }
+
+    fn withdraw(&self, lender: u64) {
+        if let Err(error) = self.policy.withdraw_roots(lender) {
+            tracing::warn!(%error, "could not take back the folders of a TUI that went");
+        }
+    }
+}
+
+async fn upgrade(State(links): State<Arc<TuiLinks>>, request: Request) -> Response {
+    switch(request, move |upgraded| async move {
+        let session = match upgraded {
+            Ok(upgraded) => links.accept(upgraded).await,
+            Err(error) => Err(error),
+        };
+        match session {
+            Ok(session) => links.serve(session).await,
+            Err(error) => {
+                tracing::info!(%error, code = ?error.close_code(), "refused a TUI's link");
+            }
+        }
+    })
+}
+
+fn refuse_channel(header: &OpenHeader) -> Result<(), LinkError> {
+    tracing::debug!(kind = header.kind, "{NO_CHANNELS}");
+    Err(LinkError::Closed(CloseCode::PolicyDenied))
+}
+
+fn forget_claims(claims: &mut BTreeMap<SessionId, Vec<SessionHolder>>, instance: &Locator) {
+    for held in claims.values_mut() {
+        held.retain(|claim| claim.instance != *instance);
+    }
+    claims.retain(|_, held| !held.is_empty());
+}
+
+/// The folders `policy` names that exist, resolved.
+fn canonical_roots(policy: &Policy) -> Vec<PathBuf> {
+    policy
+        .roots
+        .iter()
+        .filter_map(|root| PathBuf::from(root).canonicalize().ok())
+        .collect()
+}

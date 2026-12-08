@@ -545,12 +545,20 @@ pub(super) fn run_claimed(
     claim: NodeClaim,
 ) -> (StopOnDrop, String, Receiver<Result<(), NodeError>>) {
     let node = HeadlessNode::start(store, parts, claim).unwrap();
-    let (stopper, ready) = (node.stopper(), node.ready_lines());
+    let ready = node.ready_lines();
+    let (stop, ended) = waited(node);
+    (stop, ready, ended)
+}
+
+/// Waits for `node` on a thread, and answers what stops it and what its
+/// stop came to.
+pub(super) fn waited(node: HeadlessNode) -> (StopOnDrop, Receiver<Result<(), NodeError>>) {
+    let stopper = node.stopper();
     let (ended, heard) = mpsc::channel();
     let waiting = thread::spawn(move || {
         let _ = ended.send(node.wait());
     });
-    (StopOnDrop(stopper, Some(waiting)), ready, heard)
+    (StopOnDrop(stopper, Some(waiting)), heard)
 }
 
 /// Whether a terminal node `id` opened in `cwd` echoed what was typed.

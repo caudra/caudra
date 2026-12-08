@@ -2666,6 +2666,8 @@ mod native;
 mod quic;
 mod relay;
 mod stalled_disk;
+#[cfg(unix)]
+mod tui_links;
 
 #[test_case(4, false ; "post_handshake_load_retries_io")]
 #[test_case(5, false ; "post_handshake_save_retries_io")]

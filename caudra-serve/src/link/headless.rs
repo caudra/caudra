@@ -48,9 +48,9 @@ use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
-#[cfg(unix)]
-use super::presence::follow_node;
 use super::registry::NodeRegistry;
+#[cfg(unix)]
+use super::tui_links::TuiLinks;
 use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
@@ -609,9 +609,13 @@ impl LinkedProcess {
             limits,
         } = parts;
         let selected = hubs;
-        let hubs = chosen(&store, &selected, auto_local, &state_dir)?;
+        let mut hubs = chosen(&store, &selected, auto_local, &state_dir)?;
         if hubs.is_empty() && kind == ProcessKind::Headless {
             return Err(NodeError::NoHubs);
+        }
+        #[cfg(unix)]
+        if kind == ProcessKind::Tui {
+            hubs.push(Hub::Node(state_dir.clone()));
         }
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
@@ -639,10 +643,6 @@ impl LinkedProcess {
                 cause.clone(),
                 None,
             ));
-        }
-        #[cfg(unix)]
-        if kind == ProcessKind::Tui {
-            runtime.spawn(follow_node(state_dir.clone(), policy.clone(), stop.clone()));
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_linked_sessions(
@@ -774,6 +774,20 @@ impl LinkedProcess {
         self.policy.clone()
     }
 
+    /// What takes the links of the TUIs of this process's state, for the
+    /// node it runs as, saying its own hello and lending their folders to
+    /// its policy until it stops.
+    #[cfg(unix)]
+    fn tui_links(&self) -> Result<TuiLinks, NodeError> {
+        let dialer = &self.control.dialer;
+        Ok(TuiLinks::new(
+            dialer.store.load_identity()?,
+            dialer.hello.clone(),
+            self.policy.clone(),
+            self.stop.clone(),
+        ))
+    }
+
     /// The reach a TUI's sessions have to a browser, as [`browser::serve_linked_sessions`]
     /// installs it.
     #[cfg(test)]
@@ -833,13 +847,18 @@ impl LinkedProcess {
 
 /// A headless process that owns its sessions and stops them when its links
 /// end, and the claim it holds on its state directory meanwhile.
-pub struct HeadlessNode(LinkedProcess, NodeClaim);
+pub struct HeadlessNode {
+    process: LinkedProcess,
+    claim: NodeClaim,
+    #[cfg(all(unix, test))]
+    tui_links: Arc<TuiLinks>,
+}
 
 impl HeadlessNode {
     /// Dials the selected hubs and serves them within `parts.policy`, and on
-    /// Unix serves this user's agent browser calls on the socket of `claim`.
-    /// Fails before dialing if a named hub is unknown or revoked, or none is
-    /// selected.
+    /// Unix serves this user's agent browser calls and the links of the TUIs
+    /// of its state on the socket of `claim`. Fails before dialing if a
+    /// named hub is unknown or revoked, or none is selected.
     pub fn start(store: LinkStore, parts: NodeParts, claim: NodeClaim) -> Result<Self, NodeError> {
         #[cfg(unix)]
         let mut claim = claim;
@@ -847,34 +866,57 @@ impl HeadlessNode {
         let listener = claim.local.listen()?;
         let (process, node_state) = LinkedProcess::start(store, parts, ProcessKind::Headless)?;
         #[cfg(unix)]
-        if let Err(error) = claim.local.serve(
-            listener,
-            node_state,
-            process.runtime.handle(),
-            process.stop.clone(),
-        ) {
-            if let Err(unclean) = process.disconnect() {
-                tracing::error!(%unclean, "a node that could not publish its record stopped unclean");
+        let served = process.tui_links().and_then(|tui_links| {
+            let tui_links = Arc::new(tui_links);
+            claim.local.serve(
+                listener,
+                node_state,
+                Arc::clone(&tui_links),
+                process.runtime.handle(),
+                process.stop.clone(),
+            )?;
+            Ok(tui_links)
+        });
+        #[cfg(unix)]
+        let tui_links = match served {
+            Ok(tui_links) => tui_links,
+            Err(error) => {
+                if let Err(unclean) = process.disconnect() {
+                    tracing::error!(%unclean, "a node that could not publish its record stopped unclean");
+                }
+                return Err(error);
             }
-            return Err(error.into());
-        }
+        };
         #[cfg(not(unix))]
         drop(node_state);
-        Ok(Self(process, claim))
+        #[cfg(all(unix, not(test)))]
+        drop(tui_links);
+        Ok(Self {
+            process,
+            claim,
+            #[cfg(all(unix, test))]
+            tui_links,
+        })
+    }
+
+    /// The TUIs linked to the node.
+    #[cfg(all(unix, test))]
+    pub(crate) fn tui_links(&self) -> Arc<TuiLinks> {
+        Arc::clone(&self.tui_links)
     }
 
     /// What a started node prints: [`NODE_READY_LINE`], then the hubs it
     /// links to and the directories those hubs reach, aligned.
     pub fn ready_lines(&self) -> String {
         let hubs = self
-            .0
+            .process
             .control
             .hubs()
             .iter()
             .map(|hub| hub.name().to_owned())
             .collect();
         let roots = self
-            .0
+            .process
             .roots
             .paths()
             .iter()
@@ -892,10 +934,9 @@ impl HeadlessNode {
     /// it or was removed, or its link storage refused, then stops its
     /// sessions, terminals, and browsers.
     pub fn wait(self) -> Result<(), NodeError> {
-        let Self(process, claim) = self;
-        let outcome = Self::stopped(process);
+        let outcome = Self::stopped(self.process);
         if outcome.as_ref().is_err_and(NodeError::sessions_may_run) {
-            claim.hold_until_exit();
+            self.claim.hold_until_exit();
         }
         outcome
     }
@@ -921,13 +962,13 @@ impl HeadlessNode {
 
     /// Requests the stop [`Self::wait`] waits for.
     pub fn stopper(&self) -> CancellationToken {
-        self.0.stop.clone()
+        self.process.stop.clone()
     }
 
     /// What tells, once [`Self::wait`] returned, the signal that stopped
     /// the node.
     pub fn stop_cause(&self) -> StopCause {
-        self.0.cause.clone()
+        self.process.cause.clone()
     }
 }
 
@@ -1114,7 +1155,7 @@ mod tests {
             .map(|hub| match hub {
                 Hub::Paired { label, .. } => label,
                 #[cfg(unix)]
-                Hub::Local(_) => panic!("auto_local is disabled"),
+                Hub::Local(_) | Hub::Node(_) => panic!("auto_local is disabled"),
             })
             .collect();
         let expected = if explicit {

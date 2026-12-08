@@ -370,7 +370,8 @@ impl NodeMail {
 
 /// The hub of `hubs` that holds the mail, `None` for none at all, or why
 /// none fits: the one `named` names, else the server of this machine while
-/// `local_runs` or no paired hub is left, else the only paired hub.
+/// `local_runs` or no paired hub is left, else the only paired hub. The node
+/// of the state never holds it.
 pub(super) fn mail_hub<'a>(
     hubs: &'a [Hub],
     named: Option<&str>,
@@ -388,6 +389,7 @@ pub(super) fn mail_hub<'a>(
     }
     let (paired, local): (Vec<&Hub>, Vec<&Hub>) = hubs
         .iter()
+        .filter(|hub| !hub.is_node())
         .partition(|hub| matches!(hub, Hub::Paired { .. }));
     if let Some(local) = local.first()
         && (local_runs || paired.is_empty())
@@ -502,11 +504,15 @@ async fn welcomed(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use caudra_storage::StateDir;
     use test_case::test_case;
 
     use super::{MAIL_HUB_AMBIGUOUS, MAIL_HUB_UNKNOWN, mail_hub};
     use crate::link::dial::Hub;
 
+    #[cfg(unix)]
+    const STATE: &str = "state";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const UNKNOWN: &str = "unknown";
@@ -596,6 +602,21 @@ mod tests {
         assert_eq!(
             mail_hub(&hubs, None, local_runs).map(|hub| hub.cloned()),
             expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case(&[], Ok(None); "nothing_else")]
+    #[test_case(&[FIRST], Ok(Some(FIRST)); "beside_one_paired_hub")]
+    fn the_node_of_this_state_never_holds_the_mail(
+        paired_hubs: &[&str],
+        expected: Result<Option<&str>, &str>,
+    ) {
+        let mut hubs: Vec<Hub> = paired_hubs.iter().map(|name| paired(name)).collect();
+        hubs.push(Hub::Node(StateDir::from_path(STATE.into())));
+        assert_eq!(
+            mail_hub(&hubs, None, true).map(|hub| hub.cloned()),
+            expected.map(|hub| hub.map(paired))
         );
     }
 }

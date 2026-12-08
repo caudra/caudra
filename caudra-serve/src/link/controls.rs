@@ -21,6 +21,10 @@ use super::quic::LinkTransport;
 
 #[cfg(unix)]
 const LOCAL_ID: &str = "local";
+/// What names the link to the node of this state among the open ones. The
+/// link statuses leave it out: the user never selected it.
+#[cfg(unix)]
+const NODE_ID: &str = "node";
 const LOCAL_LABEL: &str = "local server";
 #[cfg(unix)]
 pub const NOT_ON_HUB: &str =
@@ -157,6 +161,8 @@ fn hub_id(hub: &Hub) -> String {
         Hub::Paired { id, .. } => id.clone(),
         #[cfg(unix)]
         Hub::Local(_) => LOCAL_ID.to_owned(),
+        #[cfg(unix)]
+        Hub::Node(_) => NODE_ID.to_owned(),
     }
 }
 
@@ -182,12 +188,14 @@ impl LinkActivity {
         path: Option<LinkPath>,
         transport: Option<LinkTransport>,
     ) {
-        let id = hub_id(hub);
         let label = match hub {
             Hub::Paired { label, .. } => label.clone(),
             #[cfg(unix)]
             Hub::Local(_) => LOCAL_LABEL.to_owned(),
+            #[cfg(unix)]
+            Hub::Node(_) => return,
         };
+        let id = hub_id(hub);
         self.statuses.send_if_modified(|hubs| {
             if let Some(status) = hubs.iter_mut().find(|hub| hub.id == id) {
                 if status.phase == phase && status.path == path && status.transport == transport {

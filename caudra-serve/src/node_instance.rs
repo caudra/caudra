@@ -1,8 +1,8 @@
 //! The claim the one `caudra node` of a state directory holds on it, apart
 //! from the claim of `caudra serve`, so both run on one state directory. On
-//! Unix the node also answers agent browser calls on a socket of its own,
-//! which the record it publishes names to this user's other Caudra
-//! processes.
+//! Unix the node also answers agent browser calls and the links of the TUIs
+//! of its state on a socket of its own, which the record it publishes names
+//! to this user's other Caudra processes.
 
 use std::mem;
 
@@ -67,7 +67,7 @@ mod local {
         PrivateSocket, RECORD_MODE, SOCKET_FILE, ensure_state_dir_private, read_private_record,
         remove_if_present, remove_own_record,
     };
-    use crate::link::tui_routes;
+    use crate::link::TuiLinks;
     use crate::node::{NodeState, SELF_PREFIX};
     use crate::{ServeError, VERSION, control_pool};
 
@@ -134,13 +134,15 @@ mod local {
             Ok(listener)
         }
 
-        /// Answers agent browser calls with the browsers of `state` on
-        /// `listener` from [`Self::listen`], on `runtime` until `stop`, then
-        /// publishes the record that names the socket and the node's secret.
+        /// Answers agent browser calls with the browsers of `state`, and
+        /// the links of TUIs with `tui_links`, on `listener` from
+        /// [`Self::listen`], on `runtime` until `stop`, then publishes the
+        /// record that names the socket and the node's secret.
         pub(crate) fn serve(
             &self,
             listener: UnixListener,
             state: Arc<NodeState>,
+            tui_links: Arc<TuiLinks>,
             runtime: &Handle,
             stop: CancellationToken,
         ) -> Result<(), ServeError> {
@@ -150,7 +152,7 @@ mod local {
                 socket: self.socket_directory.join(SOCKET_FILE),
                 secret: state.auth.secret().clone(),
             };
-            let router = command_line_router(state);
+            let router = command_line_router(state).merge(tui_links.routes());
             let mut pool = {
                 let _context = runtime.enter();
                 control_pool(listener)?
@@ -193,15 +195,11 @@ mod local {
     }
 
     /// The agent browser route under [`SELF_PREFIX`], where `caudra serve`
-    /// answers it too, and the route TUIs connect to, for a caller with the
-    /// node's secret.
+    /// answers it too, for a caller with the node's secret.
     fn command_line_router(state: Arc<NodeState>) -> Router {
         let auth = Arc::clone(&state.auth);
         Router::new()
-            .nest(
-                SELF_PREFIX,
-                browser::command_line_routes().merge(tui_routes()),
-            )
+            .nest(SELF_PREFIX, browser::command_line_routes())
             .with_state(state)
             .route_layer(middleware::from_fn_with_state(auth, secret_only))
     }

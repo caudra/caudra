@@ -31,8 +31,6 @@ mod memory_api;
 mod memory_command;
 mod moves;
 mod policy;
-#[cfg(unix)]
-mod presence;
 mod probe;
 mod quic;
 mod registry;
@@ -40,6 +38,8 @@ mod relay;
 mod routing;
 #[cfg(test)]
 mod tests;
+#[cfg(unix)]
+mod tui_links;
 mod vault_quota;
 mod wake;
 
@@ -151,12 +151,12 @@ pub(crate) use policy::PAUSED;
 pub(crate) use policy::POLICY_CHANGED;
 pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
-#[cfg(unix)]
-pub(crate) use presence::tui_routes;
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
 use registry::{Grant, NodeRecord, NodeRegistry};
 pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT};
+#[cfg(unix)]
+pub(crate) use tui_links::TuiLinks;
 #[cfg(test)]
 pub(crate) use vault_quota::NodeDeadlines;
 pub(crate) use vault_quota::{VaultQuota, node_deadlines};
