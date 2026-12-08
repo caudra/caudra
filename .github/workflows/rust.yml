@@ -444,6 +444,7 @@ jobs:
           cargo test --locked -p workcell-files --lib staged_files_keep_exact_permission_bits
           cargo test --locked -p workcell-files --lib metadata_descriptors_refuse_unsupported_platforms
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions
+      - run: cargo test --locked -p workcell-js-runtime
       - run: make build ARGS=--locked
 
   windows:
