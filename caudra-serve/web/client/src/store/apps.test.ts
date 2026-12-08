@@ -116,3 +116,51 @@ test("an app opened just now is not opened again until a while later", () => {
     { kind: "app", app: APP },
   ])
 })
+
+const USERS = [{ session_id: SESSION, last_used_ms: 1, via: "publish" as const }]
+
+test.each([
+  ["keeps what it read when a later read fails", [Response.json(USERS), new Response("down", { status: 500 })], USERS],
+  ["reads again what moved", [Response.json([]), Response.json(USERS)], USERS],
+])("reading the sessions that used an app %s", async (_, answers, expected) => {
+  const pending = [...answers]
+  const app = createAppStore({
+    page: TEST_PAGE,
+    fetch: (input) => (String(input).endsWith(`/${APP}/sessions`) ? Promise.resolve(pending.shift()!) : new Promise(() => undefined)),
+    storage,
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+
+  await app.getState().readAppSessionUsers(APP)
+  await app.getState().readAppSessionUsers(APP)
+
+  expect(app.getState().appSessionUsers).toEqual({ [APP]: expected })
+})
+
+test("an earlier read of an app's users answering last leaves the later one's", async () => {
+  const answers: ((response: Response) => void)[] = []
+  const app = createAppStore({
+    page: TEST_PAGE,
+    fetch: (input) => (String(input).endsWith(`/${APP}/sessions`) ? new Promise((resolve) => answers.push(resolve)) : new Promise(() => undefined)),
+    storage,
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+
+  const earlier = app.getState().readAppSessionUsers(APP)
+  const later = app.getState().readAppSessionUsers(APP)
+  await settle()
+  answers[1]!(Response.json(USERS))
+  await later
+  answers[0]!(Response.json([]))
+  await earlier
+
+  expect(app.getState().appSessionUsers).toEqual({ [APP]: USERS })
+})

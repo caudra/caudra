@@ -11,18 +11,21 @@ export const MENU_ITEM =
 export function DomMenu({
   menu,
   quote,
+  target,
   grab,
   close
 }: {
   menu: FrameMenu
   quote: ((text: string) => void) | null
+  /** The title of the session the page adds to. */
+  target: string | null
   grab: (target: DomTarget) => void
   close: () => void
 }) {
-  const { target, selection, link, text } = menu
+  const { target: element, selection, link, text } = menu
   const items = [
-    quote && target && { label: "Add element to chat", icon: MousePointerIcon, run: () => grab(target) },
-    quote && selection && { label: "Add selection to chat", icon: TextQuoteIcon, run: () => quote(selection) },
+    quote && target && element && { label: `Add element to ${target}`, icon: MousePointerIcon, run: () => grab(element) },
+    quote && target && selection && { label: `Add selection to ${target}`, icon: TextQuoteIcon, run: () => quote(selection) },
     link && { label: "Copy link address", icon: LinkIcon, run: () => copy(link, "Link") },
     text && { label: "Copy text", icon: CopyIcon, run: () => copy(text, "Text", true) }
   ].filter((item) => !!item)

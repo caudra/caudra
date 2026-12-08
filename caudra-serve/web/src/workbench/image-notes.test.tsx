@@ -15,8 +15,10 @@ import { NOTES, NO_NOTES, deleteNoteLabel, noteLabel } from "#web/annotate/notes
 import { MARKS_FAILED } from "#web/annotate/render"
 import { NOTES_NOT_SAVED } from "#web/annotate/use-sidecar"
 import type { HostedWorkbench } from "./editors"
-import ImageNotes, { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notAttached, notesName } from "./image-notes"
+import ImageNotes, { ANNOTATE, NEWER_NOTES, NOTES_CHANGED, ORIGINAL_CHANGED, SAVE_NOTES, UNREADABLE_NOTES, notAttached, notesName } from "./image-notes"
 import { mountInApp, unmountAll } from "./source-control/testing"
+import { addToLabel, PICKER_TITLE } from "#web/sessions/send-to-session"
+import { ADD_TO_TARGET, listTarget, targetFile } from "#web/test/send-target"
 import type { Workbench } from "./use-workbench"
 
 const PATH = "shots/photo.png"
@@ -107,8 +109,7 @@ function fakeClient(notes: string | null, image: string, type: string) {
 async function mount(notes: string | null, { hash = IMAGE_HASH, image = IMAGE_HASH, session = false, type = PNG_TYPE } = {}) {
   const client = fakeClient(notes, image, type)
   const workbench = { batch: BATCH } as unknown as Workbench
-  const mounted = await mountInApp(<ImageNotes item={ITEM} path={PATH} hash={hash} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} />)
-  if (session) await act(() => mounted.router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } } as never))
+  const mounted = await mountInApp(<ImageNotes item={ITEM} path={PATH} hash={hash} client={client as unknown as HostedWorkbench["client"]} workbench={workbench} source={targetFile(PATH)} />, store => { if (session) listTarget(store, SESSION) })
   await until(() => !!button(ANNOTATE))
   return { client, ...mounted }
 }
@@ -192,10 +193,10 @@ test("notes that changed on disk while edited are not overwritten, and the edito
   expect(document.querySelector(".annotate-dialog")).not.toBeNull()
 })
 
-test("attaching adds the image and its notes in words to the chat", async () => {
+test("adding adds the image and its notes in words to the session", async () => {
   const notes = sidecar({ notes: [{ ...sidecar().notes[0]!, marks: [] }] })
   const { store } = await mount(JSON.stringify(notes), { session: true })
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
 
   const attachments = store.getState().drafts[SESSION]?.attachments ?? []
   expect(attachments.map(item => [item.kind, item.name])).toEqual([["image", "photo.png"], ["text", notesName("photo.png")]])
@@ -203,9 +204,10 @@ test("attaching adds the image and its notes in words to the chat", async () => 
   expect(text?.kind === "text" && text.text).toContain(NOTE_TEXT)
 })
 
-test("attaching needs an open session", async () => {
+test("without a session to add to, adding opens the picker", async () => {
   await mount(null)
-  expect(button(ATTACH_TO_CHAT).disabled).toBe(true)
+  await click(addToLabel(null))
+  expect(document.querySelector(`[aria-label="${PICKER_TITLE}"]`)).not.toBeNull()
 })
 
 // happy-dom has no canvas encoder. Its toBlob answers an empty PNG a frame later, so this test
@@ -215,7 +217,7 @@ test("attaching notes with marks adds the original, a copy with the marks drawn 
   restore.push(() => encode.mockRestore())
   const { store } = await mount(JSON.stringify(sidecar()), { session: true })
   strokes = []
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
   await until(() => !!store.getState().drafts[SESSION]?.attachments.length)
 
   const attachments = store.getState().drafts[SESSION]?.attachments ?? []
@@ -234,7 +236,7 @@ test.each<[string, string, string, Original, string[]]>([
   const encode = spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done: BlobCallback, type?: string) => done(new Blob([MARKED_PNG], { type })))
   restore.push(() => encode.mockRestore())
   const { store } = await mount(JSON.stringify(sidecar()), { hash, image, session: true })
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
   await until(() => !!store.getState().drafts[SESSION]?.attachments.length)
 
   const attachments = store.getState().drafts[SESSION]?.attachments ?? []
@@ -253,7 +255,7 @@ test.each<[string, string | null, string, boolean, string[], string, string]>([
   const { store } = await mount(notes, { session: true, type: media })
   const shown = toastsFromNow()
   const refusals = () => shown().filter(entry => "type" in entry && entry.type === "error")
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
   await until(() => refusals().length > 0)
 
   expect((store.getState().drafts[SESSION]?.attachments ?? []).map(item => item.name)).toEqual(attached)

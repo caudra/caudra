@@ -40,7 +40,7 @@ Pull requests appear in the **Changes** panel when the current worktree has a re
 - **Pull requests** lists the repository's pull requests, filtered by open, closed, or all. **All pull requests** opens the [search tab](#search-pull-requests).
 - **Pull requests** in the command palette opens the search tab too.
 
-A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its number and title. The tab refreshes when the window gets focus and every minute while you can see it. The header shows the author, the base and head branches, **Open on the web**, **Add to chat**, **Check out**, and the reviewers and labels.
+A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its number and title. The tab refreshes when the window gets focus and every minute while you can see it. The header shows the author, the base and head branches, **Open on the web**, **Add to** a session, **Check out**, and the reviewers and labels.
 
 - **Conversation** shows the description, comments, and reviews in order. You can add a comment.
 - **Checks** lists check runs and commit statuses with their results and links.
@@ -48,7 +48,7 @@ A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its
 
 To review, point at a line in the diff and select **+** in its gutter, or move focus to it with Tab. Shift+select **+** on a second line of the same side to comment on the lines between them. The comment box opens below the line. Add your line comments, then submit them as one review with **Approve**, **Request changes**, or **Comment**. GitHub accepts only **Comment** on your own pull request. The tab keeps unsent line comments in memory and shows them in the diff until you submit or discard them.
 
-**Add to chat** puts a pull request, a review thread, or a failed check into the composer as text.
+**Add to** and a session's title puts a pull request, a review thread, or a failed check into that session's message box as text. Its chevron picks another session, as [Add to a session](/docs/serve/#add-to-a-session) describes, and Caudra remembers the choice for each pull request, thread, and check.
 
 ### Edit, comment, and react
 
@@ -155,7 +155,7 @@ Results come in three groups: **Authored**, **Review requested**, and **Others**
 - A search for a key such as `ACME-12`, or a number such as `#12` on GitHub and GitLab, opens that issue first. A text search follows it.
 - GitHub and GitLab issue searches cover the repository of the current worktree. When the worktree has no remote on the connection's host, the dialog says so and does not search.
 
-Select an issue to read its description and comments. **Add to chat** adds the issue as text to the open session's composer. **Start a session** starts a new session and attaches the issue to its composer.
+Select an issue to read its description and comments. **Add to** and a session's title adds the issue as text to that [session](/docs/serve/#add-to-a-session). **Start a session** starts a new session and attaches the issue to its composer.
 
 ## Repositories
 

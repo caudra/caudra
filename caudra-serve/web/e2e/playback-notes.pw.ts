@@ -9,7 +9,7 @@ import { promisify } from "node:util"
 import { PLAY_NOTE, contained, frameName, frameTitle, markingPhrase, playbackChanged } from "../client/src/annotate/playback"
 import { targetPhrase } from "../client/src/annotate/sidecar"
 import { WITH_MARKS } from "../client/src/composer/draft"
-import { startSession } from "./actions"
+import { addedToast, addToSession, startSession } from "./actions"
 import { drawOnImage, recordPrompts, send } from "./annotate"
 import { shot } from "./grab-page"
 import { previewWav } from "./model"
@@ -192,9 +192,8 @@ test("audio notes take their stretch from I, O and N, play it and stop at its en
   await expect(tree.getByRole("treeitem", { name: NOTES_ROW })).toHaveCount(0)
   await wavRow.click()
   await expect(note).toHaveValue(AUDIO_TEXT)
-  await page.getByRole("button", { name: "Attach to chat", exact: true }).click()
-  const added = page.locator("[data-sonner-toast]").filter({ hasText: `Added Notes on ${WAV} to the chat` })
-  await added.getByRole("button", { name: "Open chat", exact: true }).click()
+  await addToSession(page).click()
+  await expect(addedToast(page, `Notes on ${WAV}`)).toBeVisible()
   const chips = page.getByTestId("attachment-chip").filter({ visible: true })
   await expect(chips).toHaveCount(1)
   await expect(chips.filter({ hasText: `Notes on ${WAV}` })).toHaveCount(1)
@@ -286,9 +285,8 @@ test("video notes mark the paused frame in its own pixels, show the marks over t
   await play.click()
   await expect.poll(() => position(video)).toEqual({ paused: true, time: VIDEO_STRETCH.end })
 
-  await page.getByRole("button", { name: "Attach to chat", exact: true }).click()
-  const added = page.locator("[data-sonner-toast]").filter({ hasText: "Added 2 files to the chat" })
-  await added.getByRole("button", { name: "Open chat", exact: true }).click()
+  await addToSession(page).click()
+  await expect(addedToast(page, "2 files")).toBeVisible()
   const chips = page.getByTestId("attachment-chip").filter({ visible: true })
   await expect(chips).toHaveCount(2)
   await expect(chips.filter({ hasText: `${frameName(VIDEO, 1)}${WITH_MARKS}` })).toHaveCount(1)

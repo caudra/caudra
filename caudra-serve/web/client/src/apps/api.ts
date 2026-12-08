@@ -185,6 +185,8 @@ const sourceFileSchema = z.object({
   omitted: z.enum(["binary", "too_large", "over_budget"]).nullable(),
 })
 const sourceSchema = z.object({ revision: z.string(), files: z.array(sourceFileSchema) })
+const sessionUserSchema = z.object({ session_id: z.string(), last_used_ms: z.number(), via: z.enum(["run", "checkout", "publish"]) })
+const sessionUsersSchema = z.array(sessionUserSchema)
 
 export type AppTool = z.infer<typeof toolSchema>
 export type AppSummary = z.infer<typeof appSchema>
@@ -202,6 +204,8 @@ export type SourceFile = z.infer<typeof sourceFileSchema>
 /** Every file of one revision, in path byte order. */
 export type AppSource = z.infer<typeof sourceSchema>
 export type Occurrence = z.infer<typeof occurrenceSchema>
+/** A session that called the app's tools, checked it out or published it, by what it did last. */
+export type AppSessionUser = z.infer<typeof sessionUserSchema>
 export type OccurrenceStatus = z.infer<typeof occurrenceStatusSchema>
 /** A page of a list, newest first, and what continues it while the page came back full. */
 export interface Paged<T, C> {
@@ -285,6 +289,8 @@ export interface AppsApi {
   uninstall: (app: string, revision: string) => Promise<void>
   /** Every file of `revision`, which must be in the app's history. */
   source: (app: string, revision: string) => Promise<AppSource>
+  /** The sessions that used the app, the one that did last first. */
+  sessionUsers: (app: string, signal?: AbortSignal) => Promise<AppSessionUser[]>
 }
 
 export function appPath(app: string): string {
@@ -403,5 +409,6 @@ export function appsApi(fetch: Fetch, storage: TokenStorage): AppsApi {
       }
     },
     source: async (app, revision) => sourceSchema.parse(await send(`${appPath(app)}/revisions/${encodeURIComponent(revision)}/source`, {})),
+    sessionUsers: async (app, signal) => sessionUsersSchema.parse(await send(`${appPath(app)}/sessions`, { signal })),
   }
 }

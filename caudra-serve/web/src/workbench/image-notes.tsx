@@ -1,5 +1,5 @@
 import { lazy, Suspense, useMemo, useState } from "react"
-import { AtSignIcon, StickyNoteIcon } from "lucide-react"
+import { StickyNoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Mark } from "@/annotate/marks"
@@ -9,19 +9,20 @@ import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
 import type { ImageMedia } from "@/media/model"
+import type { Made } from "@/sessions/send-to"
+import type { WorktreeFile } from "@/sessions/source"
 import { NotesList } from "#web/annotate/notes-list"
 import { pictureBlob, withMarks, type Picture } from "#web/annotate/render"
 import { isConflict, useSidecar, type Notes } from "#web/annotate/use-sidecar"
-import { usePanel } from "#web/router"
+import { SendToSession } from "#web/sessions/send-to-session"
+import { useSendTo } from "#web/sessions/use-send-to"
 import type { HostedWorkbench } from "./editors"
-import { useAddToChat } from "./open"
 import type { Workbench } from "./use-workbench"
 
 const ImageViewer = lazy(() => import("#web/media/image-viewer"))
 const Editor = lazy(() => import("#web/annotate/editor"))
 
 export const ANNOTATE = "Annotate"
-export const ATTACH_TO_CHAT = "Attach to chat"
 export const SAVE_NOTES = "Save notes"
 export const ORIGINAL_CHANGED = "The image changed after these notes were made. Check that they still line up."
 export const NEWER_NOTES = "A newer version of Caudra wrote these notes, so they open read-only."
@@ -43,27 +44,29 @@ export function notAttached(name: string): string {
 /** An image file in a tab, with the notes kept beside it drawn over it. Annotate edits them in the
  * annotation editor and saves them to the notes file, never to the image. The list below the image
  * edits each note's text and deletes notes, and pointing at a note fades the marks of the others.
- * Attach to chat adds the notes in words, the image when the chat takes it, and the image with the
- * notes drawn in when they were made on it as it is now, each image while one message carries it.
+ * Adding to a session adds the notes in words, the image when the session takes it, and the image
+ * with the notes drawn in when they were made on it as it is now, each image while one message
+ * carries it.
  * A toast names each image it could not attach, and why. */
 export default function ImageNotes({
   item,
   path,
   hash,
   client,
-  workbench
+  workbench,
+  source
 }: {
   item: ImageMedia
   path: string
   hash: string
   client: HostedWorkbench["client"]
   workbench: Workbench
+  source: WorktreeFile
 }) {
   const { notes, save, change, settled } = useSidecar(client, workbench, path, "image")
   const [editing, setEditing] = useState<Editing | null>(null)
   const [active, setActive] = useState<string | null>(null)
-  const { sessionId } = usePanel()
-  const addToChat = useAddToChat()
+  const sendTo = useSendTo(source)
   const name = path.split("/").at(-1) || path
   const sidecar = notes.kind === "read" ? notes.sidecar : null
   const stale = sidecar !== null && sidecar.source.sha256 !== hash
@@ -113,7 +116,7 @@ export default function ImageNotes({
     }
   }
 
-  const attach = async () => {
+  const attach = async (): Promise<Made | null> => {
     const written = await settled()
     const kept = written.kind === "read" ? written.sidecar : null
     const { picture, hash: current, size } = await readPicture()
@@ -139,9 +142,9 @@ export default function ImageNotes({
         (error: unknown) => leftOut.push({ name: copy, reason: errorMessage(error) })
       )
     }
-    const attachments = [...images, ...described]
-    if (attachments.length) addToChat(...attachments)
     for (const missing of leftOut) toast.error(notAttached(missing.name), { description: missing.reason })
+    const attachments = [...images, ...described]
+    return attachments.length ? { attachments } : null
   }
 
   const run = (action: () => Promise<unknown>) => () => {
@@ -165,10 +168,7 @@ export default function ImageNotes({
                 <StickyNoteIcon className="size-4" />
                 {ANNOTATE}
               </button>
-              <button className="media-action" disabled={!sessionId} onClick={run(attach)}>
-                <AtSignIcon className="size-4" />
-                {ATTACH_TO_CHAT}
-              </button>
+              <SendToSession media sendTo={sendTo} build={attach} />
             </>
           }
         />

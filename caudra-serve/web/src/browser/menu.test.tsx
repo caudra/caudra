@@ -4,7 +4,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { tabId } from "@/center/model"
+import { tabId, type ChatPlacement } from "@/center/model"
 import { emptySession } from "@/chat/reducer"
 import { contextAttachment } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -16,8 +16,9 @@ import { ConsoleButton } from "./console-drawer"
 import { pageFeed } from "./use-browser"
 import { BROWSER_MENU, BrowserMenu, type MenuAction } from "./menu"
 import type { ViewerKind } from "@/browser/schema"
-import { MAX_LISTED, useSendTarget } from "./send-to"
-import { attachmentsWaiting } from "./target"
+import { attachmentsWaiting } from "@/sessions/send-to"
+import { ADD_TO_SESSION, CHOOSE_SESSION, MAX_MENU_SESSIONS, useSessionPickerDialog } from "#web/sessions/send-to-session"
+import { useSendTo } from "#web/sessions/use-send-to"
 import { drawnWith } from "#web/test/drawn"
 
 const ROOT = "/work/app"
@@ -28,10 +29,11 @@ const PROJECT: Project = { id: "app", root: ROOT, name: "app", worktrees: null, 
 const TAB: BrowserTab = { kind: "browser", node: SELF_NODE, project: PROJECT.id, page: "page-1" }
 const ID = tabId(TAB)
 const WAITING = 2
+const STARTED = "started"
 const NESTED_ROOT = `${ROOT}/nested`
 const NESTED: ProjectSession = { id: "nested", title: "Started in a nested repository", cwd: NESTED_ROOT, updated_at: 0 }
 const NESTED_PROJECT: Project = { id: "nested", root: NESTED_ROOT, name: "nested", worktrees: null, sessions: [NESTED] }
-const CROWD: ProjectSession[] = Array.from({ length: MAX_LISTED + 1 }, (_, index) => ({ id: `earlier-${index}`, title: `Earlier work ${index}`, cwd: ROOT, updated_at: index }))
+const CROWD: ProjectSession[] = Array.from({ length: MAX_MENU_SESSIONS + 1 }, (_, index) => ({ id: `earlier-${index}`, title: `Earlier work ${index}`, cwd: ROOT, updated_at: index }))
 const CROWDED: Project = { ...PROJECT, sessions: CROWD }
 
 declare global {
@@ -60,14 +62,16 @@ const FEED = pageFeed()
 
 function Harness() {
   const tab = useApp((state) => state.center.tabs[ID]) as BrowserTab
-  const sendTarget = useSendTarget(tab)
+  const sendTo = useSendTo({ kind: "browser", tab: ID, node: tab.node, project: tab.project })
+  const { choose, picker } = useSessionPickerDialog(sendTo)
   const [open, setOpen] = useState(false)
   return (
     <>
-      <BrowserMenu id={ID} tab={tab} sendTarget={sendTarget} view="dom" chooseView={chooseView} actions={ACTIONS}>
+      <BrowserMenu tab={tab} sendTo={sendTo} choose={choose} view="dom" chooseView={chooseView} actions={ACTIONS}>
         <ConsoleButton inMenu feed={FEED} tab={ID} id="console" open={open} setOpen={setOpen} />
       </BrowserMenu>
-      <output>{sendTarget.target?.id}</output>
+      {picker}
+      <output>{sendTo.target?.id}</output>
     </>
   )
 }
@@ -82,7 +86,7 @@ async function mount(open: ProjectSession = OPEN, projects: Project[] = [PROJECT
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string): Promise<string | null> => null)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement): Promise<string | null> => STARTED)
   store.setState({ projectTree: projects, newSession, sessions: { [open.id]: { ...emptySession(open.id, open.cwd), title: open.title } } } as unknown as Partial<AppState>)
   store.getState().openCenterTab(TAB)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${open.id}`] }))
@@ -103,7 +107,7 @@ async function mount(open: ProjectSession = OPEN, projects: Project[] = [PROJECT
   return { store, container, newSession, target: () => container.querySelector("output")!.textContent }
 }
 
-const sendTo = () => document.querySelector<HTMLElement>('[aria-label^="Send to"]')!
+const sendTo = () => document.querySelector<HTMLElement>(`[aria-label^="${ADD_TO_SESSION}"]`)!
 
 async function openMenu() {
   const menu = document.querySelector<HTMLElement>(`[aria-label="${BROWSER_MENU}"]`)!
@@ -141,20 +145,22 @@ test("a listing that moves no more than a session's time leaves the browser menu
   expect(drawnWith(container, Harness)).toBe(before)
 })
 
-test("a browser tab follows the open chat until a session is chosen for it", async () => {
+test("a browser tab adds to the open chat until a session is chosen for it, from the menu or the picker", async () => {
   const { store, target } = await mount()
   expect(target()).toBe(OPEN.id)
   await openSendTo()
-  expect(sendTo().getAttribute("aria-label")).toBe(`Send to ${OPEN.title}`)
+  expect(sendTo().getAttribute("aria-label")).toBe(`${ADD_TO_SESSION}, ${OPEN.title}`)
   await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Escape" })))
 
   await choose(OTHER.title)
   expect(target()).toBe(OTHER.id)
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: OTHER.id })
 
-  await choose("Open chat")
+  await choose(CHOOSE_SESSION)
+  const row = document.querySelector<HTMLElement>(`[role="option"][data-session-id="${OPEN.id}"]`)!
+  await act(async () => row.click())
   expect(target()).toBe(OPEN.id)
-  expect(store.getState().center.tabs[ID]).toEqual(TAB)
+  expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: OPEN.id })
 })
 
 test("the menu counts the attachments waiting in each session's draft", async () => {
@@ -186,13 +192,13 @@ test.each<[string, ProjectSession, Project[] | null]>([
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: open.id })
 })
 
-test("New session starts a chat in the project and follows it", async () => {
+test("New session starts a chat in the project and adds to it from then on", async () => {
   const { store, newSession } = await mount()
   act(() => store.getState().setBrowserTarget(ID, OTHER.id))
 
   await choose(`New session in ${PROJECT.name}`)
-  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined]])
-  expect(store.getState().center.tabs[ID]).toEqual(TAB)
+  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined, "tab"]])
+  expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: STARTED })
 })
 
 test("the browser menu switches the view", async () => {

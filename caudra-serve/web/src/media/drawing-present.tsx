@@ -132,7 +132,7 @@ function screenPixels(): number {
  * page's history does, and to the place `addressed` names whenever `historyEntry`, the page's place
  * in its history, changes, even when that is where Present was before its last move.
  * Keys, swipes and taps move by a step or a slide, a held pointer draws a fading laser trail that
- * only the screen shows, and `addSlide`, when given, adds the slide shown to the chat. It holds the
+ * only the screen shows, and `addSlide`, when given, adds the slide shown to a session. It holds the
  * focus while open, so no control under it takes a key, and gives it back once it closes.
  * The overview, a box to find a slide, a blank screen, and the key help open over the slide.
  * A changed `deck` keeps the slide shown by its frame. `moved` hears where Present settles, and

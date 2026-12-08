@@ -54,7 +54,7 @@ import { openChildOf, StoreContext, useApp, webhooksOn } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "#web/lib/toast"
 import type { PaletteAction } from "#web/palette/palette"
-import { recordVisit } from "#web/palette/ranking"
+import { recordVisit } from "@/sessions/visits"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { RENAME_KEY } from "#web/sessions/rename-form"
 import { ARCHIVE_KEY } from "#web/sessions/session-row"
@@ -419,7 +419,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     {
       id: "cite",
       keys: CITE_KEYS,
-      label: "Cite selection in composer",
+      label: "Cite selection",
       when: (context) => {
         if (context.terminal || context.dialog) return false
         const cited = citedRange()

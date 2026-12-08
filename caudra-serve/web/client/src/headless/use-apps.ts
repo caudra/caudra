@@ -155,6 +155,16 @@ export function useOccurrences(app: string, trigger: string) {
   return useFeed<Occurrence, string>((before, signal) => api.occurrences(app, trigger, before, signal), occurrenceKey, moved)
 }
 
+/** Reads the sessions that used app `app`, which rank first where the app adds to a session, as it
+ * opens and again as the app's revision or activity moves, while `app` is set. */
+export function useAppSessionUsers(app: string | null) {
+  const read = useApp((state) => state.readAppSessionUsers)
+  const moved = useApp((state) => (app === null ? "" : activityKey(state.appChanges[app])))
+  useEffect(() => {
+    if (app !== null) void read(app)
+  }, [read, app, moved])
+}
+
 export type RunView = { state: "loading" } | { state: "ready"; run: AppRun } | { state: "failed"; message: string }
 
 /** One run of app `app`, read again as the app's activity moves while it is still started. */

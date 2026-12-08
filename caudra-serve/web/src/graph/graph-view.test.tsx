@@ -8,9 +8,10 @@ import { linkOf, parseGraphLink, EMPTY_GRAPH_STATE } from "@/graph/link"
 import { testNodeId } from "@/test/ids"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { workbenchClient } from "@/workbench/client"
+import { ADD_TO_TARGET, listTarget, targetFile } from "#web/test/send-target"
 import GraphView from "./graph-view"
 import {
-  ADD_TO_CHAT, AGAINST_LINK, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, OPEN_AS_TEXT, PANE_NAMES, REVIEW_WORKING_TREE, ROWS_LABEL, SEARCH_LABEL,
+  ADD_SELECTION, AGAINST_LINK, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, OPEN_AS_TEXT, PANE_NAMES, REVIEW_WORKING_TREE, ROWS_LABEL, SEARCH_LABEL,
   VERDICT_NAMES, viewSummary,
 } from "./graph-words"
 
@@ -68,6 +69,7 @@ function reply(route: string, body: Record<string, unknown>, replies: Replies): 
 /** The graph view of `PATH` on a server that answers `replies`, or refuses every read with
  * `refusal`, and the reads it sent. */
 async function shown({ replies = {}, refusal, search = "", openSource = () => undefined }: { replies?: Replies; refusal?: unknown; search?: string; openSource?: () => void } = {}) {
+  listTarget(store, SESSION)
   router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}${search}`] }))
   await router.load()
   const sent: Sent[] = []
@@ -87,7 +89,7 @@ async function shown({ replies = {}, refusal, search = "", openSource = () => un
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><GraphView tab={TAB} path={PATH} client={client} version="v1" focused openSource={openSource} /></StoreContext.Provider>
+      <StoreContext.Provider value={store}><GraphView tab={TAB} path={PATH} client={client} version="v1" focused openSource={openSource} source={targetFile(PATH)} /></StoreContext.Provider>
     </RouterContextProvider>,
   ))
   await settle()
@@ -248,16 +250,17 @@ test("a step taken against its link points back and says so", async () => {
   expect(path.textContent).not.toContain("→")
 })
 
-test("Add to chat shows the text the model reads, then puts it in the message box as a chip", async () => {
+test("Add to session shows the text the model reads, then puts it in the session's message box as a chip", async () => {
   const kept = linkOf(TAB, { ...EMPTY_GRAPH_STATE, selected: [ADA] })
   const { host, sent } = await shown({ search: `?graph=${encodeURIComponent(JSON.stringify(kept))}` })
-  await act(async () => button(host, ADD_TO_CHAT).click())
+  await act(async () => button(host, ADD_SELECTION).click())
   await settle()
   const dialog = document.querySelector("[data-testid=graph-send]")!
   expect(sent.find(read => read.route === "attachment")?.body).toMatchObject({ ids: [ADA], view: {} })
   const text = (golden.attachment as { text: string }).text
   expect(dialog.querySelector("[data-testid=graph-send-text]")?.textContent).toEndWith(text)
-  await act(async () => button(dialog, ADD_TO_CHAT).click())
+  await act(async () => button(dialog, ADD_TO_TARGET).click())
+  await settle()
   const attachments = store.getState().drafts[SESSION]?.attachments ?? []
   expect(attachments).toMatchObject([{ kind: "resource", block: { type: "resource", resource: { text }, _meta: { caudra: { graph: { objects: [ADA] } } } } }])
 })

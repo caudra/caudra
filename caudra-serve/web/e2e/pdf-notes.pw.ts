@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 
 import { PAGE_EDGE, PDF_CHANGED, pageName } from "../client/src/annotate/pdf"
 import { WITH_MARKS } from "../client/src/composer/draft"
-import { startSession } from "./actions"
+import { addedToast, addToSession, startSession } from "./actions"
 import { drawOnImage, recordPrompts, send, type Point } from "./annotate"
 import { shot } from "./grab-page"
 import { pdfFile, type PdfPage } from "./pdf"
@@ -210,9 +210,8 @@ test("a PDF's notes keep their place on a turned, cropped page, show from the li
   expect(heading!.bottom).toBeLessThan(overlay.bottom)
   await shot(page, `${info.project.name}-pdf-notes-shown`)
 
-  await viewer.getByRole("button", { name: "Attach to chat", exact: true }).click()
-  const added = page.locator("[data-sonner-toast]").filter({ hasText: "Added 3 files to the chat" })
-  await added.getByRole("button", { name: "Open chat", exact: true }).click()
+  await addToSession(viewer).click()
+  await expect(addedToast(page, "3 files")).toBeVisible()
   const chips = page.getByTestId("attachment-chip").filter({ visible: true })
   await expect(chips).toHaveCount(3)
   await expect(chips.filter({ hasText: `${pageName(PDF, 2)}${WITH_MARKS}` })).toHaveCount(1)

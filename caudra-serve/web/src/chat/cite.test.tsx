@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
-import { act } from "react"
+import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CiteSelection } from "#web/chat/cite"
@@ -22,10 +22,17 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-function render() {
+/** A chat's offer beside `beside`, as a chat pane holds its messages. */
+function render(beside?: ReactNode) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  act(() => root.render(seated(<CiteSelection sessionId={SESSION} />)))
+  act(() => root.render(seated(<>{beside}<CiteSelection sessionId={SESSION} /></>)))
+}
+
+async function selectSource() {
+  document.getSelection()!.selectAllChildren(document.querySelector("[data-cite]")!)
+  document.dispatchEvent(new Event("selectionchange"))
+  await nextFrame()
 }
 
 const nextFrame = () => act(() => new Promise<void>(done => requestAnimationFrame(() => done())))
@@ -37,7 +44,9 @@ async function scroll() {
   }
 }
 
-const offer = () => [...document.querySelectorAll("button")].find(button => button.textContent?.includes(CITE_LABEL)) ?? null
+const offers = () => [...document.querySelectorAll("button")].filter(button => button.textContent?.includes(CITE_LABEL))
+const offer = () => offers()[0] ?? null
+const source = <p data-cite="notes.md">{QUOTE}</p>
 
 test("scrolling with nothing to cite reads no selection", async () => {
   render()
@@ -49,13 +58,8 @@ test("scrolling with nothing to cite reads no selection", async () => {
 })
 
 test("a shown offer follows a scroll", async () => {
-  const source = document.body.appendChild(document.createElement("p"))
-  source.dataset.cite = "notes.md"
-  source.textContent = QUOTE
-  render()
-  document.getSelection()!.selectAllChildren(source)
-  document.dispatchEvent(new Event("selectionchange"))
-  await nextFrame()
+  render(source)
+  await selectSource()
   expect(offer()).not.toBeNull()
   const selections = spyOn(document, "getSelection")
 
@@ -63,6 +67,15 @@ test("a shown offer follows a scroll", async () => {
 
   expect(selections).toHaveBeenCalledTimes(SCROLLS)
   expect(offer()).not.toBeNull()
+})
+
+test("only the chat beside a selection offers to cite it, not one kept open behind another", async () => {
+  render(source)
+  render()
+
+  await selectSource()
+
+  expect(offers()).toHaveLength(1)
 })
 
 test("an editor that cites its own way names what the composer quotes, from the page's selection or the editor's", () => {

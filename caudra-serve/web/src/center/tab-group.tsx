@@ -24,7 +24,7 @@ import { useShallow } from "zustand/react/shallow"
 
 import { Favicon } from "#web/browser/favicon"
 import { INCOGNITO } from "#web/browser/model"
-import { attachmentsWaiting } from "#web/browser/target"
+import { attachmentsWaiting } from "@/sessions/send-to"
 import { useCloseTabs } from "#web/center/close-tabs"
 import { useCenter } from "#web/center/context"
 import { PanelToggle } from "#web/center/panel-toggle"

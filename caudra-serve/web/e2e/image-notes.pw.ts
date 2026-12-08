@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { startSession } from "./actions"
+import { addedToast, addToSession, startSession } from "./actions"
 import { drawOnImage, recordPrompts, send } from "./annotate"
 import { shot } from "./grab-page"
 
@@ -105,9 +105,8 @@ test("an image's notes keep their marks and text across a reload, hide their fil
   await expect(note).toHaveValue(NOTE_TEXT)
   await expect.poll(() => redPixels(page)).toBeGreaterThan(0)
 
-  await page.getByRole("button", { name: "Attach to chat", exact: true }).click()
-  const added = page.locator("[data-sonner-toast]").filter({ hasText: "Added 3 files to the chat" })
-  await added.getByRole("button", { name: "Open chat", exact: true }).click()
+  await addToSession(page).click()
+  await expect(addedToast(page, "3 files")).toBeVisible()
   const chips = page.getByTestId("attachment-chip").filter({ visible: true })
   await expect(chips).toHaveCount(3)
   await expect(chips.filter({ hasText: "with marks" })).toHaveCount(1)

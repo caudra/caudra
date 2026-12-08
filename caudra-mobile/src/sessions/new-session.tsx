@@ -20,9 +20,10 @@ import { MADE_BY, makerOf, worktreeOutline } from "@/projects/forest"
 import { attentionLabel, sessionAttention, sessionMode } from "@/sessions/organization"
 import { placeOptions } from "@/sessions/place"
 import { START_FAILED, startModels, startSession } from "@/sessions/start"
-import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
+import { newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp, type AppStore, type TargetRef } from "@/store"
 import { BottomSheet, OptionRow, SheetTitle } from "~/asks/controls"
 import { useHandoff } from "~/dispatch/use-handoff"
+import { SHARE_SOURCE } from "~/intents/shared-draft"
 import { useLeaveScreen } from "~/navigation/leave-screen"
 import { queueHref } from "~/navigation/routes"
 import { Button } from "~/ui/button"
@@ -149,6 +150,9 @@ export interface NewSessionStart {
   project?: string
   /** A board card or an issue to start from, whose checkout is offered first. */
   handoff?: HandoffSource
+  /** Opened for what another app shared: it offers the project the last share's new session
+   * started in first, and the session it starts leads the next share. */
+  share?: true
 }
 
 const BLANK_START: NewSessionStart = { draft: EMPTY_DRAFT }
@@ -197,6 +201,14 @@ function HandedOver({ handoff }: { handoff: ReturnType<typeof useHandoff> }) {
   )
 }
 
+/** Keeps `session`, which a share started, as where the next share goes, and `root` as the project
+ * the next share's new session starts in. */
+function rememberShare(store: AppStore, session: TargetRef, root: string) {
+  const state = store.getState()
+  state.rememberTarget(SHARE_SOURCE, session)
+  state.rememberProject({ node: session.node, ...(session.instance === undefined ? {} : { instance: session.instance }), root })
+}
+
 /** Picks a machine, a project, its worktree and a model, then starts a session there and leaves for its chat,
  * where `start`'s draft waits unsent. */
 export function NewSession({ start: opening = BLANK_START }: { start?: NewSessionStart }) {
@@ -210,10 +222,11 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const [source] = useState(opening.handoff)
   const handoff = useHandoff(source)
   const pinned = source?.kind === "card"
-  const [chosenNode, setNode] = useState<NodeId>(source?.place.node ?? opening.node ?? SELF_NODE)
+  const lastShare = useApp((state) => (opening.share ? state.lastProject : null))
+  const [chosenNode, setNode] = useState<NodeId>(source?.place.node ?? opening.node ?? lastShare?.node ?? SELF_NODE)
   const node = chosenNode === SELF_NODE || chosenNode === source?.place.node || remotes.some((remote) => remote.id === chosenNode) ? chosenNode : SELF_NODE
   const machine = remotes.find((remote) => remote.id === node)
-  const [chosenInstance, setInstance] = useState(source?.place.instance)
+  const [chosenInstance, setInstance] = useState(source?.place.instance ?? lastShare?.instance)
   const instance = chosenInstance ?? soleInstance(machine)?.instance
   const refusal = machine === undefined ? null : newSessionRefusal(machine, instance)
   const { needsInstance, projects, roots } = placeOptions(machine, instance, useApp((state) => projectsOf(state, node)))
@@ -223,7 +236,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   ]
   const [chosenPlace, setPlace] = useState<string>()
   const handed = projects?.find((project) => project.worktrees?.some((tree) => tree.id === source?.place.worktree))
-  const linked = handed ?? linkedPlace(projects ?? [], opening.project)
+  const linked = handed ?? linkedPlace(projects ?? [], opening.project ?? lastShare?.root)
   const place = pinned
     ? places.find((candidate) => candidate.key === handed?.id)
     : (places.find((candidate) => candidate.key === chosenPlace) ?? places.find((candidate) => candidate.key === linked?.id) ?? places[0])
@@ -289,7 +302,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
       startSession(store, { node, instance, cwd }, { model, placement: "route", text, attachments, sends: false })
     try {
       if (source === undefined) {
-        await startHere(expandedText(opening.draft).text)
+        const session = await startHere(expandedText(opening.draft).text)
+        if (opening.share) rememberShare(store, { id: session, title: NEW_SESSION, node, ...(instance === undefined ? {} : { instance }), cwd }, place?.cwd ?? cwd)
         leave()
       } else if (handoff.shown !== null) {
         const connection = connections.current

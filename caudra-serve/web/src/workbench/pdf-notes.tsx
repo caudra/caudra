@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
-import { AtSignIcon, StickyNoteIcon } from "lucide-react"
+import { StickyNoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { PDF_FEATURE } from "@/acp/composer"
@@ -11,17 +11,19 @@ import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
 import type { PdfMedia } from "@/media/model"
-import { sessionFeatures, useApp } from "@/store"
+import type { Made, Prepare } from "@/sessions/send-to"
+import type { WorktreeFile } from "@/sessions/source"
+import { targetFeatures } from "@/store"
 import type { Stream } from "@/workbench/schema"
 import { NotesList, type NoteAction } from "#web/annotate/notes-list"
 import { MARKS_FAILED, canvasPicture, drawMarks, type Picture } from "#web/annotate/render"
 import { isConflict, useSidecar, type Notes } from "#web/annotate/use-sidecar"
 import { changedSince } from "#web/media/client"
 import type { LoadedPdf, PageMarks } from "#web/media/pdf-viewer"
-import { usePanel } from "#web/router"
+import { SendToSession } from "#web/sessions/send-to-session"
+import { useSendTo } from "#web/sessions/use-send-to"
 import type { HostedWorkbench } from "./editors"
-import { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, SAVE_NOTES, notesName } from "./image-notes"
-import { useAddToChat } from "./open"
+import { ANNOTATE, NEWER_NOTES, NOTES_CHANGED, SAVE_NOTES, notesName } from "./image-notes"
 import type { Workbench } from "./use-workbench"
 
 const PdfViewer = lazy(() => import("#web/media/pdf-viewer"))
@@ -40,9 +42,9 @@ type Editing = { picture: Picture; view: PageView; page: number; source: PdfSour
 /** A PDF file in a tab, read at one version, with the notes kept beside it drawn over the page
  * each is on. Annotate edits the notes on the page shown in the annotation editor and saves them
  * with the hash of that version, never to the PDF, so the tab says when the file has changed
- * since. The list below edits each note's text, deletes notes, and shows a note's page. Attach to
- * chat adds the page shown, with the marks drawn in when they were made on this version, the notes
- * in words, and the PDF itself when one message can carry it. A large file streams at the version
+ * since. The list below edits each note's text, deletes notes, and shows a note's page. Adding to
+ * a session adds the page shown, with the marks drawn in when they were made on this version, the
+ * notes in words, and the PDF itself when the session takes PDFs and one message can carry it. A large file streams at the version
  * `stream` names until the tab reloads, and `changed` hears when the file has left it; otherwise
  * the tab probes for a version, and probes again once the file has left it. */
 export default function PdfNotes({
@@ -51,7 +53,8 @@ export default function PdfNotes({
   client,
   workbench,
   stream,
-  changed
+  changed,
+  source
 }: {
   item: PdfMedia
   path: string
@@ -59,6 +62,7 @@ export default function PdfNotes({
   workbench: Workbench
   stream?: Shown
   changed?: () => void
+  source: WorktreeFile
 }) {
   const { notes, save, change, settled } = useSidecar(client, workbench, path, "pdf")
   const [probed, setProbed] = useState<Shown | null>(null)
@@ -71,9 +75,7 @@ export default function PdfNotes({
   const [active, setActive] = useState<string | null>(null)
   /** The hash of each version asked for, so a version is hashed once. */
   const hashes = useRef(new Map<string, Promise<string>>())
-  const { sessionId } = usePanel()
-  const takesPdf = useApp((state) => sessionFeatures(state, sessionId).includes(PDF_FEATURE))
-  const addToChat = useAddToChat()
+  const sendTo = useSendTo(source)
   const name = path.split("/").at(-1) || path
   const shown = stream ?? probed
   const version = shown?.version
@@ -162,14 +164,14 @@ export default function PdfNotes({
   }
 
   /** The PDF at `at`, when the session takes PDFs and one message carries it beside `rest`. */
-  const original = async (at: string, rest: Attachment[]): Promise<Attachment[]> => {
+  const original = async (at: string, rest: Attachment[], takesPdf: boolean): Promise<Attachment[]> => {
     if (!takesPdf || !shown || shown.bytes > MAX_PDF_BYTES) return []
     const bytes = new Uint8Array(await (await client.send(client.previewUrl(path, at))).arrayBuffer())
     const pdf = await readAttachment({ name, type: PDF_TYPE, size: bytes.byteLength, base64: async () => toBase64(bytes) }, true)
     return draftRefusal({ text: "", attachments: [pdf, ...rest] }) ? [] : [pdf]
   }
 
-  const attach = async (pdf: Loaded) => {
+  const attach = async (pdf: Loaded, takesPdf: boolean): Promise<Made> => {
     const written = await settled()
     const kept = written.kind === "read" ? written.sidecar : null
     const matches = kept !== null && kept.source.sha256 === (await hashOf(pdf.version))
@@ -191,8 +193,15 @@ export default function PdfNotes({
       data: picture.data
     }
     const described = kept ? [{ ...textAttachment(describeSidecar(kept, matches ? "matches" : "changed")), name: notesName(name) }] : []
-    addToChat(...(await original(pdf.version, [shot, ...described])), shot, ...described)
+    return { attachments: [...(await original(pdf.version, [shot, ...described], takesPdf)), shot, ...described] }
   }
+  const prepare: Prepare = (target, state) =>
+    loaded &&
+    attach(loaded, targetFeatures(state, target).includes(PDF_FEATURE)).catch((error: unknown) => {
+      if (!changedSince(error)) throw error
+      left()
+      return null
+    })
 
   const run = (action: (pdf: Loaded) => Promise<unknown>) => () => {
     if (loaded) action(loaded).catch((error: unknown) => (changedSince(error) ? left() : toast.error(errorMessage(error))))
@@ -228,10 +237,7 @@ export default function PdfNotes({
                   <StickyNoteIcon className="size-4" />
                   {ANNOTATE}
                 </button>
-                <button className="media-action" disabled={!sessionId || !loaded} onClick={run(attach)}>
-                  <AtSignIcon className="size-4" />
-                  {ATTACH_TO_CHAT}
-                </button>
+                <SendToSession media sendTo={sendTo} build={prepare} disabled={!loaded} />
               </>
             }
           />

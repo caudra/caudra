@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react"
 import { GitCommitHorizontalIcon, GitBranchIcon, GitPullRequestIcon, LinkIcon, PlayIcon, XIcon } from "lucide-react"
 
-import { UNTITLED } from "#web/browser/target"
+import { UNTITLED } from "@/sessions/send-to"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { Popover, PopoverContent, PopoverHeader, PopoverTitle, PopoverTrigger } from "#web/components/ui/popover"

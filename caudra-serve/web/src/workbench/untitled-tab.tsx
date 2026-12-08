@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from "react
 
 import { untitledTitle, type CenterTab, type TabId } from "@/center/model"
 import { dispatchKey, keyContext } from "#web/lib/keybindings"
+import { CiteToSession } from "#web/sessions/cite-to-session"
 import { useApp } from "@/store"
 import { guessable, guessLanguage } from "./guess"
 import { detect } from "./language"
@@ -46,7 +47,7 @@ export default function UntitledTab({ id, tab, focused }: UntitledTabProps) {
     window.addEventListener("keydown", handle)
     return () => window.removeEventListener("keydown", handle)
   }, [focused, id, setSavingAs])
-  return <div className="workbench flex min-h-0 min-w-0 flex-1 flex-col">
+  return <CiteToSession source={{ kind: "other", key: `untitled:${tab.nonce}` }}><div className="workbench flex min-h-0 min-w-0 flex-1 flex-col">
     {unkept && <p role="alert" className="wb-error">{UNKEPT}</p>}
     {text === "" && tab.language === undefined && <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
       <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={() => choose(id)}>{SELECT_LANGUAGE}</button>, or start typing.
@@ -64,5 +65,5 @@ export default function UntitledTab({ id, tab, focused }: UntitledTabProps) {
         save={() => setSavingAs({ id })}
       />
     </Suspense>
-  </div>
+  </div></CiteToSession>
 }

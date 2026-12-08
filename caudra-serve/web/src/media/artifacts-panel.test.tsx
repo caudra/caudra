@@ -18,12 +18,14 @@ import type { SheetMedia } from "@/media/model"
 import { SESSION_FIELD } from "@/media/source"
 import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import ArtifactsPanel, { ARTIFACTS, ATTACH_TO_CHAT, SAVE_TO_PROJECT, SHOW_LATEST, tooLargeToSave } from "./artifacts-panel"
+import { UNTITLED } from "@/sessions/send-to"
+import ArtifactsPanel, { ARTIFACTS, SAVE_TO_PROJECT, SHOW_LATEST, tooLargeToSave } from "./artifacts-panel"
 import { ATTACHED_SIDE } from "./drawing-render"
 import { notDrawn, pictureNote } from "./drawing-words"
 import { images } from "./image-store"
 
 const SESSION = "session-1"
+const ADD_TO_SESSION = `Add to ${UNTITLED}`
 const TURN = "turn:1"
 const REPORT = "Build report"
 const [FIRST, SECOND, THIRD] = ["a", "b", "c"].map((digit) => digit.repeat(64))
@@ -150,7 +152,7 @@ test("the panel follows the artifact changed last at its latest version", async 
   expect(version()?.value).toBe("1")
   expect([...version()!.options].map((option) => option.text)).toEqual(["Version 1", "Version 2 (latest)"])
   expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
-  expect(buttonNamed(ATTACH_TO_CHAT)).toBeDefined()
+  expect(buttonNamed(ADD_TO_SESSION)).toBeDefined()
   expect(buttonNamed(SHOW_LATEST)).toBeUndefined()
 })
 
@@ -188,7 +190,7 @@ test("the list names each artifact once and opens the one picked", async () => {
 test("a workbook attaches the cells its call left, as text", async () => {
   const { store } = await mount("", [sheetCall("1", FIRST)])
   expect(buttonNamed(SAVE_TO_PROJECT)).toBeUndefined()
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_SESSION)
 
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
 })
@@ -217,7 +219,7 @@ async function attached(elements: object[], files: object = {}) {
   const { store } = await mount("", [drawn])
   expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
   globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements, files })) as unknown as typeof fetch
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_SESSION)
   const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
   await settled(() => attachments().length > 0)
   return { attachments: attachments(), pictures: shownDrawings.pictures.filter(({ config }) => config.theme === "light") }
@@ -263,7 +265,7 @@ test("a drawing that does not draw says why it attaches nothing", async () => {
   const shown = toastsFromNow()
   await mount("", [tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })])
   globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements: [{ id: "dots", type: "rectangle", width: 100, height: 60, fillStyle: "dots" }] })) as unknown as typeof fetch
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_SESSION)
   await settled(() => shown().length > 0)
 
   expect(shown()).toMatchObject([{ type: "error", title: notDrawn(`element "dots" ${OTHER_FILL}`) }])

@@ -2,9 +2,10 @@ import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { ADD_TO_CHAT, COPY_PATH, DOWNLOAD_FILE, DownloadsButton, NOT_ATTACHABLE, OPEN_DOWNLOAD, attachmentOf, type DownloadActions } from "#web/browser/downloads"
+import { COPY_PATH, DOWNLOAD_FILE, DownloadsButton, NOT_ATTACHABLE, OPEN_DOWNLOAD, attachmentOf, type DownloadActions } from "#web/browser/downloads"
 import { receivedDownload, type BrowserDownload } from "#web/browser/model"
 import { SAVE_TO_PROJECT } from "#web/media/artifacts-panel"
+import { ADD_TO_SESSION } from "#web/sessions/send-to-session"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -62,6 +63,7 @@ test("the list offers what to do with a finished download only", async () => {
     download: () => undefined,
     save: () => undefined,
     addToChat: NO_SESSION,
+    addLabel: ADD_TO_SESSION,
   }
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
@@ -72,8 +74,8 @@ test("the list offers what to do with a finished download only", async () => {
   const rows = [...document.querySelectorAll("[data-testid=browser-download]")]
   const labels = (row: Element) => [...row.querySelectorAll("button")].map((button) => button.getAttribute("aria-label") ?? button.textContent)
   expect(labels(rows[0]!)).toEqual([])
-  expect(labels(rows[1]!)).toEqual([OPEN_DOWNLOAD, COPY_PATH, DOWNLOAD_FILE, SAVE_TO_PROJECT, ADD_TO_CHAT])
-  expect(rows[1]!.querySelector(`[aria-disabled=true]`)?.textContent).toBe(ADD_TO_CHAT)
+  expect(labels(rows[1]!)).toEqual([OPEN_DOWNLOAD, COPY_PATH, DOWNLOAD_FILE, SAVE_TO_PROJECT, ADD_TO_SESSION])
+  expect(rows[1]!.querySelector(`[aria-disabled=true]`)?.textContent).toBe(ADD_TO_SESSION)
 
   await act(async () => rows[1]!.querySelector("button")!.click())
   expect(opened).toEqual([FINISHED.guid])

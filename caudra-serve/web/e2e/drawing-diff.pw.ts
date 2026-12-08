@@ -6,8 +6,8 @@ import { promisify } from "node:util"
 
 import { CHANGE_LABELS, CHANGES_LIST, DRAWING_CHANGES, DRAWING_MODE_LABELS, SHOW_ALL } from "../src/diff/visual/drawing-words"
 import { FENCE_NOTICE, SENT_SUMMARY_NAME } from "../client/src/workbench/summary"
-import { ADD_SUMMARY, COPY_SUMMARY } from "../src/media/summary-words"
-import { startSession } from "./actions"
+import { COPY_SUMMARY } from "../src/media/summary-words"
+import { addToSession, startSession } from "./actions"
 import { recordPrompts, send } from "./annotate"
 
 const DRAWING = "scene.excalidraw"
@@ -126,8 +126,7 @@ test("a drawing's diff marks moved, recoloured, added, and removed elements, and
   await context.grantPermissions(["clipboard-read", "clipboard-write"])
   await summary.getByRole("button", { name: COPY_SUMMARY, exact: true }).click()
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SUMMARY)
-  await summary.getByRole("button", { name: ADD_SUMMARY, exact: true }).click()
-  await page.getByRole("button", { name: "Open chat", exact: true }).click()
+  await addToSession(summary).click()
   await expect(page.getByTestId("attachment-chip").filter({ visible: true, hasText: `${DRAWING} changes` })).toBeVisible()
   const sent = await send(page, prompts, ASK_SUMMARY)
   expect(sent.flatMap(block => (block.resource?.text === undefined ? [] : [block.resource.text]))).toEqual([`${FENCE_NOTICE}\n\`\`\`\nChanges to ${JSON.stringify(DRAWING)} in its diff:\n${SUMMARY}\n\`\`\``])

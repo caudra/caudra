@@ -1,27 +1,28 @@
 import "#web/workbench/workbench.css"
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronRightIcon, CopyIcon, FileIcon, FolderIcon, MessageSquarePlusIcon } from "lucide-react"
+import { lazy, Suspense, useMemo, useRef, useState } from "react"
+import { ChevronRightIcon, CopyIcon, FileIcon, FolderIcon, SendIcon } from "lucide-react"
 import { cn } from "cn"
 
 import type { AppRevision, SourceFile } from "@/apps/api"
 import { sourceContext } from "@/apps/source"
 import { shortDigest } from "@/apps/text"
 import type { Context } from "@/composer/draft"
-import { useAppSource } from "@/headless/use-apps"
+import { useAppSessionUsers, useAppSource } from "@/headless/use-apps"
 import { byteSize } from "@/chat/tools/output"
-import { keyLabel, MAC } from "#web/annotate/keys"
+import type { Source } from "@/sessions/source"
 import { changeTree, type ChangeNode } from "#web/changes/tree"
-import { SelectionOffer } from "#web/chat/cite"
-import { CITE_KEYS, citeInto, editorSelectionContext, type CiteDestination, type EditorSelection } from "#web/chat/cite-source"
+import { editorSelectionContext, type EditorSelection } from "#web/chat/cite-source"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuShortcut, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuTrigger } from "#web/components/ui/context-menu"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
-import { useAddAppContext } from "./add-context"
+import { useCiteToSession } from "#web/sessions/cite-to-session"
+import { ADD_TO_SESSION, SessionMenuFor } from "#web/sessions/send-to-session"
+import type { SendToOptions } from "#web/sessions/use-send-to"
 import type { AppSearch } from "./address"
 
 const CodeEditor = lazy(() => import("#web/workbench/code-editor"))
@@ -32,11 +33,12 @@ export const NOT_TEXT = "This file is not text, so it is not shown here."
 export const TOO_LARGE = "This file is too large to show here."
 export const OVER_BUDGET = "The files before this one filled the page's size limit, so this one is not shown."
 export const READ_ONLY = "Read-only. To change the app, use Edit in a session."
-export const ADD_TO_CHAT = "Add to chat"
 export const COPY = "Copy"
-export const SELECT_LINES = "Select lines to add them to the chat."
+export const SELECT_LINES = "Select lines to add them to a session."
 export const SHOW_ACTIVE = "Show the active revision"
 const ENTRY = "app.ts"
+/** What the page adds leaves it in front: the toast's Open chat shows the session. */
+const STAY: SendToOptions = { stay: true }
 const ROW = "flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left text-sm hover:bg-accent hover:text-accent-foreground pointer-coarse:min-h-11"
 const OMITTED: Record<NonNullable<SourceFile["omitted"]>, string> = { binary: NOT_TEXT, too_large: TOO_LARGE, over_budget: OVER_BUDGET }
 
@@ -85,20 +87,17 @@ function SourceNode({ node, current, pick }: { node: ChangeNode<SourceFile>; cur
   )
 }
 
-/** One file, read-only. Its selected lines go to the chat through the offer over the selection, the cite shortcut, or
+/** One file, read-only. Its selected lines go to a session through the offer over the selection, the cite shortcut, or
  * the context menu, which also copies them. A touch screen keeps its own selection gestures and has no menu. */
 function FileView({ app, revision, file }: { app: string; revision: string; file: SourceFile & { text: string } }) {
   const box = useRef<HTMLDivElement>(null)
   const coarse = useCoarsePointer()
-  const { add, unavailable } = useAddAppContext()
-  const adding = useRef(add)
-  adding.current = add
-  const [destination] = useState<CiteDestination>(() => (context: Context) => adding.current(context))
+  const source: Source = { kind: "app", app }
+  const { ref, offer } = useCiteToSession(source, STAY)
   const [picked, setPicked] = useState<Context | null>(null)
-  useEffect(() => (box.current ? citeInto(box.current, destination) : undefined), [destination])
   const cite = (lines: EditorSelection) => sourceContext(app, revision, file.path, lines)
   return (
-    <>
+    <div ref={ref} className="contents">
       <ContextMenu onOpenChange={(open) => open && box.current && setPicked(editorSelectionContext(box.current))}>
         <ContextMenuTrigger asChild disabled={coarse}>
           <div ref={box} className="workbench flex h-[70vh] min-h-80 flex-col overflow-hidden rounded-md border" data-testid="source-editor">
@@ -108,20 +107,23 @@ function FileView({ app, revision, file }: { app: string; revision: string; file
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent className="max-w-72">
-          <ContextMenuItem disabled={!picked || unavailable !== null} onSelect={() => picked && destination(picked)} data-testid="source-add-to-chat">
-            <MessageSquarePlusIcon />
-            {ADD_TO_CHAT}
-            <ContextMenuShortcut>{keyLabel(CITE_KEYS, MAC)}</ContextMenuShortcut>
-          </ContextMenuItem>
+          {picked ? (
+            <SessionMenuFor kind="context" source={source} options={STAY} build={() => ({ context: picked })} />
+          ) : (
+            <ContextMenuItem disabled>
+              <SendIcon />
+              {ADD_TO_SESSION}
+            </ContextMenuItem>
+          )}
           <ContextMenuItem disabled={!picked} onSelect={() => picked && copy(picked.text, picked.label)}>
             <CopyIcon />
             {COPY}
           </ContextMenuItem>
-          {(!picked || unavailable) && <ContextMenuLabel className="text-xs font-normal text-muted-foreground">{unavailable ?? SELECT_LINES}</ContextMenuLabel>}
+          {!picked && <ContextMenuLabel className="text-xs font-normal text-muted-foreground">{SELECT_LINES}</ContextMenuLabel>}
         </ContextMenuContent>
       </ContextMenu>
-      <SelectionOffer accepts={(cited) => cited.destination === destination} add={destination} label={ADD_TO_CHAT} icon={MessageSquarePlusIcon} />
-    </>
+      {offer}
+    </div>
   )
 }
 
@@ -159,6 +161,7 @@ export default function SourceSection({ app, revisions, active, address, show }:
   const missing = named !== undefined && !revisions.some((known) => known.revision === named)
   const revision = named ?? active
   const view = useAppSource(app, missing ? null : revision)
+  useAppSessionUsers(app)
   const files = view.state === "ready" && !missing ? view.source.files : null
   const tree = useMemo(() => (files ? changeTree(files) : []), [files])
   const fallback = files?.find((known) => known.path === ENTRY) ?? files?.[0]

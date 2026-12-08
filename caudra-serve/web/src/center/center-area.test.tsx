@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { Tab } from "@/browser/schema"
-import { attachmentsWaiting } from "#web/browser/target"
+import { attachmentsWaiting } from "@/sessions/send-to"
 import { CenterArea } from "#web/center/center-area"
 import { activeTab, chatTab, chatTabId, groupOrder, HOME_TAB, tabId } from "@/center/model"
 import { sessionTitle } from "#web/chat/chat-pane"
