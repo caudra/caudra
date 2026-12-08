@@ -636,18 +636,23 @@ impl TestNode {
         link_versions: BTreeSet<u16>,
     ) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
-        let management = self
+        let pin = self
             .trust
             .list()?
             .into_iter()
-            .find(|pin| pin.identity == hub)
-            .map(|pin| pin.management)
-            .unwrap_or_default();
+            .find(|pin| pin.identity == hub);
+        let management = pin.as_ref().map(|pin| pin.management).unwrap_or_default();
+        let tenure = self
+            .trust
+            .managing_hub(now_ms())?
+            .filter(|(managing, _)| pin.as_ref().is_some_and(|pin| pin.id == *managing))
+            .map(|(_, enrollment)| enrollment.tenure().clone());
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
                 link_versions,
                 management,
+                tenure,
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
                     allow_new_sessions: true,

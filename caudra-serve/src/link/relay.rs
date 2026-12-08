@@ -23,13 +23,19 @@ use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
 
-/// Admits only `native`, `mail` and `memory` channels from a linked process.
-/// [`LinkHub`] then checks who opened a native one and its address, and the
-/// grant a mail or memory one needs.
+/// Admits only `native`, `mail`, `memory` and `library` channels from a
+/// linked process. [`LinkHub`] then checks who opened a native one and its
+/// address, the grant a mail or memory one needs, and that it manages the
+/// node that opened a library one.
 pub(super) fn admit_kind(header: &OpenHeader) -> Result<(), LinkError> {
-    if [ChannelKind::Native, ChannelKind::Mail, ChannelKind::Memory]
-        .iter()
-        .any(|kind| header.kind == kind.as_str())
+    if [
+        ChannelKind::Native,
+        ChannelKind::Mail,
+        ChannelKind::Memory,
+        ChannelKind::Library,
+    ]
+    .iter()
+    .any(|kind| header.kind == kind.as_str())
     {
         Ok(())
     } else {
@@ -85,6 +91,15 @@ impl LinkHub {
             }
             if header.kind == ChannelKind::Memory.as_str() {
                 channels.spawn(Arc::clone(self).open_memory(
+                    id.to_owned(),
+                    kind,
+                    responder,
+                    link.link.control(),
+                ));
+                continue;
+            }
+            if header.kind == ChannelKind::Library.as_str() {
+                channels.spawn(Arc::clone(self).open_library(
                     id.to_owned(),
                     kind,
                     responder,

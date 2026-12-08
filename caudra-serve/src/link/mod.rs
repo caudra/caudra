@@ -22,6 +22,7 @@ mod hub_providers;
 mod lease_work;
 mod lent_env;
 mod library_store;
+mod library_sync;
 mod limits;
 mod linked;
 mod lists;
@@ -58,9 +59,9 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES,
-    MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
-    QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome, LeaseResource,
+    MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy,
+    ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
@@ -465,6 +466,9 @@ pub(crate) struct LinkHub {
     lent_env: Arc<LentEnvStore>,
     /// The skills, profiles and commands the hub keeps to assign.
     hub_library: Arc<HubLibrary>,
+    /// The library channels of the nodes it manages, and what each node
+    /// last said of the entries it holds.
+    library_sync: library_sync::HubLibrarySync,
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
@@ -526,6 +530,7 @@ impl LinkHub {
             hub_credentials,
             lent_env,
             hub_library,
+            library_sync: library_sync::HubLibrarySync::new(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
@@ -1986,6 +1991,7 @@ impl LinkHub {
         drop(linked);
         tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
         self.changed.notify_one();
+        self.hub_library.announce();
     }
 
     /// Takes every hub credential off node `id` unless it was given them in
@@ -2178,6 +2184,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             DIRECT_FEATURE.to_owned(),
             PUNCH_FEATURE.to_owned(),
             MEMORY_FEATURE.to_owned(),
+            LIBRARY_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),

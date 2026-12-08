@@ -3,6 +3,7 @@
 //! the hub itself, whose own hub-managed directory takes up each change at
 //! once and loads each entry as `hub:<name>`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,23 +11,39 @@ use std::sync::Arc;
 use caudra_agent::command::hub_commands;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::tools::native::skill::{SKILL_FILE, SkillScope, SkillTool};
+use caudra_config::LinkService;
+use caudra_link::control::Message as ControlMessage;
+use caudra_link::identity::random_id;
+use caudra_link::{Channel, ChannelKind, CloseCode, HubTrust, LinkError, Management, OpenHeader};
 use caudra_storage::hub_managed::{SKILLS_DIR, hub_managed_dir, hub_name};
+use futures_lite::future;
+use futures_lite::io::AsyncWriteExt;
 use http::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
 use http::{HeaderName, Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_case::test_case;
+use tokio::{task, time};
 
+use super::headless::{parts, run, state_dir};
 use super::hub_assignments::{
     ASSIGNED, REFUSED, assignments, body, change, change_now, holding, nodes, outcome, outcomes,
 };
-use super::hub_credentials::{etag, managed};
-use super::{KIND_FIELD, Linked, Rig, TestNode};
+use super::hub_credentials::{etag, managed, tell_management};
+use super::relay::{Process, ended, refusal};
+use super::{HUB_LABEL, KIND_FIELD, Linked, Rig, TestNode, WAIT, eventually, link_hub, now_ms};
+use crate::link::LinkHub;
+use crate::link::dial::LinkStore;
+use crate::link::headless::pair_hub;
 use crate::link::hub_env::NAME_CONFLICT_KIND;
 use crate::link::hub_library::UNKNOWN_ENTRY_KIND;
+use crate::link::library_sync::{
+    LIBRARY_SYNC_VERSION, LibraryFrame, MAX_LIBRARY_FRAME, Wanted, read_frame, write_frame,
+};
 use crate::manage::library::{LIBRARY_PATH, test_library_roots};
 use crate::node::SELF_NODE;
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
-use crate::test_server::Reply;
+use crate::test_server::{Reply, private_dir};
 
 const LIBRARY_PATH_ON_HUB: &str = "/api/hub-library";
 const ENTRIES_PATH: &str = "/api/hub-library/entries";
@@ -55,6 +72,19 @@ const CURRENT: &str = "current";
 const UNKNOWN_NODE: &str = "unknown_node";
 const WORK_PROVIDER: &str = "anthropic";
 const WORK_CREDENTIAL: &str = "work";
+const NOTES_FILE: &str = "notes.md";
+const NOTES_TEXT: &str = "Check the tests too.\n";
+const OFFLINE: &str = "offline";
+const UNKNOWN_ENTRY: &str = "unknown";
+const FIRST_SEQ: u64 = 1;
+const NEVER_SYNCING: &str = "the node never opened its library channel";
+const STILL_SYNCING: &str = "the node's library channel never closed";
+const NEVER_REPORTED: &str = "the node never said it holds its entries";
+const NEVER_SETTLED: &str = "the node never settled its hub-managed library";
+const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
+const NEVER_ANSWERED: &str = "the hub never answered";
+const NEVER_STOPPED: &str = "the node never stopped";
+const NEVER_SET: &str = "the node's pins stayed busy";
 
 fn files(path: &str, text: &str) -> Value {
     json!([{ "path": path, "content": text }])
@@ -141,8 +171,13 @@ fn own_root(rig: &Rig) -> PathBuf {
 
 /// The hub's own `hub:` skills, as a session of its reads them.
 fn hub_skills(rig: &Rig) -> Vec<(String, String)> {
+    skills_in(rig.hub.state_dir.persistent_path())
+}
+
+/// The `hub:` skills a session of the state at `state` reads.
+fn skills_in(state: &Path) -> Vec<(String, String)> {
     let project = TempDir::new().unwrap();
-    let roots = test_library_roots(rig.hub.state_dir.persistent_path());
+    let roots = test_library_roots(state);
     SkillTool::in_project_within(project.path(), roots)
         .inventory()
         .into_iter()
@@ -507,4 +542,444 @@ fn only_a_library_entry_of_its_kind_is_given() {
         ]
     );
     give_self(rig, library_entry(SKILL, &skill));
+}
+
+/// A node the hub manages and that syncs its library over its link.
+fn syncing() -> Linked {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    until_syncing(&linked.rig, &linked.id, true);
+    linked
+}
+
+fn links(rig: &Rig) -> Arc<LinkHub> {
+    Arc::clone(rig.hub.server.links().unwrap())
+}
+
+/// Waits, woken each time a library channel opens or ends or a node
+/// reports, until `done` holds of the hub.
+fn until_reported(rig: &Rig, what: &str, mut done: impl FnMut(&LinkHub) -> bool) {
+    let links = links(rig);
+    let mut reported = links.library_reported();
+    rig.hub.block_on(async {
+        time::timeout(WAIT, reported.wait_for(|_| done(&links)))
+            .await
+            .expect(what)
+            .unwrap();
+    });
+}
+
+fn until_syncing(rig: &Rig, id: &str, syncing: bool) {
+    let what = if syncing {
+        NEVER_SYNCING
+    } else {
+        STILL_SYNCING
+    };
+    until_reported(rig, what, |links| links.syncs_library(id) == syncing);
+}
+
+/// Waits until node `id` said it holds `held`, each entry's id with its
+/// revision, and nothing else.
+fn until_held(rig: &Rig, id: &str, held: &[(&str, &str)]) {
+    let held: BTreeMap<String, String> = held
+        .iter()
+        .map(|(entry, revision)| ((*entry).to_owned(), (*revision).to_owned()))
+        .collect();
+    until_reported(rig, NEVER_REPORTED, |links| {
+        links.library_held(id).as_ref() == Some(&held)
+    });
+}
+
+/// Waits, woken each time `node` settled which hub's library it keeps,
+/// until `done` holds of how many times it did.
+fn until_settled(node: &TestNode, mut done: impl FnMut(u64) -> bool) {
+    let mut settled = node.store.as_ref().unwrap().library_settled().subscribe();
+    node.runtime.block_on(async {
+        time::timeout(WAIT, settled.wait_for(|settled| done(*settled)))
+            .await
+            .expect(NEVER_SETTLED)
+            .unwrap();
+    });
+}
+
+/// Entry `id` as the hub lists it.
+fn listed(rig: &Rig, id: &str) -> Value {
+    let listed = rig.send(Method::GET, LIBRARY_PATH_ON_HUB, None);
+    body(&listed)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap()
+        .clone()
+}
+
+fn revision_of(rig: &Rig, id: &str) -> String {
+    listed(rig, id)["revision"].as_str().unwrap().to_owned()
+}
+
+fn give(rig: &Rig, entry: Value, node: &str) -> Reply {
+    change_now(rig, json!([{ "resource": entry, "add": nodes(&[node]) }]))
+}
+
+fn take(rig: &Rig, entry: Value, node: &str) -> Reply {
+    change_now(
+        rig,
+        json!([{ "resource": entry, "remove": nodes(&[node]) }]),
+    )
+}
+
+/// Gives skill `id` to node `node`, and waits until it holds it.
+fn given(rig: &Rig, id: &str, node: &str) {
+    let given = give(rig, library_entry(SKILL, id), node);
+    assert_eq!(outcomes(&given), [outcome(node, ASSIGNED, None)]);
+    until_held(rig, node, &[(id, &revision_of(rig, id))]);
+}
+
+fn skill_files(skill_text: &str) -> Value {
+    json!([
+        { "path": SKILL_FILE, "content": skill_text },
+        { "path": NOTES_FILE, "content": NOTES_TEXT },
+    ])
+}
+
+fn node_skill(state: &Path) -> PathBuf {
+    own_skill_file(&hub_managed_dir(state), SKILL_NAME)
+}
+
+fn sent(rig: &Rig) -> Vec<(String, String)> {
+    let mut sent = links(rig).take_sent_library_files();
+    sent.sort();
+    sent
+}
+
+fn holders(rig: &Rig, id: &str) -> Value {
+    listed(rig, id)["holders"].clone()
+}
+
+/// A managed node takes each entry given it into its hub-managed directory,
+/// where it loads as `hub:<name>`, fetching only the files it holds no copy
+/// of; taking the entry off the node or deleting it takes the copy away.
+#[test]
+fn a_managed_node_holds_what_it_is_given_and_each_change() {
+    let linked = syncing();
+    let (rig, node, id) = (&linked.rig, linked.node.root(), linked.id.as_str());
+    let (skill, first) = create(rig, SKILL, SKILL_NAME, skill_files(SKILL_TEXT));
+
+    given(rig, &skill, id);
+
+    assert_eq!(
+        skills_in(node),
+        [(hub_name(SKILL_NAME), DESCRIPTION.to_owned())]
+    );
+    assert_eq!(
+        holders(rig, &skill),
+        json!([{ "holder": id, "status": CURRENT }])
+    );
+    assert_eq!(
+        sent(rig),
+        [
+            (skill.clone(), SKILL_FILE.to_owned()),
+            (skill.clone(), NOTES_FILE.to_owned()),
+        ]
+    );
+
+    let edited = replace(
+        rig,
+        &skill,
+        &first,
+        json!({ "files": skill_files(EDITED_SKILL_TEXT) }),
+    );
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+    until_held(rig, id, &[(&skill, &revision_of(rig, &skill))]);
+    assert_eq!(
+        fs::read_to_string(node_skill(node)).unwrap(),
+        EDITED_SKILL_TEXT
+    );
+    assert_eq!(sent(rig), [(skill.clone(), SKILL_FILE.to_owned())]);
+
+    take(rig, library_entry(SKILL, &skill), id);
+    until_held(rig, id, &[]);
+    assert!(skills_in(node).is_empty());
+
+    given(rig, &skill, id);
+    let deleted = delete(rig, &skill, edited.headers[ETAG].to_str().unwrap());
+    assert_eq!(body(&deleted)["withdrawn"], json!([id]));
+    until_held(rig, id, &[]);
+    assert!(!node_skill(node).exists());
+}
+
+/// A node that went offline keeps its copies, which the hub lists as
+/// current until an edit the node did not hear, then as offline; once it
+/// links again it takes the edit.
+#[test]
+fn an_offline_node_keeps_its_copies_and_catches_up_once_back() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = syncing();
+    let (skill, first) = create(&rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    given(&rig, &skill, &id);
+
+    node.lose(open);
+    until_syncing(&rig, &id, false);
+
+    assert_eq!(
+        holders(&rig, &skill),
+        json!([{ "holder": id, "status": CURRENT }])
+    );
+    let edited = replace(
+        &rig,
+        &skill,
+        &first,
+        json!({ "files": files(SKILL_FILE, EDITED_SKILL_TEXT) }),
+    );
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+    assert_eq!(
+        holders(&rig, &skill),
+        json!([{ "holder": id, "status": OFFLINE }])
+    );
+    assert_eq!(
+        fs::read_to_string(node_skill(node.root())).unwrap(),
+        SKILL_TEXT
+    );
+
+    let _open = node.reconnect(&rig.hub).unwrap();
+
+    until_held(&rig, &id, &[(&skill, &revision_of(&rig, &skill))]);
+    assert_eq!(
+        fs::read_to_string(node_skill(node.root())).unwrap(),
+        EDITED_SKILL_TEXT
+    );
+}
+
+/// A node that no longer lets the hub manage it empties its hub-managed
+/// directory and closes its library channel.
+#[test]
+fn a_node_the_hub_no_longer_manages_empties_its_hub_library() {
+    let linked = syncing();
+    let (rig, id) = (&linked.rig, linked.id.as_str());
+    let (skill, _) = create(rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    given(rig, &skill, id);
+
+    tell_management(rig, &linked.node, &linked.open, Management::OptedOut);
+
+    until_settled(&linked.node, |_| !node_skill(linked.node.root()).exists());
+    assert!(skills_in(linked.node.root()).is_empty());
+    until_syncing(rig, id, false);
+    assert_eq!(holders(rig, &skill), json!([]));
+}
+
+/// Once another hub manages the node, it empties what the first gave it.
+#[test]
+fn a_hand_over_empties_what_the_old_hub_gave() {
+    let linked = syncing();
+    let (skill, _) = create(
+        &linked.rig,
+        SKILL,
+        SKILL_NAME,
+        files(SKILL_FILE, SKILL_TEXT),
+    );
+    given(&linked.rig, &skill, &linked.id);
+    let other = Rig::start();
+    let _other_open = linked.node.pair(&other.invite()).unwrap();
+    other.until_online(&linked.id, true);
+    let other_hub = links(&other).own_id().to_string();
+    let pin = linked
+        .node
+        .trust
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|pin| pin.identity.node_id().to_string() == other_hub)
+        .unwrap();
+
+    eventually(NEVER_SET, || {
+        linked
+            .node
+            .trust
+            .set_management(&pin.id, Management::Managing)
+            .is_ok()
+    });
+    linked.node.store.as_ref().unwrap().management_changed();
+    until_settled(&linked.node, |_| !node_skill(linked.node.root()).exists());
+    until_syncing(&linked.rig, &linked.id, false);
+}
+
+/// A node its hub removed or revoked empties its hub-managed directory as
+/// its link ends.
+#[test_case(true ; "removed")]
+#[test_case(false ; "revoked")]
+fn a_node_its_hub_ends_empties_its_hub_library(removed: bool) {
+    let rig = Rig::start();
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
+    let id = store.identity().public().node_id().to_string();
+    let services = LinkService::ALL.into();
+    let (_stop, _, ended) = run(
+        store,
+        parts(&state_dir(&state), state.path(), services, false),
+    );
+    rig.until_online(&id, true);
+    until_syncing(&rig, &id, true);
+    let (skill, _) = create(&rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    given(&rig, &skill, &id);
+    let copy = node_skill(state.path());
+    assert!(copy.exists());
+
+    let status = match removed {
+        true => rig.remove(&id),
+        false => rig.revoke(&id),
+    };
+
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(ended.recv_timeout(WAIT).expect(NEVER_STOPPED).is_ok());
+    assert!(!copy.exists());
+}
+
+/// A node the hub does not manage settles its library and opens no channel.
+#[test]
+fn a_node_the_hub_does_not_manage_opens_no_library_channel() {
+    let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
+
+    until_settled(&linked.node, |settled| settled > 0);
+
+    assert!(!links(&linked.rig).syncs_library(&linked.id));
+}
+
+/// A remote node the hub manages, linked over memory.
+async fn managed_process(hub: &Arc<LinkHub>) -> Process {
+    let process = Process::link(hub).await;
+    let root = process
+        .state
+        .as_ref()
+        .unwrap()
+        .path()
+        .canonicalize()
+        .unwrap();
+    let trust = HubTrust::open(&root).unwrap();
+    let pin = trust.list().unwrap().pop().unwrap();
+    trust.set_management(&pin.id, Management::Managing).unwrap();
+    let tenure = trust
+        .managing_hub(now_ms())
+        .unwrap()
+        .map(|(_, enrollment)| enrollment.tenure().clone());
+    process
+        .link
+        .control()
+        .send(ControlMessage::Management {
+            management: Management::Managing,
+            tenure,
+        })
+        .unwrap();
+    task::block_in_place(|| {
+        eventually(NEVER_MANAGED, || {
+            hub.linked()
+                .get(&process.key)
+                .is_some_and(|node| node.management == Management::Managing)
+        })
+    });
+    process
+}
+
+async fn open_library(process: &Process) -> Result<Channel, LinkError> {
+    let header = OpenHeader::new(
+        ChannelKind::Library,
+        random_id().unwrap().to_string(),
+        process.key.clone(),
+    );
+    time::timeout(WAIT, process.link.open(header))
+        .await
+        .expect(NEVER_ANSWERED)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Opener {
+    Unmanaged,
+    SharingState,
+    Second,
+}
+
+#[test_case(Opener::Unmanaged ; "a_node_the_hub_does_not_manage")]
+#[test_case(Opener::SharingState ; "a_process_sharing_the_hubs_state")]
+#[test_case(Opener::Second ; "a_second_channel_of_the_node")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_channel_is_refused_unless_one_of_a_remote_node_the_hub_manages(opener: Opener) {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
+    let process = match opener {
+        Opener::Unmanaged => Process::link(&hub).await,
+        Opener::SharingState => Process::sharing(&hub, &state).await,
+        Opener::Second => managed_process(&hub).await,
+    };
+    let _first = match opener {
+        Opener::Second => Some(open_library(&process).await.unwrap()),
+        Opener::Unmanaged | Opener::SharingState => None,
+    };
+
+    assert_eq!(
+        refusal(open_library(&process).await),
+        CloseCode::PolicyDenied
+    );
+}
+
+fn framed(frame: &LibraryFrame) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    future::block_on(write_frame(&mut bytes, frame)).unwrap();
+    bytes
+}
+
+fn too_large() -> Vec<u8> {
+    u32::try_from(MAX_LIBRARY_FRAME + 1)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec()
+}
+
+fn want(entry: &str, path: &str) -> LibraryFrame {
+    LibraryFrame::Want {
+        seq: FIRST_SEQ,
+        files: vec![Wanted {
+            entry: entry.to_owned(),
+            path: path.to_owned(),
+        }],
+    }
+}
+
+#[test_case(false, framed(&want(UNKNOWN_ENTRY, SKILL_FILE)) ; "a_frame_before_the_hello")]
+#[test_case(false, framed(&LibraryFrame::Hello { v: LIBRARY_SYNC_VERSION + 1 }) ; "a_hello_of_another_version")]
+#[test_case(true, framed(&LibraryFrame::Applied { seq: FIRST_SEQ + 1 }) ; "a_report_of_a_manifest_never_sent")]
+#[test_case(true, framed(&LibraryFrame::Sent { seq: FIRST_SEQ }) ; "a_frame_only_the_hub_sends")]
+#[test_case(true, framed(&want(UNKNOWN_ENTRY, SKILL_FILE)) ; "a_want_of_a_file_the_manifest_never_named")]
+#[test_case(true, too_large() ; "a_frame_too_large")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_frame_out_of_turn_or_too_large_closes_the_channel(greet: bool, said: Vec<u8>) {
+    let state = private_dir();
+    let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
+    let process = managed_process(&hub).await;
+    let mut channel = open_library(&process).await.unwrap();
+    if greet {
+        let hello = LibraryFrame::Hello {
+            v: LIBRARY_SYNC_VERSION,
+        };
+        write_frame(&mut channel, &hello).await.unwrap();
+        let manifest = time::timeout(WAIT, read_frame(&mut channel))
+            .await
+            .expect(NEVER_ANSWERED)
+            .unwrap();
+        assert!(
+            matches!(
+                manifest,
+                Some(LibraryFrame::Manifest { seq: FIRST_SEQ, last: true, ref entries, .. })
+                    if entries.is_empty()
+            ),
+            "{manifest:?}"
+        );
+    }
+
+    channel.write_all(&said).await.unwrap();
+
+    assert_eq!(ended(&mut channel).await, Some(CloseCode::ProtocolError));
 }

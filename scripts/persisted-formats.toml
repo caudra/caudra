@@ -213,6 +213,15 @@ const = "MEMORY_SYNC_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "library-sync-frames"
+path = "caudra-serve/src/link/library_sync.rs"
+const = "LIBRARY_SYNC_VERSION"
+# The `library` channel's frames, negotiated through the `library` hello
+# feature rather than WIRE_VERSION; another version closes the channel, not
+# the link.
+kind = "protocol"
+
+[[tracked]]
 name = "native-protocol"
 path = "caudra-agent/src/native/frame.rs"
 const = "NATIVE_PROTOCOL_VERSION"

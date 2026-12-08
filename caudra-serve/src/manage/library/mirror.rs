@@ -122,31 +122,22 @@ pub(crate) fn apply(
     desired: &Manifest,
     mut fetch: impl FnMut(&ManifestEntry, &ManifestFile) -> io::Result<Vec<u8>>,
 ) -> Result<(), MirrorError> {
-    let mut named = BTreeSet::new();
-    for entry in &desired.entries {
-        if !named.insert((entry.kind, entry.name.as_str())) {
-            return Err(MirrorError::Duplicate {
-                kind: entry.kind.manifest_kind(),
-                name: entry.name.clone(),
-            });
-        }
-        store::checked_name(entry.kind, &entry.name).map_err(invalid(entry))?;
-    }
+    let named = checked(desired)?;
     let _applying = APPLYING.lock().unwrap_or_else(PoisonError::into_inner);
     clear_staged(root)?;
     let mut written = 0;
     for entry in &desired.entries {
         let dir = root.join(entry.kind.hub_dir());
         fs::create_dir_all(&dir)?;
-        let current = store::read(entry.kind, &dir, &entry.name)?;
-        let usable = current
+        let current = usable(store::read(entry.kind, &dir, &entry.name)?);
+        if current
             .as_ref()
-            .filter(|current| !current.symlink && !current.oversized);
-        if usable.is_some_and(|current| current.revision() == entry.revision) {
+            .is_some_and(|current| current.revision() == entry.revision)
+        {
             continue;
         }
-        let files = assembled(entry, usable, &mut fetch)?;
-        place(entry, &dir, &files, usable.is_some())?;
+        let files = assembled(entry, current.as_ref(), &mut fetch)?;
+        place(entry, &dir, &files, current.is_some())?;
         written += 1;
     }
     let removed = remove_undesired(root, &named)?;
@@ -174,15 +165,75 @@ pub(crate) fn apply(
     Ok(())
 }
 
+/// The files of `desired` that `root` holds no copy of, which [`apply`]
+/// would fetch, each by its entry's id.
+pub(crate) fn wanted(
+    root: &Path,
+    desired: &Manifest,
+) -> Result<Vec<(String, ManifestFile)>, MirrorError> {
+    checked(desired)?;
+    let mut wanted = Vec::new();
+    for entry in &desired.entries {
+        let dir = root.join(entry.kind.hub_dir());
+        let current = usable(store::read(entry.kind, &dir, &entry.name)?);
+        let held = held_files(current.as_ref());
+        wanted.extend(
+            entry
+                .files
+                .iter()
+                .filter(|file| held_copy(&held, file).is_none())
+                .map(|file| (entry.id.clone(), file.clone())),
+        );
+    }
+    Ok(wanted)
+}
+
+/// The names `desired` assigns, each of its kind, refused when two share
+/// one or a name would land outside its directory.
+fn checked(desired: &Manifest) -> Result<BTreeSet<(Kind, &str)>, MirrorError> {
+    let mut named = BTreeSet::new();
+    for entry in &desired.entries {
+        if !named.insert((entry.kind, entry.name.as_str())) {
+            return Err(MirrorError::Duplicate {
+                kind: entry.kind.manifest_kind(),
+                name: entry.name.clone(),
+            });
+        }
+        store::checked_name(entry.kind, &entry.name).map_err(invalid(entry))?;
+    }
+    Ok(named)
+}
+
+/// `read`, unless it is or holds a symbolic link or is past its kind's
+/// limits, which a mirror replaces whole.
+fn usable(read: Option<Entry>) -> Option<Entry> {
+    read.filter(|current| !current.symlink && !current.oversized)
+}
+
+fn held_files(current: Option<&Entry>) -> BTreeMap<&str, &EntryFile> {
+    current
+        .map(|current| {
+            current
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The copy of `wanted` that `held` holds, at its path with its content.
+fn held_copy<'a>(
+    held: &BTreeMap<&str, &'a EntryFile>,
+    wanted: &ManifestFile,
+) -> Option<&'a EntryFile> {
+    held.get(wanted.path.as_str())
+        .copied()
+        .filter(|file| file_digest(&file.bytes) == wanted.digest)
+}
+
 /// Empties `root`, which stays so every watch on it holds, and tells every
 /// listener when it held anything.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "a node wipes its root once its hub stops managing it"
-    )
-)]
 pub(crate) fn wipe(root: &Path) -> io::Result<()> {
     let _applying = APPLYING.lock().unwrap_or_else(PoisonError::into_inner);
     let children = match fs::read_dir(root) {
@@ -235,21 +286,10 @@ fn assembled(
     current: Option<&Entry>,
     fetch: &mut impl FnMut(&ManifestEntry, &ManifestFile) -> io::Result<Vec<u8>>,
 ) -> Result<Vec<EntryFile>, MirrorError> {
-    let held: BTreeMap<&str, &EntryFile> = current
-        .map(|current| {
-            current
-                .files
-                .iter()
-                .map(|file| (file.path.as_str(), file))
-                .collect()
-        })
-        .unwrap_or_default();
+    let held = held_files(current);
     let mut files = Vec::with_capacity(entry.files.len());
     for wanted in &entry.files {
-        let bytes = match held
-            .get(wanted.path.as_str())
-            .filter(|file| file_digest(&file.bytes) == wanted.digest)
-        {
+        let bytes = match held_copy(&held, wanted) {
             Some(file) => file.bytes.clone(),
             None => fetch(entry, wanted)?,
         };
@@ -324,11 +364,12 @@ fn remove_undesired(root: &Path, desired: &BTreeSet<(Kind, &str)>) -> io::Result
 }
 
 /// Deletes `path`, a directory with all it holds, never following a link.
+/// One another process deleted first is gone all the same.
 fn remove(path: &Path) -> io::Result<()> {
-    let removed = match fs::symlink_metadata(path)?.is_dir() {
+    let removed = fs::symlink_metadata(path).and_then(|metadata| match metadata.is_dir() {
         true => fs::remove_dir_all(path),
         false => fs::remove_file(path),
-    };
+    });
     match removed {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -535,6 +576,29 @@ mod tests {
             EDITED_SKILL_TEXT
         );
         assert_eq!(read_manifest(root.path()), Some(edited));
+    }
+
+    #[test]
+    fn only_the_files_a_root_lacks_are_wanted() {
+        let root = TempDir::new().unwrap();
+        let mut source = BTreeMap::new();
+        let first = Manifest::new(HUB.to_owned(), vec![skill(SKILL_TEXT, &mut source)]);
+        assert_eq!(
+            wanted(root.path(), &first).unwrap().len(),
+            first.entries[0].files.len()
+        );
+        apply_from(root.path(), &first, &source).unwrap();
+        let edited = Manifest::new(HUB.to_owned(), vec![skill(EDITED_SKILL_TEXT, &mut source)]);
+
+        let wanted = wanted(root.path(), &edited).unwrap();
+
+        assert_eq!(
+            wanted
+                .iter()
+                .map(|(id, file)| (id.as_str(), file.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(SKILL_ID, SKILL_FILE)]
+        );
     }
 
     #[test]

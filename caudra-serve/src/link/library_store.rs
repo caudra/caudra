@@ -240,10 +240,6 @@ impl HubLibrary {
     /// Moves with each change of the library or of who holds its entries,
     /// carrying nothing a subscriber reads: it reads what it needs again
     /// for each holder it serves.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the node sync of the library subscribes")
-    )]
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -275,6 +271,16 @@ impl HubLibrary {
     /// The content of `file` of `entry` at the entry's revision, which a
     /// mirror asks for.
     pub(crate) fn file(&self, entry: &ManifestEntry, file: &ManifestFile) -> io::Result<Vec<u8>> {
+        self.entry_files(entry)?
+            .into_iter()
+            .find(|held| held.path == file.path)
+            .map(|held| held.bytes)
+            .ok_or_else(|| ErrorKind::NotFound.into())
+    }
+
+    /// The files of `entry` at the entry's revision, which a revision the
+    /// library no longer keeps has none of.
+    pub(crate) fn entry_files(&self, entry: &ManifestEntry) -> io::Result<Vec<EntryFile>> {
         let listed = LibraryEntry {
             id: entry.id.clone(),
             kind: entry.kind,
@@ -282,12 +288,7 @@ impl HubLibrary {
             description: None,
             revision: entry.revision.clone(),
         };
-        self.files(&listed)
-            .map_err(io::Error::other)?
-            .into_iter()
-            .find(|held| held.path == file.path)
-            .map(|held| held.bytes)
-            .ok_or_else(|| ErrorKind::NotFound.into())
+        self.files(&listed).map_err(io::Error::other)
     }
 
     /// The directory of entry `id`, for an id the hub minted only.

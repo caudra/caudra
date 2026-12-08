@@ -26,9 +26,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::hub_assignments::SameName;
-use super::hub_credentials::{NODES_AT_ONCE, StoreError, tenures, unreadable};
+use super::hub_credentials::{NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable};
 use super::hub_env::{INVALID_BODY_KIND, NAME_CONFLICT_KIND, TOO_MANY_KIND};
 use super::library_store::{LibraryEntry, LibraryStoreError, MAX_ENTRIES};
+use super::library_sync::SyncReports;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
 use crate::manage::library::mirror::read_manifest;
@@ -82,12 +83,15 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 }
 
 /// How far a holder is with an entry: `current` once it holds the entry's
-/// revision, `pending` until then.
+/// revision, `failed` while it could not take it, `pending` until then, and
+/// `offline` while a node the hub manages has no library channel open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HolderStatus {
     Current,
+    Failed,
     Pending,
+    Offline,
 }
 
 #[derive(Debug, Serialize)]
@@ -95,6 +99,9 @@ pub(crate) struct HolderReply {
     /// A node id, or `self` for the hub.
     pub holder: String,
     pub status: HolderStatus,
+    /// Why the holder could not take the entry, when it `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -524,11 +531,14 @@ struct Holding {
     /// and the hub itself, as [`SELF_NODE`].
     holders: BTreeMap<String, Vec<String>>,
     own: BTreeMap<String, String>,
+    tenures: Tenures,
+    synced: SyncReports,
 }
 
 impl Holding {
     fn read(links: &LinkHub) -> Result<Self, LibraryFailure> {
-        let (_, held) = links.hub_credentials.held(&tenures(links)?)?;
+        let tenures = tenures(links)?;
+        let (_, held) = links.hub_credentials.held(&tenures)?;
         let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (holder, held) in held {
             for id in held.library {
@@ -540,7 +550,12 @@ impl Holding {
             .flat_map(|manifest| manifest.entries)
             .map(|entry| (entry.id, entry.revision))
             .collect();
-        Ok(Self { holders, own })
+        Ok(Self {
+            holders,
+            own,
+            tenures,
+            synced: links.library_sync.reports_now(),
+        })
     }
 
     fn listed(&self, entry: &LibraryEntry) -> ListedEntry {
@@ -556,12 +571,17 @@ impl Holding {
                 .get(&entry.id)
                 .into_iter()
                 .flatten()
-                .map(|holder| HolderReply {
-                    holder: holder.clone(),
-                    status: match holder == SELF_NODE && mirrored {
-                        true => HolderStatus::Current,
-                        false => HolderStatus::Pending,
-                    },
+                .map(|holder| {
+                    let (status, error) = match holder == SELF_NODE {
+                        true if mirrored => (HolderStatus::Current, None),
+                        true => (HolderStatus::Pending, None),
+                        false => self.synced.of(holder, self.tenures.get(holder), entry),
+                    };
+                    HolderReply {
+                        holder: holder.clone(),
+                        status,
+                        error,
+                    }
                 })
                 .collect(),
         }

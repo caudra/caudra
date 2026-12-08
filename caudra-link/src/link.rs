@@ -48,6 +48,9 @@ pub enum ChannelKind {
     Mail,
     /// A node's global memory collections, kept in step with its hub.
     Memory,
+    /// The hub library entries a managed node holds, kept in step with the
+    /// hub that manages it.
+    Library,
     /// An ACP client the hub opens as its agent host, which alone may open
     /// a persistent agent's conversation.
     Agent,
@@ -62,6 +65,7 @@ impl ChannelKind {
             Self::Native => "native",
             Self::Mail => "mail",
             Self::Memory => "memory",
+            Self::Library => "library",
             Self::Agent => "agent",
         }
     }
@@ -132,8 +136,8 @@ impl OpenHeader {
             return Err(LinkError::Closed(CloseCode::PolicyDenied));
         }
         match self.kind.as_str() {
-            "acp" | "http" | "mail" | "memory" | "agent" if !self.read_only => Ok(()),
-            "acp" | "http" | "mail" | "memory" | "agent" => {
+            "acp" | "http" | "mail" | "memory" | "library" | "agent" if !self.read_only => Ok(()),
+            "acp" | "http" | "mail" | "memory" | "library" | "agent" => {
                 Err(LinkError::Protocol(READ_ONLY_NOT_NATIVE))
             }
             "native"
@@ -774,6 +778,17 @@ mod tests {
     const REQUEST: &str = "request";
     const CONTROLLER: &str = "laptop";
     const NATIVE_VERSION: u32 = 1;
+    const UNKNOWN_KIND: &str = "from-a-later-build";
+
+    fn negotiated() -> HelloAck {
+        HelloAck {
+            addresses: Vec::new(),
+            link_version: WIRE_VERSION,
+            native_version: Some(NATIVE_VERSION),
+            features: BTreeSet::new(),
+            link_epoch: Counter(0),
+        }
+    }
 
     /// A header of `kind` that observes when `read_only` is admitted only where an observer
     /// can be held to reads: a native channel.
@@ -781,20 +796,31 @@ mod tests {
     #[test_case(ChannelKind::Acp, true => false ; "read_only_acp")]
     #[test_case(ChannelKind::Native, false => true ; "native")]
     #[test_case(ChannelKind::Native, true => true ; "read_only_native")]
+    #[test_case(ChannelKind::Library, false => true ; "library")]
+    #[test_case(ChannelKind::Library, true => false ; "read_only_library")]
     fn only_a_native_channel_opens_read_only(kind: ChannelKind, read_only: bool) -> bool {
-        let negotiated = HelloAck {
-            addresses: Vec::new(),
-            link_version: WIRE_VERSION,
-            native_version: Some(NATIVE_VERSION),
-            features: BTreeSet::new(),
-            link_epoch: Counter(0),
-        };
         let header = OpenHeader {
             native_version: Some(NATIVE_VERSION),
             read_only,
             ..OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into())
         };
-        header.validate(&negotiated).is_ok()
+        header.validate(&negotiated()).is_ok()
+    }
+
+    /// A kind this build does not know, as `library` is to a build before it, breaks the
+    /// link's protocol: a channel of a kind added within a wire version opens only toward a
+    /// peer whose hello offers its feature.
+    #[test]
+    fn a_kind_this_build_does_not_know_breaks_the_protocol() {
+        let header = OpenHeader {
+            kind: UNKNOWN_KIND.into(),
+            ..OpenHeader::new(ChannelKind::Acp, REQUEST.into(), CONTROLLER.into())
+        };
+
+        assert!(matches!(
+            header.validate(&negotiated()),
+            Err(LinkError::Protocol(_))
+        ));
     }
 
     /// A peer of the previous wire version, whose hello the link refuses
