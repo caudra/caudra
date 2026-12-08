@@ -1,0 +1,346 @@
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { ChevronDownIcon, PlusIcon, SendIcon } from "lucide-react"
+import { useShallow } from "zustand/react/shallow"
+
+import { Button } from "#web/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import {
+  DropdownMenuItem,
+  DropdownMenuPortal,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
+} from "#web/components/ui/dropdown-menu"
+import { Input } from "#web/components/ui/input"
+import { Popover, PopoverAnchor, PopoverContent } from "#web/components/ui/popover"
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import {
+  attachmentsWaiting,
+  candidatePlace,
+  defaultProject,
+  GROUP_LABELS,
+  matchingCandidates,
+  NEW_SESSION,
+  projectChoices,
+  TARGET_GROUPS,
+  type Build,
+  type Candidate,
+  type SessionPlace,
+} from "@/sessions/send-to"
+import { useKept } from "@/lib/use-kept"
+import { useApp } from "@/store"
+import { useFoundSessions, type SendTo } from "./use-send-to"
+
+export const CHOOSE_SESSION = "Choose session…"
+export const ADD_TO_SESSION = "Add to session"
+export const PICKER_TITLE = "Add to a session"
+export const PICKER_DESCRIPTION = "The session you pick is used next time too."
+export const SEARCH_SESSIONS = "Search sessions"
+export const SEARCHING = "Searching…"
+export const INDEXING = "Still indexing older sessions…"
+export const NO_MATCHES = "No sessions match."
+export const NEW_SESSION_PROJECT = "Project for the new session"
+/** How many sessions the submenu lists before Choose session. */
+export const MAX_MENU_SESSIONS = 5
+const NO_CHOICES: SessionPlace[] = []
+
+export function addToLabel(target: Candidate | null): string {
+  return target === null ? `Add to ${NEW_SESSION.toLowerCase()}` : `Add to ${target.title}`
+}
+
+export function newSessionLabel(place: SessionPlace | null): string {
+  return place === null ? `${NEW_SESSION} in` : `${NEW_SESSION} in ${place.name}`
+}
+
+/** The waiting attachments `id`'s draft holds, as a row says it. */
+function useWaiting(id: string): string | null {
+  const count = useApp((state) => state.drafts[id]?.attachments.length ?? 0)
+  return count > 0 ? attachmentsWaiting(count) : null
+}
+
+function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate: Candidate; id: string; selected: boolean; onPick: () => void; onHover: () => void }) {
+  const { project, machine } = useApp(useShallow((state) => candidatePlace(state, candidate)))
+  const waiting = useWaiting(candidate.id)
+  const detail = [...candidate.reasons, project, machine, waiting].filter((part) => part !== null).join(" · ")
+  return (
+    <button
+      type="button"
+      role="option"
+      id={id}
+      aria-selected={selected}
+      tabIndex={-1}
+      data-session-id={candidate.id}
+      className="flex min-h-11 w-full flex-col items-start rounded-md px-3 py-1.5 text-left text-sm aria-selected:bg-accent sm:min-h-9"
+      onPointerMove={onHover}
+      onClick={onPick}
+    >
+      <span className="w-full truncate">{candidate.title}</span>
+      <span className="w-full truncate text-xs text-muted-foreground">{detail}</span>
+    </button>
+  )
+}
+
+/** The picker's body: a search field over every session the source can add to, by group, with
+ * what servers find beyond them, and a last row that starts a session. Arrow keys move, Enter
+ * picks, and Ctrl or Cmd+Enter starts a session. */
+export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pick: (to: Candidate) => void; start: (place: SessionPlace) => void }) {
+  const [query, setQuery] = useState("")
+  const [selection, setSelection] = useState(0)
+  const prefix = useId()
+  const list = useRef<HTMLDivElement>(null)
+  const choices = useApp(useKept((state) => (sendTo.place === null ? projectChoices(state) : NO_CHOICES)))
+  const fallback = useApp((state) => defaultProject(state, choices))
+  const [project, setProject] = useState<string | null>(null)
+  const place = sendTo.place ?? choices.find((choice) => placeKey(choice) === project) ?? fallback
+  const local = matchingCandidates(sendTo.candidates, query)
+  const { found, searching, indexing } = useFoundSessions(query, sendTo.candidates)
+  const rows = TARGET_GROUPS.flatMap((group) => [...local, ...found].filter((candidate) => candidate.group === group))
+  const newRow = rows.length
+  const selected = Math.min(selection, newRow)
+  const optionId = (index: number) => `${prefix}-${index}`
+  useEffect(() => {
+    list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" })
+  }, [selected])
+  const startHere = () => {
+    if (place !== null) start(place)
+  }
+  const keydown = (event: KeyboardEvent) => {
+    if (event.nativeEvent.isComposing) return
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault()
+      setSelection(Math.max(0, Math.min(newRow, selected + (event.key === "ArrowDown" ? 1 : -1))))
+    } else if (event.key === "Enter") {
+      event.preventDefault()
+      const row = rows[selected]
+      if (event.metaKey || event.ctrlKey || row === undefined) startHere()
+      else pick(row)
+    }
+  }
+  const status = searching ? SEARCHING : indexing ? INDEXING : rows.length === 0 && query.trim() !== "" ? NO_MATCHES : null
+  return (
+    <div className="flex min-h-0 flex-col gap-2" onKeyDown={keydown}>
+      <Input
+        autoFocus
+        role="combobox"
+        aria-expanded
+        aria-controls={`${prefix}-list`}
+        aria-activedescendant={optionId(selected)}
+        aria-autocomplete="list"
+        aria-label={SEARCH_SESSIONS}
+        placeholder={SEARCH_SESSIONS}
+        value={query}
+        autoCapitalize="none"
+        autoCorrect="off"
+        autoComplete="off"
+        spellCheck={false}
+        onChange={(event) => {
+          setQuery(event.target.value)
+          setSelection(0)
+        }}
+      />
+      <div ref={list} id={`${prefix}-list`} role="listbox" aria-label={PICKER_TITLE} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+        {TARGET_GROUPS.map((group) => {
+          const grouped = rows.flatMap((row, index) => (row.group === group ? [{ row, index }] : []))
+          if (grouped.length === 0) return null
+          return (
+            <div key={group} role="group" aria-labelledby={`${prefix}-${group}`}>
+              <div id={`${prefix}-${group}`} className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">
+                {GROUP_LABELS[group]}
+              </div>
+              {grouped.map(({ row, index }) => (
+                <CandidateRow key={row.id} candidate={row} id={optionId(index)} selected={index === selected} onPick={() => pick(row)} onHover={() => setSelection(index)} />
+              ))}
+            </div>
+          )
+        })}
+        {status && (
+          <p role="status" className="px-3 py-2 text-sm text-muted-foreground">
+            {status}
+          </p>
+        )}
+        <div className="mt-1 flex items-center gap-2 border-t pt-1">
+          <button
+            type="button"
+            role="option"
+            id={optionId(newRow)}
+            aria-selected={selected === newRow}
+            aria-disabled={place === null || undefined}
+            tabIndex={-1}
+            className="flex min-h-11 min-w-0 flex-1 items-center gap-2 rounded-md px-3 text-left text-sm aria-selected:bg-accent aria-disabled:opacity-50 sm:min-h-9 [&_svg]:size-4 [&_svg]:shrink-0"
+            onPointerMove={() => setSelection(newRow)}
+            onClick={startHere}
+          >
+            <PlusIcon aria-hidden />
+            <span className="truncate">{newSessionLabel(sendTo.place)}</span>
+          </button>
+          {sendTo.place === null && (
+            <select
+              aria-label={NEW_SESSION_PROJECT}
+              className="h-9 max-w-1/2 rounded-md border bg-background px-2 text-sm pointer-coarse:min-h-11"
+              value={place === null ? "" : placeKey(place)}
+              onChange={(event) => setProject(event.target.value)}
+            >
+              {choices.map((choice) => (
+                <option key={placeKey(choice)} value={placeKey(choice)}>
+                  {choice.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function placeKey(place: SessionPlace): string {
+  return `${place.node}\n${place.instance ?? ""}\n${place.root}`
+}
+
+/** The picker over `anchor` on a wide screen, as a dialog without one, and as a bottom sheet on a
+ * phone. Picking a session sends what `build` makes there, or only chooses it without `build`. */
+export function SessionPicker({ sendTo, build, open, setOpen, anchor }: { sendTo: SendTo; build?: Build; open: boolean; setOpen: (open: boolean) => void; anchor?: ReactNode }) {
+  const phone = usePhoneLayout()
+  const body = (
+    <SessionPickerBody
+      sendTo={sendTo}
+      pick={(to) => {
+        setOpen(false)
+        if (build) sendTo.send(build, { to })
+        else sendTo.choose(to)
+      }}
+      start={(place) => {
+        setOpen(false)
+        void sendTo.newSession(place, build)
+      }}
+    />
+  )
+  if (phone) {
+    return (
+      <>
+        {anchor}
+        <Sheet open={open} onOpenChange={setOpen}>
+          <SheetContent side="bottom" className="max-h-[85dvh] gap-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
+            <SheetHeader className="pb-0">
+              <SheetTitle>{PICKER_TITLE}</SheetTitle>
+              <SheetDescription>{PICKER_DESCRIPTION}</SheetDescription>
+            </SheetHeader>
+            <div className="flex min-h-0 flex-col px-4">{body}</div>
+          </SheetContent>
+        </Sheet>
+      </>
+    )
+  }
+  if (anchor === undefined) {
+    return (
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="flex max-h-[85dvh] flex-col sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{PICKER_TITLE}</DialogTitle>
+            <DialogDescription>{PICKER_DESCRIPTION}</DialogDescription>
+          </DialogHeader>
+          {body}
+        </DialogContent>
+      </Dialog>
+    )
+  }
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverAnchor asChild>{anchor}</PopoverAnchor>
+      <PopoverContent align="end" aria-label={PICKER_TITLE} className="max-h-[min(32rem,var(--radix-popover-content-available-height))] w-96 max-w-[calc(100vw-1rem)]">
+        {body}
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+/** "Add to ‹session›", which adds what `build` makes in one click, and a chevron beside it that
+ * opens the picker. Without a session to add to, the button opens the picker too. */
+export function SendToSession({ sendTo, build, disabled }: { sendTo: SendTo; build: Build; disabled?: boolean }) {
+  const [open, setOpen] = useState(false)
+  const label = addToLabel(sendTo.target)
+  return (
+    <SessionPicker
+      sendTo={sendTo}
+      build={build}
+      open={open}
+      setOpen={setOpen}
+      anchor={
+        <div role="group" aria-label={ADD_TO_SESSION} className="inline-flex min-w-0">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="min-w-0 max-w-64 rounded-r-none border-r-0"
+            title={label}
+            disabled={disabled}
+            onClick={() => (sendTo.target ? sendTo.send(build) : setOpen(true))}
+          >
+            <SendIcon aria-hidden />
+            <span className="truncate">{label}</span>
+          </Button>
+          <Button type="button" size="icon-sm" variant="outline" className="rounded-l-none" aria-label={CHOOSE_SESSION} title={CHOOSE_SESSION} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}>
+            <ChevronDownIcon aria-hidden />
+          </Button>
+        </div>
+      }
+    />
+  )
+}
+
+/** The picker a menu's Choose session opens: `picker` renders it outside the menu, which closes
+ * as it opens. */
+export function useSessionPickerDialog(sendTo: SendTo, build?: Build): { choose: () => void; picker: ReactNode } {
+  const [open, setOpen] = useState(false)
+  return { choose: () => setOpen(true), picker: <SessionPicker sendTo={sendTo} build={build} open={open} setOpen={setOpen} /> }
+}
+
+/** A menu's "Add to session" submenu: the default session first, then the other suggested ones,
+ * Choose session, and New session where the source has a project. With `build` an item adds at
+ * once; without it, the items choose the session the source adds to next. */
+export function AddToSessionMenu({ sendTo, build, choose, heading }: { sendTo: SendTo; build?: Build; choose: () => void; heading?: string }) {
+  const { target, place } = sendTo
+  const shown = sendTo.candidates.filter((candidate, index) => index === 0 || candidate.group === "suggested").slice(0, MAX_MENU_SESSIONS)
+  const items = shown.map((candidate) => <SessionMenuItem key={candidate.id} candidate={candidate} radio={!build} onSelect={() => (build ? sendTo.send(build, { to: candidate }) : sendTo.choose(candidate))} />)
+  return (
+    <DropdownMenuSub>
+      <DropdownMenuSubTrigger aria-label={target ? `${ADD_TO_SESSION}, ${target.title}` : ADD_TO_SESSION}>
+        <SendIcon />
+        {ADD_TO_SESSION}
+        {target && <span className="max-w-40 truncate text-muted-foreground">{target.title}</span>}
+      </DropdownMenuSubTrigger>
+      <DropdownMenuPortal>
+        <DropdownMenuSubContent className="max-w-80">
+          {heading && <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">{heading}</div>}
+          {build ? items : <DropdownMenuRadioGroup value={target?.id ?? ""}>{items}</DropdownMenuRadioGroup>}
+          <DropdownMenuItem onSelect={choose}>{CHOOSE_SESSION}</DropdownMenuItem>
+          {place && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => void sendTo.newSession(place, build)}>
+                <PlusIcon />
+                {newSessionLabel(place)}
+              </DropdownMenuItem>
+            </>
+          )}
+        </DropdownMenuSubContent>
+      </DropdownMenuPortal>
+    </DropdownMenuSub>
+  )
+}
+
+function SessionMenuItem({ candidate, radio, onSelect }: { candidate: Candidate; radio: boolean; onSelect: () => void }) {
+  const waiting = useWaiting(candidate.id)
+  const content = (
+    <>
+      <span className="truncate">{candidate.title}</span>
+      {waiting && <span className="ml-auto shrink-0 text-xs text-muted-foreground">{waiting}</span>}
+    </>
+  )
+  const props = { "data-session-id": candidate.id, "aria-label": waiting ? `${candidate.title}, ${waiting}` : undefined, onSelect }
+  return radio ? <DropdownMenuRadioItem value={candidate.id} {...props}>{content}</DropdownMenuRadioItem> : <DropdownMenuItem {...props}>{content}</DropdownMenuItem>
+}

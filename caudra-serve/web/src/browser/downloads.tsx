@@ -30,7 +30,6 @@ export const DOWNLOADS_KEPT = "This project's downloads since the server started
 export const OPEN_DOWNLOAD = "Open"
 export const COPY_PATH = "Copy path"
 export const DOWNLOAD_FILE = "Download"
-export const ADD_TO_CHAT = "Add to chat"
 export const DISMISS = "Dismiss"
 export const NOT_ATTACHABLE = "Only images and text files can be added to the chat."
 export const TOO_LARGE_TO_ATTACH = "This file is too large to add to the chat. Save it to the project instead."
@@ -48,12 +47,13 @@ const KIB = 1024
 type Client = ReturnType<typeof browserClient>
 
 /** What the user can do with a finished download. `addToChat` says why it cannot when it is a
- * string. */
+ * string, and `addLabel` names the session it adds to. */
 export type DownloadActions = {
   open: (item: BrowserDownload) => void
   download: (item: BrowserDownload) => void
   save: (item: BrowserDownload) => void
   addToChat: ((item: BrowserDownload) => void) | string
+  addLabel: string
 }
 
 export function downloadsLabel(count: number) {
@@ -137,7 +137,7 @@ function DownloadActionRow({ item, actions }: { item: BrowserDownload; actions: 
       </button>
       <Control unavailable={typeof addToChat === "string" ? addToChat : null} onClick={() => typeof addToChat !== "string" && addToChat(item)}>
         <AtSignIcon />
-        {ADD_TO_CHAT}
+        {actions.addLabel}
       </Control>
     </div>
   )
@@ -178,12 +178,14 @@ async function openInViewer(state: AppState, node: NodeId, project: string, item
 }
 
 /** What the user can do with the downloads of `client`'s project, `project` on `node`, and the
- * dialog Save to project opens. `attach` adds to the chat the page sends to, or says why not. */
+ * dialog Save to project opens. `attach` adds to the session the page sends to, which `label`
+ * names, or says why not. */
 export function useDownloadActions(
   client: Client,
   node: NodeId,
   project: string,
-  attach: ((attachment: Attachment) => void) | string
+  attach: ((attachment: Attachment) => void) | string,
+  label: string
 ): { actions: DownloadActions; dialog: ReactNode } {
   const store = useContext(StoreContext)!
   const openFile = useApp((state) => state.openFile)
@@ -203,7 +205,8 @@ export function useDownloadActions(
     addToChat:
       typeof attach === "string"
         ? attach
-        : (item) => run(async () => attach(await attachmentOf(item, await read(item, Math.max(MAX_IMAGE_BYTES, MAX_TEXT_BYTES) + 1, TOO_LARGE_TO_ATTACH))))
+        : (item) => run(async () => attach(await attachmentOf(item, await read(item, Math.max(MAX_IMAGE_BYTES, MAX_TEXT_BYTES) + 1, TOO_LARGE_TO_ATTACH)))),
+    addLabel: label
   }
   const dialog = saving && (
     <SaveToDialog

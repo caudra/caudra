@@ -67,7 +67,8 @@ export interface SessionPlace extends ProjectChoice {
   name: string
 }
 
-export type Payload = { attachments: Attachment[] } | { context: Context }
+/** What goes to a session, and what the toast calls it when not its own name. */
+export type Payload = ({ attachments: Attachment[] } | { context: Context }) & { label?: string }
 /** What goes to `target`, or why it cannot take it. */
 export type Build = (target: Candidate) => Payload | { refused: string }
 export type Sent = { sent: true; title: string; label: string } | { sent: false; refused: string | null }
@@ -80,7 +81,7 @@ function attachmentsLabel(attachments: Attachment[]): string {
 }
 
 export function payloadLabel(payload: Payload): string {
-  return "context" in payload ? payload.context.label : attachmentsLabel(payload.attachments)
+  return payload.label ?? ("context" in payload ? payload.context.label : attachmentsLabel(payload.attachments))
 }
 
 export function attachmentsWaiting(count: number): string {

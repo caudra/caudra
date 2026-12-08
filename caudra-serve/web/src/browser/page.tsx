@@ -20,7 +20,7 @@ import {
   type LucideIcon
 } from "lucide-react"
 import { Annotator } from "#web/annotate/annotator"
-import { chatTabId, type CenterTab, type TabId } from "@/center/model"
+import type { CenterTab, TabId } from "@/center/model"
 import type { Context } from "@/composer/draft"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -28,7 +28,6 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useQuietState } from "#web/hooks/use-quiet-state"
-import { useOpenSession } from "#web/router"
 import { useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
@@ -51,13 +50,14 @@ import { DownloadNotice, DownloadsButton, useDownloadActions } from "./downloads
 import { HoldBar } from "./hold"
 import { RunBar, RunStepOverlay } from "./run"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
-import { useSendTarget } from "./send-to"
 import { BrowserHome } from "./home"
 import { BrowserSplit } from "./split"
 import { TakeOverBar } from "./take-over"
-import type { TargetSession } from "./target"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
+import type { Linked } from "@/sessions/send-to"
+import { type SendTo, useSendTo } from "#web/sessions/use-send-to"
+import { ADD_TO_SESSION, addToLabel, useSessionPickerDialog } from "#web/sessions/send-to-session"
 import "./browser.css"
 
 const OFFLINE: Record<Exclude<ConnectionState, "live"> | "paused", string> = {
@@ -78,7 +78,9 @@ const NO_BACK = "This tab has no earlier page."
 const NO_FORWARD = "This tab has no later page."
 const NO_DEVTOOLS =
   "DevTools is unavailable with headless shell. It needs a full Chrome or Chromium."
-const NO_SESSION = "This project has no session yet. Choose Send to in the browser menu, then New session."
+const NO_SESSION = "There is no session to add to yet. Choose Add to session in the browser menu, then New session."
+export const WAITS_FOR_TAB = "Waits for this tab"
+export const ASKS_IN_THIS_TAB = "Asks to act in this tab"
 const GRABBING =
   "Click or tap an element in the page to add it to the composer. Shift-click to keep picking. Press Escape to cancel."
 const SELECTING = "Drag over the page to capture an area. Press Escape to cancel."
@@ -95,32 +97,26 @@ const BLANK_URL = "about:blank"
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
 
+/** The sessions the page names itself: the one waiting for the tab back, and the one asking to act in it. */
+function tabLinks(current: Tab | null): Linked[] {
+  return [
+    ...(current?.hold ? [{ id: current.hold.session, reason: WAITS_FOR_TAB }] : []),
+    ...(current?.approval ? [{ id: current.approval.session, reason: ASKS_IN_THIS_TAB }] : []),
+  ]
+}
+
 /** One page of a project's built-in browser, as a center tab. A new tab
  * opens its page once the browser can start, and then names that page. */
 export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab }) {
   const { node, project } = tab
-  const addContext = useApp((state) => state.addContext)
-  const addAttachments = useApp((state) => state.addAttachments)
-  const focusTab = useApp((state) => state.focusCenterTab)
   const bindTab = useApp((state) => state.bindCenterTab)
   const bindOrOpenTab = useApp((state) => state.bindOrOpenCenterTab)
   const openTab = useApp((state) => state.openCenterTab)
   const openPage = (incognito: boolean) =>
     openTab({ kind: "browser-new", node, project, nonce: randomId(), ...(incognito ? { incognito: true as const } : {}) }, { focus: true })
-  const openSession = useOpenSession()
-  const sendTarget = useSendTarget(tab)
-  const { target } = sendTarget
-  const added = (label: string, to: TargetSession) =>
-    toast.success(`Added ${label} to ${to.title}`, {
-      action: {
-        label: "Open chat",
-        onClick: () => {
-          openSession(to.id)
-          focusTab(chatTabId(to.id))
-        }
-      }
-    })
   const [shot, setShot] = useState<ReceivedShot | null>(null)
+  // The grab and screenshot handlers come before the page's hold and approval, which rank the target.
+  const latestSendTo = useRef<SendTo | null>(null)
   const {
     current,
     send,
@@ -158,20 +154,26 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     node,
     tab.kind === "browser" ? tab.page : null,
     tab.kind === "browser-new" && !!tab.incognito,
-    (payload, error) => {
-      if (!target) return
-      const outcome = receiveGrab(payload, error, (context) => addContext(target.id, context))
+    (payload, error, keep) => {
+      const sendTo = latestSendTo.current
+      if (!sendTo?.target) return
+      const outcome = receiveGrab(payload, error, (context) => sendTo.send(() => ({ context }), { stay: keep }))
       if (outcome && "error" in outcome) toast.error(outcome.error)
-      else if (outcome) added(outcome.added, target)
     },
     (message, shown) => {
-      if (!target || !shown) return
+      if (!latestSendTo.current?.target || !shown) return
       const received = receiveScreenshot(message, shown.url, shown.title)
       if ("error" in received) toast.error(received.error)
       else setShot(received)
     },
     (page) => bindTab(id, { kind: "browser", node, project, page })
   )
+  const sendTo = useSendTo({ kind: "browser", tab: id, node, project }, tabLinks(current))
+  useEffect(() => {
+    latestSendTo.current = sendTo
+  })
+  const { target } = sendTo
+  const { choose, picker: sessionPicker } = useSessionPickerDialog(sendTo)
   const [ports, setPorts] = useState<ListeningPort[] | null>(null)
   const [portsLoading, setPortsLoading] = useState(false)
   const [devtools, setDevtools] = useQuietState<{ tab: string; url: string } | null>(null)
@@ -245,12 +247,13 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     project,
     target
       ? (attachment) => {
-          if (addAttachments(target.id, [attachment])) added(attachment.name, target)
+          sendTo.send(() => ({ attachments: [attachment] }))
         }
-      : NO_SESSION
+      : NO_SESSION,
+    target ? addToLabel(target) : ADD_TO_SESSION
   )
   const cite = (context: Context) => {
-    if (target && addContext(target.id, context)) added(context.label, target)
+    sendTo.send(() => ({ context }))
   }
   const quote =
     target && current ? (text: string) => cite(selectionContext(text, current.url)) : null
@@ -394,9 +397,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           ))}
           {!compact && consoleToggle}
           <BrowserMenu
-            id={id}
             tab={tab}
-            sendTarget={sendTarget}
+            sendTo={sendTo}
+            choose={choose}
             view={kind}
             chooseView={chooseView}
             actions={menuActions}
@@ -447,6 +450,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 grab={grab}
                 area={areaSelect}
                 quote={quote}
+                target={target?.title ?? null}
               />
             ) : (
               <div className="browser-empty">
@@ -574,6 +578,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           </DialogContent>
         </Dialog>
       )}
+      {sessionPicker}
       {current?.fileChooser && (
         <p className="browser-empty" role="status">
           The page is asking for files. File upload is not available in this tab yet.
@@ -586,9 +591,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           confirmLabel="Add"
           close={() => setShot(null)}
           save={(image) => {
-            if (!target || !addAttachments(target.id, shot.context ? [image, shot.context] : [image]))
-              return false
-            added(shot.added, target)
+            if (!sendTo.send(() => ({ attachments: shot.context ? [image, shot.context] : [image], label: shot.added }))) return false
             if (shot.warning) toast.warning(shot.warning)
             return true
           }}

@@ -51,7 +51,6 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await addScreenshot(page)
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()
-    await added.getByRole("button", { name: "Open chat" }).click()
 
     await expect(chips.filter({ hasText: /save/ })).toHaveCount(1)
     await expect(chips.filter({ hasText: "Screenshot elements" })).toHaveCount(1)

@@ -1,0 +1,138 @@
+import { useContext, useEffect, useMemo, useState } from "react"
+import { toast } from "sonner"
+import { useShallow } from "zustand/react/shallow"
+
+import { chatTabId } from "@/center/model"
+import { useKept } from "@/lib/use-kept"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { sessionsApi, type SessionMatch } from "@/sessions/api"
+import { foundCandidates, NEW_SESSION, sendTo, sourcePlace, targetCandidates, type Build, type Candidate, type Linked, type SessionPlace } from "@/sessions/send-to"
+import type { Source } from "@/sessions/source"
+import { NOT_LISTED, useActiveOutside } from "@/sessions/use-organized"
+import { readVisits } from "@/sessions/visits"
+import { linkedMachines, StoreContext, useApp } from "@/store"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { usePanel } from "#web/router"
+
+export const OPEN_CHAT = "Open chat"
+export const SEARCH_DELAY_MS = 250
+const NOT_LINKED: readonly Linked[] = []
+const NOTHING_FOUND: Candidate[] = []
+
+export function addedText(label: string, title: string): string {
+  return `Added ${label} to ${title}`
+}
+
+/** Where a source adds, and how. */
+export interface SendTo {
+  source: Source
+  /** The session it adds to in one click: the first of `candidates`. */
+  target: Candidate | null
+  candidates: Candidate[]
+  /** Where a new session for it starts, or null when the user picks the project. */
+  place: SessionPlace | null
+  /** Adds what `build` makes to `to`, the target unless given, and shows that session's chat,
+   * unless `stay` keeps the page in front, as while the user picks on in a browser tab. */
+  send: (build: Build, options?: { to?: Candidate; stay?: boolean }) => boolean
+  /** Makes `to` the session the source adds to next, adding nothing. */
+  choose: (to: Candidate) => void
+  /** Starts a session in `place`, and adds what `build` makes to it when given. */
+  newSession: (place: SessionPlace, build?: Build) => Promise<void>
+}
+
+/** The sessions `source` can add to, ranked by what the page knows and by `linked`, the sessions
+ * the source names itself. */
+export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED): SendTo {
+  const store = useContext(StoreContext)!
+  const phone = usePhoneLayout()
+  const { sessionId: routed, setPanel } = usePanel()
+  const [now] = useState(Date.now)
+  const visits = useMemo(() => readVisits(localStorage), [])
+  useActiveOutside(NOT_LISTED)
+  const candidates = useApp(useKept((state) => targetCandidates(state, source, { routed, visits, linked, now })))
+  const place = useApp(useKept((state) => sourcePlace(state, source)))
+  const open = useApp((state) => state.open)
+  const focusTab = useApp((state) => state.focusCenterTab)
+  const startSession = useApp((state) => state.newSession)
+  const rememberTarget = useApp((state) => state.rememberTarget)
+  const rememberProject = useApp((state) => state.rememberProject)
+  const target = candidates[0] ?? null
+  const show = (to: Candidate) => {
+    open({ id: to.id, title: to.title, cwd: to.cwd, node: to.node, ...(to.instance === undefined ? {} : { instance: to.instance }) }, "tab")
+    focusTab(chatTabId(to.id))
+    if (phone) setPanel("chat")
+  }
+  const send: SendTo["send"] = (build, { to = target ?? undefined, stay = false } = {}) => {
+    if (to === undefined) return false
+    const sent = sendTo(store.getState(), source, to, build)
+    if (!sent.sent) {
+      if (sent.refused !== null) toast.error(sent.refused)
+      return false
+    }
+    if (!stay) show(to)
+    toast.success(addedText(sent.label, sent.title), stay ? { action: { label: OPEN_CHAT, onClick: (event) => { event.currentTarget.blur(); show(to) } } } : undefined)
+    return true
+  }
+  return {
+    source,
+    target,
+    candidates,
+    place,
+    send,
+    choose: (to) => rememberTarget(source, to.id),
+    newSession: async (at, build) => {
+      const id = await startSession(at.root, undefined, at.node, at.instance)
+      if (id === null) return
+      if (place === null) rememberProject({ node: at.node, root: at.root, ...(at.instance === undefined ? {} : { instance: at.instance }) })
+      const started: Candidate = { id, title: NEW_SESSION, node: at.node, ...(at.instance === undefined ? {} : { instance: at.instance }), cwd: at.root, group: "suggested", reasons: [] }
+      if (build) send(build, { to: started })
+      else rememberTarget(source, id)
+    },
+  }
+}
+
+type Answer = { node: NodeId; archived: boolean; matches: SessionMatch[]; indexing: boolean }
+
+/** What the server of each linked machine finds for `query` beyond `shown`, older and archived
+ * sessions alike, asked once the typing pauses and again while an index catches up. */
+export function useFoundSessions(query: string, shown: readonly Candidate[]): { found: Candidate[]; searching: boolean; indexing: boolean } {
+  const nodes = useApp(useShallow((state) => [SELF_NODE, ...linkedMachines(state).map((machine) => machine.id)]))
+  const [answers, setAnswers] = useState<Answer[]>([])
+  const [searching, setSearching] = useState(false)
+  const words = query.trim()
+  useEffect(() => {
+    setAnswers([])
+    setSearching(words !== "")
+    if (words === "") return
+    let disposed = false
+    const ask = async (node: NodeId, archived: boolean) => {
+      const api = sessionsApi(fetch, localStorage, node)
+      for (let indexing = true; indexing && !disposed; ) {
+        const answer = await api.search(words, null, archived)
+        if (disposed) return
+        indexing = answer.indexing
+        setAnswers((previous) => [...previous.filter((other) => other.node !== node || other.archived !== archived), { node, archived, ...answer }])
+      }
+    }
+    const timer = setTimeout(() => {
+      const asked = nodes.flatMap((node) => [false, true].map((archived) => ask(node, archived).catch((error: unknown) => console.debug("Caudra did not search a machine's sessions", error))))
+      void Promise.all(asked).then(() => {
+        if (!disposed) setSearching(false)
+      })
+    }, SEARCH_DELAY_MS)
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+    }
+  }, [words, nodes])
+  if (words === "") return { found: NOTHING_FOUND, searching: false, indexing: false }
+  const seen = new Set(shown.map((candidate) => candidate.id))
+  const found = [false, true].flatMap((archived) =>
+    answers.filter((answer) => answer.archived === archived).flatMap((answer) => {
+      const added = foundCandidates(answer.matches, archived, seen)
+      for (const candidate of added) seen.add(candidate.id)
+      return added
+    })
+  )
+  return { found, searching, indexing: answers.some((answer) => answer.indexing) }
+}
