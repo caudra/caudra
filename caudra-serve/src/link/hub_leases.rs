@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::ModelClass as EndpointClass;
-use caudra_config::providers::{PROVIDERS_FILE, Protocol, ProvidersFile};
+use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, Protocol, ProvidersFile};
 use caudra_link::LinkError;
 use caudra_link::control::{
     Control, HubCredential, HubCredentialKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
@@ -1305,6 +1305,9 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 allow_http,
                 images: endpoint.images,
             };
+            if def.signs_in() {
+                return Err(REFUSED_DEFINITION);
+            }
             let mut resolved = def
                 .resolve(&endpoint.name)
                 .map_err(|_| REFUSED_DEFINITION)?;

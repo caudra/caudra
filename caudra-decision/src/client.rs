@@ -37,6 +37,7 @@ pub struct HttpDecisionClient {
     client: HttpClient,
     endpoint: Uri,
     credential: Option<(HeaderName, HeaderValue)>,
+    headers: HeaderMap,
     protocol: Protocol,
     images: bool,
 }
@@ -126,6 +127,7 @@ impl HttpDecisionClient {
             client,
             endpoint,
             credential,
+            headers: HeaderMap::new(),
             images: protocol.takes_images(),
             protocol,
         })
@@ -135,6 +137,14 @@ impl HttpDecisionClient {
     #[must_use]
     pub fn with_images(mut self, images: bool) -> Self {
         self.images = images && self.protocol.takes_images();
+        self
+    }
+
+    /// Sends `headers` with every request, as a gateway such as Copilot
+    /// expects them beside its credential.
+    #[must_use]
+    pub fn with_headers(mut self, headers: HeaderMap) -> Self {
+        self.headers = headers;
         self
     }
 
@@ -163,6 +173,9 @@ impl HttpDecisionClient {
                 .timeout(deadlines.linger.saturating_duration_since(Instant::now()))
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::ACCEPT, "application/json");
+            for (name, value) in &self.headers {
+                builder = builder.header(name, value);
+            }
             if let Some((name, value)) = &self.credential {
                 builder = builder.header(name, value);
             }
@@ -432,6 +445,8 @@ mod tests {
     const UNREADABLE_BODY: &str = "not json";
     const IGNORED_BODY: &str = "ignored";
     const REDACTED: &str = "[redacted]";
+    const EDITOR: HeaderName = HeaderName::from_static("editor-version");
+    const EDITOR_VALUE: &str = "Caudra/test";
 
     struct Server {
         endpoint: String,
@@ -688,6 +703,29 @@ mod tests {
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0], requests[1]);
+    }
+
+    #[test]
+    fn extra_headers_go_with_every_attempt() {
+        let server = server(vec![
+            http_response(STATUS_UNAVAILABLE, IGNORED_BODY, RETRY_NOW),
+            http_response(STATUS_OK, &openai_fixture::response().to_string(), ""),
+        ]);
+        let headers = HeaderMap::from_iter([(EDITOR, HeaderValue::from_static(EDITOR_VALUE))]);
+        let result = future::block_on(
+            client_for(&server.endpoint, true)
+                .with_headers(headers)
+                .decide(&openai_fixture::request(), Instant::now() + TEST_TIMEOUT),
+        );
+        server.task.join().unwrap();
+        assert_eq!(result.unwrap(), openai_fixture::normalized());
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let sent = format!("{EDITOR}: {EDITOR_VALUE}");
+        assert!(
+            requests.iter().all(|request| request.contains(&sent)),
+            "{requests:?}"
+        );
     }
 
     #[test_case(400, 1; "bad_request")]

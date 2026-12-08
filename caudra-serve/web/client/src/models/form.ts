@@ -73,9 +73,14 @@ export interface EndpointFields {
 /** What the form edits: a new endpoint from `preset`, or none for a custom one, or the saved `endpoint`. */
 export type FormTarget = { kind: "new"; preset: Preset | null } | { kind: "edit"; endpoint: Endpoint }
 
-const PROTOCOL_LABELS: Record<string, string> = { typesafe: "TypeSafe", openai: "OpenAI", google: "Google" }
+const PROTOCOL_LABELS: Record<string, string> = { typesafe: "TypeSafe", openai: "OpenAI", google: "Google", copilot: "GitHub Copilot" }
+/** The protocol that sends the node's Copilot sign-in and never takes a key. */
+const SIGNS_IN_PROTOCOL = "copilot"
 
 export const protocolLabel = (protocol: string) => PROTOCOL_LABELS[protocol] ?? protocol
+
+/** Whether an endpoint of `protocol` takes a key, rather than the node's Copilot sign-in. */
+export const takesKey = (protocol: string) => protocol !== SIGNS_IN_PROTOCOL
 
 /** The host an address sends to, or the address itself when it does not parse. */
 export function hostOf(url: string): string {
@@ -192,7 +197,7 @@ export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelC
     model: fields.model.trim(),
     ...(asksDimensions(kind, target, presets) && width !== "" && { dimensions: Number(width) }),
     ...(needsConsent(fields.baseUrl) && { allow_http: fields.allowHttp }),
-    ...(fields.keyless ? { keyless: true } : fields.key.trim() !== "" && { api_key: fields.key.trim() }),
+    ...(takesKey(fields.protocol) && (fields.keyless ? { keyless: true } : fields.key.trim() !== "" && { api_key: fields.key.trim() })),
     ...(target.kind === "new" && preset !== null && { preset: preset.name }),
   }
 }
@@ -205,7 +210,7 @@ export function movesKeyedEndpoint(fields: EndpointFields, target: FormTarget): 
 
 /** Why `fields` need a key, or to say they take none, before a test or a save, or null when they do not. */
 export function keyNeededForTest(fields: EndpointFields, target: FormTarget): string | null {
-  return movesKeyedEndpoint(fields, target) && fields.key.trim() === "" && !fields.keyless ? KEY_FOR_NEW_ADDRESS : null
+  return takesKey(fields.protocol) && movesKeyedEndpoint(fields, target) && fields.key.trim() === "" && !fields.keyless ? KEY_FOR_NEW_ADDRESS : null
 }
 
 const kindOf = (error: unknown) => (error instanceof Refused ? (error.details as { kind?: unknown } | undefined)?.kind : undefined)

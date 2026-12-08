@@ -25,6 +25,7 @@ import {
   problemsOf,
   protocolLabel,
   STALE_FORM,
+  takesKey,
   type EndpointFields,
   type FormTarget,
   type TestState,
@@ -57,6 +58,8 @@ export const KEY_HINTS = {
   stored: "Leave empty to keep the saved key.",
   env: "Leave empty to use the key from the node's environment.",
 } as const
+export const SIGN_IN_LABEL = "Sign-in"
+export const SIGN_IN_HINT = "Sends the node's Copilot sign-in, not a key. Sign in on the node with caudra auth login copilot, or copilot-enterprise."
 export const KEYLESS_LABEL = "This address takes no key"
 export const KEYLESS_DETAIL = "Saving deletes the saved key."
 export const PLAIN_HTTP_LABEL = "Allow plain HTTP"
@@ -247,6 +250,7 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
             <Input id={`${id}-dimensions`} inputMode="numeric" autoComplete="off" value={fields.dimensions} onChange={(event) => set({ dimensions: event.target.value })} aria-describedby={`${id}-dimensions-hint`} {...invalid(problems.dimensions)} className={FIELD_CLASS} data-testid="model-dimensions" />
           </Field>
         )}
+        {takesKey(fields.protocol) ? (
         <Field
           id={`${id}-key`}
           label={KEY_LABEL}
@@ -260,7 +264,13 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
         >
           <Input id={`${id}-key`} type="password" autoComplete="off" spellCheck={false} value={fields.key} disabled={fields.keyless} onChange={(event) => set({ key: event.target.value })} aria-describedby={`${id}-key-hint`} className={FIELD_CLASS} data-testid="model-key" />
         </Field>
-        {movesKeyedEndpoint(fields, target) && (
+        ) : (
+          <div className="flex flex-col gap-1 text-sm" data-testid="model-sign-in">
+            <span className="font-medium">{SIGN_IN_LABEL}</span>
+            <span className="text-xs text-muted-foreground">{SIGN_IN_HINT}</span>
+          </div>
+        )}
+        {takesKey(fields.protocol) && movesKeyedEndpoint(fields, target) && (
           <div className="flex items-start gap-2 text-sm" data-testid="model-keyless">
             <Checkbox id={`${id}-keyless`} checked={fields.keyless} onCheckedChange={(keyless) => set({ keyless: keyless === true, key: "" })} aria-describedby={`${id}-keyless-detail`} className="mt-0.5 pointer-coarse:mt-0" data-testid="model-keyless-check" />
             <div className="flex flex-col gap-0.5">

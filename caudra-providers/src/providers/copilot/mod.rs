@@ -23,6 +23,7 @@ use crate::{
 };
 
 pub mod auth;
+pub mod decisions;
 
 use auth::CopilotIdentity;
 
@@ -57,8 +58,12 @@ inventory::submit!(caudra_config::providers::BuiltInProvider {
     needs_url: false,
 });
 const GRAPHQL_QUERY: &str = "query { viewer { copilotEndpoints { api } } }";
+const API_VERSION: &str = "x-github-api-version";
 const API_VERSION_HEADER: &str = "2025-10-01";
+const EDITOR_VERSION: &str = "editor-version";
 const EDITOR_VERSION_HEADER: &str = concat!("Caudra/", env!("CARGO_PKG_VERSION"));
+const INITIATOR: &str = "x-initiator";
+const AGENT_INITIATOR: &str = "agent";
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 const RESPONSES_PATH: &str = "/responses";
 const MESSAGES_PATH: &str = "/v1/messages";
@@ -611,13 +616,13 @@ fn copilot_request(
     let builder = builder
         .header("authorization", format!("Bearer {}", auth.token))
         .header("content-type", "application/json")
-        .header("editor-version", EDITOR_VERSION_HEADER)
-        .header("x-github-api-version", API_VERSION_HEADER)
+        .header(EDITOR_VERSION, EDITOR_VERSION_HEADER)
+        .header(API_VERSION, API_VERSION_HEADER)
         .header("user-agent", super::user_agent());
 
     if let Some(interaction_type) = interaction_type {
         builder
-            .header("x-initiator", "agent")
+            .header(INITIATOR, AGENT_INITIATOR)
             .header("x-interaction-type", interaction_type)
             .header("openai-intent", interaction_type)
     } else {
@@ -629,12 +634,12 @@ fn copilot_headers(auth: &CopilotAuth, interaction_type: Option<&str>) -> Vec<(S
     let mut headers = vec![
         ("authorization".into(), format!("Bearer {}", auth.token)),
         ("content-type".into(), "application/json".into()),
-        ("editor-version".into(), EDITOR_VERSION_HEADER.into()),
-        ("x-github-api-version".into(), API_VERSION_HEADER.into()),
+        (EDITOR_VERSION.into(), EDITOR_VERSION_HEADER.into()),
+        (API_VERSION.into(), API_VERSION_HEADER.into()),
     ];
     if let Some(interaction_type) = interaction_type {
         headers.extend([
-            ("x-initiator".into(), "agent".into()),
+            (INITIATOR.into(), AGENT_INITIATOR.into()),
             ("x-interaction-type".into(), interaction_type.into()),
             ("openai-intent".into(), interaction_type.into()),
         ]);

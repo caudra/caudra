@@ -8,10 +8,12 @@ use std::fmt::Write;
 use std::fs::File;
 
 use caudra_config::atomic_file::Locking;
-use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
+use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionProtocol};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
+use caudra_providers::copilot_decisions::decision_sign_in;
+use caudra_providers::credentials::CredentialSource;
 use caudra_providers::credentials::hub::{
     Lent, LentEndpoints, lent_endpoints, lent_key, rescreen_lent,
 };
@@ -31,6 +33,7 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 
 const SEPARATOR: &[u8] = &[0];
+const SIGNS_IN_MESSAGE: &str = "a GitHub Copilot endpoint takes no key: it sends your Copilot sign-in (caudra auth login copilot)";
 
 #[derive(Debug, Error)]
 pub enum EndpointsError {
@@ -150,6 +153,11 @@ impl EndpointClass for DecisionEndpoints {
         endpoint: &Self::Endpoint,
         stored: Option<String>,
     ) -> Result<Option<ApiKey>, String> {
+        if endpoint.protocol == DecisionProtocol::Copilot {
+            return copilot_sign_in(endpoint)
+                .map(Some)
+                .map_err(|error| error.to_string());
+        }
         endpoint.api_key(stored).map_err(|error| error.to_string())
     }
 
@@ -172,6 +180,21 @@ impl EndpointClass for DecisionEndpoints {
     fn name_of(endpoint: &Self::Endpoint) -> &str {
         &endpoint.name
     }
+}
+
+/// The Copilot sign-in a Copilot decision endpoint sends in place of a key,
+/// read now, so a later login reaches the next engine built.
+pub fn copilot_sign_in(endpoint: &DecisionEndpoint) -> Result<ApiKey, EndpointsError> {
+    let sign_in = decision_sign_in(&endpoint.base_url)
+        .map_err(|error| EndpointsError::Invalid(error.to_string()))?;
+    Ok(ApiKey {
+        value: sign_in.token,
+        source: match sign_in.source {
+            CredentialSource::Env(_) => KeySource::Environment,
+            CredentialSource::Hub { .. } => KeySource::Hub,
+            _ => KeySource::Stored,
+        },
+    })
 }
 
 impl EndpointClass for EmbeddingEndpoints {
@@ -523,8 +546,8 @@ pub fn draft_probe<C: EndpointClass>(
     let endpoint = usable::<C>(&drafted, name)?;
     let key = match action {
         KeyAction::Store(key) => Some(key.to_owned()),
-        KeyAction::Delete => None,
-        KeyAction::Keep => C::api_key(&endpoint, stored)
+        KeyAction::Delete if !draft.signs_in() => None,
+        KeyAction::Delete | KeyAction::Keep => C::api_key(&endpoint, stored)
             .map_err(EndpointsError::Invalid)?
             .map(|key| key.value),
     };
@@ -699,6 +722,10 @@ fn bind<'a, C: EndpointClass>(
         })
         .map(str::to_owned);
     let action = match key {
+        KeyInput::Given(_) if def.signs_in() => {
+            return Err(EndpointsError::Invalid(SIGNS_IN_MESSAGE.into()));
+        }
+        _ if def.signs_in() => KeyAction::Delete,
         KeyInput::Given(key) => KeyAction::Store(key),
         KeyInput::Keyless => KeyAction::Delete,
         KeyInput::Keep if moved && bound => return Err(EndpointsError::KeyRequired),
@@ -855,7 +882,7 @@ fn credential<C: EndpointClass>(source: StorageError) -> EndpointsError {
 mod tests {
     use std::{env, fs};
 
-    use caudra_config::decisions::DECISION_PRESETS;
+    use caudra_config::decisions::{COPILOT_PRESET, DECISION_PRESETS, DecisionPreset};
     use caudra_config::embeddings::{
         EMBEDDING_PRESETS, EMBEDDINGS_TABLE, EmbeddingPreset, EmbeddingProtocol,
     };
@@ -963,6 +990,41 @@ mod tests {
         assert_eq!(
             ACTIVE_DECISION_ENDPOINT.read(&dir).as_deref(),
             Some(DECISION_PRESETS[1].name)
+        );
+    }
+
+    #[test]
+    fn a_copilot_endpoint_saves_without_a_key_and_refuses_one() {
+        let (_tmp, dir) = state_dir();
+        let mut file = ProvidersFile::default();
+        let mut persist = |_: &mut ProvidersFile| Ok(());
+        let def = DecisionPreset::find(COPILOT_PRESET).unwrap().def();
+        let error = save_in::<DecisionEndpoints>(
+            &mut file,
+            &mut persist,
+            &dir,
+            COPILOT_PRESET,
+            def.clone(),
+            KeyInput::Given(NEW_KEY),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, EndpointsError::Invalid(message) if message == SIGNS_IN_MESSAGE),
+            "{error}"
+        );
+        let saved = save_in::<DecisionEndpoints>(
+            &mut file,
+            &mut persist,
+            &dir,
+            COPILOT_PRESET,
+            def,
+            KeyInput::Keep,
+        )
+        .unwrap();
+        assert!(saved.added && saved.active);
+        assert_eq!(
+            DecisionEndpoints::load_key(&dir, COPILOT_PRESET).unwrap(),
+            None
         );
     }
 

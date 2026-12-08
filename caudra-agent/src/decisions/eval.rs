@@ -798,7 +798,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
         serde_json::from_value(Value::String(value)).expect(PROTOCOL_INVALID)
     });
     let endpoint = DecisionEndpointDef {
-        api_key_env: Some(protocol.default_api_key_env().into()),
+        api_key_env: protocol.default_api_key_env().map(Into::into),
         model: env::var(MODEL_ENV).ok(),
         allow_http: Some(true),
         base_url: url.into(),

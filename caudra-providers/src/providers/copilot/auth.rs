@@ -262,7 +262,7 @@ pub(crate) fn credentials_with_env(
     credentials_from(identity, credential, |name| env::var(name).ok())
 }
 
-fn credentials_from(
+pub(super) fn credentials_from(
     identity: CopilotIdentity,
     credential: &ResolvedCredential,
     read_env: impl Fn(&str) -> Option<String>,
@@ -335,7 +335,7 @@ fn saved_host(
     }
 }
 
-fn not_authenticated(identity: CopilotIdentity) -> String {
+pub(super) fn not_authenticated(identity: CopilotIdentity) -> String {
     match identity {
         CopilotIdentity::Public => format!(
             "not authenticated, run `caudra auth login {PUBLIC_SLUG}` or set {PUBLIC_TOKEN_ENV}"
