@@ -2,7 +2,7 @@ import { expect, type Page } from "@playwright/test"
 import { createServer } from "node:http"
 import { join } from "node:path"
 
-import { chooseTab, openNewTab } from "./tabs"
+import { openNewTab } from "./tabs"
 
 export const INFO = "w8a info line"
 export const WARNING = "w8a warning line"
@@ -131,11 +131,5 @@ export async function openBrowserTab(page: Page, url: string) {
   await expect(address).toBeEnabled()
   await address.fill(url)
   await address.press("Enter")
-  await expect(page.getByRole("tab", { name: /Grab fixture/, selected: true })).toBeVisible()
-}
-
-/** Shows the browser tab again once adding from it showed the session's chat. */
-export async function showBrowserTab(page: Page) {
-  await chooseTab(page, (scope) => scope.getByRole("tab", { name: /Grab fixture/ }))
   await expect(page.getByRole("tab", { name: /Grab fixture/, selected: true })).toBeVisible()
 }

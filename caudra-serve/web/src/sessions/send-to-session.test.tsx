@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { act } from "react"
+import { act, type MouseEvent as ReactMouseEvent } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { worktreeFileMention } from "@/composer/draft"
@@ -13,7 +13,7 @@ import { createAppStore, StoreContext, type AppState, type AppStore } from "@/st
 import { appRouter } from "#web/router"
 import { toastsFromNow } from "#web/test/toasts"
 import { CHOOSE_SESSION, NEW_SESSION_PROJECT, SEARCH_SESSIONS, SEARCHING, SendToSession } from "./send-to-session"
-import { addedText, SEARCH_DELAY_MS, useSendTo } from "./use-send-to"
+import { addedText, OPEN_CHAT, SEARCH_DELAY_MS, useSendTo, type SendToOptions } from "./use-send-to"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -49,11 +49,14 @@ const fileBuild: Build = (target) => {
   return mention === null ? { refused: OUTSIDE } : { attachments: [mention] }
 }
 
-function Harness({ source, build }: { source: Source; build: Build }) {
-  return <SendToSession sendTo={useSendTo(source)} build={build} />
+const SHOWS: SendToOptions = {}
+const STAYS: SendToOptions = { stay: true }
+
+function Harness({ source, build, options }: { source: Source; build: Build; options: SendToOptions }) {
+  return <SendToSession sendTo={useSendTo(source, undefined, options)} build={build} />
 }
 
-async function mount(source: Source, build: Build, setup: Partial<AppState> = {}) {
+async function mount(source: Source, build: Build, setup: Partial<AppState> = {}, options = SHOWS) {
   const store: AppStore = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -77,7 +80,7 @@ async function mount(source: Source, build: Build, setup: Partial<AppState> = {}
     root.render(
       <RouterContextProvider router={router}>
         <StoreContext.Provider value={store}>
-          <Harness source={source} build={build} />
+          <Harness source={source} build={build} options={options} />
         </StoreContext.Provider>
       </RouterContextProvider>
     )
@@ -117,6 +120,23 @@ test("Add to its title adds to the open session in one click, shows its chat and
   expect(focusCenterTab).toHaveBeenCalledTimes(1)
   expect(toasts().map((entry) => "title" in entry && entry.title)).toEqual([addedText(PATH, OPEN.title)])
   expect(store.getState().sendTargets[sourceKey(FILE)]).toBe(OPEN.id)
+})
+
+test.each([
+  ["any other source shows the session's chat at once", SHOWS, 1, []],
+  ["a source that stays in front, as a browser tab does, offers Open chat on the toast", STAYS, 0, [OPEN_CHAT]],
+] as const)("%s", async (_, options, shownAtOnce, actions) => {
+  const { store, open } = await mount(FILE, fileBuild, {}, options)
+  const toasts = toastsFromNow()
+
+  await act(async () => button(`Add to ${OPEN.title}`).click())
+
+  expect(store.getState().drafts[OPEN.id]?.attachments).toHaveLength(1)
+  expect(open).toHaveBeenCalledTimes(shownAtOnce)
+  const action = toasts().flatMap((entry) => ("action" in entry && entry.action && typeof entry.action === "object" && "label" in entry.action ? [entry.action] : []))
+  expect(action.map((entry) => entry.label)).toEqual([...actions])
+  await act(async () => action[0]?.onClick({ currentTarget: document.createElement("button") } as unknown as ReactMouseEvent<HTMLButtonElement>))
+  expect(open).toHaveBeenCalledTimes(1)
 })
 
 test("the chevron opens the picker in its search field, by group, and the arrow keys and Enter pick", async () => {

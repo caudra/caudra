@@ -56,7 +56,7 @@ import { TakeOverBar } from "./take-over"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
 import type { Linked } from "@/sessions/send-to"
-import { type SendTo, useSendTo } from "#web/sessions/use-send-to"
+import { type SendTo, type SendToOptions, useSendTo } from "#web/sessions/use-send-to"
 import { ADD_TO_SESSION, addToLabel, useSessionPickerDialog } from "#web/sessions/send-to-session"
 import "./browser.css"
 
@@ -94,6 +94,8 @@ export const NO_PAGE = "Open a page first."
 export const NEW_INCOGNITO_TAB = "New incognito tab"
 const INCOGNITO_TITLE = "This tab shares no cookies or storage with other tabs, and forgets them when it closes"
 const BLANK_URL = "about:blank"
+/** What a tab adds leaves it in front: the toast's Open chat shows the session. */
+const STAY: SendToOptions = { stay: true }
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
 
@@ -154,10 +156,10 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     node,
     tab.kind === "browser" ? tab.page : null,
     tab.kind === "browser-new" && !!tab.incognito,
-    (payload, error, keep) => {
+    (payload, error) => {
       const sendTo = latestSendTo.current
       if (!sendTo?.target) return
-      const outcome = receiveGrab(payload, error, (context) => sendTo.send(() => ({ context }), { stay: keep }))
+      const outcome = receiveGrab(payload, error, (context) => sendTo.send(() => ({ context })))
       if (outcome && "error" in outcome) toast.error(outcome.error)
     },
     (message, shown) => {
@@ -168,7 +170,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     },
     (page) => bindTab(id, { kind: "browser", node, project, page })
   )
-  const sendTo = useSendTo({ kind: "browser", tab: id, node, project }, tabLinks(current))
+  const sendTo = useSendTo({ kind: "browser", tab: id, node, project }, tabLinks(current), STAY)
   useEffect(() => {
     latestSendTo.current = sendTo
   })

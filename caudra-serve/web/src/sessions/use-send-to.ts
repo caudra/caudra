@@ -47,9 +47,11 @@ function imageNotes(made: Payload): string | undefined {
 type SendOptions = { to?: Candidate; stay?: boolean }
 
 /** How a source adds beyond what it is: `except` leaves out a session, such as the one a quote
- * comes from. */
+ * comes from, and `stay` keeps the source in front after every add, as a browser tab does, with
+ * Open chat on the toast to show the session. */
 export interface SendToOptions {
   except?: string
+  stay?: boolean
 }
 
 /** Where a source adds, and how. */
@@ -63,7 +65,7 @@ export interface SendTo {
   /** Where a new session for it starts, or null when the user picks the project. */
   place: SessionPlace | null
   /** Adds what `build` makes to `to`, the target unless given, and shows that session's chat,
-   * unless `stay` keeps the page in front, as while the user picks on in a browser tab. */
+   * unless `stay`, which defaults to the source's own, keeps the page in front. */
   send: (build: Build, options?: SendOptions) => boolean
   /** {@link SendTo.send} for what takes a while to make. A failure to make it shows as a refusal,
    * and nothing made adds nothing. */
@@ -110,8 +112,9 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
     toast.success(addedText(sent.label, sent.title), { description, ...(stay && { action: { label: OPEN_CHAT, onClick: (event) => { event.currentTarget.blur(); show(to) } } }) })
     return true
   }
-  const send: SendTo["send"] = (build, { to = target ?? undefined, stay = false } = {}) => to !== undefined && deliver(to, build(to, store.getState()), stay)
-  const sendPrepared: SendTo["sendPrepared"] = async (prepare, { to = target ?? undefined, stay = false } = {}) => {
+  const stays = options.stay === true
+  const send: SendTo["send"] = (build, { to = target ?? undefined, stay = stays } = {}) => to !== undefined && deliver(to, build(to, store.getState()), stay)
+  const sendPrepared: SendTo["sendPrepared"] = async (prepare, { to = target ?? undefined, stay = stays } = {}) => {
     if (to === undefined) return false
     const made = await Promise.resolve()
       .then(() => prepare(to, store.getState()))

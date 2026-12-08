@@ -92,7 +92,7 @@ export function useBrowserPage(
   page: string | null,
   incognito: boolean,
   /** `keep` says the user picks on, as a Shift-click does. */
-  onGrab: (payload: unknown, error: string | null, keep: boolean) => void,
+  onGrab: (payload: unknown, error: string | null) => void,
   onScreenshot: (message: ScreenshotMessage, shown: Tab | null) => void,
   onCreated: (page: string) => void
 ) {
@@ -279,7 +279,7 @@ export function useBrowserPage(
               else setGrabbing(false)
             }
             keepGrabbing.current = false
-            grabbed(message.payload, message.error, kept)
+            grabbed(message.payload, message.error)
             break
           }
           case "screenshot":

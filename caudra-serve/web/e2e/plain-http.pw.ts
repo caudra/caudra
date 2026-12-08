@@ -4,7 +4,7 @@ import { access, mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { SAVE_BUTTON, addScreenshot, canvasClick, grabFixture, openBrowserTab, shot, showBrowserTab, showScreencast } from "./grab-page"
+import { SAVE_BUTTON, addScreenshot, canvasClick, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../client/src/chat/cite-words"
 import { startSession } from "./actions"
@@ -46,12 +46,12 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await page.getByRole("button", { name: "Grab", exact: true }).click()
     await canvasClick(page, SAVE_BUTTON, false)
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to / })).toBeVisible()
-    await showBrowserTab(page)
     await page.getByRole("button", { name: "Screenshot", exact: true }).click()
     await page.getByRole("menuitem", { name: "Visible page" }).click()
     await addScreenshot(page)
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()
+    await added.getByRole("button", { name: "Open chat" }).click()
 
     await expect(chips.filter({ hasText: /save/ })).toHaveCount(1)
     await expect(chips.filter({ hasText: "Screenshot elements" })).toHaveCount(1)

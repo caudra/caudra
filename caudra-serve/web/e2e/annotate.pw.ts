@@ -76,6 +76,7 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
     await editor.getByRole("button", { name: "Add", exact: true }).click()
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()
+    await added.getByRole("button", { name: "Open chat" }).click()
     await expect.poll(() => sessionOf(page.url())).toBe(session)
     await expect(page.getByTestId("attachment-chip").filter({ hasText: "with marks" })).toHaveCount(1)
 
