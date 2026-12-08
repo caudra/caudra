@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_apps::testing::{TEST_NOW_MS, UNKNOWN_OUTCOME};
+use caudra_apps::testing::{TEST_NOW_MS, UNASKED_DECISIONS, UNKNOWN_OUTCOME, UNSCRIPTED_DECISION};
 use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, Caller, ConnectionAnswer, ConnectionCall, ConnectionReply,
@@ -940,6 +940,61 @@ fn a_fixture_test_with_an_unknown_outcome_fails() {
         failures
             .iter()
             .any(|failure| failure.starts_with(UNKNOWN_OUTCOME)),
+        "{failures:?}"
+    );
+}
+
+const JUDGE_SOURCE: &str = r#"export const meta = {
+  name: "judge",
+  description: "Ranks reports.",
+  tools: { rank: { description: "Ranks reports.", input: { type: "object" }, read_only: true } },
+  uses: { decisions: true },
+};
+
+export async function rank(_input: {}, ctx: AppContext) {
+  const verdict = await ctx.decisions.decide({ body: "crash" }, [{ type: "predicate", name: "bug", instructions: "A bug?" }]);
+  const ranked = await ctx.decisions.rerank("crashes", ["a", "b"], { top_k: 1 });
+  const bug = verdict.by_name.bug;
+  return { bug: bug.type === "predicate" ? bug.probability : null, best: ranked[0].index };
+}
+"#;
+
+fn judge_failures(test: Value) -> Vec<String> {
+    let bundle = Bundle::new(vec![
+        (APP_SOURCE.to_owned(), JUDGE_SOURCE.as_bytes().to_vec()),
+        ("tests/case.json".to_owned(), test.to_string().into_bytes()),
+    ])
+    .unwrap();
+    run_tests(&bundle).unwrap().remove(0).failures
+}
+
+#[test]
+fn a_fixture_test_scripts_the_engine_answers() {
+    let failures = judge_failures(json!({
+        "tool": "rank",
+        "decisions": [
+            { "answer": { "answers": [], "by_name": { "bug": { "type": "predicate", "name": "bug", "probability": 0.9 } }, "model": "m" } },
+            { "answer": [{ "index": 1, "score": 0.8 }] },
+        ],
+        "expect": {
+            "result": { "bug": 0.9, "best": 1 },
+            "effects": [
+                { "kind": "decision", "call": "decide", "items": 1 },
+                { "kind": "decision", "call": "rerank", "items": 2 },
+            ],
+        },
+    }));
+
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test_case(json!([{ "answer": {} }]), UNSCRIPTED_DECISION ; "a_call_past_the_script")]
+#[test_case(json!([{ "error": "unavailable" }, { "answer": [] }, { "answer": [] }]), UNASKED_DECISIONS ; "an_answer_never_asked_for")]
+fn a_fixture_test_fails_on_decisions_it_does_not_script(decisions: Value, wanted: &str) {
+    let failures = judge_failures(json!({ "tool": "rank", "decisions": decisions }));
+
+    assert!(
+        failures.iter().any(|failure| failure.starts_with(wanted)),
         "{failures:?}"
     );
 }

@@ -29,8 +29,9 @@ use crate::args::type_declaration;
 use crate::duration;
 use crate::event::Event;
 use crate::host::{
-    ActionKind, ActionReply, ActionRequest, CallSite, DeliveryMode, Failure, FailureKind,
-    GitCompare, GoalRequest, HookHost, HostError, Interruption, MAX_EXPIRES, MessageRequest,
+    ActionKind, ActionReply, ActionRequest, CallSite, DecisionKind, DeliveryMode, Failure,
+    FailureKind, GitCompare, GoalRequest, HookHost, HostError, Interruption, MAX_EXPIRES,
+    MessageRequest,
 };
 use crate::limits::LimitRefusal;
 use crate::meta::{HookMeta, MetaError, TriggerKind, parse_script};
@@ -61,6 +62,8 @@ const MILLIS_PER_SECOND: i64 = 1_000;
 const ISO_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%:z";
 const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const MAX_GIT_QUERIES: u32 = 4;
+/// `decide` and `rerank` calls together.
+pub const MAX_DECISION_QUERIES: u32 = 8;
 const HOOK_ERROR: &str = "HookError";
 const SUFFIX: &str = "\n})().then(() => state);";
 
@@ -71,9 +74,11 @@ const FN_NOTIFY: &str = "notify";
 const FN_DONE: &str = "done";
 const FN_NOW: &str = "now";
 const FN_GIT_COMPARE: &str = "git_compare";
+const FN_DECIDE: &str = "decide";
+const FN_RERANK: &str = "rerank";
 const FN_LOG: &str = "log";
 /// Every host function a script can call.
-pub const HOST_FUNCTIONS: [&str; 8] = [
+pub const HOST_FUNCTIONS: [&str; 10] = [
     FN_MESSAGE,
     FN_SET_GOAL,
     FN_SKIP,
@@ -81,6 +86,8 @@ pub const HOST_FUNCTIONS: [&str; 8] = [
     FN_DONE,
     FN_NOW,
     FN_GIT_COMPARE,
+    FN_DECIDE,
+    FN_RERANK,
     FN_LOG,
 ];
 
@@ -98,8 +105,18 @@ const OPT_DELIVERY: &str = "delivery";
 const OPT_EXPIRES: &str = "expires";
 const OPT_CONTINUATION_LIMIT: &str = "continuation_limit";
 const OPT_REPLACE: &str = "replace";
+const OPT_MODEL: &str = "model";
+const OPT_TIMEOUT: &str = "timeout_ms";
+const OPT_THRESHOLD: &str = "threshold";
+const OPT_TOP_K: &str = "top_k";
 const MESSAGE_OPTIONS: [&str; 3] = [OPT_ATTACH, OPT_DELIVERY, OPT_EXPIRES];
 const GOAL_OPTIONS: [&str; 3] = [OPT_CONTINUATION_LIMIT, OPT_REPLACE, OPT_EXPIRES];
+const DECIDE_OPTIONS: [&str; 2] = [OPT_MODEL, OPT_TIMEOUT];
+const RERANK_OPTIONS: [&str; 4] = [OPT_MODEL, OPT_TIMEOUT, OPT_THRESHOLD, OPT_TOP_K];
+const ARG_INPUT: &str = "input";
+const ARG_QUESTIONS: &str = "questions";
+const ARG_QUERY: &str = "query";
+const ARG_CANDIDATES: &str = "candidates";
 
 pub const UNTRUSTED_INSTRUCTIONS: &str = "message() and set_goal() take trusted text only: text \
     built from an untrusted value cannot become this session's instructions; show it to the \
@@ -110,6 +127,11 @@ pub const ACTIONS_EXCEEDED: &str = "the firing exceeded its limit of actions";
 pub const LOGS_EXCEEDED: &str = "the firing exceeded its limit of log lines";
 pub const DELIVERIES_EXCEEDED: &str = "the firing exceeded its limit of message and set_goal calls";
 pub const GIT_QUERIES_EXCEEDED: &str = "the firing exceeded its limit of git_compare queries";
+pub const DECISION_QUERIES_EXCEEDED: &str =
+    "the firing exceeded its limit of decide and rerank queries";
+pub const UNTRUSTED_QUESTIONS: &str = "decide() questions and the options of decide() and \
+    rerank() take trusted text only: the answers repeat their names and labels; pass untrusted \
+    text as the input or the candidates instead";
 pub const STACK_EXCEEDED: &str = "the firing recursed too deeply";
 pub const NEVER_SETTLES: &str =
     "the firing awaits a promise nothing will settle, so it can never finish";
@@ -267,6 +289,7 @@ enum Halt {
 enum Pending {
     Action(CallSite, Box<ActionRequest>),
     GitCompare(String),
+    Decision(DecisionKind, Map<String, Value>),
 }
 
 /// Why a check refused: an invalid argument the script may catch, or an end of the firing.
@@ -292,6 +315,7 @@ struct Shared {
     logs: u32,
     deliveries: u32,
     git_queries: u32,
+    decision_queries: u32,
     halt: Option<Halt>,
     origin: Arc<Origin>,
     /// Where in the script the synchronous call being served was made.
@@ -345,7 +369,11 @@ impl FiringLimits {
             polls: self.polls,
             wall_time: self.wall_time,
             memory_bytes: self.memory_bytes,
-            host_calls: self.max_actions + self.max_logs + MAX_GIT_QUERIES + 1,
+            host_calls: self.max_actions
+                + self.max_logs
+                + MAX_GIT_QUERIES
+                + MAX_DECISION_QUERIES
+                + 1,
             ..Limits::default()
         }
     }
@@ -683,6 +711,7 @@ pub fn run_firing<S: JournalSink + 'static>(
         logs: 0,
         deliveries: 0,
         git_queries: 0,
+        decision_queries: 0,
         halt: None,
         origin: Arc::clone(&program.origin),
         site: None,
@@ -784,6 +813,12 @@ impl Driver<'_> {
                 Ok(comparison) => Ok(git_reply(comparison).to_string()),
                 Err(failure) => Err(failure_json(&failure).to_string()),
             }),
+            Some(Pending::Decision(kind, arguments)) => {
+                Ok(match self.host.decide(kind, arguments) {
+                    Ok(answer) => Ok(answer.to_string()),
+                    Err(failure) => Err(failure_json(&failure).to_string()),
+                })
+            }
             None => Err(internal(UNKNOWN_CALL.to_owned())),
         }
     }
@@ -1148,6 +1183,20 @@ impl Shared {
                 self.git_queries += 1;
                 Pending::GitCompare(self.text(arg(0), FN_GIT_COMPARE)?.text)
             }
+            FN_DECIDE | FN_RERANK => {
+                if self.decision_queries >= MAX_DECISION_QUERIES {
+                    return Err(Refusal::Stop(
+                        StopKind::FiringLimit,
+                        DECISION_QUERIES_EXCEEDED.to_owned(),
+                    ));
+                }
+                self.decision_queries += 1;
+                let kind = match function {
+                    FN_DECIDE => DecisionKind::Decide,
+                    _ => DecisionKind::Rerank,
+                };
+                Pending::Decision(kind, self.decision(kind, arg(0), arg(1), arg(2))?)
+            }
             _ => {
                 let request = self.request(function, arg(0), arg(1))?;
                 let kind = request.kind();
@@ -1234,6 +1283,45 @@ impl Shared {
     /// A value as the plain JSON an outgoing payload carries, tokens resolved.
     fn plain_json(&self, value: &Value) -> Checked<Value> {
         Ok(self.handles.resolve_value(value)?.0)
+    }
+
+    /// A value whose text the answer may repeat, which must be trusted.
+    fn trusted_json(&self, value: &Value) -> Checked<Value> {
+        let (value, untrusted) = self.handles.resolve_value(value)?;
+        if untrusted {
+            return Err(Refusal::Stop(
+                StopKind::Untrusted,
+                UNTRUSTED_QUESTIONS.to_owned(),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// The arguments of `decide(input, questions, options)` or `rerank(query, candidates,
+    /// options)` as one map, untrusted text unwrapped where the answer cannot repeat it: the
+    /// input, the query and the candidates. The host reads the rest.
+    fn decision(
+        &self,
+        kind: DecisionKind,
+        first: &Value,
+        second: &Value,
+        options: &Value,
+    ) -> Checked<Map<String, Value>> {
+        let (function, accepted) = match kind {
+            DecisionKind::Decide => (FN_DECIDE, &DECIDE_OPTIONS[..]),
+            DecisionKind::Rerank => (FN_RERANK, &RERANK_OPTIONS[..]),
+        };
+        let mut arguments = Options::read(function, options, accepted)?.0;
+        for value in arguments.values_mut() {
+            *value = self.trusted_json(value)?;
+        }
+        let (first_name, second_name, second) = match kind {
+            DecisionKind::Decide => (ARG_INPUT, ARG_QUESTIONS, self.trusted_json(second)?),
+            DecisionKind::Rerank => (ARG_QUERY, ARG_CANDIDATES, self.plain_json(second)?),
+        };
+        arguments.insert(first_name.to_owned(), self.plain_json(first)?);
+        arguments.insert(second_name.to_owned(), second);
+        Ok(arguments)
     }
 
     fn duration(&self, value: &Value, option: &str, max: Duration) -> Checked<Duration> {

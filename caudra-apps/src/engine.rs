@@ -22,6 +22,7 @@ use workcell_js_runtime::{
 };
 
 use crate::connections;
+use crate::decisions::{self, DecisionCause, DecisionKind, Origin};
 use crate::host::{
     AppHost, CommissionRequest, FailureKind, MessageRequest, Method, NotifyRequest, Redactor,
 };
@@ -64,6 +65,8 @@ const SYNC_CONNECTION: &str = "connection";
 const SYNC_COMMISSION: &str = "commission";
 const SYNC_MESSAGE: &str = "message";
 const SYNC_NOTIFY: &str = "notify";
+const SYNC_DECIDE: &str = "decide";
+const SYNC_RERANK: &str = "rerank";
 
 pub const POLLS_EXCEEDED: &str = "the call used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the call ran past its wall-time limit";
@@ -164,6 +167,16 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<FailureKind>,
     },
+    /// A question put to the decision engine. Never holds what was judged or the answer.
+    Decision {
+        call: DecisionKind,
+        /// Questions or candidates.
+        items: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<DecisionCause>,
+    },
 }
 
 /// What is known of whether a connection call took effect, when that is in doubt.
@@ -258,6 +271,7 @@ enum Outbound {
     Commission(CommissionRequest),
     Message(MessageRequest),
     Notify(NotifyRequest),
+    Decision(decisions::Pending),
 }
 
 /// What a `ctx` call came to: its reply, a failure the tool may catch, or the end of the call.
@@ -279,6 +293,7 @@ struct Shared {
     commissions: u32,
     messages: u32,
     notifications: u32,
+    decisions: u32,
     limits: AppLimits,
     calls: u32,
     logs: Vec<String>,
@@ -518,6 +533,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         commissions: 0,
         messages: 0,
         notifications: 0,
+        decisions: 0,
         limits: limits.clone(),
         calls: 0,
         logs: Vec::new(),
@@ -615,7 +631,9 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                     error,
                     outcome,
                 },
-                unredacted @ (Effect::Message { .. } | Effect::Notify { .. }) => unredacted,
+                unredacted @ (Effect::Message { .. }
+                | Effect::Notify { .. }
+                | Effect::Decision { .. }) => unredacted,
             })
             .collect(),
         logs: shared.logs.iter().map(|line| redactor.text(line)).collect(),
@@ -673,6 +691,14 @@ fn drive(
             Outbound::Commission(request) => sessions::perform(request, host, time_left, redactor),
             Outbound::Message(request) => sessions::deliver(request, host, time_left, redactor),
             Outbound::Notify(request) => notify::perform(request, host, redactor),
+            Outbound::Decision(pending) => {
+                let origin = Origin {
+                    app: program.meta.name.clone(),
+                    runner: tool.name.clone(),
+                    handler: lock(shared).handler,
+                };
+                decisions::perform(pending, host, origin, time_left, redactor)
+            }
         };
         effects.push(performed.effect);
         if let Some(halt) = performed.halt {
@@ -850,15 +876,14 @@ impl Shared {
                 Ok(Value::Null)
             }
             SYNC_MESSAGE => {
-                let request =
-                    sessions::check_message(
-                        take(0),
-                        &self.uses,
-                        &self.bindings,
-                        self.handler,
-                        self.messages,
-                    )
-                    .map_err(refused)?;
+                let request = sessions::check_message(
+                    take(0),
+                    &self.uses,
+                    &self.bindings,
+                    self.handler,
+                    self.messages,
+                )
+                .map_err(refused)?;
                 self.messages += 1;
                 self.pending.push_back(Outbound::Message(request));
                 Ok(Value::Null)
@@ -869,6 +894,17 @@ impl Shared {
                         .map_err(refused)?;
                 self.notifications += 1;
                 self.pending.push_back(Outbound::Notify(request));
+                Ok(Value::Null)
+            }
+            SYNC_DECIDE | SYNC_RERANK => {
+                let kind = match name {
+                    SYNC_DECIDE => DecisionKind::Decide,
+                    _ => DecisionKind::Rerank,
+                };
+                let pending = decisions::check(kind, take(0), self.uses.decisions, self.decisions)
+                    .map_err(refused)?;
+                self.decisions += 1;
+                self.pending.push_back(Outbound::Decision(pending));
                 Ok(Value::Null)
             }
             other => Err(Refusal::Stop(
@@ -1056,6 +1092,47 @@ mod tests {
 
     fn run(source: &str) -> Execution {
         execute_with(source, &[], AppLimits::default(), &EchoHost::default())
+    }
+
+    /// A read-only app whose tool `run` has `body`, declaring decisions when `declared`.
+    fn deciding(declared: bool, body: &str) -> String {
+        format!(
+            "export const meta = {{\n  name: \"judge\",\n  description: \"Judge\",\n  tools: {{ run: {{ description: \"Run\", input: {{ type: \"object\" }}, read_only: true }} }},\n  uses: {{ decisions: {declared} }},\n}};\nconst question = {{ type: \"predicate\", name: \"bug\", instructions: \"A bug?\" }};\nexport async function run(input: any, ctx: AppContext) {{\n{body}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn a_decision_without_an_engine_fails_catchably_and_keeps_no_input() {
+        let source = deciding(
+            true,
+            "try { await ctx.decisions.decide({ body: \"secret report\" }, [question]); } catch (error) { return error.kind; }",
+        );
+        let execution = run(&source);
+
+        assert_eq!(execution.end.unwrap(), json!("unavailable"));
+        assert_eq!(
+            execution.effects,
+            vec![Effect::Decision {
+                call: DecisionKind::Decide,
+                items: 1,
+                error: Some(FailureKind::Unavailable),
+                cause: None,
+            }]
+        );
+    }
+
+    #[test_case(false, "await ctx.decisions.rerank(\"crash\", [\"a\"]);", ErrorKind::Capability, decisions::UNDECLARED_DECISIONS ; "undeclared")]
+    #[test_case(true, "for (let call = 0; call < 17; call++) { try { await ctx.decisions.decide({}, [question]); } catch {} }", ErrorKind::Limit, decisions::TOO_MANY_DECISIONS ; "past_the_limit")]
+    fn a_decision_the_run_may_not_make_stops_it(
+        declared: bool,
+        body: &str,
+        kind: ErrorKind,
+        wanted: &str,
+    ) {
+        let error = error(run(&deciding(declared, body)));
+
+        assert_eq!(error.kind, kind);
+        assert!(error.message.starts_with(wanted), "{}", error.message);
     }
 
     fn error(execution: Execution) -> ToolError {

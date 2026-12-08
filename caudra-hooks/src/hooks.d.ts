@@ -303,6 +303,70 @@ interface GitComparison {
 /** Compares the current branch with a local branch, read-only. `null` outside a repository. */
 declare function git_compare(base: Text): Promise<GitComparison | null>;
 
+/** A label, or a label with what sets it apart. */
+type DecisionLabel = string | { label: string; description?: string };
+
+/**
+ * A question in the OpenAI Decisions shape, all trusted text: the answer repeats its name and
+ * labels, so untrusted text here stops the firing.
+ */
+type DecisionQuestion = {
+  name: string;
+  instructions: string | { question: string; focus?: string };
+} & (
+  | { type: "predicate" }
+  | { type: "choice"; choices: DecisionLabel[] }
+  /** 2 to 10 levels, low to high. */
+  | { type: "score"; levels: DecisionLabel[] }
+);
+
+type DecisionAnswer =
+  | { type: "predicate"; name: string; probability: number }
+  | {
+      type: "choice";
+      name: string;
+      choice: string;
+      confidence: number;
+      probabilities: { value: string; probability: number }[];
+    }
+  | {
+      type: "score";
+      name: string;
+      score: number;
+      confidence: number;
+      probabilities: { value: number; label: string; probability: number }[];
+    };
+
+interface DecisionOptions {
+  model?: string;
+  /** How long a local engine's queue may hold the call, 10 s by default. */
+  timeout_ms?: number;
+}
+
+/**
+ * Answers every question about `input` with the session's decision engine, in one request. The
+ * input may hold untrusted values, which go as their text; the answer holds none of it, so it is
+ * trusted. Read `by_name[name]`. At most 8 `decide` and `rerank` calls per firing, which cost no
+ * action; past that the firing stops. Without an engine it throws an `HookError` of kind
+ * `unavailable`.
+ */
+declare function decide(
+  input: unknown,
+  questions: DecisionQuestion[],
+  options?: DecisionOptions,
+): Promise<{ answers: DecisionAnswer[]; by_name: Record<string, DecisionAnswer>; model: string }>;
+
+/**
+ * Ranks up to 256 strings or small objects against `query`, the need rather than keywords:
+ * `[{ index, score }]`, best first, `score` the probability of relevance. The query and the
+ * candidates may hold untrusted values. Counts with `decide` against the same limit.
+ */
+declare function rerank(
+  query: Text,
+  candidates: unknown[],
+  options?: DecisionOptions & { threshold?: number; top_k?: number },
+): Promise<{ index: number; score: number }[]>;
+
 /** The firing's clock in the hook's time zone. */
 declare function now(): {
   unix: number;

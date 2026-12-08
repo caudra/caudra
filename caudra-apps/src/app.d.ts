@@ -244,6 +244,73 @@ interface CommissionFinishedEvent {
 
 type TriggerEvent = ScheduleEvent | WebhookEvent | CommissionFinishedEvent;
 
+/** A label, or a label with what sets it apart. */
+type DecisionLabel = string | { label: string; description?: string };
+
+/**
+ * A question in the OpenAI Decisions shape. `instructions` can be
+ * `{ question, focus }`, where `focus` says what counts and what does not.
+ */
+type DecisionQuestion = {
+  name: string;
+  instructions: string | { question: string; focus?: string };
+} & (
+  | { type: "predicate" }
+  | { type: "choice"; choices: DecisionLabel[] }
+  /** 2 to 10 levels, low to high. */
+  | { type: "score"; levels: DecisionLabel[] }
+);
+
+type DecisionAnswer =
+  | { type: "predicate"; name: string; probability: number }
+  | {
+      type: "choice";
+      name: string;
+      choice: string;
+      confidence: number;
+      probabilities: { value: string; probability: number }[];
+    }
+  | {
+      type: "score";
+      name: string;
+      score: number;
+      confidence: number;
+      probabilities: { value: number; label: string; probability: number }[];
+    };
+
+interface DecisionOptions {
+  model?: string;
+  /** How long a local engine's queue may hold the call, 10 s by default. */
+  timeout_ms?: number;
+}
+
+/**
+ * The user's decision engine, set up under `[decisions]` in the global config. Its answers are
+ * probabilities: act on about 0.85 or more. Needs `decisions: true` in `meta.uses`. At most 16
+ * calls per run; a failed call throws with `kind` `unavailable` when no engine is set up or it
+ * gave no answer. Read-only tools may call it.
+ */
+interface AppDecisions {
+  /**
+   * Answers every question about `input` in one request. Keep `input` an object under 1,500
+   * bytes of only the judged fields, and name them in the questions.
+   */
+  decide(
+    input: unknown,
+    questions: DecisionQuestion[],
+    options?: DecisionOptions,
+  ): Promise<{ answers: DecisionAnswer[]; by_name: Record<string, DecisionAnswer>; model: string }>;
+  /**
+   * `[{ index, score }]`, best first, for up to 256 strings or small objects. `score` is the
+   * probability of relevance. Write `query` as the need, not keywords.
+   */
+  rerank(
+    query: string,
+    candidates: unknown[],
+    options?: DecisionOptions & { threshold?: number; top_k?: number },
+  ): Promise<{ index: number; score: number }[]>;
+}
+
 /** The second argument of every tool and trigger handler. */
 interface AppContext {
   state: AppState;
@@ -260,6 +327,7 @@ interface AppContext {
    * characters. Needs `notify: true` in `meta.uses`.
    */
   notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
+  decisions: AppDecisions;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;

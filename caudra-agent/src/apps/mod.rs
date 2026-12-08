@@ -12,6 +12,7 @@
 //! until they go stale. Each hub has its own per-connection request budget, so a server and a
 //! session together may send up to twice a service's in-flight cap.
 
+pub mod decisions;
 pub mod host;
 pub mod skill;
 
@@ -29,6 +30,7 @@ use caudra_apps::{
     OutboundRequest, TriggerPolicy,
 };
 use caudra_config::AppsConfig;
+use caudra_config::decisions::DecisionsConfig;
 use caudra_config::shell_env::ShellEnvConfig;
 use caudra_integrations::connection::Http;
 use caudra_integrations::cutoff::Cutoff;
@@ -38,6 +40,7 @@ use caudra_storage::StateDir;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use thiserror::Error;
 
+pub use self::decisions::decisions_target;
 use self::host::SecretSources;
 
 /// A request on its way. Dropping it cancels the request.
@@ -62,6 +65,8 @@ struct Settings {
     config: AppsConfig,
     shell_env: ShellEnvConfig,
     transport: Option<Arc<dyn AppTransport>>,
+    /// The global `[decisions]`, which `ctx.decisions` joins with the endpoint active at the call.
+    decisions: DecisionsConfig,
 }
 
 static SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(RwLock::default);
@@ -118,17 +123,19 @@ pub fn connections(state: &StateDir) -> Arc<dyn Connections> {
     Arc::clone(hub) as Arc<dyn Connections>
 }
 
-/// Applies `[apps]`, the global `[agent.shell_env]` and the transport requests go out on, for
-/// calls that start from now.
+/// Applies `[apps]`, the global `[agent.shell_env]`, the transport requests go out on and the
+/// global `[decisions]`, for calls that start from now.
 pub fn configure(
     config: AppsConfig,
     shell_env: ShellEnvConfig,
     transport: Option<Arc<dyn AppTransport>>,
+    decisions: DecisionsConfig,
 ) {
     *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = Settings {
         config,
         shell_env,
         transport,
+        decisions,
     };
 }
 

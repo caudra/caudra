@@ -17,6 +17,7 @@ mod probe;
 pub(crate) mod question_tool_nudge;
 pub(crate) mod questions;
 mod rerank;
+pub(crate) mod script;
 mod scripted;
 mod shell_effect;
 pub mod skill_candidate;
@@ -531,6 +532,8 @@ struct Inner {
     key_source: Option<KeySource>,
     /// The session every row this service logs belongs to.
     session: Option<SessionId>,
+    /// What the usage ledger files this service's spend under.
+    purpose: LedgerPurpose,
     state_dir: StateDir,
     log: Arc<Mutex<Option<DecisionLog>>>,
     usage: Mutex<Option<UsageLedger>>,
@@ -618,6 +621,7 @@ impl Decisions {
             engine,
             key_source,
             None,
+            LedgerPurpose::Decision,
             questions,
             EngineLimits::default(),
         ))
@@ -638,17 +642,20 @@ impl Decisions {
             engine,
             None,
             None,
+            LedgerPurpose::Decision,
             Self::permission_questions()?,
             EngineLimits::default(),
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         config: DecisionsConfig,
         state_dir: &StateDir,
         engine: Option<Arc<dyn DecisionEngine>>,
         key_source: Option<KeySource>,
         session: Option<SessionId>,
+        purpose: LedgerPurpose,
         permission_questions: QuestionSet,
         limits: EngineLimits,
     ) -> Self {
@@ -657,6 +664,7 @@ impl Decisions {
             engine,
             key_source,
             session,
+            purpose,
             state_dir: state_dir.clone(),
             log: Arc::new(Mutex::new(None)),
             usage: Mutex::new(None),
@@ -696,6 +704,7 @@ impl Decisions {
             self.0.engine.clone(),
             self.0.key_source,
             Some(session),
+            self.0.purpose,
             self.0.permission_questions.clone(),
             self.0.limits.clone(),
         )
@@ -711,6 +720,22 @@ impl Decisions {
             self.0.engine.clone(),
             self.0.key_source,
             self.0.session,
+            self.0.purpose,
+            self.0.permission_questions.clone(),
+            self.0.limits.clone(),
+        )
+    }
+
+    /// A service of its own for apps, which no session runs: health starts fresh, and the usage
+    /// ledger files its spend as [`LedgerPurpose::App`].
+    pub fn for_apps(&self) -> Self {
+        Self::build(
+            self.0.config.clone(),
+            &self.0.state_dir,
+            self.0.engine.clone(),
+            self.0.key_source,
+            None,
+            LedgerPurpose::App,
             self.0.permission_questions.clone(),
             self.0.limits.clone(),
         )
@@ -1241,7 +1266,7 @@ impl Decisions {
                 credential: String::new(),
                 model: model.into(),
                 cwd: cwd.into(),
-                purpose: LedgerPurpose::Decision,
+                purpose: self.0.purpose,
                 input: usage.input,
                 output: usage.output,
                 cache_creation: usage.cache_creation,
@@ -3248,6 +3273,56 @@ mod tests {
             assert_eq!(bucket.input, GATED_INPUT_TOKENS);
             assert_eq!(bucket.cost, spent.cost.unwrap_or_default());
             assert!(!bucket.subscription);
+        });
+    }
+
+    #[test]
+    fn an_apps_service_books_its_spend_apart_from_sessions() {
+        smol::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let state_dir = StateDir::from_path(root.path().into());
+            let config = DecisionsConfig {
+                endpoint: Some(DecisionEndpoint::new(
+                    ENDPOINT_NAME,
+                    DecisionProtocol::OpenAI,
+                    BASE_URL.parse().unwrap(),
+                )),
+                ..DecisionsConfig::default()
+            };
+            let model = config.endpoint.as_ref().unwrap().model.clone();
+            let service = Decisions::with_engine(
+                config,
+                &state_dir,
+                FakeEngine {
+                    requests: Arc::default(),
+                    behavior: Behavior::Answer(0.0),
+                },
+            )
+            .unwrap()
+            .for_apps();
+            service
+                .book(
+                    &model,
+                    "",
+                    vec![Billed {
+                        model: model.clone(),
+                        usage: Usage {
+                            input_tokens: GATED_INPUT_TOKENS,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                        },
+                    }],
+                )
+                .await;
+            let buckets = UsageLedger::open(&state_dir)
+                .unwrap()
+                .buckets(None)
+                .unwrap();
+
+            assert_eq!(service.session(), None);
+            assert_eq!(buckets.len(), 1);
+            assert_eq!(buckets[0].purpose, LedgerPurpose::App.storage_name());
         });
     }
 

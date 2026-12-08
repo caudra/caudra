@@ -56,8 +56,9 @@ use caudra_apps::sessions::framed_prompt;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
-    ConnectionCall, FailureKind, Fired, HostFailure, HttpAnswer, MessageRequest, NotifyRequest,
-    OutboundRequest, Received, Reply, Secret, ToolSpec, TriggerPolicy, Unreceived,
+    ConnectionCall, DecisionCall, DecisionFailure, FailureKind, Fired, HostFailure, HttpAnswer,
+    MessageRequest, NotifyRequest, OutboundRequest, Received, Reply, Secret, ToolSpec,
+    TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
@@ -674,6 +675,13 @@ impl AppHost for TriggerHost<'_> {
         Ok(NOTICE_QUEUED.to_owned())
     }
 
+    /// Logged under the trigger that fired, `on_commission_finished` included.
+    fn decide(&self, mut call: DecisionCall) -> Result<Value, DecisionFailure> {
+        call.origin.runner = self.trigger.to_owned();
+        call.origin.handler = true;
+        self.host.decide(call)
+    }
+
     fn watch(&self, stop: StopHandle) {
         self.host.watch(stop);
     }
@@ -849,7 +857,8 @@ impl Triggers {
                     web_secrets(),
                     Some(connections(&self.state_dir)),
                     cancel.clone(),
-                ),
+                )
+                .deciding_in(Some(self.state_dir.clone())),
                 apps: &apps,
                 commissioner: &self.commissioner,
                 mail: self.mail.as_deref(),

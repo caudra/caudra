@@ -1921,6 +1921,8 @@ impl Manager {
             commands: self.shared.commands.clone(),
             stop: Arc::clone(&stop),
             clock: Arc::clone(&self.shared.clock),
+            hook: name.clone(),
+            rules: self.rules.clone(),
             #[cfg(test)]
             hold: self.hold.clone(),
         };

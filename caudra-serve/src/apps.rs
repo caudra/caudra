@@ -969,7 +969,8 @@ fn called(
             }
         }
     }
-    let host = AgentAppHost::new(web_secrets(), Some(connections(state_dir)), cancel);
+    let host = AgentAppHost::new(web_secrets(), Some(connections(state_dir)), cancel)
+        .deciding_in(Some(state_dir.clone()));
     let invocation = apps.invoke_ui(
         name,
         &request.tool,

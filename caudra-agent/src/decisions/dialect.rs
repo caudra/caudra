@@ -181,16 +181,19 @@ impl ScriptQuestion {
                 NAME_FIELD: self.name,
                 PROBABILITY_FIELD: internal.get(NOUL)?.as_f64().filter(|value| PROBABILITY.contains(value))?,
             }),
-            ScriptKind::Choice(values) => json!({
-                TYPE_FIELD: CHOICE,
-                NAME_FIELD: self.name,
-                CHOICE: internal.get(CHOICE)?.as_str()?,
-                CONFIDENCE_FIELD: confidence()?,
-                PROBABILITIES_FIELD: values
-                    .iter()
-                    .map(|value| Some(json!({ VALUE_FIELD: value, PROBABILITY_FIELD: probability(value)? })))
-                    .collect::<Option<Vec<_>>>()?,
-            }),
+            ScriptKind::Choice(values) => {
+                let chosen = internal.get(CHOICE)?.as_str()?;
+                json!({
+                    TYPE_FIELD: CHOICE,
+                    NAME_FIELD: self.name,
+                    CHOICE: values.iter().find(|value| value.as_str() == chosen)?,
+                    CONFIDENCE_FIELD: confidence()?,
+                    PROBABILITIES_FIELD: values
+                        .iter()
+                        .map(|value| Some(json!({ VALUE_FIELD: value, PROBABILITY_FIELD: probability(value)? })))
+                        .collect::<Option<Vec<_>>>()?,
+                })
+            }
             ScriptKind::Score(labels) => json!({
                 TYPE_FIELD: SCORE,
                 NAME_FIELD: self.name,

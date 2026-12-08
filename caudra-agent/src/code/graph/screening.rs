@@ -17,8 +17,8 @@ use super::protocol::{
 };
 use super::{Graph, GraphError, Stop};
 use crate::CancelToken;
-use crate::code::decide::ask;
 use crate::decisions::dialect::{MAX_DECISION_CHOICE_OPTIONS, ScriptQuestions, ScriptedRequest};
+use crate::decisions::script::ask;
 use crate::decisions::{DecisionContext, Decisions, join_answered};
 
 /// The most entries one screening judges.

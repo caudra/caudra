@@ -11,33 +11,45 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
+use caudra_decision::DecisionError;
 use caudra_hooks::engine::{
     Discard, ErrorKind, Firing, FiringEnd, FiringError, FiringOutcome, Program, StopKind,
     run_firing,
 };
 use caudra_hooks::event::Event;
 use caudra_hooks::host::{
-    ActionReply, ActionRequest, CallSite, Failure, GitCompare, HookHost, HostError, HostResult,
-    Interruption, MessageRequest,
+    ActionReply, ActionRequest, CallSite, DecisionKind, Failure, FailureKind, GitCompare, HookHost,
+    HostError, HostResult, Interruption, MessageRequest,
 };
 use caudra_hooks::limits::LimitRefusal;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tracing::warn;
 use workcell_js_runtime::{Journal, StartRecord, StopHandle};
 
+use super::authorization::HookRules;
 use super::clock::Clock;
 use super::entry::HookEntry;
 use super::git;
 use super::handle::Command;
+use crate::cancel::CancelToken;
+use crate::decisions::DecisionContext;
+use crate::decisions::script::{self, CallError};
 use crate::script_journal::{ScriptJournalError, StoredJournal};
 
 pub(super) const THREAD_NAME: &str = "hook-firing";
 /// Opens the error of a firing whose host side panicked.
 pub const HOST_PANICKED: &str = "the hook host panicked";
 const UNKNOWN_PANIC: &str = "unknown panic";
+/// What `decide` and `rerank` throw in a session without a decision engine.
+pub const NO_ENGINE: &str =
+    "this session has no decision engine: choose one with `caudra auth login --decision`";
+pub const ENGINE_BUSY: &str = "the decision engine's rate limit or quota is spent";
+const TOO_MANY_REQUESTS: u16 = 429;
+const HOOK_META: &str = "hook";
+const FIRE_META: &str = "fire_id";
 
 /// Why a running firing must stop. The first reason set wins. The firing reads it before each
 /// request, and a script that computes stops at its next interrupt poll.
@@ -66,6 +78,9 @@ pub(super) struct FiringHost {
     pub(super) commands: flume::Sender<Command>,
     pub(super) stop: Arc<Stop>,
     pub(super) clock: Arc<dyn Clock>,
+    pub(super) hook: String,
+    /// The session's rules, which hold its decision engine.
+    pub(super) rules: Option<Arc<dyn HookRules>>,
     #[cfg(test)]
     pub(super) hold: Option<Hold>,
 }
@@ -250,6 +265,36 @@ impl HookHost for FiringHost {
         git::compare(self.cwd.clone(), base)
     }
 
+    /// Asks no permission: the answers change nothing and hold none of what was judged.
+    fn decide(&self, kind: DecisionKind, arguments: Map<String, Value>) -> Result<Value, Failure> {
+        let decisions = self
+            .rules
+            .as_ref()
+            .and_then(|rules| rules.decisions())
+            .filter(|decisions| decisions.endpoint().is_some())
+            .ok_or_else(|| Failure::new(FailureKind::Unavailable, NO_ENGINE))?;
+        let context = self
+            .rules
+            .as_ref()
+            .map_or_else(DecisionContext::default, |rules| {
+                rules.decision_context(json!({ HOOK_META: self.hook, FIRE_META: self.fire_id }))
+            });
+        let cancel = CancelToken::none();
+        let answered = smol::block_on(async {
+            match kind {
+                DecisionKind::Decide => {
+                    let request = script::decide_request(&arguments)?;
+                    script::decide(&decisions, &context, &request, &cancel).await
+                }
+                DecisionKind::Rerank => {
+                    let request = script::rerank_request(&arguments)?;
+                    script::rerank(&decisions, &context, &request, &cancel).await
+                }
+            }
+        });
+        answered.map_err(decision_failure)
+    }
+
     fn interrupted(&self) -> Option<Interruption> {
         self.stop.get()
     }
@@ -297,6 +342,61 @@ impl FiringHost {
     }
 }
 
+/// A call that got no answer, as the script catches it: its arguments' fault, or the engine's,
+/// named by what went wrong.
+fn decision_failure(error: CallError) -> Failure {
+    match error {
+        CallError::Type(message) | CallError::Value(message) => {
+            Failure::new(FailureKind::InvalidArgument, message)
+        }
+        CallError::Failed {
+            engine: Some(DecisionError::Http { status, .. }),
+            ..
+        } if status == TOO_MANY_REQUESTS => Failure::new(FailureKind::RateLimited, ENGINE_BUSY),
+        CallError::Failed { message, .. } => Failure::new(FailureKind::Unavailable, message),
+    }
+}
+
 pub(super) fn shut_down() -> HostError {
     HostError::Interrupted(Interruption::Shutdown)
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+    use crate::hooks::clock::SystemClock;
+
+    const FIRE_ID: &str = "fire-1";
+    const HOOK: &str = "triage";
+    const BAD_ARGUMENT: &str = "bad";
+
+    fn host() -> FiringHost {
+        FiringHost {
+            cwd: PathBuf::new(),
+            fire_id: FIRE_ID.to_owned(),
+            commands: flume::unbounded().0,
+            stop: Arc::default(),
+            clock: Arc::new(SystemClock::new()),
+            hook: HOOK.to_owned(),
+            rules: None,
+            hold: None,
+        }
+    }
+
+    #[test_case(DecisionKind::Decide ; "decide")]
+    #[test_case(DecisionKind::Rerank ; "rerank")]
+    fn a_session_without_an_engine_fails_catchably(kind: DecisionKind) {
+        let failure = host().decide(kind, Map::new()).unwrap_err();
+
+        assert_eq!(failure, Failure::new(FailureKind::Unavailable, NO_ENGINE));
+    }
+
+    #[test_case(CallError::Value(BAD_ARGUMENT.to_owned()), FailureKind::InvalidArgument ; "a_malformed_call")]
+    #[test_case(CallError::Failed { message: String::new(), engine: Some(DecisionError::Http { status: TOO_MANY_REQUESTS, retry_after: None, detail: None }) }, FailureKind::RateLimited ; "a_spent_quota")]
+    #[test_case(CallError::Failed { message: String::new(), engine: Some(DecisionError::Unreachable) }, FailureKind::Unavailable ; "an_unreachable_engine")]
+    fn a_failed_call_keeps_a_kind_the_script_knows(error: CallError, kind: FailureKind) {
+        assert_eq!(decision_failure(error).kind, kind);
+    }
 }

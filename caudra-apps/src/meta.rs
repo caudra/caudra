@@ -310,6 +310,8 @@ pub struct Uses {
     pub sessions: Option<Sessions>,
     /// Trigger handlers may push notifications to the user's devices through `ctx.notify`.
     pub notify: bool,
+    /// Tools and handlers may ask the user's decision engine through `ctx.decisions`.
+    pub decisions: bool,
 }
 
 /// What `ctx.sessions` may reach.
@@ -475,6 +477,8 @@ struct RawUses {
     sessions: Option<Value>,
     #[serde(default)]
     notify: bool,
+    #[serde(default)]
+    decisions: bool,
 }
 
 /// An exported function: its name and the byte range of its `export` keyword.
@@ -736,6 +740,7 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
             .map(|sessions| parse_sessions(&field(path, FIELD_SESSIONS), sessions))
             .transpose()?,
         notify: raw.notify,
+        decisions: raw.decisions,
     })
 }
 

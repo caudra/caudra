@@ -14,6 +14,8 @@ use serde_json::{Map, Value};
 use url::Url;
 pub use workcell_js_runtime::StopHandle;
 
+use crate::decisions::{DecisionCall, DecisionFailure};
+
 /// The longest a request may take, and the default.
 pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// The host reads at most this many body bytes; past them the body is cut.
@@ -63,6 +65,12 @@ pub trait AppHost: Send + Sync {
     /// handler.
     fn notify(&self, _request: NotifyRequest) -> Result<String, HostFailure> {
         Err(HostFailure::new(FailureKind::Unavailable, NO_NOTIFICATIONS))
+    }
+
+    /// Asks the user's decision engine `call`, whose arguments the host reads, within its
+    /// timeout, and answers what the engine judged in the `code` tool's `decisions` shape.
+    fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_DECISIONS).into())
     }
 
     /// Receives the running call's stop handle; stopping it ends the call as cancelled.
@@ -296,6 +304,11 @@ pub enum FailureKind {
 pub const TRIAL_SECRET: &str =
     "secrets are not available to apps.try; test with fixtures in tests/*.json or publish the app";
 
+/// What a host without a decision engine answers a decision call.
+pub const NO_DECISIONS: &str = "decisions are unavailable in this process";
+/// What a draft's host answers for any decision call: a trial spends nothing on the user's engine.
+pub const TRIAL_DECISIONS: &str = "decisions are not available to apps.try; test with scripted decisions in tests/*.json or publish the app";
+
 /// What a host without connections answers a connection call.
 pub const NO_CONNECTIONS: &str = "connections are unavailable in this process";
 /// What a draft's host answers for any connection call: no one granted unpublished code one.
@@ -320,6 +333,10 @@ impl AppHost for WithoutSecrets<'_> {
 
     fn connection(&self, _call: ConnectionCall) -> ConnectionAnswer {
         ConnectionAnswer::failed(HostFailure::new(FailureKind::Refused, TRIAL_CONNECTION))
+    }
+
+    fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
+        Err(HostFailure::new(FailureKind::Refused, TRIAL_DECISIONS).into())
     }
 
     fn watch(&self, stop: StopHandle) {
@@ -447,6 +464,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::decisions::{DecisionKind, Origin};
 
     const NAME: &str = "API_TOKEN";
     const VALUE: &str = "s3cr3t";
@@ -518,6 +536,25 @@ mod tests {
         assert_eq!(
             (failure.kind, failure.message.as_str()),
             (FailureKind::Refused, TRIAL_SECRET)
+        );
+    }
+
+    #[test]
+    fn a_trial_host_refuses_every_decision() {
+        let call = DecisionCall {
+            kind: DecisionKind::Decide,
+            arguments: Map::new(),
+            timeout: MAX_HTTP_TIMEOUT,
+            origin: Origin {
+                app: NAME.to_owned(),
+                runner: NAME.to_owned(),
+                handler: false,
+            },
+        };
+        let failure = WithoutSecrets(&NoHost).decide(call).unwrap_err().failure;
+        assert_eq!(
+            (failure.kind, failure.message.as_str()),
+            (FailureKind::Refused, TRIAL_DECISIONS)
         );
     }
 
