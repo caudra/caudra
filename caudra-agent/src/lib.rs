@@ -70,6 +70,7 @@ pub mod editable_queue;
 pub mod embeddings;
 pub mod env_report;
 pub mod lent_env;
+pub mod library;
 pub mod named_endpoints;
 pub mod patch;
 pub mod permissions;

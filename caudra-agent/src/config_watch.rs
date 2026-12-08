@@ -4,6 +4,8 @@
 //! Paths are matched against where the loaders actually read: a project's
 //! `.caudra/caudra.toml` only counts in the working directory, while skills
 //! and commands count in every project ancestor up to the repository root.
+//! The hub-managed root holds the skills, profiles and commands a hub
+//! assigned this node.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -17,6 +19,7 @@ use caudra_config::PROJECT_DIR;
 use caudra_config::config_file::{CONFIG_FILE, INIT_LUA_FILE};
 use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS};
 use caudra_config::mcp::MCP_FILE;
+use caudra_storage::hub_managed::{self, default_hub_managed_dir};
 use caudra_storage::paths;
 use flume::{Receiver, RecvTimeoutError};
 use notify::event::ModifyKind;
@@ -84,6 +87,23 @@ const PROJECT_RULES: &[Rule] = &[
     (LUA_MODULES_DIR, &[ConfigSource::InitLua]),
     (ENV.name, &[ConfigSource::ProjectEnv]),
 ];
+/// The sources a session reads from its library, as opposed to its settings.
+pub const LIBRARY_SOURCES: &[ConfigSource] = &[
+    ConfigSource::Skills,
+    ConfigSource::PromptProfiles,
+    ConfigSource::Commands,
+];
+/// Under the hub-managed root. A sync writes the manifest after every entry
+/// it changed, so the manifest counts for all of them.
+const HUB_RULES: &[Rule] = &[
+    (hub_managed::SKILLS_DIR, &[ConfigSource::Skills]),
+    (
+        hub_managed::SYSTEM_PROMPTS_DIR,
+        &[ConfigSource::PromptProfiles],
+    ),
+    (hub_managed::COMMANDS_DIR, &[ConfigSource::Commands]),
+    (hub_managed::MANIFEST_FILE, LIBRARY_SOURCES),
+];
 /// Read under every project ancestor.
 const PROJECT_TIERS: &[Tiers] = &[
     (PROJECT_SKILL_DIRS, ConfigSource::Skills),
@@ -147,6 +167,10 @@ pub struct WatchRoots {
     /// The working directory first, then each ancestor up to the repository
     /// root.
     pub project: Vec<PathBuf>,
+    /// What a hub assigned this node, which [`ConfigWatcher::spawn`] creates
+    /// so it is watched before the first sync writes it: its parent, the
+    /// state directory, changes too often to watch for it to appear.
+    pub hub_managed: Option<PathBuf>,
 }
 
 impl WatchRoots {
@@ -155,6 +179,7 @@ impl WatchRoots {
             global: paths::config_dir().ok(),
             home: paths::home(),
             project: find_project_ancestor_dirs(cwd).collect(),
+            hub_managed: default_hub_managed_dir(),
         }
     }
 
@@ -174,6 +199,7 @@ impl WatchRoots {
             global: self.global.map(canonical),
             home: self.home.map(canonical),
             project: self.project.into_iter().map(canonical).collect(),
+            hub_managed: self.hub_managed.map(canonical),
         }
     }
 }
@@ -199,6 +225,13 @@ pub fn classify(path: &Path, roots: &WatchRoots) -> BTreeSet<ConfigSource> {
         .and_then(|home| relative_to(path, home))
     {
         apply_tiers(relative, HOME_TIERS, &mut found);
+    }
+    if let Some(relative) = roots
+        .hub_managed
+        .as_deref()
+        .and_then(|hub| relative_to(path, hub))
+    {
+        apply_rules(relative, HUB_RULES, &mut found);
     }
     for (depth, ancestor) in roots.project.iter().enumerate() {
         let Some(relative) = relative_to(path, ancestor) else {
@@ -338,11 +371,17 @@ pub struct ConfigWatcher {
 impl ConfigWatcher {
     /// Every watch is placed before this returns, so a change made after it
     /// is seen. A root that does not exist yet is skipped, and watched once
-    /// it appears under a watched parent.
+    /// it appears under a watched parent, but for the hub-managed root, which
+    /// is created first.
     pub fn spawn(
         roots: WatchRoots,
         on_change: impl Fn(BTreeSet<ConfigSource>) + Send + 'static,
     ) -> Result<Self, WatchError> {
+        if let Some(hub) = &roots.hub_managed
+            && let Err(error) = fs::create_dir_all(hub)
+        {
+            warn!(path = %hub.display(), %error, "hub-managed root is not watched");
+        }
         let roots = roots.canonical();
         let (sender, events) = flume::unbounded();
         let mut watcher = RecommendedWatcher::new(
@@ -445,8 +484,8 @@ fn rewatch(watcher: &SharedWatcher, targets: &[(PathBuf, RecursiveMode)], appear
 /// left alone, and nothing inside a recursive watch is listed again.
 fn watch_targets(roots: &WatchRoots) -> Vec<(PathBuf, RecursiveMode)> {
     let mut targets = BTreeMap::new();
-    if let Some(global) = &roots.global {
-        targets.insert(global.clone(), RecursiveMode::Recursive);
+    for root in roots.global.iter().chain(&roots.hub_managed) {
+        targets.insert(root.clone(), RecursiveMode::Recursive);
     }
     for (depth, ancestor) in roots.project.iter().enumerate() {
         targets
@@ -529,14 +568,17 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, INIT_LUA_FILE};
     use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS};
     use caudra_config::mcp::MCP_FILE;
+    use caudra_storage::hub_managed::{
+        COMMANDS_DIR, MANIFEST_FILE, SKILLS_DIR, SYSTEM_PROMPTS_DIR,
+    };
     use flume::Receiver;
     use notify::RecursiveMode;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        ConfigSource, ConfigWatcher, Debouncer, LUA_MODULES_DIR, MAX_DELAY, QUIET, VIM_WRITE_PROBE,
-        WatchRoots, classify, source_files, watch_targets,
+        ConfigSource, ConfigWatcher, Debouncer, LIBRARY_SOURCES, LUA_MODULES_DIR, MAX_DELAY, QUIET,
+        VIM_WRITE_PROBE, WatchRoots, classify, source_files, watch_targets,
     };
     use crate::command::{COMMANDS_SUBDIR, GLOBAL_THIRD_PARTY_COMMAND_DIRS, PROJECT_COMMAND_DIRS};
     use crate::decisions::PERMISSION_QUESTION_FILE;
@@ -550,6 +592,8 @@ mod tests {
 
     const GLOBAL: &str = "global";
     const HOME: &str = "home";
+    const HUB: &str = "hub-managed";
+    const STAGING: &str = "staging";
     const REPO: &str = "repo";
     const NESTED: &str = "nested";
     const SKILL: &str = "review";
@@ -595,6 +639,7 @@ mod tests {
     enum Base {
         Global,
         Home,
+        Hub,
         Cwd,
         Ancestor,
     }
@@ -605,6 +650,7 @@ mod tests {
             global: Some(dir.join(GLOBAL)),
             home: Some(dir.join(HOME)),
             project: vec![repo.join(NESTED), repo],
+            hub_managed: Some(dir.join(HUB)),
         }
     }
 
@@ -612,6 +658,7 @@ mod tests {
         let root = match base {
             Base::Global => roots.global.clone(),
             Base::Home => roots.home.clone(),
+            Base::Hub => roots.hub_managed.clone(),
             Base::Cwd => roots.project.first().cloned(),
             Base::Ancestor => roots.project.last().cloned(),
         };
@@ -693,6 +740,14 @@ mod tests {
     #[test_case(Base::Ancestor, &[PROJECT_DIR, COMMANDS_SUBDIR, COMMAND], &[ConfigSource::Commands]; "ancestor_command")]
     #[test_case(Base::Ancestor, &[PROJECT_DIR], SKILLS_AND_COMMANDS; "ancestor_project_dir_itself")]
     #[test_case(Base::Home, &[UNRELATED], &[]; "home_unrelated_file")]
+    #[test_case(Base::Hub, &[SKILLS_DIR], &[ConfigSource::Skills]; "hub_skills_dir_itself")]
+    #[test_case(Base::Hub, &[SKILLS_DIR, SKILL, SKILL_FILE], &[ConfigSource::Skills]; "hub_skill")]
+    #[test_case(Base::Hub, &[SYSTEM_PROMPTS_DIR, PROFILE], &[ConfigSource::PromptProfiles]; "hub_prompt_profile")]
+    #[test_case(Base::Hub, &[COMMANDS_DIR, COMMAND], &[ConfigSource::Commands]; "hub_command")]
+    #[test_case(Base::Hub, &[MANIFEST_FILE], LIBRARY_SOURCES; "hub_manifest_reloads_the_whole_library")]
+    #[test_case(Base::Hub, &[COMMANDS_DIR, SWAP], &[]; "hub_swap_file")]
+    #[test_case(Base::Hub, &[UNRELATED], &[]; "hub_unrelated_file")]
+    #[test_case(Base::Hub, &[], &[]; "hub_root_itself")]
     fn a_path_classifies_as_the_sources_read_from_it(
         base: Base,
         components: &[&str],
@@ -794,6 +849,10 @@ mod tests {
         let expected = [
             (
                 under(&roots, Base::Global, &[]),
+                Some(RecursiveMode::Recursive),
+            ),
+            (
+                under(&roots, Base::Hub, &[]),
                 Some(RecursiveMode::Recursive),
             ),
             (under(&roots, Base::Home, &[]), None),
@@ -943,5 +1002,54 @@ mod tests {
         while changes.recv_deadline(deadline).expect(NOT_DELIVERED) != sources(&[ConfigSource::Mcp])
         {
         }
+    }
+
+    fn hub_only(dir: &TempDir) -> (PathBuf, WatchRoots) {
+        let hub = dir.path().join(HUB);
+        let roots = WatchRoots {
+            hub_managed: Some(hub.clone()),
+            ..WatchRoots::default()
+        };
+        (hub, roots)
+    }
+
+    #[test]
+    fn a_missing_hub_root_is_created_and_watched() {
+        let dir = TempDir::new().unwrap();
+        let (hub, roots) = hub_only(&dir);
+        let (_watcher, changes) = spawn_reporting(roots);
+
+        let commands = hub.join(COMMANDS_DIR);
+        fs::create_dir(&commands).unwrap();
+        fs::write(commands.join(COMMAND), CONTENT).unwrap();
+
+        let changed = changes
+            .recv_timeout(DELIVERY_DEADLINE)
+            .expect(NOT_DELIVERED);
+        assert_eq!(
+            changed,
+            sources(&[ConfigSource::Commands]),
+            "{WRONG_SOURCES}"
+        );
+    }
+
+    /// A sync writes an entry beside the root, then renames it into place.
+    #[test]
+    fn an_entry_renamed_into_the_hub_root_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let (hub, roots) = hub_only(&dir);
+        let skills = hub.join(SKILLS_DIR);
+        fs::create_dir_all(&skills).unwrap();
+        let staged = dir.path().join(STAGING).join(SKILL);
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join(SKILL_FILE), CONTENT).unwrap();
+        let (_watcher, changes) = spawn_reporting(roots);
+
+        fs::rename(&staged, skills.join(SKILL)).unwrap();
+
+        let changed = changes
+            .recv_timeout(DELIVERY_DEADLINE)
+            .expect(NOT_DELIVERED);
+        assert_eq!(changed, sources(&[ConfigSource::Skills]), "{WRONG_SOURCES}");
     }
 }

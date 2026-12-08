@@ -26,6 +26,9 @@ use caudra_agent::headless::{
 use caudra_agent::hooks::clock::SystemClock;
 use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::hooks::handle::HookHandle;
+use caudra_agent::library::{
+    self, Library, LibraryListener, LibraryRoots, LibraryWatch, LiveSession,
+};
 use caudra_agent::mcp;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::{
@@ -1707,6 +1710,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         shared.permission_mode = permission_mode;
         shared.mode = mode;
     }
+    let _library = follow_library(&handle, config.clone());
 
     let (out_tx, out_rx) = flume::unbounded::<String>();
     let writer_thread = std::thread::spawn(move || {
@@ -1862,6 +1866,35 @@ pub fn run(params: SdkParams) -> Result<()> {
     drop(writer);
     let _ = writer_thread.join();
     input_result
+}
+
+/// Keeps the session on the skills and profiles as they change on disk, for as long as the
+/// returned watch and listener live. SDK sessions offer no custom commands.
+fn follow_library(
+    handle: &InteractiveHandle,
+    config: AgentConfig,
+) -> (Option<LibraryWatch>, LibraryListener) {
+    let roots = LibraryRoots::discover();
+    let watch = LibraryWatch::spawn(&roots)
+        .map_err(|error| warn!(%error, "skills and profiles reload only on a restart"))
+        .ok();
+    let library = Library {
+        roots,
+        commands: false,
+    };
+    let (shares, mcp) = (handle.shares(), handle.mcp.clone());
+    let listener = library::listen(move |changed| {
+        library.reload(
+            changed,
+            LiveSession {
+                registry: ToolRegistry::global(),
+                config: &config,
+                shares: &shares,
+                mcp: &mcp,
+            },
+        );
+    });
+    (watch, listener)
 }
 
 struct ResolvedSession {

@@ -3,9 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use caudra_config::SkillPacks;
-use caudra_storage::hub_managed::{self, HUB_SCOPE, default_hub_managed_dir};
+use caudra_storage::hub_managed::{self, HUB_SCOPE};
 use serde::Deserialize;
 use tracing::{debug, warn};
+
+use crate::library::LibraryRoots;
 
 /// Tier lists, highest priority first. The first directory that exists is the
 /// only one read, so a Caudra directory shuts out the compatibility ones.
@@ -118,17 +120,23 @@ impl CustomCommand {
     }
 }
 
-/// Hub and builtin commands follow the discovered ones: their own prefix keeps
-/// them apart, so a user command of the same name never shadows one. `packs`
-/// is `builtin_skills.packs()` from the caller's config.
+/// `packs` is `builtin_skills.packs()` from the caller's config.
 pub fn discover_commands(cwd: &Path, packs: &SkillPacks) -> Vec<CustomCommand> {
-    let mut commands = discover_commands_inner(
-        cwd,
-        caudra_storage::paths::home().as_deref(),
-        caudra_storage::paths::config_dir().ok().as_deref(),
-    );
-    if let Some(hub) = default_hub_managed_dir() {
-        commands.extend(hub_commands(&hub));
+    discover_commands_in(cwd, packs, &LibraryRoots::discover())
+}
+
+/// The commands of `cwd`'s project and of the user's and the hub's directories
+/// in `roots`. Hub and builtin commands follow the discovered ones: their own
+/// prefix keeps them apart, so a user command of the same name never shadows
+/// one.
+pub fn discover_commands_in(
+    cwd: &Path,
+    packs: &SkillPacks,
+    roots: &LibraryRoots,
+) -> Vec<CustomCommand> {
+    let mut commands = discover_commands_inner(cwd, roots.home.as_deref(), roots.config.as_deref());
+    if let Some(hub) = &roots.hub {
+        commands.extend(hub_commands(hub));
     }
     commands.extend(crate::skill_pack::all_commands(packs));
     commands

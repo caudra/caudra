@@ -11,6 +11,8 @@ pub const HUB_MANAGED_DIR: &str = "hub-managed";
 pub const SKILLS_DIR: &str = "skills";
 pub const SYSTEM_PROMPTS_DIR: &str = "system-prompts";
 pub const COMMANDS_DIR: &str = "commands";
+/// What the hub assigned, which a sync writes after every entry it changed.
+pub const MANIFEST_FILE: &str = "manifest.json";
 /// The scope hub entries load under, which no skill pack may take.
 pub const HUB_SCOPE: &str = "hub";
 pub const HUB_SCOPE_PREFIX: &str = "hub:";

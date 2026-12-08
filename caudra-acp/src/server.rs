@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::mem;
 use std::ops::ControlFlow;
@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
 };
+use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::headless::TabRuntime;
 use caudra_agent::hooks::entry::Frontend;
+use caudra_agent::library::{self, LibraryListener};
 use caudra_agent::mcp::transport::BoxFuture;
 use caudra_agent::mcp::{McpHandle, McpServerSet};
 use caudra_agent::peers::PeerHost;
@@ -168,6 +170,8 @@ pub(crate) enum Incoming {
     },
     /// The skills or MCP prompts a session offers may have changed.
     CommandsChanged(SessionId),
+    /// The library sources that changed on disk, which every session reads again.
+    LibraryChanged(BTreeSet<ConfigSource>),
     /// The owner moved the session to work in `cwd`.
     Relocated {
         session: SessionId,
@@ -1099,6 +1103,16 @@ fn discover_models(policy: Arc<ModelPolicy>, events: WeakSender<Incoming>) {
     .detach();
 }
 
+/// Hands the loop `events` reaches each change to the library, while the
+/// returned listener lives.
+pub(crate) fn follow_library(events: WeakSender<Incoming>) -> LibraryListener {
+    library::listen(move |changed| {
+        if let Some(events) = events.upgrade() {
+            let _ = events.send(Incoming::LibraryChanged(changed.clone()));
+        }
+    })
+}
+
 /// MCP servers connect after the session opens, and their prompts become
 /// commands once they have.
 fn announce_when_ready(mcp: McpHandle, session: SessionId, events: WeakSender<Incoming>) {
@@ -1158,6 +1172,7 @@ impl Server {
     /// client read what it is still owed, then waits for what the sessions
     /// handed the storage writer, one still stopping included, to be on disk.
     async fn serve(mut self, inbox: Receiver<Incoming>) -> (Option<Stop>, Vec<FailedRuntime>) {
+        let _library = follow_library(self.events.clone());
         let mut stop = None;
         while let Ok(incoming) = inbox.recv_async().await {
             if let ControlFlow::Break(stopped) = self.handle_incoming(incoming) {
@@ -1347,6 +1362,7 @@ impl Server {
                     state.announce_commands();
                 }
             }
+            Incoming::LibraryChanged(changed) => self.reload_library(&changed),
             Incoming::Relocated { session, cwd } => {
                 if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
                     state.cwd = cwd;
@@ -1536,6 +1552,24 @@ impl Server {
             let _ = reply.send(joined);
         })
         .detach();
+    }
+
+    /// Brings every session the host runs up to date with what `changed` touches of its
+    /// library.
+    fn reload_library(&mut self, changed: &BTreeSet<ConfigSource>) {
+        let mut reloaded = 0;
+        for slot in self.sessions.values_mut() {
+            if let SessionSlot::Active(state) = slot
+                && state.reload_library(changed)
+            {
+                reloaded += 1;
+            }
+        }
+        info!(
+            ?changed,
+            sessions = reloaded,
+            "sessions reloaded their library"
+        );
     }
 
     /// How the host resolves the intents of `state`'s controllers across a link, from what it
@@ -2378,6 +2412,7 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::fs;
     use std::io;
     use std::mem;
     use std::path::{Path, PathBuf};
@@ -2386,6 +2421,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use agent_client_protocol_schema::v1::{AgentResponse, ErrorCode, SessionId};
+    use caudra_agent::library::{self, Library, LibraryRoots};
     use caudra_agent::session::control::{
         ControlError, ControlReply, Departed, Leave, QueueRequest, SessionCommand, VacateRequest,
         Verdict,
@@ -2396,6 +2432,7 @@ mod tests {
     use caudra_agent::{AgentMode, Envelope, StoredSession};
     use caudra_providers::credentials::{Reroute, RerouteReason};
     use caudra_providers::{Message, Model};
+    use caudra_storage::hub_managed::{COMMANDS_DIR, HUB_MANAGED_DIR};
     use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SessionLease};
     use flume::Receiver;
@@ -3918,6 +3955,50 @@ mod tests {
         assert!(test.server.handle_incoming(changed()).is_continue());
 
         assert!(test.frames.is_empty());
+    }
+
+    /// A command a hub assigned while the session runs is offered once the library says it
+    /// changed.
+    #[test]
+    fn a_library_change_offers_a_hub_command_written_since() {
+        const COMMAND_FILE: &str = "deploy.md";
+        const COMMAND_TEXT: &str = "---\ndescription: Deploy\n---\nDeploy $ARGUMENTS";
+        const OFFERED: &str = "hub:deploy";
+        const PROJECT: &str = "project";
+        const NOT_OFFERED: &str = "the hub command written since was never offered";
+        let library_dir = tempfile::TempDir::new().unwrap();
+        let hub = library_dir.path().join(HUB_MANAGED_DIR);
+        let project = library_dir.path().join(PROJECT);
+        fs::create_dir(&project).unwrap();
+        let mut test = TestServer::with_session();
+        let session = test.session_mut();
+        session.cwd = project;
+        session.runtime.library = Some(Library {
+            roots: LibraryRoots {
+                hub: Some(hub.clone()),
+                ..LibraryRoots::default()
+            },
+            commands: true,
+        });
+        let _listener = super::follow_library(test.server.events.clone());
+
+        let commands = hub.join(COMMANDS_DIR);
+        fs::create_dir_all(&commands).unwrap();
+        fs::write(commands.join(COMMAND_FILE), COMMAND_TEXT).unwrap();
+        library::notify_library_changed();
+        test.settle_next();
+
+        let update = test.next_message();
+        assert_eq!(
+            update["params"]["update"]["sessionUpdate"],
+            AVAILABLE_COMMANDS_UPDATE
+        );
+        let offered = update["params"]["update"]["availableCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == OFFERED);
+        assert!(offered, "{NOT_OFFERED}: {update}");
     }
 
     #[test]

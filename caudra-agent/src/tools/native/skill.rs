@@ -16,12 +16,11 @@ use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ModelPolicy;
-use caudra_storage::hub_managed::{
-    self, HUB_SCOPE, HUB_SCOPE_PREFIX, default_hub_managed_dir, hub_name,
-};
+use caudra_storage::hub_managed::{self, HUB_SCOPE, HUB_SCOPE_PREFIX, hub_name};
 use caudra_terminal_host::skill::SkillSource;
 use serde_json::Value;
 
+use crate::library::LibraryRoots;
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, RegisteredTool, Tool, ToolError,
     ToolExecResult, ToolFailure, ToolInvocation, ToolRegistry,
@@ -292,12 +291,19 @@ impl SkillTool {
     /// ancestors, never from wherever this process runs.
     pub fn in_project(project: &Path) -> Self {
         let project = project.to_path_buf();
-        Self::new(move || skill_dirs(&project))
+        Self::new(move || skill_dirs(&project, &LibraryRoots::discover()))
+    }
+
+    /// [`Self::in_project`], with the user's and the hub's skills read under
+    /// `roots`.
+    pub fn in_project_within(project: &Path, roots: LibraryRoots) -> Self {
+        let project = project.to_path_buf();
+        Self::new(move || skill_dirs(&project, &roots))
     }
 
     /// Only the user's own skills, for a registry bound to no project.
     pub fn global() -> Self {
-        Self::new(global_skill_dirs)
+        Self::new(|| global_skill_dirs(&LibraryRoots::discover()))
     }
 
     fn new(locate: impl Fn() -> Vec<SkillDirCandidate> + Send + Sync + 'static) -> Self {
@@ -679,8 +685,8 @@ fn resolve_group(
 /// project skill shadows a global one of the same name. The global tier is one
 /// group; each project ancestor is a group of its own, so levels still merge
 /// and a repo-root skill still shadows a nested one.
-fn skill_dirs(project: &Path) -> Vec<SkillDirCandidate> {
-    let mut dirs = global_skill_dirs();
+fn skill_dirs(project: &Path, roots: &LibraryRoots) -> Vec<SkillDirCandidate> {
+    let mut dirs = global_skill_dirs(roots);
     for ancestor in project_ancestors(project) {
         let level = PROJECT_SKILL_DIRS.iter().map(|rel| ancestor.join(rel));
         resolve_group(level, SkillScope::Project, &mut dirs);
@@ -699,30 +705,20 @@ pub(crate) fn project_skill_dir(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.join(PROJECT_SKILL_DIRS[0]))
 }
 
-fn global_skill_dirs() -> Vec<SkillDirCandidate> {
-    global_skill_dirs_with(
-        caudra_storage::paths::config_dir().ok().as_deref(),
-        caudra_storage::paths::home().as_deref(),
-        default_hub_managed_dir().as_deref(),
-    )
-}
-
 /// The user's tier group, then the hub's directory, which is in no group: its
 /// skills carry the `hub:` prefix, so it never shuts out or is shut out.
-fn global_skill_dirs_with(
-    config: Option<&Path>,
-    home: Option<&Path>,
-    hub: Option<&Path>,
-) -> Vec<SkillDirCandidate> {
+fn global_skill_dirs(roots: &LibraryRoots) -> Vec<SkillDirCandidate> {
     let mut dirs = Vec::new();
-    let global = caudra_storage::paths::user_config_dir(config, SKILLS_SUBDIR)
+    let global = caudra_storage::paths::user_config_dir(roots.config.as_deref(), SKILLS_SUBDIR)
         .into_iter()
         .chain(
-            home.iter()
+            roots
+                .home
+                .iter()
                 .flat_map(|home| GLOBAL_SKILL_DIRS.iter().map(|rel| home.join(rel))),
         );
     resolve_group(global, SkillScope::User, &mut dirs);
-    if let Some(hub) = hub {
+    if let Some(hub) = &roots.hub {
         let path = hub.join(hub_managed::SKILLS_DIR);
         let state = match path.is_dir() {
             true => SkillDirState::Selected,
@@ -1254,6 +1250,14 @@ mod tests {
         (config, hub)
     }
 
+    fn config_and_hub(config: &tempfile::TempDir, hub: &tempfile::TempDir) -> LibraryRoots {
+        LibraryRoots {
+            config: Some(config.path().to_path_buf()),
+            home: None,
+            hub: Some(hub.path().to_path_buf()),
+        }
+    }
+
     #[test_case(SHARED_SKILL, SkillScope::User, OWN_BODY ; "a_bare_name_is_the_nodes_own")]
     #[test_case(HUB_SKILL, SkillScope::Hub, HUB_BODY ; "the_hub_copy_is_reached_by_its_full_name")]
     fn a_hub_skill_loads_beside_the_nodes_own_of_the_same_name(
@@ -1262,7 +1266,7 @@ mod tests {
         body: &str,
     ) {
         let (config, hub) = own_and_hub_skill();
-        let dirs = global_skill_dirs_with(Some(config.path()), None, Some(hub.path()));
+        let dirs = global_skill_dirs(&config_and_hub(&config, &hub));
 
         let found = discover(&dirs, &[]);
         let out = load_from(name, &dirs, &[], &SkillServe::unrestricted()).unwrap();
@@ -1285,7 +1289,7 @@ mod tests {
             std::fs::create_dir_all(hub.path().join(hub_managed::SKILLS_DIR)).unwrap();
         }
 
-        let dirs = global_skill_dirs_with(Some(config.path()), None, Some(hub.path()));
+        let dirs = global_skill_dirs(&config_and_hub(&config, &hub));
 
         let scoped: Vec<_> = dirs.iter().map(|dir| (dir.scope, dir.state)).collect();
         assert_eq!(

@@ -11,10 +11,9 @@ use caudra_acp::{
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
-use caudra_agent::command;
 use caudra_agent::headless;
+use caudra_agent::library::{Library, LibraryRoots, LibraryWatch};
 use caudra_agent::peers::PeerHost;
-use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
@@ -52,12 +51,6 @@ pub(super) type HostForks = Arc<OnceLock<ForkRunner>>;
 struct HostReach {
     peer_host: Option<Arc<PeerHost>>,
     forks: HostForks,
-}
-
-/// What the command line turned off for every session.
-struct Skipped {
-    snapshots: bool,
-    commands: bool,
 }
 
 struct SessionResources {
@@ -184,7 +177,8 @@ fn runtime_resolver(
     storage: StateDir,
     startup: Startup,
     runs_lua: bool,
-    skipped: Skipped,
+    skip_snapshots: bool,
+    library: Library,
     HostReach { peer_host, forks }: HostReach,
 ) -> AcpRuntimeResolver {
     let change_stores = ChangeStores::default();
@@ -202,7 +196,7 @@ fn runtime_resolver(
                 super::plugin_host(runs_lua, Arc::clone(&registry), Some(cwd.clone()), false)?;
             let mut config = super::load_settings(&plugin_host, &startup, &cwd)?
                 .into_config_with_plugin_tools(false, &plugin_host.tool_names())?;
-            config.storage.snapshots.enabled &= !skipped.snapshots;
+            config.storage.snapshots.enabled &= !skip_snapshots;
             config.permissions = load_permissions(&cwd);
             super::apply_startup_policy(&mut config, startup.features);
             config.permissions.yolo |= config.always_yolo;
@@ -216,22 +210,18 @@ fn runtime_resolver(
             );
             let seed_permission_mode = Some(super::permission_mode_seed(&config));
             let packs = config.agent.builtin_skills.packs();
-            let custom_commands = if skipped.commands {
-                Vec::new()
-            } else {
-                command::discover_commands(&cwd, &packs)
-            };
             Ok(AcpRuntime {
-                custom_commands: Arc::from(custom_commands),
+                custom_commands: Arc::from(library.commands(&cwd, &packs)),
                 prompt_slots: Some(Arc::new(plugin_host.event_handle())),
                 session_hooks: Some(Arc::new(plugin_host.event_handle())),
                 host_lua: Some(Arc::new(SessionLua {
                     lua: plugin_host.event_handle(),
                     forks: Arc::clone(&forks),
                 }) as Arc<dyn HostLua>),
-                prompt_profiles: Arc::new(PromptProfileCatalog::discover_user(
-                    config.agent.builtin_skills.pstack,
-                )),
+                prompt_profiles: Arc::new(
+                    library.prompt_profiles(config.agent.builtin_skills.pstack),
+                ),
+                library: Some(library.clone()),
                 config: config.agent,
                 permissions_config: config.permissions,
                 decisions_config: config.decisions,
@@ -293,10 +283,12 @@ pub(super) struct Served {
     pub memory_sync: bool,
 }
 
-/// The ephemeral state root and the log sink, held for their `Drop`.
+/// The ephemeral state root, the log sink and the library watch, held for their `Drop`.
 pub(super) struct ServedGuards {
     pub ephemeral_root: Option<EphemeralRoot>,
     pub logging: LoggingGuard,
+    /// Reloads every session's skills, profiles and commands as they change.
+    pub library: Option<LibraryWatch>,
 }
 
 /// Loads config, plugins, the model, and logging, then builds the ACP params
@@ -362,6 +354,12 @@ pub(super) fn prepare(
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
     setup::report_startup(mode, Some(&model), &cwd);
+    let library_roots = LibraryRoots::discover();
+    let library = LibraryWatch::spawn(&library_roots)
+        .map_err(|error| {
+            tracing::warn!(%error, "skills, profiles and commands reload only on a restart");
+        })
+        .ok();
     tracing::info!(
         state_dir_ms,
         model_registry_ms,
@@ -395,9 +393,10 @@ pub(super) fn prepare(
                 storage.clone(),
                 cli.startup.clone(),
                 cli.runs_lua(),
-                Skipped {
-                    snapshots: cli.no_snapshots,
-                    commands: cli.no_commands,
+                cli.no_snapshots,
+                Library {
+                    roots: library_roots,
+                    commands: !cli.no_commands,
                 },
                 HostReach {
                     peer_host: peer_host.clone(),
@@ -410,6 +409,7 @@ pub(super) fn prepare(
         guards: ServedGuards {
             ephemeral_root,
             logging,
+            library,
         },
         serve: config.serve,
         browser: config.agent.browser.clone(),
