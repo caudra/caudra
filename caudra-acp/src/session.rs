@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,9 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::card::{self, Tense};
 use caudra_agent::code::app_tabs::AppTabHost;
 use caudra_agent::code::render::RenderHost;
+use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, Live, billed_cost};
+use caudra_agent::library::LiveSession;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::native::{GoalChanges, GoalReads};
@@ -374,6 +376,32 @@ impl SessionState {
             outbound.session_update(&self.id(), SessionUpdate::AvailableCommandsUpdate(update));
             self.commands = commands;
         }
+    }
+
+    /// Reads again what `changed` touches of the session's library, and tells its clients the
+    /// commands it offers now. Whether the session follows its library at all.
+    pub(crate) fn reload_library(&mut self, changed: &BTreeSet<ConfigSource>) -> bool {
+        let Some(library) = self.runtime.library.clone() else {
+            return false;
+        };
+        let reloaded = library.reload(
+            changed,
+            LiveSession {
+                registry: &self.runtime.registry,
+                config: &self.runtime.config,
+                shares: &self.owner.handle().shares(),
+                mcp: &self.mcp,
+            },
+        );
+        if let Some(catalog) = reloaded {
+            self.runtime.prompt_profiles.store(catalog);
+        }
+        if changed.contains(&ConfigSource::Commands) {
+            let packs = self.runtime.config.builtin_skills.packs();
+            self.runtime.custom_commands = Arc::from(library.commands(&self.cwd, &packs));
+        }
+        self.announce_commands();
+        true
     }
 
     fn catalog(&self) -> CommandCatalog {

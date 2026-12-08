@@ -116,6 +116,7 @@ const OUTCOME_REFUSALS: Record<string, string> = {
   unknown_credential: "This server no longer stores this credential.",
   unknown_endpoint: "This server changed this model after the list was read. Close the dialog and open it again.",
   unknown_variable: "This server no longer keeps this entry. Close the dialog and open it again.",
+  unknown_entry: "The hub library no longer keeps this entry. Close the dialog and open it again.",
   unknown_mcp_server: "This server removed this MCP server, or changed how it signs in, after the list was read. Close the dialog and open it again.",
   too_many_credentials: "The node's list would no longer fit in one link message. Take something else off the node first.",
 }

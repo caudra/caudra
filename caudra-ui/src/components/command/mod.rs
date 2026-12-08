@@ -1934,6 +1934,7 @@ mod tests {
 
     use super::*;
     use crate::components::mcp_completion::COMPLETION_DEBOUNCE;
+    use caudra_agent::command::CommandScope;
     use caudra_agent::mcp::completing_stub_session;
     use caudra_agent::mcp::resources::ResourceLists;
     use caudra_agent::{McpPromptArg, McpSnapshot};
@@ -2411,6 +2412,28 @@ mod tests {
         let cmd = p.confirm().unwrap();
         assert_eq!(cmd.name, "/project:review");
         assert_eq!(cmd.args, "some-file.rs");
+    }
+
+    /// A hub copy of `review` completes and runs under `/hub:` beside the
+    /// project's own.
+    #[test]
+    fn a_hub_command_completes_beside_the_projects_own() {
+        const HUB_REVIEW: &str = "/hub:review";
+        const HUB_CONTENT: &str = "Review as the hub says";
+        let mut custom = sample_custom().to_vec();
+        custom.push(CustomCommand {
+            content: HUB_CONTENT.into(),
+            scope: CommandScope::Hub,
+            ..custom[0].clone()
+        });
+        let p = synced_with_custom("/hub:rev", Arc::from(custom));
+
+        assert_eq!(p.item_name(&p.filtered[0]), HUB_REVIEW);
+        assert_eq!(
+            p.find_custom_command(HUB_REVIEW).unwrap().content,
+            HUB_CONTENT
+        );
+        assert_eq!(p.confirm().unwrap().name, HUB_REVIEW);
     }
 
     #[test]

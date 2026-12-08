@@ -96,6 +96,8 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
+#[cfg(test)]
+use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::{ConnectConfig, MessagingConfig, PushConfig};
@@ -157,7 +159,7 @@ use link::{HostedSessions, LinkHub, VaultQuota, install_hub_side, node_deadlines
 use manage::credentials::PoolSource;
 use manage::credentials::{self, Credentials};
 use manage::mcp::McpSignIns;
-use manage::settings;
+use manage::{library, settings};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
 use placeholder::{print_assets, web_ui_build};
@@ -616,6 +618,10 @@ pub struct Access {
     /// user's.
     #[cfg(test)]
     pub(crate) config_path: Option<PathBuf>,
+    /// Where the library routes read and write, in place of the user's
+    /// directories.
+    #[cfg(test)]
+    pub(crate) library: Option<LibraryRoots>,
     /// How long a quota refresh waits on the nodes it asks, in place of
     /// the defaults.
     #[cfg(test)]
@@ -705,6 +711,7 @@ impl Server {
             node_deadlines(&access),
         ));
         let config_path = settings::config_path(&access);
+        let library = library::roots(&access, &state_dir);
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces
             .iter()
@@ -877,6 +884,7 @@ impl Server {
                 .ok()
                 .map(|links| Arc::clone(links.hub_credentials())),
             tuis: None,
+            library,
         })));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());

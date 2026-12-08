@@ -17,11 +17,14 @@ mod hub_credentials;
 mod hub_endpoints;
 mod hub_env;
 mod hub_leases;
+mod hub_library;
 mod hub_mcp;
 mod hub_providers;
 mod lease_work;
 mod lending_relay;
 mod lent_env;
+mod library_store;
+mod library_sync;
 mod limits;
 mod linked;
 mod lists;
@@ -45,7 +48,7 @@ mod vault_quota;
 mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
+use std::io::{self, ErrorKind};
 use std::iter;
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
@@ -60,21 +63,22 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES,
-    MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
-    QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome, LeaseResource,
+    MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy,
+    ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
 use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
-    Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator,
+    Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator, HubTrust,
     Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
     WIRE_VERSION,
 };
 use caudra_storage::StateDir;
 use caudra_storage::credentials::CredentialName;
+use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
@@ -97,6 +101,9 @@ use crate::connect::{
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
+use crate::manage::Enrollments;
+use crate::manage::library::mirror::{self, MirrorError, MirrorLock};
+use crate::manage::library::store::EntryFile;
 use crate::node::{Node, NodeLookup};
 use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
@@ -132,6 +139,7 @@ use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use lent_env::install_hub_choices;
 pub(crate) use lent_env::{LentEnvStore, config_id, install_hub_side};
+pub(crate) use library_store::HubLibrary;
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -182,6 +190,7 @@ const LOCAL_LABEL: &str = "This machine";
 const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
 const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
 const REMOTE_TUI_REFUSED: &str = "refused a TUI's link from another machine: a TUI reaches a paired hub only through the caudra node of its machine";
+const OTHER_HUB_MANAGES: &str = "another hub manages this machine";
 
 /// How the hub reaches a node: one that paired from another machine, or a
 /// process of this machine that shares the server's state, and so its key.
@@ -465,6 +474,11 @@ pub(crate) struct LinkHub {
     /// The shell variables the hub lends, and which its own shell commands
     /// use.
     lent_env: Arc<LentEnvStore>,
+    /// The skills, profiles and commands the hub keeps to assign.
+    hub_library: Arc<HubLibrary>,
+    /// The library channels of the nodes it manages, and what each node
+    /// last said of the entries it holds.
+    library_sync: library_sync::HubLibrarySync,
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
@@ -495,6 +509,7 @@ impl LinkHub {
             StateDir::from_path(root.clone()),
         )?);
         lent_env.sweep();
+        let hub_library = Arc::new(HubLibrary::open(&root.join(SERVE_DIRECTORY))?);
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
@@ -524,12 +539,15 @@ impl LinkHub {
             store: StateDir::from_path(root),
             hub_credentials,
             lent_env,
+            hub_library,
+            library_sync: library_sync::HubLibrarySync::new(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         };
         hub.take_back_removed();
+        hub.mirror_own_library();
         Ok(hub)
     }
 
@@ -868,6 +886,79 @@ impl LinkHub {
     /// commands take.
     pub(crate) fn lent_env(&self) -> &Arc<LentEnvStore> {
         &self.lent_env
+    }
+
+    /// Tells each subscriber the library or its holders changed, and brings
+    /// the hub's own hub-managed directory to what it holds now. Runs off
+    /// the runtime's workers.
+    pub(crate) fn library_changed(&self) {
+        self.hub_library.announce();
+        self.mirror_own_library();
+    }
+
+    /// Brings the hub's own hub-managed directory to the library entries
+    /// the hub holds itself, unless another hub manages this machine, which
+    /// it checks with the directory held, right before anything lands.
+    fn mirror_own_library(&self) {
+        let root = hub_managed_dir(self.store.persistent_path());
+        let hub = self.own_id().to_string();
+        let managers = match HubTrust::open(self.store.persistent_path()) {
+            Ok(managers) => managers,
+            Err(error) => {
+                tracing::warn!(%error, "left the hub's own library as it was: which hub manages this machine did not read");
+                return;
+            }
+        };
+        let unmanaged = || match Enrollments::managing(&managers) {
+            Ok(None) => Ok(()),
+            Ok(Some((managing, _))) => {
+                tracing::warn!(%managing, root = %root.display(), "left the hub-managed library alone: another hub manages this machine");
+                Err(OTHER_HUB_MANAGES.to_owned())
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        if unmanaged().is_err() {
+            return;
+        }
+        let desired = match self
+            .hub_credentials
+            .hub_library()
+            .map_err(|error| error.to_string())
+            .and_then(|ids| {
+                self.hub_library
+                    .manifest(&hub, &ids)
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(desired) => desired,
+            Err(error) => {
+                tracing::warn!(%error, "left the hub's own library as it was: what it holds did not read");
+                return;
+            }
+        };
+        let mut read: Option<(String, Vec<EntryFile>)> = None;
+        let applied = MirrorLock::take(&root)
+            .map_err(MirrorError::from)
+            .and_then(|lock| {
+                mirror::apply(
+                    &lock,
+                    &root,
+                    &desired,
+                    |entry, file| {
+                        if read.as_ref().is_none_or(|(id, _)| *id != entry.id) {
+                            read = Some((entry.id.clone(), self.hub_library.entry_files(entry)?));
+                        }
+                        read.iter()
+                            .flat_map(|(_, files)| files)
+                            .find(|held| held.path == file.path)
+                            .map(|held| held.bytes.clone())
+                            .ok_or_else(|| ErrorKind::NotFound.into())
+                    },
+                    unmanaged,
+                )
+            });
+        if let Err(error) = applied {
+            tracing::warn!(%error, root = %root.display(), "the hub's own library did not take what it holds");
+        }
     }
 
     async fn tell_hub_credentials(self: &Arc<Self>, id: &str, link: &HubLink) {
@@ -1961,6 +2052,7 @@ impl LinkHub {
         drop(linked);
         tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
         self.changed.notify_one();
+        self.hub_library.announce();
     }
 
     /// Takes every hub credential off node `id` unless it was given them in
@@ -2153,6 +2245,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             DIRECT_FEATURE.to_owned(),
             PUNCH_FEATURE.to_owned(),
             MEMORY_FEATURE.to_owned(),
+            LIBRARY_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),

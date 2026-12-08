@@ -39,6 +39,7 @@ pub mod goal_log;
 pub mod history_search;
 #[path = "sessions/hooks.rs"]
 pub mod hooks;
+pub mod hub_managed;
 pub mod id;
 pub mod images;
 pub mod init_lua_trust;

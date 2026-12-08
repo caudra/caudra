@@ -43,6 +43,7 @@ use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
 use super::hub_leases::{HubLeases, LinkedHub, TERMS_CHECKED_EVERY};
 use super::lending_relay::LendingRelay;
+use super::library_sync::keep_library;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves, Runner, Tenures};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
@@ -310,8 +311,14 @@ pub(crate) async fn serve_link(
         policy.disabled_since(*admitted).await;
         LinkError::Closed(CloseCode::LinkDisabled)
     };
+    let library = async {
+        match &pins {
+            Some(store) => keep_library(&link, store, &hub).await,
+            None => future::pending().await,
+        }
+    };
     let ended = future::or(
-        future::or(accepting, disabled),
+        future::or(future::or(accepting, disabled), library),
         future::or(
             future::or(
                 policies,

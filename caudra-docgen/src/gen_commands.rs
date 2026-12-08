@@ -456,6 +456,12 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
+        "A machine that a hub manages also lists the commands its [hub library](/docs/skills/#hub-library) gave it, as `/hub:<name>`. They sit beside your own, so `/user:review` and `/hub:review` both work. A change made to a hub copy on the machine lasts only until the next sync."
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
         "With the [pstack skill](/docs/skills/#pstack) on, the palette also lists a `/pstack:<name>` command for each pstack skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. The [mattpocock skill](/docs/skills/#mattpocock) and the [emil skill](/docs/skills/#emil) add a `/mattpocock:<name>` or `/emil:<name>` command for each of their skills the same way, and the [knowledge-work skill](/docs/skills/#knowledge-work) adds `/knowledge-work:<area>-<skill>`, such as `/knowledge-work:sales-call-prep`. Their own prefix keeps them apart, so a command of yours with the same name never replaces one."
     )
     .unwrap();

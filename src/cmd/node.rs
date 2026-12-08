@@ -71,6 +71,7 @@ pub fn run(
         ServedGuards {
             ephemeral_root,
             logging,
+            library: _library,
         },
     ) = match node_parts(&store, served, roots, hubs, name, graphs)? {
         Ok(prepared) => prepared,

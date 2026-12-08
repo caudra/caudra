@@ -14,6 +14,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use caudra_agent::library::LibraryRoots;
 use caudra_config::LinkService;
 #[cfg(test)]
 use caudra_link::LinkError;
@@ -445,6 +446,9 @@ pub(crate) struct NodeState {
     pub tuis: Option<Arc<dyn TuiSessions>>,
     /// The headless kind is its state directory's `caudra node`.
     pub kind: ProcessKind,
+    /// Where `manage/library` reads and writes the node's skills, profiles
+    /// and commands, and the copies its hub assigned it.
+    pub library: LibraryRoots,
 }
 
 impl NodeState {

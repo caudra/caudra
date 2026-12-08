@@ -44,7 +44,28 @@ const = "HUB_CREDENTIALS_VERSION"
 # v2 adds the ids of the hub's shell variable entries each node holds. Loading
 # a v1 file gives every node none. An older build refuses a v2 file. v3 keys
 # nodes by `node_` id. Loading a v1 or v2 file reads each fingerprint id as
-# that node id. An older build refuses a v3 file.
+# that node id. An older build refuses a v3 file. v4 adds the ids of the hub
+# library entries each node and the hub itself hold. Loading a v3 file gives
+# every holder none. An older build refuses a v4 file.
+kind = "record"
+
+[[tracked]]
+name = "serve-library"
+path = "caudra-serve/src/link/library_store.rs"
+const = "LIBRARY_VERSION"
+# v1 lists the skills, system prompt profiles and commands the hub keeps to
+# assign, by id, kind, name, description and the revision of their files,
+# which owner-only directories beside it hold under each entry's id and
+# revision.
+kind = "record"
+
+[[tracked]]
+name = "hub-managed-manifest"
+path = "caudra-serve/src/manage/library/mirror.rs"
+const = "HUB_MANAGED_MANIFEST_VERSION"
+# v1 is the node's list of the hub library entries its managing hub assigned
+# it, under `<state>/hub-managed/`: the hub's node id, and each entry's id,
+# kind, name, revision and files with their sizes and SHA-256 digests.
 kind = "record"
 
 [[tracked]]
@@ -189,6 +210,15 @@ path = "caudra-agent/src/memory/sync.rs"
 const = "MEMORY_SYNC_VERSION"
 # The `memory` channel's frames, negotiated through the `memory` hello feature
 # rather than WIRE_VERSION; another version closes the channel, not the link.
+kind = "protocol"
+
+[[tracked]]
+name = "library-sync-frames"
+path = "caudra-serve/src/link/library_sync.rs"
+const = "LIBRARY_SYNC_VERSION"
+# The `library` channel's frames, negotiated through the `library` hello
+# feature rather than WIRE_VERSION; another version closes the channel, not
+# the link.
 kind = "protocol"
 
 [[tracked]]
@@ -423,6 +453,11 @@ reason = "The hubs.json version before node_ ids, which loading upgrades, fixed 
 path = "caudra-config/src/link_limits.rs"
 const = "PRE_NODE_ID_LIMITS_VERSION"
 reason = "The link-limits.json version before node_ ids, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/hub_credentials.rs"
+const = "PRE_LIBRARY_HUB_CREDENTIALS_VERSION"
+reason = "The hub-credentials.json version before library entries, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-serve/src/link/hub_credentials.rs"

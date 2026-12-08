@@ -10,7 +10,6 @@ use caudra_agent::headless::Live;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{Mention, MentionTarget};
 use caudra_agent::native::{BUFFER_CLICK_ACTION, FromWire};
-use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::choice::{ModelChoice, Reasoning};
 use caudra_agent::session::control::{
     ForkedSession, HostImplemented, PlanImplementation, SessionModel, SessionSettings, Transition,
@@ -31,6 +30,7 @@ use smol::future;
 
 use super::host::{CLICK_BUFFER, HostIntents, Resolving};
 use super::rpc::{WireDocument, WirePrompt, WireTransition};
+use crate::owner::LiveProfiles;
 use crate::policy::{PolicySource, capped_mode};
 use crate::session::LiveMode;
 use crate::tabs::Privacy;
@@ -97,7 +97,7 @@ pub(crate) struct NodeSession {
     pub(crate) storage: StateDir,
     pub(crate) session: SessionId,
     pub(crate) config: AgentConfig,
-    pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
+    pub(crate) prompt_profiles: LiveProfiles,
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) mcp: Live<McpHandle>,
     pub(crate) lua: Option<Arc<dyn HostLua>>,
@@ -198,6 +198,7 @@ impl NodeSession {
             WireTransition::Profile { name } => {
                 let profile = self
                     .prompt_profiles
+                    .load()
                     .resolve(Some(&name))
                     .map_err(|error| error.to_string())?;
                 if let Some(profile) = &profile {
@@ -350,7 +351,7 @@ impl HostIntents for NodeIntents {
         } = self.session.as_ref();
         Box::pin(future::ready(Ok(SessionSettings {
             config: config.clone(),
-            prompt_profiles: Arc::clone(prompt_profiles),
+            prompt_profiles: prompt_profiles.load_full(),
             mcp: mcp.current(),
         })))
     }

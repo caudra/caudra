@@ -63,6 +63,7 @@ use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::credentials::{self, Credentials};
+use crate::manage::library;
 use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::node_instance::NodeClaim;
@@ -799,6 +800,7 @@ impl LinkedProcess {
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: None,
             tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
+            library: library::own_roots(&state_dir),
         });
         let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let dialer = Arc::new(Dialer {

@@ -14,6 +14,8 @@ import { DialogHelpTitle } from "#web/docs/help-button"
 import { changeable, matching, switchesOf, useManageNodes, type HubOutcome, type HubSide, type ManageStep, type NodeRow, type Plan, type Sibling } from "@/headless/use-hub-assignments"
 import type { HubResource, NodeOutcome } from "@/hub-credentials/api"
 import { nodeRefused, OUTCOME_LABELS, outcomeReason, switchOutcome } from "@/hub-credentials/text"
+import { sameNameWarning } from "@/library/text"
+import { SELF_NODE } from "@/lib/node"
 import { OFFLINE, ONLINE } from "@/store"
 
 export const MANAGE_NODES_TITLE = "Manage nodes"
@@ -75,7 +77,7 @@ const keptKeyless = (result: NodeOutcome) =>
 
 /** What a node holds of `resource`, said apart from what this server offers now when the two differ by the key. */
 function heldDetail(row: NodeRow, resource: HubResource): string {
-  if (resource.kind === "variable") return ASSIGNED
+  if (resource.kind !== "credential" && resource.kind !== "endpoint" && resource.kind !== "mcp") return ASSIGNED
   if (resource.kind === "mcp") return row.keyless === (resource.keyless === true) ? ASSIGNED : row.keyless ? ASSIGNED_UNSIGNED : ASSIGNED_SIGNED
   if (row.keyless === (resource.keyless === true)) return row.keyless ? ASSIGNED_KEYLESS : ASSIGNED
   return row.keyless ? `${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.` : ASSIGNED_KEYED
@@ -153,6 +155,11 @@ export function ManageNodesDialog({ resource, name, lendable, unlendable, sharin
           {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} name={name} lendable={lendable} unlendable={unlendable} hub={hub} />}
           {flow.step === "review" && <Review flow={flow} hub={hub} name={name} warning={sharingWarning !== undefined && sharersAfter > 1 ? sharingWarning : undefined} />}
           {flow.step === "results" && <Results results={flow.results} switched={flow.switched} siblings={siblings ?? []} hubResult={flow.hubResult} hub={hub} label={flow.label} />}
+          {flow.step === "results" && flow.sameNames.length > 0 && (
+            <Notice tone="warning" data-testid="manage-nodes-same-name">
+              {flow.sameNames.flatMap((same) => same.nodes.map((node) => <p key={`${same.id}-${node}`}>{sameNameWarning(node === SELF_NODE ? THIS_HUB : flow.label(node), same.name)}</p>))}
+            </Notice>
+          )}
           {flow.saveFailure && <Notice tone="danger" role="alert" data-testid="manage-nodes-save-failed">{flow.saveFailure}</Notice>}
           <p role="status" className="sr-only">{flow.saving ? SAVING : ""}</p>
         </DialogBody>

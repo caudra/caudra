@@ -3824,6 +3824,9 @@ mod tests {
     use caudra_storage::autopilot::StoredAutopilot;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
     use caudra_storage::goal_log::GoalEnd;
+    use caudra_storage::hub_managed::{
+        HUB_MANAGED_DIR, SKILLS_DIR as HUB_SKILLS_DIR, SYSTEM_PROMPTS_DIR,
+    };
     use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId};
     #[cfg(unix)]
     use caudra_storage::messages::{GroupPolicy, MessageLog};
@@ -3907,6 +3910,7 @@ mod tests {
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::hooks::handle::HookHandle;
     use crate::hooks::manager::GOAL_ACTIVE;
+    use crate::library::{self, Library, LibraryRoots, LiveSession};
     use crate::mcp::start_with_config;
     use crate::peers::PeerHost;
     #[cfg(unix)]
@@ -3915,7 +3919,7 @@ mod tests {
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionRequest,
         RevokedRuleScope,
     };
-    use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
+    use crate::prompt::profile::{PROFILE_EXTENSION, PromptProfileCatalog, SystemPromptProfile};
     use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
     use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL, ModelChoice};
     use crate::session::control::{
@@ -3952,6 +3956,7 @@ mod tests {
     use crate::tools::native::code::CODE_FIELD;
     use crate::tools::native::drawing::{self, CHANGED_HEADING as DRAWING_CHANGED};
     use crate::tools::native::sheet::CHANGED_HEADING;
+    use crate::tools::native::skill::{self, SKILL_FILE, SkillTool};
     use crate::tools::registry::{BoxFuture, Tool};
     #[cfg(unix)]
     use crate::tools::test_support::MOCK_TOOL_OUTPUT;
@@ -10345,6 +10350,87 @@ mod tests {
             assert_eq!(done.is_error, reload.is_some(), "{:?}", done.output);
             wait_for_turn(&handle.event_rx).await;
             shutdown_interactive(handle).await;
+        });
+    }
+
+    /// A hub copy written while the session runs reaches it once the library
+    /// says it changed: the skill lists, and the next turn builds from the
+    /// profile as edited.
+    #[test]
+    fn a_library_change_reaches_a_running_session() {
+        const PROFILE: &str = "review";
+        const HUB_PROFILE: &str = "hub:review";
+        const LOADED_BODY: &str = "Review as first loaded.";
+        const EDITED_BODY: &str = "Review as the hub edited it.";
+        const SKILL: &str = "triage";
+        const HUB_SKILL: &str = "hub:triage";
+        const SKILL_TEXT: &str = "---\ndescription: triage\n---\nTriage it.\n";
+        const NOT_LISTED: &str = "the skill written since never listed";
+        const STALE_PROFILE: &str = "the next turn built from the profile as first loaded";
+        smol::block_on(async {
+            let library_dir = TempDir::new().unwrap();
+            let hub = library_dir.path().join(HUB_MANAGED_DIR);
+            let library = Library {
+                roots: LibraryRoots {
+                    config: Some(library_dir.path().to_path_buf()),
+                    home: None,
+                    hub: Some(hub.clone()),
+                },
+                commands: false,
+            };
+            let profiles = hub.join(SYSTEM_PROMPTS_DIR);
+            fs::create_dir_all(&profiles).unwrap();
+            let profile_file = profiles.join(format!("{PROFILE}.{PROFILE_EXTENSION}"));
+            fs::write(&profile_file, LOADED_BODY).unwrap();
+            let mut session = TestSession::new(false);
+            session.profile = library.prompt_profiles(false).get(HUB_PROFILE);
+            session
+                .registry
+                .register(
+                    Arc::new(SkillTool::in_project_within(
+                        &session.project,
+                        library.roots.clone(),
+                    )),
+                    NamedMock::source(),
+                )
+                .unwrap();
+            let handle = session.spawn().await;
+            let listed = |registry: &ToolRegistry| {
+                skill::inventory(registry)
+                    .iter()
+                    .any(|entry| entry.name == HUB_SKILL)
+            };
+            assert!(!listed(&session.registry));
+
+            let skill_dir = hub.join(HUB_SKILLS_DIR).join(SKILL);
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(skill_dir.join(SKILL_FILE), SKILL_TEXT).unwrap();
+            fs::write(&profile_file, EDITED_BODY).unwrap();
+            let (registry, config) = (Arc::clone(&session.registry), session.config());
+            let (shares, mcp) = (handle.shares(), handle.mcp.clone());
+            let _listener = library::listen(move |changed| {
+                library.reload(
+                    changed,
+                    LiveSession {
+                        registry: &registry,
+                        config: &config,
+                        shares: &shares,
+                        mcp: &mcp,
+                    },
+                );
+            });
+            library::notify_library_changed();
+
+            assert!(listed(&session.registry), "{NOT_LISTED}");
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+            let systems = session.provider.systems.lock().unwrap();
+            let system = systems.last().unwrap();
+            assert!(
+                system.contains(EDITED_BODY) && !system.contains(LOADED_BODY),
+                "{STALE_PROFILE}"
+            );
         });
     }
 
