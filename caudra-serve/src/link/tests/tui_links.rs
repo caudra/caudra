@@ -55,6 +55,9 @@ const NEVER_RELINKED: &str = "the TUI never linked to the node again";
 const NEVER_ENDED: &str = "the link never ended";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const OPENED: &str = "the node opened a channel it should refuse";
+const NEVER_CLAIMED_ANEW: &str =
+    "the session announced again kept the claim it was first held under";
+const TENURE: Counter = Counter(1);
 
 /// A `caudra node` whose only hub is the server of its state, which never
 /// runs here, so it links nowhere and serves only the TUIs of its state.
@@ -177,8 +180,20 @@ async fn link_as(
     (link, tokio::spawn(driver))
 }
 
-/// Tells the node over `link` that TUI `instance` holds `sessions` now.
+/// Tells the node over `link` that TUI `instance` holds `sessions` now,
+/// each under a tenure numbered as `revision`.
 fn announce(link: &Link, instance: &Locator, revision: u64, sessions: &[SessionId]) {
+    announce_under(link, instance, revision, Counter(revision), sessions);
+}
+
+/// [`announce`] with each session under `tenure`.
+fn announce_under(
+    link: &Link,
+    instance: &Locator,
+    revision: u64,
+    tenure: Counter,
+    sessions: &[SessionId],
+) {
     let sessions = sessions
         .iter()
         .map(|session| InventorySession {
@@ -191,7 +206,7 @@ fn announce(link: &Link, instance: &Locator, revision: u64, sessions: &[SessionI
                 kind: ProcessKind::Tui,
             },
             private: false,
-            epoch: Counter(revision),
+            epoch: tenure,
         })
         .collect();
     link.control()
@@ -374,6 +389,38 @@ fn the_first_tui_to_announce_a_session_holds_it_until_it_lets_go() {
     assert_eq!(while_both, Some(first_instance));
     assert_eq!(announced_again, Some(second_instance));
     assert_eq!(tuis, 1);
+}
+
+/// A TUI that lets a session go and announces it again over the same link,
+/// under the same tenure, holds it under a new claim, which no channel
+/// relayed under its first claim reaches.
+#[test]
+fn a_tui_that_announces_a_session_again_holds_it_under_a_new_claim() {
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let [node_root, tui_root] = [NODE_ROOT, FIRST_ROOT].map(|name| folder(&state, name));
+    let node = Node::start(&storage, &node_root);
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    let runtime = runtime();
+    let instance = random_id().unwrap();
+    let session = SessionId::generate();
+    let (link, _driven) = runtime.block_on(link_as(
+        &node_socket(&storage),
+        store.identity(),
+        hello_of(store.identity(), &instance, ProcessKind::Tui, &tui_root),
+    ));
+    let claim = || node.links.holder(session).map(|holder| holder.claim);
+
+    announce_under(&link, &instance, 1, TENURE, &[session]);
+    eventually(NEVER_ANNOUNCED, || claim().is_some());
+    let first = claim();
+    announce_under(&link, &instance, 2, TENURE, &[]);
+    announce_under(&link, &instance, 3, TENURE, &[session]);
+    eventually(NEVER_CLAIMED_ANEW, || {
+        claim().is_some_and(|claim| Some(claim) != first)
+    });
+    drop(link);
+    node.stop().unwrap();
 }
 
 #[test]

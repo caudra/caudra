@@ -96,6 +96,8 @@ struct Tuis {
     /// Each session a TUI announced, with every TUI that announces it, in
     /// the order they did. The first holds it.
     claims: BTreeMap<SessionId, Vec<SessionHolder>>,
+    /// The number the latest claim took.
+    last_claim: u64,
 }
 
 struct LinkedTui {
@@ -109,12 +111,14 @@ struct LinkedTui {
 }
 
 /// The TUI that holds a session: its instance, the link it holds it over,
-/// and its tenure of the session.
+/// its tenure of the session, and the number of its claim, new each time
+/// it comes to announce the session or its tenure of it changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SessionHolder {
     pub instance: Locator,
     pub generation: u64,
     pub tenure: Counter,
+    pub claim: u64,
 }
 
 impl Tuis {
@@ -448,7 +452,8 @@ impl TuiLinks {
             .iter()
             .map(|(session, announced)| (*session, announced.epoch))
             .collect();
-        let mut tuis = self.lock();
+        let mut guard = self.lock();
+        let tuis = &mut *guard;
         let Some(tui) = tuis
             .linked
             .get_mut(instance)
@@ -464,8 +469,15 @@ impl TuiLinks {
         tuis.claims.retain(|_, claims| !claims.is_empty());
         for (session, tenure) in held {
             let claims = tuis.claims.entry(session).or_default();
+            let mut claimed = || {
+                tuis.last_claim += 1;
+                tuis.last_claim
+            };
             if let Some(claim) = claims.iter_mut().find(|claim| claim.instance == *instance) {
-                claim.tenure = tenure;
+                if claim.tenure != tenure {
+                    claim.tenure = tenure;
+                    claim.claim = claimed();
+                }
                 continue;
             }
             if let Some(first) = claims.first() {
@@ -475,9 +487,10 @@ impl TuiLinks {
                 instance: instance.clone(),
                 generation,
                 tenure,
+                claim: claimed(),
             });
         }
-        drop(tuis);
+        drop(guard);
         self.changes.send_replace(());
     }
 
@@ -543,7 +556,7 @@ impl TuiSessions for TuiLinks {
             .filter(|(_, tui)| tui.shown.contains_key(&session))?;
         Some(TuiRoute {
             link: tui.link.clone(),
-            generation: claim.generation,
+            claim: claim.claim,
         })
     }
 

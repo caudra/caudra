@@ -10,6 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use axum::extract::Request;
+use axum::response::{IntoResponse, Response};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_agent::peers::{PeerHost, PeerSession, RequestIdentity, STATUS_QUEUED};
 use caudra_config::LinkService;
@@ -20,7 +22,7 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::testing::verified_local;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
-    Acceptor, Acting, ChannelKind, CloseCode, Link, LinkError, LinkOptions, NodeIdentity,
+    Acceptor, Acting, Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, NodeIdentity,
     OpenHeader, Session,
 };
 use caudra_providers::credentials::hub::{HubLeases as _, Lease};
@@ -30,11 +32,13 @@ use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::{OpenSession, SessionName};
 use futures_lite::future::block_on;
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
+use futures_util::FutureExt;
+use futures_util::future::{self, BoxFuture};
 use http::StatusCode;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::sync::watch;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +55,7 @@ use super::{
     NoSessions, PROMPT, PROTOCOL_VERSION, Rig, Showing, Socket, StatusStream, WAIT, dialer_holding,
     eventually, told_status,
 };
+use crate::acp_socket::NativeJoin;
 use crate::link::channels::{
     Relayed, Served, Told, TuiRoute, TuiSession, TuiSessions, admit_from_node, serve_link,
 };
@@ -59,9 +64,11 @@ use crate::link::dial::{Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeError, NodeParts, pair_hub};
 use crate::link::hub_leases::HubLeases;
 use crate::link::lending_relay::LendingRelay;
+use crate::link::limits::closed_policy;
 use crate::link::moves::{Moves, Runner};
 use crate::link::tui_links::StateKeyOnly;
-use crate::link::{WORKING, hello};
+use crate::link::{LiveNodePolicy, WORKING, hello};
+use crate::node::{AcpClient, Node};
 use crate::test_server::{private_dir, projects_of};
 
 const NODE_ROOT: &str = "node-root";
@@ -86,8 +93,11 @@ const NEVER_ANSWERED: &str = "the relayed channel never answered";
 const NEVER_ENDED: &str = "the node kept a channel to a session its TUI no longer holds";
 const REQUEST: &str = "request";
 const CONTROLLER: &str = "controller";
+const NEVER_JOINED: &str = "the TUI never began to join the session";
 const ECHOED: &[u8] = b"frames both ways";
 const TUI_GENERATION: u64 = 1;
+const FIRST_TENURE: Counter = Counter(1);
+const SECOND_TENURE: Counter = Counter(2);
 
 /// What the TUIs behind a node run, as the test sets it, each reached over
 /// one link once the test sets it.
@@ -126,6 +136,7 @@ impl TuiSessions for Behind {
             .clone()
     }
 
+    /// Numbers each claim by the runner's tenure.
     fn route(&self, session: SessionId) -> Option<TuiRoute> {
         let link = self
             .link
@@ -134,10 +145,10 @@ impl TuiSessions for Behind {
             .clone()?;
         self.sessions()
             .iter()
-            .any(|shown| shown.id == session)
-            .then_some(TuiRoute {
+            .find(|shown| shown.id == session)
+            .map(|shown| TuiRoute {
                 link,
-                generation: TUI_GENERATION,
+                claim: shown.runner.tenure.0,
             })
     }
 
@@ -153,14 +164,22 @@ impl TuiSessions for Behind {
 /// `session` as TUI `instance` runs it, telling `told`.
 fn run_by(session: SessionId, instance: &Locator, told: Option<Told>) -> TuiSession {
     TuiSession {
+        told,
+        ..run_under(session, instance, FIRST_TENURE)
+    }
+}
+
+/// `session` as TUI `instance` runs it under `tenure`, telling nothing.
+fn run_under(session: SessionId, instance: &Locator, tenure: Counter) -> TuiSession {
+    TuiSession {
         id: session,
         name: SessionName::Untitled,
         project: String::new(),
         runner: Runner {
             instance: instance.clone(),
-            tenure: Counter(1),
+            tenure,
         },
-        told,
+        told: None,
     }
 }
 
@@ -464,6 +483,13 @@ fn a_tui_links_its_paired_hub_itself_only_while_no_node_runs() {
 /// a TUI links to its node, serving `session` with [`Echo`] as its host,
 /// and the node's end of that link.
 async fn echoing_tui(node_key: NodeId, session: SessionId) -> (Link, Arc<Echo>, TempDir) {
+    let host = Arc::new(Echo::default());
+    let (link, state) = hosting_tui(node_key, session, Arc::clone(&host) as _).await;
+    (link, host, state)
+}
+
+/// [`echoing_tui`] with `host` as its host.
+async fn hosting_tui(node_key: NodeId, session: SessionId, host: Arc<dyn Node>) -> (Link, TempDir) {
     let state = private_dir();
     let root = state.path().canonicalize().unwrap();
     let identity = NodeIdentity::load_or_create(&root).unwrap();
@@ -493,9 +519,8 @@ async fn echoing_tui(node_key: NodeId, session: SessionId) -> (Link, Arc<Echo>, 
     .unwrap();
     tokio::spawn(tui_driver);
     tokio::spawn(node_driver);
-    let host = Arc::new(Echo::default());
     let served = Served {
-        node: Arc::clone(&host) as _,
+        node: host,
         sessions: Arc::new(Shown(session)),
         holder: Holder {
             instance: instance.clone(),
@@ -513,7 +538,49 @@ async fn echoing_tui(node_key: NodeId, session: SessionId) -> (Link, Arc<Echo>, 
     tokio::spawn(async move {
         serve_link(tui_link, &node_identity, served, None, None, None, None).await
     });
-    (node_link, host, state)
+    (node_link, state)
+}
+
+/// A host that begins to join each session it is asked for and never
+/// finishes, telling `joining` each time.
+#[derive(Default)]
+struct Stalled {
+    joining: Notify,
+}
+
+impl Node for Stalled {
+    fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        None
+    }
+
+    fn http(&self, _: Request) -> BoxFuture<'static, Response> {
+        future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
+    }
+
+    fn join_native(&self, _: SessionId, _: String, _: bool) -> Option<NativeJoin> {
+        self.joining.notify_one();
+        Some(future::pending().boxed())
+    }
+}
+
+/// What `channel` sends back of [`ECHOED`].
+async fn echo(channel: &mut Channel) -> Vec<u8> {
+    channel.write_all(ECHOED).await.unwrap();
+    let mut echoed = vec![0; ECHOED.len()];
+    time::timeout(WAIT, channel.read_exact(&mut echoed))
+        .await
+        .expect(NEVER_ANSWERED)
+        .unwrap();
+    echoed
+}
+
+/// Waits until `channel` ends.
+async fn ended(channel: &mut Channel) {
+    let mut rest = Vec::new();
+    time::timeout(WAIT, channel.read_to_end(&mut rest))
+        .await
+        .expect(NEVER_ENDED)
+        .ok();
 }
 
 /// A native channel to the session at `address`, for a process of the
@@ -549,23 +616,180 @@ async fn a_node_relays_a_native_channel_to_its_tui_until_the_tui_no_longer_shows
     };
 
     let mut channel = open().await.unwrap();
-    channel.write_all(ECHOED).await.unwrap();
-    let mut echoed = vec![0; ECHOED.len()];
-    time::timeout(WAIT, channel.read_exact(&mut echoed))
-        .await
-        .expect(NEVER_ANSWERED)
-        .unwrap();
+    let echoed = echo(&mut channel).await;
     behind.set(Vec::new());
-    let mut rest = Vec::new();
-    time::timeout(WAIT, channel.read_to_end(&mut rest))
-        .await
-        .expect(NEVER_ENDED)
-        .ok();
+    ended(&mut channel).await;
     let refused = open().await.map(drop).map_err(|error| error.close_code());
 
     assert_eq!(echoed, ECHOED);
     assert_eq!(host.joined(), [(session, CONTROLLER.to_owned())]);
     assert_eq!(refused, Err(CloseCode::PolicyDenied));
+}
+
+/// A node and a TUI of it that hold one session: the node's own copy wins
+/// for channels as it does in what the node announces.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_node_holds_too_is_the_nodes_for_channels_as_in_its_inventory() {
+    let session = SessionId::generate();
+    let showing = Arc::new(Showing::default());
+    let behind = Behind::new(Vec::new());
+    let state = private_dir();
+    let link = NativeLink::relaying(
+        Arc::clone(&showing) as _,
+        node_relaying(Arc::clone(&behind) as _, &state),
+    )
+    .await;
+    let (to_tui, tui_host, _state) = echoing_tui(link.node_key.parse().unwrap(), session).await;
+    behind.reach_over(to_tui);
+    behind.set(vec![run_by(session, &link.instance, None)]);
+    let mut control = link.hub.control();
+    let open = || async {
+        time::timeout(WAIT, link.hub.open(native_header(link.address(session))))
+            .await
+            .expect(NEVER_ANSWERED)
+            .unwrap()
+    };
+
+    let mut relayed = open().await;
+    let relayed_echo = echo(&mut relayed).await;
+    showing.add(session);
+    ended(&mut relayed).await;
+    let shown = inventory_where(&mut control, |sessions| {
+        entry(sessions, session).is_some_and(|entry| entry.holder.kind == ProcessKind::Headless)
+    })
+    .await;
+    let mut own = open().await;
+    let own_echo = echo(&mut own).await;
+
+    assert_eq!([relayed_echo, own_echo], [ECHOED; 2]);
+    assert_eq!(tui_host.joined(), [(session, CONTROLLER.to_owned())]);
+    assert_eq!(link.host.joined(), [(session, CONTROLLER.to_owned())]);
+    assert!(entry(&shown, session).is_some(), "{shown:?}");
+}
+
+/// A TUI that lets a session go and announces it again before the node
+/// looks holds it under a new claim, which a channel relayed under the
+/// first never reaches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_channel_ends_once_its_tui_claims_the_session_anew() {
+    let session = SessionId::generate();
+    let behind = Behind::new(Vec::new());
+    let state = private_dir();
+    let link = NativeLink::relaying(
+        Arc::new(NoSessions),
+        node_relaying(Arc::clone(&behind) as _, &state),
+    )
+    .await;
+    let (to_tui, host, _state) = echoing_tui(link.node_key.parse().unwrap(), session).await;
+    behind.reach_over(to_tui);
+    behind.set(vec![run_under(session, &link.instance, FIRST_TENURE)]);
+    let open = || async {
+        time::timeout(WAIT, link.hub.open(native_header(link.address(session))))
+            .await
+            .expect(NEVER_ANSWERED)
+            .unwrap()
+    };
+
+    let mut first = open().await;
+    echo(&mut first).await;
+    behind.set(vec![run_under(session, &link.instance, SECOND_TENURE)]);
+    ended(&mut first).await;
+    let mut second = open().await;
+    let echoed = echo(&mut second).await;
+
+    assert_eq!(echoed, ECHOED);
+    assert_eq!(host.joined().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_refuses_a_channel_its_tui_still_opens_once_the_tui_lets_the_session_go() {
+    let session = SessionId::generate();
+    let behind = Behind::new(Vec::new());
+    let state = private_dir();
+    let link = NativeLink::relaying(
+        Arc::new(NoSessions),
+        node_relaying(Arc::clone(&behind) as _, &state),
+    )
+    .await;
+    let stalled = Arc::new(Stalled::default());
+    let node_key = link.node_key.parse().unwrap();
+    let (to_tui, _state) = hosting_tui(node_key, session, Arc::clone(&stalled) as _).await;
+    behind.reach_over(to_tui);
+    behind.set(vec![run_by(session, &link.instance, None)]);
+    let (hub, header) = (link.hub.clone(), native_header(link.address(session)));
+
+    let opening = tokio::spawn(async move { hub.open(header).await.map(drop) });
+    time::timeout(WAIT, stalled.joining.notified())
+        .await
+        .expect(NEVER_JOINED);
+    behind.set(Vec::new());
+    let opened = time::timeout(WAIT, opening)
+        .await
+        .expect(NEVER_ANSWERED)
+        .unwrap();
+
+    assert_eq!(
+        opened.map_err(|error| error.close_code()),
+        Err(CloseCode::PolicyDenied)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_closes_a_relayed_native_channel_once_it_pauses_and_refuses_another() {
+    let session = SessionId::generate();
+    let behind = Behind::new(Vec::new());
+    let state = private_dir();
+    let policy = LiveNodePolicy::new(closed_policy());
+    let link = NativeLink::relaying_under(
+        Arc::new(NoSessions),
+        node_relaying(Arc::clone(&behind) as _, &state),
+        policy.clone(),
+    )
+    .await;
+    let (to_tui, _host, _state) = echoing_tui(link.node_key.parse().unwrap(), session).await;
+    behind.reach_over(to_tui);
+    behind.set(vec![run_by(session, &link.instance, None)]);
+    let open = || async {
+        time::timeout(WAIT, link.hub.open(native_header(link.address(session))))
+            .await
+            .expect(NEVER_ANSWERED)
+    };
+
+    let mut channel = open().await.unwrap();
+    let echoed = echo(&mut channel).await;
+    policy.set_paused(true).unwrap();
+    ended(&mut channel).await;
+    let refused = open().await.map(drop).map_err(|error| error.close_code());
+
+    assert_eq!(echoed, ECHOED);
+    assert_eq!(refused, Err(CloseCode::PolicyDenied));
+}
+
+/// A session another TUI comes to run is told again under its new tenure,
+/// even where it does what it did, as the hub forgets what it heard of the
+/// session under the tenure before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_tells_what_a_session_does_again_once_another_tui_runs_it() {
+    let session = SessionId::generate();
+    let (first, second) = (random_id().unwrap(), random_id().unwrap());
+    let behind = Behind::new(vec![run_by(session, &first, Some(working()))]);
+    let state = private_dir();
+    let link = NativeLink::relaying(
+        Arc::new(NoSessions),
+        node_relaying(Arc::clone(&behind) as _, &state),
+    )
+    .await;
+    let mut control = link.hub.control();
+    let epoch = |sessions: &[InventorySession]| entry(sessions, session).map(|entry| entry.epoch);
+
+    let shown = inventory_where(&mut control, |sessions| epoch(sessions).is_some()).await;
+    let before = status_of(&mut control, session).await;
+    behind.set(vec![run_by(session, &second, Some(working()))]);
+    let moved = inventory_where(&mut control, |sessions| epoch(sessions) != epoch(&shown)).await;
+    let after = status_of(&mut control, session).await;
+
+    assert!(epoch(&moved) > epoch(&shown), "{moved:?} {shown:?}");
+    assert_eq!([before, after], [WORKING; 2]);
 }
 
 /// A JSON-RPC request.

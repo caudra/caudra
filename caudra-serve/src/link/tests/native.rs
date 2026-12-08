@@ -40,7 +40,7 @@ use crate::link::channels::{
 };
 use crate::link::moves::Moves;
 use crate::link::registry::Grant;
-use crate::link::{LINK_PATH, hello, now_ms};
+use crate::link::{LINK_PATH, LiveNodePolicy, hello, now_ms};
 use crate::node::{AcpClient, Node};
 use crate::sessions::tests::Message as StoredMessage;
 use crate::test_server::{no_status, private_dir, projects_of};
@@ -140,28 +140,39 @@ pub(super) struct NativeLink {
     pub(super) node_key: String,
     /// The node's process, as its inventory names it.
     pub(super) instance: Locator,
-    host: Arc<Echo>,
+    pub(super) host: Arc<Echo>,
     _state: [TempDir; 2],
 }
 
 impl NativeLink {
     async fn start(sessions: Arc<dyn SessionSource>) -> Self {
-        Self::start_in(private_dir(), sessions, true, None).await
+        Self::start_in(private_dir(), sessions, true, None, None).await
     }
 
     /// [`Self::start`] for a node that shows its hub the sessions of its
     /// TUIs `relayed` as its own too.
     pub(super) async fn relaying(sessions: Arc<dyn SessionSource>, relayed: Relayed) -> Self {
-        Self::start_in(private_dir(), sessions, true, Some(relayed)).await
+        Self::start_in(private_dir(), sessions, true, Some(relayed), None).await
+    }
+
+    /// [`Self::relaying`] for a node whose hubs reach it as `policy` lets
+    /// them.
+    pub(super) async fn relaying_under(
+        sessions: Arc<dyn SessionSource>,
+        relayed: Relayed,
+        policy: LiveNodePolicy,
+    ) -> Self {
+        Self::start_in(private_dir(), sessions, true, Some(relayed), Some(policy)).await
     }
 
     /// Links a node of the state in `node_state` to a hub that offers
-    /// `native` only when `hub_native`.
+    /// `native` only when `hub_native`, under `policy` where it names one.
     async fn start_in(
         node_state: TempDir,
         sessions: Arc<dyn SessionSource>,
         hub_native: bool,
         relayed: Option<Relayed>,
+        policy: Option<LiveNodePolicy>,
     ) -> Self {
         let hub_state = private_dir();
         let hub = link_hub(&hub_state.path().canonicalize().unwrap());
@@ -226,8 +237,12 @@ impl NativeLink {
             },
             relayed,
         };
+        let policy = policy.map(|policy| {
+            let admitted = policy.snapshot().revision;
+            (policy, admitted)
+        });
         tokio::spawn(async move {
-            serve_link(node_link, &hub_key, served, None, None, None, None).await
+            serve_link(node_link, &hub_key, served, policy, None, None, None).await
         });
         Self {
             hub: hub_link,
@@ -333,7 +348,7 @@ async fn a_session_the_nodes_store_saved_is_told(hub_native: bool, expected: &[&
         id: session.id,
         asked: AtomicUsize::default(),
     };
-    let link = NativeLink::start_in(node_state, Arc::new(source), hub_native, None).await;
+    let link = NativeLink::start_in(node_state, Arc::new(source), hub_native, None, None).await;
 
     let mut control = link.hub.control();
     let mut heard = Vec::new();
@@ -394,7 +409,7 @@ async fn a_node_announces_each_session_as_its_store_names_it() {
     let mut session = StoredSession::<StoredMessage, Value, Value>::new(MODEL, CWD);
     store.save(&session, None).unwrap();
     let source = HostedSessions::new(Agent::holding(session.id), no_status(), state);
-    let link = NativeLink::start_in(node_state, Arc::new(source), true, None).await;
+    let link = NativeLink::start_in(node_state, Arc::new(source), true, None, None).await;
     let mut control = link.hub.control();
     announced_as(&mut control, session.id, "", None).await;
 

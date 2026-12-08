@@ -7,6 +7,7 @@
 //! refused before any node hears of it. A `mail` channel goes to the hub's
 //! mail router instead.
 
+use std::pin::pin;
 use std::sync::Arc;
 
 use caudra_link::control::{Control, Message};
@@ -196,6 +197,8 @@ async fn shows(host: &NativeHost, session: SessionId) -> bool {
 /// said all it will, until both have. A side that fails, the holder's link
 /// ending, a relay dropped as the opener's link ends, or `revoked`
 /// resolving with why, ends both, each told why on its link's `control`.
+/// The opener is refused with why when `revoked` resolves before the holder
+/// answered.
 pub(super) async fn relay(
     header: OpenHeader,
     responder: Responder,
@@ -203,11 +206,19 @@ pub(super) async fn relay(
     holder: Link,
     revoked: impl Future<Output = CloseCode>,
 ) {
-    let relayed = match holder.open(header).await {
+    let mut revoked = pin!(revoked);
+    let opened = tokio::select! {
+        biased;
+        code = &mut revoked => Err(code),
+        opened = holder.open(header) => opened.map_err(|error| {
+            tracing::debug!(%error, "the holder refused a relayed channel");
+            error.close_code()
+        }),
+    };
+    let relayed = match opened {
         Ok(relayed) => relayed,
-        Err(error) => {
-            tracing::debug!(%error, "the holder refused a relayed native channel");
-            let _ = responder.refuse(error.close_code());
+        Err(code) => {
+            let _ = responder.refuse(code);
             return;
         }
     };

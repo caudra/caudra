@@ -33,6 +33,7 @@ use tokio::time;
 
 use super::dial::Hub;
 use super::headless::host_label;
+#[cfg(unix)]
 use super::relay::relay;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
@@ -44,6 +45,7 @@ const MAX_MAIL_TASKS: usize = 256;
 /// of its state again, after the node held no hub's mail or the channel
 /// ended.
 const NODE_MAIL_RETRY: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const NO_MAIL_HOLDER: &str = "refused a TUI's mail channel: no hub holds this machine's mail now";
 /// Mail channels one link holds open at once. A node opens one for itself
 /// and one for each TUI it carries the mail of, which no machine runs this
@@ -391,6 +393,7 @@ impl NodeMail {
     /// `control` belongs to, header and frames unchanged, to the hub that
     /// holds the mail now, until either side ends it or the mail moves to
     /// another hub. Refused while no hub holds it.
+    #[cfg(unix)]
     pub(crate) async fn bridge(&self, header: OpenHeader, responder: Responder, control: Control) {
         let mut holder = self.holder.subscribe();
         let Some(route) = holder.borrow_and_update().clone() else {

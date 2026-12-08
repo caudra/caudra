@@ -1742,7 +1742,8 @@ impl LinkHub {
     }
 
     /// Replaces what `instance` of node `id` announced with `sessions`, and
-    /// forgets what processes of the node that are gone announced. The
+    /// forgets what processes of the node that are gone announced. What it
+    /// told a session does stays only while its tenure of it does. The
     /// node's projects, which embed its sessions, are fetched again when
     /// what the session lists show of them changed.
     fn announce(self: &Arc<Self>, id: &str, instance: &Locator, sessions: Vec<InventorySession>) {
@@ -1761,15 +1762,19 @@ impl LinkHub {
         attached.inventoried = true;
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
-        let mut kept: BTreeMap<SessionId, (Option<PaneState>, Option<StatusActivity>, bool)> =
-            BTreeMap::new();
+        let mut kept = BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
             let theirs = announced.holder.instance == *instance;
             if theirs {
                 kept.insert(
                     *session,
-                    (announced.state, announced.activity.take(), announced.saved),
+                    (
+                        announced.epoch,
+                        announced.state,
+                        announced.activity.take(),
+                        announced.saved,
+                    ),
                 );
             }
             let gone = !instances
@@ -1784,7 +1789,13 @@ impl LinkHub {
             let Ok(session) = announced.session.parse::<SessionId>() else {
                 continue;
             };
-            let (state, activity, saved) = kept.remove(&session).unwrap_or_default();
+            let (state, activity, saved) = match kept.remove(&session) {
+                Some((tenure, state, activity, saved)) if tenure == announced.epoch => {
+                    (state, activity, saved)
+                }
+                Some((.., saved)) => (None, None, saved),
+                None => (None, None, false),
+            };
             node.sessions.insert(
                 session,
                 Announced {

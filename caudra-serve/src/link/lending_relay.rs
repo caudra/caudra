@@ -13,10 +13,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_link::control::{Control, LeaseOutcome, Message};
+#[cfg(unix)]
+use caudra_link::control::LeaseOutcome;
+use caudra_link::control::{Control, Message};
 use caudra_link::identity::Locator;
 
-use super::hub_leases::{HubLeases, LEASE_WITHDRAWN};
+use super::hub_leases::HubLeases;
+#[cfg(unix)]
+use super::hub_leases::LEASE_WITHDRAWN;
 
 /// What the hub that manages the machine lends a node's TUIs, through the
 /// node.
@@ -76,6 +80,7 @@ impl Relaying {
 }
 
 impl LendingRelay {
+    #[cfg(unix)]
     pub(crate) fn new(leases: Arc<HubLeases>) -> Self {
         Self {
             leases,
@@ -90,6 +95,7 @@ impl LendingRelay {
     /// Takes `control` as the way to the TUI linked over the link of
     /// `generation`, and tells it what the hub that manages the machine
     /// lends now.
+    #[cfg(unix)]
     pub(super) fn attach(&self, generation: u64, control: Control) {
         let mut relaying = self.lock();
         if let Some((_, told)) = &relaying.lender
@@ -102,6 +108,7 @@ impl LendingRelay {
 
     /// Forgets the TUI linked over the link of `generation` and the
     /// requests it asked.
+    #[cfg(unix)]
     pub(super) fn detach(&self, generation: u64) {
         let mut relaying = self.lock();
         relaying.tuis.remove(&generation);
@@ -163,6 +170,7 @@ impl LendingRelay {
     /// request, whose answer goes back to that TUI, a quota reading, or what
     /// the TUI refused of the list. A request while no such hub links is
     /// refused at once.
+    #[cfg(unix)]
     pub(super) fn told_by(&self, generation: u64, message: Message) {
         let lender = self.lock().lender.as_ref().map(|(hub, _)| hub.clone());
         let reached =

@@ -50,7 +50,7 @@ use super::probe::{DirectOffer, DirectOffers, PunchOffer};
 use super::relay::relay;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
-    BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING,
+    BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING, blocking,
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
@@ -119,12 +119,13 @@ pub(crate) struct Told {
     pub activity: Option<StatusActivity>,
 }
 
-/// The link to the TUI that holds a session, and which of that TUI's links
-/// it is.
+/// The link to the TUI that holds a session, and the claim it holds it
+/// under, which ends once the TUI lets the session go, its tenure of it
+/// changes, or its link ends.
 #[derive(Clone)]
 pub(crate) struct TuiRoute {
     pub link: Link,
-    pub generation: u64,
+    pub claim: u64,
 }
 
 /// The sessions the TUIs linked to a node run.
@@ -404,13 +405,12 @@ async fn serve_channel(
             "the hub opened a channel"
         );
     }
-    if let Some(tuis) = served
-        .relayed
-        .as_ref()
-        .map(|relayed| Arc::clone(&relayed.tuis))
-        && let Some(routed) = routed(&header, served.node_key, tuis.as_ref())
+    if served.relayed.is_some()
+        && let Some(session) = addressed(&header, served.node_key)
+        && let Some(route) = claimed(&served, session).await
     {
-        return relay_to_tui(header, responder, control, tuis, routed, policy, activity).await;
+        let routed = (session, route);
+        return relay_to_tui(header, responder, control, served, routed, policy, activity).await;
     }
     if kind == ChannelKind::Native.as_str() {
         let host = served.native_host();
@@ -485,79 +485,115 @@ async fn serve_channel(
     }
 }
 
-/// The session `header` opens an `acp` or `native` channel to, and the
-/// link to the TUI of the node that holds it, while one does.
-fn routed(
-    header: &OpenHeader,
-    node_key: NodeId,
-    tuis: &dyn TuiSessions,
-) -> Option<(SessionId, TuiRoute)> {
+/// The session `header` opens an `acp` or `native` channel to.
+fn addressed(header: &OpenHeader, node_key: NodeId) -> Option<SessionId> {
     let address = header.session.as_deref()?;
     let kind = header.kind.as_str();
-    let session = if kind == ChannelKind::Acp.as_str() {
-        address.parse::<SessionRef>().ok()?.id()
+    if kind == ChannelKind::Acp.as_str() {
+        Some(address.parse::<SessionRef>().ok()?.id())
     } else if kind == ChannelKind::Native.as_str() {
-        native_session(address, node_key)?
+        native_session(address, node_key)
     } else {
-        return None;
-    };
-    Some((session, tuis.route(session)?))
+        None
+    }
+}
+
+/// Whether a TUI's claim on `session` stands beside `own`, the sessions the
+/// node's own host holds. The node's own copy of a session wins, in what it
+/// announces and for every channel to it.
+fn claimable(own: &[NodeSession], session: SessionId) -> bool {
+    own.iter().all(|held| held.id != session)
+}
+
+/// The link to the TUI of the node that holds `session`, while one does and
+/// [`claimable`] lets it. Reads the node's own sessions off the runtime's
+/// workers.
+async fn claimed(served: &Served, session: SessionId) -> Option<TuiRoute> {
+    let route = served.relayed.as_ref()?.tuis.route(session)?;
+    let own = Arc::clone(&served.sessions);
+    blocking(move || claimable(&own.sessions(), session))
+        .await
+        .unwrap_or(false)
+        .then_some(route)
 }
 
 /// Relays a channel the hub opened to a session a TUI of the node holds,
 /// header and bytes unchanged, to that TUI, which admits it again under its
-/// own policy. The relay ends once either side ends it, the TUI no longer
-/// holds the session over the link it was opened on, as when the session
-/// goes private or the TUI leaves, or the node turns linking off. A native
-/// channel is refused first while the node's own policy refuses any.
+/// own policy. The relay ends once either side ends it, the claim the TUI
+/// held the session under as it opened ends, as when the session goes
+/// private or the TUI leaves, or the node turns linking off. A native
+/// channel also ends, or is refused, while the node's own policy refuses
+/// any.
 async fn relay_to_tui(
     header: OpenHeader,
     responder: Responder,
     control: Control,
-    tuis: Arc<dyn TuiSessions>,
+    served: Arc<Served>,
     (session, route): (SessionId, TuiRoute),
     policy: Option<(LiveNodePolicy, Counter)>,
     activity: Option<(LinkActivity, Hub)>,
 ) {
-    if header.kind == ChannelKind::Native.as_str() {
-        let admitted = check_version(header.native_version)
-            .map_err(|_| CloseCode::VersionMismatch)
-            .and_then(|()| {
-                policy
-                    .as_ref()
-                    .map_or(Ok(()), |(policy, _)| native_allowed(&policy.in_effect()))
-            });
-        if let Err(code) = admitted {
-            tracing::debug!(?code, %session, "refused a native channel to a TUI's session");
-            let _ = responder.refuse(code);
-            return;
-        }
+    let native = header.kind == ChannelKind::Native.as_str();
+    if native && check_version(header.native_version).is_err() {
+        tracing::debug!(%session, "refused a native channel of another version to a TUI's session");
+        let _ = responder.refuse(CloseCode::VersionMismatch);
+        return;
     }
     let _client = activity.map(|(activity, hub)| activity.client(&hub));
     let disabled = async {
         let Some((policy, admitted)) = &policy else {
             return future::pending().await;
         };
-        policy.disabled_since(*admitted).await;
-        CloseCode::LinkDisabled
+        let disabled = async {
+            policy.disabled_since(*admitted).await;
+            CloseCode::LinkDisabled
+        };
+        if native {
+            future::or(disabled, native_refused(policy)).await
+        } else {
+            disabled.await
+        }
     };
-    let revoked = future::or(unrouted(tuis.as_ref(), session, route.generation), disabled);
+    let revoked = future::or(unclaimed(&served, session, route.claim), disabled);
     relay(header, responder, control, route.link, revoked).await;
 }
 
-/// Resolves once no TUI holds `session` over the link of `generation`: the
-/// TUI let it go or made it private, or that link ended.
-async fn unrouted(tuis: &dyn TuiSessions, session: SessionId, generation: u64) -> CloseCode {
-    let mut changes = tuis.changes();
-    while tuis
-        .route(session)
-        .is_some_and(|route| route.generation == generation)
-    {
-        if changes.changed().await.is_err() {
-            break;
+/// Resolves once the TUI no longer holds `session` under `claim`, or
+/// [`claimable`] no longer lets it: the TUI let it go or made it private,
+/// its link ended, or the node's own host came to hold it. Asks each time
+/// the TUIs tell a change, and as often as the node announces its sessions.
+async fn unclaimed(served: &Served, session: SessionId, claim: u64) -> CloseCode {
+    let mut changes = served
+        .relayed
+        .as_ref()
+        .map(|relayed| relayed.tuis.changes());
+    let mut ticks = time::interval(ANNOUNCE_EVERY);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = marked(&mut changes) => {}
+        }
+        if claimed(served, session)
+            .await
+            .is_none_or(|route| route.claim != claim)
+        {
+            return CloseCode::PolicyDenied;
         }
     }
-    CloseCode::PolicyDenied
+}
+
+/// Resolves once `policy` refuses every native channel, answering why.
+async fn native_refused(policy: &LiveNodePolicy) -> CloseCode {
+    let mut snapshots = policy.subscribe();
+    loop {
+        if let Err(code) = native_allowed(&snapshots.borrow_and_update()) {
+            return code;
+        }
+        if snapshots.changed().await.is_err() {
+            return future::pending().await;
+        }
+    }
 }
 
 /// Bridges an ACP channel to the node's host through two pipes, as a
@@ -947,13 +983,16 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
         let state_dir = served.projects.storage().clone();
         let known = told_saved.clone();
         let read = task::spawn_blocking(move || {
-            let mut sessions: BTreeMap<SessionId, Shown> = tuis
+            let own = source.sessions();
+            let run_by_tuis: Vec<_> = tuis
                 .map(|tuis| tuis.sessions())
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|session| claimable(&own, session.id))
                 .map(Shown::run_by_tui)
                 .collect();
-            sessions.extend(source.sessions().into_iter().map(Shown::own));
+            let sessions: BTreeMap<SessionId, Shown> =
+                own.into_iter().map(Shown::own).chain(run_by_tuis).collect();
             let saved = if tells_saved {
                 saved_open(&state_dir, sessions.keys().copied(), &known)
             } else {
@@ -990,7 +1029,10 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
             let Some(status) = &session.told else {
                 continue;
             };
-            if told_now.is_ok() && told.get(id).is_none_or(|told| told.told != session.told) {
+            let renewed = told_tenures.get(id) != tenures.get(id);
+            if told_now.is_ok()
+                && (renewed || told.get(id).is_none_or(|told| told.told != session.told))
+            {
                 revision += 1;
                 told_now = control.send(status.message(*id, Counter(revision)));
             }

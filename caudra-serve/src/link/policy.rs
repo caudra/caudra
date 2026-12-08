@@ -258,6 +258,7 @@ impl LiveNodePolicy {
     }
 
     /// Lets hubs reach `roots` too, in place of what `lender` lent before.
+    #[cfg(unix)]
     pub(crate) fn lend_roots(&self, lender: u64, roots: Vec<PathBuf>) -> io::Result<()> {
         self.relend(|lent| {
             lent.insert(lender, roots);
@@ -266,12 +267,14 @@ impl LiveNodePolicy {
 
     /// Takes back what `lender` lent. Channels hubs opened under it stay
     /// open: its folders were never the user's narrowing.
+    #[cfg(unix)]
     pub(crate) fn withdraw_roots(&self, lender: u64) -> io::Result<()> {
         self.relend(|lent| {
             lent.remove(&lender);
         })
     }
 
+    #[cfg(unix)]
     fn relend(&self, edit: impl FnOnce(&mut BTreeMap<u64, Vec<PathBuf>>)) -> io::Result<()> {
         self.publish(
             |current| {
@@ -430,6 +433,7 @@ mod tests {
 
     const INSIDE: &str = "inside";
     const OUTSIDE: &str = "outside";
+    #[cfg(unix)]
     const LENDER: u64 = 7;
 
     fn open_channel(source: &LiveNodePolicy, service: LinkService, cwd: &Path) -> ChannelPolicy {
@@ -615,6 +619,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn lent_roots_reach_hubs_until_withdrawn_and_leave_open_channels_open() {
         let root = TempDir::new().unwrap();
