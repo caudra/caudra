@@ -5,7 +5,6 @@ import { MAX_REVERT_BYTES, revertCheck, revertTurn, type RevertBlock, type Rever
 
 const PATH = "/project/budget.xlsx"
 const SESSION = "s"
-const INSTANCE = "second"
 const [V0, V1, V2, V9] = ["0", "1", "2", "9"].map((digit) => digit.repeat(64))
 const BYTES = new Uint8Array([80, 75, 3, 4])
 const WRITTEN = { hash: V0 }
@@ -42,11 +41,11 @@ describe("revertTurn", () => {
   test("reads the stored version the turn started from and writes it over the version the turn left", async () => {
     const send = mock(async (_path: string) => new Response(BYTES))
     const write = mock(async (_bytes: Uint8Array<ArrayBuffer>, _expected: string) => WRITTEN)
-    const hash = await revertTurn({ preimage: { sha256: V0, bytes: BYTES.length }, expected: V2 }, { instance: INSTANCE, session: SESSION }, send, write)
+    const hash = await revertTurn({ preimage: { sha256: V0, bytes: BYTES.length }, expected: V2 }, { session: SESSION }, send, write)
     expect(hash).toBe(V0)
     const url = new URL(send.mock.calls[0][0], "http://host")
     expect(url.pathname).toEndWith(`/media/${V0}`)
-    expect(Object.fromEntries(url.searchParams)).toEqual({ instance: INSTANCE, in_session: SESSION })
+    expect(Object.fromEntries(url.searchParams)).toEqual({ in_session: SESSION })
     expect(write.mock.calls).toEqual([[BYTES, V2]])
   })
 })

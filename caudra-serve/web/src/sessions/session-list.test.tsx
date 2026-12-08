@@ -42,7 +42,7 @@ import { IN_TERMINAL, moreSubagents, shellsLabel, STOPPING, subagentsLabel } fro
 import type { ChatTarget } from "@/chat/reveal"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
-import type { InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import { SEAT_SESSION, seatSession } from "#web/test/seat"
 import { hold, lift, tap, type At } from "#web/test/touch"
 
@@ -1019,8 +1019,8 @@ test("a working session no list held yet is asked for again once the list change
   expect(listSessions).toHaveBeenCalledTimes(2)
 })
 
-test("a session a linked process holds is asked for from that process", async () => {
-  const listSessions = mock(async (_cursor?: string, _archived?: boolean, _target?: InstanceTarget) =>
+test("a session a linked process holds is asked for from its node", async () => {
+  const listSessions = mock(async (_cursor?: string, _archived?: boolean, _target?: SocketTarget) =>
     onePage([])
   )
   const { store } = sessionsStore(heldAnswer, listSessions)
@@ -1037,11 +1037,7 @@ test("a session a linked process holds is asked for from that process", async ()
 
   await store.getState().learnSessions(["remote", "held", "local"])
 
-  expect(listSessions.mock.calls.map((call) => call[2])).toEqual([
-    { node: OTHER_NODE },
-    { node: OTHER_NODE, instance: OTHER_INSTANCE },
-    undefined,
-  ])
+  expect(listSessions.mock.calls.map((call) => call[2])).toEqual([{ node: OTHER_NODE }, { node: SELF_NODE }])
 })
 
 test("after a reload in a picked row, a working session a linked process holds lists by the title that process gives it", async () => {
@@ -1049,7 +1045,7 @@ test("after a reload in a picked row, a working session a linked process holds l
   storage.setItem(GROUP_KEY, JSON.stringify(APP_GROUP))
   const { answer } = groupedUnderApp(1)
   const holderPage = [{ ...listedIn("held", DOCS), title: HELD_TITLE }, listedIn("stranger", DOCS)]
-  const listSessions = mock(async (_cursor?: string, _archived?: boolean, target?: InstanceTarget) =>
+  const listSessions = mock(async (_cursor?: string, _archived?: boolean, target?: SocketTarget) =>
     onePage(target ? holderPage : [])
   )
   const { store } = sessionsStore(answer, listSessions, undefined, storage)

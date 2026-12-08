@@ -7,6 +7,10 @@ import { isLocalNode, nodeLabel, OFFLINE, useApp, type AppState } from "@/store"
 export const IN_TERMINAL = "in terminal"
 export const STOPPING = "Stopping"
 
+export function terminalOn(machine: string): string {
+  return `terminal on ${machine}`
+}
+
 export function moreSubagents(count: number): string {
   return `+${count} more`
 }
@@ -36,13 +40,15 @@ export function heldInTerminal(state: AppState, id: string): boolean {
   return status === undefined ? heldWhileNotLive(state, id) : status.state === null || status.holder === "terminal"
 }
 
-function Machine({ node }: { node: NodeId }) {
+/** The machine a session is on, or the terminal there that holds it. */
+function Machine({ node, terminal }: { node: NodeId; terminal: boolean }) {
   const label = useApp((state) => nodeLabel(state, node))
+  const Icon = terminal ? TerminalIcon : MonitorIcon
   return (
     <span className="flex min-w-0 items-center gap-1">
-      <MonitorIcon aria-hidden className="size-3 shrink-0" />
+      <Icon aria-hidden className="size-3 shrink-0" />
       <span className="truncate" data-testid="status-node">
-        {label}
+        {terminal ? terminalOn(label) : label}
       </span>
     </span>
   )
@@ -60,9 +66,10 @@ function QuietMark({ icon: Icon, words }: { icon: LucideIcon; words: string }) {
 
 /** Where a session is, when that is more than this server: the other
  * machine that lists or holds it, and a terminal that has it open. A process
- * of the server's own machine names no machine. A linked node's
- * session whose holder went offline may still run there, so it says only
- * that. A `quiet` one marks the terminal and the lost holder by icon alone. */
+ * of the server's own machine names no machine, and a terminal on another
+ * one shows as that machine's. A linked node's session whose holder went
+ * offline may still run there, so it says only that. A `quiet` one marks the
+ * terminal and the lost holder by icon alone. */
 export function SessionHolder({ id, node, quiet = false }: { id: string; node: NodeId; quiet?: boolean }) {
   const status = useSessionStatus(id)
   const held = useApp((state) => heldWhileNotLive(state, id))
@@ -70,6 +77,8 @@ export function SessionHolder({ id, node, quiet = false }: { id: string; node: N
   const owner = status?.held_by?.node ?? (node === SELF_NODE ? null : node)
   const machine = useApp((state) => (owner === null || isLocalNode(state, owner) ? null : owner))
   const offline = status?.offline === true
+  const remoteTerminal = !offline && machine !== null && status?.held_by?.kind === "tui"
+  const localTerminal = terminal && !remoteTerminal
   if (!offline && !terminal && machine === null) {
     return null
   }
@@ -80,7 +89,7 @@ export function SessionHolder({ id, node, quiet = false }: { id: string; node: N
       data-holder={status?.holder ?? (held ? "terminal" : undefined)}
       data-offline={offline || undefined}
     >
-      {quiet && (offline || terminal) ? (
+      {quiet && (offline || localTerminal) ? (
         <QuietMark icon={offline ? CloudOffIcon : TerminalIcon} words={offline ? OFFLINE : IN_TERMINAL} />
       ) : offline ? (
         <span className="flex min-w-0 items-center gap-1">
@@ -88,14 +97,14 @@ export function SessionHolder({ id, node, quiet = false }: { id: string; node: N
           <span className="truncate">{OFFLINE}</span>
         </span>
       ) : (
-        terminal && (
+        localTerminal && (
           <span className="flex min-w-0 items-center gap-1">
             <TerminalIcon aria-hidden className="size-3 shrink-0" />
             <span className="truncate">{IN_TERMINAL}</span>
           </span>
         )
       )}
-      {machine !== null && <Machine node={machine} />}
+      {machine !== null && <Machine node={machine} terminal={remoteTerminal} />}
     </span>
   )
 }

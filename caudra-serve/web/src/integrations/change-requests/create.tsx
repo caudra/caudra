@@ -63,7 +63,7 @@ export function CreateRequestForm({ host, repo, branch, context, defaultBranch, 
   const named = (tree: Worktree) => context.worktree ? keyOf(tree) === keyOf(context.worktree) : tree.id === context.client.worktreeId
   const tree = projects.flatMap(project => project.worktrees ?? []).find(named) ?? context.worktree ?? null
   const session = useApp(useShallow(state => composeSession(tree, state.activeSessionId, state.sessions, state.known)))
-  const supported = useApp(state => session !== null && (state.sessions[session.id] ? sessionFeatures(state, session.id) : featuresOf(state, nodeOf(session), session.instance)).includes(CHANGE_REQUEST_COMPOSE_FEATURE))
+  const supported = useApp(state => session !== null && (state.sessions[session.id] ? sessionFeatures(state, session.id) : featuresOf(state, { node: nodeOf(session) })).includes(CHANGE_REQUEST_COMPOSE_FEATURE))
   const compose = useApp(state => state.composeChangeRequest)
   const [templates, setTemplates] = useState<{ name: string; path: string; body: string }[]>([])
   const [template, setTemplate] = useState("")

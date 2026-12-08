@@ -8,7 +8,7 @@ import type { RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
-import type { InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import type { Failure, Msg } from "@/chat/machine/messages"
 
 /** Names the socket an effect runs over. */
@@ -18,17 +18,17 @@ interface Over {
 }
 
 export type Effect =
-  | { type: "OpenSocket"; key: string; target: InstanceTarget; channel: number }
+  | { type: "OpenSocket"; key: string; target: SocketTarget; channel: number }
   | { type: "CloseSocket"; key: string; channel: number }
   | { type: "StartTimer"; id: string; ms: number; then: Msg }
   | { type: "CancelTimer"; id: string }
   | { type: "ScheduleFlush" }
   | (Over & { type: "ListPage"; restoration: number; cursor?: string })
-  | { type: "AskDirectory"; target: InstanceTarget; sessionId: string; restoration: number }
+  | { type: "AskDirectory"; target: SocketTarget; sessionId: string; restoration: number }
   | { type: "AbortDirectories"; key: string }
   | (Over & { type: "Load"; restoration: number; sessionId: string; cwd: string })
-  | { type: "FetchHolder"; target: InstanceTarget; restoration: number; sessionId: string }
-  | { type: "AskWhereReopened"; target: InstanceTarget; sessionId: string }
+  | { type: "FetchHolder"; target: SocketTarget; restoration: number; sessionId: string }
+  | { type: "AskWhereReopened"; target: SocketTarget; sessionId: string }
   | (Over & {
       type: "Send"
       sessionId: string

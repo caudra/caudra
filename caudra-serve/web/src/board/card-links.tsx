@@ -190,7 +190,7 @@ function LinkSession({ tree, linked, disabled, link }: { tree: Worktree; linked:
   useEffect(() => {
     if (!open) return
     let current = true
-    const api = sessionsApi(fetch, localStorage, nodeOf(tree), tree.instance)
+    const api = sessionsApi(fetch, localStorage, nodeOf(tree))
     const checkouts = project?.worktrees?.map(worktree => ({ checkout: worktreeName(worktree), group: worktree.main ? projectGroup(project) : worktreeGroup(worktree) }))
       ?? [{ checkout: worktreeName(tree), group: worktreeGroup(tree) }]
     void Promise.allSettled(checkouts.map(async ({ checkout, group }) => ({ checkout, sessions: (await api.grouped(group.sessions)).sessions }))).then(read => {

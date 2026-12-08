@@ -6,6 +6,7 @@ import { Toaster } from "sonner"
 
 import { toastsFromNow } from "#web/test/toasts"
 import { Refused } from "@/lib/api"
+import { testNodeId } from "@/test/ids"
 import type { FileSource } from "@/media/model"
 import { deckOptions, dispositionName, downloadDeck, DrawingExportMenu, EXPORT_UNAVAILABLE, exportRoute, slidePngName, useExports, type DeckExport } from "./drawing-export-menu"
 import type { PrintOptions } from "./drawing-print"
@@ -16,8 +17,9 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const PNG_NAMES = JSON.parse(readFileSync(new URL("./fixtures/slide-png-names.json", import.meta.url), "utf8")) as { number: number; title: string; step: number | null; name: string }[]
 const FILE: FileSource = { type: "file", path: "decks/talk.excalidraw", worktreeId: "tree 1" }
 const FILE_STEM = "talk"
-const TARGET = { tree: null, instance: "second" }
-const EXPORT_URL = "/api/n/self/worktrees/tree%201/drawing/export?instance=second"
+const LINKED = testNodeId("linked")
+const TARGET = { tree: null, node: LINKED }
+const EXPORT_URL = `/api/n/${LINKED}/worktrees/tree%201/drawing/export`
 const SHOWN = { text: '{"elements":[]}', hash: "a".repeat(64) }
 const PDF = deckOptions("pdf", "light")
 const PNGS = deckOptions("pngs", "light")

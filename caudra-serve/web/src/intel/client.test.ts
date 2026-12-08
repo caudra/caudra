@@ -37,12 +37,11 @@ afterEach(() => {
   globalThis.WebSocket = realWebSocket
   BrowserSocket.opened = []
 })
-test("intel uses the workbench's node, instance, bearer headers and cancellation", async () => {
+test("intel uses the workbench's node, bearer headers and cancellation", async () => {
   const calls: { path: string; init?: RequestInit }[] = []
-  const client = intelClient(workbenchClient("tree /", { node: NODE, instance: "process", token: () => "device", fetch: async (path, init) => { calls.push({ path, init }); return Response.json(STATUS) } }))
+  const client = intelClient(workbenchClient("tree /", { node: NODE, token: () => "device", fetch: async (path, init) => { calls.push({ path, init }); return Response.json(STATUS) } }))
   expect(await client.status()).toEqual(STATUS)
   expect(calls[0].path).toContain(`/n/${NODE}/worktrees/tree%20%2F/intel/status`)
-  expect(calls[0].path).toContain("instance=process")
   expect(new Headers(calls[0].init?.headers).get("Authorization")).toBe("Bearer device")
   const cancel = new AbortController()
   await expect(client.query("hover", { path: "a.ts", line: 0, character: 2, connection: "private" }, cancel.signal)).rejects.toThrow()

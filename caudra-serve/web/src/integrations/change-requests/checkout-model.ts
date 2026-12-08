@@ -6,7 +6,7 @@ import type { CheckoutSource, RequestRef } from "@/integrations/schema"
 const MAX_SLUG = 80
 
 export function sameWorktree(left: Worktree | null, right: Worktree | null): boolean {
-  return left !== null && right !== null && left.id === right.id && nodeOf(left) === nodeOf(right) && left.instance === right.instance
+  return left !== null && right !== null && left.id === right.id && nodeOf(left) === nodeOf(right)
 }
 
 export function checkoutRemote(tree: Worktree, request: Pick<RequestRef, "host" | "repo">, remoteNames: string[]): string | null {

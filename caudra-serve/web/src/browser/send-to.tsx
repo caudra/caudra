@@ -24,7 +24,7 @@ export const NO_TARGET = "No session"
 export const MAX_LISTED = 8
 
 /** What a browser tab shows of its project, and where a new session there starts. */
-export type TargetProject = Pick<Project, "root" | "name" | "instance">
+export type TargetProject = Pick<Project, "root" | "name">
 
 export interface SendTarget {
   project: TargetProject | undefined
@@ -39,7 +39,7 @@ function sendTargetIn(state: AppState, tab: BrowserTab, sessionId: string | null
   const works = at !== null && at.node === tab.node && (at.project === tab.project || (at.cwd !== null && project !== undefined && inProject(project, at.cwd)))
   const open = sessionId !== null && works ? { id: sessionId, title: state.sessions[sessionId]?.title || UNTITLED } : null
   return {
-    project: project && { root: project.root, name: project.name, instance: project.instance },
+    project: project && { root: project.root, name: project.name },
     sessions: projectSessions(project, open),
   }
 }
@@ -91,7 +91,7 @@ export function SendToMenu({ id, tab, project, sessions, target }: { id: TabId; 
             onSelect={() => {
               if (project === undefined) return
               setTarget(id, null)
-              void newSession(project.root, undefined, tab.node, project.instance)
+              void newSession(project.root, undefined, tab.node)
             }}
           >
             <PlusIcon />

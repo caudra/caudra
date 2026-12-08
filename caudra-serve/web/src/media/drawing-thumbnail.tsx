@@ -19,7 +19,7 @@ const OMISSIONS_JOINER = "; "
 export default function DrawingThumbnail({ item, hash }: { item: DrawingMedia; hash: string }) {
   const { ref, near } = useNear<HTMLSpanElement>()
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const session = useMediaSession()
   const theme = useResolvedTheme()
   const options = { theme, pixels: CARD_PIXELS, camera: item.camera }
@@ -33,13 +33,13 @@ export default function DrawingThumbnail({ item, hash }: { item: DrawingMedia; h
   useEffect(() => {
     if (url !== undefined || !near) return
     const controller = new AbortController()
-    itemPicture(shown.current.item, { tree: worktree(), node, instance, session }, shown.current.options, controller.signal).catch(
+    itemPicture(shown.current.item, { tree: worktree(), node, session }, shown.current.options, controller.signal).catch(
       (error: unknown) => {
         if (!controller.signal.aborted) setFailure({ key, error })
       }
     )
     return () => controller.abort()
-  }, [key, url, near, worktree, node, instance, session, attempt])
+  }, [key, url, near, worktree, node, session, attempt])
   const error = failure?.key === key ? failure.error : null
   const retry = () => {
     setFailure(null)

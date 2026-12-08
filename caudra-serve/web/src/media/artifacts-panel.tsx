@@ -46,7 +46,7 @@ type StrayMedia = { item?: MediaItem; error?: string }
 /** The session's artifacts, one at a time in a viewer, or all of them in a list. */
 export default function ArtifactsPanel() {
   const { search, sessionId, setPanel } = usePanel()
-  const { node, instance } = useMediaTarget(sessionId)
+  const { node } = useMediaTarget(sessionId)
   const worktree = useMediaWorktree(sessionId)
   // Renders again once the session's worktree is known, so its workbooks open live.
   useMediaWorktreeKey(sessionId)
@@ -55,13 +55,13 @@ export default function ArtifactsPanel() {
   const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
   const artifacts = useMemo(() => sessionArtifacts(itemsOf({ entities, turns })), [entities, turns])
   const selection = selectArtifact(artifacts, search)
-  const stray = useStrayMedia(selection === null ? search.media : undefined, node, instance)
+  const stray = useStrayMedia(selection === null ? search.media : undefined, node)
   const [listing, setListing] = useState(false)
   if (!signedIn) return <p className="media-placeholder">Sign in to view media.</p>
   const version = selection?.artifact.versions[selection.version]
   const shown = version?.item ?? stray.item
   const item = shown?.source?.type === "media"
-    ? { ...shown, source: { ...shown.source, node: shown.source.node ?? node, instance: shown.source.instance ?? instance } }
+    ? { ...shown, source: { ...shown.source, node: shown.source.node ?? node } }
     : shown
   const onDisk = item?.kind === "sheet" ? liveSheet(item, worktree()) : null
   const live = selection?.pinned === false ? onDisk : null
@@ -144,7 +144,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
   const capabilities = MEDIA_CAPABILITIES[item.kind]
   const { sessionId } = usePanel()
   const worktree = useMediaWorktree(sessionId)
-  const { node, instance } = useMediaTarget(sessionId)
+  const { node } = useMediaTarget(sessionId)
   const addToChat = useAddToChat()
   const openFile = useApp((state) => state.openFile)
   const [saving, setSaving] = useState<Saving | null>(null)
@@ -152,7 +152,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
   const shownCells = item.kind === "sheet" ? previewText(item) : undefined
   if (!source || source.type === "base64") return null
   const read = async (limit: number, tooLarge: string) => {
-    const { blob, truncated } = await boundedBlob(await mediaRequest(sourceUrl(source, worktree(), node, instance)), limit)
+    const { blob, truncated } = await boundedBlob(await mediaRequest(sourceUrl(source, worktree(), node)), limit)
     if (truncated) throw new Error(tooLarge)
     return blob
   }
@@ -170,7 +170,7 @@ function ArtifactActions({ item }: { item: MediaItem }) {
     const limit = capabilities.attach === "image" ? MAX_IMAGE_BYTES : MAX_TEXT_BYTES
     const { blob, omitted } =
       item.kind === "drawing"
-        ? await attachedPicture(item, { tree: worktree(), node, instance, session: sessionId ?? undefined }, limit)
+        ? await attachedPicture(item, { tree: worktree(), node, session: sessionId ?? undefined }, limit)
         : { blob: await read(limit + 1, TOO_LARGE_TO_ATTACH), omitted: [] }
     const name = item.kind === "drawing" ? `${artifactFileName(item)}${PICTURE_EXTENSION}` : artifactFileName(item, blob.type)
     let attachment: Attachment
@@ -222,15 +222,15 @@ function ArtifactActions({ item }: { item: MediaItem }) {
 
 /** A stored media hash a link names that this session's artifacts do not hold, read from the
  * media store. */
-function useStrayMedia(hash: string | undefined, node: MediaSource["node"], instance: string | undefined): StrayMedia {
+function useStrayMedia(hash: string | undefined, node: MediaSource["node"]): StrayMedia {
   const online = useApp((state) => state.connection === "online")
   const [resolved, setResolved] = useState<({ hash: string } & StrayMedia) | null>(null)
   useEffect(() => {
     if (!hash || !online) return
     const controller = new AbortController()
-    void mediaRequest(mediaUrl(hash, node, instance), { method: "HEAD", signal: controller.signal })
+    void mediaRequest(mediaUrl(hash, node), { method: "HEAD", signal: controller.signal })
       .then((response) => {
-        const source = { type: "media" as const, node, instance, sha256: hash, bytes: Number(response.headers.get("content-length")) || 0 }
+        const source = { type: "media" as const, node, sha256: hash, bytes: Number(response.headers.get("content-length")) || 0 }
         const kind = previewKind({ contentType: response.headers.get("content-type")?.split(";")[0] })
         if (!kind) throw new Error("This media format cannot be previewed.")
         const title = `${kind.toUpperCase()} preview`
@@ -241,7 +241,7 @@ function useStrayMedia(hash: string | undefined, node: MediaSource["node"], inst
         if (!controller.signal.aborted) setResolved({ hash, error: mediaError(error) })
       })
     return () => controller.abort()
-  }, [hash, online, node, instance])
+  }, [hash, online, node])
   return resolved !== null && resolved.hash === hash ? resolved : {}
 }
 

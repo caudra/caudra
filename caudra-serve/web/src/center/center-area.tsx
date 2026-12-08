@@ -105,7 +105,7 @@ function ChatContent({ tab, shown }: { tab: ChatTab; shown: boolean }) {
   const loaded = useApp((state) => state.sessions[tab.session] !== undefined)
   const openInBackground = useApp((state) => state.openInBackground)
   useEffect(() => {
-    if (shown && online && !loaded) openInBackground({ id: tab.session, cwd: null, title: null, node: tab.node, instance: tab.instance })
+    if (shown && online && !loaded) openInBackground({ id: tab.session, cwd: null, title: null, node: tab.node })
   }, [shown, online, loaded, tab, openInBackground])
   return (
     <MainPane>
@@ -163,7 +163,7 @@ function TabContent({ id }: { id: TabId }) {
     case "chat-new":
       return (
         <MainPane>
-          <NewChat placement={{ bind: id }} node={tab.node} instance={tab.instance} cwd={tab.cwd} prompt={offered ?? tab.prompt} complete={(session) => launched(id, session)} />
+          <NewChat placement={{ bind: id }} node={tab.node} cwd={tab.cwd} prompt={offered ?? tab.prompt} complete={(session) => launched(id, session)} />
         </MainPane>
       )
     case "change-request":

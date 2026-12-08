@@ -207,9 +207,9 @@ test("a commit a session made shows a chip that opens the session in a tab of it
 
 const LINKED_NODE = testNodeId("linked_node")
 test.each([
-  ["a terminal of another machine", { node: LINKED_NODE, instance: "i1", originsFromHub: false }, { node: LINKED_NODE, instance: "i1" }],
-  ["a terminal of the hub's machine", { node: LINKED_NODE, instance: "i1", originsFromHub: true }, {}],
-  ["the hub", { node: undefined, instance: undefined, originsFromHub: false }, {}],
+  ["a terminal of another machine", { node: LINKED_NODE, originsFromHub: false }, { node: LINKED_NODE }],
+  ["a terminal of the hub's machine", { node: LINKED_NODE, originsFromHub: true }, {}],
+  ["the hub", { node: undefined, originsFromHub: false }, {}],
 ])("a session named for a worktree %s serves opens there", (_, client, where) => {
   expect(originTarget(ORIGIN, client)).toEqual({ id: ORIGIN.session, title: ORIGIN.title, cwd: ORIGIN.cwd, ...where })
 })

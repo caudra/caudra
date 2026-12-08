@@ -4,7 +4,6 @@ import type { StateCreator } from "zustand/vanilla"
 import { chatTabId } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { canonicalNodePath, nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import type { InstanceTarget } from "@/nodes/routing"
 import { offerUndo, type Notifier } from "@/lib/notifier"
 import { within } from "@/lib/paths"
 import { shared, sharedBy } from "@/lib/share"
@@ -29,7 +28,6 @@ const groupSchema = z
     root: z.string(),
     sessions: z.string().transform(canonicalNodePath),
     node: nodeIdSchema.optional(),
-    instance: z.string().optional(),
   })
   .nullable()
 
@@ -116,8 +114,8 @@ export interface SessionsState {
    * innermost, else every project. */
   pickScopeOf: (id: string) => void
   /** Picks a row that lists `cwd` on `node`, as {@link pickScopeOf} does,
-   * when the row picked does not. An absent `instance` matches any. */
-  pickScopeAt: (node: NodeId, cwd: string, instance?: string) => void
+   * when the row picked does not. */
+  pickScopeAt: (node: NodeId, cwd: string) => void
   /** Lists every project when the row picked on an earlier load is not
    * among those `node` now lists. */
   projectsListed: (node: NodeId) => void
@@ -152,11 +150,9 @@ function learned(row: ListedSession, known: ListedSession | undefined): ListedSe
   }
 }
 
-/** The linked process that holds a session, as `status` tells it, or
- * nothing for the server's own. */
-function holderOf(status: SessionStatus | undefined): InstanceTarget | undefined {
-  if (status?.held_by) return { node: status.held_by.node, instance: status.held_by.instance }
-  return status?.node === undefined || status.node === SELF_NODE ? undefined : { node: status.node }
+/** The node that holds a session, as `status` tells it. */
+function holderOf(status: SessionStatus | undefined): NodeId {
+  return status?.held_by?.node ?? status?.node ?? SELF_NODE
 }
 
 function heldById(sessions: HeldSession[]): Record<string, number | null> {
@@ -166,7 +162,7 @@ function heldById(sessions: HeldSession[]): Record<string, number | null> {
 export function createSessionsSlice({ fetch, storage, tabStorage = storage, setTimeout, notify }: SessionsDeps): StateCreator<AppState, [], [], SessionsState> {
   return (set, get) => {
     /** The session routes of the node the picked row is on. */
-    const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group), group?.instance)
+    const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group))
     const message = (error: unknown) => failureText(error, get().refresh)
     /** Counts lists and searches asked for, so only the latest one shows. */
     let listing = 0
@@ -202,7 +198,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       if (change.title !== undefined) {
         const title = await renameSession(
           { sessionId: row.id, title: change.title },
-          sessionsApi(fetch, storage, nodeOf(row), row.instance).patch,
+          sessionsApi(fetch, storage, nodeOf(row)).patch,
           get().sessions[row.id]?.readiness === "ready" ||
             get().statuses[row.id]?.holder === "server",
           () => get().canRenameSession(row.id),
@@ -211,7 +207,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         get().sessionRenamed(row.id, title)
         return
       }
-      const placement = await sessionsApi(fetch, storage, nodeOf(row), row.instance).patch(row.id, change)
+      const placement = await sessionsApi(fetch, storage, nodeOf(row)).patch(row.id, change)
       const updated = { ...row, ...placement }
       const { listed, archived, search } = get()
       const replace = (rows: ListedSession[] | null, belongs: boolean) => {
@@ -320,19 +316,16 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
 
     async function learnSessions(ids: string[]) {
       const unasked = ids.filter((id) => !asked.has(id))
-      const byHolder = new Map<string, { target?: InstanceTarget; ids: string[] }>()
+      const byHolder = new Map<NodeId, string[]>()
       for (const id of unasked) {
         asked.add(id)
-        const target = holderOf(get().statuses[id])
-        const key = target ? `${target.node}/${target.instance ?? ""}` : SELF_NODE
-        const holder = byHolder.get(key) ?? { target, ids: [] }
-        holder.ids.push(id)
-        byHolder.set(key, holder)
+        const node = holderOf(get().statuses[id])
+        byHolder.set(node, [...(byHolder.get(node) ?? []), id])
       }
       await Promise.all(
-        [...byHolder.values()].map(async ({ target, ids }) => {
+        [...byHolder].map(async ([node, ids]) => {
           try {
-            const page = await get().listSessions(undefined, undefined, target)
+            const page = await get().listSessions(undefined, undefined, { node })
             const known = get().known
             const rows = page.sessions
               .filter((row) => ids.includes(row.id))
@@ -340,7 +333,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
             set({ known: { ...known, ...byId(rows) } })
           } catch (error) {
             for (const id of ids) asked.delete(id)
-            console.debug("could not list the sessions of", target?.node ?? SELF_NODE, error)
+            console.debug("could not list the sessions of", node, error)
           }
         })
       )
@@ -554,13 +547,13 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       learnSessions,
       projectsListed: (node) => {
         if (restored === null || nodeOf(restored) !== node) return
-        const { sessions, instance } = restored
+        const { sessions } = restored
         restored = null
         const rows = (projectsOf(get(), node) ?? []).flatMap((project) => [
           projectGroup(project),
           ...(project.worktrees ?? []).map(worktreeGroup),
         ])
-        if (!rows.some((row) => row.sessions === sessions && row.instance === instance)) get().pickProject(null)
+        if (!rows.some((row) => row.sessions === sessions)) get().pickProject(null)
       },
       pickProject: (group) => {
         restored = null
@@ -588,14 +581,14 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         const { known, sessions } = get()
         const session = Object.hasOwn(known, id) ? known[id] : sessions[id]
         if (!session?.cwd || get().center.tabs[chatTabId(id)] !== undefined) return
-        get().pickScopeAt(nodeOf(session), session.cwd, session.instance)
+        get().pickScopeAt(nodeOf(session), session.cwd)
       },
-      pickScopeAt: (node, cwd, instance) => {
+      pickScopeAt: (node, cwd) => {
         const { group } = get()
         if (group === null) return
-        const projects = projectsOf(get(), node)?.filter((project) => instance === undefined || project.instance === instance)
-        if (projects === undefined || projectsOf(get(), nodeOf(group)) === null) return
-        if (nodeOf(group) === node && (instance === undefined || group.instance === instance) && groupHolds(group, cwd, projects)) return
+        const projects = projectsOf(get(), node)
+        if (projects === null || projectsOf(get(), nodeOf(group)) === null) return
+        if (nodeOf(group) === node && groupHolds(group, cwd, projects)) return
         const shownAt = (row: SessionGroup) => get().scopeShownAt(row) ?? -Infinity
         const rows = groupsHolding(cwd, projects)
         get().pickProject(rows.reduce<SessionGroup | null>((best, row) => (best === null || shownAt(row) > shownAt(best) ? row : best), null))

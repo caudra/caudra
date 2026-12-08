@@ -242,9 +242,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
 
       const addressed = await page.evaluate(async ({ id, path, tokenKey }) => {
         const headers = { Authorization: `Bearer ${localStorage.getItem(tokenKey)}`, "Content-Type": "application/json" }
-        const nodes = await (await fetch("/api/nodes", { headers })).json()
-        const instance = nodes.find((node: { id: string }) => node.id === id).instances[0].instance
-        const reply = await fetch(`/api/n/${id}/projects?instance=${encodeURIComponent(instance)}`, {
+        const reply = await fetch(`/api/n/${id}/projects`, {
           method: "POST", headers, body: JSON.stringify({ path }),
         })
         return { status: reply.status, body: await reply.text() }

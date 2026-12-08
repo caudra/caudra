@@ -9,8 +9,8 @@ export const START_FAILED = "Could not start the session"
 const START_MODEL_FEATURE = "session/new/model"
 
 /** The models a session on `node` may start on, or null while the node lists none or takes no model at start. */
-export function startModels(state: AppState, node: NodeId, instance?: string): ModelCatalog | null {
-  return featuresOf(state, node, instance).includes(START_MODEL_FEATURE) ? modelsOf(state, node, instance) : null
+export function startModels(state: AppState, node: NodeId): ModelCatalog | null {
+  return featuresOf(state, { node }).includes(START_MODEL_FEATURE) ? modelsOf(state, { node }) : null
 }
 
 export interface StartOptions {
@@ -24,17 +24,17 @@ export interface StartOptions {
 }
 
 /** Why the machine at `place` starts no session now, or null when it does. The server's own always does. */
-export function placeRefusal(state: AppState, place: Pick<SessionPlace, "node" | "instance">): string | null {
-  const machine = remoteMachines(state).find((remote) => remote.id === place.node)
-  return machine === undefined ? null : newSessionRefusal(machine, place.instance)
+export function placeRefusal(state: AppState, node: NodeId): string | null {
+  const machine = remoteMachines(state).find((remote) => remote.id === node)
+  return machine === undefined ? null : newSessionRefusal(machine)
 }
 
 /** Starts a session at `place` and shows it as `placement` says. Resolves to
  * the session's id, and rejects with why it did not start. */
 export async function startSession(store: AppStore, place: SessionPlace, { model, placement, text = "", attachments = [], sends = true }: StartOptions = {}): Promise<string> {
-  const refusal = placeRefusal(store.getState(), place)
+  const refusal = placeRefusal(store.getState(), place.node)
   if (refusal !== null) throw new Error(refusal)
-  const session = await store.getState().newSession(place.cwd, model, place.node, place.instance, placement)
+  const session = await store.getState().newSession(place.cwd, model, place.node, placement)
   const state = store.getState()
   if (session === null) throw new Error(state.chatError ?? START_FAILED)
   const draft = { text: text.trim(), attachments }

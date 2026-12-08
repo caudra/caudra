@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import type { LinkEnd } from "@/lib/link-end"
 import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
 import { LinkingUnavailable, nodesApi, type Invitation, type LinkedNode } from "@/nodes/api"
-import { instanceKey, instancePolicy, NO_INSTANCE, sessionTarget } from "@/nodes/routing"
+import { instancePolicy, NO_INSTANCE, sessionOn, targetKey } from "@/nodes/routing"
 import type { NodePresence } from "@/events/stream"
 import type { AppState } from "@/store"
 import { chatOpenFor, sessionNode, waitsForChat } from "@/store/chat"
@@ -114,9 +114,9 @@ export function servesTerminals(node: LinkedNode): boolean {
 }
 
 /** Why `node` starts no session for this server now, or null when it does. */
-export function newSessionRefusal(node: LinkedNode, instance?: string): string | null {
+export function newSessionRefusal(node: LinkedNode): string | null {
   if (!node.online) return OFFLINE
-  const policies = node.instances.filter((row) => instance === undefined || row.instance === instance).map(({ policy }) => policy)
+  const policies = node.instances.map(({ policy }) => policy)
   if (policies.length === 0) return NO_INSTANCE
   if (policies.every((policy) => policy.paused)) return PAUSED
   return policies.some((policy) => !policy.paused && policy.allow_new_sessions) ? null : NO_NEW_SESSIONS
@@ -171,15 +171,14 @@ export function sendsLater(state: AppState, sessionId: string): boolean {
 }
 
 function reachOf(state: AppState, node: NodeId, sessionId: string | null): Reach {
-  const instance = sessionId === null ? undefined : sessionTarget(state, sessionId).instance ?? state.statuses[sessionId]?.held_by?.instance
-  const chat = state.nodeChats[instanceKey(node, instance)]
+  const chat = state.nodeChats[targetKey(sessionId === null ? { node } : sessionOn(node, sessionId))]
   const listed = listedNode(state, node)
   if (listed?.revoked_at != null) return "revoked"
   if (chat?.ended) return chat.ended
   if (listed?.online === false && listed.incompatible === true) return "version"
   if ((sessionId !== null && state.statuses[sessionId]?.offline) || listed?.online === false) return "offline"
   if (chat?.connection === "reconnecting" || chat?.connection === "connecting") return "reconnecting"
-  if (instancePolicy(listed, instance)?.paused) return "paused"
+  if (instancePolicy(listed, sessionId === null ? undefined : state.statuses[sessionId]?.held_by?.instance)?.paused) return "paused"
   return "online"
 }
 

@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
+import { sessionOn, targetKey } from "@/nodes/routing"
 import { MachineChip, MachineName, REACH_TEXT } from "#web/nodes/machine"
 import { createAppStore, machineOf, StoreContext, type AppStore, type Reach } from "@/store"
 
@@ -44,7 +45,7 @@ function store({ ended, connection = "open", offline = false, listed = {} }: See
     setTimeout: () => () => undefined,
   })
   app.setState({
-    nodeChats: { [NODE]: { connection, ended: ended ?? null, features: [], models: null } },
+    nodeChats: { [targetKey(sessionOn(NODE, SESSION))]: { connection, ended: ended ?? null, features: [], models: null } },
     nodeListing: { kind: "listed", nodes: listed === null ? [] : [{ ...LISTED, ...listed }] },
     statuses: {
       [SESSION]: { session: SESSION, node: NODE, state: "working", subagents: [], more: 0, holder: "server", offline },

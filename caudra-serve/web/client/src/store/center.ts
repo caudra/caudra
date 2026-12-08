@@ -58,7 +58,6 @@ import { canonicalNodeKey } from "@/lib/node-id"
 import { randomId } from "@/lib/random-id"
 import type { SessionGroup, Worktree } from "@/projects/api"
 import type { AppState } from "@/store"
-import { projectsOf } from "@/store/projects"
 import { storedGroup } from "@/store/sessions"
 import type { TokenStorage } from "@/store/shell"
 import type { OpenTarget } from "@/terminal/open"
@@ -75,7 +74,7 @@ const looseSchema = z.record(
 )
 const mountsSchema = z.record(
   z.string(),
-  z.object({ id: z.string().min(1), root: z.string().min(1), kind: z.enum(CAUDRA_KINDS), node: nodeIdSchema, instance: z.string().optional() })
+  z.object({ id: z.string().min(1), root: z.string().min(1), kind: z.enum(CAUDRA_KINDS), node: nodeIdSchema })
 )
 
 /** One of Caudra's own directories, which the workbench serves as a worktree of its own. */
@@ -254,8 +253,8 @@ function parseMounts(text: string | null): Record<string, CaudraWorktree> {
 }
 
 function storedMount(tree: CaudraWorktree): z.input<typeof mountsSchema>[string] {
-  const { id, root, kind, instance } = tree
-  return { id, root, kind, node: nodeOf(tree), ...(instance === undefined ? {} : { instance }) }
+  const { id, root, kind } = tree
+  return { id, root, kind, node: nodeOf(tree) }
 }
 
 export function createCenterSlice(
@@ -385,8 +384,8 @@ export function createCenterSlice(
       setCaudraMounts: (parent, mounts) => {
         const node = parent.node
         const listed = Object.fromEntries(mounts.map(({ id, root, kind }): [string, CaudraWorktree] => {
-          const tree: CaudraWorktree = { id, root, kind, branch: null, main: false, sessions: [], node, ...(parent.instance === undefined ? {} : { instance: parent.instance }) }
-          return [worktreeKey(worktreeRef({ node, instance: parent.instance, worktree: id })), tree]
+          const tree: CaudraWorktree = { id, root, kind, branch: null, main: false, sessions: [], node }
+          return [worktreeKey({ node, worktree: id }), tree]
         }))
         const caudraListings = { ...get().caudraListings, [worktreeKey(parent)]: Object.keys(listed) }
         const kept = new Set([...Object.values(caudraListings).flat(), ...everyTab().filter(isWorktreeTab).map(worktreeKey)])
@@ -399,8 +398,7 @@ export function createCenterSlice(
         }
       },
       openFromTerminal: (terminal, node, target) => {
-        const listed = projectsOf(get(), node)?.flatMap((project) => project.worktrees ?? []).find((tree) => tree.id === target.worktree)
-        const ref = worktreeRef({ node, instance: listed?.instance, worktree: target.worktree })
+        const ref = { node, worktree: target.worktree }
         if (target.loose) {
           const key = worktreeKey(ref)
           const shown = new Set(everyTab().filter(isWorktreeTab).map(worktreeKey))
@@ -488,7 +486,7 @@ export function createCenterSlice(
             .filter((saved) => scopeKey(saved.scope) !== scopeKey(scope) && saved.layout.tabs[id] !== undefined)
             .reduce<SavedLayout | null>((last, saved) => (last === null || saved.used > last.used ? saved : last), null)
           if (holding !== null) get().pickProject(holding.scope)
-          else if (cwd !== undefined) get().pickScopeAt(tab.node, cwd, "instance" in tab ? tab.instance : undefined)
+          else if (cwd !== undefined) get().pickScopeAt(tab.node, cwd)
         }
         update((layout) => (layout.tabs[id] === undefined ? openTab(layout, tab, { focus: true }) : focusTab(layout, id)))
       },

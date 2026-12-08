@@ -7,7 +7,7 @@ import type { Failure } from "@/chat/machine/messages"
 import { NO_NODE_CHAT, type ChatConnection, type ChatModel, type EventList, type NodeChat, type World } from "@/chat/machine/model"
 import { sessionFeatures } from "@/chat/machine/selectors"
 import { SELF_NODE } from "@/lib/node"
-import { instanceKey, sessionTarget, type InstanceTarget } from "@/nodes/routing"
+import { sessionTarget, targetKey, type SocketTarget } from "@/nodes/routing"
 import { LIST_FEATURE, type TranscriptSaved } from "@/orchestration/model"
 
 /** One update in progress: `m` is a fresh shallow copy of the model, whose
@@ -30,9 +30,7 @@ export function emit(ctx: Ctx, effect: Effect) {
   ctx.fx.push(effect)
 }
 
-export function keyOf(target: InstanceTarget): string {
-  return instanceKey(target.node, target.instance)
-}
+export const keyOf = targetKey
 
 export function sessionKey(m: Pick<ChatModel, "sessions">, sessionId: string): string {
   return keyOf(sessionTarget(m, sessionId))
@@ -67,22 +65,22 @@ export function patchSession(ctx: Ctx, sessionId: string, change: Partial<ChatSe
   if (session) ctx.m.sessions = { ...ctx.m.sessions, [sessionId]: { ...session, ...change } }
 }
 
-export function changeNodeChat(ctx: Ctx, target: InstanceTarget, change: Partial<NodeChat>) {
+export function changeNodeChat(ctx: Ctx, target: SocketTarget, change: Partial<NodeChat>) {
   const key = keyOf(target)
   const nodeChats = ctx.m.nodeChats
   ctx.m.nodeChats = { ...nodeChats, [key]: { ...(nodeChats[key] ?? NO_NODE_CHAT), ...change } }
 }
 
-export function connectionOf(m: ChatModel, target: InstanceTarget): ChatConnection {
+export function connectionOf(m: ChatModel, target: SocketTarget): ChatConnection {
   return target.node === SELF_NODE ? m.chatConnection : (m.nodeChats[keyOf(target)] ?? NO_NODE_CHAT).connection
 }
 
-export function setConnection(ctx: Ctx, target: InstanceTarget, connection: ChatConnection) {
+export function setConnection(ctx: Ctx, target: SocketTarget, connection: ChatConnection) {
   if (target.node === SELF_NODE) ctx.m.chatConnection = connection
   else changeNodeChat(ctx, target, { connection })
 }
 
-export function endedFor(m: ChatModel, target: InstanceTarget): boolean {
+export function endedFor(m: ChatModel, target: SocketTarget): boolean {
   return target.node !== SELF_NODE && (m.nodeChats[keyOf(target)]?.ended ?? null) !== null
 }
 
@@ -149,7 +147,7 @@ export function deliverSession(ctx: Ctx, sessionId: string, event: ChatEvent) {
 }
 
 /** Delivers what a socket heard about a session, unless the session shows
- * on another instance. */
+ * over another socket. */
 export function deliverFrom(ctx: Ctx, key: string, sessionId: string, event: ChatEvent) {
   if (!ctx.m.sessions[sessionId] || sessionKey(ctx.m, sessionId) === key) deliverSession(ctx, sessionId, event)
 }

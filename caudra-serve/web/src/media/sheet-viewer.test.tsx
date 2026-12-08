@@ -20,6 +20,7 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent } from "@/chat/types"
 import { formatTime } from "@/devices/text"
 import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { saveEditors } from "@/media/editors"
 import type { FileSource, SheetMedia } from "@/media/model"
 import type { SheetCell, SheetOutput } from "@/media/schema"
@@ -1289,7 +1290,7 @@ test("a prompt sent while a going view's save is on its way is refused when the 
 })
 
 /** Edits the workbook, edits it again while the save of the first edit is held, and shows the file
- * from another source, such as another instance of its node, until the engine shows what it loaded. Answers
+ * from another source, such as another node, until the engine shows what it loaded. Answers
  * how to let the held saves answer, and how to tell the view the file changed to a version. */
 async function reopenedDuringSave(disk: Disk) {
   const show = await opened(disk)
@@ -1298,7 +1299,7 @@ async function reopenedDuringSave(disk: Disk) {
   await elapse(SAVE_DELAY_MS)
   await edit(8)
   const edited = shownModel()
-  const elsewhere = { ...FILE, instance: "other-instance" }
+  const elsewhere = { ...FILE, node: testNodeId("other") }
   show(disk.hash(), true, elsewhere)
   await settled(() => shownModel() !== edited)
   return { answer, changed: (version: string) => show(version, true, elsewhere) }

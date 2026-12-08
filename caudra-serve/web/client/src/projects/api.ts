@@ -5,7 +5,6 @@ import { Refused, signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { baseName, within } from "@/lib/paths"
-import { instancePath } from "@/nodes/routing"
 
 export const PLACE_SEPARATOR = " · "
 export const NO_PROJECTS = "No projects yet."
@@ -38,17 +37,16 @@ export interface SessionGroup {
   sessions: string
   /** The node the row is on, the server's own when absent. */
   node?: NodeId
-  instance?: string
 }
 
 export function projectGroup(project: Project): SessionGroup {
   const sessions = `${projectPath(project.id, project.node)}/sessions`
-  return { root: project.root, sessions, ...(project.node ? { node: project.node, instance: project.instance } : {}) }
+  return { root: project.root, sessions, ...(project.node ? { node: project.node } : {}) }
 }
 
 export function worktreeGroup(worktree: Worktree): SessionGroup {
   const sessions = `${worktreePath(worktree.id, worktree.node)}/sessions`
-  return { root: worktree.root, sessions, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }
+  return { root: worktree.root, sessions, ...(worktree.node ? { node: worktree.node } : {}) }
 }
 
 export interface ProjectSession {
@@ -70,7 +68,6 @@ export interface Worktree {
   sessions: ProjectSession[]
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
-  instance?: string
   /** A project outside git, which the workbench browses without source control. */
   folder?: true
   /** The session whose shell added a linked worktree, while the session list shows it. */
@@ -98,7 +95,6 @@ export interface Project {
   sessions: ProjectSession[]
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
-  instance?: string
 }
 
 export function worktreeName(worktree: Worktree): string {
@@ -182,20 +178,19 @@ export function ownedBy(project: Project, projects: Project[], cwd: string): boo
   const own = new Set([project.root, ...checkoutRoots(project)])
   return !projects.some(
     (other) =>
-      other.instance === project.instance &&
       other.id !== project.id &&
       [other.root, ...checkoutRoots(other)].some((root) => !own.has(root) && inProject(project, root) && within(root, cwd))
   )
 }
 
 function projectRow(group: SessionGroup, projects: Project[]): Project | undefined {
-  return projects.find((project) => project.instance === group.instance && projectGroup(project).sessions === group.sessions)
+  return projects.find((project) => projectGroup(project).sessions === group.sessions)
 }
 
 /** The project whose row, or one of whose checkouts' rows, `group` is. */
 export function groupProject(group: SessionGroup, projects: Project[]): Project | undefined {
   return projects.find(
-    (project) => project.instance === group.instance && [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)].some((row) => row.sessions === group.sessions)
+    (project) => [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)].some((row) => row.sessions === group.sessions)
   )
 }
 
@@ -219,10 +214,6 @@ export function covers(projects: Project[], cwd: string): boolean {
   return projects.flatMap(checkoutRoots).some((root) => within(root, cwd))
 }
 
-function listedKey(row: { id: string; instance?: string }): string {
-  return `${row.instance ?? ""}/${row.id}`
-}
-
 /** Which tabs on `node` showed what its listing `before` held and `after`
  * no longer does: a gone checkout's files, diffs, graph, commits and
  * merges, a gone project's browser, and the chats of the sessions in a gone
@@ -234,16 +225,16 @@ export function goneTabs(
   after: Project[],
   cwdOf: (session: string) => string | undefined
 ): (tab: CenterTab) => boolean {
-  const kept = new Set(after.flatMap((project) => [project, ...(project.worktrees ?? [])].map(listedKey)))
-  const projects = before.filter((project) => !kept.has(listedKey(project)))
-  const trees = new Set(before.flatMap((project) => project.worktrees ?? []).map(listedKey).filter((key) => !kept.has(key)))
+  const kept = new Set(after.flatMap((project) => [project, ...(project.worktrees ?? [])].map(({ id }) => id)))
+  const projects = before.filter((project) => !kept.has(project.id))
+  const trees = new Set(before.flatMap((project) => project.worktrees ?? []).map(({ id }) => id).filter((id) => !kept.has(id)))
   return (tab) => {
     if (!("node" in tab) || tab.node !== node) return false
-    if (isWorktreeTab(tab)) return trees.has(listedKey({ id: tab.worktree, instance: tab.instance }))
+    if (isWorktreeTab(tab)) return trees.has(tab.worktree)
     if (tab.kind === "browser" || tab.kind === "browser-new") return projects.some((project) => project.id === tab.project)
     if (tab.kind !== "chat") return false
     const cwd = cwdOf(tab.session)
-    return cwd !== undefined && projects.some((project) => project.instance === tab.instance && ownedBy(project, after, cwd))
+    return cwd !== undefined && projects.some((project) => ownedBy(project, after, cwd))
   }
 }
 
@@ -294,24 +285,23 @@ export interface ProjectsApi {
 const JSON_BODY = { "Content-Type": "application/json" }
 
 /** What `node` listed, naming the node when it is not the server's own. */
-export function placed(project: Project, node: NodeId, instance?: string): Project {
+export function placed(project: Project, node: NodeId): Project {
   if (node === SELF_NODE) return project
-  return { ...project, node, instance, worktrees: project.worktrees?.map((tree) => ({ ...tree, node, instance })) ?? null }
+  return { ...project, node, worktrees: project.worktrees?.map((tree) => ({ ...tree, node })) ?? null }
 }
 
 /** Reads and changes a node's projects, as the signed-in browser. */
-export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, instance?: string): ProjectsApi {
-  const signed = signedIn(fetch, storage)
-  const send = (path: string, init?: RequestInit) => signed(instancePath(path, instance), init)
+export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): ProjectsApi {
+  const send = signedIn(fetch, storage)
   async function post<T>(path: string, body: object): Promise<T> {
     const response = await send(path, { method: "POST", headers: JSON_BODY, body: JSON.stringify(body) })
     return (await response.json()) as T
   }
   return {
-    clone: async request => placed(await post(`${projectsPath(node)}/clone`, request), node, instance),
+    clone: async request => placed(await post(`${projectsPath(node)}/clone`, request), node),
     cancelClone: async id => { await send(`${projectsPath(node)}/clone/${encodeURIComponent(id)}`, { method: "DELETE" }) },
-    list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node, instance)),
-    add: async (path) => placed(await post(projectsPath(node), { path }), node, instance),
+    list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node)),
+    add: async (path) => placed(await post(projectsPath(node), { path }), node),
     folders: async (path, hidden) => {
       const query = new URLSearchParams({ ...(path === undefined ? {} : { path }), hidden: String(hidden) })
       return foldersSchema.parse(await (await send(`${foldersPath(node)}?${query}`)).json())
@@ -321,7 +311,7 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, i
     },
     createWorktree: async (projectId, branch, base, upstream) => {
       const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}), ...(upstream ? { upstream } : {}) })
-      return node === SELF_NODE ? created : { ...created, node, instance }
+      return node === SELF_NODE ? created : { ...created, node }
     },
     removeWorktree: async (worktreeId) => {
       await send(worktreePath(worktreeId, node), { method: "DELETE" })

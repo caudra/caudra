@@ -44,5 +44,5 @@ export function imageBeside(src: string, source: MediaSource): FileSource | Revi
   if (source.type === "media") return null
   const path = besideFile(src, source.path)
   if (path === null) return null
-  return source.type === "file" ? { type: "file", path, worktreeId: source.worktreeId, node: source.node, instance: source.instance } : { ...source, path }
+  return source.type === "file" ? { type: "file", path, worktreeId: source.worktreeId, node: source.node } : { ...source, path }
 }

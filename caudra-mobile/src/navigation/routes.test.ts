@@ -22,7 +22,7 @@ test.each([
 })
 
 test("a handoff link carries its source to the new session screen", () => {
-  const source: HandoffSource = { kind: "issue", place: { node: NODE, instance: "i-2", worktree: "main" }, connection: "github", key: "#7", repo: "team/app" }
+  const source: HandoffSource = { kind: "issue", place: { node: NODE, worktree: "main" }, connection: "github", key: "#7", repo: "team/app" }
 
   expect(handoffOf(handoffHref(source).params)).toEqual(source)
 })
@@ -35,7 +35,7 @@ test.each([["no source", undefined], ["text that is not JSON", "{"], ["a source 
 )
 
 test("a queue link names the checkout it was made for", () => {
-  const place = { node: NODE, instance: "i-2", worktree: "main" }
+  const place = { node: NODE, worktree: "main" }
 
   expect(queuePlaceOf(queueHref(place).params)).toEqual(place)
 })
@@ -43,7 +43,7 @@ test("a queue link names the checkout it was made for", () => {
 test.each([
   ["a malformed machine", { node: "not a node", worktree: "main" }],
   ["no worktree", { node: NODE }],
-  ["a repeated instance", { node: NODE, worktree: "main", instance: ["i-1", "i-2"] }],
+  ["a repeated worktree", { node: NODE, worktree: ["main", "other"] }],
 ])("a queue link with %s names no checkout", (_, params) => {
   expect(queuePlaceOf(params)).toBeUndefined()
 })

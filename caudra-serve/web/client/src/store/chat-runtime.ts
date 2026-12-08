@@ -21,7 +21,7 @@ import { changedView, initialModel, viewOf, type ChatModel, type World } from "@
 import { mayHaveSent, outboxText, type OutboxEntry, type StoredText } from "@/chat/outbox"
 import { update } from "@/chat/machine/update"
 import { scopedRequestId } from "@/chat/machine/asks"
-import type { InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import { sessionsApi, type SessionsApi } from "@/sessions/api"
 import type { AppState } from "@/store"
 import { appOpener } from "@/store/apps"
@@ -134,17 +134,17 @@ export interface ChatRuntime {
   startSession: (build: (request: string) => Msg) => Promise<string | null>
   /** The open channel to `key`, or null while there is none. */
   channel: (key: string) => AcpChannel | null
-  /** The open channel to the instance `sessionId` shows on. */
+  /** The open channel `sessionId` goes over. */
   channelFor: (sessionId: string) => AcpChannel | null
-  /** Whether `through` is still the open channel to its instance. */
+  /** Whether `through` is still the open channel to its key. */
   live: (through: AcpChannel) => boolean
   /** Runs `run` on the channel to `target`, which stays open while it runs. */
-  withChannel: <T>(target: InstanceTarget, run: (through: AcpChannel) => Promise<T>) => Promise<T>
+  withChannel: <T>(target: SocketTarget, run: (through: AcpChannel) => Promise<T>) => Promise<T>
   /** Shows the models `through` listed, while it is still open. */
   receiveModels: (through: AcpChannel, models: ModelCatalog) => void
   /** What a failure shows: none once the browser is signed out. */
   shown: (error: unknown) => string | null
-  api: (target: InstanceTarget) => SessionsApi
+  api: (node: NodeId) => SessionsApi
   flushBeforeSend: SendGate["register"]
 }
 
@@ -242,12 +242,11 @@ export function createChatRuntime(
     return taken
   }
 
-  function sessions(target: InstanceTarget): SessionsApi {
-    const key = keyOf(target)
-    let found = apis.get(key)
+  function sessions(node: NodeId): SessionsApi {
+    let found = apis.get(node)
     if (found === undefined) {
-      found = sessionsApi(deps.fetch, deps.storage, target.node, target.instance)
-      apis.set(key, found)
+      found = sessionsApi(deps.fetch, deps.storage, node)
+      apis.set(node, found)
     }
     return found
   }
@@ -304,10 +303,10 @@ export function createChatRuntime(
     }
   }
 
-  async function openSocket(key: string, target: InstanceTarget, channel: number) {
+  async function openSocket(key: string, target: SocketTarget, channel: number) {
     const opening = { features: [] as string[], models: null as ModelCatalog | null, open: false }
     try {
-      const socket = await deps.openSocket(await ticket(), target.node, target.instance)
+      const socket = await deps.openSocket(await ticket(), target)
       const through = connectAcp(socket, eventsFor(key, channel, opening, nodeOf(target)))
       await through.initialize()
       channels.set(channel, through)
@@ -333,12 +332,12 @@ export function createChatRuntime(
     )
   }
 
-  function askDirectory(target: InstanceTarget, sessionId: string, restoration: number) {
+  function askDirectory(target: SocketTarget, sessionId: string, restoration: number) {
     const key = keyOf(target)
     const ask = new AbortController()
     const open = asks.get(key) ?? new Set()
     asks.set(key, open.add(ask))
-    sessions(target)
+    sessions(target.node)
       .directory(sessionId, ask.signal)
       .then(
         (directory) => dispatch({ type: "DirectoryAnswered", restoration, cwd: directory.cwd }),
@@ -442,7 +441,7 @@ export function createChatRuntime(
         )
         return
       case "FetchHolder":
-        void sessions(effect.target)
+        void sessions(effect.target.node)
           .held()
           .catch(() => [])
           .then((held) => {
@@ -455,7 +454,7 @@ export function createChatRuntime(
           })
         return
       case "AskWhereReopened":
-        sessions(effect.target)
+        sessions(effect.target.node)
           .directory(effect.sessionId)
           .then(
             (directory) => dispatch({ type: "ReopenPlaced", sessionId: effect.sessionId, cwd: directory.cwd }),
@@ -604,7 +603,7 @@ export function createChatRuntime(
         if (effect.placement === "follow" || effect.placement === "retarget") get().pickScopeOf(effect.sessionId)
         deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement)
         const shown = get().sessions[effect.sessionId]
-        get().placeChat(chatTab(effect.sessionId, nodeOf(shown), shown?.instance), effect.placement)
+        get().placeChat(chatTab(effect.sessionId, nodeOf(shown)), effect.placement)
         return
       }
       case "Attribute":

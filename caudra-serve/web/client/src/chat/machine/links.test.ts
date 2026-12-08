@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { LINK_DISABLED_CLOSE, LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_REMOVED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { linkEndedText } from "@/chat/machine/selectors"
-import { NEW_SESSIONS_OFF, SESSION_NOT_SERVED } from "@/nodes/routing"
+import { sessionOn } from "@/nodes/routing"
 import { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatModel } from "@/chat/machine/model"
 import {
   ALLOWED,
@@ -45,6 +45,7 @@ const TWO_TUIS = {
   statuses: { [SESSION]: heldBy(SESSION, LINKED, INSTANCE), [SECOND_SESSION]: heldBy(SECOND_SESSION, LINKED, SECOND_INSTANCE) },
 }
 const MODELS = { models: [], favorites: [] } as never
+const NODE_TARGET = { node: LINKED }
 
 test("the server's own socket opens once signed in and says what the server supports", () => {
   chatStory(
@@ -275,8 +276,8 @@ test.each([
     effects.expectExact([{ type: "AbortDirectories", key: LINKED_KEY }]),
     model((current) => {
       expect(current.nodeChats[LINKED_KEY]).toMatchObject({ connection: "idle", ended: end })
-      expect(linkEndedText(current, LINKED, INSTANCE)).toBe(LINK_END_TEXT[end])
-      expect(linkEndedText(current, SELF)).toBeNull()
+      expect(linkEndedText(current, sessionOn(LINKED, SESSION))).toBe(LINK_END_TEXT[end])
+      expect(linkEndedText(current, { node: SELF })).toBeNull()
     }),
     message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
     effects.expect("ShowSession"),
@@ -302,7 +303,7 @@ test("a linked node's lost link reconnects with backoff and loads its session ag
   )
 })
 
-test("a session on a linked node loads over that node's socket, and its asks answer there", () => {
+test("a session on a linked node loads over its own socket, and its asks answer there", () => {
   const linkedAsk = `${LINKED_KEY}:${ASKED}`
   chatStory(
     given({}, LINKED_LISTING),
@@ -321,11 +322,11 @@ test("a session on a linked node loads over that node's socket, and its asks ans
   )
 })
 
-test("two TUI instances keep separate sockets, questions, and reconnects", () => {
+test("two sessions on one node keep separate sockets, questions, and reconnects", () => {
   chatStory(
     given({}, TWO_TUIS),
-    ...linkedReady(SESSION, INSTANCE),
-    ...linkedReady(SECOND_SESSION, SECOND_INSTANCE),
+    ...linkedReady(SESSION),
+    ...linkedReady(SECOND_SESSION),
     model((current) => {
       expect(current.links[LINKED_KEY]?.channel).toBe(1)
       expect(current.links[SECOND_KEY]?.channel).toBe(2)
@@ -352,38 +353,15 @@ test("two TUI instances keep separate sockets, questions, and reconnects", () =>
     }),
     message({ type: "RetryElapsed", key: LINKED_KEY }),
     opens(LINKED_KEY),
-    effects.expect("AskDirectory", { target: { node: LINKED, instance: INSTANCE }, sessionId: SESSION }),
+    effects.expect("AskDirectory", { target: sessionOn(LINKED, SESSION), sessionId: SESSION }),
     effects.none()
   )
 })
 
-test("an instance that leaves the listing has its socket closed, its questions cancelled, and no reconnect", () => {
+test("a node that comes back opens its sessions' sockets again and loads them", () => {
   chatStory(
     given({}, TWO_TUIS),
-    ...linkedReady(SESSION, INSTANCE),
-    message({ type: "AskArrived", key: LINKED_KEY, channel: 1, sessionId: SESSION, ask: permission() }),
-    effects.ignore("ScheduleFlush"),
-    world({ nodeListing: listing(linkedNode([instanceRow(SECOND_INSTANCE, { process_kind: "tui", pid: 2 })])) }),
-    effects.expectExact([
-      { type: "CloseSocket", key: LINKED_KEY, channel: 1 },
-      { type: "AbortDirectories", key: LINKED_KEY },
-      { type: "AnswerAsk", requestId: `${LINKED_KEY}:ask-1`, answer: CANCELLED },
-      { type: "ScheduleFlush" },
-    ]),
-    model((current) => {
-      expect(current.nodeChats[LINKED_KEY]?.connection).toBe("idle")
-      expect(current.links[LINKED_KEY]).toMatchObject({ channel: null, retrying: false })
-      expect(current.sessions[SESSION]?.readiness).toBe("ready")
-    }),
-    message({ type: "SocketClosed", key: LINKED_KEY, channel: 1, code: DROPPED_CLOSE }),
-    effects.none()
-  )
-})
-
-test("an instance that comes back opens its socket again and loads its sessions", () => {
-  chatStory(
-    given({}, TWO_TUIS),
-    ...linkedReady(SESSION, INSTANCE),
+    ...linkedReady(SESSION),
     world({ nodeListing: listing(linkedNode([], { online: false })) }),
     effects.expect("CloseSocket", { key: LINKED_KEY }),
     effects.ignore("AbortDirectories"),
@@ -401,38 +379,32 @@ const RESTARTED_TUI = {
   statuses: { [SESSION]: heldBy(SESSION, LINKED, SECOND_INSTANCE) },
 }
 
-test("a session whose TUI restarted as another instance loads there", () => {
+test("a session whose TUI restarted as another instance keeps its socket, which the node routes", () => {
   chatStory(
     given({}, TWO_TUIS),
-    ...linkedReady(SESSION, INSTANCE),
+    ...linkedReady(SESSION),
     world(RESTARTED_TUI),
-    effects.expect("ShowSession", { sessionId: SESSION }),
-    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
-    effects.ignore("AbortDirectories"),
-    opens(SECOND_KEY),
-    staysPut(SESSION),
-    effects.expect("Load", { key: SECOND_KEY, channel: 2, sessionId: SESSION }),
-    effects.ignore("RefreshProjects"),
-    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, instance: SECOND_INSTANCE, readiness: "loading" }))
+    effects.none(),
+    model((current) => expect(current.links[LINKED_KEY]).toMatchObject({ channel: 1, open: true }))
   )
 })
 
-test("a saved session of an instance that is gone loads where the status says it is held now", () => {
+test("a saved session on a linked node loads over its own socket", () => {
   chatStory(
     given({}, RESTARTED_TUI),
-    message({ type: "OpenedSaved", session: { ...shownSession(SESSION, LINKED, INSTANCE), readiness: "ready" } }),
-    opens(SECOND_KEY),
+    message({ type: "OpenedSaved", session: { ...shownSession(SESSION, LINKED), readiness: "ready" } }),
+    opens(LINKED_KEY),
     staysPut(SESSION),
-    effects.expect("Load", { key: SECOND_KEY, sessionId: SESSION }),
+    effects.expect("Load", { key: LINKED_KEY, sessionId: SESSION }),
     effects.ignore("RefreshProjects"),
-    model((current) => expect(current.sessions[SESSION]).toMatchObject({ instance: SECOND_INSTANCE, readiness: "loading" }))
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: LINKED, readiness: "loading" }))
   )
 })
 
 test("a session whose TUI quit loads on the server, which serves it now", () => {
   chatStory(
     given({}, TWO_TUIS),
-    ...linkedReady(SESSION, INSTANCE),
+    ...linkedReady(SESSION),
     world({ ...ONLINE, nodeListing: RESTARTED_TUI.nodeListing, statuses: { [SESSION]: { ...heldBy(SESSION, SELF, INSTANCE), held_by: undefined, holder: "server" } } }),
     effects.expect("ShowSession", { sessionId: SESSION }),
     effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
@@ -442,10 +414,7 @@ test("a session whose TUI quit loads on the server, which serves it now", () => 
     staysPut(SESSION),
     effects.expect("Load", { key: SELF, sessionId: SESSION }),
     effects.ignore("RefreshProjects"),
-    model((current) => {
-      expect(current.sessions[SESSION]).toMatchObject({ node: SELF, readiness: "loading" })
-      expect(current.sessions[SESSION]?.instance).toBeUndefined()
-    })
+    model((current) => expect(current.sessions[SESSION]).toMatchObject({ node: SELF, readiness: "loading" }))
   )
 })
 
@@ -490,7 +459,7 @@ function linkTurnedOff(order: LinkOffOrder): ChatModel {
 test.each(Object.keys(LINK_OFF_ORDERS) as LinkOffOrder[])("a node that turns its link off, %s, leaves its socket closed with no reconnect waiting", (order) => {
   const ended = linkTurnedOff(order)
   expect(ended.links[LINKED_KEY]).toEqual({
-    target: { node: LINKED, instance: INSTANCE },
+    target: sessionOn(LINKED, SESSION),
     channel: null,
     open: false,
     superseding: null,
@@ -514,7 +483,7 @@ test("a node that turned its link off connects again once the hub lists it anew"
     world(LINKED_LISTING),
     effects.none(),
     world({ nodeListing: listing(linkedNode()) }),
-    effects.expectExact([{ type: "OpenSocket", key: LINKED_KEY, target: { node: LINKED, instance: INSTANCE }, channel: 2 }]),
+    effects.expectExact([{ type: "OpenSocket", key: LINKED_KEY, target: sessionOn(LINKED, SESSION), channel: 2 }]),
     model((current) => expect(current.links[LINKED_KEY]?.off).toBeNull())
   )
 })
@@ -522,19 +491,19 @@ test("a node that turned its link off connects again once the hub lists it anew"
 test("a request on a linked node with nothing shown opens a socket only while it runs", () => {
   chatStory(
     given({}, LINKED_LISTING),
-    message({ type: "TookLease", lease: "lease-1", target: { node: LINKED, instance: INSTANCE } }),
-    effects.expectExact([{ type: "OpenSocket", key: LINKED_KEY, target: { node: LINKED, instance: INSTANCE }, channel: 1 }]),
-    message({ type: "SocketOpened", key: LINKED_KEY, channel: 1, features: [], models: MODELS }),
+    message({ type: "TookLease", lease: "lease-1", target: NODE_TARGET }),
+    effects.expectExact([{ type: "OpenSocket", key: LINKED, target: NODE_TARGET, channel: 1 }]),
+    message({ type: "SocketOpened", key: LINKED, channel: 1, features: [], models: MODELS }),
     effects.expectExact([{ type: "LeaseReady", lease: "lease-1", channel: 1 }]),
-    model((current) => expect(current.nodeChats[LINKED_KEY]).toMatchObject({ connection: "open", models: MODELS })),
-    message({ type: "TookLease", lease: "lease-2", target: { node: LINKED, instance: INSTANCE } }),
+    model((current) => expect(current.nodeChats[LINKED]).toMatchObject({ connection: "open", models: MODELS })),
+    message({ type: "TookLease", lease: "lease-2", target: NODE_TARGET }),
     effects.expectExact([{ type: "LeaseReady", lease: "lease-2", channel: 1 }]),
     message({ type: "ReleasedLease", lease: "lease-1" }),
     effects.none(),
     message({ type: "ReleasedLease", lease: "lease-2" }),
     effects.expectExact([
-      { type: "CloseSocket", key: LINKED_KEY, channel: 1 },
-      { type: "AbortDirectories", key: LINKED_KEY },
+      { type: "CloseSocket", key: LINKED, channel: 1 },
+      { type: "AbortDirectories", key: LINKED },
     ])
   )
 })
@@ -542,48 +511,35 @@ test("a request on a linked node with nothing shown opens a socket only while it
 test("a request whose socket cannot open fails, and nothing waits to reconnect once it lets go", () => {
   chatStory(
     given({}, LINKED_LISTING),
-    message({ type: "TookLease", lease: "lease-1", target: { node: LINKED, instance: INSTANCE } }),
-    effects.resolve("OpenSocket", ({ channel }) => ({ type: "SocketFailed", key: LINKED_KEY, channel, error: { message: "no ticket" } })),
+    message({ type: "TookLease", lease: "lease-1", target: NODE_TARGET }),
+    effects.resolve("OpenSocket", ({ channel }) => ({ type: "SocketFailed", key: LINKED, channel, error: { message: "no ticket" } })),
     effects.expect("LeaseFailed", { lease: "lease-1", error: { message: "no ticket" } }),
-    effects.expect("StartTimer", { id: `retry:${LINKED_KEY}` }),
+    effects.expect("StartTimer", { id: `retry:${LINKED}` }),
     message({ type: "ReleasedLease", lease: "lease-1" }),
-    effects.expectExact([{ type: "CancelTimer", id: `retry:${LINKED_KEY}` }]),
-    model((current) => expect(current.nodeChats[LINKED_KEY]?.connection).toBe("idle"))
+    effects.expectExact([{ type: "CancelTimer", id: `retry:${LINKED}` }]),
+    model((current) => expect(current.nodeChats[LINKED]?.connection).toBe("idle"))
   )
 })
 
 test("a socket that opens after nothing needs it any more is closed", () => {
   chatStory(
     given({}, LINKED_LISTING),
-    message({ type: "TookLease", lease: "lease-1", target: { node: LINKED, instance: INSTANCE } }),
+    message({ type: "TookLease", lease: "lease-1", target: NODE_TARGET }),
     effects.expect("OpenSocket", { channel: 1 }),
     message({ type: "ReleasedLease", lease: "lease-1" }),
-    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.expect("CloseSocket", { key: LINKED, channel: 1 }),
     effects.ignore("AbortDirectories"),
-    message({ type: "SocketOpened", key: LINKED_KEY, channel: 1, features: [], models: null }),
-    effects.expectExact([{ type: "CloseSocket", key: LINKED_KEY, channel: 1 }])
+    message({ type: "SocketOpened", key: LINKED, channel: 1, features: [], models: null }),
+    effects.expectExact([{ type: "CloseSocket", key: LINKED, channel: 1 }])
   )
 })
 
-test.each([
-  ["a TUI that serves no saved session", [instanceRow(INSTANCE, { process_kind: "tui" })], SESSION_NOT_SERVED],
-  ["two instances that both admit it", [instanceRow(INSTANCE), instanceRow(SECOND_INSTANCE)], "More than one instance admits this request. Select an instance"],
-])("a session routed to %s fails without opening a socket", (_, instances, failure) => {
+test("a new session on a linked node goes over the node's own socket, which picks the process", () => {
   chatStory(
-    given({}, { nodeListing: listing(linkedNode(instances)) }),
-    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
-    effects.expectExact([{ type: "ShowSession", sessionId: SESSION, placement: "retarget" }]),
-    model((current) => expect(current.sessions[SESSION]).toMatchObject({ readiness: "failed", failure }))
-  )
-})
-
-test("a new session no instance admits explains each candidate without opening a socket", () => {
-  const off = instanceRow(INSTANCE, { policy: { ...instanceRow(INSTANCE).policy, allow_new_sessions: false } })
-  chatStory(
-    given({}, { nodeListing: listing(linkedNode([off, { ...off, instance: SECOND_INSTANCE, process_kind: "tui", pid: 2 }])) }),
+    given({}, TWO_TUIS),
     message({ type: "StartedNewSession", request: "new-1", cwd: DIR, node: LINKED, placement: "tab" }),
-    effects.expectExact([{ type: "Done", request: "new-1" }]),
-    model((current) => expect(current.chatError).toBe(`Headless node (PID 1): ${NEW_SESSIONS_OFF}; TUI (PID 2): ${NEW_SESSIONS_OFF}`))
+    effects.expectExact([{ type: "OpenSocket", key: LINKED, target: NODE_TARGET, channel: 1 }]),
+    model((current) => expect(current.starts["new-1"]).toMatchObject({ key: LINKED, target: NODE_TARGET, node: LINKED }))
   )
 })
 

@@ -20,9 +20,9 @@ export interface Updated {
  * page does not show, as after a restart, so the prompt goes out unopened. */
 function openHeld(ctx: Ctx) {
   if (ctx.world.connection !== "online") return
-  for (const { sessionId, cwd, node, instance } of ctx.m.outbox) {
+  for (const { sessionId, cwd, node } of ctx.m.outbox) {
     if (ctx.m.sessions[sessionId] !== undefined) continue
-    openSession(ctx, { id: sessionId, cwd: cwd ?? null, title: null, node: node ?? ctx.world.statuses[sessionId]?.node, instance }, null)
+    openSession(ctx, { id: sessionId, cwd: cwd ?? null, title: null, node: node ?? ctx.world.statuses[sessionId]?.node }, null)
   }
 }
 

@@ -54,12 +54,12 @@ test("explicit worktree sources remain relative", () => {
 test("a revision source reads one side of its diff from the blob route", () => {
   const old: RevisionSource = {
     type: "revision", worktreeId: "tree 1", path: "b.png", from: "a.png", target: "range",
-    base: "main", revision: "HEAD", side: "old", instance: "one"
+    base: "main", revision: "HEAD", side: "old"
   }
   const next: RevisionSource = { ...old, side: "new" }
 
   expect(sourceUrl(old)).toBe(
-    "/api/n/self/worktrees/tree%201/git/blob?path=b.png&target=range&side=old&from=a.png&revision=HEAD&base=main&instance=one"
+    "/api/n/self/worktrees/tree%201/git/blob?path=b.png&target=range&side=old&from=a.png&revision=HEAD&base=main"
   )
   expect(mediaKey({ kind: "image", title: "b.png", source: old })).not.toBe(
     mediaKey({ kind: "image", title: "b.png", source: next })

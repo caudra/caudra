@@ -16,6 +16,7 @@ import { frameScheduler } from "@/lib/frame"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
+import type { SocketTarget } from "@/nodes/routing"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, LOGIN_PATH, type AppState, type AppStore, type Fetch, type SessionRoute, type TokenStorage } from "@/store"
 import type { PageLocation } from "@/store/connect"
 import type { OpenNodeTerminalSocket } from "@/store/terminals"
@@ -297,10 +298,10 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     nearbyHost.setState(null, true)
   }
 
-  async function openSocket(ticket: string, node: NodeId, instance?: string): Promise<AcpSocket> {
+  async function openSocket(ticket: string, target: SocketTarget): Promise<AcpSocket> {
     const at = ticketOrigin(ticket)
     if (at === null) throw new OtherServer()
-    const socket = await openAcpSocket(socketUrl(socketsAt(at), node, instance), ticket)
+    const socket = await openAcpSocket(socketUrl(socketsAt(at), target), ticket)
     if (!awake) socket.close()
     sockets.add(socket)
     void socket.closed.then(() => sockets.delete(socket))

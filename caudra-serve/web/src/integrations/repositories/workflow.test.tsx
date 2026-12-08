@@ -114,7 +114,7 @@ test("clone rows support cancellation and retry without losing the destination",
   expect(document.querySelector('[data-testid="cloning-project"]')).toBeNull()
 })
 
-test("node clients route clone, cancellation, upstream, templates and dirty switch through the selected instance", async () => {
+test("node clients route clone, cancellation, upstream, templates and dirty switch through the node", async () => {
   const calls: { url: URL; init?: RequestInit }[] = []
   const node = testNodeId("node")
   const fetch = async (path: string, init?: RequestInit) => {
@@ -123,12 +123,12 @@ test("node clients route clone, cancellation, upstream, templates and dirty swit
     if (path.includes("git/switch")) return Response.json({ stdout: "", stderr: "", truncated: false })
     return Response.json(PROJECT)
   }
-  const api = projectsApi(fetch, STORAGE, node, "instance")
+  const api = projectsApi(fetch, STORAGE, node)
   await api.clone(CLONE); await api.cancelClone(CLONE.id); await api.createWorktree(PROJECT.id, "fix", "review/fix", "review/fix")
-  const client = workbenchClient(TREE.id, { fetch, token: () => "device-token", node, instance: "instance" })
+  const client = workbenchClient(TREE.id, { fetch, token: () => "device-token", node })
   await client.templates("main", { files: ["template.md"], directories: [], preferred: null })
   await client.switchBranch("review/fix", "merge request !12")
-  expect(calls.every(call => call.url.pathname.startsWith(`/api/n/${node}/`) && call.url.searchParams.get("instance") === "instance")).toBe(true)
+  expect(calls.every(call => call.url.pathname.startsWith(`/api/n/${node}/`) && !call.url.searchParams.has("instance"))).toBe(true)
   expect(JSON.parse(String(calls[2]?.init?.body))).toEqual({ branch: "fix", base: "review/fix", upstream: "review/fix" })
   expect(calls[3]?.url.searchParams.get("files")).toBe('["template.md"]')
   expect(JSON.parse(String(calls[4]?.init?.body))).toEqual({ branch: "review/fix", refuse_dirty: "merge request !12" })

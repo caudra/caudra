@@ -2,7 +2,7 @@ import { STALE_GOAL_REVISION } from "@/acp/controls"
 import { TOO_BIG_CLOSE } from "@/acp/socket"
 import { LINK_DISABLED_CLOSE, linkEnd } from "@/lib/link-end"
 import { SELF_NODE } from "@/lib/node"
-import type { InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import type { Msg } from "@/chat/machine/messages"
 import { RETRY_FIRST_MS, RETRY_MAX_MS, type LinkModel } from "@/chat/machine/model"
 import {
@@ -29,7 +29,7 @@ export const NOT_CONNECTED = "The chat is not connected, so it cannot let go of 
 export const TOO_BIG_TO_SHOW =
   "The server had more of this session to send at once than the browser takes, so it stopped loading. Open it again to try once more."
 
-function setLink(ctx: Ctx, key: string, target: InstanceTarget, change: Partial<LinkModel>) {
+function setLink(ctx: Ctx, key: string, target: SocketTarget, change: Partial<LinkModel>) {
   const link = ctx.m.links[key] ?? { target, channel: null, open: false, superseding: null, retryMs: RETRY_FIRST_MS, retrying: false, off: null }
   ctx.m.links = { ...ctx.m.links, [key]: { ...link, ...change } }
 }
@@ -38,7 +38,7 @@ function retryTimer(key: string): string {
   return `retry:${key}`
 }
 
-export function openSocket(ctx: Ctx, key: string, target: InstanceTarget) {
+export function openSocket(ctx: Ctx, key: string, target: SocketTarget) {
   const channel = ++ctx.m.nextChannel
   setLink(ctx, key, target, { channel, open: false, superseding: null, retrying: false, off: null })
   if (connectionOf(ctx.m, target) === "idle") setConnection(ctx, target, "connecting")
@@ -71,7 +71,7 @@ function takeOver(ctx: Ctx, key: string, link: LinkModel, channel: number) {
 
 /** Opens the socket to `key` now, past any reconnect waiting its turn,
  * unless it is open or opening. */
-export function kick(ctx: Ctx, key: string, target: InstanceTarget) {
+export function kick(ctx: Ctx, key: string, target: SocketTarget) {
   const link = ctx.m.links[key]
   if (link?.channel != null) return
   if (link?.retrying) emit(ctx, { type: "CancelTimer", id: retryTimer(key) })
@@ -189,7 +189,7 @@ function socketOpened(ctx: Ctx, msg: Extract<Msg, { type: "SocketOpened" }>) {
 }
 
 /** Waits to connect again while the link is wanted, else lets it rest. */
-function reconnectOrRest(ctx: Ctx, key: string, target: InstanceTarget) {
+function reconnectOrRest(ctx: Ctx, key: string, target: SocketTarget) {
   if (wantedSockets(ctx.m, ctx.world).has(key)) {
     setConnection(ctx, target, "reconnecting")
     retry(ctx, key)
@@ -251,7 +251,7 @@ function retryElapsed(ctx: Ctx, key: string) {
   }
 }
 
-function tookLease(ctx: Ctx, lease: string, target: InstanceTarget) {
+function tookLease(ctx: Ctx, lease: string, target: SocketTarget) {
   if (!routable(ctx.m, ctx.world, target, true)) {
     emit(ctx, { type: "LeaseFailed", lease, error: { message: NOT_CONNECTED } })
     return
@@ -264,7 +264,7 @@ function tookLease(ctx: Ctx, lease: string, target: InstanceTarget) {
 }
 
 /** Connects again to a linked node whose link ended for good. */
-export function reconnectNode(ctx: Ctx, target: InstanceTarget) {
+export function reconnectNode(ctx: Ctx, target: SocketTarget) {
   if (target.node === SELF_NODE || ctx.m.nodeChats[keyOf(target)]?.ended == null) return
   changeNodeChat(ctx, target, { ended: null })
   kick(ctx, keyOf(target), target)

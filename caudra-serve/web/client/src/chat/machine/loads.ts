@@ -4,7 +4,7 @@ import { rewoundSession } from "@/composer/rewind"
 import { emptySession } from "@/chat/reducer"
 import type { ChatEvent, ChatSession, Holder } from "@/chat/types"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { selectTarget, sessionTarget, type InstanceTarget } from "@/nodes/routing"
+import { sessionOn, sessionTarget, type SocketTarget } from "@/nodes/routing"
 import type { Failure, ListedEntry, Msg, OpenTarget } from "@/chat/machine/messages"
 import type { Restoration } from "@/chat/machine/model"
 import {
@@ -65,7 +65,7 @@ function isLatest(ctx: Ctx, restoration: Restoration): boolean {
 }
 
 /** Whether `restoration` is the session's latest load, on the open socket
- * of the instance the session shows on. */
+ * the session goes over. */
 function isCurrent(ctx: Ctx, restoration: Restoration): boolean {
   return (
     isLatest(ctx, restoration) &&
@@ -145,7 +145,7 @@ export function startLoad(ctx: Ctx, sessionId: string, ask: boolean, batch: numb
   }
 }
 
-/** Loads every session of the instance at `key` that `channel` has not
+/** Loads every session that goes over the socket at `key` that `channel` has not
  * restored yet: one the user opened meanwhile already has its turn and
  * questions, which the server does not send a connection twice. One the
  * server closed stays closed until the user opens it again. */
@@ -287,7 +287,7 @@ function followOwner(ctx: Ctx, restoration: Restoration, error: Failure) {
     return
   }
   finish(ctx, restoration)
-  openSession(ctx, { id: session.id, cwd: restoration.placed, title: session.title, node: owner.node, instance: owner.instance }, shownPlacement(ctx, session.id))
+  openSession(ctx, { id: session.id, cwd: restoration.placed, title: session.title, node: owner.node }, shownPlacement(ctx, session.id))
 }
 
 function loadFailed(ctx: Ctx, restoration: Restoration, error: Failure) {
@@ -356,8 +356,8 @@ export function closeRestoration(ctx: Ctx, restoration: Restoration) {
   if (restoration.batch !== null) ctx.m.batches = without(ctx.m.batches, restoration.batch)
 }
 
-/** Loads a session on its instance's open socket, or opens one, which loads it. */
-export function restore(ctx: Ctx, target: InstanceTarget, sessionId: string, ask = false) {
+/** Loads a session on its open socket, or opens one, which loads it. */
+export function restore(ctx: Ctx, target: SocketTarget, sessionId: string, ask = false) {
   const key = keyOf(target)
   if (openChannel(ctx.m, key) !== null) startLoad(ctx, sessionId, ask)
   else if (routable(ctx.m, ctx.world, target)) kick(ctx, key, target)
@@ -375,22 +375,10 @@ export function openSession(ctx: Ctx, listed: OpenTarget, placement: ChatPlaceme
     ctx.m.chatError = null
     emit(ctx, { type: "ShowSession", sessionId: listed.id, placement })
   }
-  let target: InstanceTarget
-  try {
-    target = selectTarget(ctx.world, node, {
-      instance: owner?.instance ?? listed.instance ?? shown?.instance,
-      cwd: listed.cwd ?? undefined,
-      savedSession: true,
-    })
-  } catch (error) {
-    const session = shown ?? emptySession(listed.id, listed.cwd, node)
-    const failure = error instanceof Error ? error.message : String(error)
-    ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, readiness: "failed", failure } }
-    return
-  }
-  const sameHost = shown?.node === target.node && shown.instance === target.instance
+  const target = sessionOn(node, listed.id)
+  const sameHost = shown?.node === node
   if (sameHost && (shown.readiness === "loading" || shown.readiness === "ready")) {
-    reconnectNode(ctx, { node, instance: target.instance })
+    reconnectNode(ctx, target)
     return
   }
   if (endedFor(ctx.m, target)) changeNodeChat(ctx, target, { ended: null })
@@ -400,7 +388,7 @@ export function openSession(ctx: Ctx, listed: OpenTarget, placement: ChatPlaceme
   }
   ctx.m.tooBig = without(ctx.m.tooBig, listed.id)
   const session = shown ?? { ...emptySession(listed.id, listed.cwd, node), title: listed.title }
-  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, ...target, instance: target.instance, cwd: listed.cwd, missing: false } }
+  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, node, cwd: listed.cwd, missing: false } }
   restore(ctx, target, listed.id, shown !== undefined)
 }
 
@@ -475,24 +463,22 @@ function resumed(ctx: Ctx, sessionId: string | null, node: NodeId | undefined) {
   if (sessionId !== null) emit(ctx, { type: "ShowSession", sessionId, placement: "follow" })
 }
 
-/** Where the status says `sessionId` is served now: by the process that
- * holds it, else by the server itself once no process of its machine does. */
-function servedAt(ctx: Ctx, sessionId: string): InstanceTarget | null {
+/** The node the status says serves `sessionId` now: the one whose process
+ * holds it, else the server itself once no process of its machine does. */
+function servedAt(ctx: Ctx, sessionId: string): NodeId | null {
   const status = ctx.world.statuses[sessionId]
   if (status === undefined || status.offline) return null
-  if (status.held_by) return { node: status.held_by.node, instance: status.held_by.instance }
-  return status.node === SELF_NODE ? { node: SELF_NODE } : null
+  if (status.held_by) return status.held_by.node
+  return status.node === SELF_NODE ? SELF_NODE : null
 }
 
-/** Loads `sessionId` where the status says it is served, when the page
- * shows it elsewhere, as on an instance that quit or restarted under
- * another id. Says whether it did. */
+/** Loads `sessionId` on the node the status says serves it, when the page
+ * shows it on another. Says whether it did. */
 export function followServer(ctx: Ctx, sessionId: string): boolean {
   const session = ctx.m.sessions[sessionId]
-  const at = servedAt(ctx, sessionId)
-  if (session === undefined || at === null || session.readiness === "closed") return false
-  if (session.node === at.node && session.instance === at.instance) return false
-  openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, ...at }, shownPlacement(ctx, session.id))
+  const node = servedAt(ctx, sessionId)
+  if (session === undefined || node === null || session.readiness === "closed" || session.node === node) return false
+  openSession(ctx, { id: session.id, cwd: session.cwd, title: session.title, node }, shownPlacement(ctx, session.id))
   return true
 }
 

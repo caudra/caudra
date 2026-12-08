@@ -110,6 +110,6 @@ export function useNamedCards(read: () => Promise<NamedCards>, node: NodeId): Na
 }
 
 /** The worktree a listed session works in, whose board it can be linked to a card of. */
-export function useSessionWorktree(session: { id: string; cwd: string; node?: NodeId; instance?: string }): Worktree | null {
-  return useApp(state => selectedWorktree(projectsOf(state, nodeOf(session)), session.id, session.cwd, session.instance))
+export function useSessionWorktree(session: { id: string; cwd: string; node?: NodeId }): Worktree | null {
+  return useApp(state => selectedWorktree(projectsOf(state, nodeOf(session)), session.id, session.cwd))
 }

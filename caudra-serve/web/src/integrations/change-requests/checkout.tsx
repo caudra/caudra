@@ -16,7 +16,7 @@ export function CheckoutRequest({ request, capabilities }: { request: RequestRef
   const current = useWorktree()
   const target = checkoutTarget(projects, request, current)
   const inPlace = sameWorktree(target?.tree ?? null, current)
-  const client = useWorkbenchClient(target?.tree.id ?? "", target?.tree.node, target?.tree.instance)
+  const client = useWorkbenchClient(target?.tree.id ?? "", target?.tree.node)
   const hub = useApp(state => state.integrationsClient)
   const store = useContext(StoreContext)!
   const [busy, setBusy] = useState(false)
@@ -37,8 +37,8 @@ export function CheckoutRequest({ request, capabilities }: { request: RequestRef
       const state = store.getState()
       if (newWorktree) {
         const { project } = target
-        if (!await state.createWorktree(project.id, plan.branch, nodeOf(project), project.instance, plan)) {
-          throw new Error(store.getState().refusals[refusalRow(project.id, nodeOf(project), project.instance)])
+        if (!await state.createWorktree(project.id, plan.branch, nodeOf(project), plan)) {
+          throw new Error(store.getState().refusals[refusalRow(project.id, nodeOf(project))])
         }
       } else {
         await client.switchBranch(plan.upstream ?? plan.branch, `${noun} ${sigil}${request.number}`)

@@ -150,7 +150,7 @@ export default function SheetViewer({
 }) {
   const worktree = useMediaWorktree()
   const treeKey = useMediaWorktreeKey()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const session = useMediaSession()
   const { sessionId } = usePanel()
   const addToChat = useAddToChat()
@@ -204,7 +204,7 @@ export default function SheetViewer({
   const locked = editor !== null
   const editable = editing && !locked
   const disk = model === null ? null : (live?.hash ?? null)
-  const target = (): SheetTarget => ({ tree: worktree(), node, instance, session })
+  const target = (): SheetTarget => ({ tree: worktree(), node, session })
   /** The workbook the view shows, as the page remembers the ones that stopped an engine. */
   const bookFile = () => (live ? pageKey(live) : (item.path ?? item.title))
 
@@ -277,7 +277,7 @@ export default function SheetViewer({
         if (!controller.signal.aborted) setLoaded({ key, error: mediaError(error) })
       })
     return () => controller.abort()
-  }, [key, attempt, reloads, halted, treeKey, worktree, node, instance, session])
+  }, [key, attempt, reloads, halted, treeKey, worktree, node, session])
 
   useEffect(() => {
     last.current = workbook
@@ -287,7 +287,7 @@ export default function SheetViewer({
   const openerOf = (path: string) => {
     const worktreeId = live?.file.worktreeId
     if (live === null || worktreeId === undefined) return undefined
-    return () => openFile(worktreeRef({ node: nodeOf(live.file), instance: live.file.instance, worktree: worktreeId }), path)
+    return () => openFile(worktreeRef({ node: nodeOf(live.file), worktree: worktreeId }), path)
   }
 
   /** Keeps the edits the file did not take as the view went, for the file's next view to offer, and

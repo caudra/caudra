@@ -22,7 +22,7 @@ export function ReceiptScreen({ connection, node, sessionId }: { connection: Pic
   const connected = useApp(state => chatOpenFor(state, sessionId))
   const tree = useApp(state => {
     const owner = session ?? state.known[sessionId]
-    return selectedWorktree(projectsOf(state, node)?.filter(tree => tree.instance === owner?.instance) ?? null, sessionId, owner?.cwd ?? null)
+    return selectedWorktree(projectsOf(state, node), sessionId, owner?.cwd ?? null)
   })
   const [refresh, setRefresh] = useState(0)
   const discovery = useRead(useCallback(async () => {

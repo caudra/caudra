@@ -63,7 +63,7 @@ function watchRunner(deps: WatchDeps, get: () => AppState, publish: (watch: Watc
     try {
       const ticket = await socketTicket(deps)
       if (model.watch?.channel !== channel) return
-      const socket = await deps.openSocket(ticket, target.node, target.instance)
+      const socket = await deps.openSocket(ticket, target)
       if (model.watch?.channel !== channel) {
         socket.close()
         return

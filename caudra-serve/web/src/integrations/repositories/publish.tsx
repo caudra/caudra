@@ -35,7 +35,7 @@ export function PublishRepository({ tree }: { tree: Worktree }) {
 
 export function PublishForm({ tree, destination: { connection, descriptor }, close }: { tree: Worktree; destination: Destination; close: () => void }) {
   const hub = useApp(state => state.integrationsClient)
-  const client = useWorkbenchClient(tree.id, tree.node, tree.instance)
+  const client = useWorkbenchClient(tree.id, tree.node)
   const refresh = useApp(state => state.refreshProjects)
   const [owners, setOwners] = useState<Owner[]>([])
   const [owner, setOwner] = useState("")

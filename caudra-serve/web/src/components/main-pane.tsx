@@ -46,14 +46,12 @@ export function MainPane({ children }: { children: ReactNode }) {
 export function NewChat({
   placement,
   node,
-  instance,
   cwd,
   prompt,
   complete,
 }: {
   placement: ChatPlacement
   node?: NodeId
-  instance?: string
   cwd?: string
   prompt?: string
   complete?: (session: string) => void
@@ -64,7 +62,7 @@ export function NewChat({
       <div className="mx-auto w-full max-w-2xl space-y-5 sm:my-auto">
         <h1 className="text-lg font-semibold">{NEW_SESSION}</h1>
         <Suspense fallback={<p role="status">Loading…</p>}>
-          <SessionStarter placement={placement} place={{ node, instance, cwd }} initialText={prompt} autoFocus complete={complete} />
+          <SessionStarter placement={placement} place={{ node, cwd }} initialText={prompt} autoFocus complete={complete} />
         </Suspense>
         {summary && (
           <p className="text-xs text-muted-foreground" data-testid="server-summary">

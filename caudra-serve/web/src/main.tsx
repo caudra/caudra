@@ -59,7 +59,7 @@ const store = createAppStore({
   fetch: (path, init) => fetch(path, init),
   storage: localStorage,
   tabStorage: sessionStorage,
-  openSocket: (ticket, node, instance) => openAcpSocket(socketUrl(location, node, instance), ticket),
+  openSocket: (ticket, target) => openAcpSocket(socketUrl(location, target), ticket),
   route: routerSessionRoute(router, localStorage),
   schedule: frameScheduler({ requestFrame: (run) => requestAnimationFrame(run), setTimeout: later }),
   newPromptId: randomId,

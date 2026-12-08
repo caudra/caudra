@@ -29,7 +29,7 @@ const folders = new WeakMap<Project, Worktree>()
 export function folderOf(project: Project): Worktree {
   let folder = folders.get(project)
   if (!folder) {
-    folder = { id: project.id, root: project.root, branch: null, main: true, sessions: project.sessions, node: project.node, instance: project.instance, folder: true }
+    folder = { id: project.id, root: project.root, branch: null, main: true, sessions: project.sessions, node: project.node, folder: true }
     folders.set(project, folder)
   }
   return folder
@@ -56,8 +56,8 @@ export type Document = {
   error: string | null
 }
 
-export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null, instance?: string): Worktree | null {
-  const worktrees = projects?.flatMap(browsable).filter(tree => instance === undefined || tree.instance === instance) ?? []
+export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null): Worktree | null {
+  const worktrees = projects?.flatMap(browsable) ?? []
   const listed = worktrees.find(tree => sessionId !== null && tree.sessions.some(session => session.id === sessionId))
   if (listed) return listed
   return worktrees.filter(tree => cwd !== null && within(tree.root, cwd))

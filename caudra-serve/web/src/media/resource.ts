@@ -52,7 +52,7 @@ export function usePreviewText(
   contents?: string
 ): { text?: string; truncated?: boolean; error?: string } {
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const key = mediaKey(item)
   const [state, setState] = useState<{
     key: string
@@ -66,7 +66,7 @@ export function usePreviewText(
     if (contents !== undefined) return
     const controller = new AbortController()
     void (async () => {
-      const response = await mediaRequest(sourceUrl(source, worktree(), node, instance), {
+      const response = await mediaRequest(sourceUrl(source, worktree(), node), {
         signal: controller.signal
       })
       const { blob, truncated } = await boundedBlob(response, TEXT_PREVIEW_BYTES)
@@ -76,7 +76,7 @@ export function usePreviewText(
       if (!controller.signal.aborted) setState({ key, error: mediaError(error) })
     })
     return () => controller.abort()
-  }, [key, contents, worktree, node, instance])
+  }, [key, contents, worktree, node])
   if (draft) return draft
   return state?.key === key ? state : {}
 }

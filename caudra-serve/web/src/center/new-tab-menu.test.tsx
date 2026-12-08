@@ -13,7 +13,6 @@ import { EVENTS_PATH } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
-import { instancePath } from "@/nodes/routing"
 import { projectsPath, type Project } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -88,7 +87,7 @@ function nowhere() {
 /** The `+` menu of a page at `path`, which lists the nodes `nodes` and holds
  * `sessions`, open. */
 async function menuAt(path: string, nodes: LinkedNode[] = [NO_TERMINALS_NODE], sessions: Record<string, ChatSession> = {}) {
-  const remotePath = instancePath(projectsPath(NODE), INSTANCE)
+  const remotePath = projectsPath(NODE)
   globalThis.fetch = (() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch
   const store: AppStore = createAppStore({
     fetch: (async (path: string) => {

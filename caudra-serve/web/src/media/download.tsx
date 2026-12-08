@@ -17,7 +17,7 @@ export function Download({
   contents?: string
 }) {
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const pending = useRef<AbortController | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -34,11 +34,11 @@ export function Download({
           setError("")
           void (async () => {
             if (contents === undefined && source.type === "file")
-              return downloadFile(source, worktree(), node, instance, controller.signal)
+              return downloadFile(source, worktree(), node, controller.signal)
             const result =
               contents === undefined
                 ? await boundedBlob(
-                    await mediaRequest(sourceUrl(source, worktree(), node, instance), {
+                    await mediaRequest(sourceUrl(source, worktree(), node), {
                       signal: controller.signal
                     }),
                     DOWNLOAD_BYTES

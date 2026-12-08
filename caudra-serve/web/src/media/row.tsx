@@ -34,7 +34,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
   const { ref, near } = useNear<HTMLSpanElement>()
   const media = useMedia()
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const session = useMediaSession()
   const treeKey = useMediaWorktreeKey()
   const key = imageKey(item.source, { treeKey, node })
@@ -49,8 +49,8 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
   const cached = url !== undefined
   const read = useCallback(
     (signal?: AbortSignal) =>
-      readImage(source.current, { tree: worktree(), treeKey, node, instance, session }, signal),
-    [worktree, treeKey, node, instance, session]
+      readImage(source.current, { tree: worktree(), treeKey, node, session }, signal),
+    [worktree, treeKey, node, session]
   )
   useLayoutEffect(() => images.hold(key), [key])
   useEffect(() => {

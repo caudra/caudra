@@ -4,8 +4,7 @@ import { useShallow } from "zustand/react/shallow"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { PROCESS_KINDS } from "@/nodes/api"
-import { instancePolicy, soleInstance } from "@/nodes/routing"
+import { startRoots } from "@/nodes/routing"
 import { checkoutAt, projectsApi, type Worktree } from "@/projects/api"
 import { placeOptions, type SessionPlace } from "@/sessions/place"
 import { hubName, newSessionRefusal, projectsOf, remoteMachines, StoreContext, useApp } from "@/store"
@@ -41,11 +40,8 @@ export default function PlacePicker({
     return remote !== undefined && newSessionRefusal(remote) === null ? initial : SELF_NODE
   })
   const machine = remotes.find((remote) => remote.id === node)
-  const [instance, setInstance] = useState(() =>
-    place?.instance !== undefined && place.node === node ? place.instance : soleInstance(machine)?.instance
-  )
-  const refusal = machine === undefined ? null : newSessionRefusal(machine, instance)
-  const { needsInstance, projects, roots } = placeOptions(machine, instance, useApp((state) => projectsOf(state, node)))
+  const refusal = machine === undefined ? null : newSessionRefusal(machine)
+  const { projects, roots } = placeOptions(machine, useApp((state) => projectsOf(state, node)))
   const directory = place?.cwd !== undefined && (place.node ?? SELF_NODE) === node ? place.cwd : null
   const at = directory === null ? undefined : checkoutAt(directory, projects ?? [])
   const initial = at?.project ?? projects?.[0]
@@ -71,7 +67,7 @@ export default function PlacePicker({
     setBranches([])
     const main = project?.worktrees?.find((tree) => tree.main)
     if (main)
-      void workbenchClient(main.id, { node: main.node, instance: main.instance, token: () => localStorage.getItem(DEVICE_TOKEN) })
+      void workbenchClient(main.id, { node: main.node, token: () => localStorage.getItem(DEVICE_TOKEN) })
         .refs()
         .then((result) => {
           if (!disposed) setBranches(result.branches.map((branch) => branch.name))
@@ -80,23 +76,22 @@ export default function PlacePicker({
     return () => {
       disposed = true
     }
-  }, [project?.id, project?.instance])
+  }, [project?.id])
   const chooseProject = (id: string) => {
     setPicked({ project: id, worktree: projects?.find((row) => row.id === id)?.worktrees?.find((tree) => tree.main)?.id ?? "" })
     setCreated(null)
   }
-  const chooseNode = (chosen: NodeId, selected = soleInstance(remotes.find((remote) => remote.id === chosen))?.instance) => {
-    const listed = projectsOf(store.getState(), chosen)?.filter((project) => selected === undefined || project.instance === selected)
-    const shared = instancePolicy(remotes.find((remote) => remote.id === chosen), selected)?.roots ?? []
+  const chooseNode = (chosen: NodeId) => {
+    const listed = projectsOf(store.getState(), chosen)
+    const shared = startRoots(remotes.find((remote) => remote.id === chosen))
     const first = listed?.[0]?.id ?? (shared[0] === undefined ? "" : `${ROOT}${shared[0]}`)
     setNode(chosen)
-    setInstance(selected)
     setPicked({ project: first, worktree: listed?.[0]?.worktrees?.find((tree) => tree.main)?.id ?? "" })
     setCreated(null)
     setAdvanced(first === "")
     setCwd("")
   }
-  const placeAt = (cwd: string): SessionPlace => (instance === undefined ? { node, cwd } : { node, instance, cwd })
+  const placeAt = (cwd: string): SessionPlace => ({ node, cwd })
   const working = (value: boolean) => {
     setBusy(value)
     onBusyChange?.(value)
@@ -112,7 +107,7 @@ export default function PlacePicker({
     }
     working(true)
     try {
-      const tree = created ?? (await projectsApi(fetch, localStorage, nodeOf(project), instance).createWorktree(project.id, branch.trim(), base || undefined))
+      const tree = created ?? (await projectsApi(fetch, localStorage, nodeOf(project)).createWorktree(project.id, branch.trim(), base || undefined))
       setCreated(tree)
       void store.getState().refreshProjectsFor(tree.root, nodeOf(project))
       pick(placeAt(tree.root))
@@ -145,19 +140,6 @@ export default function PlacePicker({
                   </option>
                 )
               })}
-            </select>
-          </label>
-        )}
-        {machine && machine.instances.length > 1 && (
-          <label className="grid min-w-0 gap-1.5 text-sm">
-            Instance
-            <select aria-label="Instance" className={SELECT} value={instance ?? ""} onChange={(event) => chooseNode(node, event.target.value || undefined)}>
-              <option value="">Choose an instance</option>
-              {machine.instances.map((row) => (
-                <option key={row.instance} value={row.instance} disabled={newSessionRefusal(machine, row.instance) !== null}>
-                  {PROCESS_KINDS[row.process_kind]} · PID {row.pid}
-                </option>
-              ))}
             </select>
           </label>
         )}
@@ -286,7 +268,7 @@ export default function PlacePicker({
       )}
       <Button
         type="submit"
-        disabled={busy || refusal !== null || needsInstance || (advanced ? !cwd.trim() : !project && root === null)}
+        disabled={busy || refusal !== null || (advanced ? !cwd.trim() : !project && root === null)}
         data-testid="use-place"
       >
         {busy ? "Creating the worktree…" : USE_PLACE}

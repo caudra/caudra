@@ -34,9 +34,9 @@ import { rehypeSourceSpans, SOURCE_START, sourceAttributes } from "@/chat/source
 import { rehypeStreamReveal } from "@/chat/stream-reveal"
 import { rehypeTaskStates } from "#web/chat/task-states"
 import { cn } from "#web/lib/utils"
+import type { NodeId } from "@/lib/node"
 import { useMediaCwd, useMediaTarget } from "#web/media/context"
 import { markdownImagePath, type FileSource, type RevisionSource } from "@/media/model"
-import type { InstanceTarget } from "@/nodes/routing"
 import { ImageThumbnail } from "#web/media/row"
 import { MediaResolver, RemoteImage, RemoteVideo } from "#web/media/remote"
 import "#web/chat/streaming.css"
@@ -196,7 +196,7 @@ function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) 
   return <ImageThumbnail item={{ kind: "image", title: alt || source.path.split("/").at(-1)!, source }} />
 }
 
-function fileSource(path: string | null, target: InstanceTarget): FileSource | null {
+function fileSource(path: string | null, target: { node: NodeId }): FileSource | null {
   return path === null ? null : { type: "file", path, ...target }
 }
 

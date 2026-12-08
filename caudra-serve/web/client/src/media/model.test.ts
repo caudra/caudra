@@ -22,14 +22,13 @@ const MEDIA = { sha256: HASH, bytes: 42, width: 640, height: 480 }
 const TREE = { id: "tree 1", root: "/project" }
 const CWD = "/project/docs"
 const NODE = testNodeId("node")
-const INSTANCE = "first-instance"
-const OTHER_INSTANCE = "second-instance"
+const OTHER_NODE = testNodeId("other")
 
 test("stored image, saved image, and HTML select their content hashes", () => {
   const image = outputMedia({
     Image: { source: { type: "media", media_type: "image/png", ...MEDIA }, text: "Chart" }
   })[0]
-  expect(mediaKey(image)).toBe(`::${HASH}`)
+  expect(mediaKey(image)).toBe(`:${HASH}`)
   expect(
     outputMedia({ SavedImage: { path: "/changed.png", text: "Chart", media: MEDIA } })[0].source
   ).toEqual({ type: "media", ...MEDIA })
@@ -123,10 +122,10 @@ test("media links are validated and contain no token", () => {
   expect(() => previewLink("/sessions/session", "A".repeat(64))).toThrow()
 })
 
-test("media and worktree URLs retain their selected instance", () => {
-  expect(mediaUrl(HASH, NODE, INSTANCE)).toBe(`/api/n/${NODE}/media/${HASH}?instance=${INSTANCE}`)
-  expect(frameTicketUrl(HASH, NODE, INSTANCE)).toBe(`/api/n/${NODE}/media/${HASH}/frame-ticket?instance=${INSTANCE}`)
-  expect(worktreeImageUrl("image.png", TREE, NODE, INSTANCE)).toBe(`/api/n/${NODE}/worktrees/tree%201/read?path=image.png&instance=${INSTANCE}`)
+test("media and worktree URLs name their node", () => {
+  expect(mediaUrl(HASH, NODE)).toBe(`/api/n/${NODE}/media/${HASH}`)
+  expect(frameTicketUrl(HASH, NODE)).toBe(`/api/n/${NODE}/media/${HASH}/frame-ticket`)
+  expect(worktreeImageUrl("image.png", TREE, NODE)).toBe(`/api/n/${NODE}/worktrees/tree%201/read?path=image.png`)
 })
 
 test.each<MediaSource>([
@@ -134,11 +133,10 @@ test.each<MediaSource>([
   { type: "media", ...MEDIA },
   { type: "revision", path: "image.png", worktreeId: TREE.id, target: "working", side: "new" }
 ])("source routing takes precedence over the worktree and context for $type", (source) => {
-  const tree = { ...TREE, node: NODE, instance: INSTANCE }
-  expect(sourceUrl(source, null, NODE, OTHER_INSTANCE)).toEndWith(`instance=${OTHER_INSTANCE}`)
-  expect(sourceUrl(source, tree, undefined, OTHER_INSTANCE)).toEndWith(`instance=${INSTANCE}`)
-  expect(sourceUrl({ ...source, node: NODE, instance: OTHER_INSTANCE }, tree)).toEndWith(`instance=${OTHER_INSTANCE}`)
-  expect(sourceUrl({ ...source, node: NODE, instance: INSTANCE })).toStartWith(`/api/n/${NODE}/`)
+  const tree = { ...TREE, node: OTHER_NODE }
+  expect(sourceUrl(source, null, NODE)).toStartWith(`/api/n/${NODE}/`)
+  expect(sourceUrl(source, tree, NODE)).toStartWith(`/api/n/${OTHER_NODE}/`)
+  expect(sourceUrl({ ...source, node: NODE }, tree)).toStartWith(`/api/n/${NODE}/`)
 })
 
 test.each<MediaSource>([
@@ -148,8 +146,7 @@ test.each<MediaSource>([
   const item = { kind: "image" as const, title: "Image", source }
   const key = mediaKey(item)
   expect(mediaKey({ ...item, source: { ...source, node: NODE } })).not.toBe(key)
-  expect(mediaKey({ ...item, source: { ...source, instance: INSTANCE } })).not.toBe(key)
-  expect(mediaKey({ ...item, source: { ...source, instance: INSTANCE } })).not.toBe(mediaKey({ ...item, source: { ...source, instance: OTHER_INSTANCE } }))
+  expect(mediaKey({ ...item, source: { ...source, node: NODE } })).not.toBe(mediaKey({ ...item, source: { ...source, node: OTHER_NODE } }))
 })
 
 test.each([

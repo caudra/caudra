@@ -14,24 +14,16 @@ import { boardWorktree, browsable, noWorktreeReason, selectedWorktree } from "@/
 import type { CaudraKind } from "@/workbench/schema"
 
 /** The session's directory, else the picked row's while `sessionId` is null,
- * and the projects of its process. A process of this machine that has not
- * listed its projects shares the server's. */
+ * and the projects of its node. */
 function placeIn(state: AppState, sessionId: string | null) {
   const node = sessionId ? sessionNode(state, sessionId) : nodeOf(state.group)
-  const instance = sessionId ? state.sessions[sessionId]?.instance : state.group?.instance
   const cwd = sessionId ? state.sessions[sessionId]?.cwd ?? null : state.group?.root ?? null
-  return { projects: projectsIn(state, node, instance), cwd }
+  return { projects: nodeProjects(state, node), cwd }
 }
 
-/** The projects of `node`'s process `instance`, else the server's while a process of this machine has not listed its own. */
-function projectsIn(state: AppState, node: NodeId, instance: string | undefined) {
-  const { projects, borrowed } = nodeProjects(state, node)
-  return borrowed ? projects : projects?.filter(project => project.instance === instance) ?? null
-}
-
+/** The projects of `node`, else the server's while a node of this machine has not listed its own. */
 function nodeProjects(state: AppState, node: NodeId) {
-  const borrowed = projectsOf(state, node) === null && isLocalNode(state, node)
-  return { projects: projectsOf(state, borrowed ? SELF_NODE : node), borrowed }
+  return projectsOf(state, projectsOf(state, node) === null && isLocalNode(state, node) ? SELF_NODE : node)
 }
 
 /** The listed worktree session `sessionId` works in, with none in its place when it works outside them. */
@@ -42,7 +34,7 @@ export function sessionWorktree(state: AppState, sessionId: string): Worktree | 
 
 /** The listed worktree of `node` that holds `directory` most closely. */
 export function worktreeAt(state: AppState, node: NodeId, directory: string): Worktree | null {
-  return selectedWorktree(nodeProjects(state, node).projects, null, directory)
+  return selectedWorktree(nodeProjects(state, node), null, directory)
 }
 
 function worktreeIn(state: AppState, sessionId: string | null): Worktree | null {
@@ -92,25 +84,25 @@ export function useNoWorktreeReason() {
   })
 }
 
-export function useWorkbenchClient(id: string, node?: NodeId, instance?: string) {
+export function useWorkbenchClient(id: string, node?: NodeId) {
   const local = useApp(state => node !== undefined && isLocalNode(state, node))
-  return useMemo(() => clientOf(id, node, instance, local), [id, node, instance, local])
+  return useMemo(() => clientOf(id, node, local), [id, node, local])
 }
 
 /** The client of worktree `tree` as the store knows its machine now, for a caller outside a render. */
 export function workbenchClientIn(state: AppState, tree: Worktree) {
   const node = nodeOf(tree)
-  return clientOf(tree.id, node, tree.instance, isLocalNode(state, node))
+  return clientOf(tree.id, node, isLocalNode(state, node))
 }
 
-function clientOf(id: string, node: NodeId | undefined, instance: string | undefined, local: boolean) {
+function clientOf(id: string, node: NodeId | undefined, local: boolean) {
   const token = () => localStorage.getItem(DEVICE_TOKEN)
   const hub = local ? workbenchClient(id, { token }) : undefined
-  return workbenchClient(id, { node, instance, token, originsFrom: hub?.origins })
+  return workbenchClient(id, { node, token, originsFrom: hub?.origins })
 }
 
 export function worktreeRefOf(tree: Worktree): WorktreeRef {
-  return worktreeRef({ node: nodeOf(tree), instance: tree.instance, worktree: tree.id })
+  return worktreeRef({ node: nodeOf(tree), worktree: tree.id })
 }
 
 export function keyOf(tree: Worktree): string {
@@ -118,8 +110,7 @@ export function keyOf(tree: Worktree): string {
 }
 
 function listedWorktree(state: AppState, ref: WorktreeRef): Worktree | null {
-  return projectsOf(state, ref.node)?.filter(project => project.instance === ref.instance)
-    .flatMap(browsable)
+  return projectsOf(state, ref.node)?.flatMap(browsable)
     .find(tree => tree.id === ref.worktree) ?? null
 }
 

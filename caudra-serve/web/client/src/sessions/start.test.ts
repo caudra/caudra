@@ -36,7 +36,7 @@ function storeAnswering(outcome: Partial<AppState>) {
     setTimeout: () => () => undefined,
     page: { protocol: "https:", host: "caudra.test", assign: () => undefined },
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement) => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement) => {
     store.setState(outcome)
     return outcome.activeSessionId ?? null
   })
@@ -51,7 +51,7 @@ test("a session starts on the model chosen, sends the first prompt, and answers 
 
   expect(await startSession(store, { node: SELF_NODE, cwd: CWD }, { model: MODEL, placement: "route", text: ` ${PROMPT}\n` })).toBe(STARTED)
 
-  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, undefined, "route"]])
+  expect(newSession.mock.calls).toEqual([[CWD, MODEL, SELF_NODE, "route"]])
   expect(submitDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }, "queue"]])
 })
 

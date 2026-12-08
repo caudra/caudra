@@ -46,7 +46,7 @@ export default function ImageViewer({
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const session = useMediaSession()
   const treeKey = useMediaWorktreeKey()
   const coarse = useCoarsePointer()
@@ -62,7 +62,7 @@ export default function ImageViewer({
   const shown = useRef({ item, neighbours })
   shown.current = { item, neighbours }
   const read = (image: ImageMedia): Read => (signal) =>
-    readImage(image.source, { tree: worktree(), treeKey, node, instance, session }, signal)
+    readImage(image.source, { tree: worktree(), treeKey, node, session }, signal)
   const pager = useSwipePager({
     previous: !!neighbours,
     next: !!neighbours,
@@ -118,7 +118,7 @@ export default function ImageViewer({
       live = false
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, cache, worktree, treeKey, node, instance, session])
+  }, [key, cache, worktree, treeKey, node, session])
   useEffect(() => {
     let live = true
     const unsubscribe = shared.subscribe(storeKey, () => {
@@ -139,7 +139,7 @@ export default function ImageViewer({
     if (beside && coarse)
       for (const image of [beside.previous, beside.next])
         cache.decoded(mediaKey(image), read(image)).catch(NOOP)
-  }, [key, previousKey, nextKey, coarse, cache, worktree, treeKey, node, instance, session])
+  }, [key, previousKey, nextKey, coarse, cache, worktree, treeKey, node, session])
   const zoom = (factor: number) =>
     setTransform((value) => ({ ...value, zoom: clampZoom(value.zoom * factor) }))
   return (

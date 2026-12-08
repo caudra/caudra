@@ -17,7 +17,7 @@ export const HANDOFF_BUSY = "This session is already starting."
 export const HANDOFF_DONE = "A session already started from this. Find it in the session list."
 
 /** A checkout on a machine, as a link names it. */
-export const handoffPlaceSchema = z.object({ node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) })
+export const handoffPlaceSchema = z.object({ node: nodeIdSchema, worktree: z.string().min(1) })
 
 /** What a session is handed: a board card, or a code host issue, and the checkout it is offered to start in. */
 export const handoffSourceSchema = z.discriminatedUnion("kind", [
@@ -91,8 +91,8 @@ export async function readHandoff(source: HandoffSource, readers: HandoffReaders
 }
 
 function handoffKey(source: HandoffSource): string {
-  const { node, instance = "", worktree } = source.place
-  return JSON.stringify([node, instance, worktree, source.kind === "card" ? source.card : [source.connection, source.repo ?? "", source.key]])
+  const { node, worktree } = source.place
+  return JSON.stringify([node, worktree, source.kind === "card" ? source.card : [source.connection, source.repo ?? "", source.key]])
 }
 
 /** Starts sessions from sources, each once: a start runs only while the

@@ -61,7 +61,7 @@ export default function Palette({
   const worktree = useWorktree()
   const projects = useApp(useShallow(everyProject))
   const pick = usePick()
-  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node, worktree?.instance)
+  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node)
   const openInTab = useOpenInTab()
   const docs = useDocsNavigation()
   const [query, setQuery] = useState("")
@@ -215,7 +215,7 @@ export default function Palette({
                 .filter(({ project, label }) => project.worktrees !== null && label.toLowerCase().includes(query.trim().toLowerCase()))
                 .slice(0, GROUP_LIMIT)
                 .map(({ label, group }) => ({
-                  id: `project-${group.instance ?? ""}${group.sessions}`,
+                  id: `project-${group.sessions}`,
                   label,
                   detail: group.root,
                   run: () => pick(group),

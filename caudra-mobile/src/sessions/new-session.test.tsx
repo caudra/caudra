@@ -90,7 +90,7 @@ test("starting runs the session in the chosen worktree on the chosen model, then
   expect(screen.queryByTestId("model-sheet")).toBeNull()
   await fireEvent.press(screen.getByTestId("start-session"))
 
-  expect(newSession).toHaveBeenCalledWith(FEATURE.root, MODEL, SELF_NODE, undefined, "route")
+  expect(newSession).toHaveBeenCalledWith(FEATURE.root, MODEL, SELF_NODE, "route")
   expect(mockLeave).toHaveBeenCalled()
 })
 

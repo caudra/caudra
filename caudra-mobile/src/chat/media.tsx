@@ -30,7 +30,6 @@ const DOCUMENT_LABELS = { audio: "Audio", video: "Video", csv: "CSV", tsv: "TSV"
 export interface MediaScope {
   session: string
   node: NodeId
-  instance?: string
   cwd?: string | null
   tree?: MediaWorktree | null
 }
@@ -47,7 +46,7 @@ function useServerAccess(): MediaAccess | null {
 function mediaPath(source: MediaSource, scope: MediaScope, origin: string): string | null {
   let path: string
   try {
-    path = sourceUrl(source, scope.tree, scope.node, scope.instance)
+    path = sourceUrl(source, scope.tree, scope.node)
   } catch {
     return null
   }

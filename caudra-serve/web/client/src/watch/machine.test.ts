@@ -188,7 +188,7 @@ test.each([
   ["no attempt yet", commission({ live: undefined, watch: undefined }), LISTED, { machine: null, reason: NOT_CLAIMED }],
   ["an attempt the hub cannot place", commission({ watch: undefined }), LISTED, { machine: null, reason: UNREAD }],
   ["the hub itself", commission(), null, ON_THE_HUB],
-  ["a linked node", commission(ON_THE_NODE), LISTED, { machine: MACHINE, target: { node: NODE_ID, instance: INSTANCE.instance } }],
+  ["a linked node", commission(ON_THE_NODE), LISTED, { machine: MACHINE, target: { node: NODE_ID, session: SESSION } }],
   ["an unlisted node", commission(ON_THE_NODE), NOTHING_LISTED, { machine: shortNodeId(NODE_ID), reason: notLinked(shortNodeId(NODE_ID)) }],
   ["a revoked node", commission(ON_THE_NODE), LISTED_REVOKED, { machine: MACHINE, reason: notLinked(MACHINE) }],
   ["an offline node", commission(ON_THE_NODE), LISTED_OFFLINE, { machine: MACHINE, reason: offline(MACHINE) }],

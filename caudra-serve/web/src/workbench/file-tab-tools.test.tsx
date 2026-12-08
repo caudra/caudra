@@ -21,7 +21,6 @@ const IMAGE = "picture.png"
 const BLOB = "data.bin"
 const SAVED = "saved"
 const NODE = testNodeId("node")
-const INSTANCE = "first-instance"
 const document = (path: string, draft: string): Document => ({ path, snapshot: { kind: "text", contents: SAVED, hash: "h" }, draft, revision: 0, saving: false, issue: null, error: null })
 const binary = (path: string, contentType: string): Document => ({ path, snapshot: { kind: "binary", bytes: 4, contentType, hash: "h" }, draft: "", revision: 0, saving: false, issue: null, error: null })
 
@@ -46,10 +45,10 @@ async function mount(path: string, draft: string, shown = document(path, draft))
 const buttons = () => [...globalThis.document.querySelectorAll('button:not([aria-label^="Problems,"]):not([aria-label="Code intelligence details"])')].map(button => button.textContent)
 const button = (label: string) => [...globalThis.document.querySelectorAll("button")].find(button => button.textContent === label)!
 
-test("document media retains the workbench client's routing target", () => {
-  const client = { worktreeId: WORKTREE.worktree, node: NODE, instance: INSTANCE }
+test("document media retains the workbench client's node", () => {
+  const client = { worktreeId: WORKTREE.worktree, node: NODE }
   expect(documentMedia(IMAGE, binary(IMAGE, "image/png"), client)).toMatchObject({
-    kind: "image", source: { type: "file", path: IMAGE, worktreeId: client.worktreeId, node: NODE, instance: INSTANCE }
+    kind: "image", source: { type: "file", path: IMAGE, worktreeId: client.worktreeId, node: NODE }
   })
 })
 

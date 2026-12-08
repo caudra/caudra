@@ -30,6 +30,7 @@ import { useSideViewMode } from "#web/components/surfaces/side-view"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { closedNotice, REOPEN } from "@/headless/composer"
+import { sessionOn } from "@/nodes/routing"
 import { HeldBanner } from "#web/sessions/held-banner"
 import { RenameSessionDialog } from "#web/sessions/rename-dialog"
 import { ActivityRow, OpenHooks } from "#web/status/activity-chips"
@@ -253,7 +254,7 @@ function Session({ session }: { session: ChatSession }) {
         <SideQuestionPanel sessionId={session.id} />
         {controls && <SessionControlsPanel sessionId={session.id} section={controls.section} close={() => setControls(null)} />}
         <RenameSessionDialog
-          session={{ id: session.id, cwd: session.cwd ?? "", title: session.title, name: session.title || UNTITLED_SESSION, node: session.node, instance: session.instance }}
+          session={{ id: session.id, cwd: session.cwd ?? "", title: session.title, name: session.title || UNTITLED_SESSION, node: session.node }}
         />
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
@@ -318,8 +319,8 @@ export function ChatPane({ sessionId }: { sessionId: string }) {
   const session = useShownSession(sessionId)
   const error = useApp((state) => session?.failure ?? (state.activeSessionId === sessionId ? state.chatError : null))
   const node = useApp((state) => sessionNode(state, sessionId))
-  const connection = useApp((state) => chatConnectionOf(state, node, session?.instance))
-  const ended = useApp((state) => linkEndedText(state, node, session?.instance))
+  const connection = useApp((state) => chatConnectionOf(state, sessionOn(node, sessionId)))
+  const ended = useApp((state) => linkEndedText(state, sessionOn(node, sessionId)))
   const reach = useApp((state) => machineOf(state, node, sessionId)?.reach ?? "online")
   const notice = MACHINE_NOTICES[reach]
   const reconnectNode = useApp((state) => state.reconnectNode)
@@ -336,7 +337,7 @@ export function ChatPane({ sessionId }: { sessionId: string }) {
             role="alert"
             data-testid="link-ended"
             action={
-              <Button size="sm" variant="outline" onClick={() => reconnectNode(node, session?.instance)} data-testid="reconnect-node">
+              <Button size="sm" variant="outline" onClick={() => reconnectNode(sessionOn(node, sessionId))} data-testid="reconnect-node">
                 {CONNECT_AGAIN}
               </Button>
             }

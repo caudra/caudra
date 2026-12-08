@@ -7,10 +7,9 @@ import type { ChatItem } from "@/chat/types"
 import { documentSchema, mediaHashSchema, storedMediaSchema, type DrawingCamera, type DrawingOutput, type SheetPreview, type StoredMedia } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { baseName, resolvePath } from "@/lib/paths"
-import { instancePath } from "@/nodes/routing"
 import type { DiffTarget } from "@/workbench/schema"
 
-export type StoredSource = StoredMedia & { type: "media"; node?: NodeId; instance?: string }
+export type StoredSource = StoredMedia & { type: "media"; node?: NodeId }
 export type FileSource = {
   type: "file"
   path: string
@@ -19,7 +18,6 @@ export type FileSource = {
    * shows the file as it is. */
   version?: string
   node?: NodeId
-  instance?: string
 }
 /** One side of a worktree diff, which the `git/blob` route serves. */
 export type RevisionSource = {
@@ -32,7 +30,6 @@ export type RevisionSource = {
   base?: string
   side: "old" | "new"
   node?: NodeId
-  instance?: string
 }
 export type MediaSource = StoredSource | FileSource | RevisionSource
 export type ImageSource =
@@ -168,13 +165,12 @@ export function fileMedia(
     contentType,
     worktreeId,
     version,
-    node,
-    instance
+    node
   }: Omit<FileSource, "type" | "path"> & { contentType?: string } = {}
 ): MediaItem | null {
   const kind = previewKind({ filename: path, contentType })
   if (!kind) return null
-  const source: FileSource = { type: "file", path, worktreeId, version, node, instance }
+  const source: FileSource = { type: "file", path, worktreeId, version, node }
   const title = path.split("/").at(-1) || path
   return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
 }
@@ -184,11 +180,11 @@ export function mediaKey(item: MediaItem): string {
   if (!source) return item.title
   switch (source.type) {
     case "media":
-      return `${source.node ?? ""}:${source.instance ?? ""}:${source.sha256}`
+      return `${source.node ?? ""}:${source.sha256}`
     case "file":
-      return `${source.version ? `${source.version}:` : ""}${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId ?? ""}:${source.path}`
+      return `${source.version ? `${source.version}:` : ""}${source.node ?? ""}:${source.worktreeId ?? ""}:${source.path}`
     case "revision":
-      return `revision:${source.node ?? ""}:${source.instance ?? ""}:${source.worktreeId}:${source.target}:${source.base ?? ""}:${source.revision ?? ""}:${source.from ?? ""}:${source.path}:${source.side}`
+      return `revision:${source.node ?? ""}:${source.worktreeId}:${source.target}:${source.base ?? ""}:${source.revision ?? ""}:${source.from ?? ""}:${source.path}:${source.side}`
     case "base64":
       return source.data
   }
@@ -351,23 +347,18 @@ export function revisionUrl({
   revision,
   base,
   side,
-  node,
-  instance
+  node
 }: RevisionSource): string {
   const query = new URLSearchParams({ path, target, side })
   for (const [name, value] of Object.entries({ from, revision, base }))
     if (value !== undefined) query.set(name, value)
-  return instancePath(
-    `${nodePrefix(node)}/worktrees/${encodeURIComponent(worktreeId)}/git/blob?${query}`,
-    instance
-  )
+  return `${nodePrefix(node)}/worktrees/${encodeURIComponent(worktreeId)}/git/blob?${query}`
 }
 
 export function worktreeImageUrl(
   path: string,
   tree: { id: string; root: string } | null,
-  node?: NodeId,
-  instance?: string
+  node?: NodeId
 ): string | null {
   if (!tree) return null
   const relative =
@@ -378,5 +369,5 @@ export function worktreeImageUrl(
     relative.split("/").some((part) => part === "..")
   )
     return null
-  return instancePath(`${nodePrefix(node)}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`, instance)
+  return `${nodePrefix(node)}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`
 }
