@@ -25,6 +25,7 @@ mod lending_relay;
 mod lent_env;
 mod library_store;
 mod library_sync;
+mod library_unpack;
 mod limits;
 mod linked;
 mod lists;

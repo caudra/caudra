@@ -193,7 +193,13 @@ impl IntoResponse for Refusal {
 
 /// What a library write or read answers for `error`.
 pub(crate) fn library_refused(error: &LibraryError) -> Response {
-    let (status, kind) = match error {
+    let (status, kind) = library_error_kind(error);
+    refused(status, &error.to_string(), kind)
+}
+
+/// The status and kind a library write or read answers `error` with.
+pub(crate) fn library_error_kind(error: &LibraryError) -> (StatusCode, &'static str) {
+    match error {
         LibraryError::InvalidName => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_NAME_KIND),
         LibraryError::InvalidPath => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_PATH_KIND),
         LibraryError::OneFile
@@ -221,8 +227,7 @@ pub(crate) fn library_refused(error: &LibraryError) -> Response {
             tracing::error!(error = %source, "the library was not changed");
             (StatusCode::INTERNAL_SERVER_ERROR, WRITE_FAILED_KIND)
         }
-    };
-    refused(status, &error.to_string(), kind)
+    }
 }
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {

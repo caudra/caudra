@@ -12,7 +12,10 @@
 //! `PUT /api/hub-library/entries/{id}/all-nodes` switches whether every
 //! node the hub manages holds an entry, at the library's revision.
 //! `POST /api/hub-library/import` copies one of a node's own entries into
-//! the library through the node's manage API.
+//! the library through the node's manage API, or over an entry it keeps.
+//! `POST /api/hub-library/bulk` assigns, unassigns, switches or deletes
+//! many entries at once, and `POST /api/library/unpack` reads an upload
+//! into proposed entries.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -33,23 +36,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
-use super::hub_assignments::SameName;
-use super::hub_credentials::{NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable};
+use super::hub_assignments::{MAX_NAME_BYTES, NodeOutcome, Outcome, SameName, change_library};
+use super::hub_credentials::{Failure, NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable};
 use super::hub_env::{INVALID_BODY_KIND, NAME_CONFLICT_KIND, TOO_MANY_KIND};
 use super::library_store::{
     Catalog, LibraryConflict, LibraryEntry, LibraryStoreError, Listing, MAX_ENTRIES, Problem,
     SYMLINK_PROBLEM, Source, Stored, TOO_LARGE_PROBLEM, own_conflict,
 };
 use super::library_sync::SyncReports;
-use super::{LinkHub, blocking};
+use super::{LinkHub, blocking, library_unpack};
 use crate::auth::Principal;
 use crate::manage::library::mirror::read_manifest;
 use crate::manage::library::store::{
-    self, EntryFile, Kind, LibraryError, MAX_SKILL_BYTES, OwnId, Precondition, SaveRequest,
-    revision_of,
+    self, EntryFile, Kind, LibraryError, MAX_ENTRY_ID_BYTES, MAX_SKILL_BYTES, OwnId, Precondition,
+    SaveRequest, revision_of,
 };
 use crate::manage::library::{
-    FileReply, LIBRARY_PATH, SaveBody, SentFile, decoded, file_reply, library_refused, precondition,
+    FileReply, LIBRARY_PATH, SaveBody, SentFile, decoded, file_reply, library_error_kind,
+    library_refused, precondition,
 };
 use crate::node::{Caller, SELF_NODE};
 use crate::precondition::{
@@ -62,6 +66,7 @@ pub(crate) const HUB_LIBRARY_ENTRIES_PATH: &str = "/api/hub-library/entries";
 pub(crate) const HUB_LIBRARY_ENTRY_PATH: &str = "/api/hub-library/entries/{id}";
 pub(crate) const HUB_LIBRARY_ALL_NODES_PATH: &str = "/api/hub-library/entries/{id}/all-nodes";
 pub(crate) const HUB_LIBRARY_IMPORT_PATH: &str = "/api/hub-library/import";
+pub(crate) const HUB_LIBRARY_BULK_PATH: &str = "/api/hub-library/bulk";
 /// Why a request names no entry the library keeps, or a change gives an id
 /// the library keeps under another kind.
 pub(crate) const UNKNOWN_ENTRY_KIND: &str = "unknown_entry";
@@ -96,6 +101,15 @@ const LIBRARY_STALE: &str =
     "The hub library changed since it was read, so nothing was saved. Read it again";
 const INVALID_BODY: &str = "Send the fields this route takes, as JSON";
 const NODE_REPLY: &str = "The node answered with an entry the hub could not read";
+const INTO_ALL_NODES: &str =
+    "An import into an entry keeps its All managed nodes switch, so it takes no all_nodes";
+/// The most ids one bulk action names.
+const MAX_BULK_IDS: usize = 1024;
+/// The most entries and holders, multiplied, one bulk assign or unassign
+/// names.
+const MAX_BULK_ASSIGNMENTS: usize = 16_384;
+const INVALID_BULK: &str = "Send {\"action\": \"assign\", \"unassign\", \"all_nodes_on\", \"all_nodes_off\" or \"delete\", \"ids\": [...]}: 1 to 1024 ids, each once, with \"holders\" to assign or unassign, at most 16384 entries and holders multiplied, and \"revisions\" with each id's revision to delete";
+const BULK_REFUSED: &str = "A holder did not take the change, as holders says";
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     let limit = || DefaultBodyLimit::max(WRITE_BODY_LIMIT);
@@ -110,6 +124,8 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         )
         .route(HUB_LIBRARY_ALL_NODES_PATH, put(switch_all_nodes))
         .route(HUB_LIBRARY_IMPORT_PATH, post(import))
+        .route(HUB_LIBRARY_BULK_PATH, post(bulk))
+        .merge(library_unpack::routes())
 }
 
 /// How far a holder is with an entry: `current` once it holds the entry's
@@ -219,15 +235,163 @@ struct Import {
     /// The name the library keeps it under instead.
     #[serde(default)]
     rename: Option<String>,
-    /// Whether every node the hub manages holds it.
-    #[serde(default = "on")]
-    all_nodes: bool,
+    /// Whether every node the hub manages holds a new entry, by default
+    /// yes. An import `into` an entry keeps its switch, so it takes none.
+    #[serde(default)]
+    all_nodes: Option<bool>,
+    /// The entry the import replaces, which keeps its id, holders and
+    /// switch, and its name unless `rename` names another.
+    #[serde(default)]
+    into: Option<ImportTarget>,
+}
+
+/// An entry an import replaces, at the revision it was read at.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportTarget {
+    id: String,
+    revision: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AllNodes {
     on: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BulkAction {
+    Assign,
+    Unassign,
+    AllNodesOn,
+    AllNodesOff,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bulk {
+    action: BulkAction,
+    ids: Vec<String>,
+    /// Node ids, or `self` for the hub, to assign or unassign.
+    #[serde(default)]
+    holders: Vec<String>,
+    /// The revision each entry to delete was read at, by id.
+    #[serde(default)]
+    revisions: BTreeMap<String, String>,
+}
+
+impl Bulk {
+    /// Whether it names 1 to [`MAX_BULK_IDS`] ids, each once; holders, each
+    /// once, exactly when it assigns or unassigns, at most
+    /// [`MAX_BULK_ASSIGNMENTS`] with the ids; and a revision for each id
+    /// exactly when it deletes.
+    fn is_valid(&self) -> bool {
+        let assigning = matches!(self.action, BulkAction::Assign | BulkAction::Unassign);
+        let deleting = self.action == BulkAction::Delete;
+        let unique = |items: &[String]| items.iter().collect::<BTreeSet<_>>().len() == items.len();
+        (1..=MAX_BULK_IDS).contains(&self.ids.len())
+            && unique(&self.ids)
+            && self.ids.iter().all(|id| id.len() <= MAX_ENTRY_ID_BYTES)
+            && assigning != self.holders.is_empty()
+            && unique(&self.holders)
+            && self
+                .holders
+                .iter()
+                .all(|holder| holder.len() <= MAX_NAME_BYTES)
+            && self.ids.len() * self.holders.len() <= MAX_BULK_ASSIGNMENTS
+            && match deleting {
+                true => {
+                    self.revisions.len() == self.ids.len()
+                        && self.ids.iter().all(|id| self.revisions.contains_key(id))
+                }
+                false => self.revisions.is_empty(),
+            }
+    }
+}
+
+#[derive(Serialize)]
+struct BulkReply {
+    results: Vec<BulkResult>,
+    /// Each entry assigned or switched to every node, with the holders it
+    /// reached that keep an entry of their own of its kind and name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    same_name_on_node: Vec<SameName>,
+    /// The library's revision after, also its `ETag`.
+    library_revision: String,
+}
+
+/// What a bulk action did for one id.
+#[derive(Serialize)]
+struct BulkResult {
+    id: String,
+    ok: bool,
+    /// Why it failed: the code a holder refused it with, for an assignment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    /// What an assign or unassign did for each holder.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    holders: Vec<HolderOutcome>,
+    /// The holders a delete took it off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    withdrawn: Option<Vec<String>>,
+    /// A delete of one of the hub's own entries deleted its file on the hub.
+    #[serde(skip_serializing_if = "is_false")]
+    file_deleted: bool,
+}
+
+#[derive(Serialize)]
+struct HolderOutcome {
+    holder: String,
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+}
+
+impl BulkResult {
+    fn done(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            ok: true,
+            kind: None,
+            error: None,
+            holders: Vec::new(),
+            withdrawn: None,
+            file_deleted: false,
+        }
+    }
+
+    fn failed(id: &str, kind: &str, error: &str) -> Self {
+        Self {
+            ok: false,
+            kind: Some(kind.to_owned()),
+            error: Some(error.to_owned()),
+            ..Self::done(id)
+        }
+    }
+
+    /// `failure` as the result of id `id`, or the failure itself when the
+    /// hub could not read what it keeps, which fails the whole action.
+    fn refused(id: &str, failure: LibraryFailure) -> Result<Self, LibraryFailure> {
+        let (kind, error) = match &failure {
+            LibraryFailure::Refused(_, kind, message) => (*kind, (*message).to_owned()),
+            LibraryFailure::Entry(error) => (library_error_kind(error).1, error.to_string()),
+            LibraryFailure::NameConflict(_) => (NAME_CONFLICT_KIND, NAME_CONFLICT.to_owned()),
+            LibraryFailure::SkillCommandClash(_) => {
+                (SKILL_COMMAND_CLASH_KIND, SKILL_COMMAND_CLASH.to_owned())
+            }
+            LibraryFailure::Problem(problem) => (problem.kind, problem.message.clone()),
+            LibraryFailure::Unreadable(_) | LibraryFailure::Assignments(_) => return Err(failure),
+        };
+        Ok(Self::failed(id, kind, &error))
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// The files of one entry as a node's `manage/library` reads it.
@@ -272,6 +436,8 @@ enum LibraryFailure {
     /// Why the hub sends the entry to no node.
     Problem(Problem),
     Unreadable(String),
+    /// A change of the hub's assignments that did not apply.
+    Assignments(Failure),
 }
 
 impl IntoResponse for LibraryFailure {
@@ -293,6 +459,7 @@ impl IntoResponse for LibraryFailure {
             )
                 .into_response(),
             Self::Unreadable(error) => unreadable(&error),
+            Self::Assignments(failure) => failure.into_response(),
         }
     }
 }
@@ -512,6 +679,9 @@ async fn import(
     let Ok(import) = serde_json::from_slice::<Import>(&body) else {
         return invalid_body();
     };
+    if import.into.is_some() && import.all_nodes.is_some() {
+        return refused(StatusCode::BAD_REQUEST, INTO_ALL_NODES, INVALID_BODY_KIND);
+    }
     if let Err(error) = store::checked_name(import.kind, &import.name) {
         return library_refused(&error);
     }
@@ -547,12 +717,49 @@ async fn import(
         return refused(StatusCode::BAD_GATEWAY, NODE_REPLY, NODE_REPLY_KIND);
     };
     answered(&state, move |links| {
-        let name = import.rename.unwrap_or_else(|| import.name.clone());
-        let entry = add(links, import.kind, name, files, import.all_nodes)?;
-        tracing::info!(acting = ?principal.acting(), id = %entry.id, node = %import.node, kind = import.kind.manifest_kind(), from = %import.name, name = %entry.name, all_nodes = import.all_nodes, "imported a node's entry into the hub library");
+        let Import {
+            node,
+            kind,
+            name: from,
+            rename,
+            all_nodes,
+            into,
+        } = import;
+        if let Some(target) = into {
+            tracing::info!(acting = ?principal.acting(), id = %target.id, %node, kind = kind.manifest_kind(), %from, "importing a node's entry over an entry of the hub library");
+            let change = Replacing {
+                expected: target.revision,
+                files,
+                rename,
+                principal,
+            };
+            return import_into(links, kind, &target.id, change);
+        }
+        let all_nodes = all_nodes.unwrap_or(true);
+        let name = rename.unwrap_or_else(|| from.clone());
+        let entry = add(links, kind, name, files, all_nodes)?;
+        tracing::info!(acting = ?principal.acting(), id = %entry.id, %node, kind = kind.manifest_kind(), %from, name = %entry.name, all_nodes, "imported a node's entry into the hub library");
         created_reply(links, &entry)
     })
     .await
+}
+
+/// Replaces entry `id`, of `kind`, with what `change` carries, as a
+/// replace through the library does.
+fn import_into(
+    links: &LinkHub,
+    kind: Kind,
+    id: &str,
+    change: Replacing,
+) -> Result<Response, LibraryFailure> {
+    match OwnId::parse(id) {
+        Some(own) if own.kind == kind => replace_own(links, own, change),
+        Some(_) => Err(unknown()),
+        None if links.hub_library.read()?.entry(id).map(|entry| entry.kind) == Some(kind) => {
+            replace_stored(links, id, change)
+        }
+        None => Err(unknown()),
+    }
 }
 
 /// The path of a node's own entry `name` of `kind` in its manage API, each
@@ -808,26 +1015,38 @@ async fn remove(
         Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
     answered(&state, move |links| {
-        let withdrawn = match OwnId::parse(&id) {
-            Some(own) => remove_own(links, &own, &expected)?,
-            None => {
-                links.hub_library.edit(&id, None, |stored| {
-                    let entry = stored.entry(&id).ok_or_else(unknown)?;
-                    if entry.revision != expected {
-                        return Err(stale());
-                    }
-                    stored.entries.retain(|entry| entry.id != id);
-                    stored.all_nodes.remove(&id);
-                    Ok(())
-                })?;
-                links.hub_credentials.withdraw_library(&id)?
-            }
-        };
-        tracing::info!(acting = ?principal.acting(), %id, holders = withdrawn.len(), "deleted an entry of the hub library");
+        let withdrawn = removed(links, &principal, &id, &expected)?;
         links.library_changed();
         Ok(Json(RemovedReply { withdrawn }).into_response())
     })
     .await
+}
+
+/// Deletes entry `id` while it reads at `expected`, for an own entry its
+/// file, and answers the holders it was taken off.
+fn removed(
+    links: &LinkHub,
+    principal: &Principal,
+    id: &str,
+    expected: &str,
+) -> Result<Vec<String>, LibraryFailure> {
+    let withdrawn = match OwnId::parse(id) {
+        Some(own) => remove_own(links, &own, expected)?,
+        None => {
+            links.hub_library.edit(id, None, |stored| {
+                let entry = stored.entry(id).ok_or_else(unknown)?;
+                if entry.revision != expected {
+                    return Err(stale());
+                }
+                stored.entries.retain(|entry| entry.id != id);
+                stored.all_nodes.remove(id);
+                Ok(())
+            })?;
+            links.hub_credentials.withdraw_library(id)?
+        }
+    };
+    tracing::info!(acting = ?principal.acting(), %id, holders = withdrawn.len(), "deleted an entry of the hub library");
+    Ok(withdrawn)
 }
 
 /// Deletes the file of the hub's own entry `own` while it reads at
@@ -1097,9 +1316,249 @@ async fn own_names(
     )
 }
 
+/// `POST /api/hub-library/bulk` with `If-Match` on the library's revision:
+/// does one action to many entries and answers what it did for each id, in
+/// the order sent. Assign and unassign go through the hub's assignments in
+/// one save, the All managed nodes switch in one save of the library at
+/// the revision read, and each delete at the revision its entry was read
+/// at, sent in `revisions`, since the hub's own entries move no library
+/// revision.
+async fn bulk(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let expected = match if_match_counter(&headers) {
+        Ok(expected) => expected,
+        Err(unmet) => return unmet.refusal(LIBRARY_REVISION_REQUIRED, LIBRARY_STALE),
+    };
+    let request = match serde_json::from_slice::<Bulk>(&body) {
+        Ok(request) if request.is_valid() => request,
+        _ => return refused(StatusCode::BAD_REQUEST, INVALID_BULK, INVALID_BODY_KIND),
+    };
+    let links = match super::api::links(&state) {
+        Ok(links) => Arc::clone(links),
+        Err(refusal) => return *refusal,
+    };
+    let acting = principal.clone();
+    let (results, given, revision) =
+        match blocking(move || bulk_applied(&links, &acting, expected, request)).await {
+            Ok(Ok(applied)) => applied,
+            Ok(Err(failure)) => return failure.into_response(),
+            Err(error) => return unreadable(&error),
+        };
+    let same_name_on_node = match given.is_empty() {
+        true => Vec::new(),
+        false => same_names(&state, principal, given).await,
+    };
+    let library_revision = revision.to_string();
+    with_etag(
+        &library_revision.clone(),
+        Json(BulkReply {
+            results,
+            same_name_on_node,
+            library_revision,
+        }),
+    )
+}
+
+/// Applies `request` at the library's revision `expected`, answering what
+/// it did for each id, each entry given with the holders it reached for
+/// [`same_names`] to narrow, and the library's revision after.
+fn bulk_applied(
+    links: &LinkHub,
+    principal: &Principal,
+    expected: u64,
+    request: Bulk,
+) -> Result<(Vec<BulkResult>, Vec<SameName>, u64), LibraryFailure> {
+    let catalog = library_catalog(links)?;
+    if catalog.stored.revision != expected {
+        return Err(library_stale());
+    }
+    let Bulk {
+        action,
+        ids,
+        holders,
+        revisions,
+    } = request;
+    let (results, given) = match action {
+        BulkAction::Assign | BulkAction::Unassign => {
+            let adding = action == BulkAction::Assign;
+            bulk_assigned(links, principal, &catalog, &ids, &holders, adding)?
+        }
+        BulkAction::AllNodesOn | BulkAction::AllNodesOff => {
+            let on = action == BulkAction::AllNodesOn;
+            bulk_switched(links, principal, &catalog, expected, &ids, on)?
+        }
+        BulkAction::Delete => (
+            bulk_removed(links, principal, &ids, &revisions)?,
+            Vec::new(),
+        ),
+    };
+    Ok((results, given, links.hub_library.read()?.revision))
+}
+
+/// Gives each entry of `ids` to `holders`, or takes it off them, in one
+/// change of the hub's assignments. An id the library lists not is refused
+/// alone, and an entry any holder refused answers why, with what the
+/// change did for each holder.
+fn bulk_assigned(
+    links: &LinkHub,
+    principal: &Principal,
+    catalog: &Catalog,
+    ids: &[String],
+    holders: &[String],
+    adding: bool,
+) -> Result<(Vec<BulkResult>, Vec<SameName>), LibraryFailure> {
+    let entries: Vec<(Kind, String)> = ids
+        .iter()
+        .filter_map(|id| Some((catalog.entry(id)?.entry.kind, id.clone())))
+        .collect();
+    let (outcomes, given) = change_library(links, principal, &entries, holders, adding)
+        .map_err(LibraryFailure::Assignments)?;
+    let mut by_id: BTreeMap<&str, Vec<&NodeOutcome>> = BTreeMap::new();
+    for outcome in &outcomes {
+        if let Some((_, id)) = outcome.resource.library() {
+            by_id.entry(id).or_default().push(outcome);
+        }
+    }
+    let results = ids
+        .iter()
+        .map(|id| {
+            let Some(outcomes) = by_id.get(id.as_str()) else {
+                return BulkResult::failed(id, UNKNOWN_ENTRY_KIND, UNKNOWN_ENTRY);
+            };
+            let refused = outcomes
+                .iter()
+                .find(|outcome| matches!(outcome.outcome, Outcome::Refused | Outcome::Conflict))
+                .map(|outcome| outcome.code.clone().unwrap_or_default());
+            let holders = outcomes
+                .iter()
+                .map(|outcome| HolderOutcome {
+                    holder: outcome.node.clone(),
+                    outcome: outcome.outcome,
+                    code: outcome.code.clone(),
+                })
+                .collect();
+            let result = match refused {
+                Some(code) => BulkResult::failed(id, &code, BULK_REFUSED),
+                None => BulkResult::done(id),
+            };
+            BulkResult { holders, ..result }
+        })
+        .collect();
+    Ok((results, given))
+}
+
+/// Switches whether every node the hub manages holds each entry of `ids`
+/// in one save at the library's revision `expected`, refusing alone an id
+/// the library lists not and, switched on, an entry with a problem or one
+/// past the limit.
+fn bulk_switched(
+    links: &LinkHub,
+    principal: &Principal,
+    catalog: &Catalog,
+    expected: u64,
+    ids: &[String],
+    on: bool,
+) -> Result<(Vec<BulkResult>, Vec<SameName>), LibraryFailure> {
+    let checked = |id: &String, own_ids: &[OwnId]| -> Result<(), LibraryFailure> {
+        let listing = catalog.entry(id).ok_or_else(unknown)?;
+        if OwnId::parse(id).is_some_and(|own| !own_ids.contains(&own)) {
+            return Err(unknown());
+        }
+        match (on, listing.problem) {
+            (true, Some(problem)) => Err(LibraryFailure::Problem(problem.clone())),
+            _ => Ok(()),
+        }
+    };
+    let mut switched = Vec::new();
+    {
+        let _own = links.hub_library.own_edits();
+        let own_ids = links.hub_library.own_ids();
+        let eligible = ids.iter().any(|id| checked(id, &own_ids).is_ok());
+        if eligible {
+            links.hub_library.save(|stored| {
+                if stored.revision != expected {
+                    return Err(library_stale());
+                }
+                switched = ids
+                    .iter()
+                    .map(|id| {
+                        checked(id, &own_ids)?;
+                        match on {
+                            true => give_all_nodes(stored, id),
+                            false => {
+                                stored.all_nodes.remove(id);
+                                Ok(())
+                            }
+                        }
+                    })
+                    .collect();
+                Ok(())
+            })?;
+        } else {
+            switched = ids.iter().map(|id| checked(id, &own_ids)).collect();
+        }
+    }
+    let nodes: Vec<String> = match on {
+        true => tenures(links)?.into_keys().collect(),
+        false => Vec::new(),
+    };
+    let mut given = Vec::new();
+    let mut results = Vec::new();
+    for (id, switched) in ids.iter().zip(switched) {
+        match switched {
+            Ok(()) => {
+                tracing::info!(acting = ?principal.acting(), %id, on, "switched whether every node the hub manages holds a hub library entry");
+                if let (true, Some(listing)) = (on, catalog.entry(id)) {
+                    given.push(SameName {
+                        id: id.clone(),
+                        kind: listing.entry.kind,
+                        name: listing.entry.name.clone(),
+                        nodes: nodes.clone(),
+                    });
+                }
+                results.push(BulkResult::done(id));
+            }
+            Err(failure) => results.push(BulkResult::refused(id, failure)?),
+        }
+    }
+    links.hub_library.announce();
+    Ok((results, given))
+}
+
+/// Deletes each entry of `ids` at the revision `revisions` names for it,
+/// for an own entry its file, and takes it off every holder.
+fn bulk_removed(
+    links: &LinkHub,
+    principal: &Principal,
+    ids: &[String],
+    revisions: &BTreeMap<String, String>,
+) -> Result<Vec<BulkResult>, LibraryFailure> {
+    let mut results = Vec::new();
+    for id in ids {
+        let expected = revisions.get(id).map(String::as_str).unwrap_or_default();
+        results.push(match removed(links, principal, id, expected) {
+            Ok(withdrawn) => BulkResult {
+                withdrawn: Some(withdrawn),
+                file_deleted: OwnId::parse(id).is_some(),
+                ..BulkResult::done(id)
+            },
+            Err(failure) => BulkResult::refused(id, failure)?,
+        });
+    }
+    links.library_changed();
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ENTRIES, TOO_MANY, TOO_MANY_ALL_NODES, node_entry_path};
+    use super::{
+        INVALID_BULK, MAX_BULK_ASSIGNMENTS, MAX_BULK_IDS, MAX_ENTRIES, TOO_MANY,
+        TOO_MANY_ALL_NODES, node_entry_path,
+    };
     use crate::manage::library::store::Kind;
 
     const AWKWARD_NAME: &str = "a b%#?";
@@ -1109,6 +1568,12 @@ mod tests {
     #[test_case::test_case(TOO_MANY_ALL_NODES ; "all_nodes")]
     fn the_limit_message_names_its_limit(message: &str) {
         assert!(message.contains(&MAX_ENTRIES.to_string()), "{message}");
+    }
+
+    #[test_case::test_case(MAX_BULK_IDS ; "ids")]
+    #[test_case::test_case(MAX_BULK_ASSIGNMENTS ; "assignments")]
+    fn the_bulk_message_names_its_limits(limit: usize) {
+        assert!(INVALID_BULK.contains(&limit.to_string()), "{INVALID_BULK}");
     }
 
     #[test]

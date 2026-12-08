@@ -632,6 +632,46 @@ pub(super) fn give_variable_in_turn(
     applied_in_turn(links, principal, None, &ChangeRequest { changes })
 }
 
+/// Gives each library entry of `entries`, by kind and id, to every holder
+/// of `holders`, or takes it off them, at whatever revision the hub's
+/// assignments are at, as `principal` asked, in one save. Answers what it
+/// did for each entry and holder and, given, each entry with the holders
+/// it reached for [`same_names`] to narrow.
+pub(super) fn change_library(
+    links: &LinkHub,
+    principal: &Principal,
+    entries: &[(Kind, String)],
+    holders: &[String],
+    adding: bool,
+) -> Result<(Vec<NodeOutcome>, Vec<SameName>), Failure> {
+    if entries.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let targets = || holders.iter().map(|holder| Target::Node(holder.clone()));
+    let changes = entries
+        .iter()
+        .map(|(kind, id)| {
+            let entry = LibraryAssignment { id: id.clone() };
+            let (add, remove) = match adding {
+                true => (targets().collect(), Vec::new()),
+                false => (Vec::new(), targets().collect()),
+            };
+            Change {
+                resource: match kind {
+                    Kind::Skill => Resource::Skill(entry),
+                    Kind::Profile => Resource::Profile(entry),
+                    Kind::Command => Resource::Command(entry),
+                },
+                add,
+                remove,
+            }
+        })
+        .collect();
+    let results = applied(links, principal, None, &ChangeRequest { changes })?;
+    let given = given_library(links, &results)?;
+    Ok((results, given))
+}
+
 fn variable_change(id: &str, add: &[String], remove: &[String]) -> Change {
     let target = |node: &String| Target::Node(node.clone());
     Change {

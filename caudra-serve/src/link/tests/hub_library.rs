@@ -5,9 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use caudra_agent::command::hub_commands;
 use caudra_agent::library::{LibraryRoots, notify_library_changed};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -19,16 +22,19 @@ use caudra_link::{Channel, ChannelKind, CloseCode, HubTrust, LinkError, Manageme
 use caudra_storage::hub_managed::{SKILLS_DIR, hub_managed_dir, hub_name};
 use futures_lite::future;
 use futures_lite::io::AsyncWriteExt;
-use http::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
+use http::header::{CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH};
 use http::{HeaderName, Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::{task, time};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 use super::headless::{parts, run, state_dir};
 use super::hub_assignments::{
-    ASSIGNED, REFUSED, assignments, body, change, change_now, holding, nodes, outcome, outcomes,
+    ASSIGNED, REFUSED, REMOVED, assignments, body, change, change_now, holding, nodes, outcome,
+    outcomes,
 };
 use super::hub_credentials::{etag, manage, managed, tell_management};
 use super::relay::{Process, ended, refusal};
@@ -96,6 +102,16 @@ const ALL_NODES_FIELD: &str = "all_nodes";
 const ALL_NODES_SEGMENT: &str = "/all-nodes";
 const NAME_CLASH: &str = "name_clash";
 const OWN_ENTRY: &str = "own_entry";
+const BULK_PATH: &str = "/api/hub-library/bulk";
+const UNPACK_PATH: &str = "/api/library/unpack";
+const ZIP_MEDIA_TYPE: &str = "application/zip";
+const BARE_STALE_REVISION: &str = "0000";
+const INVALID_BODY_KIND: &str = "invalid_body";
+const INVALID_ARCHIVE_KIND: &str = "invalid_archive";
+const CERTAIN: &str = "certain";
+const PROFILES_DIR: &str = "system-prompts";
+const TEXT_EXTENSION: &str = ".txt";
+const CLIMBING_PATH: &str = "../escape.md";
 
 fn files(path: &str, text: &str) -> Value {
     json!([{ "path": path, "content": text }])
@@ -1367,4 +1383,322 @@ fn a_node_taken_off_an_entry_for_all_nodes_still_holds_it() {
     give(rig, library_entry(SKILL, &own), node);
     write_own(rig, Kind::Command, OTHER_SKILL_NAME, COMMAND_TEXT);
     assert_eq!(holders(rig, &own)[0]["status"], WITHHELD);
+}
+
+fn node_own_skill(linked: &Linked, text: &str) {
+    let own = linked.path(&format!("{LIBRARY_PATH}/{SKILLS_SEGMENT}/{SKILL_NAME}"));
+    let written = at(
+        &linked.rig,
+        Method::PUT,
+        &own,
+        (IF_NONE_MATCH, ANY_REVISION),
+        Some(json!({ "files": files(SKILL_FILE, text) })),
+    );
+    assert_eq!(written.status, StatusCode::CREATED, "{}", written.body);
+}
+
+/// Imported into an entry, a node's own skill replaces its files and keeps
+/// its id, name and holders, at the revision the entry was read at.
+#[test]
+fn an_import_into_an_entry_keeps_its_id_and_holders() {
+    let linked = managed(TestNode::local(Arc::default()));
+    let (rig, node) = (&linked.rig, linked.id.as_str());
+    node_own_skill(&linked, NODE_SKILL_TEXT);
+    let (id, _) = create(rig, SKILL, OTHER_SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    give(rig, library_entry(SKILL, &id), node);
+    let before = revision_of(rig, &id);
+    let import = |revision: &str, all_nodes: Option<bool>| {
+        let mut sent = json!({
+            "node": node,
+            "kind": SKILL,
+            "name": SKILL_NAME,
+            "into": { "id": id, "revision": revision },
+        });
+        if let Some(all_nodes) = all_nodes {
+            sent[ALL_NODES_FIELD] = json!(all_nodes);
+        }
+        rig.send(Method::POST, IMPORT_PATH, Some(sent))
+    };
+
+    let stale = import(BARE_STALE_REVISION, None);
+    let with_switch = import(&before, Some(true));
+    let replaced = import(&before, None);
+
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.body
+    );
+    assert_eq!(kind_of(&stale), STALE_KIND);
+    assert_eq!(
+        with_switch.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        with_switch.body
+    );
+    assert_eq!(kind_of(&with_switch), INVALID_BODY_KIND);
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    let reply = body(&replaced);
+    assert_eq!(reply["id"], id);
+    assert_eq!(reply["name"], OTHER_SKILL_NAME);
+    assert_ne!(reply["revision"], before);
+    assert_eq!(
+        holders_via(rig, &id),
+        [(node.to_owned(), ASSIGNED_VIA.to_owned())]
+    );
+    let read = rig.send(Method::GET, &entry_path(&id), None);
+    assert_eq!(body(&read)["files"][0]["content"], NODE_SKILL_TEXT);
+    assert_eq!(body(&read)[ALL_NODES_FIELD], false);
+}
+
+#[test]
+fn an_import_into_the_hubs_own_entry_rewrites_its_file() {
+    let linked = managed(TestNode::local(Arc::default()));
+    let rig = &linked.rig;
+    node_own_skill(&linked, NODE_SKILL_TEXT);
+    let own = write_own(rig, Kind::Skill, OTHER_SKILL_NAME, SKILL_TEXT);
+
+    let replaced = rig.send(
+        Method::POST,
+        IMPORT_PATH,
+        Some(json!({
+            "node": linked.id,
+            "kind": SKILL,
+            "name": SKILL_NAME,
+            "into": { "id": own, "revision": revision_of(rig, &own) },
+        })),
+    );
+
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    assert_eq!(body(&replaced)["id"], own);
+    assert_eq!(
+        fs::read_to_string(own_file(rig, Kind::Skill, OTHER_SKILL_NAME)).unwrap(),
+        NODE_SKILL_TEXT
+    );
+}
+
+fn post_bulk(rig: &Rig, revision: &str, sent: Value) -> Reply {
+    at(
+        rig,
+        Method::POST,
+        BULK_PATH,
+        (IF_MATCH, revision),
+        Some(sent),
+    )
+}
+
+/// Runs a bulk action at the library's revision now.
+fn bulk_now(rig: &Rig, sent: Value) -> Value {
+    let reply = post_bulk(rig, &library_etag(rig), sent);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        format!("\"{}\"", body(&reply)["library_revision"].as_str().unwrap()),
+        entry_etag(&reply)
+    );
+    body(&reply)
+}
+
+/// Each id's result: whether it was done, and why not.
+fn bulk_results(reply: &Value) -> Vec<(String, bool, Option<String>)> {
+    reply["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| {
+            (
+                result["id"].as_str().unwrap().to_owned(),
+                result["ok"].as_bool().unwrap(),
+                result[KIND_FIELD].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+fn done(id: &str) -> (String, bool, Option<String>) {
+    (id.to_owned(), true, None)
+}
+
+fn failed(id: &str, kind: &str) -> (String, bool, Option<String>) {
+    (id.to_owned(), false, Some(kind.to_owned()))
+}
+
+/// A bulk action answers for each id alone: an entry with a problem, one
+/// of the hub's own given to the hub, an unknown id and a stale delete fail
+/// while the rest go through, and the hub's own entry deleted takes its
+/// file with it.
+#[test]
+fn a_bulk_action_answers_for_each_entry() {
+    let linked = managed(TestNode::local(Arc::default()));
+    let (rig, node) = (&linked.rig, linked.id.as_str());
+    let (skill, _) = create(rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
+    let (command, _) = create(
+        rig,
+        COMMAND,
+        COMMAND_NAME,
+        single(COMMAND_NAME, COMMAND_TEXT),
+    );
+    let own = write_own(rig, Kind::Skill, OTHER_SKILL_NAME, SKILL_TEXT);
+    let clashing = write_own(rig, Kind::Skill, SKILL_NAME, SKILL_TEXT);
+
+    let assigned = bulk_now(
+        rig,
+        json!({ "action": "assign", "ids": [skill, own, clashing, UNKNOWN_ENTRY], "holders": [node, SELF_NODE] }),
+    );
+
+    assert_eq!(
+        bulk_results(&assigned),
+        [
+            done(&skill),
+            failed(&own, OWN_ENTRY),
+            failed(&clashing, NAME_CLASH),
+            failed(UNKNOWN_ENTRY, UNKNOWN_ENTRY_KIND),
+        ]
+    );
+    assert_eq!(
+        assigned["results"][1]["holders"],
+        json!([
+            { "holder": node, "outcome": ASSIGNED },
+            { "holder": SELF_NODE, "outcome": REFUSED, "code": OWN_ENTRY },
+        ])
+    );
+    assert_eq!(
+        holding(&assignments(rig), node)["library"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let unassigned = bulk_now(
+        rig,
+        json!({ "action": "unassign", "ids": [skill], "holders": [node] }),
+    );
+    assert_eq!(bulk_results(&unassigned), [done(&skill)]);
+    assert_eq!(
+        unassigned["results"][0]["holders"],
+        json!([{ "holder": node, "outcome": REMOVED }])
+    );
+
+    let stale = post_bulk(
+        rig,
+        STALE_REVISION,
+        json!({ "action": "all_nodes_on", "ids": [skill] }),
+    );
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.body
+    );
+    assert_eq!(kind_of(&stale), STALE_KIND);
+    let switched = bulk_now(
+        rig,
+        json!({ "action": "all_nodes_on", "ids": [skill, clashing] }),
+    );
+    assert_eq!(
+        bulk_results(&switched),
+        [done(&skill), failed(&clashing, NAME_CLASH)]
+    );
+    assert_eq!(listed(rig, &skill)[ALL_NODES_FIELD], true);
+    assert_eq!(listed(rig, &clashing)[ALL_NODES_FIELD], false);
+    let off = bulk_now(rig, json!({ "action": "all_nodes_off", "ids": [skill] }));
+    assert_eq!(bulk_results(&off), [done(&skill)]);
+    assert_eq!(listed(rig, &skill)[ALL_NODES_FIELD], false);
+
+    let without_revisions = post_bulk(
+        rig,
+        &library_etag(rig),
+        json!({ "action": "delete", "ids": [skill] }),
+    );
+    assert_eq!(
+        without_revisions.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        without_revisions.body
+    );
+    let deleted = bulk_now(
+        rig,
+        json!({
+            "action": "delete",
+            "ids": [skill, command, own],
+            "revisions": {
+                skill.as_str(): BARE_STALE_REVISION,
+                command.as_str(): revision_of(rig, &command),
+                own.as_str(): revision_of(rig, &own),
+            },
+        }),
+    );
+    assert_eq!(
+        bulk_results(&deleted),
+        [failed(&skill, STALE_KIND), done(&command), done(&own)]
+    );
+    assert_eq!(deleted["results"][2]["file_deleted"], true);
+    assert_eq!(deleted["results"][2]["withdrawn"], json!([node]));
+    assert!(deleted["results"][1].get("file_deleted").is_none());
+    assert!(!own_file(rig, Kind::Skill, OTHER_SKILL_NAME).exists());
+    assert_eq!(listed(rig, &skill)["id"], skill);
+}
+
+fn zip_of(path: &str, text: &str) -> Vec<u8> {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file(path, SimpleFileOptions::default())
+        .unwrap();
+    writer.write_all(text.as_bytes()).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+fn post_zip(rig: &Rig, archive: Vec<u8>) -> Reply {
+    rig.hub.send(Method::POST, UNPACK_PATH, |request| {
+        request
+            .bearer_auth(&rig.token)
+            .header(CONTENT_TYPE, ZIP_MEDIA_TYPE)
+            .body(archive)
+    })
+}
+
+/// An upload is read into proposed entries, a folder's files as JSON or a
+/// zip, and nothing is saved; a zip that climbs out of itself is refused.
+#[test]
+fn an_upload_is_unpacked_into_proposed_entries() {
+    let rig = Rig::start();
+    let folder = rig.send(
+        Method::POST,
+        UNPACK_PATH,
+        Some(json!({ "files": [
+            { "path": format!("{SKILL_NAME}/{SKILL_FILE}"), "content": STANDARD.encode(SKILL_TEXT) },
+            { "path": NOTES_FILE.replace(MD, TEXT_EXTENSION), "content": STANDARD.encode(NOTES_TEXT) },
+        ] })),
+    );
+    let zipped = post_zip(
+        &rig,
+        zip_of(&format!("{PROFILES_DIR}/{PROFILE_NAME}{MD}"), PROFILE_TEXT),
+    );
+    let climbing = post_zip(&rig, zip_of(CLIMBING_PATH, COMMAND_TEXT));
+
+    assert_eq!(folder.status, StatusCode::OK, "{}", folder.body);
+    let unpacked = body(&folder);
+    assert_eq!(unpacked["entries"][0][KIND_FIELD], SKILL);
+    assert_eq!(unpacked["entries"][0]["name"], SKILL_NAME);
+    assert_eq!(unpacked["entries"][0]["guess"], CERTAIN);
+    assert_eq!(unpacked["entries"][0]["files"][0]["content"], SKILL_TEXT);
+    assert_eq!(unpacked["entries"][0]["problems"], json!([]));
+    assert_eq!(
+        unpacked["skipped"][0]["path"],
+        NOTES_FILE.replace(MD, TEXT_EXTENSION)
+    );
+    assert_eq!(zipped.status, StatusCode::OK, "{}", zipped.body);
+    assert_eq!(body(&zipped)["entries"][0][KIND_FIELD], PROFILE);
+    assert_eq!(
+        climbing.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        climbing.body
+    );
+    assert_eq!(kind_of(&climbing), INVALID_ARCHIVE_KIND);
+    assert_eq!(
+        body(&rig.send(Method::GET, LIBRARY_PATH_ON_HUB, None))["entries"],
+        json!([])
+    );
 }
