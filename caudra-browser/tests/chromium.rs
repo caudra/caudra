@@ -6,7 +6,7 @@
 use std::env;
 use std::fs;
 use std::future::Future;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -432,6 +432,9 @@ const SHOWS_BANNER_SOURCE: &str = "document.body.innerText.includes('bannerRan')
 const FETCH_SECOND: &str =
     "fetch('/second').then(response => response.ok ? 'loaded' : 'failed', () => 'blocked')";
 const FETCHED: &str = "loaded";
+/// Posts random bytes, which are not UTF-8, as a form's file the way an upload does.
+const UPLOAD_BINARY: &str = "(() => { const body = new Uint8Array(125049); for (let at = 0; at < body.length; at += 65536) crypto.getRandomValues(body.subarray(at, at + 65536)); const form = new FormData(); form.append('file', new Blob([body]), 'random.bin'); return fetch('/upload', { method: 'POST', body: form }).then(response => response.ok ? 'loaded' : 'failed', () => 'blocked'); })()";
+const CONTENT_LENGTH: &str = "content-length";
 const FETCH_BLOCKED: &str = "blocked";
 const CONTEXT_POLICY: &str = "the context's own policy";
 const HEAVY: &str = "/heavy";
@@ -608,10 +611,11 @@ fn serve_site() -> String {
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             thread::spawn(move || {
+                let mut reader = BufReader::new(&stream);
                 let mut request = String::new();
-                BufReader::new(&stream)
-                    .read_line(&mut request)
-                    .unwrap_or_default();
+                reader.read_line(&mut request).unwrap_or_default();
+                let body_length = content_length(&mut reader);
+                let _ = io::copy(&mut reader.take(body_length), &mut io::sink());
                 let (content_type, body) = page(&request);
                 let _ = write!(
                     stream,
@@ -622,6 +626,21 @@ fn serve_site() -> String {
         }
     });
     site
+}
+
+/// The `Content-Length` of the request whose headers `reader` reads up to their end.
+fn content_length(reader: &mut impl BufRead) -> u64 {
+    let mut length = 0;
+    let mut header = String::new();
+    while reader.read_line(&mut header).is_ok_and(|read| read > 0) && header != "\r\n" {
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case(CONTENT_LENGTH)
+        {
+            length = value.trim().parse().unwrap_or_default();
+        }
+        header.clear();
+    }
+    length
 }
 
 /// The type and body the site answers a request line with.
@@ -4268,6 +4287,17 @@ async fn filter_lists_block_ads_and_hide_them_but_never_the_page_itself(incognit
     evaluates_to(&lab, &tab, SHOWS_BANNER_SOURCE, true).await;
     blocked_reaches(&lab, &tab, 0).await;
     assert_eq!(browser.blocked_requests(&tab), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_upload_goes_out_from_a_tab_whose_filters_block_ads() {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    let tab = open(&lab, ADS).await;
+
+    assert_eq!(evaluate(&lab, &tab, UPLOAD_BINARY).await, FETCHED);
+    assert_eq!(evaluate(&lab, &tab, BANNER_RAN).await, NOT_RAN);
+    blocked_reaches(&lab, &tab, BLOCKED_ADS).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
