@@ -3,10 +3,24 @@ import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
 import { chatTabId } from "@/center/model"
+import { errorMessage } from "@/lib/error-message"
 import { useKept } from "@/lib/use-kept"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { sessionsApi, type SessionMatch } from "@/sessions/api"
-import { foundCandidates, NEW_SESSION, sendTo, sourcePlace, targetCandidates, type Build, type Candidate, type Linked, type SessionPlace } from "@/sessions/send-to"
+import {
+  foundCandidates,
+  NEW_SESSION,
+  sendTo,
+  sourcePlace,
+  targetCandidates,
+  type Build,
+  type Candidate,
+  type Linked,
+  type Made,
+  type Payload,
+  type Prepare,
+  type SessionPlace,
+} from "@/sessions/send-to"
 import type { Source } from "@/sessions/source"
 import { NOT_LISTED, useActiveOutside } from "@/sessions/use-organized"
 import { readVisits } from "@/sessions/visits"
@@ -23,9 +37,18 @@ export function addedText(label: string, title: string): string {
   return `Added ${label} to ${title}`
 }
 
+/** The notes the model reads beside the images of `made`, as one line. */
+function imageNotes(made: Payload): string | undefined {
+  if (!("attachments" in made)) return undefined
+  return made.attachments.flatMap((attachment) => (attachment.kind === "image" && attachment.note ? [attachment.note] : [])).join(" ") || undefined
+}
+
+type SendOptions = { to?: Candidate; stay?: boolean }
+
 /** Where a source adds, and how. */
 export interface SendTo {
   source: Source
+  linked: readonly Linked[]
   /** The session it adds to in one click: the first of `candidates`. */
   target: Candidate | null
   candidates: Candidate[]
@@ -33,11 +56,15 @@ export interface SendTo {
   place: SessionPlace | null
   /** Adds what `build` makes to `to`, the target unless given, and shows that session's chat,
    * unless `stay` keeps the page in front, as while the user picks on in a browser tab. */
-  send: (build: Build, options?: { to?: Candidate; stay?: boolean }) => boolean
+  send: (build: Build, options?: SendOptions) => boolean
+  /** {@link SendTo.send} for what takes a while to make. A failure to make it shows as a refusal,
+   * and nothing made adds nothing. */
+  sendPrepared: (prepare: Prepare, options?: SendOptions) => Promise<boolean>
   /** Makes `to` the session the source adds to next, adding nothing. */
   choose: (to: Candidate) => void
-  /** Starts a session in `place`, and adds what `build` makes to it when given. */
-  newSession: (place: SessionPlace, build?: Build) => Promise<void>
+  /** Starts a session in `place`, and adds what `prepare` makes to it when given, answering
+   * whether it started, and added what it was given. */
+  newSession: (place: SessionPlace, prepare?: Prepare) => Promise<boolean>
 }
 
 /** The sessions `source` can add to, ranked by what the page knows and by `linked`, the sessions
@@ -62,31 +89,44 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
     focusTab(chatTabId(to.id))
     if (phone) setPanel("chat")
   }
-  const send: SendTo["send"] = (build, { to = target ?? undefined, stay = false } = {}) => {
-    if (to === undefined) return false
-    const sent = sendTo(store.getState(), source, to, build)
+  /** Adds `made` to `to`. Open chat takes the focus out of the toast first: the toaster hands it
+   * back to where it was before once it leaves, which would otherwise be on the next click. */
+  const deliver = (to: Candidate, made: Made, stay: boolean) => {
+    const sent = sendTo(store.getState(), source, to, () => made)
     if (!sent.sent) {
       if (sent.refused !== null) toast.error(sent.refused)
       return false
     }
     if (!stay) show(to)
-    toast.success(addedText(sent.label, sent.title), stay ? { action: { label: OPEN_CHAT, onClick: (event) => { event.currentTarget.blur(); show(to) } } } : undefined)
+    const description = "refused" in made ? undefined : imageNotes(made)
+    toast.success(addedText(sent.label, sent.title), { description, ...(stay && { action: { label: OPEN_CHAT, onClick: (event) => { event.currentTarget.blur(); show(to) } } }) })
     return true
+  }
+  const send: SendTo["send"] = (build, { to = target ?? undefined, stay = false } = {}) => to !== undefined && deliver(to, build(to, store.getState()), stay)
+  const sendPrepared: SendTo["sendPrepared"] = async (prepare, { to = target ?? undefined, stay = false } = {}) => {
+    if (to === undefined) return false
+    const made = await Promise.resolve()
+      .then(() => prepare(to, store.getState()))
+      .catch((error: unknown) => ({ refused: errorMessage(error) }))
+    return made !== null && deliver(to, made, stay)
   }
   return {
     source,
+    linked,
     target,
     candidates,
     place,
     send,
+    sendPrepared,
     choose: (to) => rememberTarget(source, to.id),
-    newSession: async (at, build) => {
+    newSession: async (at, prepare) => {
       const id = await startSession(at.root, undefined, at.node, at.instance)
-      if (id === null) return
+      if (id === null) return false
       if (place === null) rememberProject({ node: at.node, root: at.root, ...(at.instance === undefined ? {} : { instance: at.instance }) })
       const started: Candidate = { id, title: NEW_SESSION, node: at.node, ...(at.instance === undefined ? {} : { instance: at.instance }), cwd: at.root, group: "suggested", reasons: [] }
-      if (build) send(build, { to: started })
-      else rememberTarget(source, id)
+      if (prepare) return sendPrepared(prepare, { to: started })
+      rememberTarget(source, id)
+      return true
     },
   }
 }

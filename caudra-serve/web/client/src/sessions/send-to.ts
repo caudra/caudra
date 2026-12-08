@@ -5,7 +5,7 @@ import { within } from "@/lib/paths"
 import { checkoutAt, inProject, placeLabel, type Project, type ProjectSession } from "@/projects/api"
 import type { ListedSession, SessionMatch } from "@/sessions/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
-import { sourceKey, type Source } from "@/sessions/source"
+import { sourceKey, type Source, type WorktreeFile } from "@/sessions/source"
 import { changedAt, TRIAGE_LABELS } from "@/sessions/triage"
 import { visitScore, type Visits } from "@/sessions/visits"
 import type { AppState } from "@/store"
@@ -24,6 +24,7 @@ export const OPEN_NOW = "Open now"
 export const SAME_WORKTREE = "Same worktree"
 export const SAME_PROJECT = "Same project"
 export const RAN_THIS_APP = "Ran this app"
+export const MADE_THIS = "Made this"
 
 export type TargetGroup = "suggested" | "needs" | "working" | "finished" | "older" | "archived"
 export const TARGET_GROUPS: readonly TargetGroup[] = ["suggested", "needs", "working", "finished", "older", "archived"]
@@ -69,8 +70,12 @@ export interface SessionPlace extends ProjectChoice {
 
 /** What goes to a session, and what the toast calls it when not its own name. */
 export type Payload = ({ attachments: Attachment[] } | { context: Context }) & { label?: string }
+export type Made = Payload | { refused: string }
 /** What goes to `target`, or why it cannot take it. */
-export type Build = (target: Candidate) => Payload | { refused: string }
+export type Build = (target: Candidate, state: AppState) => Made
+/** A {@link Build} that may take a while, such as one that draws a picture first, and that makes
+ * null when it already showed why it made nothing. */
+export type Prepare = (target: Candidate, state: AppState) => Made | null | Promise<Made | null>
 export type Sent = { sent: true; title: string; label: string } | { sent: false; refused: string | null }
 
 /** How far ahead of what the source does not name a session ranks. */
@@ -82,6 +87,20 @@ function attachmentsLabel(attachments: Attachment[]): string {
 
 export function payloadLabel(payload: Payload): string {
   return payload.label ?? ("context" in payload ? payload.context.label : attachmentsLabel(payload.attachments))
+}
+
+export function outsideFiles(title: string, count: number): string {
+  return `${title} works in another folder, so it cannot open ${count === 1 ? "this file" : "these files"}.`
+}
+
+/** Mentions of `paths`, files of the worktree at `source.root`, for a session that works in that
+ * worktree on the same machine. Any other refuses them. */
+export function fileMentions(source: WorktreeFile, paths: readonly string[]): Build {
+  return (target, state) => {
+    const here = projectNode(state, target.node) === projectNode(state, source.node)
+    const mentions = paths.map((path) => (here ? worktreeFileMention(target.cwd, source.root, path) : null))
+    return mentions.every((mention) => mention !== null) ? { attachments: mentions } : { refused: outsideFiles(target.title, paths.length) }
+  }
 }
 
 export function attachmentsWaiting(count: number): string {
@@ -275,8 +294,8 @@ export function defaultProject(state: AppState, choices: readonly SessionPlace[]
 
 /** Adds what `build` makes for `target` to its draft and keeps `target` as the session `source`
  * adds to next. A refusal from `build` comes back to show; one from the composer it showed. */
-export function sendTo(state: Pick<AppState, "addAttachments" | "addContext" | "rememberTarget">, source: Source, target: Candidate, build: Build): Sent {
-  const payload = build(target)
+export function sendTo(state: AppState, source: Source, target: Candidate, build: Build): Sent {
+  const payload = build(target, state)
   if ("refused" in payload) return { sent: false, refused: payload.refused }
   const added = "context" in payload ? state.addContext(target.id, payload.context) : state.addAttachments(target.id, payload.attachments)
   if (!added) return { sent: false, refused: null }

@@ -8,7 +8,8 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { workbenchClient } from "@/workbench/client"
 import type { DiffQuery } from "@/workbench/schema"
 import { SENT_SUMMARY_NAME, summaryBlock, summaryName } from "@/workbench/summary"
-import { ADD_SUMMARY, COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
+import { COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
+import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
 import { DiffSummary } from "./diff-summary"
 
 const SESSION = "s"
@@ -32,6 +33,7 @@ beforeEach(async () => {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
+  listTarget(store, SESSION)
   router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] }))
   await router.load()
 })
@@ -64,12 +66,12 @@ function button(host: HTMLElement, text: string): HTMLButtonElement {
   return found
 }
 
-test("a summary shows the server's text and adds it to the chat as data about the file", async () => {
+test("a summary shows the server's text and adds it to the session as data about the file", async () => {
   const { host, asked } = await shown(async () => ({ text: SUMMARY }))
 
   expect(asked).toEqual([QUERY])
   expect(host.querySelector("pre")?.textContent).toBe(SUMMARY)
-  await act(async () => button(host, ADD_SUMMARY).click())
+  await act(async () => button(host, ADD_TO_TARGET).click())
 
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: summaryName(PATH), sentName: SENT_SUMMARY_NAME, text: summaryBlock(PATH, SUMMARY) }])
 })

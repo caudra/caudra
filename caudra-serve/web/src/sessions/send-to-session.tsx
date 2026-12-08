@@ -1,19 +1,10 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react"
 import { ChevronDownIcon, PlusIcon, SendIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
-import {
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-} from "#web/components/ui/dropdown-menu"
+import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { Input } from "#web/components/ui/input"
 import { Popover, PopoverAnchor, PopoverContent } from "#web/components/ui/popover"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
@@ -27,13 +18,15 @@ import {
   NEW_SESSION,
   projectChoices,
   TARGET_GROUPS,
-  type Build,
   type Candidate,
+  type Linked,
+  type Prepare,
   type SessionPlace,
 } from "@/sessions/send-to"
+import type { Source } from "@/sessions/source"
 import { useKept } from "@/lib/use-kept"
 import { useApp } from "@/store"
-import { useFoundSessions, type SendTo } from "./use-send-to"
+import { useFoundSessions, useSendTo, type SendTo } from "./use-send-to"
 
 export const CHOOSE_SESSION = "Choose session…"
 export const ADD_TO_SESSION = "Add to session"
@@ -44,12 +37,15 @@ export const SEARCHING = "Searching…"
 export const INDEXING = "Still indexing older sessions…"
 export const NO_MATCHES = "No sessions match."
 export const NEW_SESSION_PROJECT = "Project for the new session"
+/** What a source adds when it adds only what is selected in it. */
+export const SELECTION = "selection"
 /** How many sessions the submenu lists before Choose session. */
 export const MAX_MENU_SESSIONS = 5
 const NO_CHOICES: SessionPlace[] = []
 
-export function addToLabel(target: Candidate | null): string {
-  return target === null ? `Add to ${NEW_SESSION.toLowerCase()}` : `Add to ${target.title}`
+/** What adds `what`, or the whole source, to `target`, or to a new session without one. */
+export function addToLabel(target: Pick<Candidate, "title"> | null, what?: string): string {
+  return `Add ${what === undefined ? "" : `${what} `}to ${target === null ? NEW_SESSION.toLowerCase() : target.title}`
 }
 
 export function newSessionLabel(place: SessionPlace | null): string {
@@ -202,20 +198,35 @@ function placeKey(place: SessionPlace): string {
 }
 
 /** The picker over `anchor` on a wide screen, as a dialog without one, and as a bottom sheet on a
- * phone. Picking a session sends what `build` makes there, or only chooses it without `build`. */
-export function SessionPicker({ sendTo, build, open, setOpen, anchor }: { sendTo: SendTo; build?: Build; open: boolean; setOpen: (open: boolean) => void; anchor?: ReactNode }) {
+ * phone. Picking a session sends what `build` makes there, then calls `onSent`, or only chooses it
+ * without `build`. */
+export function SessionPicker({
+  sendTo,
+  build,
+  onSent,
+  open,
+  setOpen,
+  anchor,
+}: {
+  sendTo: SendTo
+  build?: Prepare
+  onSent?: () => void
+  open: boolean
+  setOpen: (open: boolean) => void
+  anchor?: ReactNode
+}) {
   const phone = usePhoneLayout()
   const body = (
     <SessionPickerBody
       sendTo={sendTo}
       pick={(to) => {
         setOpen(false)
-        if (build) sendTo.send(build, { to })
+        if (build) void sendTo.sendPrepared(build, { to }).then((sent) => sent && onSent?.())
         else sendTo.choose(to)
       }}
       start={(place) => {
         setOpen(false)
-        void sendTo.newSession(place, build)
+        void sendTo.newSession(place, build).then((sent) => sent && build && onSent?.())
       }}
     />
   )
@@ -258,34 +269,61 @@ export function SessionPicker({ sendTo, build, open, setOpen, anchor }: { sendTo
   )
 }
 
-/** "Add to ‹session›", which adds what `build` makes in one click, and a chevron beside it that
- * opens the picker. Without a session to add to, the button opens the picker too. */
-export function SendToSession({ sendTo, build, disabled }: { sendTo: SendTo; build: Build; disabled?: boolean }) {
+/** "Add ‹what› to ‹session›", which adds what `build` makes in one click, and a chevron beside it
+ * that opens the picker. Without a session to add to, the button opens the picker too. `media`
+ * draws both as a media toolbar's buttons. */
+export function SendToSession({
+  sendTo,
+  build,
+  what,
+  onSent,
+  disabled,
+  media,
+}: {
+  sendTo: SendTo
+  build: Prepare
+  what?: string
+  onSent?: () => void
+  disabled?: boolean
+  media?: boolean
+}) {
   const [open, setOpen] = useState(false)
-  const label = addToLabel(sendTo.target)
+  const label = addToLabel(sendTo.target, what)
+  const add = () => {
+    if (sendTo.target) void sendTo.sendPrepared(build).then((sent) => sent && onSent?.())
+    else setOpen(true)
+  }
+  const chevron = { "aria-label": CHOOSE_SESSION, title: CHOOSE_SESSION, "aria-haspopup": "dialog", "aria-expanded": open, disabled, onClick: () => setOpen(!open) } as const
   return (
     <SessionPicker
       sendTo={sendTo}
       build={build}
+      onSent={onSent}
       open={open}
       setOpen={setOpen}
       anchor={
         <div role="group" aria-label={ADD_TO_SESSION} className="inline-flex min-w-0">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="min-w-0 max-w-64 rounded-r-none border-r-0"
-            title={label}
-            disabled={disabled}
-            onClick={() => (sendTo.target ? sendTo.send(build) : setOpen(true))}
-          >
-            <SendIcon aria-hidden />
-            <span className="truncate">{label}</span>
-          </Button>
-          <Button type="button" size="icon-sm" variant="outline" className="rounded-l-none" aria-label={CHOOSE_SESSION} title={CHOOSE_SESSION} aria-haspopup="dialog" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}>
-            <ChevronDownIcon aria-hidden />
-          </Button>
+          {media ? (
+            <>
+              <button type="button" className="media-action min-w-0 rounded-r-none" title={label} disabled={disabled} onClick={add}>
+                <SendIcon aria-hidden className="size-4 shrink-0" />
+                <span className="max-w-48 truncate">{label}</span>
+              </button>
+              <button type="button" className="media-action rounded-l-none" {...chevron}>
+                <ChevronDownIcon aria-hidden className="size-4" />
+              </button>
+            </>
+          ) : (
+            <>
+              <Button type="button" size="sm" variant="outline" className="min-w-0 max-w-64 rounded-r-none border-r-0" title={label} disabled={disabled} onClick={add}>
+                <SendIcon aria-hidden />
+                <span className="truncate">{label}</span>
+              </Button>
+              <Button type="button" size="icon-sm" variant="outline" className="rounded-l-none" {...chevron}>
+                <ChevronDownIcon aria-hidden />
+              </Button>
+            </>
+          )}
         </div>
       }
     />
@@ -294,46 +332,110 @@ export function SendToSession({ sendTo, build, disabled }: { sendTo: SendTo; bui
 
 /** The picker a menu's Choose session opens: `picker` renders it outside the menu, which closes
  * as it opens. */
-export function useSessionPickerDialog(sendTo: SendTo, build?: Build): { choose: () => void; picker: ReactNode } {
+export function useSessionPickerDialog(sendTo: SendTo, build?: Prepare): { choose: () => void; picker: ReactNode } {
   const [open, setOpen] = useState(false)
   return { choose: () => setOpen(true), picker: <SessionPicker sendTo={sendTo} build={build} open={open} setOpen={setOpen} /> }
 }
 
+type PickerRequest = { source: Source; linked: readonly Linked[]; build?: Prepare; onSent?: () => void }
+
+let requested: PickerRequest | null = null
+const watchers = new Set<() => void>()
+
+function request(next: PickerRequest | null) {
+  requested = next
+  for (const watcher of watchers) watcher()
+}
+
+function watch(watcher: () => void): () => void {
+  watchers.add(watcher)
+  return () => watchers.delete(watcher)
+}
+
+/** Opens the picker for `sendTo` in {@link SessionPickerHost}, so it outlives the menu that asked,
+ * which closes as it opens. */
+export function openSessionPicker(sendTo: SendTo, build?: Prepare, onSent?: () => void) {
+  request({ source: sendTo.source, linked: sendTo.linked, build, onSent })
+}
+
+/** Adds what `build` makes to the session `sendTo` adds to, or opens the picker without one. */
+export function sendOrPick(sendTo: SendTo, build: Prepare, onSent?: () => void) {
+  if (sendTo.target) void sendTo.sendPrepared(build).then((sent) => sent && onSent?.())
+  else openSessionPicker(sendTo, build, onSent)
+}
+
+function RequestedPicker({ asked }: { asked: PickerRequest }) {
+  const sendTo = useSendTo(asked.source, asked.linked)
+  return <SessionPicker sendTo={sendTo} build={asked.build} onSent={asked.onSent} open setOpen={(open) => open || request(null)} />
+}
+
+/** Where the pickers that {@link openSessionPicker} opens show, once per page. */
+export function SessionPickerHost() {
+  const asked = useSyncExternalStore(watch, () => requested)
+  return asked && <RequestedPicker asked={asked} />
+}
+
 /** A menu's "Add to session" submenu: the default session first, then the other suggested ones,
  * Choose session, and New session where the source has a project. With `build` an item adds at
- * once; without it, the items choose the session the source adds to next. */
-export function AddToSessionMenu({ sendTo, build, choose, heading }: { sendTo: SendTo; build?: Build; choose: () => void; heading?: string }) {
+ * once; without it, the items choose the session the source adds to next. Choose session opens
+ * the page's picker unless `choose` opens one of its own. */
+export function AddToSessionMenu({
+  sendTo,
+  build,
+  onSent,
+  choose,
+  heading,
+  kind = "dropdown",
+}: {
+  sendTo: SendTo
+  build?: Prepare
+  onSent?: () => void
+  choose?: () => void
+  heading?: string
+  kind?: MenuKind
+}) {
+  const { Item, Portal, RadioGroup, Separator, Sub, SubContent, SubTrigger } = menuParts(kind)
   const { target, place } = sendTo
   const shown = sendTo.candidates.filter((candidate, index) => index === 0 || candidate.group === "suggested").slice(0, MAX_MENU_SESSIONS)
-  const items = shown.map((candidate) => <SessionMenuItem key={candidate.id} candidate={candidate} radio={!build} onSelect={() => (build ? sendTo.send(build, { to: candidate }) : sendTo.choose(candidate))} />)
+  const add = (to: Candidate) => {
+    if (build) void sendTo.sendPrepared(build, { to }).then((sent) => sent && onSent?.())
+    else sendTo.choose(to)
+  }
+  const items = shown.map((candidate) => <SessionMenuItem key={candidate.id} kind={kind} candidate={candidate} radio={!build} onSelect={() => add(candidate)} />)
   return (
-    <DropdownMenuSub>
-      <DropdownMenuSubTrigger aria-label={target ? `${ADD_TO_SESSION}, ${target.title}` : ADD_TO_SESSION}>
+    <Sub>
+      <SubTrigger aria-label={target ? `${ADD_TO_SESSION}, ${target.title}` : ADD_TO_SESSION}>
         <SendIcon />
         {ADD_TO_SESSION}
         {target && <span className="max-w-40 truncate text-muted-foreground">{target.title}</span>}
-      </DropdownMenuSubTrigger>
-      <DropdownMenuPortal>
-        <DropdownMenuSubContent className="max-w-80">
+      </SubTrigger>
+      <Portal>
+        <SubContent className="max-w-80">
           {heading && <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">{heading}</div>}
-          {build ? items : <DropdownMenuRadioGroup value={target?.id ?? ""}>{items}</DropdownMenuRadioGroup>}
-          <DropdownMenuItem onSelect={choose}>{CHOOSE_SESSION}</DropdownMenuItem>
+          {build ? items : <RadioGroup value={target?.id ?? ""}>{items}</RadioGroup>}
+          <Item onSelect={choose ?? (() => openSessionPicker(sendTo, build, onSent))}>{CHOOSE_SESSION}</Item>
           {place && (
             <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={() => void sendTo.newSession(place, build)}>
+              <Separator />
+              <Item onSelect={() => void sendTo.newSession(place, build).then((sent) => sent && build && onSent?.())}>
                 <PlusIcon />
                 {newSessionLabel(place)}
-              </DropdownMenuItem>
+              </Item>
             </>
           )}
-        </DropdownMenuSubContent>
-      </DropdownMenuPortal>
-    </DropdownMenuSub>
+        </SubContent>
+      </Portal>
+    </Sub>
   )
 }
 
-function SessionMenuItem({ candidate, radio, onSelect }: { candidate: Candidate; radio: boolean; onSelect: () => void }) {
+/** {@link AddToSessionMenu} for what `source` adds, the sessions `linked` names first. */
+export function SessionMenuFor({ source, linked, build, kind }: { source: Source; linked?: readonly Linked[]; build: Prepare; kind?: MenuKind }) {
+  return <AddToSessionMenu sendTo={useSendTo(source, linked)} build={build} kind={kind} />
+}
+
+function SessionMenuItem({ kind, candidate, radio, onSelect }: { kind: MenuKind; candidate: Candidate; radio: boolean; onSelect: () => void }) {
+  const { Item, RadioItem } = menuParts(kind)
   const waiting = useWaiting(candidate.id)
   const content = (
     <>
@@ -342,5 +444,5 @@ function SessionMenuItem({ candidate, radio, onSelect }: { candidate: Candidate;
     </>
   )
   const props = { "data-session-id": candidate.id, "aria-label": waiting ? `${candidate.title}, ${waiting}` : undefined, onSelect }
-  return radio ? <DropdownMenuRadioItem value={candidate.id} {...props}>{content}</DropdownMenuRadioItem> : <DropdownMenuItem {...props}>{content}</DropdownMenuItem>
+  return radio ? <RadioItem value={candidate.id} {...props}>{content}</RadioItem> : <Item {...props}>{content}</Item>
 }

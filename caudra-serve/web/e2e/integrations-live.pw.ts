@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
 import { appAction } from "./menus"
-import { startSession } from "./actions"
+import { addToSession, startSession } from "./actions"
 
 /** The private repository the live run writes to, `owner/name`. Unset, the spec skips. */
 const LIVE_REPO = process.env.CAUDRA_E2E_GITHUB_LIVE_REPO
@@ -385,7 +385,7 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
       await expect.poll(async () => Number(await gh("api", compare, "--jq", ".behind_by")), { timeout: GITHUB_TIMEOUT_MS }).toBe(0)
     })
 
-    await liveStep("Find issue 1 and attach it to chat", async () => {
+    await liveStep("Find issue 1 and add it to the session", async () => {
       await page.goto(`${session}?panel=changes`)
       await page.getByRole("button", { name: "More Actions…", exact: true }).filter({ visible: true }).click()
       await page.getByRole("menuitem", { name: "Find an issue", exact: true }).click()
@@ -393,9 +393,8 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
       const issue = picker.getByRole("option", { name: new RegExp(ISSUE_TITLE) })
       await issue.click({ timeout: GITHUB_TIMEOUT_MS })
       await expect(picker.getByRole("heading", { name: new RegExp(ISSUE_TITLE) })).toBeVisible({ timeout: GITHUB_TIMEOUT_MS })
-      await picker.getByRole("button", { name: "Add to chat", exact: true }).click()
+      await addToSession(picker).click()
       await expect(picker).not.toBeVisible()
-      await page.getByRole("button", { name: "Open chat", exact: true }).click()
       await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toContainText("#1")
     })
 

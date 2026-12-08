@@ -11,6 +11,8 @@ export type Source =
   | { kind: "integration"; connection: string; ref: string }
   | { kind: "other"; key: string }
 
+export type WorktreeFile = Extract<Source, { kind: "file" }>
+
 /** One key per source, stable across loads, under which its chosen session is kept. */
 export function sourceKey(source: Source): string {
   switch (source.kind) {

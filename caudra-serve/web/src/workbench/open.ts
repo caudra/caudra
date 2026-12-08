@@ -1,9 +1,5 @@
-import { toast } from "sonner"
-
-import { chatTabId, worktreeRef, type CenterTab, type CompareSide, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
-import type { Attachment } from "@/composer/draft"
+import { worktreeRef, type CenterTab, type CompareSide, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
-import { counted } from "#web/lib/clipboard"
 import { usePanel, useShowPanel } from "#web/router"
 import { useApp } from "@/store"
 import type { CompareOptions, DiffOptions, OpenFileOptions, Placing } from "@/store/center"
@@ -69,23 +65,5 @@ export function useOpenInTab(source?: TabId) {
     compare: (worktree: WorktreeRef, base: CompareSide, head: CompareSide, options?: CompareOptions) => { openCompare(worktree, base, head, { ...options, ...where }); show() },
     /** Shows one file as merging commit `head` into commit `base` would leave it. */
     mergePreview: (worktree: WorktreeRef, preview: MergePreview) => { openCenterTab({ kind: "merge-preview", ...worktreeRef(worktree), ...preview }, { focus: true }); show() },
-  }
-}
-
-/** Adds `attachment` to the open session's draft, with a toast that shows the chat and the notes
- * the model reads beside its images. Open chat takes the focus out of the toast first: the toaster
- * hands it back to where it was before once it leaves, which would otherwise be on the reader's next
- * click, into the prompt. */
-export function useAddToChat() {
-  const phone = usePhoneLayout()
-  const { sessionId, setPanel } = usePanel()
-  const addAttachments = useApp(state => state.addAttachments)
-  const focusTab = useApp(state => state.focusCenterTab)
-  return (...attachments: Attachment[]) => {
-    if (!sessionId || !addAttachments(sessionId, attachments)) return false
-    const added = attachments.length === 1 ? attachments[0]!.name : counted(attachments.length, "file", "files")
-    const notes = attachments.flatMap(attachment => (attachment.kind === "image" && attachment.note ? [attachment.note] : []))
-    toast.success(`Added ${added} to the chat`, { description: notes.join(" ") || undefined, action: { label: "Open chat", onClick: event => { event.currentTarget.blur(); focusTab(chatTabId(sessionId)); if (phone) setPanel("chat") } } })
-    return true
   }
 }

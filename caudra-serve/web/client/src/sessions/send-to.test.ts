@@ -1,20 +1,21 @@
 import { expect, test } from "bun:test"
 
 import { tabId, type CenterTab } from "@/center/model"
-import { worktreeFileMention } from "@/composer/draft"
 import type { SessionStatus } from "@/events/stream"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import type { Project, ProjectSession } from "@/projects/api"
 import type { SessionMatch } from "@/sessions/api"
 import {
   appRunCallers,
   CHOSEN_BEFORE,
   defaultProject,
+  fileMentions,
   foundCandidates,
   matchingCandidates,
   MAX_FINISHED,
   MAX_SUGGESTED,
   OPEN_NOW,
+  outsideFiles,
   projectChoices,
   RAN_THIS_APP,
   SAME_PROJECT,
@@ -22,11 +23,10 @@ import {
   sendTo,
   sourcePlace,
   targetCandidates,
-  type Build,
   type Candidate,
   type Signals,
 } from "@/sessions/send-to"
-import type { Source } from "@/sessions/source"
+import type { Source, WorktreeFile } from "@/sessions/source"
 import { TEST_PAGE } from "@/test/page"
 import { createAppStore, MAX_SEND_TARGETS, SEND_TARGETS_KEY, type AppState, type AppStore, type TokenStorage } from "@/store"
 import type { AppRun } from "@/apps/api"
@@ -35,7 +35,7 @@ const ROOT = "/work/app"
 const OTHER_ROOT = "/work/other"
 const PATH = "src/main.rs"
 const NOW = 1_800_000_000_000
-const OUTSIDE_FILE = "This session works outside the file's folder."
+const OTHER_NODE = nodeIdSchema.parse("node_38phrs88j1p40fz73ewyzqpehv")
 
 const session = (id: string, updated: number, cwd = ROOT): ProjectSession => ({ id, title: `Session ${id}`, cwd, updated_at: updated })
 const CHOSEN = session("chosen", 1)
@@ -45,7 +45,7 @@ const VISITED = session("visited", 4)
 const ELSEWHERE = session("elsewhere", 5, OTHER_ROOT)
 const APP: Project = { id: "app", root: ROOT, name: "app", worktrees: null, sessions: [CHOSEN, ROUTED, OLDER, VISITED] }
 const OTHER: Project = { id: "other", root: OTHER_ROOT, name: "other", worktrees: null, sessions: [ELSEWHERE] }
-const FILE: Source = { kind: "file", node: SELF_NODE, root: ROOT, path: PATH }
+const FILE: WorktreeFile = { kind: "file", node: SELF_NODE, root: ROOT, path: PATH }
 const BROWSER_TAB: CenterTab = { kind: "browser", node: SELF_NODE, project: APP.id, page: "page-1" }
 const BROWSER_ID = tabId(BROWSER_TAB)
 const BROWSER: Source = { kind: "browser", tab: BROWSER_ID, node: SELF_NODE, project: APP.id }
@@ -171,18 +171,15 @@ test("a choice outlives the page, and the oldest choices go once there are too m
   expect(store([APP], storage).getState().sendTargets).toEqual({})
 })
 
-const fileBuild: Build = (target) => {
-  const mention = worktreeFileMention(target.cwd, ROOT, PATH)
-  return mention === null ? { refused: OUTSIDE_FILE } : { attachments: [mention] }
-}
-
 test("a target that cannot take the file refuses it, and one that can keeps it and becomes the choice", () => {
   const app = store()
   const candidates = targetCandidates(app.getState(), FILE, SIGNALS)
   const outside = candidates.find((candidate) => candidate.id === ELSEWHERE.id)!
   const inside = candidates.find((candidate) => candidate.id === OLDER.id)!
+  const fileBuild = fileMentions(FILE, [PATH])
 
-  expect(sendTo(app.getState(), FILE, outside, fileBuild)).toEqual({ sent: false, refused: OUTSIDE_FILE })
+  expect(sendTo(app.getState(), FILE, outside, fileBuild)).toEqual({ sent: false, refused: outsideFiles(outside.title, 1) })
+  expect(sendTo(app.getState(), FILE, { ...inside, node: OTHER_NODE }, fileBuild)).toEqual({ sent: false, refused: outsideFiles(inside.title, 1) })
   expect(app.getState().drafts[ELSEWHERE.id]).toBeUndefined()
   expect(sendTo(app.getState(), FILE, inside, fileBuild)).toEqual({ sent: true, title: inside.title, label: PATH })
   expect(app.getState().drafts[OLDER.id]?.attachments.map((attachment) => attachment.name)).toEqual([PATH])

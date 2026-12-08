@@ -5,9 +5,9 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import {
-  ADD_TO_CHAT, EVIDENCE, FOCUS_CANVAS, GRAPH_PANES_LABEL, NO_PROPOSALS, OPS, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL, VALID_AT, VERDICT_NAMES, viewSummary,
+  ADD_SELECTION, EVIDENCE, FOCUS_CANVAS, GRAPH_PANES_LABEL, NO_PROPOSALS, OPS, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL, VALID_AT, VERDICT_NAMES, viewSummary,
 } from "../src/graph/graph-words"
-import { startSession } from "./actions"
+import { addedToast, addToSession, startSession } from "./actions"
 import { recordPrompts } from "./annotate"
 import { GRAPH_FILE, GRAPH_PROMPT, GRAPH_REPLY } from "./model"
 import { shoot } from "./timeline"
@@ -16,7 +16,7 @@ const exec = promisify(execFile)
 const SHOTS = "graphs"
 const FIXTURE = join(import.meta.dirname, "fixtures", "graphs", GRAPH_FILE)
 const ATTACHED_PROMPT = "What does the attached selection say about Ada?"
-const ADDED = `Added ${GRAPH_FILE} · 1 record to the chat`
+const ADDED = `${GRAPH_FILE} · 1 record`
 /** The label the working tree gives the object the commit calls Bo. */
 const RENAMED = { before: '"label":"Bo"', after: '"label":"Bob"' }
 const CLAIM_QUOTE = "Ada is an engineer"
@@ -111,18 +111,18 @@ test("a graph the agent read opens from its card, and the keyboard alone searche
   await tabTo(page, panes.getByRole("tab", { selected: true }))
   await tabTo(page, focus.getByRole("button").first())
   await search.focus()
-  await tabTo(page, view.getByRole("button", { name: ADD_TO_CHAT, exact: true }))
+  await tabTo(page, view.getByRole("button", { name: ADD_SELECTION, exact: true }))
   await page.keyboard.press("Enter")
   const dialog = page.getByTestId("graph-send")
   const sent = dialog.getByTestId("graph-send-text")
   await expect(sent).toContainText(ADA_LINE)
   await shoot(page, info, SHOTS, "send")
   const shown = await sent.textContent()
-  await tabTo(page, dialog.getByRole("button", { name: ADD_TO_CHAT, exact: true }))
+  await tabTo(page, addToSession(dialog))
   await page.keyboard.press("Enter")
   await expect(dialog).toHaveCount(0)
 
-  await page.getByText(ADDED).last().locator("xpath=ancestor::li").getByRole("button", { name: "Open chat", exact: true }).click()
+  await expect(addedToast(page, ADDED)).toBeVisible()
   await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toHaveCount(1)
   const input = page.getByTestId("prompt")
   await input.fill(ATTACHED_PROMPT)

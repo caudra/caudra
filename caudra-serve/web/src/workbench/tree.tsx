@@ -1,14 +1,13 @@
 import { memo, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
 import {
-  AtSignIcon, ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, GitCompareArrowsIcon, MoreHorizontalIcon,
+  ChevronsDownUpIcon, CopyIcon, DownloadIcon, FileArchiveIcon, FilePlusIcon, FolderPlusIcon, FolderUpIcon, GitCompareArrowsIcon, MoreHorizontalIcon,
   PencilIcon, PlusIcon, RefreshCwIcon, StickyNoteIcon, Trash2Icon, UploadIcon,
 } from "lucide-react"
 import { toast } from "sonner"
 
 import { isSidecar, originalPath } from "@/annotate/sidecar"
 import { worktreeKey } from "@/center/model"
-import { worktreeFileMention } from "@/composer/draft"
 import { FileTypeIcon } from "#web/components/file-icon"
 import { Button } from "#web/components/ui/button"
 import { ContextMenuContent } from "#web/components/ui/context-menu"
@@ -21,7 +20,10 @@ import { HOLD_FOR_MENU } from "#web/lib/long-press"
 import { shared } from "@/lib/share"
 import { undoToast } from "#web/lib/toast"
 import { within } from "@/lib/paths"
-import { usePanel } from "#web/router"
+import { nodeOf } from "@/lib/node"
+import { fileMentions } from "@/sessions/send-to"
+import type { WorktreeFile } from "@/sessions/source"
+import { SessionMenuFor } from "#web/sessions/send-to-session"
 import { downloadUrl } from "#web/media/client"
 import { useApp } from "@/store"
 import type { CompareItem } from "@/workbench/compare"
@@ -31,7 +33,7 @@ import type { HostedWorkbench } from "./editors"
 import { useNotesFilesShown } from "./files-view-setting"
 import { useFolders } from "./listings"
 import { dirty, projectTree, statusDecorations, type TreeOrder, type TreeRow } from "@/workbench/model"
-import { useAddToChat, useOpenInTab } from "./open"
+import { useOpenInTab } from "./open"
 import { NO_SELECTION, pick, pickOf, type Pick, type Selection } from "./selection"
 import { placeOf, useUploads } from "./uploads/flow"
 import { fromDrop } from "./uploads/items"
@@ -47,7 +49,6 @@ const MENU_NOTE = "max-w-52 text-xs font-normal text-muted-foreground"
 /** What has a menu of its own, which a press on it opens instead of the tree's. */
 const OWN_MENU = `${TREE_ROW}, ${STICKY_ROW}, [role="menu"]`
 const DROP_SHOWN = "data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset"
-const OUTSIDE_SESSION = "Add to chat works only for files in the session's directory."
 const UNSAVED = "Save or close unsaved tabs before renaming or deleting."
 const UNSAVED_DELETE = "Save or close unsaved tabs before deleting."
 export const HAS_NOTES = "Has notes"
@@ -71,6 +72,13 @@ async function settling(change: () => Promise<void>, settle: () => Promise<void>
   }
 }
 
+/** Adds mentions of the files `paths` of `worktree` to a session that works where they are, the
+ * first naming what they came from. */
+function AddFiles({ kind, worktree, paths }: { kind: MenuKind; worktree: HostedWorkbench["worktree"]; paths: string[] }) {
+  const source: WorktreeFile = { kind: "file", node: nodeOf(worktree), ...(worktree.instance === undefined ? {} : { instance: worktree.instance }), root: worktree.root, path: paths[0]! }
+  return <SessionMenuFor kind={kind} source={source} build={fileMentions(source, paths)} />
+}
+
 /** A file tree drawn as a collapsible part of a panel, its actions in its header. */
 export type TreeSection = { title: string; open: boolean; toggle: () => void }
 
@@ -88,9 +96,6 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const openInTab = useOpenInTab()
   const reconcile = useApp(state => state.reconcileCenterTabs)
   const rowHeight = useRowHeight()
-  const { sessionId } = usePanel()
-  const cwd = useApp(state => sessionId ? state.sessions[sessionId]?.cwd : undefined)
-  const addToChat = useAddToChat()
   const openComparison = useOpenComparison()
   const open = (path: string, keep = false) => openInTab.file(worktreeRefOf(worktree), path, { keep })
   const closeTabs = (from: string) => {
@@ -233,26 +238,23 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const targets = targetsOf(row)
     const drafts = targets.some(target => hasDrafts(target.path))
     if (targets.length > 1) {
-      const mentions = sessionId && cwd && targets.every(target => target.kind !== "directory") ? targets.map(target => worktreeFileMention(cwd, worktree.root, target.path)) : undefined
-      const outside = mentions?.includes(null)
+      const files = targets.every(target => target.kind !== "directory") ? targets.map(target => target.path) : null
       const pair = comparedPair(targets)
       return <>
         <Note>{counted(targets.length, "item", "items")} selected</Note>
-        {mentions !== undefined && <Item disabled={outside} onSelect={() => addToChat(...mentions.filter(mention => mention !== null))}><AtSignIcon />Add to chat</Item>}
+        {files && <AddFiles kind={kind} worktree={worktree} paths={files} />}
         <Item onSelect={() => copy(targets.map(target => target.path).join("\n"), "Paths")}><CopyIcon />Copy paths</Item>
         {pair && <Item onSelect={() => openComparison(...pair)}><GitCompareArrowsIcon />{COMPARE_LABELS.selected}</Item>}
         {!readOnly && <>
           <Separator />
           <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}><Trash2Icon />Delete…</Item>
         </>}
-        {outside && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
         {drafts && <Note inset className={MENU_NOTE}>{UNSAVED_DELETE}</Note>}
       </>
     }
-    const mention = sessionId && cwd && row.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, row.path) : undefined
     return <>
       {creates && <>{creates}<Separator /></>}
-      {mention !== undefined && <Item disabled={!mention} onSelect={() => { if (mention) addToChat(mention) }}><AtSignIcon />Add to chat</Item>}
+      {row.kind !== "directory" && <AddFiles kind={kind} worktree={worktree} paths={[row.path]} />}
       <Item onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy path</Item>
       {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? <><FileArchiveIcon />Download as .zip</> : <><DownloadIcon />Download</>}</Item>}
       <Separator />
@@ -264,7 +266,6 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         <Item disabled={drafts} onSelect={() => rename(row.path)}><PencilIcon />Rename…</Item>
         <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}><Trash2Icon />Delete…</Item>
       </>}
-      {mention === null && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
       {drafts && <Note inset className={MENU_NOTE}>{UNSAVED}</Note>}
     </>
   }

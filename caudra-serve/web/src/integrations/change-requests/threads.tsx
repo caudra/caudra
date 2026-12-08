@@ -2,7 +2,7 @@ import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
 import { PersonLabel } from "../parts"
 import type { Capabilities, ChangeRequestDetail, RequestRef, Thread } from "@/integrations/schema"
-import { AddToChat, threadText } from "./add-to-chat"
+import { AddToSession, requestSource, threadText } from "./add-to-session"
 import { CommentBox } from "./review"
 import type { WriteAction } from "./use-write"
 import { CommentContent } from "./editing"
@@ -21,7 +21,7 @@ export function ReviewThread({ thread, request, detail, capabilities, write }: {
         <PersonLabel person={comment.author} /><CommentContent comment={comment} />
       </article>)}
       <div className="flex flex-wrap gap-2">
-        <AddToChat name={`Review ${thread.path}:${thread.line ?? "unknown"}`} text={threadText(thread, detail.url)} />
+        <AddToSession source={requestSource(request, `thread:${thread.id}`)} name={`Review ${thread.path}:${thread.line ?? "unknown"}`} text={threadText(thread, detail.url)} />
         {canResolve && <Button variant="outline" disabled={write.busy} onClick={() => { void write.run(() => client.resolve(request, thread.id, !thread.resolved)) }}>{thread.resolved ? "Unresolve thread" : "Resolve thread"}</Button>}
       </div>
       {canReply && <CommentBox label="Reply to thread" action="Reply" busy={write.busy} submit={body => write.run(() => client.reply(request, thread.id, body))} />}

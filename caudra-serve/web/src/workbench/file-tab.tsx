@@ -23,6 +23,7 @@ import { READ_ONLY_KIND } from "@/workbench/schema"
 import { useFileChanges } from "./use-file-changes"
 import { isTypst, typstProblems } from "@/workbench/typst"
 import { graphPath, isGraphFile } from "@/graph/link"
+import type { WorktreeFile } from "@/sessions/source"
 import { TypstPreviewPane, typstReveal, useTypstPreview } from "./typst-preview"
 
 const CodeEditor = lazy(() => import("./code-editor"))
@@ -121,12 +122,13 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const scroll = useScrollSync(split && document ? document.draft : "")
   const fragment = useApp(state => state.previewFragment[id]) ?? null
   const revealFragment = useApp(state => state.revealFragment)
+  const sendSource: WorktreeFile = { kind: "file", node: tab.node, ...(tab.instance === undefined ? {} : { instance: tab.instance }), root: worktree.root, path }
   const openLinked = (target: string, at: string | null) => {
     if (at !== null) revealFragment(tabId({ kind: "file", ...worktreeRef(tab), path: target }), at)
     open.file(tab, target, { keep: true, side: false })
   }
   if (isGraphFile(path) && !sourceOpen) return <Suspense fallback={<p className="wb-empty">Loading graph…</p>}>
-    <GraphView tab={id} path={graphPath(worktree.root, path)} client={client} version={document?.snapshot?.kind === "text" ? document.snapshot.hash : undefined} focused={focused} openSource={() => setSourceOpen(id, true)} />
+    <GraphView tab={id} path={graphPath(worktree.root, path)} client={client} version={document?.snapshot?.kind === "text" ? document.snapshot.hash : undefined} focused={focused} openSource={() => setSourceOpen(id, true)} source={sendSource} />
   </Suspense>
   const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={readOnly ? undefined : draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} onTopLine={split ? scroll.onTopLine : undefined} scrollTo={split ? scroll.scrollTo : undefined} /></>
   const viewed = media && document && shown && <PreviewFragment value={fragment}>
@@ -147,17 +149,17 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
     {document && (media?.kind === "svg" || media?.kind === "drawing") && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">{media.kind === "svg" ? "The SVG preview" : "The drawing"} shows the saved file. Save to preview your edits.</p>}
     {(!document || (!document.snapshot && !document.error)) && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
-      {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} notes={{ client, workbench }} /> : shown && (media.kind === "image"
-        ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} />
-        : takesNotes(media, "pdf") ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
-        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+      {media && !sourceOpen ? media.kind === "sheet" && sheet ? <SheetViewer key={path} item={media} live={sheet} shown={shown} onEdit={keepEdited} notes={{ client, workbench }} source={sendSource} /> : shown && (media.kind === "image"
+        ? <ImageNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} hash={document.snapshot.hash} client={client} workbench={workbench} source={sendSource} />
+        : takesNotes(media, "pdf") ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} source={sendSource} />
+        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} source={sendSource} />
         : <Preview key={`${path}:${document.snapshot.hash}`} item={media} />)
         : <BinaryFile client={client} path={path} snapshot={document.snapshot} />}
     </Suspense>}
     {document?.snapshot?.kind === "stream" && media && <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
       {shown && (takesNotes(media, "pdf")
-        ? <PdfNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} />
-        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} />
+        ? <PdfNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} source={sendSource} />
+        : takesNotes(media, "audio", "video") ? <PlaybackNotes key={`${path}:${document.snapshot.version}`} item={media} path={path} client={client} workbench={workbench} stream={document.snapshot} changed={changedOnDisk} source={sendSource} />
         : <Preview key={`${path}:${document.snapshot.version}`} item={media} changed={changedOnDisk} />)}
     </Suspense>}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
@@ -165,9 +167,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
       </> : family !== null && view !== "source" ? split ? <SplitPane family={family} editor={editing} preview={viewed} /> : viewed
-        : media && family === null && (!sourceOpen || !textPreview) ? media.kind === "drawing" ? <DrawingViewer key={path} item={media} snapshot={document.snapshot} reread={() => workbench.read(path, true)} editable={!dirty(document)} filePath={resolvePath(path, worktree.root) ?? undefined} tab={id} />
+        : media && family === null && (!sourceOpen || !textPreview) ? media.kind === "drawing" ? <DrawingViewer key={path} item={media} snapshot={document.snapshot} reread={() => workbench.read(path, true)} editable={!dirty(document)} filePath={resolvePath(path, worktree.root) ?? undefined} tab={id} source={sendSource} />
         : shown && (takesNotes(media, "pdf")
-        ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
+        ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} source={sendSource} />
         : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)
         : previewShown ? <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">{editing}</div>

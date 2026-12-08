@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react"
-import { CopyIcon, MessageSquareQuoteIcon } from "lucide-react"
+import { CopyIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { useCopied } from "#web/hooks/use-copied"
-import { ADD_SUMMARY, COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
-import { usePanel } from "#web/router"
-import { useAddToChat } from "./open"
+import { COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
+import { SendToSession } from "#web/sessions/send-to-session"
+import { useSendTo } from "#web/sessions/use-send-to"
 import { errorMessage } from "@/lib/error-message"
 import type { workbenchClient } from "@/workbench/client"
 import type { DiffQuery } from "@/workbench/schema"
@@ -17,11 +17,10 @@ const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
 type Summary = { kind: "loading" } | { kind: "error"; error: string } | { kind: "ready"; text: string }
 
 /** What changed in the drawing or workbook of the diff `query` names, told by the server as the
- * agent reads it, read again when `refresh` changes, with ways to copy it or add it to the chat. */
+ * agent reads it, read again when `refresh` changes, with ways to copy it or add it to a session. */
 export function DiffSummary({ client, query, refresh }: { client: ReturnType<typeof workbenchClient>; query: DiffQuery; refresh: unknown }) {
   const [summary, setSummary] = useState<Summary>({ kind: "loading" })
-  const { sessionId } = usePanel()
-  const addToChat = useAddToChat()
+  const sendTo = useSendTo({ kind: "other", key: `summary:${query.path}` })
   const copied = useCopied()
   const key = JSON.stringify(query)
   useEffect(() => {
@@ -41,9 +40,7 @@ export function DiffSummary({ client, query, refresh }: { client: ReturnType<typ
       <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" aria-label={copied.said ?? COPY_SUMMARY} onClick={() => void copied.copy(text, SUMMARY_COPIED)}>
         <CopyIcon />{COPY_SUMMARY}
       </Button>
-      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={!sessionId} onClick={() => addToChat(summaryAttachment(query.path, text))}>
-        <MessageSquareQuoteIcon />{ADD_SUMMARY}
-      </Button>
+      <SendToSession sendTo={sendTo} build={() => ({ attachments: [summaryAttachment(query.path, text)] })} />
     </div>
     <pre className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-xs whitespace-pre-wrap break-words">{text}</pre>
   </div>

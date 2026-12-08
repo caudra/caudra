@@ -7,7 +7,7 @@ import { hideSidebarSheet, openSettings } from "./settings"
 import { LIVE_SERVICE } from "./live"
 import { appAction } from "./menus"
 import { CHANGE_REQUEST_COMPOSED } from "./model"
-import { startSession } from "./actions"
+import { addToSession, startSession } from "./actions"
 
 const exec = promisify(execFile)
 const TITLE = "Move the greeting into its own module"
@@ -332,9 +332,8 @@ test("connects an issue tracker, attaches an issue and switches to repository is
     await picker.getByRole("option", { name: new RegExp(`^${ISSUE_TITLE}`) }).click()
     await expect(picker.getByRole("heading", { name: ISSUE_TITLE, exact: true })).toBeVisible()
     await expect(picker.locator("pre")).toContainText(ISSUE_CODE)
-    await picker.getByRole("button", { name: "Add to chat", exact: true }).click()
+    await addToSession(picker).click()
     await expect(picker).not.toBeVisible()
-    await page.getByRole("button", { name: "Open chat", exact: true }).click()
     await expect(page.getByTestId("attachment-chip").filter({ visible: true })).toContainText("ACME-1")
 
     await appAction(page, "Search everything")

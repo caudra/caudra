@@ -79,7 +79,7 @@ test("browser grabs an element into the composer and shows the page console", as
       await page.context().grantPermissions(["clipboard-read", "clipboard-write"])
       await copy.locator("#save").evaluate((element) => getSelection()!.selectAllChildren(element))
       await copy.locator("#save").click({ button: "right" })
-      await page.getByRole("menuitem", { name: "Add selection to chat" }).click()
+      await page.getByRole("menuitem", { name: /^Add selection to / }).click()
       await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Added Selection: Save changes" })).toBeVisible()
       await copy.locator("#save").click({ button: "right" })
       await expect(page.getByRole("menuitem", { name: "Copy link address" })).toHaveCount(0)

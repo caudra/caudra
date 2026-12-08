@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { hideSidebarSheet, openSettings } from "./settings"
 import { LIVE_SERVICE } from "./live"
 import { appAction } from "./menus"
-import { startSession } from "./actions"
+import { addedToast, addToSession, startSession } from "./actions"
 
 const exec = promisify(execFile)
 const HOST = "gitlab.example.test"
@@ -81,8 +81,10 @@ test("connects GitLab, reviews and merges !7, and finds repository issue #3", as
   await expect(requestTab).toHaveAttribute("aria-selected", "true")
   await expect(page.getByRole("heading", { name: `!7 ${TITLE}`, exact: true }).filter({ visible: true })).toBeVisible()
   await expect(page.getByText(BODY, { exact: true }).filter({ visible: true })).toBeVisible()
-  await page.getByRole("button", { name: "Add to chat", exact: true }).filter({ visible: true }).first().click()
-  await expect(page.getByText("Added MR !7 to the chat", { exact: true })).toBeVisible()
+  await addToSession(page).click()
+  await expect(addedToast(page, "MR !7")).toBeVisible()
+  await expect(page.getByTestId("attachment-chip").filter({ visible: true, hasText: "MR !7" })).toHaveCount(1)
+  await requestTab.click()
 
   const section = (name: string) => page.getByRole("navigation", { name: "Merge request sections", exact: true }).filter({ visible: true }).getByRole("button", { name, exact: true })
   await section("Checks").click()

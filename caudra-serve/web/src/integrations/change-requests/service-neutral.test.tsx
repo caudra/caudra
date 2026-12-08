@@ -3,7 +3,8 @@ import { act } from "react"
 import { tabId } from "@/center/model"
 import { useTabFace } from "#web/center/tab-group"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, DETAIL, HOST, mount } from "../testing"
-import { requestText } from "./add-to-chat"
+import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
+import { requestText } from "./add-to-session"
 import { RepoPullRequests } from "./list"
 import ChangeRequestTab from "./tab"
 
@@ -37,7 +38,7 @@ test("the Changes panel matches host case and port and displays descriptor nouns
 
 test("tabs, attachments, methods, verdicts and server-viewed help follow descriptor data", async () => {
   function Face() { return <output data-testid="request-face">{useTabFace(TAB).label}</output> }
-  const { router, store } = await mount(<><Face /><ChangeRequestTab id={tabId(TAB)} tab={TAB} /></>, async path => {
+  const { store } = await mount(<><Face /><ChangeRequestTab id={tabId(TAB)} tab={TAB} /></>, async path => {
     if (path === "/api/integrations") return Response.json(CATALOG)
     if (path.includes("/threads?") || path.includes("/viewed?")) return Response.json({ items: [] })
     if (path.includes("/files?")) return Response.json({ items: [{ path: "src/main.rs", previous_path: null, status: "modified", additions: 1, deletions: 0, binary: false }], truncated: false })
@@ -51,8 +52,8 @@ test("tabs, attachments, methods, verdicts and server-viewed help follow descrip
   const field = (label: string) => document.getElementById([...document.querySelectorAll<HTMLLabelElement>("label")].find(item => item.textContent === label)!.htmlFor) as HTMLSelectElement
   expect([...field("Merge method").options].map(option => option.value)).toEqual(["squash"])
   expect([...field("Verdict").options].map(option => option.value)).toEqual(["approve", "comment"])
-  await act(async () => { await router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } }) })
-  await click(button("Add to chat"))
+  await act(async () => listTarget(store, SESSION))
+  await click(button(ADD_TO_TARGET))
   const attachment = store.getState().drafts[SESSION]?.attachments[0]
   expect(attachment?.name).toBe(`MR !${REQUEST.number}`)
   expect(requestText(REQUEST, MR_DESCRIPTOR.capabilities)).toStartWith(`Merge request !${REQUEST.number}:`)
