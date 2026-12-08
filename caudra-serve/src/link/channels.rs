@@ -560,8 +560,12 @@ async fn relay_to_tui(
 
 /// Resolves once the TUI no longer holds `session` under `claim`, or
 /// [`claimable`] no longer lets it: the TUI let it go or made it private,
-/// its link ended, or the node's own host came to hold it. Asks each time
-/// the TUIs tell a change, and as often as the node announces its sessions.
+/// its link ended, another TUI or the node's own host came to hold it.
+/// Answers [`CloseCode::Superseded`], as a channel opened anew reaches
+/// whoever holds the session next, if anyone does. A TUI tells nothing of
+/// a session it made private, so that ends the same way, and the hub
+/// refuses the channel opened anew. Asks each time the TUIs tell a change,
+/// and as often as the node announces its sessions.
 async fn unclaimed(served: &Served, session: SessionId, claim: u64) -> CloseCode {
     let mut changes = served
         .relayed
@@ -578,7 +582,7 @@ async fn unclaimed(served: &Served, session: SessionId, claim: u64) -> CloseCode
             .await
             .is_none_or(|route| route.claim != claim)
         {
-            return CloseCode::PolicyDenied;
+            return CloseCode::Superseded;
         }
     }
 }
@@ -1345,20 +1349,16 @@ async fn hear(
                 }
             }
             Ok(Message::Lease { request, outcome }) => {
-                match relay.and_then(|relay| relay.asker(&request)) {
-                    Some(tui) => {
-                        if let Err(error) = tui.send(Message::Lease { request, outcome }) {
-                            tracing::debug!(%error, "could not pass a hub's lease on to a TUI");
-                        }
-                    }
-                    None => {
-                        if let Some(linked) = linked
-                            .as_ref()
-                            .or(through_node.as_ref().map(|(_, linked)| linked))
-                        {
-                            linked.answered(&request.to_string(), outcome);
-                        }
-                    }
+                let own = match relay {
+                    Some(relay) => relay.answered(hub, &request, outcome),
+                    None => Some(outcome),
+                };
+                if let Some(outcome) = own
+                    && let Some(linked) = linked
+                        .as_ref()
+                        .or(through_node.as_ref().map(|(_, linked)| linked))
+                {
+                    linked.answered(&request.to_string(), outcome);
                 }
             }
             Ok(Message::LeaseRevoked {

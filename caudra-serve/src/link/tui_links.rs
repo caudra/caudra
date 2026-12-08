@@ -34,7 +34,7 @@ use futures_lite::future;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use hyper::upgrade::Upgraded;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -43,13 +43,19 @@ use super::api::local::{TRANSPORT, switch, switched};
 use super::channels::{Told, TuiRoute, TuiSession, TuiSessions};
 use super::directory::announced_name;
 use super::lending_relay::LendingRelay;
-use super::mail::NodeMail;
+use super::mail::{MAIL_CHANNELS_FULL, NodeMail};
 use super::moves::Runner;
 use super::policy::LiveNodePolicy;
 
 const NOT_A_TUI: &str = "refused a link from a process other than a TUI";
 const NOT_MAIL: &str = "refused a channel a TUI opened: the node takes only its mail";
 const SHARED_SESSION: &str = "two TUIs announce one session; the first to announce it holds it";
+/// Mail channels one TUI's link relays at once: one for its messaging, and
+/// one more to open in its place while the hub still sees the first close.
+/// The hub holds no more than
+/// [`MAX_MAIL_CHANNELS_PER_LINK`](super::mail::MAX_MAIL_CHANNELS_PER_LINK)
+/// for the node and all its TUIs.
+pub(super) const MAX_MAIL_CHANNELS_PER_TUI: usize = 2;
 
 /// The TUIs linked to the node, and the sessions they hold.
 pub(crate) struct TuiLinks {
@@ -253,10 +259,10 @@ impl TuiLinks {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
                 self.attach(&negotiated.peer, generation, &link);
-                self.lending.attach(generation, link.control());
+                self.lending.attach(generation, link.clone());
                 future::or(
                     self.listen(&instance, generation, &link),
-                    self.relay_mail(&link),
+                    relay_mail(&self.mail, &link),
                 )
                 .await;
                 self.lending.detach(generation);
@@ -399,23 +405,6 @@ impl TuiLinks {
                 link.close(error.close_code());
                 return;
             }
-        }
-    }
-
-    /// Relays each mail channel the TUI opens over `link` to the hub that
-    /// holds this machine's mail, until the link ends.
-    async fn relay_mail(&self, link: &Link) {
-        let mut channels = JoinSet::new();
-        loop {
-            let opened = tokio::select! {
-                opened = link.accept() => opened,
-                _ = channels.join_next(), if !channels.is_empty() => continue,
-            };
-            let Ok((header, responder)) = opened else {
-                return;
-            };
-            let (mail, control) = (Arc::clone(&self.mail), link.control());
-            channels.spawn(async move { mail.bridge(header, responder, control).await });
         }
     }
 
@@ -582,6 +571,34 @@ async fn upgrade(State(links): State<Arc<TuiLinks>>, request: Request) -> Respon
             }
         }
     })
+}
+
+/// Relays each mail channel the TUI opens over `link` to the hub that
+/// holds this machine's mail, as `mail` routes it, until the link ends. It
+/// refuses those past [`MAX_MAIL_CHANNELS_PER_TUI`] open at once, before
+/// they take one of the hub's slots for the node's link.
+pub(super) async fn relay_mail(mail: &Arc<NodeMail>, link: &Link) {
+    let slots = Arc::new(Semaphore::new(MAX_MAIL_CHANNELS_PER_TUI));
+    let mut channels = JoinSet::new();
+    loop {
+        let opened = tokio::select! {
+            opened = link.accept() => opened,
+            _ = channels.join_next(), if !channels.is_empty() => continue,
+        };
+        let Ok((header, responder)) = opened else {
+            return;
+        };
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::debug!("refused a TUI's mail channel: {MAIL_CHANNELS_FULL}");
+            let _ = responder.refuse(CloseCode::PolicyDenied);
+            continue;
+        };
+        let (mail, control) = (Arc::clone(mail), link.control());
+        channels.spawn(async move {
+            mail.bridge(header, responder, control).await;
+            drop(slot);
+        });
+    }
 }
 
 /// Admits only the mail channels a TUI opens, before the node hears of one.

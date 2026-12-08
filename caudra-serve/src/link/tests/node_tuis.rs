@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
@@ -50,6 +51,7 @@ use super::mail::{
     Machine, REQUEST as MAIL_REQUEST, TEXT, follow, listed, messaging, register, routing_mail,
 };
 use super::native::{Echo, NativeLink, Shown};
+use super::relay::ended as ended_with;
 use super::{
     Agent, HUB_LABEL, INITIALIZE, INSTANCE_FIELD, INSTANCES_FIELD, KIND_FIELD, NODE_FIELD,
     NoSessions, PROMPT, PROTOCOL_VERSION, Rig, Showing, Socket, StatusStream, WAIT, dialer_holding,
@@ -98,6 +100,11 @@ const ECHOED: &[u8] = b"frames both ways";
 const TUI_GENERATION: u64 = 1;
 const FIRST_TENURE: Counter = Counter(1);
 const SECOND_TENURE: Counter = Counter(2);
+const IN_FLIGHT_TEXT: &str = "sent while the hub restarted";
+const IN_FLIGHT_REQUEST: &str = "in-flight";
+const AFTER_TEXT: &str = "sent once the hub was back";
+const AFTER_REQUEST: &str = "after";
+const NEVER_SETTLED: &str = "the send never went through once the node linked to the restarted hub";
 
 /// What the TUIs behind a node run, as the test sets it, each reached over
 /// one link once the test sets it.
@@ -686,10 +693,11 @@ async fn a_relayed_channel_ends_once_its_tui_claims_the_session_anew() {
     let mut first = open().await;
     echo(&mut first).await;
     behind.set(vec![run_under(session, &link.instance, SECOND_TENURE)]);
-    ended(&mut first).await;
+    let superseded = ended_with(&mut first).await;
     let mut second = open().await;
     let echoed = echo(&mut second).await;
 
+    assert_eq!(superseded, Some(CloseCode::Superseded));
     assert_eq!(echoed, ECHOED);
     assert_eq!(host.joined().len(), 2);
 }
@@ -723,7 +731,7 @@ async fn a_node_refuses_a_channel_its_tui_still_opens_once_the_tui_lets_the_sess
 
     assert_eq!(
         opened.map_err(|error| error.close_code()),
-        Err(CloseCode::PolicyDenied)
+        Err(CloseCode::Superseded)
     );
 }
 
@@ -974,9 +982,10 @@ fn a_node_closes_a_relayed_channel_once_its_tui_leaves() {
     let mut kept = relaying.open(&rig, session);
     let started = rig.exchange(&mut kept, initialize());
     relaying.tui.disconnect().unwrap();
-    rig.close_code(&mut kept);
+    let closed = rig.close_code(&mut kept);
 
     assert_eq!(*agent_name(&started), session.to_string());
+    assert_eq!(closed, Some(CloseCode::Superseded.websocket_code()));
 }
 
 /// A messaging host of its own, whose sessions work in the directory it
@@ -1050,6 +1059,78 @@ fn a_tuis_mail_through_the_node_comes_back_once_the_node_links_to_its_restarted_
 
     assert_eq!(answered, STATUS_QUEUED);
     eventually(NEVER_DELIVERED, || behind.has_pending());
+    relaying.tui.disconnect().unwrap();
+}
+
+/// What `session` got for sending `text` to `target` as the call
+/// `request`, or nothing where the send failed before any receipt.
+fn sent(session: &PeerSession, target: &str, text: &str, request: &str) -> Option<String> {
+    block_on(session.send(target, text, None, RequestIdentity::Call(request.into())))
+        .ok()
+        .map(|receipt| receipt.status)
+}
+
+/// Takes every message waiting for `session`, as the texts among `texts`
+/// each holds.
+fn taken(session: &PeerSession, texts: &[&'static str]) -> Vec<&'static str> {
+    session.claim().map_or_else(Vec::new, |claim| {
+        let found = claim
+            .messages()
+            .iter()
+            .filter_map(|message| {
+                let shown = format!("{message:?}");
+                texts.iter().copied().find(|text| shown.contains(text))
+            })
+            .collect();
+        claim.commit();
+        found
+    })
+}
+
+/// Mail a TUI's agent sends through the node while the hub restarts is
+/// never lost in silence: the agent sends it again under the same call
+/// once the node links to the restarted hub, and it reaches its recipient
+/// once, ahead of what the agent sends next.
+#[test]
+fn a_tuis_mail_in_flight_through_the_node_as_its_hub_restarts_reaches_its_recipient_once() {
+    let rig = routing_mail(None);
+    let (host, peers) = messaging_host();
+    let relaying = Relaying::messaging(
+        &rig,
+        SessionId::generate(),
+        SessionId::generate(),
+        Some(host.clone()),
+    );
+    relaying.left_to_the_node();
+    let elsewhere = Machine::linked(&rig);
+    let behind = register(&host, peers.path(), None);
+    let other = elsewhere.register(None);
+    let target = listed(&behind, other.session_id()).target;
+
+    let rig = thread::scope(|scope| {
+        let sending = scope.spawn(|| sent(&behind, &target, IN_FLIGHT_TEXT, IN_FLIGHT_REQUEST));
+        let rig = Rig {
+            hub: rig.hub.restart_with_access(messaging(None)),
+            token: rig.token,
+        };
+        sending.join().unwrap();
+        rig
+    });
+    follow(relaying.state.path(), &rig);
+    elsewhere.follow(&rig);
+    listed(&behind, other.session_id());
+    eventually(NEVER_SETTLED, || {
+        sent(&behind, &target, IN_FLIGHT_TEXT, IN_FLIGHT_REQUEST).as_deref() == Some(STATUS_QUEUED)
+    });
+    let after = sent(&behind, &target, AFTER_TEXT, AFTER_REQUEST);
+    let mut texts = Vec::new();
+    eventually(NEVER_DELIVERED, || {
+        texts.extend(taken(&other, &[IN_FLIGHT_TEXT, AFTER_TEXT]));
+        texts.last() == Some(&AFTER_TEXT)
+    });
+
+    assert_eq!(after.as_deref(), Some(STATUS_QUEUED));
+    assert_eq!(texts, [IN_FLIGHT_TEXT, AFTER_TEXT]);
     relaying.tui.disconnect().unwrap();
 }
 

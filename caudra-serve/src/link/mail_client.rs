@@ -527,7 +527,7 @@ async fn carry_mail(
         }
     };
     let driven = tokio::spawn(driver);
-    let carrying = attach_mail(&link, host, controller)
+    let carrying = attach_mail(&link, host, controller, None)
         .await
         .inspect_err(|error| tracing::warn!(%error, "messaging did not attach to its hub"))
         .ok();

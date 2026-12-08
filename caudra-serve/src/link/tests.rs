@@ -2722,6 +2722,8 @@ mod memory;
 mod moves;
 mod native;
 #[cfg(unix)]
+mod node_relay;
+#[cfg(unix)]
 mod node_tuis;
 mod quic;
 mod relay;

@@ -47,6 +47,9 @@ const MAX_MAIL_TASKS: usize = 256;
 const NODE_MAIL_RETRY: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const NO_MAIL_HOLDER: &str = "refused a TUI's mail channel: no hub holds this machine's mail now";
+#[cfg(unix)]
+const OTHER_MAIL_HOLDER: &str =
+    "refused a TUI's mail channel: another hub than the one it names holds this machine's mail";
 /// Mail channels one link holds open at once. A node opens one for itself
 /// and one for each TUI it carries the mail of, which no machine runs this
 /// many of, while a link that opens channels without end holds no more.
@@ -54,7 +57,7 @@ pub(super) const MAX_MAIL_CHANNELS_PER_LINK: usize = 16;
 const MAIL_OFF: &str = "agent messaging is off on this server";
 const MAIL_STORE_CLOSED: &str = "the server's mail store did not open";
 const MAIL_UNLINKED: &str = "the process is not linked";
-const MAIL_CHANNELS_FULL: &str = "the link holds as many mail channels as it may";
+pub(super) const MAIL_CHANNELS_FULL: &str = "the link holds as many mail channels as it may";
 pub(super) const NO_WELCOME: &str = "The messaging hub did not welcome this machine";
 pub(crate) const MAIL_HUB_AMBIGUOUS: &str = "This machine links to several hubs, so messaging needs `mail_hub` under [link] to name the one that holds its mail";
 pub(crate) const MAIL_HUB_UNKNOWN: &str =
@@ -378,8 +381,9 @@ impl NodeMail {
             )| {
                 tracing::info!(%hub, "messaging sends through this hub");
                 if hub.is_node() {
+                    let named = self.named.clone();
                     self.runtime
-                        .spawn(mail_through_node(link, host, controller))
+                        .spawn(mail_through_node(link, host, controller, named))
                 } else {
                     self.runtime.spawn(link_mail(link, host, controller))
                 }
@@ -389,17 +393,32 @@ impl NodeMail {
     }
 
     /// Relays a mail channel a TUI of this state opened over the link
-    /// `control` belongs to, header and frames unchanged, to the hub that
-    /// holds the mail now, until either side ends it or the mail moves to
-    /// another hub. Refused while no hub holds it.
+    /// `control` belongs to, frames unchanged, to the hub that holds the
+    /// mail now, until either side ends it or the mail moves to another
+    /// hub. Refused while no hub holds it, or while another hub than the
+    /// one the header's `session` names does, as the TUI's `mail_hub`
+    /// under [link] names it.
     #[cfg(unix)]
-    pub(crate) async fn bridge(&self, header: OpenHeader, responder: Responder, control: Control) {
+    pub(crate) async fn bridge(
+        &self,
+        mut header: OpenHeader,
+        responder: Responder,
+        control: Control,
+    ) {
+        let wanted = header.session.take();
         let mut holder = self.holder.subscribe();
         let Some(route) = holder.borrow_and_update().clone() else {
             tracing::debug!("{NO_MAIL_HOLDER}");
             let _ = responder.refuse(CloseCode::PolicyDenied);
             return;
         };
+        if let Some(wanted) = wanted
+            && !named_by(&route.hub, &wanted)
+        {
+            tracing::debug!(%wanted, holder = %route.hub, "{OTHER_MAIL_HOLDER}");
+            let _ = responder.refuse(CloseCode::PolicyDenied);
+            return;
+        }
         let moved = async move {
             let _ = holder.changed().await;
             CloseCode::Superseded
@@ -440,12 +459,9 @@ pub(super) fn mail_hub<'a>(
     local_runs: bool,
 ) -> Result<Option<&'a Hub>, &'static str> {
     if let Some(name) = named {
-        let named_id = canonical_id::<Node>(name);
         return hubs
             .iter()
-            .find(
-                |hub| matches!(hub, Hub::Paired { id, label } if *id == named_id || label == name),
-            )
+            .find(|hub| named_by(hub, name))
             .map(Some)
             .ok_or(MAIL_HUB_UNKNOWN);
     }
@@ -463,6 +479,12 @@ pub(super) fn mail_hub<'a>(
         [only] => Ok(Some(only)),
         _ => Err(MAIL_HUB_AMBIGUOUS),
     }
+}
+
+/// Whether `name`, as `[link] mail_hub` gives it, names `hub`: a paired
+/// hub by its id in either form or its label.
+fn named_by(hub: &Hub, name: &str) -> bool {
+    matches!(hub, Hub::Paired { id, label } if *id == canonical_id::<Node>(name) || label == name)
 }
 
 /// Whether a process's hello `policy` asks for a link that carries only its
@@ -488,19 +510,19 @@ pub(super) fn mail_only_policy() -> Policy {
 /// `host`'s hello, and once welcomed sends `host`'s mail through it until
 /// it ends, which detaches the host again.
 async fn link_mail(link: Link, host: PeerHost, controller: String) {
-    match attach_mail(&link, &host, controller).await {
+    match attach_mail(&link, &host, controller, None).await {
         Ok(carrying) => carrying.await,
         Err(error) => tracing::warn!(%error, "messaging did not attach to its hub"),
     }
 }
 
-/// [`link_mail`] over `link`, the link to the node of this state, again
-/// every [`NODE_MAIL_RETRY`] after the node took no channel or the channel
-/// ended, as while the node links to no hub that holds its mail, until
-/// aborted.
-async fn mail_through_node(link: Link, host: PeerHost, controller: String) {
+/// [`link_mail`] over `link`, the link to the node of this state, for the
+/// hub `named` names when it names one, again every [`NODE_MAIL_RETRY`]
+/// after the node took no channel or the channel ended, as while the node
+/// links to no hub that holds its mail, or to another, until aborted.
+async fn mail_through_node(link: Link, host: PeerHost, controller: String, named: Option<String>) {
     loop {
-        match attach_mail(&link, &host, controller.clone()).await {
+        match attach_mail(&link, &host, controller.clone(), named.clone()).await {
             Ok(carrying) => carrying.await,
             Err(error) => tracing::debug!(%error, "the node of this state carries no mail for now"),
         }
@@ -519,14 +541,20 @@ pub(super) enum Unattached {
 
 /// Opens a `mail` channel over `link` as controller `controller`, says
 /// `host`'s hello, and once welcomed attaches `host` to it. Answers what
-/// carries its frames until it ends, which detaches the host again.
+/// carries its frames until it ends, which detaches the host again. Over a
+/// link to the node of this state, `mail_hub` names the hub the node is to
+/// carry it to, which goes in the header's `session`.
 pub(super) async fn attach_mail(
     link: &Link,
     host: &PeerHost,
     controller: String,
+    mail_hub: Option<String>,
 ) -> Result<BoxFuture<'static, ()>, Unattached> {
     let request = random_id()?;
-    let header = OpenHeader::new(ChannelKind::Mail, request.to_string(), controller);
+    let header = OpenHeader {
+        session: mail_hub,
+        ..OpenHeader::new(ChannelKind::Mail, request.to_string(), controller)
+    };
     let channel = link.open(header).await?;
     let (mut reader, mut writer) = split(channel);
     let node = welcomed(&mut reader, &mut writer, host).await?;
