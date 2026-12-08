@@ -265,10 +265,9 @@ async fn serve_mail(router: HubRouter, node: SenderNode, channel: Channel, contr
 /// A process's way to the hub that holds its machine's mail: the hub
 /// `[link] mail_hub` names, else the server of this machine while it links
 /// there, else the only paired hub it links to. A TUI reaches a paired hub
-/// through the node of its state while it links there instead. The mail
-/// channel moves as links to those hubs open and end. A node without
-/// messaging of its own keeps the way too, for the TUIs whose mail it
-/// relays.
+/// only through the node of its state. The mail channel moves as links to
+/// those hubs open and end. A node without messaging of its own keeps the
+/// way too, for the TUIs whose mail it relays.
 pub(crate) struct NodeMail {
     host: Option<PeerHost>,
     named: Option<String>,
@@ -410,9 +409,10 @@ impl NodeMail {
 }
 
 /// The route of `routes` the mail goes over: the link to the hub that holds
-/// it, else, while that is a paired hub, the link to the node of this
-/// state, which carries it there. `None` while neither is linked, or why
-/// no hub fits.
+/// it. A TUI, which links to the node of its state and to no paired hub,
+/// sends it to the server of this machine while `named` names no hub and
+/// that server is linked, else through the node, which carries it to the
+/// hub that holds it. `None` while that route is down, or why no hub fits.
 fn held_over<'a>(
     routes: &'a MailRoutes,
     named: Option<&str>,
@@ -421,17 +421,13 @@ fn held_over<'a>(
         .linked
         .iter()
         .any(|route| !matches!(route.hub, Hub::Paired { .. }) && !route.hub.is_node());
+    if routes.selected.iter().any(Hub::is_node) && (named.is_some() || !local_linked) {
+        return Ok(routes.linked.iter().find(|route| route.hub.is_node()));
+    }
     let Some(holder) = mail_hub(&routes.selected, named, local_linked)? else {
         return Ok(None);
     };
-    let direct = routes.linked.iter().find(|route| route.hub == *holder);
-    let through_node = || {
-        routes
-            .linked
-            .iter()
-            .find(|route| matches!(holder, Hub::Paired { .. }) && route.hub.is_node())
-    };
-    Ok(direct.or_else(through_node))
+    Ok(routes.linked.iter().find(|route| route.hub == *holder))
 }
 
 /// The hub of `hubs` that holds the mail, `None` for none at all, or why

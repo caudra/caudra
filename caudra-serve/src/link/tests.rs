@@ -172,6 +172,7 @@ const INSTANCES_FIELD: &str = "instances";
 const ROUTE_FIELD: &str = "route";
 const PATH_FIELD: &str = "path";
 const INSTANCE_FIELD: &str = "instance";
+const SECOND_NEVER_ALONE: &str = "the process that linked last never served the node alone";
 const LINKED_AT_FIELD: &str = "linked_at";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
@@ -441,6 +442,7 @@ struct TestNode {
     /// The node's link store, which keeps what its hubs lend, when it
     /// serves its hub through one.
     store: Option<Arc<LinkStore>>,
+    kind: ProcessKind,
 }
 
 impl TestNode {
@@ -448,6 +450,12 @@ impl TestNode {
     /// `caudra node` does, so it hears the credentials its hub lends.
     fn with_store(mut self) -> Self {
         self.store = Some(Arc::new(LinkStore::open(self.root()).unwrap()));
+        self
+    }
+
+    /// The node linking as a TUI does.
+    fn linking_as_a_tui(mut self) -> Self {
+        self.kind = ProcessKind::Tui;
         self
     }
 
@@ -571,6 +579,7 @@ impl TestNode {
                 .unwrap(),
             state,
             store: None,
+            kind: ProcessKind::Headless,
         }
     }
 
@@ -666,7 +675,7 @@ impl TestNode {
                 ..hello(
                     self.identity.public(),
                     self.instance.clone(),
-                    ProcessKind::Headless,
+                    self.kind.clone(),
                 )
             },
             link_epoch: Counter(FIRST_EPOCH),
@@ -680,7 +689,7 @@ impl TestNode {
             sessions: Arc::clone(&self.sessions),
             holder: Holder {
                 instance: self.instance.clone(),
-                kind: ProcessKind::Headless,
+                kind: self.kind.clone(),
             },
             projects: Arc::clone(&self.projects),
             node_key: self.identity.public().node_id(),
@@ -2113,6 +2122,44 @@ fn an_instance_is_first_listed_online_with_its_hello_policy() {
         assert_eq!(instances[0][ROUTE_FIELD][PATH_FIELD], "local");
     }
     node.lose(open);
+}
+
+#[test]
+fn a_hub_refuses_a_tui_from_another_machine() {
+    let rig = Rig::start();
+    let tui = TestNode::local(Arc::default()).linking_as_a_tui();
+
+    let open = tui.pair(&rig.invite()).unwrap();
+
+    tui.ended(open);
+    assert_eq!(rig.node(&tui.id()).unwrap()[INSTANCES_FIELD], json!([]));
+}
+
+#[test]
+fn a_paired_node_serves_through_the_process_that_linked_last_alone() {
+    let rig = Rig::start();
+    let first = TestNode::local(Arc::default());
+    let first_open = first.pair(&rig.invite()).unwrap();
+    rig.until_online(&first.id(), true);
+    let second = TestNode::sharing(
+        &StateDir::from_path(first.root().to_owned()),
+        Arc::default(),
+    );
+    second
+        .trust
+        .save(&first.trust.list().unwrap().pop().unwrap())
+        .unwrap();
+
+    let _second_open = second.reconnect(&rig.hub).unwrap();
+
+    first.ended(first_open);
+    eventually(SECOND_NEVER_ALONE, || {
+        rig.node(&first.id()).unwrap()[INSTANCES_FIELD]
+            .as_array()
+            .is_some_and(|instances| {
+                instances.len() == 1 && instances[0][INSTANCE_FIELD] == second.instance.to_string()
+            })
+    });
 }
 
 #[test]

@@ -547,8 +547,8 @@ pub struct NodeParts {
     pub projects: Projects,
     pub status: StatusFeed,
     pub policy: LiveNodePolicy,
-    /// The paired hubs to link to, by id or label; every one not revoked
-    /// when empty.
+    /// The paired hubs a `caudra node` links to, by id or label; every one
+    /// not revoked when empty. A TUI links to none.
     pub hubs: Vec<String>,
     /// Links to the server of this state on this machine too.
     pub auto_local: bool,
@@ -595,6 +595,13 @@ impl LinkedProcess {
         Self::start(store, parts, ProcessKind::Tui).map(|(process, _)| process)
     }
 
+    /// Serves the paired hubs `parts` selects as a `caudra node` does,
+    /// without the claim on its state directory or the TUIs' socket.
+    #[cfg(test)]
+    pub(crate) fn headless(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
+        Self::start(store, parts, ProcessKind::Headless).map(|(process, _)| process)
+    }
+
     /// Starts serving, and answers what the process's node services share.
     fn start(
         store: LinkStore,
@@ -615,15 +622,16 @@ impl LinkedProcess {
             memory,
             limits,
         } = parts;
-        let selected = hubs;
-        let mut hubs = chosen(&store, &selected, auto_local, &state_dir)?;
-        if hubs.is_empty() && kind == ProcessKind::Headless {
-            return Err(NodeError::NoHubs);
-        }
-        #[cfg(unix)]
-        if kind == ProcessKind::Tui {
-            hubs.push(Hub::Node(state_dir.clone()));
-        }
+        let hubs = match kind {
+            ProcessKind::Tui => tui_hubs(auto_local, &state_dir),
+            _ => {
+                let hubs = chosen(&store, &hubs, auto_local, &state_dir)?;
+                if hubs.is_empty() {
+                    return Err(NodeError::NoHubs);
+                }
+                hubs
+            }
+        };
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name(THREAD_NAME)
@@ -791,8 +799,6 @@ impl LinkedProcess {
             dialer,
             runtime: runtime.handle().clone(),
             tasks: Arc::new(Mutex::new(Vec::new())),
-            selected,
-            auto_local,
             state_dir,
         };
         control.start(hubs);
@@ -1042,6 +1048,24 @@ pub(super) fn chosen(
     #[cfg(not(unix))]
     let _ = (auto_local, state_dir);
     Ok(hubs)
+}
+
+/// The hubs a TUI links to: with `auto_local` the server of `state_dir` on
+/// this machine, and the `caudra node` of `state_dir`, which carries its
+/// sessions to the paired hubs. A TUI never dials a paired hub itself, so on
+/// Windows, where neither has a socket, it links to none.
+#[cfg(unix)]
+fn tui_hubs(auto_local: bool, state_dir: &StateDir) -> Vec<Hub> {
+    let local = auto_local.then(|| Hub::Local(local_socket(state_dir)));
+    local
+        .into_iter()
+        .chain([Hub::Node(state_dir.clone())])
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn tui_hubs(_: bool, _: &StateDir) -> Vec<Hub> {
+    Vec::new()
 }
 
 /// The socket of the server of `state_dir` on this machine.

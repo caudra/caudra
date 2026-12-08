@@ -53,7 +53,7 @@ use super::native::{Echo, NativeLink, Shown};
 use super::{
     Agent, HUB_LABEL, INITIALIZE, INSTANCE_FIELD, INSTANCES_FIELD, KIND_FIELD, NODE_FIELD,
     NoSessions, PROMPT, PROTOCOL_VERSION, Rig, Showing, Socket, StatusStream, WAIT, dialer_holding,
-    eventually, told_status,
+    eventually,
 };
 use crate::acp_socket::NativeJoin;
 use crate::link::channels::{
@@ -82,7 +82,7 @@ const TUI_KIND: &str = "tui";
 const HEADLESS_KIND: &str = "headless";
 const NEVER_ANNOUNCED: &str = "the node never announced what the test waited for";
 const NEVER_ONE_INSTANCE: &str = "the hub never listed the machine as the node alone";
-const NEVER_TUI_INSTANCE: &str = "the TUI never linked to the hub itself";
+const NEVER_LOST_THE_NODE: &str = "the TUI never saw its node stop";
 const NEVER_LEFT_TO_THE_NODE: &str = "the TUI kept its own link to the hub beside the node's";
 const NEVER_DELIVERED: &str = "the mail never reached its recipient";
 const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
@@ -433,21 +433,14 @@ fn a_paired_hub_sees_a_node_and_its_tui_as_one_process_until_the_tui_leaves() {
 }
 
 #[test]
-fn a_tui_links_its_paired_hub_itself_only_while_no_node_runs() {
+fn a_tui_reaches_its_paired_hub_only_through_the_node() {
     let rig = Rig::start();
     let (state, storage, id) = paired(&rig);
     let [node_root, tui_root] = [NODE_ROOT, TUI_ROOT].map(|name| folder(&state, name));
     let session = SessionId::generate();
-    let held_by = |kind: &'static str| {
-        move |status: &Value| {
-            of(session)(status)
-                && status[HELD_BY_FIELD][KIND_FIELD] == kind
-                && status.get(OFFLINE_FIELD).is_none()
-        }
-    };
     let tui = tui(&storage, &tui_root, holding(&tui_root, session));
+    let alone = tui.control().status().hubs;
     let mut stream = StatusStream::open(&rig);
-    let alone = stream.until(&rig, |_, status| held_by(TUI_KIND)(status));
 
     let (stop, _, ended) = run(
         LinkStore::open(storage.persistent_path()).unwrap(),
@@ -455,28 +448,28 @@ fn a_tui_links_its_paired_hub_itself_only_while_no_node_runs() {
     );
     let node_instance = only_node(&rig, &id);
     let behind = stream.until(&rig, |_, status| {
-        held_by(TUI_KIND)(status) && status[HELD_BY_FIELD][INSTANCE_FIELD] == node_instance
+        of(session)(status)
+            && status[HELD_BY_FIELD][KIND_FIELD] == TUI_KIND
+            && status[HELD_BY_FIELD][INSTANCE_FIELD] == node_instance
     });
     drop(stop);
     ended.recv_timeout(WAIT).unwrap().unwrap();
     let offline = stream.until(&rig, |_, status| {
         of(session)(status) && status[OFFLINE_FIELD] == Value::Bool(true)
     });
-    eventually(NEVER_TUI_INSTANCE, || {
-        instances(&rig, &id)
-            .iter()
-            .any(|instance| instance[PROCESS_KIND_FIELD] == TUI_KIND)
+    eventually(NEVER_LOST_THE_NODE, || {
+        tui.control()
+            .status()
+            .node
+            .is_some_and(|node| node.phase != LinkPhase::Connected)
     });
-    let again = told_status(&rig, held_by(TUI_KIND));
+    let after = instances(&rig, &id);
     tui.disconnect().unwrap();
 
-    assert_ne!(alone[HELD_BY_FIELD][INSTANCE_FIELD], node_instance);
-    assert_eq!(behind[HELD_BY_FIELD][INSTANCE_FIELD], node_instance);
+    assert!(alone.is_empty(), "{alone:?}");
     assert_eq!(offline[HELD_BY_FIELD][INSTANCE_FIELD], node_instance);
-    assert_eq!(
-        again[HELD_BY_FIELD][INSTANCE_FIELD],
-        alone[HELD_BY_FIELD][INSTANCE_FIELD]
-    );
+    assert_eq!(behind[HELD_BY_FIELD][INSTANCE_FIELD], node_instance);
+    assert!(after.is_empty(), "{after:?}");
 }
 
 /// A TUI of the node whose key is `node_key`, linked to it over memory as

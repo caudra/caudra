@@ -266,7 +266,7 @@ async fn a_frame_that_breaks_the_protocol_closes_the_mail_channel() {
     assert_eq!(ended(&mut channel).await, Some(CloseCode::ProtocolError));
 }
 
-/// A machine paired with a hub, whose TUI links there with messaging of
+/// A machine paired with a hub, whose node links there with messaging of
 /// its own.
 pub(super) struct Machine {
     id: String,
@@ -282,7 +282,7 @@ impl Machine {
         Self::linked_with(rig, false)
     }
 
-    /// A machine whose TUI links to the server of its own state too when
+    /// A machine whose node links to the server of its own state too when
     /// `auto_local` says so, though none runs there.
     fn linked_with(rig: &Rig, auto_local: bool) -> Self {
         let state = private_dir();
@@ -311,7 +311,7 @@ impl Machine {
             self.auto_local,
         );
         let store = LinkStore::open(self.state.path()).unwrap();
-        let process = LinkedProcess::tui(
+        let process = LinkedProcess::headless(
             store,
             NodeParts {
                 peer_host: Some(self.host.clone()),

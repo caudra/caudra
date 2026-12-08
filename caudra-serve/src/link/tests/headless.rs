@@ -47,9 +47,7 @@ use super::{
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 #[cfg(unix)]
-use crate::browser::{
-    NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, PORTS_PATH, RUN_BY_NODE, browser_reach,
-};
+use crate::browser::{NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, browser_reach};
 #[cfg(unix)]
 use crate::client::Client;
 #[cfg(unix)]
@@ -106,8 +104,6 @@ const HELD_BY_FIELD: &str = "held_by";
 const SESSION_FIELD: &str = "session";
 const KIND_FIELD: &str = "kind";
 const NEVER_LISTED_INSTANCES: &str = "the hub did not list both TUI instances";
-#[cfg(unix)]
-const NEVER_LISTED_TUI_AND_NODE: &str = "the hub did not list both the TUI and the node";
 const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed";
 #[cfg(unix)]
 const NEVER_LENT: &str = "the hub never listed the TUI's folder on the node";
@@ -154,7 +150,7 @@ fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
     let projects = projects_of(&storage);
     let inside = projects.add(&root.join(PROJECT_DIRECTORY)).unwrap();
     let outside = projects.add(&state.path().join(ELSEWHERE)).unwrap();
-    let process = LinkedProcess::tui(
+    let process = LinkedProcess::headless(
         store,
         parts(&storage, &root, LinkService::ALL.into(), false),
     )
@@ -245,7 +241,7 @@ fn a_request_runs_under_the_policy_it_was_admitted_with() {
     );
     let inside = projects.add(&root.join(PROJECT_DIRECTORY)).unwrap();
     let outside = projects.add(&state.path().join(ELSEWHERE)).unwrap();
-    let process = LinkedProcess::tui(
+    let process = LinkedProcess::headless(
         store,
         NodeParts {
             projects,
@@ -293,7 +289,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
     let store = LinkStore::open(storage.persistent_path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = store.identity().public().node_id().to_string();
-    let process = LinkedProcess::tui(
+    let process = LinkedProcess::headless(
         store,
         parts(&storage, &root, LinkService::ALL.into(), false),
     )
@@ -1162,8 +1158,7 @@ fn a_node_answers_agent_browser_calls_on_the_socket_its_record_names() {
 }
 
 /// A TUI's sessions reach the browsers of the node of their state directory
-/// while it holds its claim, and the TUI's own once it stops. Meanwhile the
-/// TUI refuses the hub its browser.
+/// while it holds its claim, and the TUI's own once it stops.
 #[cfg(unix)]
 #[test]
 fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
@@ -1172,7 +1167,6 @@ fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
     let storage = state_dir(&state);
     let store = LinkStore::open(state.path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = store.identity().public().node_id().to_string();
     let node_parts = || parts(&storage, state.path(), LinkService::ALL.into(), false);
     let tui = LinkedProcess::tui(LinkStore::open(state.path()).unwrap(), node_parts()).unwrap();
     let reach = tui.tui_browser_reach();
@@ -1189,28 +1183,6 @@ fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
     let unpublished = ask();
     let (stop, _, ended) = run_claimed(store, node_parts(), claim);
     let by_node = ask();
-    eventually(NEVER_LISTED_TUI_AND_NODE, || {
-        rig.node(&id).is_some_and(|node| {
-            node[INSTANCES_FIELD]
-                .as_array()
-                .is_some_and(|instances| instances.len() == 2)
-        })
-    });
-    let listed = rig.node(&id).unwrap();
-    let tui_instance = listed[INSTANCES_FIELD]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|instance| instance[PROCESS_KIND_FIELD] == TUI_KIND)
-        .unwrap()[INSTANCE_FIELD]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let refused = rig.send(
-        Method::GET,
-        &format!("{NODES_PREFIX}{id}{PORTS_PATH}?instance={tui_instance}"),
-        None,
-    );
     stop.0.cancel();
     ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
     let here = ask();
@@ -1218,9 +1190,6 @@ fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
 
     assert_eq!(unpublished, AgentReply::Error(NODE_UNREACHABLE.to_owned()));
     assert_eq!(by_node, AgentReply::Error(NOT_A_PROJECT.to_owned()));
-    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
-    let refusal: Value = serde_json::from_str(&refused.body).unwrap();
-    assert_eq!(refusal[ERROR_FIELD], RUN_BY_NODE);
     assert_eq!(here, AgentReply::Error(NOT_A_PROJECT.to_owned()));
 }
 
@@ -1336,25 +1305,14 @@ fn a_settings_reload_keeps_the_reach_of_a_linked_tui_until_it_stops() {
     assert_eq!(unlinked, AgentReply::Error(NOT_SERVING.to_owned()));
 }
 
-#[test_case(false; "paired_hub")]
-#[test_case(true; "local_hub")]
+/// TUIs on the hub's own machine link to it as instances of its node.
+#[test]
 #[cfg(unix)]
-fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: bool) {
-    let rig = if local {
-        Rig::around(TestServer::start_claimed())
-    } else {
-        Rig::start()
-    };
+fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions() {
+    let rig = Rig::around(TestServer::start_claimed());
     let state = private_dir();
-    let storage = if local {
-        rig.hub.state_dir.clone()
-    } else {
-        state_dir(&state)
-    };
+    let storage = rig.hub.state_dir.clone();
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    if !local {
-        pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    }
     let id = store.identity().public().node_id().to_string();
     let first_session = SessionId::generate();
     let second_session = SessionId::generate();
@@ -1365,7 +1323,7 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
             LinkStore::open(storage.persistent_path()).unwrap(),
             NodeParts {
                 acp: host,
-                ..parts(&storage, state.path(), LinkService::ALL.into(), local)
+                ..parts(&storage, state.path(), LinkService::ALL.into(), true)
             },
         )
         .unwrap()
@@ -1420,29 +1378,27 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
     });
     assert!(!first_host.stopped.load(Ordering::Relaxed), "{STOPPED_TUI}");
     second.disconnect().unwrap();
-    if local {
-        eventually(STILL_LISTED_INSTANCE, || rig.node(&id).is_none());
-    } else {
-        rig.until_online(&id, false);
-    }
+    eventually(STILL_LISTED_INSTANCE, || rig.node(&id).is_none());
     assert!(
         !second_host.stopped.load(Ordering::Relaxed),
         "{STOPPED_TUI}"
     );
 }
 
+/// Two TUIs on the hub's own machine each serve their own sessions, and
+/// what selects neither reaches the one linked longest.
 #[test_case(false, true; "different_directories")]
-#[test_case(true, true; "ambiguous_new_session")]
+#[test_case(true, true; "shared_new_session")]
 #[test_case(false, false; "creation_disabled")]
+#[cfg(unix)]
 fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
     shared_cwd: bool,
     allow_first: bool,
 ) {
-    let rig = Rig::start();
+    let rig = Rig::around(TestServer::start_claimed());
     let state = private_dir();
-    let storage = state_dir(&state);
+    let storage = rig.hub.state_dir.clone();
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = store.identity().public().node_id().to_string();
     let first_root = state.path().join(ROOT_DIRECTORY);
     let second_root = if shared_cwd {
@@ -1455,7 +1411,7 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
     let first_session = SessionId::generate();
     let second_session = SessionId::generate();
     let start = |root: &Path, session, allow_new_sessions, max_permission_mode, services| {
-        let mut parts = parts(&storage, root, services, false);
+        let mut parts = parts(&storage, root, services, true);
         let host = Arc::new(Agent {
             open: vec![OpenSession {
                 id: session,
@@ -1477,6 +1433,16 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
             host,
         )
     };
+    let listed = |count: usize| {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD].as_array().is_some_and(|instances| {
+                instances.len() == count
+                    && instances
+                        .iter()
+                        .all(|instance| !instance[POLICY_FIELD].is_null())
+            })
+        })
+    };
     let (first, first_host) = start(
         &first_root,
         first_session,
@@ -1484,6 +1450,7 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
         PermissionMode::Ask,
         [LinkService::Workbench].into(),
     );
+    eventually(NO_POLICY, || listed(1));
     let (second, second_host) = start(
         &second_root,
         second_session,
@@ -1491,16 +1458,7 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
         PermissionMode::Auto,
         [LinkService::Terminal].into(),
     );
-    eventually(NO_POLICY, || {
-        rig.node(&id).is_some_and(|node| {
-            node[INSTANCES_FIELD].as_array().is_some_and(|instances| {
-                instances.len() == 2
-                    && instances
-                        .iter()
-                        .all(|instance| !instance[POLICY_FIELD].is_null())
-            })
-        })
-    });
+    eventually(NO_POLICY, || listed(2));
     let first_status = told_status(&rig, |status| {
         status[SESSION_FIELD] == first_session.to_string()
     });
@@ -1590,18 +1548,12 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
         rig.close_code(&mut elsewhere),
         Some(CloseCode::PolicyDenied.websocket_code())
     );
-    refused(&[], StatusCode::CONFLICT, RoutingRefusal::AmbiguousInstance);
+    identifies(&[], first_session);
     let creation = [
         (NEW_SESSION_FIELD, "true"),
         (CWD_FIELD, first_root.to_str().unwrap()),
     ];
-    if shared_cwd {
-        refused(
-            &creation,
-            StatusCode::CONFLICT,
-            RoutingRefusal::AmbiguousInstance,
-        );
-    } else if allow_first {
+    if shared_cwd || allow_first {
         identifies(&creation, first_session);
     } else {
         let body = refused(
@@ -1660,20 +1612,17 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
 }
 
 #[test]
+#[cfg(unix)]
 fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() {
-    let rig = Rig::start();
+    let rig = Rig::around(TestServer::start_claimed());
     let state = private_dir();
     let root = tree(state.path());
-    let storage = state_dir(&state);
+    let storage = rig.hub.state_dir.clone();
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = store.identity().public().node_id().to_string();
-    let first = LinkedProcess::tui(
-        store,
-        parts(&storage, &root, LinkService::ALL.into(), false),
-    )
-    .unwrap();
-    rig.until_online(&id, true);
+    let first =
+        LinkedProcess::tui(store, parts(&storage, &root, LinkService::ALL.into(), true)).unwrap();
+    eventually(NEVER_LISTED_INSTANCES, || rig.node(&id).is_some());
     let first_instance = rig.node(&id).unwrap()[INSTANCES_FIELD][0][INSTANCE_FIELD]
         .as_str()
         .unwrap()
@@ -1684,7 +1633,7 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
             &storage,
             &state.path().join(ELSEWHERE),
             LinkService::ALL.into(),
-            false,
+            true,
         ),
     )
     .unwrap();
@@ -1775,7 +1724,7 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
 }
 
 #[test]
-fn pairing_after_start_keeps_a_disabled_tui_off_until_enabled() {
+fn pairing_from_a_tui_leaves_the_hub_to_the_node() {
     let rig = Rig::start();
     let state = private_dir();
     let storage = state_dir(&state);
@@ -1784,70 +1733,13 @@ fn pairing_after_start_keeps_a_disabled_tui_off_until_enabled() {
     let process =
         LinkedProcess::tui(store, parts(&storage, state.path(), BTreeSet::new(), false)).unwrap();
     let control = process.control();
-    control.set_enabled(false).unwrap();
-    control.pair(&rig.invite()).unwrap();
-    assert_eq!(control.status().hubs.len(), 1);
-    assert_eq!(control.status().hubs[0].phase, LinkPhase::Disabled);
-    assert!(
-        rig.node(&id).unwrap()[INSTANCES_FIELD]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    control.set_enabled(true).unwrap();
-    rig.until_online(&id, true);
-    assert_eq!(control.status().hubs[0].phase, LinkPhase::Connected);
+
+    let label = control.pair(&rig.invite()).unwrap();
+
+    assert!(control.list().unwrap().contains(&label));
+    assert!(control.status().hubs.is_empty());
+    assert_eq!(rig.node(&id).unwrap()[INSTANCES_FIELD], json!([]));
     process.disconnect().unwrap();
-}
-
-#[test_case(1; "one_tui")]
-#[test_case(2; "two_tuis")]
-fn revoking_a_hub_disconnects_tuis_without_stopping_their_hosts(count: usize) {
-    let rig = Rig::start();
-    let state = private_dir();
-    let storage = state_dir(&state);
-    let store = LinkStore::open(state.path()).unwrap();
-    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = store.identity().public().node_id().to_string();
-    let hosts: Vec<_> = (0..count)
-        .map(|_| Agent::holding(SessionId::generate()))
-        .collect();
-    let processes: Vec<_> = hosts
-        .iter()
-        .map(|host| {
-            LinkedProcess::tui(
-                LinkStore::open(state.path()).unwrap(),
-                NodeParts {
-                    acp: Arc::clone(host) as _,
-                    ..parts(&storage, state.path(), LinkService::ALL.into(), false)
-                },
-            )
-            .unwrap()
-        })
-        .collect();
-    eventually(NEVER_LISTED_INSTANCES, || {
-        rig.node(&id).is_some_and(|node| {
-            node[INSTANCES_FIELD]
-                .as_array()
-                .is_some_and(|instances| instances.len() == count)
-        })
-    });
-
-    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
-
-    rig.until_online(&id, false);
-    eventually(REVOKED_STATUS, || {
-        hub_status(&store, None).unwrap().contains(REVOKED_STATUS)
-    });
-    for process in processes {
-        process.disconnect().unwrap();
-    }
-    assert!(
-        hosts
-            .iter()
-            .all(|host| !host.stopped.load(Ordering::Relaxed)),
-        "{STOPPED_TUI}"
-    );
 }
 
 #[test_case(false; "tui_may_have_no_hubs")]

@@ -139,10 +139,8 @@ fn a_process_and_a_tui_message_each_other_through_their_local_server() {
 }
 
 #[test]
-fn a_tui_sends_through_its_paired_hub_until_a_server_of_its_own_state_runs() {
+fn a_tui_without_a_node_mails_no_paired_hub_until_a_server_of_its_own_state_runs() {
     let rig = routing_mail(None);
-    let elsewhere = Machine::linked(&rig);
-    let in_elsewhere = elsewhere.register(None);
     let (state, workspace, root) = (private_dir(), private_dir(), private_dir());
     let store = LinkStore::open(state.path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
@@ -160,7 +158,7 @@ fn a_tui_sends_through_its_paired_hub_until_a_server_of_its_own_state_runs() {
         },
     )
     .unwrap();
-    listed(&tui.session, in_elsewhere.session_id());
+    let before = block_on(tui.session.list()).map(drop);
     let server = Messenger::new(workspace.path());
 
     let _own = Rig::around(TestServer::start_claimed_in(
@@ -168,6 +166,7 @@ fn a_tui_sends_through_its_paired_hub_until_a_server_of_its_own_state_runs() {
         messaging(Some(server.host.clone())),
     ));
 
+    assert_eq!(before, Err(NO_HUB.to_owned()));
     assert_eq!(
         tui.exchange(&server.session),
         [STATUS_QUEUED, STATUS_QUEUED]

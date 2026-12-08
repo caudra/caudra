@@ -181,6 +181,7 @@ const LOCAL_LABEL: &str = "This machine";
 /// What a server that cannot link says, before the error and the remedy.
 const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
 const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
+const REMOTE_TUI_REFUSED: &str = "refused a TUI's link from another machine: a TUI reaches a paired hub only through the caudra node of its machine";
 
 /// How the hub reaches a node: one that paired from another machine, or a
 /// process of this machine that shares the server's state, and so its key.
@@ -728,6 +729,11 @@ impl LinkHub {
                 };
                 if carries == Carries::Control && kind != NodeKind::Local {
                     tracing::warn!(node = %id, "refused a local-control link from another state");
+                    link.close(CloseCode::PolicyDenied);
+                } else if kind == NodeKind::Remote
+                    && negotiated.peer.process_kind == ProcessKind::Tui
+                {
+                    tracing::warn!(node = %id, pid = negotiated.peer.pid, "{REMOTE_TUI_REFUSED}");
                     link.close(CloseCode::PolicyDenied);
                 } else if self
                     .attach(&id, kind, epoch, &negotiated.peer, &link, carries)
@@ -1398,10 +1404,13 @@ impl LinkHub {
 
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
-    /// has no name yet. Its initial policy is registered with the process,
-    /// and `carries` says what its link carries. False when the node was revoked
-    /// meanwhile: a revoke that lands after [`Self::admit`] is seen under
-    /// `linked`, the lock it closes links in.
+    /// has no name yet. A paired node serves through one process, its
+    /// `caudra node`, so a process whose link carries channels takes the
+    /// place of the one before it there too. Its initial policy is
+    /// registered with the process, and `carries` says what its link
+    /// carries. False when the node was revoked meanwhile: a revoke that
+    /// lands after [`Self::admit`] is seen under `linked`, the lock it
+    /// closes links in.
     async fn attach(
         &self,
         id: &str,
@@ -1454,16 +1463,15 @@ impl LinkHub {
         });
         node.scopes = scopes;
         node.management = management;
-        if let Some(index) = node
-            .instances
-            .iter()
-            .position(|attached| attached.instance == hello.instance)
-        {
-            node.instances
-                .remove(index)
-                .link
-                .close(CloseCode::Superseded);
-        }
+        let single = kind == NodeKind::Remote && carries == Carries::Channels;
+        node.instances.retain(|attached| {
+            let superseded = attached.instance == hello.instance
+                || (single && attached.carries == Carries::Channels);
+            if superseded {
+                attached.link.close(CloseCode::Superseded);
+            }
+            !superseded
+        });
         node.instances.push(Attached {
             inventoried: false,
             instance: hello.instance.clone(),

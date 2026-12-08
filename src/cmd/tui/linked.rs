@@ -7,7 +7,7 @@ use caudra_acp::{AcpHost, AcpParams, TabParams};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::worktree::Backend;
-use caudra_config::{Config, Feature, FeatureDisabled};
+use caudra_config::{Config, Feature};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
     AcpConnector, AttachError, CloseCode, HostSessions, Instance, LimitDefaults, LinkError,
@@ -19,7 +19,7 @@ use caudra_storage::{StateDir, paths};
 use caudra_ui::{
     Access, AttachLister, ClientsSeen, HubPhase, LIVE_VIEW_OFFLINE, LIVE_VIEW_PRIVATE,
     LIVE_VIEW_READ_ONLY_UNSUPPORTED, LinkCondition, LinkControl, LinkStatus, LinkedHub, LinkedTabs,
-    ModelsListed, ServerMover, SessionAddress, TabAttacher, TabHandoff,
+    ModelsListed, NodeLink, ServerMover, SessionAddress, TabAttacher, TabHandoff,
 };
 use color_eyre::Result;
 use futures_lite::io::split;
@@ -31,6 +31,7 @@ use crate::cmd::serve::{SharedHost, told_to};
 const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
 const CONTROLLER_LABEL: &str = "TUI";
+const NODE_LINKS_AFTER_RESTART: &str = "caudra node links to it the next time it starts.";
 const PAIR_WAIT: Duration = Duration::from_secs(5);
 /// A hub may start sessions in a TUI only when the link limits allow it.
 const TUI_ALLOWS_NEW_SESSIONS: bool = false;
@@ -166,7 +167,6 @@ pub(super) fn start(
     config: &Config,
     model: &Model,
     storage: &StateDir,
-    hubs: &[String],
     state: &LinkState,
     peer_host: Option<&PeerHost>,
     warnings: &mut Vec<String>,
@@ -190,9 +190,6 @@ pub(super) fn start(
         mover: None,
     };
     if !config.agent.features.enabled(Feature::Serve) {
-        if !hubs.is_empty() {
-            warnings.push(FeatureDisabled(Feature::Serve).to_string());
-        }
         return unlinked(host);
     }
     let (store, policy, defaults) = match open(storage, state) {
@@ -206,7 +203,7 @@ pub(super) fn start(
     let tabs = handoff.attach(host.publisher());
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
     let linking = (store, policy, defaults);
-    let process = match connect(config, storage, hubs, &host, linking, status, peer_host) {
+    let process = match connect(config, storage, &host, linking, status, peer_host) {
         Ok(process) => process,
         Err(error) => {
             warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
@@ -289,7 +286,6 @@ fn open(
 fn connect(
     config: &Config,
     storage: &StateDir,
-    hubs: &[String],
     host: &Arc<SharedHost>,
     (store, policy, defaults): (LinkStore, LiveNodePolicy, LimitDefaults),
     status: StatusFeed,
@@ -311,11 +307,7 @@ fn connect(
             projects,
             status,
             policy,
-            hubs: if hubs.is_empty() {
-                config.link.hubs.clone()
-            } else {
-                hubs.to_vec()
-            },
+            hubs: Vec::new(),
             auto_local: config.link.auto_local,
             label: None,
             peer_host: peer_host.cloned(),
@@ -349,11 +341,22 @@ impl LinkControl for Controls {
         } else if status
             .hubs
             .iter()
+            .chain(&status.node)
             .any(|hub| hub.phase == LinkPhase::Connected)
         {
             LinkCondition::Connected
         } else {
             LinkCondition::Offline
+        };
+        let node = match status.node {
+            None => NodeLink::Unsupported,
+            Some(node) => match node.phase {
+                LinkPhase::Connected => NodeLink::Connected {
+                    clients: node.clients,
+                },
+                LinkPhase::Disabled => NodeLink::Off,
+                _ => NodeLink::Missing,
+            },
         };
         let hubs = status
             .hubs
@@ -375,6 +378,7 @@ impl LinkControl for Controls {
             .collect();
         self.clients_seen.note(LinkStatus {
             condition,
+            node,
             hubs,
             roots: policy.roots.paths().into_owned(),
             services: policy
@@ -411,16 +415,16 @@ impl LinkControl for Controls {
     fn pair(&self, invitation: &str) -> Result<String, String> {
         self.control
             .pair(invitation)
-            .map(|label| {
-                format!("Paired with {label}. This TUI keeps its selected hubs and policy.")
-            })
+            .map(|label| format!("Paired with {label}. {NODE_LINKS_AFTER_RESTART}"))
             .map_err(|error| error.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use caudra_config::{Feature, FeatureDisabled, FeatureFlags, RawConfig};
+    #[cfg(unix)]
+    use caudra_config::Feature;
+    use caudra_config::{FeatureFlags, RawConfig};
     use caudra_serve::HostSessions;
     #[cfg(unix)]
     use caudra_serve::{LinkStore, NodeError};
@@ -437,7 +441,6 @@ mod tests {
     use super::{LinkState, start};
     use crate::cmd::tui::login_placeholder_model;
 
-    const HUB: &str = "home";
     const UNLINKED: &str = "serve is off, so the TUI links to no hub";
     const HOST_ANSWERS: &str = "the embedded host runs, with nothing open";
     #[cfg(unix)]
@@ -466,7 +469,6 @@ mod tests {
             &config,
             &login_placeholder_model().unwrap(),
             &storage,
-            &[],
             &super::LinkState::default(),
             None,
             &mut warnings,
@@ -500,7 +502,6 @@ mod tests {
             &config,
             &login_placeholder_model().unwrap(),
             &storage,
-            &[HUB.to_owned()],
             &LinkState::default(),
             None,
             &mut warnings,
@@ -508,7 +509,7 @@ mod tests {
 
         assert!(embedded.process.is_none(), "{UNLINKED}");
         assert!(embedded.tabs.is_none(), "{UNLINKED}");
-        assert_eq!(warnings, [FeatureDisabled(Feature::Serve).to_string()]);
+        assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             embedded.host.open_sessions().map(|open| open.len()),
             Some(0),

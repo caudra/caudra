@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
 use super::linked::LinkedNode;
-use super::routing::RoutingRefusal;
 use super::{LinkHub, NodeRecord, blocking, now_ms};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 use crate::acp_socket::SOCKET_LIMITS;
@@ -45,8 +44,6 @@ pub(crate) const NODE_STOPPED: &str =
     "No process of the agent's node is linked; its mail waits until one is";
 pub(crate) const NODE_REVOKED: &str = "The agent's node was revoked; its mail stays queued";
 pub(crate) const NODE_UNPAIRED: &str = "The agent's node is not paired with this hub";
-pub(crate) const AMBIGUOUS_HOST: &str =
-    "More than one process of the agent's node could open it; stop all but one";
 pub(crate) const NO_AGENT_HOST: &str = "This server's host opens no agent";
 pub(crate) const HOST_SILENT: &str = "The agent's host ended without opening its conversation";
 pub(crate) const HOST_REFUSED: &str = "The agent's host refused to open it";
@@ -110,10 +107,7 @@ impl LinkHub {
                 linked
                     .agent_host(cwd, new)
                     .map(|attached| attached.link.clone())
-                    .map_err(|refusal| match refusal {
-                        RoutingRefusal::AmbiguousInstance => deferred(AMBIGUOUS_HOST),
-                        refusal => deferred(refusal.to_string()),
-                    })
+                    .map_err(|refusal| deferred(refusal.to_string()))
             });
         match placed {
             Some(Ok(link)) => return Ok(Arc::new(LinkedNode::new(link, Arc::clone(&self.auth)))),

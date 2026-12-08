@@ -56,7 +56,7 @@ use crate::inbox::{
     WORK_REVIEW_PATH, WorkReviewReply, WorkReviewRequest,
 };
 use crate::link::routing::CONTROL_PAUSED;
-use crate::link::wake::{AMBIGUOUS_HOST, NODE_REVOKED, NODE_STOPPED};
+use crate::link::wake::{NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
 use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
@@ -539,13 +539,11 @@ fn a_paused_hub_wakes_no_agent_until_it_resumes() {
 enum Unavailable {
     Stopped,
     Revoked,
-    Ambiguous,
     WakeNotGranted,
 }
 
 #[test_case(Unavailable::Stopped, NODE_STOPPED; "stopped_node")]
 #[test_case(Unavailable::Revoked, NODE_REVOKED; "revoked_node")]
-#[test_case(Unavailable::Ambiguous, AMBIGUOUS_HOST; "ambiguous_node")]
 #[test_case(Unavailable::WakeNotGranted, &Refusal::NotGranted { scope: Scope::MailWake }.to_string(); "node_without_the_wake_scope")]
 fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
     unavailable: Unavailable,
@@ -555,24 +553,11 @@ fn mail_for_an_agent_whose_node_cannot_open_it_stays_queued(
     let machine = AgentMachine::paired(&rig);
     let host = AgentHost::new(machine.peers.clone());
     let agent = machine.agent(&rig, Some(ALIAS));
-    let elsewhere = private_dir();
     let _nodes: Vec<StopOnDrop> = match unavailable {
         Unavailable::Stopped => Vec::new(),
         Unavailable::Revoked => {
             assert_eq!(rig.revoke(&machine.id), StatusCode::NO_CONTENT);
             Vec::new()
-        }
-        Unavailable::Ambiguous => {
-            let beside = machine.started_claiming(&host, &state_dir(&elsewhere)).0;
-            let nodes = vec![machine.start(&host), beside];
-            eventually(NEVER_WOKEN, || {
-                rig.node(&machine.id).is_some_and(|node| {
-                    node[INSTANCES_FIELD]
-                        .as_array()
-                        .is_some_and(|all| all.len() == 2)
-                })
-            });
-            nodes
         }
         Unavailable::WakeNotGranted => {
             let node = machine.start(&host);

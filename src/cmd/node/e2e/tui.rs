@@ -16,9 +16,7 @@ use caudra_config::config_file::{CONFIG_VERSION, project_init_lua_path};
 use caudra_config::link_limits::{LimitsStore, LinkLimits};
 use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_lua::{MANIFEST_FORMAT, ProjectInit};
-use caudra_serve::{
-    Claim, Instance, LinkStore, NOT_ON_HUB, READY_LINE, hub_lines, hub_status, pair_hub,
-};
+use caudra_serve::{Claim, Instance, LinkStore, NOT_ON_HUB, READY_LINE, hub_lines, pair_hub};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::{StateDir, init_lua_trust};
 use clap::Parser;
@@ -62,13 +60,11 @@ const ALT_SCREEN: &str = "\x1b[?1049h";
 const DEVICE_ATTRIBUTES_REQUEST: &[u8] = b"\x1b[c";
 const DEVICE_ATTRIBUTES_REPLY: &[u8] = b"\x1b[?62;22c";
 const OFF_REASON: &str = "linking turned off in the TUI";
-const REVOKED_REASON: &str = "this hub revoked the machine";
 const EVENT_FIELD: &str = "event: ";
 const DATA_FIELD: &str = "data: ";
 const SNAPSHOT_EVENT: &str = "snapshot";
 const STATUS_EVENT: &str = "status";
 const OFF_CODE: u16 = 1008;
-const REVOKED_CODE: u16 = 4003;
 const TIMEOUT: &str = "the native TUI link acceptance test exceeded its deadline";
 const NO_PTY: &str = "SKIP native TUI link acceptance: PTYs are unavailable";
 const BROWSER_WRAPPER: &str = "#!/bin/sh\nexport CAUDRA_TUI_LINK_TEST_ROLE=browser\nexec \"$CAUDRA_TUI_LINK_TEST_EXE\" --exact \"$CAUDRA_TUI_LINK_TEST_NAME\" --nocapture\n";
@@ -87,6 +83,7 @@ const MOVED: &str = "This session moved into worktree";
 const WORKTREE_KEEPS_THE_TUI: &str = "a worktree change never ends the TUI";
 const TUI_ROLE: &str = "tui";
 const SERVE_ROLE: &str = "serve";
+const NODE_ROLE: &str = "node";
 const ATTACHER_ROLE: &str = "attacher";
 const EMBEDDED_ROLE: &str = "embedded";
 const REMOTE_ROLE: &str = "remote";
@@ -446,6 +443,20 @@ fn fake_browser() {
     }
 }
 
+/// The id of the node the hub lists process `pid` under.
+fn node_of(hub: &Hub, pid: u32) -> Option<String> {
+    hub.json(Method::GET, super::NODES_PATH, None)
+        .as_array()?
+        .iter()
+        .find(|node| {
+            node["instances"]
+                .as_array()
+                .is_some_and(|instances| instances.iter().any(|instance| instance["pid"] == pid))
+        })?["id"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 fn instance(hub: &Hub, node: &str, pid: u32) -> Option<Value> {
     let nodes = hub.json(Method::GET, super::NODES_PATH, None);
     nodes
@@ -566,6 +577,11 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
             cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
             return;
         }
+        Ok(SERVE_ROLE) => {
+            let cli = Cli::try_parse_from(["caudra", "serve", "--port", "0"]).unwrap();
+            cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
+            return;
+        }
         Ok("browser") => return fake_browser(),
         _ => {}
     }
@@ -576,7 +592,9 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         pixel_width: 0,
         pixel_height: 0,
     };
-    let (Ok(first_pty), Ok(second_pty)) = (pty.openpty(size), pty.openpty(size)) else {
+    let (Ok(serve_pty), Ok(first_pty), Ok(second_pty)) =
+        (pty.openpty(size), pty.openpty(size), pty.openpty(size))
+    else {
         eprintln!("{NO_PTY}");
         return;
     };
@@ -597,31 +615,32 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         configure(home.path(), "first", &browser, &provider, true, None);
     let (second_config, second_cwd) =
         configure(home.path(), "second", &browser, &provider, true, None);
-    let hub_root = private_dir();
-    let hub_state = StateDir::from_path(hub_root.path().to_owned());
-    super::keep_server_log();
-    let mut hub = Hub::start(&hub_state, super::ANY_PORT);
-    hub.http = super::loopback_http(Some(IO_BUDGET));
-    let state = home.path().join("state").join(NAMESPACE);
-    mkdir(&state);
-    let store = LinkStore::open(&state).unwrap();
-    let invitation = hub.json(Method::POST, super::INVITATIONS_PATH, None);
-    pair_hub(
-        &store,
-        invitation["urls"][0].as_str().unwrap(),
-        Some(super::HUB_LABEL),
-        true,
-    )
-    .unwrap();
-    let node = hub.json(Method::GET, super::NODES_PATH, None)[0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let (serve_config, serve_cwd) =
+        configure(home.path(), SERVE_ROLE, &browser, &provider, true, None);
+    link_locally(&first_config);
+    link_locally(&second_config);
     let (wake, changed) = flume::bounded(1);
     let check = Check {
         until: Instant::now() + TEST_BUDGET,
         wake: changed,
     };
+    let serve = Tui::spawn_as(
+        SERVE_ROLE,
+        serve_pty,
+        home.path(),
+        &serve_config,
+        &serve_cwd,
+        wake.clone(),
+    );
+    check.wait("the server ready", || {
+        serve.output().contains(READY_LINE).then_some(())
+    });
+    let state = StateDir::from_path(home.path().join("state").join(NAMESPACE));
+    let Claim::Running(running) = Instance::claim(&state, super::CLAIM_BUDGET).unwrap() else {
+        panic!("{NOT_SERVING}");
+    };
+    let mut hub = Hub::signed_in(&running.login_url, None);
+    hub.http = super::loopback_http(Some(IO_BUDGET));
     let mut first = Tui::spawn(
         first_pty,
         home.path(),
@@ -629,12 +648,15 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         &first_cwd,
         wake.clone(),
     );
-    let mut second = Tui::spawn(second_pty, home.path(), &second_config, &second_cwd, wake);
+    let second = Tui::spawn(second_pty, home.path(), &second_config, &second_cwd, wake);
+    let node = check.wait("the TUIs' node", || node_of(&hub, first.pid()));
     let first_instance = check.wait("first instance", || instance(&hub, &node, first.pid()));
     let second_instance = check.wait("second instance", || instance(&hub, &node, second.pid()));
     let nodes = hub.json(Method::GET, super::NODES_PATH, None);
-    assert_eq!(nodes.as_array().unwrap().len(), 1);
-    assert_eq!(nodes[0]["instances"].as_array().unwrap().len(), 2);
+    let [shared] = nodes.as_array().unwrap().as_slice() else {
+        panic!("{nodes}");
+    };
+    assert_eq!(shared["instances"].as_array().unwrap().len(), 2);
     for (process, record, cwd) in [
         (&first, &first_instance, &first_cwd),
         (&second, &second_instance, &second_cwd),
@@ -806,7 +828,6 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     first.command("/link off");
     closed(&runtime, &mut first_rpc.socket, OFF_CODE, OFF_REASON);
     closed(&runtime, &mut terminal, OFF_CODE, OFF_REASON);
-    closed(&runtime, &mut browser, OFF_CODE, OFF_REASON);
     check.wait("only first instance removed", || {
         instance(&hub, &node, first.pid()).is_none().then_some(())
     });
@@ -832,45 +853,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     check.wait("private tab remains absent", || {
         (restored.sessions(&runtime) == initial).then_some(())
     });
-    assert_eq!(
-        hub.send(Method::DELETE, &format!("/api/nodes/{node}"), None)
-            .0,
-        StatusCode::NO_CONTENT
-    );
-    closed(&runtime, &mut restored.socket, REVOKED_CODE, REVOKED_REASON);
-    closed(
-        &runtime,
-        &mut second_rpc.socket,
-        REVOKED_CODE,
-        REVOKED_REASON,
-    );
-    check.wait("both TUIs revoked", || {
-        let nodes = hub.json(Method::GET, super::NODES_PATH, None);
-        (nodes[0]["online"] == false && nodes[0]["revoked_at"].is_number()).then_some(())
-    });
-    check.wait("revocation recorded by the native dialers", || {
-        hub_status(&store, Some(super::HUB_LABEL))
-            .unwrap()
-            .contains("revoked")
-            .then_some(())
-    });
-    first.command("/link status");
-    second.command("/link status");
-    check.wait("revocation stops both dialers", || {
-        let mut revoked = true;
-        for process in [&mut first, &mut second] {
-            let screen = process.output();
-            if !screen.contains("revoked") {
-                revoked = false;
-                if screen.contains("connecting") {
-                    process.input("/link status");
-                }
-            }
-        }
-        revoked.then_some(())
-    });
-    assert!(instance(&hub, &node, first.pid()).is_none());
-    assert!(instance(&hub, &node, second.pid()).is_none());
+    assert_eq!(second_rpc.sessions(&runtime), other);
 }
 
 /// A project `init.lua` that logs each turn's start and end with the session it is about, in
@@ -1152,14 +1135,15 @@ fn attached_twice(tui: &mut Tui, check: &Check, address: &str, prompt: &str) {
 
 /// A TUI attaches a session on each kind of host, detaches, and attaches again to the same
 /// transcript. The server relays sessions that run on another TUI's embedded host on its own
-/// machine and on a paired node. The paired node's own TUI attaches to nothing through the
-/// server. Once the TUI on the server's machine moves its session to the server, it opens there
+/// machine and on a TUI of a paired machine, which reaches it through its `caudra node`. That
+/// TUI attaches to nothing through the server. Once the TUI on the server's machine moves its session to the server, it opens there
 /// in a remote tab of that TUI, and the server joins it on its own host for both TUIs.
 #[test]
 fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
     if let Ok(role) = env::var(ROLE) {
         let mut args = match role.as_str() {
             SERVE_ROLE => vec!["caudra", "serve", "--port", "0"],
+            NODE_ROLE => vec!["caudra", "node"],
             _ => vec!["caudra", "--model", MODEL, "--no-plugins", "--no-commands"],
         };
         match role.as_str() {
@@ -1178,7 +1162,7 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         pixel_width: 0,
         pixel_height: 0,
     };
-    let Ok(mut ptys) = (0..4)
+    let Ok(mut ptys) = (0..5)
         .map(|_| pty.openpty(size))
         .collect::<Result<Vec<_>, _>>()
     else {
@@ -1252,6 +1236,14 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         &embedded_cwd,
         wake.clone(),
     );
+    let node = Tui::spawn_as(
+        NODE_ROLE,
+        ptys.pop().unwrap(),
+        remote.path(),
+        &remote_config,
+        &remote_cwd,
+        wake.clone(),
+    );
     let mut paired = Tui::spawn_as(
         REMOTE_ROLE,
         ptys.pop().unwrap(),
@@ -1261,12 +1253,12 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         wake.clone(),
     );
     let remote_node = hub.until_linked();
-    for host in [&embedded, &paired] {
+    for (host, shown_by) in [(&embedded, embedded.pid()), (&paired, node.pid())] {
         check.wait("the host's reply", || {
             host.output().contains(REPLY).then_some(())
         });
         check.wait("the host's session shown to the hub", || {
-            announced(&hub, host.pid()).then_some(())
+            announced(&hub, shown_by).then_some(())
         });
     }
     let embedded_session = check.wait("the embedded host's session stored", || {
@@ -1439,19 +1431,7 @@ impl OneHost {
     /// The address of the embedded TUI's session, under the node the hub lists it by.
     fn address(&self) -> String {
         let node = self.check.wait("the embedded TUI's node", || {
-            self.hub
-                .json(Method::GET, super::NODES_PATH, None)
-                .as_array()?
-                .iter()
-                .find(|node| {
-                    node["instances"].as_array().is_some_and(|instances| {
-                        instances
-                            .iter()
-                            .any(|instance| instance["pid"] == self.embedded.pid())
-                    })
-                })?["id"]
-                .as_str()
-                .map(str::to_owned)
+            node_of(&self.hub, self.embedded.pid())
         });
         let state = StateDir::from_path(self.local.path().join("state").join(NAMESPACE));
         let session = self.check.wait("the embedded TUI's session stored", || {

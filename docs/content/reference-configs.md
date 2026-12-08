@@ -1523,8 +1523,10 @@ version = 12
 # which `caudra link limits` shows. Only the global caudra.toml may hold this
 # table, and a change applies when the process starts.
 
-# The hubs paired with `caudra link` that this process links to, each by the id
-# or label `caudra link list` shows. Empty links to every hub not revoked.
+# The hubs paired with `caudra link` that `caudra node` links to, each by the
+# id or label `caudra link list` shows. Empty links to every hub not revoked. A
+# process that only sends mail, such as `caudra --print`, chooses among the
+# same hubs, and a TUI reaches them through its node.
 # Type: string[].
 # hubs = []
 

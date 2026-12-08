@@ -1615,6 +1615,11 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             None
         }
     };
+    #[cfg(not(unix))]
+    let _mail_link = peer_host
+        .as_deref()
+        .filter(|host| host.messaging() && stack.config.agent.features.enabled(Feature::Serve))
+        .and_then(|host| MailLink::start(&storage, &stack.config.link, host));
     if messaging_flags {
         let host = peer_host
             .as_deref()
@@ -1734,7 +1739,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             &stack.config,
             &model,
             &storage,
-            &cli.link,
             &link_state,
             peer_host.as_deref(),
             &mut warnings,

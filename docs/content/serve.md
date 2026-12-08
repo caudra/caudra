@@ -1544,17 +1544,19 @@ The browser runs the change, and the server keeps no record of it. The browser t
 
 ### Link a TUI
 
-With the serve experiment enabled, each TUI links at startup to the local server when `[link] auto_local` is on and to its paired, non-revoked hubs. `[link] hubs` narrows the paired hubs by ID or label. An empty list selects all of them. `caudra --link <hub>` overrides that selection for this TUI, and can be repeated. It leaves `auto_local` unchanged. The TUI uses the same retry and revocation rules as `caudra node`. A storage refusal leaves the TUI usable without linking and shows one warning with the same reason and remedy as `caudra node`.
+With the serve experiment enabled, a TUI on Linux or macOS links at startup to the [`caudra node`](#run-a-node) of its state directory, and to the server of that state directory on this machine when `[link] auto_local` is on. A TUI never dials a paired hub itself. The node shows its paired hubs the TUI's sessions beside its own, sends each request for one to the TUI, and reaches the TUI's folders while the TUI runs. While no node runs, the TUI reaches no paired hub. It checks for a node every 2 seconds without printing anything, and links once one starts. `[link] hubs` chooses the hubs of `caudra node`. A TUI on Windows links to no hub, and sends [agent messaging](/docs/messaging/) mail to its hub directly. A storage refusal leaves the TUI usable without linking and shows one warning with the same reason and remedy as `caudra node`.
+
+A hub refuses a link from a TUI on another machine, such as a TUI of an earlier Caudra that dials it directly, and logs why. On the hub's own machine, TUIs keep linking to its server, as [Attach a TUI to a session](#attach-a-tui-to-a-session) and [Move a session to the server](#take-over-a-session) need.
 
 The hub reaches only the tabs this TUI has open and shares. A fork opens a native tab. New-session creation is off by default for TUIs. To allow it, turn on `allow_new_sessions` in the [link limits](#link-limits). The permission cap, roots, and services still apply, and the hub's `--yolo` never raises them.
 
 | Command | Effect |
 |---|---|
-| `/link` or `/link status` | Open a modal with this TUI's hubs, connection states, client counts, and policy |
+| `/link` or `/link status` | Open a modal with this TUI's link to its `caudra node` and its local server, their states and client counts, and its policy. When no node runs for the state directory, the modal says to start `caudra node` |
 | `/links` or `/link list` | List the paired hubs in this state directory |
-| `/link <invitation>` | Pair with the hub using its one-time invitation, without saving the invitation in input history. Start linking if the hub matches this TUI's selection and linking is on |
+| `/link <invitation>` | Pair this machine with the hub using its one-time invitation, without saving the invitation in input history. `caudra node` links to the hub the next time it starts |
 | `/link off` | Refuse remote requests locally, close this instance's links and chat, terminal, and browser sockets, and stop dialing. Other TUIs keep their links |
-| `/link on` | Resume dialing the selected hubs with the same process and policy |
+| `/link on` | Link again to the node and the local server, with the same process and policy |
 | `/link private` | Hide the current tab from every browser and hub while the TUI holds it, without stopping it |
 | `/link public` | Share the current tab again |
 | `/link pause` | Refuse remote changes while keeping reads and native controls available |
@@ -1566,7 +1568,7 @@ Off, pause, and tab privacy survive `/reload` in memory, but are not saved acros
 
 A private tab is absent from session lists, search, status, and **Move to server**, including on a server that shares its state directory. Requests for it answer as if it did not exist. `/link public` restores access. Privacy lasts only while the TUI holds the tab open. After the tab closes or the TUI exits, it is a normal saved session again. If Caudra cannot publish the privacy change to its state directory, it refuses the command.
 
-A different state directory, including another `XDG_STATE_HOME`, user, or Caudra namespace, has its own node identity and paired hubs. It does not link to this directory's local server automatically. Each TUI dials its hubs directly and opens no inbound port for linking.
+A different state directory, including another `XDG_STATE_HOME`, user, or Caudra namespace, has its own node identity and paired hubs. It does not link to this directory's local server or node automatically. A TUI opens no inbound port for linking.
 
 ### Attach a TUI to a session
 
