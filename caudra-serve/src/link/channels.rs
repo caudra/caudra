@@ -15,7 +15,7 @@ use axum::body::Body;
 use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
 use caudra_link::control::{
     ADDRESSES_FEATURE, Control, Counter, Holder, InventorySession, LeaseResource, Message,
-    StatusActivity, StatusShell, StatusSubagent,
+    ProcessKind, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::random_id;
 use caudra_link::{
@@ -33,6 +33,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use tokio::sync::watch;
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -42,7 +43,7 @@ use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
 use super::hub_leases::{HubLeases, TERMS_CHECKED_EVERY};
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
-use super::moves::{Asked, Moves};
+use super::moves::{Asked, Moves, Runner, Tenures};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
 use super::{
@@ -91,6 +92,45 @@ pub(crate) struct NodeSession {
 pub(crate) trait SessionSource: Send + Sync {
     /// Every session the node holds, private ones left out. Blocks.
     fn sessions(&self) -> Vec<NodeSession>;
+}
+
+/// One session a TUI linked to the node runs, which the node shows its
+/// paired hubs as one of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TuiSession {
+    pub id: SessionId,
+    pub name: SessionName,
+    pub project: String,
+    pub runner: Runner,
+    /// What the TUI last told the session does, `None` until it told.
+    pub told: Option<Told>,
+}
+
+/// What a status message tells a session does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Told {
+    pub state: String,
+    pub needs_attention: bool,
+    pub activity: Option<StatusActivity>,
+}
+
+/// The sessions the TUIs linked to a node run.
+pub(crate) trait TuiSessions: Send + Sync {
+    /// Each session a linked TUI holds and shows.
+    fn sessions(&self) -> Vec<TuiSession>;
+    /// Marked each time what [`Self::sessions`] answers may have changed.
+    fn changes(&self) -> watch::Receiver<()>;
+    /// Marked each time a linked TUI tells that a list it serves may have
+    /// changed.
+    fn lists(&self) -> watch::Receiver<()>;
+}
+
+/// The sessions of a node's TUIs, which the node shows a paired hub as its
+/// own, numbered under tenures of their own.
+#[derive(Clone)]
+pub(crate) struct Relayed {
+    pub tuis: Arc<dyn TuiSessions>,
+    pub tenures: Arc<Tenures>,
 }
 
 /// The sessions an ACP host runs, each named as the node's store names it
@@ -148,6 +188,8 @@ pub(crate) struct Served {
     pub node_key: NodeId,
     /// What it answers a Move from the server of its state with.
     pub moves: Moves,
+    /// The sessions of its TUIs it shows as its own, to a paired hub only.
+    pub relayed: Option<Relayed>,
 }
 
 impl Served {
@@ -229,7 +271,14 @@ pub(crate) async fn serve_link(
     let ended = future::or(
         future::or(accepting, disabled),
         future::or(
-            future::or(policies, tell_changes(&link, &served.projects)),
+            future::or(
+                policies,
+                tell_changes(
+                    &link,
+                    &served.projects,
+                    served.relayed.as_ref().map(|relayed| relayed.tuis.lists()),
+                ),
+            ),
             future::or(
                 announce(&link, &served),
                 hear(
@@ -674,9 +723,42 @@ pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
     .await
 }
 
+/// A session as a node announces it: run by the node itself, or by the TUI
+/// `runner` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shown {
+    name: SessionName,
+    project: String,
+    runner: Option<Runner>,
+    told: Option<Told>,
+}
+
+impl Shown {
+    fn own(session: NodeSession) -> (SessionId, Self) {
+        let shown = Self {
+            told: session.activity.as_ref().map(told),
+            name: session.name,
+            project: session.project,
+            runner: None,
+        };
+        (session.id, shown)
+    }
+
+    fn run_by_tui(session: TuiSession) -> (SessionId, Self) {
+        let shown = Self {
+            name: session.name,
+            project: session.project,
+            runner: Some(session.runner),
+            told: session.told,
+        };
+        (session.id, shown)
+    }
+}
+
 /// Tells the hub the node's sessions, then what changes, until the link
-/// ends. Over a link that negotiated `native`, each session the node's own
-/// store saved is told once, after the inventory that lists it.
+/// ends: its own, and those of its TUIs it shows the hub as its own. Over a
+/// link that negotiated `native`, each session the node's store saved is
+/// told once, after the inventory that lists it.
 async fn announce(link: &Link, served: &Served) -> LinkError {
     let control = link.control();
     let tells_saved = match link.ready().await {
@@ -686,23 +768,40 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
             .contains(ChannelKind::Native.as_str()),
         Err(error) => return error,
     };
-    let mut told: BTreeMap<SessionId, NodeSession> = BTreeMap::new();
+    let tenures = served
+        .relayed
+        .as_ref()
+        .map_or(&served.moves.tenures, |relayed| &relayed.tenures);
+    let mut changes = served
+        .relayed
+        .as_ref()
+        .map(|relayed| relayed.tuis.changes());
+    let mut told: BTreeMap<SessionId, Shown> = BTreeMap::new();
     let mut told_tenures = HashMap::new();
     let mut told_saved: HashSet<SessionId> = HashSet::new();
     let mut revision = 0;
     let mut ticks = time::interval(ANNOUNCE_EVERY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        ticks.tick().await;
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = marked(&mut changes) => {}
+        }
         let source = Arc::clone(&served.sessions);
+        let tuis = served
+            .relayed
+            .as_ref()
+            .map(|relayed| Arc::clone(&relayed.tuis));
         let state_dir = served.projects.storage().clone();
         let known = told_saved.clone();
         let read = task::spawn_blocking(move || {
-            let sessions: BTreeMap<SessionId, NodeSession> = source
-                .sessions()
+            let mut sessions: BTreeMap<SessionId, Shown> = tuis
+                .map(|tuis| tuis.sessions())
+                .unwrap_or_default()
                 .into_iter()
-                .map(|session| (session.id, session))
+                .map(Shown::run_by_tui)
                 .collect();
+            sessions.extend(source.sessions().into_iter().map(Shown::own));
             let saved = if tells_saved {
                 saved_open(&state_dir, sessions.keys().copied(), &known)
             } else {
@@ -717,13 +816,17 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 continue;
             }
         };
-        let listed = |sessions: &BTreeMap<SessionId, NodeSession>| {
+        let listed = |sessions: &BTreeMap<SessionId, Shown>| {
             sessions
-                .values()
-                .map(|session| (session.id, session.name.clone(), session.project.clone()))
+                .iter()
+                .map(|(id, session)| (*id, session.name.clone(), session.project.clone()))
                 .collect::<Vec<_>>()
         };
-        let tenures = served.moves.tenures.hold(current.keys().copied());
+        let tenures = tenures.hold(
+            current
+                .iter()
+                .map(|(id, session)| (*id, session.runner.clone())),
+        );
         let mut told_now = Ok(());
         if revision == 0 || listed(&told) != listed(&current) || told_tenures != tenures {
             revision += 1;
@@ -731,17 +834,13 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 .into_iter()
                 .try_for_each(|part| control.send(part));
         }
-        for session in current.values() {
-            let Some(activity) = &session.activity else {
+        for (id, session) in &current {
+            let Some(status) = &session.told else {
                 continue;
             };
-            if told_now.is_ok()
-                && told
-                    .get(&session.id)
-                    .is_none_or(|told| told.activity != session.activity)
-            {
+            if told_now.is_ok() && told.get(id).is_none_or(|told| told.told != session.told) {
                 revision += 1;
-                told_now = control.send(status(session.id, Counter(revision), activity));
+                told_now = control.send(status.message(*id, Counter(revision)));
             }
         }
         for session in saved.difference(&told_saved) {
@@ -760,10 +859,25 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
     }
 }
 
+/// Resolves once `changes` is marked again, never without it.
+async fn marked(changes: &mut Option<watch::Receiver<()>>) {
+    let Some(changes) = changes else {
+        return future::pending().await;
+    };
+    if changes.changed().await.is_err() {
+        future::pending::<()>().await;
+    }
+}
+
 /// Tells the hub how often each list the node serves changed: once the link
 /// is up, then each time one moves, until the link ends. The session list
-/// is read off the runtime's workers, at most every [`SESSIONS_READ_EVERY`].
-async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
+/// is read off the runtime's workers, every [`SESSIONS_READ_EVERY`] and
+/// each time `lists` is marked.
+async fn tell_changes(
+    link: &Link,
+    projects: &Projects,
+    mut lists: Option<watch::Receiver<()>>,
+) -> LinkError {
     let control = link.control();
     let mut counts = projects.changes().subscribe();
     let clock = Arc::new(Mutex::new(SessionsClock::default()));
@@ -773,21 +887,29 @@ async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
     let mut reads = time::interval(SESSIONS_READ_EVERY);
     reads.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            _ = reads.tick() => {
-                let (clock, state_dir) = (Arc::clone(&clock), projects.storage().clone());
-                match task::spawn_blocking(move || {
-                    clock.lock().unwrap_or_else(PoisonError::into_inner).tick(&state_dir)
-                })
-                .await
-                {
-                    Ok(read) => sessions = read,
-                    Err(error) => tracing::error!(%error, "could not read whether a node's session list changed"),
-                }
-            }
+        let read = tokio::select! {
+            _ = reads.tick() => true,
+            () = marked(&mut lists) => true,
             changed = counts.changed() => {
                 if changed.is_err() {
                     return LinkError::Closed(CloseCode::Normal);
+                }
+                false
+            }
+        };
+        if read {
+            let (clock, state_dir) = (Arc::clone(&clock), projects.storage().clone());
+            match task::spawn_blocking(move || {
+                clock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .tick(&state_dir)
+            })
+            .await
+            {
+                Ok(read) => sessions = read,
+                Err(error) => {
+                    tracing::error!(%error, "could not read whether a node's session list changed")
                 }
             }
         }
@@ -818,7 +940,7 @@ async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
 /// `sessions` as the parts of one inventory, each within a control
 /// message's limit. A session too large for a part of its own is left out.
 fn inventory(
-    sessions: &BTreeMap<SessionId, NodeSession>,
+    sessions: &BTreeMap<SessionId, Shown>,
     tenures: &HashMap<SessionId, Counter>,
     holder: &Holder,
     revision: Counter,
@@ -831,20 +953,27 @@ fn inventory(
     };
     let mut parts = Vec::new();
     let mut current: Vec<InventorySession> = Vec::new();
-    for session in sessions.values() {
+    for (id, session) in sessions {
         let (title, prompt) = match &session.name {
             SessionName::Title(title) => (title.clone(), None),
             SessionName::Prompt(prompt) => (String::new(), Some(prompt.clone())),
             SessionName::Untitled => (String::new(), None),
         };
+        let holder = match session.runner {
+            Some(_) => Holder {
+                instance: holder.instance.clone(),
+                kind: ProcessKind::Tui,
+            },
+            None => holder.clone(),
+        };
         let entry = InventorySession {
-            session: session.id.to_string(),
+            session: id.to_string(),
             title,
             prompt,
             project: session.project.clone(),
-            holder: holder.clone(),
+            holder,
             private: false,
-            epoch: tenures.get(&session.id).copied().unwrap_or(Counter(0)),
+            epoch: tenures.get(id).copied().unwrap_or(Counter(0)),
         };
         current.push(entry.clone());
         if part(parts.len(), false, current.clone()).encode().is_ok() {
@@ -860,7 +989,7 @@ fn inventory(
         {
             current.push(entry);
         } else {
-            tracing::warn!(session = %session.id, "left a session too large to announce out of the inventory");
+            tracing::warn!(session = %id, "left a session too large to announce out of the inventory");
         }
     }
     parts.push(part(parts.len(), true, current));
@@ -1030,16 +1159,27 @@ async fn save_addresses(
     Ok(())
 }
 
-/// The status message that tells what `session` does.
-fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message {
-    Message::Status {
-        session: session.to_string(),
-        revision,
-        run_id: Counter(0),
-        epoch: Counter(0),
+impl Told {
+    /// The status message that tells `session` does this.
+    fn message(&self, session: SessionId, revision: Counter) -> Message {
+        Message::Status {
+            session: session.to_string(),
+            revision,
+            run_id: Counter(0),
+            epoch: Counter(0),
+            state: self.state.clone(),
+            needs_attention: self.needs_attention,
+            queue_revision: Counter(0),
+            activity: self.activity.clone(),
+        }
+    }
+}
+
+/// What a status message tells of `activity`.
+fn told(activity: &Activity) -> Told {
+    Told {
         state: state_name(activity.state).to_owned(),
         needs_attention: matches!(activity.state, PaneState::Blocked(_)),
-        queue_revision: Counter(0),
         activity: Some(StatusActivity {
             subagents: activity
                 .subagents
@@ -1120,7 +1260,7 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{Moves, NodeSession, admit_from_hub, admit_native, hear, inventory, status};
+    use super::{Moves, NodeSession, Shown, admit_from_hub, admit_native, hear, inventory, told};
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
@@ -1169,7 +1309,7 @@ mod tests {
         };
 
         let parts = inventory(
-            &BTreeMap::from([(session.id, session)]),
+            &BTreeMap::from([Shown::own(session)]),
             &HashMap::new(),
             &holder,
             Counter(1),
@@ -1222,7 +1362,8 @@ mod tests {
             )
         };
 
-        let encoded = status(SessionId::generate(), Counter(u64::MAX), &activity)
+        let encoded = told(&activity)
+            .message(SessionId::generate(), Counter(u64::MAX))
             .encode()
             .unwrap();
 

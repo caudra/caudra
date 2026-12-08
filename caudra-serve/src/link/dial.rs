@@ -701,6 +701,12 @@ impl Dialer {
                 () = self.policy.enabled() => {},
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
             }
+            if self.hands_to_node(&hub) {
+                tokio::select! {
+                    () = self.activity.node_unlinked() => {},
+                    () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
+                }
+            }
             let admitted = self.policy.snapshot().revision;
             self.activity.phase(&hub, LinkPhase::Connecting);
             let tried_at = Instant::now();
@@ -759,6 +765,26 @@ impl Dialer {
                 () = self.policy.disabled_since(admitted) => {},
             }
         }
+    }
+
+    /// What this process serves `hub` over a link: Moves only to a hub of
+    /// its own state, and the sessions of its TUIs only to a paired hub.
+    pub(super) fn served_to(&self, hub: &Hub) -> Served {
+        let mut served = (self.served)();
+        if !hub.shares_state() {
+            served.moves.releases = None;
+        }
+        if !matches!(hub, Hub::Paired { .. }) {
+            served.relayed = None;
+        }
+        served
+    }
+
+    /// Whether this process leaves `hub` to the node of its state while it
+    /// links to that node: a TUI does so with each paired hub, so the hub
+    /// hears of its sessions from the node alone.
+    fn hands_to_node(&self, hub: &Hub) -> bool {
+        self.hello.process_kind == ProcessKind::Tui && matches!(hub, Hub::Paired { .. })
     }
 
     fn tell(&self, line: fmt::Arguments<'_>) {
@@ -877,10 +903,10 @@ impl Dialer {
         let syncing = self.memory.as_ref().and_then(|memory| {
             memory.open(hub, &link, self.hello.instance.to_string(), &self.policy)
         });
-        let mut served = (self.served)();
-        if !hub.shares_state() {
-            served.moves.releases = None;
-        }
+        let served = self.served_to(hub);
+        let handed = self.hands_to_node(hub);
+        let mut awaiting_node = hub.is_node();
+        let mut _node_linked = None;
         let mut serving = tokio::spawn({
             let link = link.clone();
             let policy = self.policy.clone();
@@ -927,6 +953,16 @@ impl Dialer {
                     _ => Ok(Serving::Ended(None)),
                 },
                 () = self.stop.cancelled() => break Ok(Serving::Ended(Some(HubEnd::Stopped))),
+                () = self.activity.node_linked_now(), if handed => {
+                    tracing::info!(%hub, "left the hub to the node of this state, which links to it now");
+                    break Ok(Serving::Ended(None));
+                }
+                ready = link.ready(), if awaiting_node => {
+                    awaiting_node = false;
+                    if ready.is_ok() {
+                        _node_linked = Some(self.activity.node_linked());
+                    }
+                }
                 removed = self.removed(hub, &link, standing.clone()) => break removed.map(|end| Serving::Ended(Some(end))),
                 served = &mut serving => {
                     if matches!(served, Ok(CloseCode::LinkDisabled)) {
@@ -1179,7 +1215,7 @@ impl Dialer {
             }
         };
         let mut driven = tokio::spawn(driver);
-        let served = (self.served)();
+        let served = self.served_to(&Hub::Local(path.to_owned()));
         tokio::select! {
             _ = &mut driven => {}
             error = serve_control(&link, &served) => {

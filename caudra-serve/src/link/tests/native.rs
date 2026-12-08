@@ -12,7 +12,7 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{Control, Counter, Hello, Holder, Message, ProcessKind};
-use caudra_link::identity::random_id;
+use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
@@ -35,7 +35,9 @@ use url::Url;
 
 use super::{Agent, CWD, FIRST_EPOCH, MODEL, NoSessions, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::acp_socket::{NativeJoin, NativeServing};
-use crate::link::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link};
+use crate::link::channels::{
+    HostedSessions, NodeSession, Relayed, Served, SessionSource, serve_link,
+};
 use crate::link::moves::Moves;
 use crate::link::registry::Grant;
 use crate::link::{LINK_PATH, hello, now_ms};
@@ -133,16 +135,24 @@ impl SessionSource for Retitled {
 
 /// A hub and a node linked over memory, the node serving `sessions` with
 /// [`Echo`] as its host.
-struct NativeLink {
-    hub: Link,
-    node_key: String,
+pub(super) struct NativeLink {
+    pub(super) hub: Link,
+    pub(super) node_key: String,
+    /// The node's process, as its inventory names it.
+    pub(super) instance: Locator,
     host: Arc<Echo>,
     _state: [TempDir; 2],
 }
 
 impl NativeLink {
     async fn start(sessions: Arc<dyn SessionSource>) -> Self {
-        Self::start_in(private_dir(), sessions, true).await
+        Self::start_in(private_dir(), sessions, true, None).await
+    }
+
+    /// [`Self::start`] for a node that shows its hub the sessions of its
+    /// TUIs `relayed` as its own too.
+    pub(super) async fn relaying(sessions: Arc<dyn SessionSource>, relayed: Relayed) -> Self {
+        Self::start_in(private_dir(), sessions, true, Some(relayed)).await
     }
 
     /// Links a node of the state in `node_state` to a hub that offers
@@ -151,6 +161,7 @@ impl NativeLink {
         node_state: TempDir,
         sessions: Arc<dyn SessionSource>,
         hub_native: bool,
+        relayed: Option<Relayed>,
     ) -> Self {
         let hub_state = private_dir();
         let hub = link_hub(&hub_state.path().canonicalize().unwrap());
@@ -209,10 +220,11 @@ impl NativeLink {
             projects: Arc::new(projects_of(&StateDir::from_path(node_root))),
             node_key: identity.public().node_id(),
             moves: Moves {
-                instance,
+                instance: instance.clone(),
                 tenures: Arc::default(),
                 releases: None,
             },
+            relayed,
         };
         tokio::spawn(
             async move { serve_link(node_link, &hub_key, served, None, None, None).await },
@@ -220,6 +232,7 @@ impl NativeLink {
         Self {
             hub: hub_link,
             node_key,
+            instance,
             host,
             _state: [hub_state, node_state],
         }
@@ -320,7 +333,7 @@ async fn a_session_the_nodes_store_saved_is_told(hub_native: bool, expected: &[&
         id: session.id,
         asked: AtomicUsize::default(),
     };
-    let link = NativeLink::start_in(node_state, Arc::new(source), hub_native).await;
+    let link = NativeLink::start_in(node_state, Arc::new(source), hub_native, None).await;
 
     let mut control = link.hub.control();
     let mut heard = Vec::new();
@@ -381,7 +394,7 @@ async fn a_node_announces_each_session_as_its_store_names_it() {
     let mut session = StoredSession::<StoredMessage, Value, Value>::new(MODEL, CWD);
     store.save(&session, None).unwrap();
     let source = HostedSessions::new(Agent::holding(session.id), no_status(), state);
-    let link = NativeLink::start_in(node_state, Arc::new(source), true).await;
+    let link = NativeLink::start_in(node_state, Arc::new(source), true, None).await;
     let mut control = link.hub.control();
     announced_as(&mut control, session.id, "", None).await;
 

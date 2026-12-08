@@ -1,8 +1,8 @@
 //! The links the TUIs of a `caudra node`'s state open to it over its socket,
 //! with the state's own key. The node keeps which TUIs link, lends hubs the
 //! folders each TUI's policy names while it links, and notes which sessions
-//! each holds. It opens no channel over these links yet, and takes none a
-//! TUI opens.
+//! each holds and what each does, which it shows its paired hubs as its own.
+//! It opens no channel over these links yet, and takes none a TUI opens.
 //!
 //! Two TUIs may announce one session. The first to announce it holds it
 //! until it stops announcing it or its link ends. Then the next to have
@@ -30,10 +30,14 @@ use caudra_storage::id::SessionId;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use hyper::upgrade::Upgraded;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::LINK_PATH;
 use super::api::local::{TRANSPORT, switch, switched};
+use super::channels::{Told, TuiSession, TuiSessions};
+use super::directory::announced_name;
+use super::moves::Runner;
 use super::policy::LiveNodePolicy;
 
 const NOT_A_TUI: &str = "refused a link from a process other than a TUI";
@@ -48,6 +52,10 @@ pub(crate) struct TuiLinks {
     stop: CancellationToken,
     generations: AtomicU64,
     tuis: Mutex<Tuis>,
+    /// Marked each time what a TUI holds or tells of its sessions changes.
+    changes: watch::Sender<()>,
+    /// Marked each time a TUI tells that a list it serves may have changed.
+    lists: watch::Sender<()>,
 }
 
 /// Admits no pairing and no paired node: only the state's own key links.
@@ -84,6 +92,10 @@ struct LinkedTui {
     pid: u32,
     policy: Policy,
     link: Link,
+    /// Each session it announced last, as it did.
+    shown: BTreeMap<SessionId, InventorySession>,
+    /// What it told last of each session it announced.
+    told: HashMap<SessionId, Told>,
 }
 
 /// The TUI that holds a session: its instance, the link it holds it over,
@@ -123,6 +135,8 @@ impl TuiLinks {
             stop,
             generations: AtomicU64::default(),
             tuis: Mutex::default(),
+            changes: watch::Sender::new(()),
+            lists: watch::Sender::new(()),
         }
     }
 
@@ -239,6 +253,8 @@ impl TuiLinks {
                 pid: hello.pid,
                 policy: hello.policy.clone(),
                 link: link.clone(),
+                shown: BTreeMap::new(),
+                told: HashMap::new(),
             },
         );
         if let Some(old) = superseded {
@@ -248,6 +264,7 @@ impl TuiLinks {
         }
         self.lend(generation, roots);
         drop(tuis);
+        self.changes.send_replace(());
         tracing::info!(pid = hello.pid, "a TUI linked");
     }
 
@@ -266,6 +283,7 @@ impl TuiLinks {
         forget_claims(&mut tuis.claims, instance);
         self.withdraw(generation);
         drop(tuis);
+        self.changes.send_replace(());
         tracing::info!(pid = gone.pid, ?code, "a TUI's link ended");
     }
 
@@ -286,7 +304,7 @@ impl TuiLinks {
                 Ok(message @ Message::Inventory { .. }) => {
                     inventory.push(&message).map(|complete| {
                         if let Some((_, sessions)) = complete {
-                            self.note_sessions(instance, generation, &sessions);
+                            self.note_sessions(instance, generation, sessions);
                         }
                     })
                 }
@@ -299,7 +317,28 @@ impl TuiLinks {
                     link.close(CloseCode::LinkDisabled);
                     return;
                 }
-                Ok(Message::Status { .. } | Message::Saved { .. } | Message::Changed { .. }) => {
+                Ok(Message::Status {
+                    session,
+                    state,
+                    needs_attention,
+                    activity,
+                    ..
+                }) => {
+                    let told = Told {
+                        state,
+                        needs_attention,
+                        activity,
+                    };
+                    self.note_status(instance, generation, &session, told);
+                    Ok(())
+                }
+                Ok(Message::Saved { .. }) => {
+                    self.changes.send_replace(());
+                    self.lists.send_replace(());
+                    Ok(())
+                }
+                Ok(Message::Changed { .. }) => {
+                    self.lists.send_replace(());
                     Ok(())
                 }
                 Ok(message) => {
@@ -338,25 +377,32 @@ impl TuiLinks {
 
     /// Takes `sessions` as all TUI `instance` holds now, unless a later
     /// link of it superseded the one of `generation`.
-    fn note_sessions(&self, instance: &Locator, generation: u64, sessions: &[InventorySession]) {
-        let held: BTreeMap<SessionId, Counter> = sessions
-            .iter()
+    fn note_sessions(&self, instance: &Locator, generation: u64, sessions: Vec<InventorySession>) {
+        let shown: BTreeMap<SessionId, InventorySession> = sessions
+            .into_iter()
+            .filter(|announced| !announced.private)
             .filter_map(|announced| match announced.session.parse() {
-                Ok(session) => Some((session, announced.epoch)),
+                Ok(session) => Some((session, announced)),
                 Err(error) => {
                     tracing::debug!(%error, "ignored a session a TUI announced");
                     None
                 }
             })
             .collect();
+        let held: BTreeMap<SessionId, Counter> = shown
+            .iter()
+            .map(|(session, announced)| (*session, announced.epoch))
+            .collect();
         let mut tuis = self.lock();
-        if tuis
+        let Some(tui) = tuis
             .linked
-            .get(instance)
-            .is_none_or(|tui| tui.generation != generation)
-        {
+            .get_mut(instance)
+            .filter(|tui| tui.generation == generation)
+        else {
             return;
-        }
+        };
+        tui.told.retain(|session, _| shown.contains_key(session));
+        tui.shown = shown;
         for (session, claims) in &mut tuis.claims {
             claims.retain(|claim| claim.instance != *instance || held.contains_key(session));
         }
@@ -376,6 +422,28 @@ impl TuiLinks {
                 tenure,
             });
         }
+        drop(tuis);
+        self.changes.send_replace(());
+    }
+
+    /// Takes `told` as what TUI `instance` tells `session` does now, unless
+    /// it did not announce it or a later link of it superseded the one of
+    /// `generation`.
+    fn note_status(&self, instance: &Locator, generation: u64, session: &str, told: Told) {
+        let Ok(session) = session.parse::<SessionId>() else {
+            return;
+        };
+        let mut tuis = self.lock();
+        let Some(tui) = tuis
+            .linked
+            .get_mut(instance)
+            .filter(|tui| tui.generation == generation && tui.shown.contains_key(&session))
+        else {
+            return;
+        };
+        tui.told.insert(session, told);
+        drop(tuis);
+        self.changes.send_replace(());
     }
 
     fn lend(&self, lender: u64, roots: Vec<PathBuf>) {
@@ -388,6 +456,41 @@ impl TuiLinks {
         if let Err(error) = self.policy.withdraw_roots(lender) {
             tracing::warn!(%error, "could not take back the folders of a TUI that went");
         }
+    }
+}
+
+impl TuiSessions for TuiLinks {
+    fn sessions(&self) -> Vec<TuiSession> {
+        let tuis = self.lock();
+        tuis.claims
+            .iter()
+            .filter_map(|(id, claims)| {
+                let claim = claims.first()?;
+                let tui = tuis
+                    .linked
+                    .get(&claim.instance)
+                    .filter(|tui| tui.generation == claim.generation)?;
+                let shown = tui.shown.get(id)?;
+                Some(TuiSession {
+                    id: *id,
+                    name: announced_name(shown.title.clone(), shown.prompt.clone()),
+                    project: shown.project.clone(),
+                    runner: Runner {
+                        instance: claim.instance.clone(),
+                        tenure: claim.tenure,
+                    },
+                    told: tui.told.get(id).cloned(),
+                })
+            })
+            .collect()
+    }
+
+    fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    fn lists(&self) -> watch::Receiver<()> {
+        self.lists.subscribe()
     }
 }
 

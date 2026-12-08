@@ -38,7 +38,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::channels::{HostedSessions, Served};
+use super::channels::{HostedSessions, Relayed, Served};
 use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
@@ -115,6 +115,8 @@ const SPENT_LINE: &str =
     "The hub refused this invitation because it expired or another node used it.";
 #[cfg(not(unix))]
 const HOST_NAME_VAR: &str = "COMPUTERNAME";
+#[cfg(unix)]
+const NOT_A_NODE: &str = "only caudra node takes the links of the TUIs of its state";
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -579,6 +581,9 @@ pub struct LinkedProcess {
     changing: Arc<Changing>,
     browsers: Arc<Browsers>,
     policy: LiveNodePolicy,
+    /// What takes the links of the TUIs of a node's state.
+    #[cfg(unix)]
+    tui_links: Option<Arc<TuiLinks>>,
 }
 
 impl LinkedProcess {
@@ -721,12 +726,34 @@ impl LinkedProcess {
             Arc::clone(&acp),
             stop.clone(),
         ));
+        let headless = kind == ProcessKind::Headless;
+        let hello = Hello {
+            label: label.or_else(host_label),
+            policy: policy.snapshot().wire(),
+            ..hello(&identity, holder.instance.clone(), kind)
+        };
+        #[cfg(unix)]
+        let tui_links = headless
+            .then(|| {
+                store.load_identity().map(|identity| {
+                    Arc::new(TuiLinks::new(
+                        identity,
+                        hello.clone(),
+                        policy.clone(),
+                        stop.clone(),
+                    ))
+                })
+            })
+            .transpose()?;
+        #[cfg(unix)]
+        let relayed = tui_links.as_ref().map(|tuis| Relayed {
+            tuis: Arc::clone(tuis) as _,
+            tenures: Arc::default(),
+        });
+        #[cfg(not(unix))]
+        let relayed = None;
         let dialer = Arc::new(Dialer {
-            hello: Hello {
-                label: label.or_else(host_label),
-                policy: policy.snapshot().wire(),
-                ..hello(&identity, holder.instance.clone(), kind)
-            },
+            hello,
             store: Arc::new(store),
             policy: policy.clone(),
             activity: LinkActivity::default(),
@@ -737,6 +764,7 @@ impl LinkedProcess {
                 projects: Arc::clone(&projects),
                 node_key: identity.node_id(),
                 moves: moves.clone(),
+                relayed: relayed.clone(),
             }),
             mail: peer_host
                 .filter(PeerHost::messaging)
@@ -766,26 +794,14 @@ impl LinkedProcess {
             changing,
             browsers,
             policy,
+            #[cfg(unix)]
+            tui_links,
         };
         Ok((process, node_state))
     }
 
     pub fn policy(&self) -> LiveNodePolicy {
         self.policy.clone()
-    }
-
-    /// What takes the links of the TUIs of this process's state, for the
-    /// node it runs as, saying its own hello and lending their folders to
-    /// its policy until it stops.
-    #[cfg(unix)]
-    fn tui_links(&self) -> Result<TuiLinks, NodeError> {
-        let dialer = &self.control.dialer;
-        Ok(TuiLinks::new(
-            dialer.store.load_identity()?,
-            dialer.hello.clone(),
-            self.policy.clone(),
-            self.stop.clone(),
-        ))
     }
 
     /// The reach a TUI's sessions have to a browser, as [`browser::serve_linked_sessions`]
@@ -866,17 +882,20 @@ impl HeadlessNode {
         let listener = claim.local.listen()?;
         let (process, node_state) = LinkedProcess::start(store, parts, ProcessKind::Headless)?;
         #[cfg(unix)]
-        let served = process.tui_links().and_then(|tui_links| {
-            let tui_links = Arc::new(tui_links);
-            claim.local.serve(
-                listener,
-                node_state,
-                Arc::clone(&tui_links),
-                process.runtime.handle(),
-                process.stop.clone(),
-            )?;
-            Ok(tui_links)
-        });
+        let served = match process.tui_links.clone() {
+            Some(tui_links) => claim
+                .local
+                .serve(
+                    listener,
+                    node_state,
+                    Arc::clone(&tui_links),
+                    process.runtime.handle(),
+                    process.stop.clone(),
+                )
+                .map(|()| tui_links)
+                .map_err(NodeError::from),
+            None => Err(io::Error::other(NOT_A_NODE).into()),
+        };
         #[cfg(unix)]
         let tui_links = match served {
             Ok(tui_links) => tui_links,

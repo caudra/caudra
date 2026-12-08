@@ -139,11 +139,13 @@ pub struct ProcessLinkStatus {
     pub hubs: Vec<LinkedHubStatus>,
 }
 
-/// How each hub's link stands, and the link open to each now.
+/// How each hub's link stands, the link open to each now, and whether a
+/// link to the node of this state is up.
 #[derive(Clone)]
 pub(super) struct LinkActivity {
     statuses: watch::Sender<Vec<LinkedHubStatus>>,
     links: Arc<Mutex<Vec<(String, Link)>>>,
+    node: watch::Sender<bool>,
 }
 
 impl Default for LinkActivity {
@@ -151,6 +153,7 @@ impl Default for LinkActivity {
         Self {
             statuses: watch::Sender::new(Vec::new()),
             links: Arc::default(),
+            node: watch::Sender::new(false),
         }
     }
 }
@@ -245,6 +248,23 @@ impl LinkActivity {
         }
     }
 
+    /// Notes the link to the node of this state as up until the answer
+    /// drops.
+    pub(super) fn node_linked(&self) -> NodeLinked {
+        self.node.send_replace(true);
+        NodeLinked(self.node.clone())
+    }
+
+    /// Resolves once a link to the node of this state is up.
+    pub(super) async fn node_linked_now(&self) {
+        let _ = self.node.subscribe().wait_for(|linked| *linked).await;
+    }
+
+    /// Resolves once no link to the node of this state is up.
+    pub(super) async fn node_unlinked(&self) {
+        let _ = self.node.subscribe().wait_for(|linked| !linked).await;
+    }
+
     #[cfg(unix)]
     fn link(&self, id: &str) -> Option<Link> {
         self.links()
@@ -270,6 +290,15 @@ impl Drop for Opened {
         self.activity
             .links()
             .retain(|(open, link)| *open != self.id || !link.same_link(&self.link));
+    }
+}
+
+/// The link to the node of this state, noted as up until it drops.
+pub(super) struct NodeLinked(watch::Sender<bool>);
+
+impl Drop for NodeLinked {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
     }
 }
 

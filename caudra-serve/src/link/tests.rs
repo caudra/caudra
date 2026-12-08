@@ -60,7 +60,9 @@ use tokio_util::sync::CancellationToken;
 use url::{Url, form_urlencoded};
 
 use super::api::{INVITATIONS_PATH, NODES_PATH, node_remove_path};
-use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
+use super::channels::{
+    HostedSessions, NodeSession, Relayed, Served, SessionSource, serve_link, state_name,
+};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
@@ -686,6 +688,7 @@ impl TestNode {
                 tenures: Arc::default(),
                 releases: None,
             },
+            relayed: None,
         };
         let store = self.store.clone();
         self.runtime
@@ -2532,17 +2535,18 @@ async fn accepted(listener: &TcpListener) -> Frames {
 /// A headless node of the state in `state` that dials with `store` until
 /// `stop`, serving nothing.
 fn dialer(store: LinkStore, state: &Path, stop: CancellationToken) -> Arc<Dialer> {
-    dialer_holding(store, state, stop, Arc::new(NoSessions), None)
+    dialer_holding(store, state, stop, Arc::new(NoSessions), None, None)
 }
 
 /// [`dialer`] holding `sessions`, which hands each Move a hub of its state
-/// asks to `releases`.
+/// asks to `releases`, and showing the sessions of its TUIs `relayed`.
 fn dialer_holding(
     store: LinkStore,
     state: &Path,
     stop: CancellationToken,
     sessions: Arc<dyn SessionSource>,
     releases: Option<Arc<dyn Releases>>,
+    relayed: Option<Relayed>,
 ) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
@@ -2577,6 +2581,7 @@ fn dialer_holding(
             projects: Arc::clone(&projects),
             node_key,
             moves: moves.clone(),
+            relayed: relayed.clone(),
         }),
         mail: None,
         memory: None,
@@ -2663,6 +2668,8 @@ mod memory;
 #[cfg(unix)]
 mod moves;
 mod native;
+#[cfg(unix)]
+mod node_tuis;
 mod quic;
 mod relay;
 mod stalled_disk;

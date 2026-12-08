@@ -143,6 +143,7 @@ impl Sharing {
                 tenures: Arc::default(),
                 releases: Some(Arc::new(host.clone()) as Arc<dyn Releases>),
             },
+            relayed: None,
         };
         let serving = link.clone();
         tokio::spawn(async move { serve_control(&serving, &served).await });
@@ -469,6 +470,7 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
             StateDir::from_path(node_state.path().to_owned()),
         )),
         Some(Arc::new(terminal.clone())),
+        None,
     );
     let _linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
         id: pin.id,
