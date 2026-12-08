@@ -236,7 +236,7 @@ test("a child first heard of while its parent loads is read from its saved pages
   )
 })
 
-test("a session loaded beside the shown one follows its owner in the background", () => {
+test("a session loaded beside the shown one follows its owner in the background, then lets the owner's socket go", () => {
   chatStory(
     given({ sessions: { [SESSION]: emptySession(SESSION, DIR), [OTHER]: emptySession(OTHER, DIR) }, activeSessionId: OTHER }),
     world(OWNED),
@@ -247,6 +247,7 @@ test("a session loaded beside the shown one follows its owner in the background"
       expect(Object.keys(current.links)).toContain(LINKED_KEY)
     }),
     ...linkedLoads(),
-    onOwner
+    onOwner,
+    ...unwanted
   )
 })

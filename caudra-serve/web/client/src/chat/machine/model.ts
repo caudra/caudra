@@ -82,6 +82,8 @@ export interface World {
   statuses: Record<string, SessionStatus>
   sessionControls: Record<string, SessionControls>
   serverFeatures: string[]
+  /** The sessions whose chats the page shows. */
+  shown: readonly string[]
 }
 
 /** Events in reverse order of arrival, so holding one more copies nothing. */
@@ -99,6 +101,10 @@ export interface LinkModel {
   retryMs: number
   /** A reconnect waits for its timer. */
   retrying: boolean
+  /** The process the status named holding the link's session as its
+   * reconnect began to wait: one that takes the session over meanwhile is
+   * connected to at once. */
+  heldBy: string | null
   /** The node turned its link off while the hub listed `listing`: the page
    * connects again once the hub lists anew, not on a timer. */
   off: { listing: NodeListing | null } | null
@@ -273,5 +279,5 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
 }
 
 export function initialWorld(): World {
-  return { connection: "connecting", nodeListing: null, statuses: {}, sessionControls: {}, serverFeatures: [] }
+  return { connection: "connecting", nodeListing: null, statuses: {}, sessionControls: {}, serverFeatures: [], shown: [] }
 }

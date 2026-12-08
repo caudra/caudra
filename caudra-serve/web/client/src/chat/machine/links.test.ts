@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { LINK_DISABLED_CLOSE, LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_REMOVED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { linkEndedText } from "@/chat/machine/selectors"
-import { sessionOn } from "@/nodes/routing"
+import { sessionOn, targetKey } from "@/nodes/routing"
 import { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatModel } from "@/chat/machine/model"
 import {
   ALLOWED,
@@ -43,9 +43,15 @@ const LINKED_LISTING = { nodeListing: listing(linkedNode()) }
 const TWO_TUIS = {
   nodeListing: listing(linkedNode([instanceRow(INSTANCE, { process_kind: "tui" }), instanceRow(SECOND_INSTANCE, { process_kind: "tui", pid: 2 })])),
   statuses: { [SESSION]: heldBy(SESSION, LINKED, INSTANCE), [SECOND_SESSION]: heldBy(SECOND_SESSION, LINKED, SECOND_INSTANCE) },
+  shown: [SESSION, SECOND_SESSION],
 }
 const MODELS = { models: [], favorites: [] } as never
 const NODE_TARGET = { node: LINKED }
+const START = "new-1"
+const NEW_SESSION = "s-new"
+const FIRST_PROMPT = "p1"
+const FIRST_MESSAGE = "m-p1"
+const FIRST_TEXT = "Fix the build."
 
 test("the server's own socket opens once signed in and says what the server supports", () => {
   chatStory(
@@ -465,6 +471,7 @@ test.each(Object.keys(LINK_OFF_ORDERS) as LinkOffOrder[])("a node that turns its
     superseding: null,
     retryMs: RETRY_FIRST_MS,
     retrying: false,
+    heldBy: null,
     off: null,
   })
   expect(ended.nodeChats[LINKED_KEY]).toMatchObject({ connection: "idle", ended: null })
@@ -540,6 +547,100 @@ test("a new session on a linked node goes over the node's own socket, which pick
     message({ type: "StartedNewSession", request: "new-1", cwd: DIR, node: LINKED, placement: "tab" }),
     effects.expectExact([{ type: "OpenSocket", key: LINKED, target: NODE_TARGET, channel: 1 }]),
     model((current) => expect(current.starts["new-1"]).toMatchObject({ key: LINKED, target: NODE_TARGET, node: LINKED }))
+  )
+})
+
+test("a new session on a linked node moves from the node's socket to its own, which loads it and sends its first prompt", () => {
+  const newKey = targetKey(sessionOn(LINKED, NEW_SESSION))
+  chatStory(
+    given({}, TWO_TUIS),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: LINKED, placement: "tab" }),
+    opens(LINKED),
+    effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined }), { key: LINKED }),
+    effects.expect("Done", { request: START, session: NEW_SESSION }),
+    effects.expect("CloseSocket", { key: LINKED, channel: 1 }),
+    effects.ignore("ReceiveSessionMeta", "ShowSession", "RefreshProjects", "AbortDirectories"),
+    message({ type: "SentPrompt", sessionId: NEW_SESSION, promptId: FIRST_PROMPT, messageId: FIRST_MESSAGE, text: FIRST_TEXT, content: [{ type: "text", text: FIRST_TEXT }] }),
+    effects.expectNo("Send"),
+    opens(newKey),
+    staysPut(NEW_SESSION),
+    loads(NEW_SESSION),
+    effects.expect("Send", { key: newKey, channel: 2, sessionId: NEW_SESSION, messageId: FIRST_MESSAGE }),
+    effects.ignore(),
+    model((current) => expect(Object.keys(current.links).filter((key) => current.links[key]!.channel !== null)).toEqual([newKey]))
+  )
+})
+
+const HIDDEN = { ...TWO_TUIS, shown: [] }
+
+test("a ready linked session no chat shows lets its socket go, and opens it again once a chat shows it", () => {
+  chatStory(
+    given({}, HIDDEN),
+    ...linkedReady(SESSION),
+    ...linkedReady(SECOND_SESSION),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore("AbortDirectories"),
+    model((current) => expect(current.sessions[SESSION]?.readiness).toBe("ready")),
+    world({ shown: [SESSION] }),
+    opens(LINKED_KEY),
+    effects.expectNo("CloseSocket"),
+    staysPut(SESSION),
+    effects.expect("Load", { key: LINKED_KEY, channel: 3, sessionId: SESSION }),
+    effects.ignore("RefreshProjects")
+  )
+})
+
+test("a linked session the route leaves lets its socket go, and opens it again once the route names it", () => {
+  chatStory(
+    given({}, HIDDEN),
+    ...linkedReady(SESSION),
+    message({ type: "Resumed", sessionId: null }),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore("AbortDirectories"),
+    message({ type: "Resumed", sessionId: SESSION, node: LINKED }),
+    effects.expect("ShowSession", { sessionId: SESSION, placement: "follow" }),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    effects.expect("Load", { key: LINKED_KEY, channel: 2, sessionId: SESSION }),
+    effects.ignore("RefreshProjects")
+  )
+})
+
+test("a linked session no chat shows keeps its socket while a question waits on the person, and lets it go once answered", () => {
+  const linkedAsk = `${LINKED_KEY}:${ASKED}`
+  chatStory(
+    given({}, HIDDEN),
+    ...linkedReady(SESSION),
+    message({ type: "AskArrived", key: LINKED_KEY, channel: 1, sessionId: SESSION, ask: permission() }),
+    message({ type: "FlushDue" }),
+    effects.ignore("ScheduleFlush"),
+    ...linkedReady(SECOND_SESSION),
+    effects.expectNo("CloseSocket"),
+    message({ type: "AnsweredAsk", requestId: linkedAsk, answer: ALLOWED }),
+    effects.expect("AnswerAsk", { requestId: linkedAsk }),
+    message({ type: "FlushDue" }),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore()
+  )
+})
+
+test("a socket the node closed for a holder move connects at once when the status names the new holder", () => {
+  chatStory(
+    given({}, TWO_TUIS),
+    ...linkedReady(SESSION),
+    message({ type: "SocketClosed", key: LINKED_KEY, channel: 1, code: LINK_LOST_CLOSE }),
+    effects.expectExact([
+      { type: "AbortDirectories", key: LINKED_KEY },
+      { type: "StartTimer", id: `retry:${LINKED_KEY}`, ms: RETRY_FIRST_MS, then: { type: "RetryElapsed", key: LINKED_KEY } },
+    ]),
+    world({ statuses: { ...TWO_TUIS.statuses, [SESSION]: { ...heldBy(SESSION, LINKED, INSTANCE), state: "working" } } }),
+    effects.none(),
+    world({ statuses: { ...TWO_TUIS.statuses, [SESSION]: heldBy(SESSION, LINKED, SECOND_INSTANCE) } }),
+    effects.expect("CancelTimer", { id: `retry:${LINKED_KEY}` }),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    effects.expect("Load", { key: LINKED_KEY, channel: 2, sessionId: SESSION }),
+    effects.ignore("RefreshProjects")
   )
 })
 

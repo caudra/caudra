@@ -30,7 +30,7 @@ export const TOO_BIG_TO_SHOW =
   "The server had more of this session to send at once than the browser takes, so it stopped loading. Open it again to try once more."
 
 function setLink(ctx: Ctx, key: string, target: SocketTarget, change: Partial<LinkModel>) {
-  const link = ctx.m.links[key] ?? { target, channel: null, open: false, superseding: null, retryMs: RETRY_FIRST_MS, retrying: false, off: null }
+  const link = ctx.m.links[key] ?? { target, channel: null, open: false, superseding: null, retryMs: RETRY_FIRST_MS, retrying: false, heldBy: null, off: null }
   ctx.m.links = { ...ctx.m.links, [key]: { ...link, ...change } }
 }
 
@@ -92,9 +92,15 @@ export function dropLink(ctx: Ctx, key: string) {
   if (connectionOf(ctx.m, link.target) !== "idle") setConnection(ctx, link.target, "idle")
 }
 
+/** The process on `target`'s node the status names holding its session. */
+function holderOf(ctx: Ctx, target: SocketTarget): string | null {
+  const heldBy = target.session === undefined ? undefined : ctx.world.statuses[target.session]?.held_by
+  return heldBy?.node === target.node ? heldBy.instance : null
+}
+
 function retry(ctx: Ctx, key: string) {
   const link = ctx.m.links[key]!
-  setLink(ctx, key, link.target, { retrying: true, retryMs: Math.min(link.retryMs * 2, RETRY_MAX_MS) })
+  setLink(ctx, key, link.target, { retrying: true, retryMs: Math.min(link.retryMs * 2, RETRY_MAX_MS), heldBy: holderOf(ctx, link.target) })
   emit(ctx, { type: "StartTimer", id: retryTimer(key), ms: link.retryMs, then: { type: "RetryElapsed", key } })
 }
 
@@ -261,6 +267,16 @@ function tookLease(ctx: Ctx, lease: string, target: SocketTarget) {
   ctx.m.leases = { ...ctx.m.leases, [lease]: { key, target, ready: channel !== null } }
   if (channel !== null) emit(ctx, { type: "LeaseReady", lease, channel })
   else kick(ctx, key, target)
+}
+
+/** Connects at once each waiting socket whose session another process took
+ * over: the node closed it for the move, and now has the new holder. */
+export function followHolders(ctx: Ctx) {
+  for (const key in ctx.m.links) {
+    const link = ctx.m.links[key]!
+    const holder = holderOf(ctx, link.target)
+    if (link.retrying && holder !== null && holder !== link.heldBy) kick(ctx, key, link.target)
+  }
 }
 
 /** Connects again to a linked node whose link ended for good. */

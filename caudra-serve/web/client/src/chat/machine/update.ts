@@ -5,7 +5,7 @@ import type { ChatModel, World } from "@/chat/machine/model"
 import { emit, flush, type Ctx } from "@/chat/machine/ctx"
 import { handleAsk } from "@/chat/machine/asks"
 import { handleInbound } from "@/chat/machine/inbound"
-import { handleLink } from "@/chat/machine/links"
+import { followHolders, handleLink } from "@/chat/machine/links"
 import { followServer, handleLoad, openSession } from "@/chat/machine/loads"
 import { adoptHeld } from "@/chat/machine/outbox"
 import { drainOutbox, handlePrompt } from "@/chat/machine/prompts"
@@ -31,6 +31,9 @@ function mayChangeSockets(before: ChatModel, after: ChatModel, msg: Msg): boolea
   return (
     msg.type === "WorldChanged" ||
     before.sessions !== after.sessions ||
+    before.activeSessionId !== after.activeSessionId ||
+    before.outbox !== after.outbox ||
+    before.outgoing !== after.outgoing ||
     before.links !== after.links ||
     before.leases !== after.leases ||
     before.starts !== after.starts ||
@@ -45,6 +48,7 @@ export function update(model: ChatModel, msg: Msg, world: World, now: number | n
   if (msg.type === "FlushDue") flush(ctx)
   else if (msg.type === "WorldChanged") {
     for (const sessionId in ctx.m.sessions) followServer(ctx, sessionId)
+    followHolders(ctx)
     openHeld(ctx)
   } else if (msg.type === "AdoptedHeld") {
     adoptHeld(ctx, msg.prompts)

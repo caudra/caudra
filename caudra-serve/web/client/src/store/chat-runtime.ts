@@ -6,7 +6,7 @@ import { OPTION_UNAVAILABLE, STALE_GOAL_REVISION, type OptionOutcome } from "@/a
 import { peerCommission } from "@/acp/meta"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
-import { chatTab } from "@/center/model"
+import { chatTab, shownSessions } from "@/center/model"
 import type { ModelCatalog } from "@/composer/catalog"
 import { joinedDrafts, withoutDraft } from "@/composer/draft"
 import { Refused } from "@/lib/api"
@@ -148,6 +148,22 @@ export interface ChatRuntime {
   flushBeforeSend: SendGate["register"]
 }
 
+const SHOWN = new WeakMap<AppState["center"], readonly string[]>()
+
+/** The sessions `center` shows, the same array while the layout is the same. */
+function shownIn(center: AppState["center"]): readonly string[] {
+  let shown = SHOWN.get(center)
+  if (shown === undefined) {
+    shown = shownSessions(center)
+    SHOWN.set(center, shown)
+  }
+  return shown
+}
+
+function sameSessions(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((sessionId, index) => sessionId === b[index])
+}
+
 function worldOf(state: AppState): World {
   return {
     connection: state.connection,
@@ -155,6 +171,7 @@ function worldOf(state: AppState): World {
     statuses: state.statuses,
     sessionControls: state.sessionControls,
     serverFeatures: state.serverFeatures,
+    shown: shownIn(state.center),
   }
 }
 
@@ -631,7 +648,12 @@ export function createChatRuntime(
   }
 
   api.subscribe((state, previous) => {
-    if (state.nodeListing !== previous.nodeListing || state.statuses !== previous.statuses || state.connection !== previous.connection) {
+    if (
+      state.nodeListing !== previous.nodeListing ||
+      state.statuses !== previous.statuses ||
+      state.connection !== previous.connection ||
+      (state.center !== previous.center && !sameSessions(shownIn(state.center), shownIn(previous.center)))
+    ) {
       dispatch({ type: "WorldChanged" })
     } else if (state.sessionControls !== previous.sessionControls && state.outbox.length > 0) {
       dispatch({ type: "ControlsChanged" })

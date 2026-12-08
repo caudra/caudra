@@ -900,7 +900,7 @@ test("two sessions on one node keep separate sockets, questions, and reconnect l
     }])),
   })
   store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })
-  store.getState().open({ id: SECOND_SESSION, cwd: DIR, title: null, node: LINKED })
+  store.getState().open({ id: SECOND_SESSION, cwd: DIR, title: null, node: LINKED }, { split: "right", beside: "main" })
   await until(() => [SESSION, SECOND_SESSION].every((id) => store.getState().sessions[id]?.readiness === "ready"))
   first.push(permission(SESSION))
   second.push(permission(SECOND_SESSION))
