@@ -7,7 +7,7 @@ import { SELF_NODE } from "@/lib/node"
 import { parsePromptLink } from "@/navigation/prompt-link"
 import type { SessionStatus } from "@/events/stream"
 import type { ListedSession, SessionMatch } from "@/sessions/api"
-import { CHOSEN_BEFORE, GROUP_LABELS } from "@/sessions/send-to"
+import { attachmentsWaiting, CHOSEN_BEFORE, GROUP_LABELS } from "@/sessions/send-to"
 import { StoreContext, type AppStore, type StoreDeps } from "@/store"
 import { handedOff } from "~/intents/handoff"
 import { IntentsInbox } from "~/intents/inbox"
@@ -174,4 +174,12 @@ test("a search finds older and archived sessions on the server beyond those list
   expect(screen.getByText(GROUP_LABELS.archived)).toBeTruthy()
   expect(screen.getByTestId(`share-session-${SESSION.id}`)).toBeTruthy()
   expect(asked.toSorted()).toEqual(["false", "true"])
+})
+
+test("a session's row names the attachments waiting in its draft", async () => {
+  const store = await renderInbox(shared({ text: LINK }))
+  const note = { kind: "text" as const, id: "a1", name: "notes.txt", text: EARLIER, size: EARLIER.length }
+  await act(async () => store.getState().setDraft(SESSION.id, { text: "", attachments: [note, { ...note, id: "a2" }] }))
+
+  expect(await screen.findByTestId(`share-session-${SESSION.id}`)).toHaveTextContent(attachmentsWaiting(2), { exact: false })
 })
