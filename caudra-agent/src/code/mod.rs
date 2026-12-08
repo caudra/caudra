@@ -17,6 +17,7 @@ pub mod graph;
 pub mod history;
 pub mod hooks;
 pub mod hosted;
+pub mod integrations;
 pub mod js;
 pub mod messaging;
 pub mod module;
@@ -67,6 +68,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::HOST_DOC,
     &hooks::DOC,
     &tool_module::BROWSER_DOC,
+    &integrations::DOC,
     &apps::DOC,
 ];
 

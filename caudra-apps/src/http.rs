@@ -319,7 +319,7 @@ pub(crate) fn failed(failure: &HostFailure, redactor: &Redactor) -> String {
 /// is parsed, hidden, and its `text` serialized from the hidden value; any other body is hidden
 /// as text and only then cut to [`MAX_RESPONSE_BYTES`]. Header names are lower-cased and hidden,
 /// repeated values joined.
-fn response_json(answer: HttpAnswer, redactor: &Redactor) -> Value {
+pub(crate) fn response_json(answer: HttpAnswer, redactor: &Redactor) -> Value {
     let cut = answer.truncated || answer.body.len() > MAX_RESPONSE_BYTES;
     let decoded = String::from_utf8_lossy(&answer.body);
     let parsed = (!cut)
