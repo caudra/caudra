@@ -121,13 +121,13 @@ test("the machine comes first, the hub by its name, and one that allows no new s
   ])
 })
 
-test("a linked machine offers a root it shares, on its only instance", async () => {
+test("a linked machine offers a root it shares", async () => {
   const { container, pick } = mountPicker()
 
   choose(container, "Machine", NODE)
   await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
 
-  expect(pick.mock.calls).toEqual([[{ node: NODE, instance: REMOTE.instances[0]!.instance, cwd: ROOT }]])
+  expect(pick.mock.calls).toEqual([[{ node: NODE, cwd: ROOT }]])
 })
 
 test.each([
@@ -148,14 +148,13 @@ test("without a linked machine the picker asks for no machine", () => {
   expect(container.querySelector('select[aria-label="Machine"]')).toBeNull()
 })
 
-test("the selected instance supplies its own roots and is part of the place", async () => {
+test("a machine of several processes offers the roots of each that starts sessions, and asks for no process", async () => {
   const first = REMOTE.instances[0]!
   const second = { ...first, instance: "i-second", pid: 2, policy: { ...first.policy!, roots: [`${ROOT}/second`] } }
   const { container, pick } = mountPicker([{ ...REMOTE, instances: [first, second] }])
   choose(container, "Machine", NODE)
-  expect((container.querySelector('[data-testid="use-place"]') as HTMLButtonElement).disabled).toBe(true)
-  choose(container, "Instance", second.instance)
-  expect(options(container, "Project").map((option) => option.value)).toEqual(["", `root:${second.policy.roots[0]}`])
+  expect(container.querySelector('select[aria-label="Instance"]')).toBeNull()
+  expect(options(container, "Project").map((option) => option.value)).toEqual(["", `root:${ROOT}`, `root:${ROOT}/second`])
   await act(async () => (container.querySelector("form") as HTMLFormElement).requestSubmit())
-  expect(pick.mock.calls).toEqual([[{ node: NODE, instance: second.instance, cwd: second.policy.roots[0] }]])
+  expect(pick.mock.calls).toEqual([[{ node: NODE, cwd: ROOT }]])
 })

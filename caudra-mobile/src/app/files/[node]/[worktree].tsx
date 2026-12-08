@@ -122,12 +122,11 @@ function FileEditor({ connection, place }: { connection: ServerConnection; place
 }
 
 export default function FileRoute() {
-  const params = useLocalSearchParams<{ node: string; worktree: string; path: string; instance?: string; line?: string }>()
+  const params = useLocalSearchParams<{ node: string; worktree: string; path: string; line?: string }>()
   const place: FilePlace = {
     node: nodeIdSchema.parse(params.node),
     worktree: params.worktree,
     path: params.path,
-    ...(params.instance === undefined ? {} : { instance: params.instance }),
     ...(params.line === undefined ? {} : { line: Number(params.line) }),
   }
   return <ServerScreen>{(connection) => <FileEditor key={`${place.worktree}:${place.path}`} connection={connection} place={place} />}</ServerScreen>

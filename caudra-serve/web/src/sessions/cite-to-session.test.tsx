@@ -44,7 +44,7 @@ async function mount(page: ReactNode, projects: Project[] = [APP]) {
     setTimeout: () => () => undefined,
   })
   const open = mock((_session: { id: string }, _placement?: unknown) => undefined)
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string): Promise<string | null> => null)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId): Promise<string | null> => null)
   store.setState({ projectTree: projects, open, focusCenterTab: () => undefined, newSession } as Partial<AppState>)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${OPEN.id}`] }))
   await router.load()

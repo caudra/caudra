@@ -30,7 +30,7 @@ export function pillsOn(state: Pick<AppState, "statuses" | "sessions" | "unseenS
 
 /** The sessions of `pills` in the checkouts of `worktree`'s repository, each
  * in the innermost one that holds its directory, the most pressing first. */
-export function branchSessions(projects: readonly Project[], worktree: Pick<Worktree, "id" | "instance">, known: Readonly<Record<string, ListedSession>>, pills: Readonly<Record<string, Attention>>): BranchSessions {
+export function branchSessions(projects: readonly Project[], worktree: Pick<Worktree, "id">, known: Readonly<Record<string, ListedSession>>, pills: Readonly<Record<string, Attention>>): BranchSessions {
   return sessionsIn(repositoryCheckouts(projects, worktree), worktree, known, pills)
 }
 
@@ -38,8 +38,8 @@ export function branchSessions(projects: readonly Project[], worktree: Pick<Work
 export type BranchCheckout = Pick<Worktree, "id" | "root" | "branch">
 
 /** The checkouts of `worktree`'s repository, or null while none lists it. */
-export function repositoryCheckouts(projects: readonly Project[], worktree: Pick<Worktree, "id" | "instance">): BranchCheckout[] | null {
-  const trees = projects.find(project => project.instance === worktree.instance && project.worktrees?.some(tree => tree.id === worktree.id))?.worktrees
+export function repositoryCheckouts(projects: readonly Project[], worktree: Pick<Worktree, "id">): BranchCheckout[] | null {
+  const trees = projects.find(project => project.worktrees?.some(tree => tree.id === worktree.id))?.worktrees
   return trees?.map(({ id, root, branch }) => ({ id, root, branch })) ?? null
 }
 

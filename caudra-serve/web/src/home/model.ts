@@ -44,7 +44,7 @@ function projectRows(projects: Project[]): ListedSession[] {
         title: session.title || null,
         name: session.title || session.id,
         updatedAt: new Date(session.updated_at * MS_PER_SECOND).toISOString(),
-        ...(project.node === undefined ? {} : { node: project.node, instance: project.instance }),
+        ...(project.node === undefined ? {} : { node: project.node }),
       }))
     )
   )
@@ -62,7 +62,7 @@ function sessionIndex(state: HomeState): Map<string, ListedSession> {
 function openRow(state: HomeState, id: string): ListedSession | undefined {
   const session = Object.hasOwn(state.sessions, id) ? state.sessions[id]! : undefined
   if (session?.cwd == null) return undefined
-  return { id, cwd: session.cwd, title: session.title, name: session.title ?? id, node: session.node, ...(session.instance === undefined ? {} : { instance: session.instance }) }
+  return { id, cwd: session.cwd, title: session.title, name: session.title ?? id, node: session.node }
 }
 
 export interface HomeSessions {
@@ -124,7 +124,7 @@ function lastActive(owner: { sessions: Project["sessions"] }): number {
   return Math.max(0, ...owner.sessions.map((session) => session.updated_at))
 }
 
-const at = (row: SessionGroup) => `${nodeOf(row)}/${row.instance ?? ""}/${row.root}`
+const at = (row: SessionGroup) => `${nodeOf(row)}/${row.root}`
 
 function worktreePlace(project: Project, worktree: Worktree): HomePlace {
   const row = worktreeGroup(worktree)
@@ -165,8 +165,7 @@ export function homePlaces(state: HomeState): HomePlace[] {
 export function soleCheckout(places: HomePlace[]): { place: HomePlace; worktree: Worktree; ref: WorktreeRef } | null {
   const [place, ...rest] = places
   if (place === undefined || rest.length > 0 || place.worktree === null) return null
-  const { instance } = place.group
-  return { place, worktree: place.worktree, ref: { node: nodeOf(place.group), ...(instance === undefined ? {} : { instance }), worktree: place.worktree.id } }
+  return { place, worktree: place.worktree, ref: { node: nodeOf(place.group), worktree: place.worktree.id } }
 }
 
 /** A recent file in the picked row's scope, and the place that holds it. */
@@ -180,7 +179,7 @@ export function homeFiles(state: HomeState, files: RecentFile[], limit: number):
   const found: HomeFile[] = []
   for (const file of files) {
     if (found.length === limit) break
-    const project = projectsOf(state, file.node)?.find((listed) => listed.instance === file.instance && browsable(listed).some((tree) => tree.id === file.worktree))
+    const project = projectsOf(state, file.node)?.find((listed) => browsable(listed).some((tree) => tree.id === file.worktree))
     const tree = project && browsable(project).find((listed) => listed.id === file.worktree)
     if (project === undefined || tree === undefined || !inScope(state, { node: file.node, cwd: tree.root })) continue
     found.push({ file, place: project.worktrees === null ? project.name : `${project.name}${PLACE_SEPARATOR}${worktreeName(tree)}` })

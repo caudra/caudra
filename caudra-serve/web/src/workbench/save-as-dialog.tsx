@@ -129,8 +129,8 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
   const mounts = useApp(useShallow(state => parent ? caudraMountsOf(state, parent).filter(mount => mount.kind !== READ_ONLY_KIND) : []))
   const [place, setPlace] = useState<Place>(WORKTREE_PLACE)
   const target = place === WORKTREE_PLACE ? parent : mounts.find(mount => mount.kind === place) ?? parent
-  const client = useWorkbenchClient(target?.id ?? "", target ? nodeOf(target) : undefined, target?.instance)
-  const parentClient = useWorkbenchClient(parent?.id ?? "", parent ? nodeOf(parent) : undefined, parent?.instance)
+  const client = useWorkbenchClient(target?.id ?? "", target ? nodeOf(target) : undefined)
+  const parentClient = useWorkbenchClient(parent?.id ?? "", parent ? nodeOf(parent) : undefined)
   const [folder, setFolder] = useState("")
   const [name, setName] = useState<string | null>(null)
   const named = useRef(false)
@@ -215,7 +215,7 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
                 <label className="grid min-w-0 gap-1.5 text-sm">
                   Worktree
                   <select aria-label="Worktree" className={SELECT} value={chosen ?? ""} onChange={event => { setChosen(event.target.value); setPlace(WORKTREE_PLACE); setFolder("") }}>
-                    {projects.map(project => <optgroup key={`${nodeOf(project)}/${project.instance ?? ""}/${project.id}`} label={remote ? `${machines[nodeOf(project)]}${PLACE_SEPARATOR}${project.name}` : project.name}>
+                    {projects.map(project => <optgroup key={`${nodeOf(project)}/${project.id}`} label={remote ? `${machines[nodeOf(project)]}${PLACE_SEPARATOR}${project.name}` : project.name}>
                       {browsable(project).map(tree => <option key={keyOf(tree)} value={keyOf(tree)}>{worktreeName(tree)}</option>)}
                     </optgroup>)}
                   </select>

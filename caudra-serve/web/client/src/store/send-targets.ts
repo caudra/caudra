@@ -8,8 +8,8 @@ import type { AppState, TokenStorage } from "@/store"
 export const SEND_TARGETS_KEY = "caudra-send-targets"
 export const MAX_SEND_TARGETS = 200
 
-const projectChoiceSchema = z.strictObject({ node: nodeIdSchema, instance: z.string().optional(), root: z.string() })
-const targetRefSchema = z.strictObject({ id: z.string(), title: z.string(), node: nodeIdSchema, instance: z.string().optional(), cwd: z.string() })
+const projectChoiceSchema = z.object({ node: nodeIdSchema, root: z.string() })
+const targetRefSchema = z.object({ id: z.string(), title: z.string(), node: nodeIdSchema, cwd: z.string() })
 const storedSchema = z.object({
   targets: z.record(z.string(), z.string()),
   sessions: z.record(z.string(), targetRefSchema).default({}),
@@ -40,8 +40,8 @@ export function parseSendTargets(stored: string | null): Stored {
   }
 }
 
-function refOf({ id, title, node, instance, cwd }: TargetRef): TargetRef {
-  return { id, title, node, ...(instance === undefined ? {} : { instance }), cwd }
+function refOf({ id, title, node, cwd }: TargetRef): TargetRef {
+  return { id, title, node, cwd }
 }
 
 export interface SendTargetsState {

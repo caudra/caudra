@@ -23,8 +23,8 @@ function server(reply: unknown) {
 
 test("a file shown in the chat resolves against the session's worktree", () => {
   expect(pageFile({ type: "file", path: "/project/site/my page.html" }, TREE)).toEqual(FILE)
-  expect(pageFile({ type: "file", path: "site/index.html", worktreeId: "other", instance: "two" }, TREE)).toEqual({
-    worktree: { base: "/api/n/self/worktrees/other", instance: "two" },
+  expect(pageFile({ type: "file", path: "site/index.html", worktreeId: "other" }, TREE)).toEqual({
+    worktree: { base: "/api/n/self/worktrees/other" },
     path: "site/index.html"
   })
   expect(() => pageFile({ type: "file", path: "/elsewhere/index.html" }, TREE)).toThrow()
@@ -43,17 +43,10 @@ test("mints a page for the file with the draft and remote choice", async () => {
   expect(JSON.parse(String(sent[0].init?.body))).toEqual({ path: FILE.path, draft: "<p>draft</p>", remote: "once" })
 })
 
-test("a page on an instance carries the instance in its route and address", async () => {
-  const file = { ...FILE, worktree: { ...FILE.worktree, instance: "two" } }
-  const { sent, send } = server({ url: PAGE_URL.replace("/_/", "/two/"), capability: CAPABILITY, remote: REMOTE })
-  await mintPage(file, { remote: "default" }, undefined, send)
-  expect(sent[0].path).toBe("/api/n/self/worktrees/tree/pages?instance=two")
-})
-
 test.each([
   ["another file", PAGE_URL.replace("my%20page", "other")],
   ["another worktree", PAGE_URL.replace("/tree/", "/other/")],
-  ["another instance", PAGE_URL.replace("/_/", "/two/")],
+  ["one process of the node", PAGE_URL.replace("/_/", "/two/")],
   ["a climbing path", PAGE_URL.replace("site/", "site/../site/")]
 ])("refuses a page address of %s", async (_, url) => {
   const { send } = server({ url, capability: CAPABILITY, remote: REMOTE })

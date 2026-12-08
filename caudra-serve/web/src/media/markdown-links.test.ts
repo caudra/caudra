@@ -30,7 +30,7 @@ test("a file at the worktree's top resolves links beside it", () => {
 test("an image beside a worktree file is read from the same worktree, and one beside a stored file has no place", () => {
   const source = { type: "file", path: FILE, worktreeId: "w1", version: "v1" } as const
 
-  expect(imageBeside("./shot.png?raw=1", source)).toEqual({ type: "file", path: "docs/guide/shot.png", worktreeId: "w1", node: undefined, instance: undefined })
+  expect(imageBeside("./shot.png?raw=1", source)).toEqual({ type: "file", path: "docs/guide/shot.png", worktreeId: "w1", node: undefined })
   expect(imageBeside("/abs.png", { type: "file", path: "/home/me/notes/a.md" })).toMatchObject({ path: "/abs.png" })
   expect(imageBeside("img/x.png", { type: "file", path: "/home/me/notes/a.md" })).toMatchObject({ path: "/home/me/notes/img/x.png" })
   expect(imageBeside("x.png", { type: "media", sha256: "a".repeat(64) } as never)).toBeNull()

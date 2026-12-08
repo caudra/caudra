@@ -146,7 +146,7 @@ impl Node {
     fn link_serving(&mut self, rig: &Rig, services: BTreeSet<LinkService>) {
         let parts = parts(&state_dir(&self.state), self.state.path(), services, false);
         let store = LinkStore::open(self.state.path()).unwrap();
-        let process = LinkedProcess::tui(
+        let process = LinkedProcess::headless(
             store,
             NodeParts {
                 memory: true,

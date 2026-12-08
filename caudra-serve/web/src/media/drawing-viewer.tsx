@@ -121,7 +121,7 @@ export default function DrawingViewer({
   source?: Source
 }) {
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const session = useMediaSession()
   const theme = useResolvedTheme()
   const phone = usePhoneLayout()
@@ -153,11 +153,11 @@ export default function DrawingViewer({
   const key = mediaKey(item)
   const shown = useRef(item)
   shown.current = item
-  const target = (): DrawingTarget => ({ tree: worktree(), node, instance, session })
+  const target = (): DrawingTarget => ({ tree: worktree(), node, session })
   useEffect(() => {
     if (snapshot) return
     const controller = new AbortController()
-    readDrawing(shown.current, { tree: worktree(), node, instance, session }, mediaRequest, controller.signal).then(
+    readDrawing(shown.current, { tree: worktree(), node, session }, mediaRequest, controller.signal).then(
       (file) => {
         if (!controller.signal.aborted) setRead({ key, file })
       },
@@ -166,7 +166,7 @@ export default function DrawingViewer({
       }
     )
     return () => controller.abort()
-  }, [key, snapshot, worktree, node, instance, session, attempt])
+  }, [key, snapshot, worktree, node, session, attempt])
   const file = useMemo(
     () =>
       snapshot
@@ -249,7 +249,7 @@ export default function DrawingViewer({
   /** Opens the file at `path` in the worktree that holds the drawing, while the page knows it. */
   const openerOf = (path: string) => {
     if (source?.worktreeId === undefined) return undefined
-    const tree = worktreeRef({ node: nodeOf(source), instance: source.instance, worktree: source.worktreeId })
+    const tree = worktreeRef({ node: nodeOf(source), worktree: source.worktreeId })
     return () => openFile(tree, path)
   }
 
@@ -606,11 +606,11 @@ function FileText({ text }: { text: string }) {
 
 /** Whether `file` is in the worktree whose key is `tree`, as far as either is known. */
 function inTree(file: FileSource, tree: string | null): boolean {
-  return tree === null || file.worktreeId === undefined || worktreeKey(worktreeRef({ node: nodeOf(file), instance: file.instance, worktree: file.worktreeId })) === tree
+  return tree === null || file.worktreeId === undefined || worktreeKey({ node: nodeOf(file), worktree: file.worktreeId }) === tree
 }
 
 function keyOf(file: FileSource): string {
-  return [nodeOf(file), file.instance ?? "", file.worktreeId ?? "", file.path].join("\n")
+  return [nodeOf(file), file.worktreeId ?? "", file.path].join("\n")
 }
 
 function encoded(text: string): Uint8Array<ArrayBuffer> {

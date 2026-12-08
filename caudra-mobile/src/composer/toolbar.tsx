@@ -9,6 +9,7 @@ import { panelTitle, progressText, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import { AUTOPILOT_LABEL, AUTOPILOT_STATES, choiceName, GOAL_LABEL, goalStatus, pendingMode, pendingModeText, pickerOptions, pursuedGoal, type SelectOption } from "@/controls/model"
+import { sessionOn } from "@/nodes/routing"
 import { controlsOf, modelsOf, sessionFeatures, useApp } from "@/store"
 import { OpenSheet } from "~/chat/sheets"
 import { GoalSheet } from "~/composer/goal-sheet"
@@ -63,7 +64,7 @@ export function ComposerToolbar({ session, ready, settings }: { session: ChatSes
   const features = useApp((state) => sessionFeatures(state, session.id))
   const goalState = useApp((state) => controlsOf(state, session.id).goalState)
   const autopilotEvent = useApp((state) => controlsOf(state, session.id).runtime.autopilot)
-  const catalog = useApp((state) => modelsOf(state, session.node, session.instance))
+  const catalog = useApp((state) => modelsOf(state, sessionOn(session.node, session.id)))
   const openSheet = useContext(OpenSheet)
   const [open, setOpen] = useState<string | null>(null)
   const [width, setWidth] = useState(0)

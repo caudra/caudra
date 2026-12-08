@@ -99,13 +99,13 @@ function placeActions(prefix: string, ref: WorktreeRef | null, reachable: boolea
 function PlaceItem({ place, group }: { place: HomePlace; group: string | undefined }) {
   const pick = usePick()
   const node = nodeOf(place.group)
-  const { instance, root } = place.group
+  const { root } = place.group
   const reachable = useApp((state) => machineReachable(state, node))
   const openCenterTab = useApp((state) => state.openCenterTab)
   const openTerminal = useApp((state) => state.openTerminal)
   const mark = usePlaceActivity({ root, node })
   const opens = (tab: CenterTab) => openCenterTab(tab, { group, focus: true })
-  const ref = place.worktree === null ? null : refOf({ node, instance, worktree: place.worktree.id })
+  const ref = place.worktree === null ? null : refOf({ node, worktree: place.worktree.id })
   const actions = placeActions("home-place", ref, reachable, opens, () => void openTerminal(root, undefined, node, group))
   const newSession = `${NEW_SESSION} in ${place.label}`
   return (
@@ -122,7 +122,7 @@ function PlaceItem({ place, group }: { place: HomePlace; group: string | undefin
       actions={
         <>
           {place.worktree !== null && <OriginChip origin={makerOf(place.worktree)} made={MADE_BY} live testId="home-place-origin" className="mx-1" />}
-          <Button type="button" variant="ghost" size="icon-sm" className="shrink-0 pointer-coarse:size-11" title={newSession} aria-label={newSession} data-testid="home-place-new-session" disabled={!reachable} onClick={() => opens({ kind: "chat-new", nonce: randomId(), node, ...(instance === undefined ? {} : { instance }), cwd: root })}>
+          <Button type="button" variant="ghost" size="icon-sm" className="shrink-0 pointer-coarse:size-11" title={newSession} aria-label={newSession} data-testid="home-place-new-session" disabled={!reachable} onClick={() => opens({ kind: "chat-new", nonce: randomId(), node, cwd: root })}>
             <MessageSquarePlusIcon />
           </Button>
           <RowMenu label={`Actions for ${place.label}`} actions={actions} testId="home-place-menu" />
@@ -268,7 +268,7 @@ function GraphSection({ checkout, group }: { checkout: NonNullable<ReturnType<ty
 }
 
 function GraphRows({ worktree, group }: { worktree: WorktreeRef; group: string | undefined }) {
-  const client = useWorkbenchClient(worktree.worktree, worktree.node, worktree.instance)
+  const client = useWorkbenchClient(worktree.worktree, worktree.node)
   const preview = useGraphPreview(client, GRAPH_COMMITS)
   return <GraphPreview preview={preview} worktree={worktree} group={group} />
 }
@@ -348,14 +348,14 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
         <div className={cn("grid min-w-0 gap-6", !phone && places.length > 1 && "grid-cols-2 items-start")}>
           <div className="grid min-w-0 gap-6">
             {resume !== undefined && <Section title={RESUME} testId="home-resume" rows={sessionRows([resume])} limit={1} />}
-            <Section title={RECENT_FILES} testId="home-files" rows={files.map((file) => <FileItem key={`${file.file.node}/${file.file.instance ?? ""}/${file.file.worktree}/${file.file.path}`} file={file} group={group} />)} limit={LIST_ROWS} />
+            <Section title={RECENT_FILES} testId="home-files" rows={files.map((file) => <FileItem key={`${file.file.node}/${file.file.worktree}/${file.file.path}`} file={file} group={group} />)} limit={LIST_ROWS} />
           </div>
           {places.length > 1 && <Section title={PLACES} testId="home-places" rows={places.map((place) => <PlaceItem key={place.key} place={place} group={group} />)} limit={LIST_ROWS} />}
         </div>
         <div className="grid min-w-0 gap-3">
           {older.length > 0 && <Folded id="sessions" title={RECENT_SESSIONS} summary={recentSummary(older, now)} testId="home-recent" rows={sessionRows(older)} />}
           {checkout !== null && <GraphSection checkout={checkout} group={group} />}
-          {cards !== null && cards.length > 0 && <Folded id="cards" title={BOARD_CARDS} summary={count(cards.length, "card")} testId="home-cards" rows={cards.map((card) => <CardItem key={`${card.node}/${card.instance ?? ""}/${card.repository}/${card.card}`} card={card} />)} />}
+          {cards !== null && cards.length > 0 && <Folded id="cards" title={BOARD_CARDS} summary={count(cards.length, "card")} testId="home-cards" rows={cards.map((card) => <CardItem key={`${card.node}/${card.repository}/${card.card}`} card={card} />)} />}
           {apps.length > 0 && <AppsSection apps={apps} summary={count(apps.length, "app")} limit={LIST_ROWS} group={group} now={now} />}
           {machines.length > 0 && <Folded id="machines" title={MACHINES} summary={`${online} online`} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} />}
         </div>

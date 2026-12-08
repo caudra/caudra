@@ -34,7 +34,7 @@ function mountStarter({ cwd, sends, projectTree = [APP] }: { cwd?: string; sends
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement) => {
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement) => {
     store.setState({ activeSessionId: STARTED })
     return STARTED
   })
@@ -75,7 +75,7 @@ test("a session starts where the tab offers, as placed, and gets what was writte
 
   await start(container)
 
-  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, undefined, PLACEMENT]])
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT]])
   expect(submitDraft.mock.calls).toEqual([[STARTED, { text: PROMPT, attachments: [] }, "queue"]])
   expect(complete.mock.calls).toEqual([[STARTED]])
 })

@@ -26,7 +26,7 @@ const SETTLE_FRAMES = 3
 const SIDES = ["old", "new"] as const
 
 type Side = (typeof SIDES)[number]
-type Client = Pick<HostedWorkbench["client"], "worktreeId" | "node" | "instance">
+type Client = Pick<HostedWorkbench["client"], "worktreeId" | "node">
 type PaneSource = FileSource | RevisionSource
 type RenderedDiffProps = {
   kind: RenderedKind
@@ -59,7 +59,7 @@ function sideLabels(query: DiffQuery): Record<Side, string> {
  * After side, else the revision, the Before side at the path a rename left. */
 function sideSource(client: Client, query: DiffQuery, side: Side): PaneSource {
   const target = query.target ?? "working"
-  const routing = { worktreeId: client.worktreeId, node: client.node, instance: client.instance }
+  const routing = { worktreeId: client.worktreeId, node: client.node }
   if (side === "new" && target === "working") return { type: "file", path: query.path, ...routing }
   return {
     type: "revision", ...routing, side, target,

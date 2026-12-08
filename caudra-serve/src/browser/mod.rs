@@ -23,7 +23,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use caudra_agent::tools::native::browser;
+use caudra_agent::tools::native::browser::{self, BrowserReach};
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply};
 use caudra_browser::deck_export::MAX_ENCODED_DECK_BYTES;
@@ -34,6 +34,7 @@ use caudra_browser::wire::{
     BrowserStatus, DevtoolsTicketReply, DevtoolsTicketRequest, InstallProgress, InstallRequest,
     ViewerKind,
 };
+use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
@@ -43,9 +44,10 @@ use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, request_host};
-use crate::instance::{served_elsewhere, serves_here};
+use crate::instance::{BrowserHost, browser_host, serves_here};
 use crate::lifetime::Lifetime;
 use crate::link::{Selection, spawn_blocking};
 use crate::media::{self, PLAYBACK_CACHE, PlayTicketReply, TicketQuery};
@@ -60,16 +62,18 @@ pub use command::{
     preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
     use_browser_profile,
 };
-pub use reach::over_socket_reach;
+pub use reach::browser_reach;
 #[cfg(all(test, not(feature = "web-ui")))]
 pub(crate) use service::NO_PRINT_PAGE;
 use service::ServingError;
 pub(crate) use service::{BrowserState, Browsers, ExportError, project_downloads};
 
-use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket};
+use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket, keep_linked};
+#[cfg(all(test, unix))]
+pub(crate) use reach::{NODE_UNREACHABLE, NOT_SERVING};
 
 const INSTALL_PATH: &str = "/browser/install";
-const PORTS_PATH: &str = "/browser/ports";
+pub(crate) const PORTS_PATH: &str = "/browser/ports";
 pub(crate) const STATUS_PATH: &str = "/browser/{project}/status";
 const PROJECT_PARAMETER: &str = "{project}";
 pub(crate) const VIEWER_TICKET_PATH: &str = "/browser/{project}/viewer/{kind}/ticket";
@@ -102,9 +106,11 @@ const NO_SUCH_TAB: &str = "No such tab in this project's browser";
 pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to the roots of the link limits";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
 const NO_TICKET: &str = "This download link has expired or was never issued";
-const NOT_A_PROJECT: &str = "the session's directory is in no project";
+pub(crate) const NOT_A_PROJECT: &str = "the session's directory is in no project";
 pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
+#[cfg(unix)]
+pub(crate) const RUN_BY_NODE: &str = "This machine's browser runs in `caudra node`.";
 /// The largest agent call is `render.screenshot` of a page at the `render.html` limit, where JSON
 /// escapes a control character to six bytes, a drawing export of the largest deck in base64, or
 /// an upload of the most files it takes in base64, whichever is largest; the rest of the call fits
@@ -183,8 +189,8 @@ pub(crate) fn command_line_routes() -> Router<Arc<NodeState>> {
     )
 }
 
-/// Refuses every browser route but the status while another process serves this node's state
-/// directory as `caudra serve`, which alone runs that state directory's browsers, and stops this
+/// Refuses every browser route but the status while another process runs this node's state
+/// directory's browsers, as its `caudra serve` or its `caudra node` does, and stops this
 /// process's own. The status then says this process runs none, so a hub's lists let go of them.
 pub(crate) async fn unless_served_elsewhere(
     State(state): State<Arc<NodeState>>,
@@ -195,10 +201,11 @@ pub(crate) async fn unless_served_elsewhere(
         return next.run(request).await;
     }
     let state_dir = state.state_dir.clone();
-    if !spawn_blocking(move || served_elsewhere(&state_dir))
+    let node_here = state.kind == ProcessKind::Headless;
+    let host = spawn_blocking(move || browser_host(&state_dir, node_here))
         .await
-        .unwrap_or_default()
-    {
+        .unwrap_or(BrowserHost::Here);
+    if host == BrowserHost::Here {
         return next.run(request).await;
     }
     state
@@ -212,7 +219,12 @@ pub(crate) async fn unless_served_elsewhere(
     if status {
         return next.run(request).await;
     }
-    ApiError::new(StatusCode::CONFLICT, SERVED_ELSEWHERE).into_response()
+    let refusal = match host {
+        #[cfg(unix)]
+        BrowserHost::Node => RUN_BY_NODE,
+        BrowserHost::Serve | BrowserHost::Here => SERVED_ELSEWHERE,
+    };
+    ApiError::new(StatusCode::CONFLICT, refusal).into_response()
 }
 
 /// The viewer socket: a page this server served offers a ticket for it.
@@ -529,11 +541,32 @@ pub(crate) fn serve_sessions(browsers: Arc<Browsers>, runtime: Handle) {
 }
 
 /// Makes the browsers of the `caudra serve` of `state_dir` the ones the sessions a linked
-/// process hosts reach while one runs, and `browsers` while none does.
-pub(crate) fn serve_linked_sessions(browsers: Arc<Browsers>, runtime: Handle, state_dir: StateDir) {
+/// process hosts reach while one runs, else those of its `caudra node` unless `node_here` says
+/// this process is that node, and `browsers` while neither runs. A settings reload keeps it
+/// until `stop`, through [`browser_reach`].
+pub(crate) fn serve_linked_sessions(
+    browsers: Arc<Browsers>,
+    runtime: Handle,
+    state_dir: StateDir,
+    node_here: bool,
+    stop: CancellationToken,
+) {
+    let reach = linked_reach(browsers, runtime, state_dir, node_here);
+    keep_linked(Arc::clone(&reach), stop);
+    browser::install(reach);
+}
+
+/// The reach [`serve_linked_sessions`] installs.
+pub(crate) fn linked_reach(
+    browsers: Arc<Browsers>,
+    runtime: Handle,
+    state_dir: StateDir,
+    node_here: bool,
+) -> Arc<dyn BrowserReach> {
     let places = browsers.own_places();
-    browser::install(Arc::new(Linked {
+    Arc::new(Linked {
         here: InProcess { browsers, runtime },
         served: OverSocket { state_dir, places },
-    }));
+        node_here,
+    })
 }

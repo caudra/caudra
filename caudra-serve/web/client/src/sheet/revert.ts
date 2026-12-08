@@ -28,11 +28,10 @@ export interface Revert {
   expected: string
 }
 
-/** Where the stored version a revert reads lives: its node and instance, and the session whose
- * calls stored it. */
+/** Where the stored version a revert reads lives: its node, and the session whose calls stored
+ * it. */
 export interface RevertSource {
   node?: NodeId
-  instance?: string
   session: string
 }
 
@@ -61,8 +60,8 @@ export function revertCheck(outputs: readonly SheetOutput[], view: RevertView): 
 /** Reads the version `revert` starts from out of the media store through `send` and writes it back
  * with `write`, which refuses once the file no longer holds the version the turn left. Answers the
  * hash written. */
-export async function revertTurn({ preimage, expected }: Revert, { node, instance, session }: RevertSource, send: Send, write: WriteBack): Promise<string> {
-  const url = mediaUrl(preimage.sha256, node, instance)
+export async function revertTurn({ preimage, expected }: Revert, { node, session }: RevertSource, send: Send, write: WriteBack): Promise<string> {
+  const url = mediaUrl(preimage.sha256, node)
   const response = await send(`${url}${url.includes("?") ? "&" : "?"}${new URLSearchParams({ [SESSION_FIELD]: session })}`)
   const { hash } = await write(new Uint8Array(await response.arrayBuffer()), expected)
   return hash

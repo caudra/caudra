@@ -10,8 +10,8 @@ use caudra_config::Feature;
 #[cfg(unix)]
 use caudra_serve::TerminalHolders;
 use caudra_serve::{
-    HeadlessNode, HostSessions, LimitDefaults, LinkStore, LiveNodePolicy, NodeError, NodeLabel,
-    NodeParts, Projects, StatusFeed, pair_unless_paired, print_line,
+    HeadlessNode, HostSessions, LimitDefaults, LinkStore, LiveNodePolicy, NodeClaim, NodeError,
+    NodeLabel, NodeParts, Projects, StatusFeed, pair_unless_paired, print_line,
 };
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
@@ -50,6 +50,10 @@ pub fn run(
         Ok(store) => store,
         Err(refused) => return Ok(failed(&refused.into())),
     };
+    let claim = match NodeClaim::take(&storage) {
+        Ok(claim) => claim,
+        Err(error) => return Ok(failed(&error)),
+    };
     if let Some(file) = invitation_file {
         let url = fs::read_to_string(&file)
             .with_context(|| format!("read the invitation in {}", file.display()))?;
@@ -75,7 +79,7 @@ pub fn run(
     };
     #[cfg(unix)]
     let holders = TerminalHolders::of_node(&parts.state_dir);
-    let node = match HeadlessNode::start(store, parts) {
+    let node = match HeadlessNode::start(store, parts, claim) {
         Ok(node) => node,
         Err(error) => return Ok(failed(&error)),
     };

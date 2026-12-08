@@ -359,19 +359,19 @@ test("reconciling drops what is gone and opens what is new behind the shown tab"
 })
 
 test("file and diff ids name the worktree, the target and the path", () => {
-  expect(A).toBe(`file:${SELF_NODE}//main/a.ts`)
-  expect(tabId({ kind: "file", node: SELF_NODE, instance: "i/1", worktree: "w 1", path: "src/a.ts" })).toBe(`file:${SELF_NODE}/i%2F1/w%201/src/a.ts`)
-  expect(tabId(diff("a.ts", "staged"))).toBe(`diff:${SELF_NODE}//main/staged/a.ts`)
+  expect(A).toBe(`file:${SELF_NODE}/main/a.ts`)
+  expect(tabId({ kind: "file", node: SELF_NODE, worktree: "w/1", path: "src/a.ts" })).toBe(`file:${SELF_NODE}/w%2F1/src/a.ts`)
+  expect(tabId(diff("a.ts", "staged"))).toBe(`diff:${SELF_NODE}/main/staged/a.ts`)
   expect(tabId(diff("a.ts"))).not.toBe(tabId(diff("a.ts", "staged")))
-  expect(tabId({ kind: "diff", ...WORKTREE, path: "a.ts", target: "range", base: "b1", revision: "c2" })).toBe(`diff:${SELF_NODE}//main/range@b1..c2/a.ts`)
-  expect(tabId({ kind: "diff", ...WORKTREE, path: "b/a.ts", from: "a/a.ts", target: "compare", base: "b1" })).toBe(`diff:${SELF_NODE}//main/compare@b1../a%2Fa.ts:b/a.ts`)
+  expect(tabId({ kind: "diff", ...WORKTREE, path: "a.ts", target: "range", base: "b1", revision: "c2" })).toBe(`diff:${SELF_NODE}/main/range@b1..c2/a.ts`)
+  expect(tabId({ kind: "diff", ...WORKTREE, path: "b/a.ts", from: "a/a.ts", target: "compare", base: "b1" })).toBe(`diff:${SELF_NODE}/main/compare@b1../a%2Fa.ts:b/a.ts`)
 })
 
 test("compare ids name the refs of each side, and how they compare", () => {
   const compare: CenterTab = { kind: "compare", ...WORKTREE, base: { rev: "main" }, head: { rev: "feature/x" } }
-  expect(tabId(compare)).toBe(`compare:${SELF_NODE}//main/.../main:/feature%2Fx:`)
-  expect(tabId({ ...compare, direct: true })).toBe(`compare:${SELF_NODE}//main/../main:/feature%2Fx:`)
-  expect(tabId({ ...compare, base: { rev: "main", path: "src" }, head: { path: "src" } })).toBe(`compare:${SELF_NODE}//main/.../main:src/:src`)
+  expect(tabId(compare)).toBe(`compare:${SELF_NODE}/main/.../main:/feature%2Fx:`)
+  expect(tabId({ ...compare, direct: true })).toBe(`compare:${SELF_NODE}/main/../main:/feature%2Fx:`)
+  expect(tabId({ ...compare, base: { rev: "main", path: "src" }, head: { path: "src" } })).toBe(`compare:${SELF_NODE}/main/.../main:src/:src`)
 })
 
 test("compare, compare diff and merge preview tabs round trip beside the tabs stored before them", () => {
@@ -626,8 +626,14 @@ const CHAT_B = tabId(SESSION_B)
 test("a chat tab's id names its session, and a stored one round trips", () => {
   expect(CHAT_A).toBe("chat:a")
   expect(chatTabId("a/b")).toBe("chat:a%2Fb")
-  const layout = placeChat(DEFAULT_LAYOUT, chatTab("a", testNodeId("L"), "i1"), "tab", ids())
+  const layout = placeChat(DEFAULT_LAYOUT, chatTab("a", testNodeId("L")), "tab", ids())
   expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+})
+
+test("a stored tab that named a process of its node loads without it", () => {
+  const layout = placeChat(DEFAULT_LAYOUT, chatTab("a", testNodeId("L")), "tab", ids())
+  const stored = { ...layout, tabs: Object.fromEntries(Object.entries(layout.tabs).map(([id, tab]) => [id, { ...tab, instance: "i1" }])) }
+  expect(parseLayout(JSON.stringify(stored))).toEqual(layout)
 })
 
 test("the focused chat is the chat shown last in the active pane", () => {
@@ -697,8 +703,8 @@ const LINKED = testNodeId("L")
 const PROJECT_ROW = { root: "/work/app", sessions: "/api/n/self/projects/app/sessions" }
 const MAIN_ROW = { root: "/work/app", sessions: "/api/n/self/worktrees/main/sessions" }
 
-test("a project's row and its main checkout's row keep layouts apart, as do two instances, and no row is every project", () => {
-  const keys = [null, PROJECT_ROW, MAIN_ROW, { ...MAIN_ROW, node: LINKED, instance: "i-1" }, { ...MAIN_ROW, node: LINKED, instance: "i-2" }].map(scopeKey)
+test("a project's row and its main checkout's row keep layouts apart, as do two nodes, and no row is every project", () => {
+  const keys = [null, PROJECT_ROW, MAIN_ROW, { ...MAIN_ROW, node: LINKED, sessions: `/api/n/${LINKED}/worktrees/main/sessions` }].map(scopeKey)
   expect(keys[0]).toBe(ALL_SCOPE)
   expect(new Set(keys).size).toBe(keys.length)
 })

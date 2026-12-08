@@ -200,7 +200,7 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
 }
 
 function placeKey(place: SessionPlace): string {
-  return `${place.node}\n${place.instance ?? ""}\n${place.root}`
+  return `${place.node}\n${place.root}`
 }
 
 /** The picker over `anchor` on a wide screen, as a dialog without one, and as a bottom sheet on a

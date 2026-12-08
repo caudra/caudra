@@ -195,10 +195,6 @@ pub struct Cli {
     #[arg(long)]
     pub exit_on_done: bool,
 
-    /// Link this TUI only to the named paired hub; repeat for more hubs. Keeps the local auto-link setting
-    #[arg(long, value_name = "HUB", conflicts_with = "print")]
-    pub link: Vec<String>,
-
     /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a server running on this machine with this state directory
     #[arg(
         long,
@@ -340,7 +336,6 @@ impl Cli {
             .mut_arg("receive_broadcasts", |arg| {
                 arg.hide(off(Feature::AgentMessaging))
             })
-            .mut_arg("link", |arg| arg.hide(off(Feature::Serve)))
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::AgentMessaging))
             })
@@ -2277,8 +2272,6 @@ mod tests {
     const WORK_CREDENTIAL: &str = "work";
     const CREDENTIAL_LOGOUT_NOT_PARSED: &str = "expected a credential logout";
     const MESSAGING_LAUNCH_FLAGS: [&str; 4] = ["name", "topics", "groups", "receive_broadcasts"];
-    const FIRST_HUB: &str = "work";
-    const SECOND_HUB: &str = "home";
     const AGENT_ALIAS: &str = "builder";
     const AGENT_CWD: &str = "/tmp/builder";
     const AGENT_PROFILE: &str = "reviewer";
@@ -2287,12 +2280,8 @@ mod tests {
     const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
 
     #[test]
-    fn tui_hub_selection_is_repeatable_and_keeps_the_link_subcommand() {
-        let cli =
-            Cli::try_parse_from(["caudra", "--link", FIRST_HUB, "--link", SECOND_HUB]).unwrap();
-        assert_eq!(cli.link, [FIRST_HUB, SECOND_HUB]);
-        assert!(cli.command.is_none());
-        assert!(Cli::try_parse_from(["caudra", "--print", "--link", FIRST_HUB]).is_err());
+    fn a_tui_selects_no_hub_and_keeps_the_link_subcommand() {
+        assert!(Cli::try_parse_from(["caudra", "--link", HUB]).is_err());
         let cli = Cli::try_parse_from(["caudra", "link", "list"]).unwrap();
         assert!(matches!(
             cli.command,

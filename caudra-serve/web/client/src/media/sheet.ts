@@ -55,12 +55,11 @@ const CELL_BREAKS = /[\t\r\n]+/g
 /** What a form-encoded value writes for a space. */
 const FORM_SPACE = "+"
 
-/** Where a workbook is read from: the worktree its file paths resolve in, the node and instance,
- * and the root session that shows a stored version. */
+/** Where a workbook is read from: the worktree its file paths resolve in, the node, and the root
+ * session that shows a stored version. */
 export interface SheetTarget {
   tree: MediaWorktree | null
   node?: NodeId
-  instance?: string
   session?: string
 }
 
@@ -92,13 +91,13 @@ export interface LiveSheet {
 export function sheetUrl(source: MediaSource, target: SheetTarget): string {
   if (source.type === "revision") throw new Error(NO_REVISION_SHEET)
   if (source.type === "file") return fileRoute(source, target, SHEET_ROUTE)
-  const { tree, node, instance, session } = target
-  return rerouted(sourceUrl(source, tree, node, instance), (path) => `${path}${SHEET_ROUTE}`, session ? { [SESSION_FIELD]: session } : {})
+  const { tree, node, session } = target
+  return rerouted(sourceUrl(source, tree, node), (path) => `${path}${SHEET_ROUTE}`, session ? { [SESSION_FIELD]: session } : {})
 }
 
 /** The `route` of the worktree that holds `file`, with `fields` set beside the file's own query. */
-function fileRoute(file: FileSource, { tree, node, instance }: SheetTarget, route: string, fields: Record<string, string> = {}): string {
-  return rerouted(sourceUrl(file, tree, node, instance), (path) => path.replace(READ_ROUTE, route), fields)
+function fileRoute(file: FileSource, { tree, node }: SheetTarget, route: string, fields: Record<string, string> = {}): string {
+  return rerouted(sourceUrl(file, tree, node), (path) => path.replace(READ_ROUTE, route), fields)
 }
 
 /** `url` with its path changed by `route` and `fields` set in its query. */
@@ -114,7 +113,7 @@ function rerouted(url: string, route: (path: string) => string, fields: Record<s
 /** The file a stored version of a workbook was written to, as it is now, when it lies in `tree`. */
 export function liveSheet({ source, path }: SheetMedia, tree: MediaWorktree | null): LiveSheet | null {
   if (source.type !== "media" || path === undefined || !tree?.root || path === tree.root || !within(tree.root, path)) return null
-  const file: FileSource = { type: "file", path: path.slice(tree.root.length).replace(/^\/+/, ""), worktreeId: tree.id, node: tree.node, instance: tree.instance }
+  const file: FileSource = { type: "file", path: path.slice(tree.root.length).replace(/^\/+/, ""), worktreeId: tree.id, node: tree.node }
   return { file, path, hash: source.sha256 }
 }
 
@@ -179,7 +178,7 @@ export async function loadWorkbook(item: SheetMedia, target: SheetTarget, send: 
 /** The workbook file of the stored version `item` names, or null once the file holds another. */
 async function fileVersion({ source, path }: SheetMedia, target: SheetTarget, send: Send, signal: AbortSignal): Promise<Workbook | null> {
   if (source.type !== "media" || path === undefined) return null
-  const response = await send(sheetUrl({ type: "file", path, node: source.node, instance: source.instance }, target), { signal })
+  const response = await send(sheetUrl({ type: "file", path, node: source.node }, target), { signal })
   if (response.headers.get(SHEET_HASH_HEADER) === source.sha256) return workbookOf(response)
   await response.body?.cancel()
   return null

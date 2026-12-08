@@ -72,7 +72,7 @@ async function mount(source: Source, build: Build, setup: Partial<AppState> = {}
   })
   const open = mock((_session: unknown, _placement?: unknown) => undefined)
   const focusCenterTab = mock((_id: string) => undefined)
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement): Promise<string | null> => STARTED)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement): Promise<string | null> => STARTED)
   store.setState({ projectTree: [APP, SECOND], open, focusCenterTab, newSession, ...setup } as Partial<AppState>)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${OPEN.id}`] }))
   await router.load()
@@ -173,7 +173,7 @@ test("a session that cannot take the file says why and shows nothing", async () 
 test("typing filters the sessions and adds what the server finds, older and archived, once each", async () => {
   jest.useFakeTimers()
   const asked: boolean[] = []
-  const findSessions = async (_node: NodeId, _instance: string | undefined, _words: string, archived: boolean) => {
+  const findSessions = async (_node: NodeId, _words: string, archived: boolean) => {
     asked.push(archived)
     return { matches: archived ? [PUT_AWAY] : [OLDER, { ...OLDER, id: OPEN.id }], indexing: false }
   }
@@ -204,14 +204,13 @@ test("Ctrl+Enter starts a session in the project picked for a source with none, 
   })
   await press("Enter", { ctrlKey: true })
 
-  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined, "tab"]])
+  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, "tab"]])
   expect(store.getState().drafts[STARTED]?.attachments.map((attachment) => attachment.name)).toEqual([RUN_LOG.label])
   expect(store.getState().lastProject).toEqual({ node: SELF_NODE, root: ROOT })
 })
 
 const LAB = nodeIdSchema.parse("node_38phrs88j1p40fz73ewyzqpehv")
-const LAB_INSTANCE = "lab-1"
-const LAB_MACHINE = { id: LAB, kind: "remote", label: "Lab", online: true, revoked_at: null, instances: [{ instance: LAB_INSTANCE }], sessions: { total: 1, offline: 0 } } as unknown as LinkedNode
+const LAB_MACHINE = { id: LAB, kind: "remote", label: "Lab", online: true, revoked_at: null, instances: [{ instance: "lab-1" }], sessions: { total: 1, offline: 0 } } as unknown as LinkedNode
 const REMOTE: SessionMatch = { id: "remote", title: "Bench the parser", cwd: ROOT, time: "", snippet: [] }
 
 async function searchFor(words: string) {
@@ -220,12 +219,12 @@ async function searchFor(words: string) {
   await act(async () => {})
 }
 
-test("a session that matches only by what was said in it lists, from each process of a linked machine too", async () => {
+test("a session that matches only by what was said in it lists, from a linked machine too", async () => {
   jest.useFakeTimers()
   const asked: string[] = []
-  const findSessions = async (node: NodeId, instance: string | undefined, _words: string, archived: boolean) => {
-    asked.push(`${node}/${instance ?? ""}`)
-    const placed = (match: SessionMatch): SessionMatch => (node === SELF_NODE ? match : { ...match, node, instance })
+  const findSessions = async (node: NodeId, _words: string, archived: boolean) => {
+    asked.push(node)
+    const placed = (match: SessionMatch): SessionMatch => (node === SELF_NODE ? match : { ...match, node })
     return { matches: archived ? [] : node === SELF_NODE ? [placed({ ...OLDER, id: OTHER.id, title: OTHER.title })] : [placed(REMOTE)], indexing: false }
   }
   await mount(FILE, fileBuild, { findSessions, nodeListing: { kind: "listed", nodes: [LAB_MACHINE] } })
@@ -233,14 +232,14 @@ test("a session that matches only by what was said in it lists, from each proces
 
   await searchFor("tokenizer")
 
-  expect(asked.toSorted()).toEqual([`${LAB}/${LAB_INSTANCE}`, `${LAB}/${LAB_INSTANCE}`, `${SELF_NODE}/`, `${SELF_NODE}/`])
+  expect(asked.toSorted()).toEqual([LAB, LAB, SELF_NODE, SELF_NODE])
   expect(rows()).toEqual([OTHER.id, REMOTE.id])
   expect(groupLabels()).toEqual([GROUP_LABELS.suggested, GROUP_LABELS.older])
 })
 
 test("a session picked from a search stays the one the source adds to", async () => {
   jest.useFakeTimers()
-  const findSessions = async (_node: NodeId, _instance: string | undefined, _words: string, archived: boolean) => ({ matches: archived ? [] : [OLDER], indexing: false })
+  const findSessions = async (_node: NodeId, _words: string, archived: boolean) => ({ matches: archived ? [] : [OLDER], indexing: false })
   const { store } = await mount(FILE, fileBuild, { findSessions })
   await openPicker()
   await searchFor("old")
@@ -295,7 +294,7 @@ test("a source that stays in front starts a new session behind the page, with Op
 
   await press("Enter", { ctrlKey: true })
 
-  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined, "background"]])
+  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, "background"]])
   expect(store.getState().drafts[STARTED]?.attachments).toHaveLength(1)
   expect(open).not.toHaveBeenCalled()
   const actions = toasts().flatMap((entry) => ("action" in entry && entry.action && typeof entry.action === "object" && "label" in entry.action ? [entry.action.label] : []))

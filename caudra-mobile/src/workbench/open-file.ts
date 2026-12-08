@@ -13,11 +13,10 @@ function filePlace(state: AppState, sessionId: string, path: string, line?: numb
   const node = sessionNode(state, sessionId)
   const session = state.sessions[sessionId]
   const cwd = session?.cwd ?? null
-  const projects = projectsOf(state, node)?.filter((project) => project.instance === session?.instance) ?? null
-  const tree = selectedWorktree(projects, sessionId, cwd)
+  const tree = selectedWorktree(projectsOf(state, node), sessionId, cwd)
   const file = tree === null ? null : worktreeFile(path, cwd, tree.root)
   if (tree === null || file === null) return null
-  return { node, worktree: tree.id, path: file, ...(tree.instance === undefined ? {} : { instance: tree.instance }), ...(line === undefined ? {} : { line }) }
+  return { node, worktree: tree.id, path: file, ...(line === undefined ? {} : { line }) }
 }
 
 /** Opens a file the session named in the editor. On a miss it lists the server's projects again first, as they may be new. */

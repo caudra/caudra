@@ -132,7 +132,7 @@ export function CloningProjects({ node }: { node: NodeId }) {
   if (!jobs.length) return null
   return <ul className="flex flex-col gap-1.5 px-2 py-1 text-xs">{jobs.map(job => {
     const name = job.request.name ?? job.request.https_url.split("/").at(-1)?.replace(/\.git$/, "") ?? job.request.https_url
-    const retry = () => { void clone(job.request, job.node, job.instance) }
+    const retry = () => { void clone(job.request, job.node) }
     return <ListCard key={job.request.id} className="gap-2 p-2" icon={FolderDownIcon} title={name} data-testid="cloning-project"
       pills={job.running ? <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={CLONING} role="status" /> : job.error && <StatusPill size="sm" tone="error" icon={CircleAlertIcon} label={CLONE_FAILED} />}
       aside={job.running

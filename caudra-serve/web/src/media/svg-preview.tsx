@@ -10,7 +10,7 @@ import { ZoomControls } from "./zoom-controls"
 
 export default function SvgPreview({ item }: { item: FileMedia }) {
   const worktree = useMediaWorktree()
-  const { node, instance } = useMediaTarget()
+  const { node } = useMediaTarget()
   const [url, setUrl] = useState("")
   const [error, setError] = useState("")
   const [reload, setReload] = useState(0)
@@ -25,10 +25,10 @@ export default function SvgPreview({ item }: { item: FileMedia }) {
     const shown = source.current
     const loaded =
       shown.type === "revision"
-        ? mediaRequest(sourceUrl(shown, worktree(), node, instance), { signal: controller.signal })
+        ? mediaRequest(sourceUrl(shown, worktree(), node), { signal: controller.signal })
             .then((response) => response.blob())
             .then(svgDataUrl)
-        : svgFrameTicket(shown, controller.signal, worktree(), mediaRequest, node, instance)
+        : svgFrameTicket(shown, controller.signal, worktree(), mediaRequest, node)
     void loaded.then(
       (frameUrl) => {
         if (!controller.signal.aborted) setUrl(frameUrl)
@@ -38,7 +38,7 @@ export default function SvgPreview({ item }: { item: FileMedia }) {
       }
     )
     return () => controller.abort()
-  }, [key, worktree, reload, node, instance])
+  }, [key, worktree, reload, node])
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label="SVG preview">
       <div className="media-toolbar">

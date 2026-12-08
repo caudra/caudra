@@ -97,7 +97,7 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   const rememberTarget = useApp((state) => state.rememberTarget)
   const rememberProject = useApp((state) => state.rememberProject)
   const show = (to: Candidate) => {
-    open({ id: to.id, title: to.title, cwd: to.cwd, node: to.node, ...(to.instance === undefined ? {} : { instance: to.instance }) }, "tab")
+    open({ id: to.id, title: to.title, cwd: to.cwd, node: to.node }, "tab")
     focusTab(chatTabId(to.id))
     openSession(to.id)
     if (phone) setPanel("chat")
@@ -136,10 +136,10 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
     sendPrepared,
     choose: (to) => rememberTarget(source, to),
     newSession: async (at, prepare) => {
-      const id = await startSession(at.root, undefined, at.node, at.instance, stays ? "background" : "tab")
+      const id = await startSession(at.root, undefined, at.node, stays ? "background" : "tab")
       if (id === null) return false
-      if (place === null) rememberProject({ node: at.node, root: at.root, ...(at.instance === undefined ? {} : { instance: at.instance }) })
-      const started: Candidate = { id, title: NEW_SESSION, node: at.node, ...(at.instance === undefined ? {} : { instance: at.instance }), cwd: at.root, group: "suggested", reasons: [] }
+      if (place === null) rememberProject({ node: at.node, root: at.root })
+      const started: Candidate = { id, title: NEW_SESSION, node: at.node, cwd: at.root, group: "suggested", reasons: [] }
       if (prepare) return sendPrepared(prepare, { to: started })
       rememberTarget(source, started)
       if (stays) toast.success(startedText(at.name), { action: { label: OPEN_CHAT, onClick: (event) => { event.currentTarget.blur(); show(started) } } })

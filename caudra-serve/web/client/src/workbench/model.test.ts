@@ -14,8 +14,6 @@ const ORIGINAL = "original\n"
 const EDITED = "edited\n"
 const EXTERNAL = "external\n"
 const FAILURE = "The disk is full"
-const FIRST_INSTANCE = "first-instance"
-const SECOND_INSTANCE = "second-instance"
 const text = (contents = ORIGINAL, hash = HASH) => ({ kind: "text" as const, contents, hash })
 const doc = (draft = ORIGINAL): Document => ({ path: "src/main.rs", snapshot: text(), draft, revision: 0, saving: false, issue: null, error: null })
 const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0, ignored: false })
@@ -160,15 +158,6 @@ test("resolves the server-listed session worktree before directory heuristics", 
 })
 
 const OUTSIDE: Project = { id: "notes", name: "notes", root: "/notes", sessions: [], worktrees: null }
-
-test.each([null, "s"])("worktree selection for session %s stays within its instance", sessionId => {
-  const projects: Project[] = [{ id: "p", name: "project", root: "/main", sessions: [], worktrees: [
-    { id: "tree", main: true, root: "/main", branch: "main", instance: FIRST_INSTANCE, sessions: [{ id: "s", title: "Session", cwd: "/main", updated_at: 1 }] },
-    { id: "tree", main: true, root: "/main", branch: "main", instance: SECOND_INSTANCE, sessions: [] },
-  ] }]
-  expect(selectedWorktree(projects, sessionId, "/main/src", SECOND_INSTANCE)?.instance).toBe(SECOND_INSTANCE)
-  expect(selectedWorktree(projects, sessionId, "/main/src", "missing-instance")).toBeNull()
-})
 
 test("a project outside git is browsed as a folder, and a worktree inside it wins", () => {
   const nested: Project = { id: "app", name: "app", root: "/notes/app", sessions: [], worktrees: [{ id: "main", main: true, root: "/notes/app", branch: "main", sessions: [] }] }

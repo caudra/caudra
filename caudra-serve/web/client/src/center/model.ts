@@ -35,10 +35,9 @@ export type GroupId = string
 export type Orientation = "horizontal" | "vertical"
 export type Edge = "left" | "right" | "top" | "bottom"
 
-/** A checkout files and diffs come from, on the machine and instance that listed it. */
+/** A checkout files and diffs come from, on the machine that listed it. */
 export interface WorktreeRef {
   node: NodeId
-  instance?: string
   worktree: string
 }
 
@@ -55,10 +54,10 @@ export interface CompareSide {
 export type CenterTab =
   /** The overview of what goes on in the scope, and where new sessions start. */
   | { kind: "home" }
-  /** A session's chat, on the machine and instance it was shown on. */
-  | { kind: "chat"; session: string; node: NodeId; instance?: string }
-  /** A chat yet to start, which asks where, beside `cwd` on `node` and `instance` when given, offering `prompt` as its first. */
-  | { kind: "chat-new"; nonce: string; node?: NodeId; instance?: string; cwd?: string; prompt?: string }
+  /** A session's chat, on the machine it was shown on. */
+  | { kind: "chat"; session: string; node: NodeId }
+  /** A chat yet to start, which asks where, beside `cwd` on `node` when given, offering `prompt` as its first. */
+  | { kind: "chat-new"; nonce: string; node?: NodeId; cwd?: string; prompt?: string }
   | { kind: "change-request"; host: string; repo: string; number: number }
   | { kind: "pull-requests"; host?: string; repo?: string }
   /** An app's UI, at the revision the server runs. */
@@ -178,7 +177,7 @@ export type SavedLayouts = Record<string, SavedLayout>
 
 /** Tells a project row from its main checkout's row, which share a root. */
 export function scopeKey(scope: SessionGroup | null): string {
-  return scope === null ? ALL_SCOPE : `${scope.instance ?? ""}:${scope.sessions}`
+  return scope === null ? ALL_SCOPE : scope.sessions
 }
 
 /** `layouts` with `layout` kept for `scope`, less the ones shown longest
@@ -197,8 +196,8 @@ export function savedTabs(layouts: SavedLayouts): CenterTab[] {
   return Object.values(layouts).flatMap(({ layout }) => Object.values(layout.tabs))
 }
 
-export function chatTab(session: string, node: NodeId, instance?: string): ChatTab {
-  return instance === undefined ? { kind: "chat", session, node } : { kind: "chat", session, node, instance }
+export function chatTab(session: string, node: NodeId): ChatTab {
+  return { kind: "chat", session, node }
 }
 
 export function chatTabId(session: string): TabId {
@@ -227,8 +226,8 @@ export function browserProjectKey(node: NodeId, project: string): string {
   return `${node}/${encodeURIComponent(project)}`
 }
 
-export function worktreeKey({ node, instance, worktree }: WorktreeRef): string {
-  return [node, instance ?? "", worktree].map(encodeURIComponent).join("/")
+export function worktreeKey({ node, worktree }: WorktreeRef): string {
+  return [node, worktree].map(encodeURIComponent).join("/")
 }
 
 export function isWorktreeTab(tab: CenterTab): tab is WorktreeTab {
@@ -244,8 +243,8 @@ function diffRevisions({ target, base, revision }: Extract<CenterTab, { kind: "d
   return revision ? `@${base ? `${base}..` : ""}${revision}` : ""
 }
 
-export function worktreeRef({ node, instance, worktree }: WorktreeRef): WorktreeRef {
-  return instance === undefined ? { node, worktree } : { node, instance, worktree }
+export function worktreeRef({ node, worktree }: WorktreeRef): WorktreeRef {
+  return { node, worktree }
 }
 
 export function tabId(tab: CenterTab): TabId {
@@ -744,13 +743,13 @@ export function reconcileTabs(layout: CenterLayout, drop: (tab: CenterTab) => bo
 }
 
 const commitId = z.string().regex(/^[0-9a-f]+$/)
-const worktreeRefFields = { node: nodeIdSchema, instance: z.string().min(1).optional(), worktree: z.string().min(1) }
+const worktreeRefFields = { node: nodeIdSchema, worktree: z.string().min(1) }
 const worktreeFields = { ...worktreeRefFields, path: z.string().min(1) }
 const compareSide = z.strictObject({ rev: z.string().min(1).max(MAX_REVISION_SPEC).optional(), path: z.string().min(1).optional() })
 const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("home") }),
-  z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema, instance: z.string().min(1).optional() }),
-  z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional(), cwd: z.string().min(1).optional(), prompt: z.string().optional() }),
+  z.strictObject({ kind: z.literal("chat"), session: z.string().min(1), node: nodeIdSchema }),
+  z.strictObject({ kind: z.literal("chat-new"), nonce: z.string().min(1), node: nodeIdSchema.optional(), cwd: z.string().min(1).optional(), prompt: z.string().optional() }),
   z.strictObject({ kind: z.literal("change-request"), host: z.string().min(1), repo: z.string().min(1), number: z.number().int().positive() }),
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("app"), app: z.string().regex(APP_NAME) }),
@@ -813,6 +812,20 @@ function upgradeSingleChat(stored: unknown): unknown {
   return { ...layout, version: LAYOUT_VERSION, groups, tabs }
 }
 
+/** `stored` less the process of its node it named, which tabs and scopes
+ * saved before the hub routed each session to its holder did. */
+function withoutInstance(stored: unknown): unknown {
+  if (stored === null || typeof stored !== "object" || !("instance" in stored)) return stored
+  const { instance: _, ...rest } = stored
+  return rest
+}
+
+function withoutInstances(stored: unknown): unknown {
+  const layout = stored as { tabs?: unknown } | null
+  if (layout?.tabs === null || typeof layout?.tabs !== "object") return stored
+  return { ...layout, tabs: Object.fromEntries(Object.entries(layout.tabs).map(([id, tab]) => [id, withoutInstance(tab)])) }
+}
+
 /** The layout `text` holds, repaired to keep every rule the operations
  * keep, or the default one. A placeholder for a page never made goes, since
  * opening it again would make another page. */
@@ -825,7 +838,7 @@ export function parseLayout(text: string | null): CenterLayout {
   }
 }
 
-const scopeSchema = z.strictObject({ root: z.string().min(1), sessions: z.string().min(1), node: nodeIdSchema.optional(), instance: z.string().min(1).optional() })
+const scopeSchema = z.preprocess(withoutInstance, z.strictObject({ root: z.string().min(1), sessions: z.string().min(1), node: nodeIdSchema.optional() }))
 const layoutsSchema = z.strictObject({
   version: z.literal(LAYOUTS_VERSION),
   sets: z.record(z.string(), z.strictObject({ scope: scopeSchema.nullable(), layout: z.unknown(), used: z.number() })),
@@ -844,13 +857,12 @@ export function parseLayouts(text: string | null): SavedLayouts {
     return {}
   }
   const layouts: SavedLayouts = {}
-  const kept = Object.entries(parsed.sets)
-    .filter(([key, { scope }]) => key === scopeKey(scope))
-    .sort(([, a], [, b]) => b.used - a.used)
+  const kept = Object.values(parsed.sets)
+    .sort((a, b) => b.used - a.used)
     .slice(0, MAX_SAVED_SCOPES)
-  for (const [, { scope: stored, layout, used }] of kept) {
+  for (const { scope: stored, layout, used } of kept) {
     const scope = stored && { ...stored, sessions: canonicalNodePath(stored.sessions) }
-    layouts[scopeKey(scope)] = { scope, layout: repairLayout(layout), used }
+    layouts[scopeKey(scope)] ??= { scope, layout: repairLayout(layout), used }
   }
   return layouts
 }
@@ -862,7 +874,7 @@ export function storedLayouts(layouts: SavedLayouts): string {
 function repairLayout(stored: unknown): CenterLayout {
   let parsed: z.infer<typeof layoutSchema>
   try {
-    const result = layoutSchema.safeParse(upgradeSingleChat(stored))
+    const result = layoutSchema.safeParse(withoutInstances(upgradeSingleChat(stored)))
     if (!result.success) return DEFAULT_LAYOUT
     parsed = result.data
   } catch {

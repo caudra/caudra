@@ -152,6 +152,10 @@ struct Leasing {
     /// The link each hub is linked over now, by a token its end names.
     links: HashMap<String, (u64, Control)>,
     next_link: u64,
+    /// The token of the link to the node of this state, over which a TUI
+    /// hears what the hub that manages the machine lends. A link of that
+    /// hub's own never takes its place.
+    through_node: Option<u64>,
     /// Moves for a hub each time it withdraws a credential, so no answer to
     /// a request asked before reaches a caller or the pool.
     generations: HashMap<String, u64>,
@@ -450,12 +454,43 @@ impl HubLeases {
         }
     }
 
+    /// The hub that manages this node now, `None` when none does or the
+    /// pins cannot be read.
+    pub(super) fn managing_hub(&self) -> Option<String> {
+        managing(&self.managers)
+            .inspect_err(
+                |error| tracing::warn!(%error, "could not read which hub manages this node"),
+            )
+            .ok()
+            .flatten()
+            .map(|(hub, _)| hub)
+    }
+
     /// Takes `control` as the way to `hub` until the returned guard drops.
     pub(super) fn linked(&self, hub: &str, control: Control) -> LinkedHub<'_> {
+        self.link(hub, control, false)
+    }
+
+    /// Takes `control`, a link to the node of this state that relays what
+    /// `hub` lends, as the way to `hub` until the returned guard drops.
+    pub(super) fn linked_through_node(&self, hub: &str, control: Control) -> LinkedHub<'_> {
+        self.link(hub, control, true)
+    }
+
+    fn link(&self, hub: &str, control: Control, through_node: bool) -> LinkedHub<'_> {
         let mut leasing = self.leasing();
         leasing.next_link += 1;
         let token = leasing.next_link;
-        leasing.links.insert(hub.to_owned(), (token, control));
+        let relayed = leasing
+            .links
+            .get(hub)
+            .is_some_and(|(held, _)| leasing.through_node == Some(*held));
+        if through_node {
+            leasing.through_node = Some(token);
+        }
+        if through_node || !relayed {
+            leasing.links.insert(hub.to_owned(), (token, control));
+        }
         LinkedHub {
             leases: self,
             hub: hub.to_owned(),
@@ -478,6 +513,9 @@ impl HubLeases {
                 return;
             }
             leasing.links.remove(hub);
+            if leasing.through_node == Some(token) {
+                leasing.through_node = None;
+            }
             if leasing.mcp_by(hub).is_some() {
                 let before = leasing.mcp_servers().to_vec();
                 leasing.mcp = None;
@@ -1107,7 +1145,7 @@ impl HubLeases {
         Ok(key)
     }
 
-    fn control(&self, hub: &str) -> Option<Control> {
+    pub(super) fn control(&self, hub: &str) -> Option<Control> {
         self.leasing()
             .links
             .get(hub)

@@ -36,7 +36,6 @@ export interface OutboxEntry {
   /** Where its session lives, so a fresh start can load the session to send it. */
   cwd?: string | null
   node?: NodeId
-  instance?: string
 }
 
 const storedSchema = z.object({
@@ -52,7 +51,6 @@ const storedSchema = z.object({
       sent: z.literal(true).optional(),
       cwd: z.string().nullable().optional(),
       node: nodeIdSchema.optional(),
-      instance: z.string().optional(),
     })
   ),
 })
@@ -81,8 +79,8 @@ export function waitingIn(outbox: readonly OutboxEntry[], sessionId: string): Ou
  * out, and no draft, which the content gives back. */
 export function outboxText(outbox: readonly OutboxEntry[]): string {
   const prompts = outbox.map((entry) => {
-    const { sessionId, promptId, messageId, text, content, createdAt, cwd, node, instance } = entry
-    return { sessionId, promptId, messageId, text, content, createdAt, ...(mayHaveSent(entry) && { sent: true }), cwd, node, instance }
+    const { sessionId, promptId, messageId, text, content, createdAt, cwd, node } = entry
+    return { sessionId, promptId, messageId, text, content, createdAt, ...(mayHaveSent(entry) && { sent: true }), cwd, node }
   })
   return JSON.stringify({ version: OUTBOX_VERSION, prompts })
 }

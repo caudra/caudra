@@ -5,7 +5,7 @@ import type { Failure } from "@/chat/machine/messages"
 import type { CommissionView } from "@/inbox/api"
 import { parseNodeId, shortNodeId } from "@/lib/node-id"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { chooseInstance, type InstanceTarget } from "@/nodes/routing"
+import type { SocketTarget } from "@/nodes/routing"
 import type { NodeListing } from "@/store/nodes"
 
 /** What the live view says before a reason it cannot show the work. */
@@ -33,7 +33,7 @@ export interface Watch {
   scope: WatchScope
   /** The socket this scope opened, once it opened one. */
   channel: number | null
-  target: InstanceTarget | null
+  target: SocketTarget | null
   availability: Availability
   transcript: ChatSession
   spans: readonly Span[]
@@ -46,7 +46,7 @@ export interface WatchModel {
 }
 
 /** Where the view opens, as the hub and the linked nodes tell it, or why it cannot. */
-export type Place = { machine: string; target: InstanceTarget } | { machine: string | null; reason: string }
+export type Place = { machine: string; target: SocketTarget } | { machine: string | null; reason: string }
 
 export type WatchMsg =
   | { type: "Watch"; commission: string }
@@ -64,7 +64,7 @@ export type WatchMsg =
 
 export type WatchEffect =
   | { type: "Read"; commission: string }
-  | { type: "Open"; channel: number; target: InstanceTarget }
+  | { type: "Open"; channel: number; target: SocketTarget }
   | { type: "Observe"; channel: number; sessionId: string; commission?: string }
   | { type: "Shut"; channel: number }
 
@@ -96,11 +96,8 @@ export function placeOf(view: CommissionView, listing: NodeListing | null): Plac
   const listed = listedAt(listing, node)
   if (node === null || listed === undefined || listed.revoked_at !== null) return { machine, reason: notLinked(machine) }
   if (!listed.online || listed.instances.length === 0) return { machine, reason: offline(machine) }
-  try {
-    return { machine, target: { node, instance: chooseInstance(listed, { savedSession: true }) } }
-  } catch (error) {
-    return { machine, reason: error instanceof Error ? error.message : String(error) }
-  }
+  const session = view.live?.session
+  return { machine, target: session === undefined ? { node } : { node, session } }
 }
 
 const SPAN_WORDS: Record<Span["kind"], string> = {

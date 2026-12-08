@@ -4,7 +4,7 @@ import { shallow } from "zustand/shallow"
 
 import { useAppSessionUsers } from "@/headless/use-apps"
 import { shared } from "@/lib/share"
-import { SELF_NODE, nodeIdSchema, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { SessionMatch } from "@/sessions/api"
 import {
   foundCandidates,
@@ -27,8 +27,7 @@ import { linkedMachines, useApp } from "@/store"
 export const SEARCH_DELAY_MS = 250
 const NOTHING_FOUND: Candidate[] = []
 
-type Searched = { node: NodeId; instance?: string }
-type Answer = Searched & { archived: boolean; matches: SessionMatch[]; indexing: boolean }
+type Answer = { node: NodeId; archived: boolean; matches: SessionMatch[]; indexing: boolean }
 
 type Ranking = { key: string; inputs: RankState; signals: Signals; ranked: Ranked }
 
@@ -51,22 +50,12 @@ export function useCandidates(source: Source, { routed, visits, linked, except, 
   })
 }
 
-function searchedKey({ node, instance }: Searched): string {
-  return instance === undefined ? node : `${node}\n${instance}`
-}
-
-function searchedOf(key: string): Searched {
-  const [node, instance] = key.split("\n")
-  return { node: nodeIdSchema.parse(node), ...(instance === undefined ? {} : { instance }) }
-}
-
-/** What the server finds for `query` beyond `shown` and `except`, and each process of every linked
- * machine, older and archived sessions alike, asked once the typing pauses and again while an index
+/** What the server and every linked machine find for `query` beyond `shown` and `except`, older
+ * and archived sessions alike, asked once the typing pauses and again while an index
  * catches up. */
 function useFoundSessions(query: string, shown: readonly Candidate[], except?: string): { found: Candidate[]; searching: boolean; indexing: boolean } {
   const searched = useApp(
-    useShallow((state) => [SELF_NODE, ...linkedMachines(state).flatMap((machine) =>
-      machine.instances.length === 0 ? [machine.id] : machine.instances.map(({ instance }) => searchedKey({ node: machine.id, instance })))])
+    useShallow((state) => [SELF_NODE, ...linkedMachines(state).map((machine) => machine.id)])
   )
   const findSessions = useApp((state) => state.findSessions)
   const [answers, setAnswers] = useState<Answer[]>([])
@@ -77,17 +66,16 @@ function useFoundSessions(query: string, shown: readonly Candidate[], except?: s
     setSearching(words !== "")
     if (words === "") return
     let disposed = false
-    const ask = async (key: string, archived: boolean) => {
-      const where = searchedOf(key)
+    const ask = async (node: NodeId, archived: boolean) => {
       for (let indexing = true; indexing && !disposed; ) {
-        const answer = await findSessions(where.node, where.instance, words, archived)
+        const answer = await findSessions(node, words, archived)
         if (disposed) return
         indexing = answer.indexing
-        setAnswers((previous) => [...previous.filter((other) => searchedKey(other) !== key || other.archived !== archived), { ...where, archived, ...answer }])
+        setAnswers((previous) => [...previous.filter((other) => other.node !== node || other.archived !== archived), { node, archived, ...answer }])
       }
     }
     const timer = setTimeout(() => {
-      const asked = searched.flatMap((key) => [false, true].map((archived) => ask(key, archived).catch((error: unknown) => console.debug("Caudra did not search a machine's sessions", error))))
+      const asked = searched.flatMap((node) => [false, true].map((archived) => ask(node, archived).catch((error: unknown) => console.debug("Caudra did not search a machine's sessions", error))))
       void Promise.all(asked).then(() => {
         if (!disposed) setSearching(false)
       })

@@ -2,7 +2,7 @@ import type { AppSessionUser } from "@/apps/api"
 import { worktreeFileMention, worktreePathIn, type Attachment, type Context } from "@/composer/draft"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { within } from "@/lib/paths"
-import { checkoutAt, inProject, placeLabel, type Project, type ProjectSession } from "@/projects/api"
+import { checkoutAt, inProject, placeLabel, type ProjectSession } from "@/projects/api"
 import type { ListedSession, SessionMatch } from "@/sessions/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
 import { sourceKey, type Source, type WorktreeFile } from "@/sessions/source"
@@ -48,7 +48,6 @@ export interface Candidate {
   id: string
   title: string
   node: NodeId
-  instance?: string
   cwd: string
   group: TargetGroup
   reasons: string[]
@@ -147,14 +146,14 @@ export function attachmentsWaiting(count: number): string {
   return `${count} attachment${count === 1 ? "" : "s"} waiting`
 }
 
-function projectRow(session: ProjectSession, project: Project, node: NodeId): ListedSession {
+function projectRow(session: ProjectSession, node: NodeId): ListedSession {
   return {
     id: session.id,
     cwd: session.cwd,
     title: session.title || null,
     name: session.title || UNTITLED,
     updatedAt: new Date(session.updated_at * 1000).toISOString(),
-    ...(node === SELF_NODE ? {} : { node, instance: project.instance }),
+    ...(node === SELF_NODE ? {} : { node }),
   }
 }
 
@@ -171,7 +170,7 @@ export function targetGone(state: AppState, target: Pick<TargetRef, "id" | "node
 }
 
 function refRow(ref: TargetRef): ListedSession {
-  return { id: ref.id, cwd: ref.cwd, title: ref.title, name: ref.title, node: ref.node, ...(ref.instance === undefined ? {} : { instance: ref.instance }) }
+  return { id: ref.id, cwd: ref.cwd, title: ref.title, name: ref.title, node: ref.node }
 }
 
 /** Every session the page knows of and could add to: those lists showed, those the projects of
@@ -186,11 +185,11 @@ function knownSessions(state: RankState, gone: ReadonlySet<string>): ListedSessi
   for (const row of Object.values(state.known)) add(row)
   for (const node of [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)]) {
     for (const project of projectsOf(state, node) ?? []) {
-      for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) add(projectRow(session, project, node))
+      for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) add(projectRow(session, node))
     }
   }
   for (const session of Object.values(state.sessions)) {
-    if (session.cwd !== null) add({ id: session.id, cwd: session.cwd, title: session.title, name: session.title ?? UNTITLED, node: session.node, instance: session.instance })
+    if (session.cwd !== null) add({ id: session.id, cwd: session.cwd, title: session.title, name: session.title ?? UNTITLED, node: session.node })
   }
   const { remembered } = state
   if (remembered !== null && Object.hasOwn(state.targetSessions, remembered)) add(refRow(state.targetSessions[remembered]!))
@@ -296,7 +295,7 @@ export function rankTargets(state: RankState, source: Source, signals: Signals):
     else if (pill === "working") group = "working"
     else if (finished++ < MAX_FINISHED) group = "finished"
     else return []
-    const candidate: Candidate = { id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), ...(row.instance === undefined ? {} : { instance: row.instance }), cwd: row.cwd, group, reasons }
+    const candidate: Candidate = { id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), cwd: row.cwd, group, reasons }
     const reachable = !nodeOffline(state, candidate.node) && takes(candidate)
     if (remembered === null && target === null && reachable && suited !== null) target = candidate
     if (row.id === remembered && reachable) target = candidate
@@ -328,7 +327,6 @@ export function foundCandidates(matches: readonly SessionMatch[], archived: bool
       id: match.id,
       title: match.title || UNTITLED,
       node: nodeOf(match),
-      ...(match.instance === undefined ? {} : { instance: match.instance }),
       cwd: match.cwd,
       group: archived ? "archived" : "older",
       reasons: [],
@@ -342,10 +340,6 @@ export function candidatePlace(state: AppState, candidate: Candidate): { project
   return { project: placeLabel(candidate.cwd, projectsOf(state, node) ?? []), machine: machineLabel(state, node) }
 }
 
-function placeOf(project: Project, node: NodeId, root: string, name: string): SessionPlace {
-  return { node, ...(project.instance === undefined ? {} : { instance: project.instance }), root, name }
-}
-
 /** Where a new session for `source` starts, or null for a source with no project, whose user picks one. */
 export function sourcePlace(state: AppState, source: Source): SessionPlace | null {
   switch (source.kind) {
@@ -357,12 +351,12 @@ export function sourcePlace(state: AppState, source: Source): SessionPlace | nul
       const found = checkoutAt(directory, projects)
       if (found === undefined) return null
       const root = source.kind === "file" ? source.root : (found.worktree?.root ?? found.project.root)
-      return placeOf(found.project, node, root, placeLabel(root, projects))
+      return { node, root, name: placeLabel(root, projects) }
     }
     case "browser": {
       const node = projectNode(state, source.node)
       const project = projectsOf(state, node)?.find((listed) => listed.id === source.project)
-      return project === undefined ? null : placeOf(project, node, project.root, project.name)
+      return project === undefined ? null : { node, root: project.root, name: project.name }
     }
     default:
       return null
@@ -374,7 +368,7 @@ export function sourcePlace(state: AppState, source: Source): SessionPlace | nul
 export function projectChoices(state: AppState): SessionPlace[] {
   return [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)].flatMap((node) => {
     const machine = node === SELF_NODE ? null : machineLabel(state, node)
-    return (projectsOf(state, node) ?? []).map((project) => placeOf(project, node, project.root, machine === null ? project.name : `${project.name} · ${machine}`))
+    return (projectsOf(state, node) ?? []).map((project) => ({ node, root: project.root, name: machine === null ? project.name : `${project.name} · ${machine}` }))
   })
 }
 
@@ -382,7 +376,7 @@ export function projectChoices(state: AppState): SessionPlace[] {
  * last while it is still listed, else the first. */
 export function defaultProject(state: AppState, choices: readonly SessionPlace[]): SessionPlace | null {
   const last = state.lastProject
-  return choices.find((choice) => last !== null && choice.node === last.node && choice.root === last.root && choice.instance === last.instance) ?? choices[0] ?? null
+  return choices.find((choice) => last !== null && choice.node === last.node && choice.root === last.root) ?? choices[0] ?? null
 }
 
 /** Adds what `build` makes for `target` to its draft and keeps `target` as the session `source`

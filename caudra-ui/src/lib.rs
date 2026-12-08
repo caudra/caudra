@@ -262,7 +262,9 @@ pub(crate) use agent::AgentCommand;
 pub use components::commission_watch::{
     LIVE_VIEW_OFFLINE, LIVE_VIEW_PRIVATE, LIVE_VIEW_READ_ONLY_UNSUPPORTED,
 };
-pub use components::link_modal::{ClientsSeen, HubPhase, LinkCondition, LinkStatus, LinkedHub};
+pub use components::link_modal::{
+    ClientsSeen, HubPhase, LinkCondition, LinkStatus, LinkedHub, NodeLink,
+};
 pub use event_loop::{
     Access, AttachLister, CommissionDesk, DeskError, EventLoopParams, LinkCommand, LinkControl,
     LinkedTabs, ModelsListed, OwnerCommission, ServerMover, SessionAddress, SettingsReloader,

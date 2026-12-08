@@ -15,7 +15,7 @@ use axum::body::Body;
 use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
 use caudra_link::control::{
     ADDRESSES_FEATURE, Control, Counter, Holder, InventorySession, LeaseResource, Message,
-    StatusActivity, StatusShell, StatusSubagent,
+    ProcessKind, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::random_id;
 use caudra_link::{
@@ -23,7 +23,7 @@ use caudra_link::{
     PIPE_CAPACITY, PublicIdentity, Responder,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{NodeId, SessionId};
+use caudra_storage::id::{NodeId, SessionId, SessionRef};
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
@@ -33,21 +33,25 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use tokio::sync::watch;
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
+use super::acp_scope;
 use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
-use super::hub_leases::{HubLeases, TERMS_CHECKED_EVERY};
+use super::hub_leases::{HubLeases, LinkedHub, TERMS_CHECKED_EVERY};
+use super::lending_relay::LendingRelay;
 use super::library_sync::keep_library;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
-use super::moves::{Asked, Moves};
+use super::moves::{Asked, Moves, Runner, Tenures};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
+use super::relay::relay;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
-    BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING,
+    BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING, blocking,
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
@@ -76,6 +80,9 @@ const FROM_HUB: [ChannelKind; 4] = [
     ChannelKind::Agent,
     ChannelKind::Native,
 ];
+/// What the node of a TUI's state opens toward it: a paired hub's channel
+/// to one session the TUI holds, relayed.
+const FROM_NODE: [ChannelKind; 2] = [ChannelKind::Acp, ChannelKind::Native];
 
 /// One session a node holds, as it tells its hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +98,72 @@ pub(crate) struct NodeSession {
 pub(crate) trait SessionSource: Send + Sync {
     /// Every session the node holds, private ones left out. Blocks.
     fn sessions(&self) -> Vec<NodeSession>;
+}
+
+/// One session a TUI linked to the node runs, which the node shows its
+/// paired hubs as one of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TuiSession {
+    pub id: SessionId,
+    pub name: SessionName,
+    pub project: String,
+    pub runner: Runner,
+    /// What the TUI last told the session does, `None` until it told.
+    pub told: Option<Told>,
+}
+
+/// What a status message tells a session does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Told {
+    pub state: String,
+    pub needs_attention: bool,
+    pub activity: Option<StatusActivity>,
+}
+
+/// The link to the TUI that holds a session, and the claim it holds it
+/// under, which ends once the TUI lets the session go, its tenure of it
+/// changes, or its link ends.
+#[derive(Clone)]
+pub(crate) struct TuiRoute {
+    pub link: Link,
+    pub claim: u64,
+}
+
+/// The sessions the TUIs linked to a node run.
+pub(crate) trait TuiSessions: Send + Sync {
+    /// Each session a linked TUI holds and shows.
+    fn sessions(&self) -> Vec<TuiSession>;
+    /// The link to the TUI that holds and shows `session`, while one does.
+    fn route(&self, session: SessionId) -> Option<TuiRoute>;
+    /// Marked each time what [`Self::sessions`] answers may have changed.
+    fn changes(&self) -> watch::Receiver<()>;
+    /// Marked each time a linked TUI tells that a list it serves may have
+    /// changed.
+    fn lists(&self) -> watch::Receiver<()>;
+}
+
+/// The sessions of a node's TUIs, which the node shows a paired hub as its
+/// own, numbered under tenures of their own.
+#[derive(Clone)]
+pub(crate) struct Relayed {
+    pub tuis: Arc<dyn TuiSessions>,
+    pub tenures: Arc<Tenures>,
+    /// What passes the hub's lending on to the TUIs and their requests back.
+    pub lending: Arc<LendingRelay>,
+}
+
+/// What a hub lends this process over a link.
+#[derive(Clone, Copy)]
+enum Lending<'a> {
+    /// The hub at the other end lends to this process, and to the TUIs
+    /// `relay` passes it on to.
+    Direct {
+        leases: &'a HubLeases,
+        relay: Option<&'a LendingRelay>,
+    },
+    /// The node of this state at the other end relays what the hub that
+    /// manages the machine lends.
+    ThroughNode(&'a HubLeases),
 }
 
 /// The sessions an ACP host runs, each named as the node's store names it
@@ -148,6 +221,8 @@ pub(crate) struct Served {
     pub node_key: NodeId,
     /// What it answers a Move from the server of its state with.
     pub moves: Moves,
+    /// The sessions of its TUIs it shows as its own, to a paired hub only.
+    pub relayed: Option<Relayed>,
 }
 
 impl Served {
@@ -171,7 +246,8 @@ pub(crate) struct NativeHost {
 
 /// Serves the hub at the other end of `link`, whose key is `hub`, until the
 /// link ends: every channel the hub opens, and the node's sessions as they
-/// change.
+/// change. `through_node` holds what a TUI leases when the other end is the
+/// node of its state.
 pub(crate) async fn serve_link(
     link: Link,
     hub: &PublicIdentity,
@@ -179,9 +255,18 @@ pub(crate) async fn serve_link(
     policy: Option<(LiveNodePolicy, Counter)>,
     activity: Option<(LinkActivity, Hub)>,
     pins: Option<Arc<LinkStore>>,
+    through_node: Option<Arc<HubLeases>>,
 ) -> CloseCode {
     let served = Arc::new(served);
     let hub = hub.node_id().to_string();
+    let lending = match (&pins, &through_node) {
+        (Some(store), _) => Some(Lending::Direct {
+            leases: store.hub_leases(),
+            relay: served.relayed.as_ref().map(|relayed| &*relayed.lending),
+        }),
+        (None, Some(leases)) => Some(Lending::ThroughNode(leases)),
+        (None, None) => None,
+    };
     let mut channels = JoinSet::new();
     let accepting = async {
         loop {
@@ -235,14 +320,21 @@ pub(crate) async fn serve_link(
     let ended = future::or(
         future::or(future::or(accepting, disabled), library),
         future::or(
-            future::or(policies, tell_changes(&link, &served.projects)),
+            future::or(
+                policies,
+                tell_changes(
+                    &link,
+                    &served.projects,
+                    served.relayed.as_ref().map(|relayed| relayed.tuis.lists()),
+                ),
+            ),
             future::or(
                 announce(&link, &served),
                 hear(
                     &link,
                     pins.as_deref().map(|store| store as &dyn HubPins),
                     pins.as_deref().map(LinkStore::direct_offers),
-                    pins.as_deref().map(|store| &**store.hub_leases()),
+                    lending,
                     &hub,
                     &served.moves,
                     Some(&*served.node),
@@ -267,6 +359,20 @@ pub(crate) async fn serve_link(
 /// node hears of one.
 pub(super) fn admit_from_hub(header: &OpenHeader) -> Result<(), LinkError> {
     if FROM_HUB.iter().any(|kind| header.kind == kind.as_str()) && acts_as_it_may(header) {
+        Ok(())
+    } else {
+        Err(LinkError::Closed(CloseCode::PolicyDenied))
+    }
+}
+
+/// Admits only the channels the node of a TUI's state relays to it, each
+/// to one session, before the TUI hears of one. The TUI then admits that
+/// session as it would for a hub.
+pub(super) fn admit_from_node(header: &OpenHeader) -> Result<(), LinkError> {
+    if FROM_NODE.iter().any(|kind| header.kind == kind.as_str())
+        && header.session.is_some()
+        && acts_as_it_may(header)
+    {
         Ok(())
     } else {
         Err(LinkError::Closed(CloseCode::PolicyDenied))
@@ -306,12 +412,35 @@ async fn serve_channel(
             "the hub opened a channel"
         );
     }
+    if served.relayed.is_some()
+        && let Some(session) = addressed(&header, served.node_key)
+        && let Some(route) = claimed(&served, session).await
+    {
+        let routed = (session, route);
+        return relay_to_tui(header, responder, control, served, routed, policy, activity).await;
+    }
     if kind == ChannelKind::Native.as_str() {
         let host = served.native_host();
         return serve_native(header, responder, host, control, policy, activity).await;
     }
     let agent = kind == ChannelKind::Agent.as_str();
     let acp = agent || kind == ChannelKind::Acp.as_str();
+    let session = if kind == ChannelKind::Acp.as_str() && header.session.is_some() {
+        match acp_admitted(&header, Arc::clone(&served.sessions)).await {
+            Ok(session) => Some(session),
+            Err(code) => {
+                tracing::debug!(
+                    ?code,
+                    session = header.session,
+                    "refused an ACP channel for a session this process does not serve"
+                );
+                let _ = responder.refuse(code);
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let paused = agent
         && policy.as_ref().is_some_and(|(policy, _)| {
             let snapshot = policy.subscribe().borrow().clone();
@@ -337,7 +466,7 @@ async fn serve_channel(
         .map(|(activity, hub)| activity.client(&hub));
     let serving = async {
         if acp {
-            serve_acp(channel, served.node.as_ref(), header, agent).await;
+            serve_acp(channel, served.node.as_ref(), header, session, agent).await;
         } else {
             let caller = HubCaller {
                 hub,
@@ -363,10 +492,132 @@ async fn serve_channel(
     }
 }
 
+/// The session `header` opens an `acp` or `native` channel to.
+fn addressed(header: &OpenHeader, node_key: NodeId) -> Option<SessionId> {
+    let address = header.session.as_deref()?;
+    let kind = header.kind.as_str();
+    if kind == ChannelKind::Acp.as_str() {
+        Some(address.parse::<SessionRef>().ok()?.id())
+    } else if kind == ChannelKind::Native.as_str() {
+        native_session(address, node_key)
+    } else {
+        None
+    }
+}
+
+/// Whether a TUI's claim on `session` stands beside `own`, the sessions the
+/// node's own host holds. The node's own copy of a session wins, in what it
+/// announces and for every channel to it.
+fn claimable(own: &[NodeSession], session: SessionId) -> bool {
+    own.iter().all(|held| held.id != session)
+}
+
+/// The link to the TUI of the node that holds `session`, while one does and
+/// [`claimable`] lets it. Reads the node's own sessions off the runtime's
+/// workers.
+async fn claimed(served: &Served, session: SessionId) -> Option<TuiRoute> {
+    let route = served.relayed.as_ref()?.tuis.route(session)?;
+    let own = Arc::clone(&served.sessions);
+    blocking(move || claimable(&own.sessions(), session))
+        .await
+        .unwrap_or(false)
+        .then_some(route)
+}
+
+/// Relays a channel the hub opened to a session a TUI of the node holds,
+/// header and bytes unchanged, to that TUI, which admits it again under its
+/// own policy. The relay ends once either side ends it, the claim the TUI
+/// held the session under as it opened ends, as when the session goes
+/// private or the TUI leaves, or the node turns linking off. A native
+/// channel also ends, or is refused, while the node's own policy refuses
+/// any.
+async fn relay_to_tui(
+    header: OpenHeader,
+    responder: Responder,
+    control: Control,
+    served: Arc<Served>,
+    (session, route): (SessionId, TuiRoute),
+    policy: Option<(LiveNodePolicy, Counter)>,
+    activity: Option<(LinkActivity, Hub)>,
+) {
+    let native = header.kind == ChannelKind::Native.as_str();
+    if native && check_version(header.native_version).is_err() {
+        tracing::debug!(%session, "refused a native channel of another version to a TUI's session");
+        let _ = responder.refuse(CloseCode::VersionMismatch);
+        return;
+    }
+    let _client = activity.map(|(activity, hub)| activity.client(&hub));
+    let disabled = async {
+        let Some((policy, admitted)) = &policy else {
+            return future::pending().await;
+        };
+        let disabled = async {
+            policy.disabled_since(*admitted).await;
+            CloseCode::LinkDisabled
+        };
+        if native {
+            future::or(disabled, native_refused(policy)).await
+        } else {
+            disabled.await
+        }
+    };
+    let revoked = future::or(unclaimed(&served, session, route.claim), disabled);
+    relay(header, responder, control, route.link, revoked).await;
+}
+
+/// Resolves once the TUI no longer holds `session` under `claim`, or
+/// [`claimable`] no longer lets it: the TUI let it go or made it private,
+/// its link ended, another TUI or the node's own host came to hold it.
+/// Answers [`CloseCode::Superseded`], as a channel opened anew reaches
+/// whoever holds the session next, if anyone does. A TUI tells nothing of
+/// a session it made private, so that ends the same way, and the hub
+/// refuses the channel opened anew. Asks each time the TUIs tell a change,
+/// and as often as the node announces its sessions.
+async fn unclaimed(served: &Served, session: SessionId, claim: u64) -> CloseCode {
+    let mut changes = served
+        .relayed
+        .as_ref()
+        .map(|relayed| relayed.tuis.changes());
+    let mut ticks = time::interval(ANNOUNCE_EVERY);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = marked(&mut changes) => {}
+        }
+        if claimed(served, session)
+            .await
+            .is_none_or(|route| route.claim != claim)
+        {
+            return CloseCode::Superseded;
+        }
+    }
+}
+
+/// Resolves once `policy` refuses every native channel, answering why.
+async fn native_refused(policy: &LiveNodePolicy) -> CloseCode {
+    let mut snapshots = policy.subscribe();
+    loop {
+        if let Err(code) = native_allowed(&snapshots.borrow_and_update()) {
+            return code;
+        }
+        if snapshots.changed().await.is_err() {
+            return future::pending().await;
+        }
+    }
+}
+
 /// Bridges an ACP channel to the node's host through two pipes, as a
-/// browser socket is, until the host's side ends. An `agent` channel is the
-/// hub's agent host, which a host that opens no agent never serves.
-async fn serve_acp(channel: Channel, node: &dyn Node, header: OpenHeader, agent: bool) {
+/// browser socket is, until the host's side ends, kept to `session` when
+/// the hub opened it for one. An `agent` channel is the hub's agent host,
+/// which a host that opens no agent never serves.
+async fn serve_acp(
+    channel: Channel,
+    node: &dyn Node,
+    header: OpenHeader,
+    session: Option<SessionId>,
+    agent: bool,
+) {
     let (input, mut to_host) = piper::pipe(PIPE_CAPACITY);
     let (mut from_host, output) = piper::pipe(PIPE_CAPACITY);
     let client = AcpClient {
@@ -375,6 +626,7 @@ async fn serve_acp(channel: Channel, node: &dyn Node, header: OpenHeader, agent:
         max_line: SOCKET_LIMITS.max_frame_bytes,
         controller: header.controller,
         on_behalf_of: header.on_behalf_of,
+        session,
     };
     if agent {
         if !node.connect_agent(client) {
@@ -385,6 +637,15 @@ async fn serve_acp(channel: Channel, node: &dyn Node, header: OpenHeader, agent:
         node.connect_acp(client);
     }
     let (from_hub, mut to_hub) = split(channel);
+    if let Some(session) = session {
+        let max_line = SOCKET_LIMITS.max_frame_bytes;
+        let relayed =
+            acp_scope::relay(session, max_line, from_hub, to_host, from_host, &mut to_hub).await;
+        if relayed.is_ok() {
+            let _ = to_hub.close().await;
+        }
+        return;
+    }
     let upstream = async {
         let _ = copy(from_hub, &mut to_host).await;
         drop(to_host);
@@ -526,13 +787,55 @@ fn admit_native(
         .iter()
         .find(|held| held.id == session)
         .ok_or(CloseCode::PolicyDenied)?;
-    match policy {
-        Some(policy) if !policy.enabled => Err(CloseCode::LinkDisabled),
-        Some(policy) if policy.paused || !policy.policy.roots.holds(Path::new(&held.project)) => {
-            Err(CloseCode::PolicyDenied)
-        }
-        _ => Ok(session),
+    let Some(policy) = policy else {
+        return Ok(session);
+    };
+    native_allowed(policy)?;
+    if policy.reaches(Path::new(&held.project)) {
+        Ok(session)
+    } else {
+        Err(CloseCode::PolicyDenied)
     }
+}
+
+/// Refuses every native channel while the node's `policy` turns linking off
+/// or pauses remote control.
+fn native_allowed(policy: &PolicySnapshot) -> Result<(), CloseCode> {
+    if !policy.enabled {
+        Err(CloseCode::LinkDisabled)
+    } else if policy.paused {
+        Err(CloseCode::PolicyDenied)
+    } else {
+        Ok(())
+    }
+}
+
+/// Admits an ACP channel to the session its header names while it is one
+/// of `sessions` the node shows the hub. The host holds the channel to the
+/// link limits as it holds any ACP client.
+fn admit_acp(header: &OpenHeader, sessions: &[NodeSession]) -> Result<SessionId, CloseCode> {
+    header
+        .session
+        .as_deref()
+        .and_then(|session| session.parse::<SessionRef>().ok())
+        .map(|session| session.id())
+        .filter(|session| sessions.iter().any(|held| held.id == *session))
+        .ok_or(CloseCode::PolicyDenied)
+}
+
+/// [`admit_acp`] off the runtime's workers, against the sessions the node
+/// shows now.
+async fn acp_admitted(
+    header: &OpenHeader,
+    sessions: Arc<dyn SessionSource>,
+) -> Result<SessionId, CloseCode> {
+    let header = header.clone();
+    task::spawn_blocking(move || admit_acp(&header, &sessions.sessions()))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "could not admit an ACP channel");
+            Err(CloseCode::PolicyDenied)
+        })
 }
 
 /// [`admit_native`] off the runtime's workers, against the node's sessions
@@ -619,9 +922,42 @@ pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
     .await
 }
 
+/// A session as a node announces it: run by the node itself, or by the TUI
+/// `runner` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shown {
+    name: SessionName,
+    project: String,
+    runner: Option<Runner>,
+    told: Option<Told>,
+}
+
+impl Shown {
+    fn own(session: NodeSession) -> (SessionId, Self) {
+        let shown = Self {
+            told: session.activity.as_ref().map(told),
+            name: session.name,
+            project: session.project,
+            runner: None,
+        };
+        (session.id, shown)
+    }
+
+    fn run_by_tui(session: TuiSession) -> (SessionId, Self) {
+        let shown = Self {
+            name: session.name,
+            project: session.project,
+            runner: Some(session.runner),
+            told: session.told,
+        };
+        (session.id, shown)
+    }
+}
+
 /// Tells the hub the node's sessions, then what changes, until the link
-/// ends. Over a link that negotiated `native`, each session the node's own
-/// store saved is told once, after the inventory that lists it.
+/// ends: its own, and those of its TUIs it shows the hub as its own. Over a
+/// link that negotiated `native`, each session the node's store saved is
+/// told once, after the inventory that lists it.
 async fn announce(link: &Link, served: &Served) -> LinkError {
     let control = link.control();
     let tells_saved = match link.ready().await {
@@ -631,23 +967,43 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
             .contains(ChannelKind::Native.as_str()),
         Err(error) => return error,
     };
-    let mut told: BTreeMap<SessionId, NodeSession> = BTreeMap::new();
+    let tenures = served
+        .relayed
+        .as_ref()
+        .map_or(&served.moves.tenures, |relayed| &relayed.tenures);
+    let mut changes = served
+        .relayed
+        .as_ref()
+        .map(|relayed| relayed.tuis.changes());
+    let mut told: BTreeMap<SessionId, Shown> = BTreeMap::new();
     let mut told_tenures = HashMap::new();
     let mut told_saved: HashSet<SessionId> = HashSet::new();
     let mut revision = 0;
     let mut ticks = time::interval(ANNOUNCE_EVERY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        ticks.tick().await;
+        tokio::select! {
+            _ = ticks.tick() => {}
+            () = marked(&mut changes) => {}
+        }
         let source = Arc::clone(&served.sessions);
+        let tuis = served
+            .relayed
+            .as_ref()
+            .map(|relayed| Arc::clone(&relayed.tuis));
         let state_dir = served.projects.storage().clone();
         let known = told_saved.clone();
         let read = task::spawn_blocking(move || {
-            let sessions: BTreeMap<SessionId, NodeSession> = source
-                .sessions()
+            let own = source.sessions();
+            let run_by_tuis: Vec<_> = tuis
+                .map(|tuis| tuis.sessions())
+                .unwrap_or_default()
                 .into_iter()
-                .map(|session| (session.id, session))
+                .filter(|session| claimable(&own, session.id))
+                .map(Shown::run_by_tui)
                 .collect();
+            let sessions: BTreeMap<SessionId, Shown> =
+                own.into_iter().map(Shown::own).chain(run_by_tuis).collect();
             let saved = if tells_saved {
                 saved_open(&state_dir, sessions.keys().copied(), &known)
             } else {
@@ -662,13 +1018,17 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 continue;
             }
         };
-        let listed = |sessions: &BTreeMap<SessionId, NodeSession>| {
+        let listed = |sessions: &BTreeMap<SessionId, Shown>| {
             sessions
-                .values()
-                .map(|session| (session.id, session.name.clone(), session.project.clone()))
+                .iter()
+                .map(|(id, session)| (*id, session.name.clone(), session.project.clone()))
                 .collect::<Vec<_>>()
         };
-        let tenures = served.moves.tenures.hold(current.keys().copied());
+        let tenures = tenures.hold(
+            current
+                .iter()
+                .map(|(id, session)| (*id, session.runner.clone())),
+        );
         let mut told_now = Ok(());
         if revision == 0 || listed(&told) != listed(&current) || told_tenures != tenures {
             revision += 1;
@@ -676,17 +1036,16 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 .into_iter()
                 .try_for_each(|part| control.send(part));
         }
-        for session in current.values() {
-            let Some(activity) = &session.activity else {
+        for (id, session) in &current {
+            let Some(status) = &session.told else {
                 continue;
             };
+            let renewed = told_tenures.get(id) != tenures.get(id);
             if told_now.is_ok()
-                && told
-                    .get(&session.id)
-                    .is_none_or(|told| told.activity != session.activity)
+                && (renewed || told.get(id).is_none_or(|told| told.told != session.told))
             {
                 revision += 1;
-                told_now = control.send(status(session.id, Counter(revision), activity));
+                told_now = control.send(status.message(*id, Counter(revision)));
             }
         }
         for session in saved.difference(&told_saved) {
@@ -705,10 +1064,25 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
     }
 }
 
+/// Resolves once `changes` is marked again, never without it.
+async fn marked(changes: &mut Option<watch::Receiver<()>>) {
+    let Some(changes) = changes else {
+        return future::pending().await;
+    };
+    if changes.changed().await.is_err() {
+        future::pending::<()>().await;
+    }
+}
+
 /// Tells the hub how often each list the node serves changed: once the link
 /// is up, then each time one moves, until the link ends. The session list
-/// is read off the runtime's workers, at most every [`SESSIONS_READ_EVERY`].
-async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
+/// is read off the runtime's workers, every [`SESSIONS_READ_EVERY`] and
+/// each time `lists` is marked.
+async fn tell_changes(
+    link: &Link,
+    projects: &Projects,
+    mut lists: Option<watch::Receiver<()>>,
+) -> LinkError {
     let control = link.control();
     let mut counts = projects.changes().subscribe();
     let clock = Arc::new(Mutex::new(SessionsClock::default()));
@@ -718,21 +1092,29 @@ async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
     let mut reads = time::interval(SESSIONS_READ_EVERY);
     reads.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            _ = reads.tick() => {
-                let (clock, state_dir) = (Arc::clone(&clock), projects.storage().clone());
-                match task::spawn_blocking(move || {
-                    clock.lock().unwrap_or_else(PoisonError::into_inner).tick(&state_dir)
-                })
-                .await
-                {
-                    Ok(read) => sessions = read,
-                    Err(error) => tracing::error!(%error, "could not read whether a node's session list changed"),
-                }
-            }
+        let read = tokio::select! {
+            _ = reads.tick() => true,
+            () = marked(&mut lists) => true,
             changed = counts.changed() => {
                 if changed.is_err() {
                     return LinkError::Closed(CloseCode::Normal);
+                }
+                false
+            }
+        };
+        if read {
+            let (clock, state_dir) = (Arc::clone(&clock), projects.storage().clone());
+            match task::spawn_blocking(move || {
+                clock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .tick(&state_dir)
+            })
+            .await
+            {
+                Ok(read) => sessions = read,
+                Err(error) => {
+                    tracing::error!(%error, "could not read whether a node's session list changed")
                 }
             }
         }
@@ -763,7 +1145,7 @@ async fn tell_changes(link: &Link, projects: &Projects) -> LinkError {
 /// `sessions` as the parts of one inventory, each within a control
 /// message's limit. A session too large for a part of its own is left out.
 fn inventory(
-    sessions: &BTreeMap<SessionId, NodeSession>,
+    sessions: &BTreeMap<SessionId, Shown>,
     tenures: &HashMap<SessionId, Counter>,
     holder: &Holder,
     revision: Counter,
@@ -776,20 +1158,27 @@ fn inventory(
     };
     let mut parts = Vec::new();
     let mut current: Vec<InventorySession> = Vec::new();
-    for session in sessions.values() {
+    for (id, session) in sessions {
         let (title, prompt) = match &session.name {
             SessionName::Title(title) => (title.clone(), None),
             SessionName::Prompt(prompt) => (String::new(), Some(prompt.clone())),
             SessionName::Untitled => (String::new(), None),
         };
+        let holder = match session.runner {
+            Some(_) => Holder {
+                instance: holder.instance.clone(),
+                kind: ProcessKind::Tui,
+            },
+            None => holder.clone(),
+        };
         let entry = InventorySession {
-            session: session.id.to_string(),
+            session: id.to_string(),
             title,
             prompt,
             project: session.project.clone(),
-            holder: holder.clone(),
+            holder,
             private: false,
-            epoch: tenures.get(&session.id).copied().unwrap_or(Counter(0)),
+            epoch: tenures.get(id).copied().unwrap_or(Counter(0)),
         };
         current.push(entry.clone());
         if part(parts.len(), false, current.clone()).encode().is_ok() {
@@ -805,7 +1194,7 @@ fn inventory(
         {
             current.push(entry);
         } else {
-            tracing::warn!(session = %session.id, "left a session too large to announce out of the inventory");
+            tracing::warn!(session = %id, "left a session too large to announce out of the inventory");
         }
     }
     parts.push(part(parts.len(), true, current));
@@ -814,13 +1203,13 @@ fn inventory(
 
 /// Notes each control message the hub sends until the link ends, the
 /// addresses it lists in `pins`, what its direct endpoint offers in
-/// `offers`, the credentials it lends in `leases` and the devices signed in to
+/// `offers`, what it lends as `lending` takes it and the devices signed in to
 /// it in `node`, and answers each Move it asks with `moves`.
 async fn hear(
     link: &Link,
     pins: Option<&dyn HubPins>,
     offers: Option<&DirectOffers>,
-    leases: Option<&HubLeases>,
+    lending: Option<Lending<'_>>,
     hub: &str,
     moves: &Moves,
     node: Option<&dyn Node>,
@@ -836,7 +1225,13 @@ async fn hear(
     {
         return error;
     }
+    let (leases, relay) = match lending {
+        Some(Lending::Direct { leases, relay }) => (Some(leases), relay),
+        Some(Lending::ThroughNode(_)) | None => (None, None),
+    };
+    let _relayed = relay.map(|relay| relay.linked(hub));
     let linked = leases.map(|leases| leases.linked(hub, link.control()));
+    let mut through_node: Option<(String, LinkedHub<'_>)> = None;
     let mut terms = time::interval(TERMS_CHECKED_EVERY);
     terms.reset();
     let mut control = link.control();
@@ -845,13 +1240,16 @@ async fn hear(
         let heard = tokio::select! {
             heard = control.recv() => heard,
             Some(_) = asked_moves.join_next() => continue,
-            _ = terms.tick(), if linked.is_some() => {
-                if let Some(linked) = &linked {
+            _ = terms.tick(), if linked.is_some() || through_node.is_some() => {
+                if let Some(linked) = linked.as_ref().or(through_node.as_ref().map(|(_, linked)| linked)) {
                     linked.renew();
                 }
                 continue;
             }
         };
+        if let (Some(relay), Ok(message)) = (relay, &heard) {
+            relay.heard(hub, message);
+        }
         match heard {
             Ok(Message::Addresses { addresses }) => {
                 if let Some(pins) = pins
@@ -931,9 +1329,23 @@ async fn hear(
                 mcp,
                 variables,
             }) => {
-                if let Some(leases) = leases {
+                let lender = match lending {
+                    Some(Lending::Direct { leases, .. }) => Some((leases, hub.to_owned())),
+                    Some(Lending::ThroughNode(leases)) => leases.managing_hub().map(|managing| {
+                        if through_node
+                            .as_ref()
+                            .is_none_or(|(relayed, _)| *relayed != managing)
+                        {
+                            let linked = leases.linked_through_node(&managing, link.control());
+                            through_node = Some((managing.clone(), linked));
+                        }
+                        (leases, managing)
+                    }),
+                    None => None,
+                };
+                if let Some((leases, lender)) = lender {
                     leases.told(
-                        hub,
+                        &lender,
                         tenure,
                         credentials,
                         providers,
@@ -944,7 +1356,15 @@ async fn hear(
                 }
             }
             Ok(Message::Lease { request, outcome }) => {
-                if let Some(linked) = &linked {
+                let own = match relay {
+                    Some(relay) => relay.answered(hub, &request, outcome),
+                    None => Some(outcome),
+                };
+                if let Some(outcome) = own
+                    && let Some(linked) = linked
+                        .as_ref()
+                        .or(through_node.as_ref().map(|(_, linked)| linked))
+                {
                     linked.answered(&request.to_string(), outcome);
                 }
             }
@@ -953,8 +1373,15 @@ async fn hear(
                 provider,
                 credential,
             }) => {
-                if let Some(leases) = leases {
-                    leases.revoked(hub, &provider, &credential);
+                let lender = match lending {
+                    Some(Lending::Direct { leases, .. }) => Some((leases, hub)),
+                    Some(Lending::ThroughNode(leases)) => through_node
+                        .as_ref()
+                        .map(|(managing, _)| (leases, managing.as_str())),
+                    None => None,
+                };
+                if let Some((leases, lender)) = lender {
+                    leases.revoked(lender, &provider, &credential);
                 }
             }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),
@@ -975,16 +1402,27 @@ async fn save_addresses(
     Ok(())
 }
 
-/// The status message that tells what `session` does.
-fn status(session: SessionId, revision: Counter, activity: &Activity) -> Message {
-    Message::Status {
-        session: session.to_string(),
-        revision,
-        run_id: Counter(0),
-        epoch: Counter(0),
+impl Told {
+    /// The status message that tells `session` does this.
+    fn message(&self, session: SessionId, revision: Counter) -> Message {
+        Message::Status {
+            session: session.to_string(),
+            revision,
+            run_id: Counter(0),
+            epoch: Counter(0),
+            state: self.state.clone(),
+            needs_attention: self.needs_attention,
+            queue_revision: Counter(0),
+            activity: self.activity.clone(),
+        }
+    }
+}
+
+/// What a status message tells of `activity`.
+fn told(activity: &Activity) -> Told {
+    Told {
         state: state_name(activity.state).to_owned(),
         needs_attention: matches!(activity.state, PaneState::Blocked(_)),
-        queue_revision: Counter(0),
         activity: Some(StatusActivity {
             subagents: activity
                 .subagents
@@ -1065,7 +1503,10 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{Moves, NodeSession, admit_from_hub, admit_native, hear, inventory, status};
+    use super::{
+        Moves, NodeSession, Shown, admit_from_hub, admit_from_node, admit_native, hear, inventory,
+        told,
+    };
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
@@ -1114,7 +1555,7 @@ mod tests {
         };
 
         let parts = inventory(
-            &BTreeMap::from([(session.id, session)]),
+            &BTreeMap::from([Shown::own(session)]),
             &HashMap::new(),
             &holder,
             Counter(1),
@@ -1167,7 +1608,8 @@ mod tests {
             )
         };
 
-        let encoded = status(SessionId::generate(), Counter(u64::MAX), &activity)
+        let encoded = told(&activity)
+            .message(SessionId::generate(), Counter(u64::MAX))
             .encode()
             .unwrap();
 
@@ -1441,6 +1883,28 @@ mod tests {
         let header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into()).on_behalf_of(acting);
 
         assert_eq!(admit_from_hub(&header).is_ok(), admitted);
+    }
+
+    #[test_case(ChannelKind::Acp, Some(device()), true, true ; "acp_to_a_session")]
+    #[test_case(ChannelKind::Acp, Some(device()), false, false ; "acp_to_no_session")]
+    #[test_case(ChannelKind::Acp, None, true, false ; "acp_for_no_one")]
+    #[test_case(ChannelKind::Native, Some(local()), true, true ; "native_to_a_session")]
+    #[test_case(ChannelKind::Native, Some(device()), true, false ; "native_for_a_device")]
+    #[test_case(ChannelKind::Http, Some(device()), true, false ; "http")]
+    #[test_case(ChannelKind::Agent, None, true, false ; "agent_host")]
+    #[test_case(ChannelKind::Mail, Some(local()), true, false ; "mail")]
+    fn a_tui_admits_only_the_channels_its_node_relays_to_one_session(
+        kind: ChannelKind,
+        acting: Option<Acting>,
+        to_a_session: bool,
+        admitted: bool,
+    ) {
+        let header = OpenHeader {
+            session: to_a_session.then(|| SessionId::generate().to_string()),
+            ..OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into()).on_behalf_of(acting)
+        };
+
+        assert_eq!(admit_from_node(&header).is_ok(), admitted);
     }
 
     fn device() -> Acting {

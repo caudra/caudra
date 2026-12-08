@@ -378,7 +378,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
   const conflicted = tab.kind !== "merge" && (status?.conflicts.some((entry) => entry.path === tab.path) ?? false)
   const attachDrawing = tabAttacher(tabId(tab))
   const drawing = tab.kind === "file" && previewKind({ filename: tab.path }) === DRAWING_KIND
-  const source: WorktreeFile | null = hosted ? { kind: "file", node: tab.node, ...(tab.instance === undefined ? {} : { instance: tab.instance }), root: hosted.worktree.root, path: tab.path } : null
+  const source: WorktreeFile | null = hosted ? { kind: "file", node: tab.node, root: hosted.worktree.root, path: tab.path } : null
   return (
     <>
       <Item

@@ -513,7 +513,7 @@ fn configure_native_tools(config: &Config) {
     if agent.features.enabled(Feature::Serve)
         && let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir())
     {
-        browser::install(caudra_serve::over_socket_reach(
+        browser::install(caudra_serve::browser_reach(
             storage,
             agent.browser.executable.clone(),
             cache,

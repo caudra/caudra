@@ -2,7 +2,7 @@ import type { ModelCatalog } from "@/composer/catalog"
 import type { ChatSession } from "@/chat/types"
 import { LINK_END_TEXT } from "@/lib/link-end"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
-import { instanceKey, sessionTarget } from "@/nodes/routing"
+import { sessionOn, sessionTarget, targetKey, type SocketTarget } from "@/nodes/routing"
 import type { SessionControls } from "@/store/controls"
 import { NO_NODE_CHAT, type ChatConnection, type NodeChat } from "@/chat/machine/model"
 
@@ -15,15 +15,14 @@ export function sessionNode(state: Sessions, sessionId: string | null): NodeId {
   return nodeOf(sessionId === null ? null : state.sessions[sessionId])
 }
 
-/** The chat socket to `node`: the server's own, or a linked node's. */
-export function chatConnectionOf(state: Chats, node: NodeId, instance?: string): ChatConnection {
-  return node === SELF_NODE ? state.chatConnection : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).connection
+/** The chat socket to `target`: the server's own, or one to a linked node. */
+export function chatConnectionOf(state: Chats, target: SocketTarget): ChatConnection {
+  return target.node === SELF_NODE ? state.chatConnection : (state.nodeChats[targetKey(target)] ?? NO_NODE_CHAT).connection
 }
 
-/** Whether the chat socket of the node that holds `sessionId` is open. */
+/** Whether the chat socket `sessionId` goes over is open. */
 export function chatOpenFor(state: Chats & Sessions, sessionId: string): boolean {
-  const { node, instance } = sessionTarget(state, sessionId)
-  return chatConnectionOf(state, node, instance) === "open"
+  return chatConnectionOf(state, sessionTarget(state, sessionId)) === "open"
 }
 
 /** Whether `sessionId` takes prompts once its chat connects: it shows, or
@@ -33,36 +32,36 @@ export function waitsForChat(state: Chats & Sessions, sessionId: string): boolea
   return (readiness === "loading" || readiness === "ready") && !chatOpenFor(state, sessionId)
 }
 
-/** What the node's ACP host says it supports. */
-export function featuresOf(state: Features, node: NodeId, instance?: string): string[] {
-  return node === SELF_NODE ? state.serverFeatures : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).features
+/** What the ACP host behind `target` says it supports. */
+export function featuresOf(state: Features, target: SocketTarget): string[] {
+  return target.node === SELF_NODE ? state.serverFeatures : (state.nodeChats[targetKey(target)] ?? NO_NODE_CHAT).features
 }
 
 /** What the session `target` names supports, the page having loaded it or not: the controls its
- * last load listed, or what the host of the node and instance it works on supports. */
-export function targetFeatures(state: Features & { sessionControls: Record<string, SessionControls> }, target: { id: string; node: NodeId; instance?: string }): string[] {
-  return state.sessionControls[target.id]?.features ?? featuresOf(state, target.node, target.instance)
+ * last load listed, or what the host behind its socket supports. */
+export function targetFeatures(state: Features & { sessionControls: Record<string, SessionControls> }, target: { id: string; node: NodeId }): string[] {
+  return state.sessionControls[target.id]?.features ?? featuresOf(state, sessionOn(target.node, target.id))
 }
 
 /** What `sessionId` supports: the controls its last load listed, or what
- * the ACP host of its owning instance supports when the host lists none per session. */
+ * the ACP host it goes to supports when the host lists none per session. */
 export function sessionFeatures(
   state: Features & Sessions & { sessionControls: Record<string, SessionControls> },
   sessionId: string | null
 ): string[] {
   const own = sessionId === null ? null : (state.sessionControls[sessionId]?.features ?? null)
-  if (own) return own
-  const { node, instance } = sessionTarget(state, sessionId)
-  return featuresOf(state, node, instance)
+  return own ?? featuresOf(state, sessionTarget(state, sessionId))
 }
 
-/** The models the node offers, once it told. */
-export function modelsOf(state: { modelCatalog: ModelCatalog | null; nodeChats: Record<string, NodeChat> }, node: NodeId, instance?: string): ModelCatalog | null {
-  return node === SELF_NODE ? state.modelCatalog : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).models
+/** The models the ACP host behind `target` offers, once it told, else
+ * those its node's own socket offers. */
+export function modelsOf(state: { modelCatalog: ModelCatalog | null; nodeChats: Record<string, NodeChat> }, target: SocketTarget): ModelCatalog | null {
+  if (target.node === SELF_NODE) return state.modelCatalog
+  return state.nodeChats[targetKey(target)]?.models ?? state.nodeChats[target.node]?.models ?? null
 }
 
-/** Why the node's link ended for good, in words, or null while it may come back. */
-export function linkEndedText(state: Pick<Chats, "nodeChats">, node: NodeId, instance?: string): string | null {
-  const ended = node === SELF_NODE ? null : (state.nodeChats[instanceKey(node, instance)]?.ended ?? null)
+/** Why the link behind `target` ended for good, in words, or null while it may come back. */
+export function linkEndedText(state: Pick<Chats, "nodeChats">, target: SocketTarget): string | null {
+  const ended = target.node === SELF_NODE ? null : (state.nodeChats[targetKey(target)]?.ended ?? null)
   return ended === null ? null : LINK_END_TEXT[ended]
 }

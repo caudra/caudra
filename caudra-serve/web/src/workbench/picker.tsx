@@ -33,7 +33,7 @@ export default function WorkbenchPicker({ kind, link, close }: { kind: PickerKin
 }
 
 function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree: Worktree; kind: PickerKind; link?: SearchLink; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
-  const client = useWorkbenchClient(worktree.id, worktree.node, worktree.instance)
+  const client = useWorkbenchClient(worktree.id, worktree.node)
   const openInTab = useOpenInTab()
   const [query, setQuery] = useState(link.search ?? "")
   const [replacing, setReplacing] = useState(false)

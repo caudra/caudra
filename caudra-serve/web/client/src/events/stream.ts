@@ -62,6 +62,9 @@ export interface HeldBy {
   instance: string
   kind: ProcessKind
   pid: number
+  /** The holder's tenure of the session, which rises when another process
+   * behind the same instance takes it over, as another TUI of a node does. */
+  tenure: number
 }
 
 /** One item of a session's todo list, its text cut to 80 characters. */

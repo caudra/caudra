@@ -35,8 +35,8 @@ use caudra_providers::{
 };
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Claim, HeadlessNode, HostClaim,
-    HostSessions, Instance, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, LinkStore, NodeLabel,
-    Projects, Server, StatusFeed, pair_hub,
+    HostSessions, Instance, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, LinkStore, NodeClaim,
+    NodeLabel, Projects, Server, StatusFeed, pair_hub,
 };
 use caudra_storage::StateDir;
 use caudra_storage::log;
@@ -768,7 +768,8 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
         )
         .unwrap()
         .unwrap();
-        let node = HeadlessNode::start(store, parts).unwrap();
+        let claim = NodeClaim::take(&parts.state_dir).unwrap();
+        let node = HeadlessNode::start(store, parts, claim).unwrap();
         let id = hub.until_linked();
 
         let mut acp = hub.acp(&runtime, &id);

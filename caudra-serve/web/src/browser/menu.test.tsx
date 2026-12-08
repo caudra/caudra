@@ -86,7 +86,7 @@ async function mount(open: ProjectSession = OPEN, projects: Project[] = [PROJECT
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string, _placement?: ChatPlacement): Promise<string | null> => STARTED)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _placement?: ChatPlacement): Promise<string | null> => STARTED)
   store.setState({ projectTree: projects, newSession, sessions: { [open.id]: { ...emptySession(open.id, open.cwd), title: open.title } } } as unknown as Partial<AppState>)
   store.getState().openCenterTab(TAB)
   const router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${open.id}`] }))
@@ -197,7 +197,7 @@ test("New session starts a chat in the project and adds to it from then on", asy
   act(() => store.getState().setBrowserTarget(ID, OTHER.id))
 
   await choose(`New session in ${PROJECT.name}`)
-  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, undefined, "tab"]])
+  expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, "tab"]])
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: STARTED })
 })
 

@@ -1,6 +1,5 @@
 import { z } from "zod"
 import { NODE_ID_SOURCE, nodePrefix, type NodeId } from "@/lib/node"
-import { instancePath } from "@/nodes/routing"
 
 const MEDIA = "media\\/[0-9a-f]{64}\\/"
 /** A worktree's routes, or those of a Caudra directory, whose id joins its parts with `.`. */
@@ -107,12 +106,12 @@ export const pageReplySchema = z
   .refine((page) => page.url.includes(`/page/${page.capability}/`), "The page address must hold its capability")
 export const rememberedRemoteSchema = z.strictObject({ remembered: z.boolean() })
 
-export function mediaUrl(hash: string, node?: NodeId, instance?: string): string {
-  return instancePath(`${nodePrefix(node)}/media/${mediaHashSchema.parse(hash)}`, instance)
+export function mediaUrl(hash: string, node?: NodeId): string {
+  return `${nodePrefix(node)}/media/${mediaHashSchema.parse(hash)}`
 }
 
-export function frameTicketUrl(hash: string, node?: NodeId, instance?: string): string {
-  return instancePath(`${mediaUrl(hash, node)}/frame-ticket`, instance)
+export function frameTicketUrl(hash: string, node?: NodeId): string {
+  return `${mediaUrl(hash, node)}/frame-ticket`
 }
 
 export type StoredMedia = z.infer<typeof storedMediaSchema>

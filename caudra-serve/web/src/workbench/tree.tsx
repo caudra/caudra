@@ -76,7 +76,7 @@ async function settling(change: () => Promise<void>, settle: () => Promise<void>
 /** Adds mentions of the files `paths` of `worktree` to a session that works where they are, the
  * first naming what they came from. */
 function AddFiles({ kind, worktree, paths }: { kind: MenuKind; worktree: HostedWorkbench["worktree"]; paths: string[] }) {
-  const source: WorktreeFile = { kind: "file", node: nodeOf(worktree), ...(worktree.instance === undefined ? {} : { instance: worktree.instance }), root: worktree.root, path: paths[0]! }
+  const source: WorktreeFile = { kind: "file", node: nodeOf(worktree), root: worktree.root, path: paths[0]! }
   return <SessionMenuFor kind={kind} source={source} options={MENTIONS} build={fileMentions(source, paths)} />
 }
 

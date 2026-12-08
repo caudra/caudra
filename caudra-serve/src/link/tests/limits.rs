@@ -73,7 +73,7 @@ impl LimitedNode {
             roots: vec![root.clone()],
             replace_roots: false,
         };
-        let process = LinkedProcess::tui(
+        let process = LinkedProcess::headless(
             store,
             NodeParts {
                 policy: store_policy(&storage, &defaults).into(),

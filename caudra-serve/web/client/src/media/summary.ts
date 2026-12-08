@@ -3,7 +3,6 @@ import { z } from "zod"
 import type { NodeId } from "@/lib/node"
 import { mediaUrl } from "@/media/schema"
 import { SESSION_FIELD } from "@/media/source"
-import { instancePath } from "@/nodes/routing"
 
 /** The kinds of stored version the node tells the changes between. */
 export type SummaryKind = "drawing" | "workbook" | "graph"
@@ -17,10 +16,10 @@ export const mediaSummarySchema = z.object({ text: z.string() })
 
 /** Where the node tells what changed from the stored version `before` to `after`, both of a file of
  * `kind` that `session` shows. */
-export function summaryUrl(after: string, before: string, kind: SummaryKind, target: { node?: NodeId; instance?: string; session?: string }): string {
+export function summaryUrl(after: string, before: string, kind: SummaryKind, target: { node?: NodeId; session?: string }): string {
   const query = new URLSearchParams({ before, kind })
   if (target.session) query.set(SESSION_FIELD, target.session)
-  return instancePath(`${mediaUrl(after, target.node)}${SUMMARY_ROUTE}?${query}`, target.instance)
+  return `${mediaUrl(after, target.node)}${SUMMARY_ROUTE}?${query}`
 }
 
 /** The first `max` changes `summary` lists, without its heading, and how many it holds past them,

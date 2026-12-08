@@ -12,7 +12,7 @@ use test_case::test_case;
 
 use super::{
     ID_FIELD, KIND_FIELD, Linked, MANAGEMENT_FIELD, NODE_FIELD, OPERATIONAL, StatusStream,
-    eventually,
+    TestNode, eventually,
 };
 use crate::events::{NODE_EVENT, NODES_EVENT};
 use crate::manage::CAPABILITIES_PATH;
@@ -30,7 +30,12 @@ const MANAGING: &str = "managing";
 /// A node linked to a hub, whose pin names that hub `pinned` and which
 /// tells the hub `told`.
 fn linked(pinned: Management, told: Management) -> Linked {
-    let linked = Linked::start(Arc::default());
+    linked_node(TestNode::local(Arc::default()), pinned, told)
+}
+
+/// [`linked`] for `node`.
+fn linked_node(node: TestNode, pinned: Management, told: Management) -> Linked {
+    let linked = Linked::start_with(node);
     let pin = linked.node.trust.list().unwrap().pop().unwrap();
     if pinned != pin.management {
         linked.node.trust.set_management(&pin.id, pinned).unwrap();
@@ -68,6 +73,21 @@ fn the_managing_hub_reads_a_nodes_management(path: &str) {
     let reply = linked.rig.send(Method::GET, &linked.path(path), None);
 
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+#[test]
+fn a_tui_serves_its_managing_hub_no_management() {
+    let linked = linked_node(
+        TestNode::serving_as_a_tui(Arc::default()),
+        Management::Managing,
+        Management::Managing,
+    );
+
+    let reply = linked
+        .rig
+        .send(Method::GET, &linked.path(CAPABILITIES_PATH), None);
+
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
 }
 
 /// A node that was paired as another hub's, or with `--no-manage`, is

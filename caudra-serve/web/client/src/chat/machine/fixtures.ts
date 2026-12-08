@@ -5,7 +5,7 @@ import { emptySession, itemsOf } from "@/chat/reducer"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode, NodeInstance } from "@/nodes/api"
-import { instanceKey } from "@/nodes/routing"
+import { sessionOn, targetKey } from "@/nodes/routing"
 import type { SessionStatus } from "@/events/stream"
 import type { NodeListing } from "@/store/nodes"
 import { steps, story, type Step } from "@/test/story"
@@ -21,11 +21,13 @@ export const { message, model, world, effects } = steps<ChatModel, Msg, World, E
 export const LINKED = testNodeId("linked")
 export const INSTANCE = "i-linked"
 export const SECOND_INSTANCE = "i-second"
-export const LINKED_KEY = instanceKey(LINKED, INSTANCE)
-export const SECOND_KEY = instanceKey(LINKED, SECOND_INSTANCE)
+export const FIRST_TENURE = 1
+export const NEXT_TENURE = 2
 export const SELF = SELF_NODE
 export const SESSION = "s1"
 export const SECOND_SESSION = "s2"
+export const LINKED_KEY = targetKey(sessionOn(LINKED, SESSION))
+export const SECOND_KEY = targetKey(sessionOn(LINKED, SECOND_SESSION))
 export const DIR = "/proj"
 export const ASKED = "ask-1"
 export const ALLOW = { optionId: "allow", name: "Allow", kind: "allow_once" as const }
@@ -76,8 +78,8 @@ export function listing(...nodes: LinkedNode[]): NodeListing {
   return { kind: "listed", nodes }
 }
 
-/** A status that names the TUI on `node` holding `session`. */
-export function heldBy(session: string, node: NodeId, instance: string): SessionStatus {
+/** A status that names the TUI on `node` holding `session` in `tenure`. */
+export function heldBy(session: string, node: NodeId, instance: string, tenure = FIRST_TENURE): SessionStatus {
   return {
     session,
     node,
@@ -85,12 +87,12 @@ export function heldBy(session: string, node: NodeId, instance: string): Session
     subagents: [],
     more: 0,
     holder: "terminal",
-    held_by: { node, instance, kind: "tui", pid: 1 },
+    held_by: { node, instance, kind: "tui", pid: 1, tenure },
   } as SessionStatus
 }
 
-export function shownSession(id: string, node: NodeId = SELF, instance?: string, cwd: string | null = DIR) {
-  return { ...emptySession(id, cwd, node), ...(instance === undefined ? {} : { instance }) }
+export function shownSession(id: string, node: NodeId = SELF, cwd: string | null = DIR) {
+  return emptySession(id, cwd, node)
 }
 
 type Permission = Extract<Ask, { kind: "permission" }>
@@ -193,11 +195,11 @@ export function reconnects(key: string = SELF): ChatStep[] {
   ]
 }
 
-/** Opens `sessionId`, the first on the linked instance at `instance`, and loads it to ready. */
-export function linkedReady(sessionId: string = SESSION, instance: string = INSTANCE): ChatStep[] {
-  const key = instanceKey(LINKED, instance)
+/** Opens `sessionId` on the linked node over its own socket, and loads it to ready. */
+export function linkedReady(sessionId: string = SESSION): ChatStep[] {
+  const key = targetKey(sessionOn(LINKED, sessionId))
   return [
-    message({ type: "OpenedSession", listed: { id: sessionId, cwd: DIR, title: null, node: LINKED, instance }, placement: "retarget" }),
+    message({ type: "OpenedSession", listed: { id: sessionId, cwd: DIR, title: null, node: LINKED }, placement: "retarget" }),
     effects.expect("ShowSession", { sessionId }),
     opens(key),
     staysPut(sessionId),

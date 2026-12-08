@@ -59,7 +59,7 @@ export function worktreeForest(project: Project): WorktreeNode[] {
 export function makerOf(worktree: Worktree): OpenTarget | undefined {
   const { origin } = worktree
   if (!origin) return undefined
-  return { id: origin.session, title: origin.title, cwd: origin.cwd, ...(worktree.node ? { node: worktree.node, instance: worktree.instance } : {}) }
+  return { id: origin.session, title: origin.title, cwd: origin.cwd, ...(worktree.node ? { node: worktree.node } : {}) }
 }
 
 /** Every checkout of `project`, the main one first, then each linked

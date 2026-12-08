@@ -70,9 +70,9 @@ function Conversation({
   const messageBox = useRef<TextInputInstance>(null)
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
   const projects = useApp(state => projectsOf(state, session.node))
-  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, instance: session.instance, cwd: session.cwd,
-    tree: selectedWorktree(projects?.filter(p => p.instance === session.instance) ?? null, session.id, session.cwd),
-  }), [projects, session.id, session.node, session.instance, session.cwd])
+  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, cwd: session.cwd,
+    tree: selectedWorktree(projects, session.id, session.cwd),
+  }), [projects, session.id, session.node, session.cwd])
   const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
   const reveal = useChatReveal(session.id, null)
   const showCall = useShowCall(session.id, setSheet)

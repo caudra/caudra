@@ -68,7 +68,6 @@ export function emptySession(id: string, cwd: string | null, node: NodeId = SELF
 export function clearedSession(session: ChatSession): ChatSession {
   return {
     ...emptySession(session.id, session.cwd, session.node),
-    instance: session.instance,
     title: session.title,
     configOptions: session.configOptions,
     configOmitted: session.configOmitted,

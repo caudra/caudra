@@ -10,7 +10,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 import { toBase64 } from "@/lib/base64"
 import { nodeIdSchema, nodeOf, type NodeId } from "@/lib/node"
 import { FULL_SCREEN } from "@/navigation/full-screen"
-import { projectsOf, terminalKey, useApp, type TokenStorage } from "@/store"
+import { terminalKey, useApp, type TokenStorage } from "@/store"
 import { terminalLabel } from "@/terminal/api"
 import type { TerminalLink } from "@/terminal/link"
 import { PING_SEEN_MS } from "@/terminal/rtt"
@@ -81,7 +81,6 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
   const closeTerminal = useApp((state) => state.closeTerminal)
   const resolveClickedFile = useApp((state) => state.resolveClickedFile)
   const updateStatus = useApp((state) => state.updateTerminalStatus)
-  const projects = useApp((state) => projectsOf(state, node))
   const fontSize = useApp((state) => state.terminalFontSize)
   const setFontSize = useApp((state) => state.setTerminalFontSize)
   const info = useApp((state) => state.terminals.find((terminal) => terminal.id === id && nodeOf(terminal) === node))
@@ -219,7 +218,7 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
             const target = await resolveClickedFile(id, node, file)
             if (!still()) return
             if (typeof target === "string") nativeNotifier.message(target)
-            else router.push(fileHref(targetPlace(projects, node, target)))
+            else router.push(fileHref(targetPlace(node, target)))
           }}
           dom={DOM_PROPS}
         />

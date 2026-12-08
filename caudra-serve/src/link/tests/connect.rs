@@ -310,6 +310,7 @@ fn serving(node: &TestNode, store: LinkStore, stop: CancellationToken) -> Arc<Di
                 tenures: Arc::default(),
                 releases: None,
             },
+            relayed: None,
         }),
         mail: None,
         memory: None,

@@ -10,7 +10,6 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { baseName } from "@/lib/paths"
-import { instancePath } from "@/nodes/routing"
 import {
   foldersPath,
   NO_PROJECTS,
@@ -158,7 +157,7 @@ function projectsStore(answer: Answer) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId, _instance?: string): Promise<string | null> => null)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId): Promise<string | null> => null)
   const listSessions = mock(async (_cursor?: string) => NO_SESSIONS)
   store.setState({ listSessions, newSession })
   return {
@@ -710,7 +709,7 @@ test.each([
   ["a sibling sharing the root's prefix", `${MAIN}-old`, true],
   ["a repository the list has not seen", UNSEEN, true],
 ])("a session opened in %s on a linked machine lists its projects again only when none holds it", async (_, cwd, again) => {
-  const remotePath = instancePath(projectsPath(NODE), REMOTE_NODE.instances[0]?.instance)
+  const remotePath = projectsPath(NODE)
   const { store, asked } = projectsStore((request) => (request.path === remotePath ? Response.json([APP, NOT_GIT, UNSEEN_PROJECT]) : Response.json([])))
   store.setState({ nodeListing: { kind: "listed", nodes: [REMOTE_NODE] }, nodeProjects: { [NODE]: [APP, NOT_GIT] } })
 
@@ -737,7 +736,7 @@ async function twoMachines(node: LinkedNode, change: Answer = () => new Response
   const remote: Project = { ...APP, root: REMOTE_ROOT, worktrees: null }
   const own = listing([APP], change)
   const store = projectsStore((asked) =>
-    asked.method === "GET" && asked.path === instancePath(projectsPath(NODE), node.instances[0]?.instance) ? Response.json([remote]) : own(asked)
+    asked.method === "GET" && asked.path === projectsPath(NODE) ? Response.json([remote]) : own(asked)
   )
   store.store.setState({ nodeListing: { kind: "listed", nodes: [node] } })
   await store.store.getState().refreshProjects()
@@ -756,7 +755,7 @@ test("a linked machine's projects list under its name, after the server's own", 
   click(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="project-new-chat"]`)
   await settle()
 
-  expect(newSession.mock.calls).toEqual([[REMOTE_ROOT, undefined, NODE, REMOTE_NODE.instances[0]!.instance]])
+  expect(newSession.mock.calls).toEqual([[REMOTE_ROOT, undefined, NODE]])
 })
 
 test("a machine that goes offline keeps what it listed, and changes none of it", async () => {
@@ -786,7 +785,7 @@ test("a machine's refusal shows on its own row, never on the server's row of the
 
   await act(() => store.getState().addProject(REMOTE_ROOT, NODE))
 
-  expect(changes()).toEqual([{ path: instancePath(projectsPath(NODE), REMOTE_NODE.instances[0]!.instance), method: "POST", body: { path: REMOTE_ROOT } }])
+  expect(changes()).toEqual([{ path: projectsPath(NODE), method: "POST", body: { path: REMOTE_ROOT } }])
   expect(machine()?.querySelector(REFUSAL)?.textContent).toBe(STOPPING)
   expect(container.querySelector(`${MACHINE_GROUP}[data-node="${SELF_NODE}"] ${REFUSAL}`)).toBeNull()
 })

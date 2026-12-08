@@ -114,7 +114,7 @@ function Diff({ id, tab, hosted: { workbench, client, worktree } }: DiffTabProps
     } catch (error) { setError(errorMessage(error)) }
     finally { await workbench.settle(); setBusy(false) }
   }
-  const source: WorktreeFile = { kind: "file", node: tab.node, ...(tab.instance === undefined ? {} : { instance: tab.instance }), root: worktree.root, path }
+  const source: WorktreeFile = { kind: "file", node: tab.node, root: worktree.root, path }
   return <CiteToSession source={source}>
     <div ref={toolbar} className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
       <span className="min-w-0 flex-1 truncate px-2 text-xs" title={changeTitle(tab)}><span className="font-mono">{changeTitle(tab)}</span> · {atRevision ? `At ${revision?.slice(0, SHORT_HASH)}, read-only` : range ? tab.label ?? `Changes ${base?.slice(0, SHORT_HASH)}..${revision?.slice(0, SHORT_HASH)}` : compare ? tab.label ?? `${shortSide(revision)} vs ${shortSide(base)}` : history ? `Commit ${revision?.slice(0, SHORT_HASH)}` : staged ? "Staged" : WORKING_TREE}</span>

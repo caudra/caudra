@@ -20,10 +20,10 @@ const NO_TOKEN = () => null
  * One worktree file through the server's workbench API: its text once read, and a save that
  * writes over the version read, so the server refuses it when the file changed since.
  */
-export function useWorktreeFile(connection: ServerConnection, { node, instance, worktree, path }: FilePlace) {
+export function useWorktreeFile(connection: ServerConnection, { node, worktree, path }: FilePlace) {
   const client = useMemo(
-    () => workbenchClient(worktree, { node, instance, token: NO_TOKEN, fetch: connection.request }),
-    [connection, node, instance, worktree]
+    () => workbenchClient(worktree, { node, token: NO_TOKEN, fetch: connection.request }),
+    [connection, node, worktree]
   )
   const hash = useRef("")
   const [file, setFile] = useState<FileState>(LOADING)

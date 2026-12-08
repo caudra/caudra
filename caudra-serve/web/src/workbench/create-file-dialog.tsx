@@ -39,7 +39,7 @@ export async function writeNewFile(kind: NewFileKind, client: SaveClient, path: 
     return client.typstNew(path, start.template, start.plan)
   }
   const { blankWorkbook } = await import("#web/media/sheet-instance")
-  const file = { type: "file" as const, path, worktreeId: client.worktreeId, node: client.node, instance: client.instance }
+  const file = { type: "file" as const, path, worktreeId: client.worktreeId, node: client.node }
   return saveWorkbook(file, { tree: null }, await blankWorkbook(path.split("/").at(-1)!), null, client.send)
 }
 

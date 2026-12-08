@@ -3,7 +3,7 @@ import { nodeOf, type NodeId } from "@/lib/node"
 
 /** What a person adds to a session from outside its chat. */
 export type Source =
-  | { kind: "file"; node: NodeId; instance?: string; root: string; path: string }
+  | { kind: "file"; node: NodeId; root: string; path: string }
   /** A file by its absolute path, such as an artifact or a recording. */
   | { kind: "media"; node: NodeId; path: string }
   | { kind: "browser"; tab: TabId; node: NodeId; project: string }
@@ -14,15 +14,15 @@ export type Source =
 export type WorktreeFile = Extract<Source, { kind: "file" }>
 
 /** File `path` of `worktree`, as a source. */
-export function worktreeFile(worktree: { node?: NodeId; instance?: string; root: string }, path: string): WorktreeFile {
-  return { kind: "file", node: nodeOf(worktree), ...(worktree.instance === undefined ? {} : { instance: worktree.instance }), root: worktree.root, path }
+export function worktreeFile(worktree: { node?: NodeId; root: string }, path: string): WorktreeFile {
+  return { kind: "file", node: nodeOf(worktree), root: worktree.root, path }
 }
 
 /** One key per source, stable across loads, under which its chosen session is kept. */
 export function sourceKey(source: Source): string {
   switch (source.kind) {
     case "file":
-      return `file:${source.node}:${source.instance ?? ""}:${source.root}:${source.path}`
+      return `file:${source.node}:${source.root}:${source.path}`
     case "media":
       return `media:${source.node}:${source.path}`
     case "browser":

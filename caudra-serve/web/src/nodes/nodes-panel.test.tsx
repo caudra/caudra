@@ -401,7 +401,7 @@ test("two TUIs share one machine card but keep their own policies and tab counts
   const store = hubStore(fakeHub([node]).fetch)
   store.setState({ statuses: Object.fromEntries([first, second].map((instance) => [instance.instance, {
     session: instance.instance, node: node.id, state: "idle", subagents: [], more: 0, holder: "terminal",
-    held_by: { node: node.id, instance: instance.instance, kind: "tui", pid: instance.pid },
+    held_by: { node: node.id, instance: instance.instance, kind: "tui", pid: instance.pid, tenure: 1 },
   }])) })
   const container = mountList(store)
   await act(() => store.getState().refreshNodes())

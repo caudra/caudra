@@ -57,8 +57,8 @@ export function ProjectQueue({ place }: { place: WorktreeRef }) {
   const forge = useApp((state) => state.integrationsClient)
   const catalogError = useApp((state) => state.integrationsError)
   const [attempt, setAttempt] = useState(0)
-  const { node, instance, worktree } = place
-  const client = useMemo(() => store.getState().worktreeClient({ node, instance, worktree }), [store, node, instance, worktree])
+  const { node, worktree } = place
+  const client = useMemo(() => store.getState().worktreeClient({ node, worktree }), [store, node, worktree])
 
   useEffect(() => {
     if (online) void refreshIntegrations()

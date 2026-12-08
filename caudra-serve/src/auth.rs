@@ -802,7 +802,7 @@ impl Auth {
         })
     }
 
-    fn holds_secret(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn holds_secret(&self, headers: &HeaderMap) -> bool {
         bearer_tokens(headers).any(|token| self.secret.admits(token))
     }
 

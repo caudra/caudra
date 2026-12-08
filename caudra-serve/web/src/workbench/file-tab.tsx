@@ -123,7 +123,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const scroll = useScrollSync(split && document ? document.draft : "")
   const fragment = useApp(state => state.previewFragment[id]) ?? null
   const revealFragment = useApp(state => state.revealFragment)
-  const sendSource: WorktreeFile = { kind: "file", node: tab.node, ...(tab.instance === undefined ? {} : { instance: tab.instance }), root: worktree.root, path }
+  const sendSource: WorktreeFile = { kind: "file", node: tab.node, root: worktree.root, path }
   const openLinked = (target: string, at: string | null) => {
     if (at !== null) revealFragment(tabId({ kind: "file", ...worktreeRef(tab), path: target }), at)
     open.file(tab, target, { keep: true, side: false })

@@ -4,6 +4,7 @@
 //! files and terminals to the hub through the same [`Node`] trait as the
 //! server's own node. `channels::serve_link` is the node's side of a link.
 
+mod acp_scope;
 mod api;
 mod channels;
 mod command;
@@ -20,6 +21,7 @@ mod hub_library;
 mod hub_mcp;
 mod hub_providers;
 mod lease_work;
+mod lending_relay;
 mod lent_env;
 mod library_store;
 mod library_sync;
@@ -40,6 +42,8 @@ mod relay;
 mod routing;
 #[cfg(test)]
 mod tests;
+#[cfg(unix)]
+mod tui_links;
 mod vault_quota;
 mod wake;
 
@@ -109,8 +113,8 @@ pub(crate) use api::{
 };
 use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
-pub(crate) use channels::HostedSessions;
 use channels::NativeHost;
+pub(crate) use channels::{HostedSessions, TuiSessions};
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, grant_node, invite_node,
     node_lines, remove_node, revoke_node,
@@ -160,6 +164,8 @@ pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
 use registry::{Grant, NodeRecord, NodeRegistry};
 pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT};
+#[cfg(unix)]
+pub(crate) use tui_links::TuiLinks;
 #[cfg(test)]
 pub(crate) use vault_quota::NodeDeadlines;
 pub(crate) use vault_quota::{VaultQuota, node_deadlines};
@@ -183,6 +189,7 @@ const LOCAL_LABEL: &str = "This machine";
 /// What a server that cannot link says, before the error and the remedy.
 const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
 const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
+const REMOTE_TUI_REFUSED: &str = "refused a TUI's link from another machine: a TUI reaches a paired hub only through the caudra node of its machine";
 const OTHER_HUB_MANAGES: &str = "another hub manages this machine";
 
 /// How the hub reaches a node: one that paired from another machine, or a
@@ -740,6 +747,11 @@ impl LinkHub {
                 };
                 if carries == Carries::Control && kind != NodeKind::Local {
                     tracing::warn!(node = %id, "refused a local-control link from another state");
+                    link.close(CloseCode::PolicyDenied);
+                } else if kind == NodeKind::Remote
+                    && negotiated.peer.process_kind == ProcessKind::Tui
+                {
+                    tracing::warn!(node = %id, pid = negotiated.peer.pid, "{REMOTE_TUI_REFUSED}");
                     link.close(CloseCode::PolicyDenied);
                 } else if self
                     .attach(&id, kind, epoch, &negotiated.peer, &link, carries)
@@ -1389,6 +1401,7 @@ impl LinkHub {
                                 instance: announced.holder.instance.to_string(),
                                 kind: announced.holder.kind.clone(),
                                 pid: announced.pid,
+                                tenure: announced.epoch.0,
                             },
                             announced.state,
                             announced.offline,
@@ -1483,10 +1496,13 @@ impl LinkHub {
 
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
-    /// has no name yet. Its initial policy is registered with the process,
-    /// and `carries` says what its link carries. False when the node was revoked
-    /// meanwhile: a revoke that lands after [`Self::admit`] is seen under
-    /// `linked`, the lock it closes links in.
+    /// has no name yet. A paired node serves through one process, its
+    /// `caudra node`, so a process whose link carries channels takes the
+    /// place of the one before it there too. Its initial policy is
+    /// registered with the process, and `carries` says what its link
+    /// carries. False when the node was revoked meanwhile: a revoke that
+    /// lands after [`Self::admit`] is seen under `linked`, the lock it
+    /// closes links in.
     async fn attach(
         &self,
         id: &str,
@@ -1539,16 +1555,15 @@ impl LinkHub {
         });
         node.scopes = scopes;
         node.management = management;
-        if let Some(index) = node
-            .instances
-            .iter()
-            .position(|attached| attached.instance == hello.instance)
-        {
-            node.instances
-                .remove(index)
-                .link
-                .close(CloseCode::Superseded);
-        }
+        let single = kind == NodeKind::Remote && carries == Carries::Channels;
+        node.instances.retain(|attached| {
+            let superseded = attached.instance == hello.instance
+                || (single && attached.carries == Carries::Channels);
+            if superseded {
+                attached.link.close(CloseCode::Superseded);
+            }
+            !superseded
+        });
         node.instances.push(Attached {
             inventoried: false,
             instance: hello.instance.clone(),
@@ -1827,7 +1842,8 @@ impl LinkHub {
     }
 
     /// Replaces what `instance` of node `id` announced with `sessions`, and
-    /// forgets what processes of the node that are gone announced. The
+    /// forgets what processes of the node that are gone announced. What it
+    /// told a session does stays only while its tenure of it does. The
     /// node's projects, which embed its sessions, are fetched again when
     /// what the session lists show of them changed.
     fn announce(self: &Arc<Self>, id: &str, instance: &Locator, sessions: Vec<InventorySession>) {
@@ -1846,15 +1862,19 @@ impl LinkHub {
         attached.inventoried = true;
         let pid = attached.pid;
         let listed_before = listed(&node.sessions);
-        let mut kept: BTreeMap<SessionId, (Option<PaneState>, Option<StatusActivity>, bool)> =
-            BTreeMap::new();
+        let mut kept = BTreeMap::new();
         let instances = &node.instances;
         node.sessions.retain(|session, announced| {
             let theirs = announced.holder.instance == *instance;
             if theirs {
                 kept.insert(
                     *session,
-                    (announced.state, announced.activity.take(), announced.saved),
+                    (
+                        announced.epoch,
+                        announced.state,
+                        announced.activity.take(),
+                        announced.saved,
+                    ),
                 );
             }
             let gone = !instances
@@ -1869,7 +1889,13 @@ impl LinkHub {
             let Ok(session) = announced.session.parse::<SessionId>() else {
                 continue;
             };
-            let (state, activity, saved) = kept.remove(&session).unwrap_or_default();
+            let (state, activity, saved) = match kept.remove(&session) {
+                Some((tenure, state, activity, saved)) if tenure == announced.epoch => {
+                    (state, activity, saved)
+                }
+                Some((.., saved)) => (None, None, saved),
+                None => (None, None, false),
+            };
             node.sessions.insert(
                 session,
                 Announced {

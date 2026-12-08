@@ -30,8 +30,11 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::Frames;
 use caudra_link::{
     AddressKind, CloseCode, Enrollment, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust,
-    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
+    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, OpenHeader, PublicIdentity,
+    Session,
 };
+#[cfg(unix)]
+use caudra_storage::StateDir;
 use caudra_storage::private_file::PrivateFileError;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -43,7 +46,7 @@ use url::{Host, Url};
 
 #[cfg(unix)]
 use super::channels::serve_control;
-use super::channels::{Served, admit_from_hub, serve_link};
+use super::channels::{Served, admit_from_hub, admit_from_node, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::hub_leases::HubLeases;
 use super::library_sync::{changing_management, settle_library};
@@ -54,6 +57,8 @@ use super::probe::{self, DirectOffers, FIRST_PROBE, ProbeSchedule, Probing, Targ
 use super::quic::{self, Cycle, Dialed, LinkEndpoint, LinkTransport, QuicHandshake, Raced, Races};
 use super::{blocking, now_ms};
 use crate::manage::{Enrollments, Managers};
+#[cfg(unix)]
+use crate::node_instance::read_node_record;
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -63,6 +68,12 @@ const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// stalls still fits in the rest.
 const QUIC_HANDSHAKE_SHARE: u32 = 2;
 const LAST_RETRY: Duration = Duration::from_secs(30);
+/// How long a link holds before losing it starts the backoff over. A hub
+/// closes a remote node's link when another process with the same identity
+/// links, which the closed side sees as an ordinary loss, so two live copies
+/// of one node's state each back off instead of taking the link from each
+/// other at once.
+const SETTLED_LINK: Duration = Duration::from_secs(10);
 /// How often a linked node reads its pins, so a `caudra link remove` ends
 /// the link soon after.
 const PINS_READ_EVERY: Duration = Duration::from_secs(1);
@@ -71,6 +82,14 @@ const PINS_READ_EVERY: Duration = Duration::from_secs(1);
 const BUSY_TRIES: u32 = 20;
 const BUSY_WAIT: Duration = Duration::from_millis(50);
 const LOCAL_HUB: &str = "the Caudra server of this machine";
+#[cfg(unix)]
+const NODE_HUB: &str = "the caudra node of this state";
+/// The shortest time between two looks of a TUI for the `caudra node` of
+/// its state, so it finds one that starts later within this. Each look reads
+/// one small record.
+const NODE_LOOK_EVERY: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const NO_NODE: &str = "no caudra node runs on this state";
 pub(crate) const LINKED_LINE: &str = "Linked to";
 const LOST_LINE: &str = "Lost the link to";
 const DIALING_AGAIN: &str = "dialing it again";
@@ -251,6 +270,12 @@ impl LinkStore {
 
     pub(crate) fn identity(&self) -> &NodeIdentity {
         &self.identity
+    }
+
+    /// The key of this state, loaded once more, for a use that takes it.
+    #[cfg(unix)]
+    pub(crate) fn load_identity(&self) -> Result<NodeIdentity, LinkError> {
+        when_unlocked(|| NodeIdentity::load_or_create(&self.root))
     }
 
     #[cfg(test)]
@@ -469,25 +494,55 @@ pub(crate) enum Hub {
     /// socket at this path.
     #[cfg(unix)]
     Local(PathBuf),
+    /// The `caudra node` of the TUI's state, through the socket its record
+    /// names when the TUI dials. A TUI links to it whatever it selected, and
+    /// looks for it quietly while none runs.
+    #[cfg(unix)]
+    Node(StateDir),
 }
 
 impl Hub {
     /// Whether it serves the state this process shares, so it may ask Moves
-    /// of the sessions the process holds.
+    /// of the sessions the process holds. The node of the state does: a
+    /// session it moves stays in the state both read.
     fn shares_state(&self) -> bool {
         match self {
             Self::Paired { .. } => false,
             #[cfg(unix)]
-            Self::Local(_) => true,
+            Self::Local(_) | Self::Node(_) => true,
         }
     }
 
-    /// Its label, or for the server of this machine, what names that.
+    /// Its label, or for the server or the node of this machine, what names
+    /// that.
     pub(super) fn name(&self) -> &str {
         match self {
             Self::Paired { label, .. } => label,
             #[cfg(unix)]
             Self::Local(_) => LOCAL_HUB,
+            #[cfg(unix)]
+            Self::Node(_) => NODE_HUB,
+        }
+    }
+
+    /// Whether it is the node of the TUI's state, which the user never
+    /// selected, so nothing about it reaches the user.
+    pub(super) fn is_node(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Node(_) => true,
+            _ => false,
+        }
+    }
+
+    /// How long to wait before dialing again after a try that started at
+    /// `tried_at`, at `now`: the node of the state at most once every
+    /// [`NODE_LOOK_EVERY`], any other hub after `backoff`.
+    fn retry_wait(&self, backoff: &mut Backoff, tried_at: Instant, now: Instant) -> Duration {
+        if self.is_node() {
+            (tried_at + NODE_LOOK_EVERY).saturating_duration_since(now)
+        } else {
+            backoff.next_wait()
         }
     }
 }
@@ -498,6 +553,8 @@ impl fmt::Display for Hub {
             Self::Paired { label, .. } => write!(formatter, "hub {label}"),
             #[cfg(unix)]
             Self::Local(_) => formatter.write_str(LOCAL_HUB),
+            #[cfg(unix)]
+            Self::Node(_) => formatter.write_str(NODE_HUB),
         }
     }
 }
@@ -589,8 +646,9 @@ pub(crate) struct Dialer {
     pub activity: LinkActivity,
     /// What it serves each hub, made anew for every link.
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
-    /// How its messaging sessions reach the hub that holds their mail.
-    pub mail: Option<NodeMail>,
+    /// How its messaging sessions, and a node's TUIs, reach the hub that
+    /// holds their mail.
+    pub mail: Option<Arc<NodeMail>>,
     /// How it keeps the global memory collections its machine accepted in
     /// step with each paired hub.
     pub memory: Option<NodeMemory>,
@@ -695,6 +753,7 @@ impl Dialer {
             }
             let admitted = self.policy.snapshot().revision;
             self.activity.phase(&hub, LinkPhase::Connecting);
+            let tried_at = Instant::now();
             let tried = tokio::select! {
                 tried = dial(&self.store, &hub) => tried?,
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
@@ -704,7 +763,7 @@ impl Dialer {
                 Tried::Ended(end) => return Ok(self.ended(end).await),
                 Tried::Linked(linked) => {
                     self.activity.connected(&hub, linked.path, linked.transport);
-                    backoff = Backoff::default();
+                    let linked_at = Instant::now();
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
@@ -723,6 +782,7 @@ impl Dialer {
                     if let Some(end) = end {
                         return Ok(self.ended(end).await);
                     }
+                    backoff.after_link(linked_at.elapsed());
                     self.activity.phase(&hub, LinkPhase::Connecting);
                     if !self.policy.snapshot().enabled {
                         continue;
@@ -730,7 +790,9 @@ impl Dialer {
                     self.tell(format_args!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
                 }
                 Tried::Unreachable(error) => {
-                    if let LinkError::Refused { status, said } = &error {
+                    if let LinkError::Refused { status, said } = &error
+                        && !hub.is_node()
+                    {
                         tracing::warn!(%hub, status, said, "a hub answered without linking");
                         let line = format!("{error}, {DIALING_AGAIN}");
                         if told.as_ref() != Some(&line) {
@@ -743,11 +805,24 @@ impl Dialer {
                 }
             }
             tokio::select! {
-                () = time::sleep(backoff.next_wait()) => {}
+                () = time::sleep(hub.retry_wait(&mut backoff, tried_at, Instant::now())) => {}
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
                 () = self.policy.disabled_since(admitted) => {},
             }
         }
+    }
+
+    /// What this process serves `hub` over a link: Moves only to a hub of
+    /// its own state, and the sessions of its TUIs only to a paired hub.
+    pub(super) fn served_to(&self, hub: &Hub) -> Served {
+        let mut served = (self.served)();
+        if !hub.shares_state() {
+            served.moves.releases = None;
+        }
+        if !matches!(hub, Hub::Paired { .. }) {
+            served.relayed = None;
+        }
+        served
     }
 
     /// `end`, once the node emptied its hub-managed library unless the hub
@@ -807,6 +882,11 @@ impl Dialer {
             ip,
         } = linked;
         let hub_identity = session.peer_identity().clone();
+        let admit: fn(&OpenHeader) -> Result<(), LinkError> = if hub.is_node() {
+            admit_from_node
+        } else {
+            admit_from_hub
+        };
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
@@ -816,7 +896,7 @@ impl Dialer {
                 ..self.hello.clone()
             },
             link_epoch: Counter(epoch),
-            authorize: Arc::new(admit_from_hub),
+            authorize: Arc::new(admit),
         };
         match Link::start(session, options) {
             Ok((link, driver)) => Some(Live {
@@ -877,15 +957,13 @@ impl Dialer {
         let syncing = self.memory.as_ref().and_then(|memory| {
             memory.open(hub, &link, self.hello.instance.to_string(), &self.policy)
         });
-        let mut served = (self.served)();
-        if !hub.shares_state() {
-            served.moves.releases = None;
-        }
+        let served = self.served_to(hub);
         let mut serving = tokio::spawn({
             let link = link.clone();
             let policy = self.policy.clone();
             let activity = (self.activity.clone(), hub.clone());
             let pins = matches!(hub, Hub::Paired { .. }).then(|| Arc::clone(&self.store));
+            let through_node = hub.is_node().then(|| Arc::clone(self.store.hub_leases()));
             async move {
                 serve_link(
                     link,
@@ -894,6 +972,7 @@ impl Dialer {
                     Some((policy, admitted)),
                     Some(activity),
                     pins,
+                    through_node,
                 )
                 .await
             }
@@ -903,7 +982,7 @@ impl Dialer {
                 Probing::of(path, transport, ip).map(|probing| (id.as_str(), probing))
             }
             #[cfg(unix)]
-            Hub::Local(_) => None,
+            Hub::Local(_) | Hub::Node(_) => None,
         };
         let punching = endpoint
             .as_ref()
@@ -1180,7 +1259,7 @@ impl Dialer {
             }
         };
         let mut driven = tokio::spawn(driver);
-        let served = (self.served)();
+        let served = self.served_to(&Hub::Local(path.to_owned()));
         tokio::select! {
             _ = &mut driven => {}
             error = serve_control(&link, &served) => {
@@ -1202,23 +1281,37 @@ pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, Lin
     match hub {
         Hub::Paired { id, .. } => dial_paired(store, id).await,
         #[cfg(unix)]
-        Hub::Local(path) => {
-            let session = match socket::dial(path).await {
-                Ok(frames) => Session::local(frames, &store.identity, true).await,
-                Err(error) => return unreachable(error),
-            };
-            handshaken(
-                session.map(|session| Linked {
-                    session,
-                    path: LinkPath::Local,
-                    transport: None,
-                    endpoint: None,
-                    ip: None,
-                }),
-                hub,
-            )
-        }
+        Hub::Local(path) => dial_local(store, path, hub).await,
+        #[cfg(unix)]
+        Hub::Node(state_dir) => match read_node_record(state_dir) {
+            Ok(Some(record)) => dial_local(store, &record.socket, hub).await,
+            Ok(None) => unreachable(LinkError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                NO_NODE,
+            ))),
+            Err(error) => unreachable(LinkError::Io(io::Error::other(error))),
+        },
     }
+}
+
+/// Dials the process of this state whose socket is at `path` once, over a
+/// link of the state's own key, once it proves it runs as this user.
+#[cfg(unix)]
+async fn dial_local(store: &LinkStore, path: &Path, hub: &Hub) -> Result<Tried, LinkError> {
+    let session = match socket::dial(path).await {
+        Ok(frames) => Session::local(frames, &store.identity, true).await,
+        Err(error) => return unreachable(error),
+    };
+    handshaken(
+        session.map(|session| Linked {
+            session,
+            path: LinkPath::Local,
+            transport: None,
+            endpoint: None,
+            ip: None,
+        }),
+        hub,
+    )
 }
 
 /// Dials paired hub `id` once, at each address it has in turn until one
@@ -1706,6 +1799,14 @@ impl Backoff {
         let jitter = getrandom::u64().map_or(0, |random| random % spread.saturating_add(1));
         half + Duration::from_millis(jitter)
     }
+
+    /// Starts over after a link that `held` [`SETTLED_LINK`] or longer, and
+    /// keeps growing after one lost sooner.
+    fn after_link(&mut self, held: Duration) {
+        if held >= SETTLED_LINK {
+            *self = Self::default();
+        }
+    }
 }
 
 /// The node's side of the server's socket on this machine.
@@ -1791,9 +1892,11 @@ mod tests {
     use caudra_h3::Families;
 
     use super::{
-        Backoff, FIRST_RETRY, HubEnd, LAST_RETRY, LinkStore, Standing, dial_order, ended_by,
-        ends_a_try_in, ends_the_dial, in_turn, linked_through, punchable,
+        Backoff, FIRST_RETRY, HubEnd, LAST_RETRY, LinkStore, SETTLED_LINK, Standing, dial_order,
+        ended_by, ends_a_try_in, ends_the_dial, in_turn, linked_through, punchable,
     };
+    #[cfg(unix)]
+    use super::{Hub, NODE_LOOK_EVERY};
     use crate::link::quic::{
         Cycle, Dialed, Lead, LinkEndpoint, LinkTransport, QuicHandshake, Raced,
     };
@@ -1803,11 +1906,15 @@ mod tests {
         AddressKind, CloseCode, HubAddress, HubPin, HubTrust, LinkError, Management, NodeIdentity,
         TrustState,
     };
+    #[cfg(unix)]
+    use caudra_storage::StateDir;
     use futures_util::future::{self, BoxFuture};
     use futures_util::{FutureExt, SinkExt, StreamExt};
     use hyper::body::Bytes;
     use test_case::test_case;
     use tokio::time;
+    #[cfg(unix)]
+    use tokio::time::Instant;
 
     const TRIES: usize = 12;
     const PUBLIC_CANDIDATE: &str = "203.0.113.7:51234";
@@ -1848,6 +1955,8 @@ mod tests {
     const SEEN_HUB: &str = "seen";
     const OTHER_HUB: &str = "other";
     const PAIRED_AGAIN_AT: u64 = 1_000;
+    #[cfg(unix)]
+    const NODE_STATE: &str = "state";
 
     fn pin(id: &str) -> HubPin {
         HubPin {
@@ -2381,6 +2490,38 @@ mod tests {
             ceiling = ceiling.saturating_mul(2).min(LAST_RETRY);
         }
         assert_eq!(backoff.ceiling, LAST_RETRY);
+    }
+
+    #[test_case(Duration::ZERO, LAST_RETRY ; "a_link_taken_over_at_once")]
+    #[test_case(SETTLED_LINK - Duration::from_millis(1), LAST_RETRY ; "a_link_lost_before_it_settled")]
+    #[test_case(SETTLED_LINK, FIRST_RETRY ; "a_link_that_settled")]
+    fn only_a_link_that_settled_starts_the_backoff_over(held: Duration, ceiling: Duration) {
+        let mut backoff = Backoff::default();
+        for _ in 0..TRIES {
+            backoff.next_wait();
+        }
+
+        backoff.after_link(held);
+
+        assert_eq!(backoff.ceiling, ceiling);
+    }
+
+    #[cfg(unix)]
+    #[test_case(Duration::ZERO, NODE_LOOK_EVERY ; "right_after_a_try")]
+    #[test_case(NODE_LOOK_EVERY / 4, NODE_LOOK_EVERY * 3 / 4 ; "within_the_spacing")]
+    #[test_case(NODE_LOOK_EVERY, Duration::ZERO ; "at_the_spacing")]
+    #[test_case(NODE_LOOK_EVERY * 5, Duration::ZERO ; "after_a_long_link")]
+    fn a_tui_looks_for_its_node_at_most_once_per_spacing(elapsed: Duration, wait: Duration) {
+        let node = Hub::Node(StateDir::from_path(NODE_STATE.into()));
+        let mut backoff = Backoff::default();
+        let tried_at = Instant::now();
+
+        let waits: Vec<Duration> = (0..TRIES)
+            .map(|_| node.retry_wait(&mut backoff, tried_at, tried_at + elapsed))
+            .collect();
+
+        assert!(waits.iter().all(|waited| *waited == wait), "{waits:?}");
+        assert!(elapsed + wait >= NODE_LOOK_EVERY);
     }
 
     #[test_case(&[PUBLIC_CANDIDATE, IPV6_CANDIDATE], &[REACHED_IPV4], &[PUBLIC_CANDIDATE] ; "only_the_family_reached")]

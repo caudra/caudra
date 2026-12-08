@@ -127,7 +127,7 @@ describe("sessionArtifacts", () => {
     const write = tool("2", { WriteCode: { path: PAGE_PATH } } as unknown as ToolOutput)
     const artifacts = sessionArtifacts([page("1", FIRST, PAGE_NAME), write, tool("3", { WriteCode: { path: PAGE_PATH } } as unknown as ToolOutput)])
     expect(artifacts.map(({ id, kind, title, versions }) => [id, kind, title, versions.map((version) => version.hash)])).toEqual([
-      [`file::::${PAGE_PATH}`, "html", PAGE_NAME, [null]],
+      [`file:::${PAGE_PATH}`, "html", PAGE_NAME, [null]],
       [`page:${PAGE_NAME}`, "html", PAGE_NAME, [FIRST]]
     ])
     expect(selectArtifact(artifacts, { artifact: artifacts[0].id })).toMatchObject({ artifact: { kind: "html" }, pinned: false })

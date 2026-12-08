@@ -31,7 +31,6 @@ const OWN_BINARY: &str = "/proc/self/exe";
 /// Flags that shape the whole run rather than its first session, which the
 /// restarted process needs again.
 const FORWARDED: &[&str] = &[
-    "link",
     "ephemeral",
     "no_snapshots",
     "credentials",
@@ -342,7 +341,6 @@ mod tests {
     #[test_case(&["--yolo", "--prompt", "x", "-m", "a/b"], &[CONTINUE, "--yolo"]; "first_session_flags_drop")]
     #[test_case(&["--session", "abc"], &[CONTINUE]; "a_resumed_session_reopens_with_its_tabs")]
     #[test_case(&["--credential", "a:b", "--credential", "c:d"], &[CONTINUE, "--credential=a:b", "--credential=c:d"]; "repeated_values_repeat")]
-    #[test_case(&["--link", "home", "--link", "work"], &[CONTINUE, "--link=home", "--link=work"]; "hub_selection_follows_the_process")]
     #[test_case(&["--append-system-prompt=-be brief"], &[CONTINUE, "--append-system-prompt=-be brief"]; "hyphen_values_stay_values")]
     #[test_case(&["--dangerously-skip-permissions"], &[CONTINUE, "--yolo"]; "aliases_forward_by_their_name")]
     fn restart_keeps_run_wide_flags(argv: &[&str], expected: &[&str]) {

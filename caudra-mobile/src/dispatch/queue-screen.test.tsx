@@ -17,7 +17,7 @@ jest.mock("~/servers/connection-note", () => ({ ConnectionNote: () => null }))
 
 test.each([
   ["a malformed machine", { node: "not a node", worktree: WORKTREE }],
-  ["a repeated instance", { node: NODE, worktree: WORKTREE, instance: ["first", "second"] }],
+  ["a repeated worktree", { node: NODE, worktree: [WORKTREE, "other"] }],
 ])("a queue link naming %s says so and asks nothing", async (_case, params) => {
   mockParams = params
   const store = quietStore()

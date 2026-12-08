@@ -11,7 +11,6 @@ import {
 } from "@/sessions/meta"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
-import { instancePath } from "@/nodes/routing"
 
 /** A session as the sidebar lists it, named by its first prompt. */
 export interface ListedSession extends Partial<SessionArrangement> {
@@ -27,7 +26,6 @@ export interface ListedSession extends Partial<SessionArrangement> {
   lastReply?: string | null
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
-  instance?: string
 }
 
 export function listedSession(info: SessionInfo): ListedSession {
@@ -126,7 +124,6 @@ export interface SessionMatch extends Partial<SessionArrangement> {
   snippet: Segment[]
   /** The node that found it, the server's own when absent. */
   node?: NodeId
-  instance?: string
 }
 
 /** What a search found, and whether the server's message index was still
@@ -159,15 +156,14 @@ export interface SessionsApi {
 export type SessionPatch = SessionChange
 
 /** Reads a node's session routes beside the chat, as the signed-in browser. */
-export function sessionsApi(fetch: Fetch, storage: TokenStorage, node: NodeId, instance?: string): SessionsApi {
-  const signed = signedIn(fetch, storage)
-  const send: Fetch = (path, init) => signed(instancePath(String(path), instance), init)
+export function sessionsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): SessionsApi {
+  const send = signedIn(fetch, storage)
   async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
     return (await (await send(path, { signal })).json()) as T
   }
   /** What `node` listed, naming the node when it is not the server's own. */
   function placed<T extends object>(rows: T[]): T[] {
-    return node === SELF_NODE ? rows : rows.map((row) => ({ ...row, node, instance }))
+    return node === SELF_NODE ? rows : rows.map((row) => ({ ...row, node }))
   }
   return {
     held: () => get(heldPath(node)),

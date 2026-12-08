@@ -51,11 +51,10 @@ export function useCheckoutSections({ connection, tree, node, session, revision,
   connection: Pick<ServerConnection, "request">; tree: Worktree | null; node: NodeId; session: string; revision: string; draft: (text: string) => void
 }): ScreenSection[] {
   const id = tree?.id
-  const instance = tree?.instance
-  const git = useMemo(() => id ? workbenchClient(id, { node, instance, fetch: connection.request, token: () => null }) : null, [connection, node, instance, id])
+  const git = useMemo(() => id ? workbenchClient(id, { node, fetch: connection.request, token: () => null }) : null, [connection, node, id])
   const forge = useApp(state => state.integrationsClient)
   const snapshot = useRead(useCallback(async () => git && readCheckout(git), [git, revision]))
-  const overview = useRead(useCallback(async () => id ? fetchOverview(connection.request, { node, instance }, { worktree: id }, RECENT_COMMITS) : null, [connection, node, instance, id, revision]))
+  const overview = useRead(useCallback(async () => id ? fetchOverview(connection.request, { node }, { worktree: id }, RECENT_COMMITS) : null, [connection, node, id, revision]))
   const commit = overview?.value?.commits.find(commit => commit.origin?.session === session)
   const local = snapshot?.value
   const verified = useRead(useCallback(async () => {
