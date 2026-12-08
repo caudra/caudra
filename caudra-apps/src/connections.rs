@@ -73,14 +73,21 @@ struct GuestSearch {
     repo: Option<String>,
 }
 
+/// A connection call read and checked, before anything is sent.
+#[derive(Debug)]
+pub struct CheckedCall {
+    pub method: Method,
+    /// The request's path as it is sent; `None` for a typed operation.
+    pub path: Option<String>,
+    pub operation: Operation,
+    pub timeout: Duration,
+}
+
 /// A checked call waiting for its turn.
 pub(crate) struct Pending {
     role: String,
     binding: AppBinding,
-    method: Method,
-    path: Option<String>,
-    operation: Operation,
-    timeout: Duration,
+    call: CheckedCall,
 }
 
 /// Reads and checks a call of `kind` through `role`: every stop before any failure the tool
@@ -101,71 +108,98 @@ pub(crate) fn check(
         .find(|binding| binding.role == role && binding.service == declared.service)
         .ok_or_else(|| Refusal::Stop(ErrorKind::Capability, format!("{role} {UNBOUND_ROLE}")))?
         .clone();
-    let pending = |binding, method, path, operation, timeout| Pending {
+    let call = checked(kind, payload, |method| {
+        if read_only && !method.is_safe() {
+            return Err(Refusal::Stop(
+                ErrorKind::ReadOnly,
+                format!("{READ_ONLY_CONNECTION} {}", method.as_str()),
+            ));
+        }
+        if !granted(declared, &binding, method) {
+            return Err(Refusal::Stop(
+                ErrorKind::Capability,
+                format!("{UNGRANTED_METHOD} {}: {role}", method.as_str()),
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(Pending {
         role: role.to_owned(),
         binding,
-        method,
-        path,
+        call,
+    })
+}
+
+/// Checks a call of `kind` that a session makes through a connection the user named, outside
+/// any app: every check an app's call gets but its role's grant. Refuses with why.
+pub fn check_direct(kind: &str, payload: Value) -> Result<CheckedCall, String> {
+    checked(kind, payload, |_| Ok(())).map_err(|refusal| match refusal {
+        Refusal::Stop(_, reason) | Refusal::Invalid(reason) => reason,
+    })
+}
+
+/// What `answer` came to, with every credential value it carried hidden as `hidden_as`: a
+/// response as `{status, headers, text, json?}`, a typed operation's data, or the failure.
+pub fn hidden_answer(answer: ConnectionAnswer, hidden_as: &str) -> Result<Value, HostFailure> {
+    let mut redactor = Redactor::default();
+    for secret in &answer.hidden {
+        redactor.add(hidden_as, secret);
+    }
+    match answer.reply {
+        Ok(ConnectionReply::Http(response)) => Ok(http::response_json(response, &redactor)),
+        Ok(ConnectionReply::Data(value)) => Ok(redactor.value(value)),
+        Err(failure) => Err(HostFailure::new(
+            failure.kind,
+            redactor.text(&failure.message),
+        )),
+    }
+}
+
+/// Reads a call of `kind`, holding a request's method to `permits` before its path and payload.
+fn checked(
+    kind: &str,
+    payload: Value,
+    permits: impl FnOnce(Method) -> Result<(), Refusal>,
+) -> Result<CheckedCall, Refusal> {
+    let typed = |operation| CheckedCall {
+        method: Method::Get,
+        path: None,
         operation,
-        timeout,
+        timeout: MAX_HTTP_TIMEOUT,
     };
     match kind {
         ISSUE => {
             let issue: GuestIssue = serde_json::from_value(payload)
                 .map_err(|error| Refusal::Invalid(error.to_string()))?;
-            Ok(pending(
-                binding,
-                Method::Get,
-                None,
-                Operation::Issue {
-                    key: issue.key,
-                    repo: issue.repo,
-                },
-                MAX_HTTP_TIMEOUT,
-            ))
+            Ok(typed(Operation::Issue {
+                key: issue.key,
+                repo: issue.repo,
+            }))
         }
         SEARCH => {
             let search: GuestSearch = serde_json::from_value(payload)
                 .map_err(|error| Refusal::Invalid(error.to_string()))?;
-            Ok(pending(
-                binding,
-                Method::Get,
-                None,
-                Operation::Search {
-                    query: search.query,
-                    cursor: search.cursor,
-                    repo: search.repo,
-                },
-                MAX_HTTP_TIMEOUT,
-            ))
+            Ok(typed(Operation::Search {
+                query: search.query,
+                cursor: search.cursor,
+                repo: search.repo,
+            }))
         }
         REQUEST => {
             let request: GuestRequest = serde_json::from_value(payload)
                 .map_err(|error| Refusal::Invalid(error.to_string()))?;
             let method = request.method;
-            if read_only && !method.is_safe() {
-                return Err(Refusal::Stop(
-                    ErrorKind::ReadOnly,
-                    format!("{READ_ONLY_CONNECTION} {}", method.as_str()),
-                ));
-            }
-            if !granted(declared, &binding, method) {
-                return Err(Refusal::Stop(
-                    ErrorKind::Capability,
-                    format!("{UNGRANTED_METHOD} {}: {role}", method.as_str()),
-                ));
-            }
+            permits(method)?;
             let path = path_segments(&request.path)
                 .map_err(|reason| Refusal::Stop(ErrorKind::Capability, reason.to_owned()))?
                 .join(PATH_SEPARATOR);
             let (api_request, timeout) = api_request(request, path.clone())?;
-            Ok(pending(
-                binding,
+            Ok(CheckedCall {
                 method,
-                Some(path),
-                Operation::Request(api_request),
+                path: Some(path),
+                operation: Operation::Request(api_request),
                 timeout,
-            ))
+            })
         }
         other => Err(Refusal::Invalid(format!("{other:?} {UNKNOWN_OPERATION}"))),
     }
@@ -231,10 +265,13 @@ pub(crate) fn perform(
     let Pending {
         role,
         binding,
-        method,
-        path,
-        operation,
-        timeout,
+        call:
+            CheckedCall {
+                method,
+                path,
+                operation,
+                timeout,
+            },
     } = pending;
     let operation_name = match &operation {
         Operation::Request(_) => None,

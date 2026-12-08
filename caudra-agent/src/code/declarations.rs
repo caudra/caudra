@@ -70,12 +70,12 @@ mod tests {
     use crate::code::decide::DecisionsModule;
     use crate::code::gateway::Gateway;
     use crate::code::history::HistoryModule;
-    use crate::code::hooks;
     use crate::code::messaging::MessagingModule;
     use crate::code::module::HostModule;
     use crate::code::pstack::PstackModule;
     use crate::code::runner::ScriptHost;
     use crate::code::tool_module::ToolModule;
+    use crate::code::{hooks, integrations};
     use crate::mcp::code::module::McpModule;
     use crate::mcp::code::view::{ServerState, ServerView, ToolView};
     use crate::mcp::stub_session_replying;
@@ -149,6 +149,11 @@ more.push({ op: "remove", id: "o_gone" });
 const retired = backing.items.flatMap((item) => (item.from === "claim" ? item.superseded_by : []));
 console.log(ends, labels, quoted, changed.summary, patched.written[0], more, retired);
 const checked = await pstack.check_plan("plans/a.md");
+const saved_connections = await integrations.list();
+const created = await integrations.request(saved_connections[0].id, "POST", "repos/o/r/issues", { json: { title: "t" }, query: { per_page: 5 }, headers: { accept: "application/json" }, timeout: 10 });
+const detail: integrations.IssueDetail = await integrations.issue("alice on github.com", "12", { repo: "o/r" });
+const open_issues = await integrations.search("alice on github.com", "", { repo: "o/r", cursor: "2" });
+console.log(created.status, created.json, detail.comments_list[0]?.author?.login, open_issues.next_cursor);
 await pstack.orch("--store", "dir", "unit", "add");
 const issues = await github.list_issues({ owner: "o", state: "open", labels: ["bug"], "per-page": 10, filter: "mine", since: null, sort: { field: "created", extra: 1 } });
 const titles: string[] = (issues.items ?? []).map((issue) => issue.title ?? "");
@@ -268,6 +273,7 @@ return issues.total_count;
             hooks::module(&ctx),
             Arc::new(ToolModule::graph(&ctx)),
             Arc::new(PstackModule),
+            integrations::module(),
         ]
     }
 
@@ -299,6 +305,7 @@ return issues.total_count;
     #[test_case("await messaging.retry_work('work');", ARGUMENT_COUNT ; "messaging_retry_work_needs_a_reason")]
     #[test_case("await graph.patch('a.cgraph', [{ op: 'move', id: 'o_a' }]);", ASSIGNABILITY ; "graph_patch_op_outside_the_union")]
     #[test_case("await graph.neighbors('a.cgraph', ['o_a'], { direction: 'up' });", ASSIGNABILITY ; "graph_direction_is_one_of_the_ways")]
+    #[test_case("await integrations.request('c', 'FETCH', 'user');", ARGUMENT ; "integrations_method_is_an_http_method")]
     fn a_wrong_call_is_a_type_error(snippet: &str, code: u32) {
         let codes: Vec<u32> = check(snippet)
             .iter()
