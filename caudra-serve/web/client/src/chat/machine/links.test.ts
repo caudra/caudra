@@ -25,6 +25,7 @@ import {
   loads,
   message,
   model,
+  NEXT_TENURE,
   opens,
   permission,
   SECOND_INSTANCE,
@@ -45,6 +46,8 @@ const TWO_TUIS = {
   statuses: { [SESSION]: heldBy(SESSION, LINKED, INSTANCE), [SECOND_SESSION]: heldBy(SECOND_SESSION, LINKED, SECOND_INSTANCE) },
   shown: [SESSION, SECOND_SESSION],
 }
+/** A node whose one instance relays the sessions of its TUIs. */
+const NODE_TUI = { ...LINKED_LISTING, statuses: { [SESSION]: heldBy(SESSION, LINKED, INSTANCE) }, shown: [SESSION] }
 const MODELS = { models: [], favorites: [] } as never
 const NODE_TARGET = { node: LINKED }
 const START = "new-1"
@@ -624,18 +627,18 @@ test("a linked session no chat shows keeps its socket while a question waits on 
   )
 })
 
-test("a socket the node closed for a holder move connects at once when the status names the new holder", () => {
+test("a socket the node closed for a move between its TUIs connects at once when the status names the new tenure", () => {
   chatStory(
-    given({}, TWO_TUIS),
+    given({}, NODE_TUI),
     ...linkedReady(SESSION),
     message({ type: "SocketClosed", key: LINKED_KEY, channel: 1, code: LINK_LOST_CLOSE }),
     effects.expectExact([
       { type: "AbortDirectories", key: LINKED_KEY },
       { type: "StartTimer", id: `retry:${LINKED_KEY}`, ms: RETRY_FIRST_MS, then: { type: "RetryElapsed", key: LINKED_KEY } },
     ]),
-    world({ statuses: { ...TWO_TUIS.statuses, [SESSION]: { ...heldBy(SESSION, LINKED, INSTANCE), state: "working" } } }),
+    world({ statuses: { [SESSION]: { ...heldBy(SESSION, LINKED, INSTANCE), state: "working" } } }),
     effects.none(),
-    world({ statuses: { ...TWO_TUIS.statuses, [SESSION]: heldBy(SESSION, LINKED, SECOND_INSTANCE) } }),
+    world({ statuses: { [SESSION]: heldBy(SESSION, LINKED, INSTANCE, NEXT_TENURE) } }),
     effects.expect("CancelTimer", { id: `retry:${LINKED_KEY}` }),
     opens(LINKED_KEY),
     staysPut(SESSION),

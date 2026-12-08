@@ -4,7 +4,7 @@ import { LINK_DISABLED_CLOSE, linkEnd } from "@/lib/link-end"
 import { SELF_NODE } from "@/lib/node"
 import type { SocketTarget } from "@/nodes/routing"
 import type { Msg } from "@/chat/machine/messages"
-import { RETRY_FIRST_MS, RETRY_MAX_MS, type LinkModel } from "@/chat/machine/model"
+import { RETRY_FIRST_MS, RETRY_MAX_MS, type Holding, type LinkModel } from "@/chat/machine/model"
 import {
   changeNodeChat,
   connectionOf,
@@ -92,10 +92,11 @@ export function dropLink(ctx: Ctx, key: string) {
   if (connectionOf(ctx.m, link.target) !== "idle") setConnection(ctx, link.target, "idle")
 }
 
-/** The process on `target`'s node the status names holding its session. */
-function holderOf(ctx: Ctx, target: SocketTarget): string | null {
+/** The process on `target`'s node the status names holding its session,
+ * with its tenure of it. */
+function holderOf(ctx: Ctx, target: SocketTarget): Holding | null {
   const heldBy = target.session === undefined ? undefined : ctx.world.statuses[target.session]?.held_by
-  return heldBy?.node === target.node ? heldBy.instance : null
+  return heldBy?.node === target.node ? { instance: heldBy.instance, tenure: heldBy.tenure } : null
 }
 
 function retry(ctx: Ctx, key: string) {
@@ -270,12 +271,14 @@ function tookLease(ctx: Ctx, lease: string, target: SocketTarget) {
 }
 
 /** Connects at once each waiting socket whose session another process took
- * over: the node closed it for the move, and now has the new holder. */
+ * over, or another TUI behind the same node under a new tenure: the node
+ * closed it for the move, and now has the new holder. */
 export function followHolders(ctx: Ctx) {
   for (const key in ctx.m.links) {
     const link = ctx.m.links[key]!
     const holder = holderOf(ctx, link.target)
-    if (link.retrying && holder !== null && holder !== link.heldBy) kick(ctx, key, link.target)
+    const held = link.heldBy
+    if (link.retrying && holder !== null && (holder.instance !== held?.instance || holder.tenure !== held.tenure)) kick(ctx, key, link.target)
   }
 }
 

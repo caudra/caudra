@@ -1310,6 +1310,7 @@ impl LinkHub {
                                 instance: announced.holder.instance.to_string(),
                                 kind: announced.holder.kind.clone(),
                                 pid: announced.pid,
+                                tenure: announced.epoch.0,
                             },
                             announced.state,
                             announced.offline,

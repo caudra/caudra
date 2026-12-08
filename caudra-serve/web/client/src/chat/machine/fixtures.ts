@@ -21,6 +21,8 @@ export const { message, model, world, effects } = steps<ChatModel, Msg, World, E
 export const LINKED = testNodeId("linked")
 export const INSTANCE = "i-linked"
 export const SECOND_INSTANCE = "i-second"
+export const FIRST_TENURE = 1
+export const NEXT_TENURE = 2
 export const SELF = SELF_NODE
 export const SESSION = "s1"
 export const SECOND_SESSION = "s2"
@@ -76,8 +78,8 @@ export function listing(...nodes: LinkedNode[]): NodeListing {
   return { kind: "listed", nodes }
 }
 
-/** A status that names the TUI on `node` holding `session`. */
-export function heldBy(session: string, node: NodeId, instance: string): SessionStatus {
+/** A status that names the TUI on `node` holding `session` in `tenure`. */
+export function heldBy(session: string, node: NodeId, instance: string, tenure = FIRST_TENURE): SessionStatus {
   return {
     session,
     node,
@@ -85,7 +87,7 @@ export function heldBy(session: string, node: NodeId, instance: string): Session
     subagents: [],
     more: 0,
     holder: "terminal",
-    held_by: { node, instance, kind: "tui", pid: 1 },
+    held_by: { node, instance, kind: "tui", pid: 1, tenure },
   } as SessionStatus
 }
 

@@ -155,6 +155,8 @@ const REMOTE_NODE: &str = "remote";
 const RENAMED_TITLE: &str = "renamed on its node";
 const TOLD_TITLE: &str = "told in its projects list";
 const HOLDER_PID: u32 = 7;
+/// The tenure [`announce_title`] announces its session under.
+const ANNOUNCED_TENURE: Counter = Counter(3);
 const SELF_FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
 const LINK_LOST: u16 = 4001;
 const REVOKED: u16 = 4003;
@@ -2499,6 +2501,25 @@ async fn only_sessions_of_processes_sharing_the_state_are_read_from_its_store() 
     assert_eq!(hub.sharing_state(), [shared]);
 }
 
+/// A page hears which tenure of its holder a session is in, so it can tell
+/// a move between two TUIs behind one node instance.
+#[tokio::test]
+async fn a_status_names_the_tenure_its_holder_announced() {
+    let state = private_dir();
+    let hub = link_hub(&state.path().canonicalize().unwrap());
+    let session = SessionId::generate();
+    announce_title(&hub, REMOTE_NODE, NodeKind::Remote, session);
+
+    let told = hub
+        .statuses()
+        .into_iter()
+        .find(|status| status.session == session)
+        .and_then(|status| status.held_by)
+        .map(|held_by| held_by.tenure);
+
+    assert_eq!(told, Some(ANNOUNCED_TENURE.0));
+}
+
 fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId) {
     let announced = Announced {
         name: SessionName::Title(node.to_owned()),
@@ -2511,7 +2532,7 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         activity: None,
         offline: false,
         saved: false,
-        epoch: Counter(1),
+        epoch: ANNOUNCED_TENURE,
     };
     hub.linked().insert(
         node.to_owned(),

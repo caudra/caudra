@@ -98,7 +98,7 @@ test("a session the page has not loaded, whose node went offline, says so and le
     holder: "server",
     subagents: [],
     more: 0,
-    held_by: { node: NODE, instance: "i1", kind: "headless", pid: 1 },
+    held_by: { node: NODE, instance: "i1", kind: "headless", pid: 1, tenure: 1 },
     offline: true,
   }
 

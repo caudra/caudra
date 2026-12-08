@@ -896,7 +896,7 @@ test("two sessions on one node keep separate sockets, questions, and reconnect l
     ] }] },
     statuses: Object.fromEntries([[SESSION, INSTANCE], [SECOND_SESSION, SECOND_INSTANCE]].map(([session, instance]) => [session!, {
       session: session!, node: LINKED, state: "idle", subagents: [], more: 0, holder: "terminal",
-      held_by: { node: LINKED, instance: instance!, kind: "tui", pid: 1 },
+      held_by: { node: LINKED, instance: instance!, kind: "tui", pid: 1, tenure: 1 },
     }])),
   })
   store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })

@@ -13,7 +13,7 @@ import type { LinkEnd } from "@/lib/link-end"
 import type { NodeId } from "@/lib/node"
 import type { SocketTarget } from "@/nodes/routing"
 import type { TranscriptSaved } from "@/orchestration/model"
-import type { SessionStatus } from "@/events/stream"
+import type { HeldBy, SessionStatus } from "@/events/stream"
 import type { SessionControls } from "@/store/controls"
 import type { NodeListing } from "@/store/nodes"
 import type { Connection } from "@/store/shell"
@@ -89,6 +89,9 @@ export interface World {
 /** Events in reverse order of arrival, so holding one more copies nothing. */
 export type EventList = { sessionId: string; event: ChatEvent; next: EventList } | null
 
+/** Which process holds a session, and under which of its tenures. */
+export type Holding = Pick<HeldBy, "instance" | "tenure">
+
 /** One of the page's chat sockets. */
 export interface LinkModel {
   target: SocketTarget
@@ -101,10 +104,10 @@ export interface LinkModel {
   retryMs: number
   /** A reconnect waits for its timer. */
   retrying: boolean
-  /** The process the status named holding the link's session as its
-   * reconnect began to wait: one that takes the session over meanwhile is
-   * connected to at once. */
-  heldBy: string | null
+  /** The process and its tenure the status named holding the link's
+   * session as its reconnect began to wait: a new holder or tenure meanwhile
+   * is connected to at once. */
+  heldBy: Holding | null
   /** The node turned its link off while the hub listed `listing`: the page
    * connects again once the hub lists anew, not on a timer. */
   off: { listing: NodeListing | null } | null

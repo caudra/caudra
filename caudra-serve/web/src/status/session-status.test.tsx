@@ -90,7 +90,7 @@ const heldOnNode = (state: PaneState | null, kind: "tui" | "headless", offline =
     subagents: [],
     more: 0,
     holder: kind === "tui" ? ("terminal" as const) : ("server" as const),
-    held_by: { node: NODE, instance: "i1", kind, pid: 1 },
+    held_by: { node: NODE, instance: "i1", kind, pid: 1, tenure: 1 },
     offline,
   },
 })

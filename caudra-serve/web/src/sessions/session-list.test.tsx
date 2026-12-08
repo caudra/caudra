@@ -1029,7 +1029,7 @@ test("a session a linked process holds is asked for from its node", async () => 
       remote: { ...statusOf("remote", "working"), node: OTHER_NODE },
       held: {
         ...statusOf("held", "working"),
-        held_by: { node: OTHER_NODE, instance: OTHER_INSTANCE, kind: "tui", pid: HOLDER_PID },
+        held_by: { node: OTHER_NODE, instance: OTHER_INSTANCE, kind: "tui", pid: HOLDER_PID, tenure: 1 },
       },
       local: statusOf("local", "working"),
     },
@@ -1054,7 +1054,7 @@ test("after a reload in a picked row, a working session a linked process holds l
     statuses: {
       held: {
         ...statusOf("held", "working"),
-        held_by: { node: OTHER_NODE, instance: OTHER_INSTANCE, kind: "tui", pid: HOLDER_PID },
+        held_by: { node: OTHER_NODE, instance: OTHER_INSTANCE, kind: "tui", pid: HOLDER_PID, tenure: 1 },
       },
     },
   })
