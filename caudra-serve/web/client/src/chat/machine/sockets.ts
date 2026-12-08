@@ -17,10 +17,14 @@ export function routable(m: ChatModel, world: World, target: SocketTarget, pastE
 }
 
 /** Whether `sessionId` has work the page waits on: a running turn, a
- * question for the person, or a prompt sent, held or queued. */
+ * question for the person, or a prompt sent, held or queued, as the page
+ * saw it or the hub's status says, for a turn another client started. */
 function hasWorkOut(m: ChatModel, world: World, sessionId: string): boolean {
   const session = m.sessions[sessionId]!
+  const live = world.statuses[sessionId]?.state
   return (
+    live === "working" ||
+    typeof live === "object" ||
     session.turn !== null ||
     session.asks.length > 0 ||
     (world.sessionControls[sessionId]?.queue?.items.length ?? 0) > 0 ||

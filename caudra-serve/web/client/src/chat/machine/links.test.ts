@@ -593,6 +593,24 @@ test("a ready linked session no chat shows lets its socket go, and opens it agai
   )
 })
 
+test.each([
+  ["works", "working" as const],
+  ["waits on a permission", { blocked: "permission" as const }],
+])("a linked session no chat shows opens its socket again while the hub says another client's turn %s there", (_, state) => {
+  chatStory(
+    given({}, HIDDEN),
+    ...linkedReady(SESSION),
+    ...linkedReady(SECOND_SESSION),
+    effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.ignore("AbortDirectories"),
+    world({ statuses: { ...HIDDEN.statuses, [SESSION]: { ...heldBy(SESSION, LINKED, INSTANCE), state } } }),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    effects.expect("Load", { key: LINKED_KEY, channel: 3, sessionId: SESSION }),
+    effects.ignore("RefreshProjects")
+  )
+})
+
 test("a linked session the route leaves lets its socket go, and opens it again once the route names it", () => {
   chatStory(
     given({}, HIDDEN),
