@@ -105,6 +105,7 @@ use crate::manage::Enrollments;
 use crate::manage::library::mirror::{self, MirrorError, MirrorLock};
 use crate::manage::library::store::EntryFile;
 use crate::node::{Node, NodeLookup};
+use crate::projects::Projects;
 use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
@@ -158,7 +159,8 @@ pub use memory_command::{
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;
-pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
+use policy::canonical_roots;
+pub(crate) use policy::{ChannelPolicy, LentRoots, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
@@ -368,6 +370,14 @@ struct Attached {
     heard: Option<Heard>,
 }
 
+impl Attached {
+    /// Whether it lends the server its folders: a TUI, which links only on
+    /// the hub's own machine, while its link carries channels.
+    fn lends(&self) -> bool {
+        self.process_kind == ProcessKind::Tui && self.carries == Carries::Channels
+    }
+}
+
 /// What a process's link carries besides its control channel. Only a link
 /// that carries channels lists the process, routes to it, or shows its node
 /// online.
@@ -457,6 +467,9 @@ pub(crate) struct LinkHub {
     fetches: AtomicU64,
     /// The server's own host, which joins native channels to its sessions.
     own: OnceLock<NativeHost>,
+    /// The server's own projects, which list the folders the TUIs of this
+    /// machine lend it while they link.
+    own_projects: OnceLock<Arc<Projects>>,
     /// What routes mail while agent messaging is on, or why it cannot.
     mail: OnceLock<Result<HubRouter, String>>,
     /// What keeps the global memory collections it shares in step with its
@@ -532,6 +545,7 @@ impl LinkHub {
             seen_at_stop: Mutex::default(),
             fetches: AtomicU64::default(),
             own: OnceLock::new(),
+            own_projects: OnceLock::new(),
             mail: OnceLock::new(),
             memory: OnceLock::new(),
             inbox: watch::channel(0).0,
@@ -1152,17 +1166,27 @@ impl LinkHub {
     }
 
     /// `Some` while `id` names a node of this machine, which shares the hub's state directory, with
-    /// at least one serving process. It refuses an `instance` that names none of those processes.
+    /// at least one serving process, and the hub's own node serves `selection` for it, as
+    /// [`Selection::served_by_hub`] says. It refuses an `instance` that names none of those
+    /// processes.
     pub(crate) fn local(
         &self,
         id: &str,
-        instance: Option<&str>,
+        selection: &Selection,
     ) -> Option<Result<(), RoutingRefusal>> {
         let linked = self.linked();
         let node = linked
             .get(id)
             .filter(|node| node.kind == NodeKind::Local && node.serving().next().is_some())?;
-        Some(instance.map_or(Ok(()), |instance| node.serving_instance(instance).map(drop)))
+        let only_tuis = node
+            .serving()
+            .all(|attached| attached.process_kind == ProcessKind::Tui);
+        selection.served_by_hub(only_tuis).then(|| {
+            selection
+                .instance
+                .as_deref()
+                .map_or(Ok(()), |instance| node.serving_instance(instance).map(drop))
+        })
     }
 
     /// The node by `id`, while one of its processes has a link open.
@@ -1564,7 +1588,7 @@ impl LinkHub {
             }
             !superseded
         });
-        node.instances.push(Attached {
+        let attached = Attached {
             inventoried: false,
             instance: hello.instance.clone(),
             process_kind: hello.process_kind.clone(),
@@ -1576,10 +1600,15 @@ impl LinkHub {
             policy: hello.policy.clone().into(),
             carries,
             heard: None,
-        });
+        };
+        let lends = attached.lends();
+        node.instances.push(attached);
         self.note_presence(id, Some(node), false);
         self.note_compatibility(id, false);
         drop(linked);
+        if lends {
+            self.lend_roots(epoch, &hello.policy.roots);
+        }
         tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
         self.changed.notify_one();
         if carries == Carries::Channels
@@ -1635,6 +1664,9 @@ impl LinkHub {
         }
         self.note_presence(id, linked.get(id), false);
         drop(linked);
+        if let Some(projects) = self.own_projects.get() {
+            projects.withdraw_roots(epoch);
+        }
         self.fetch(id, fetch);
         self.changed.notify_one();
     }
@@ -2092,10 +2124,32 @@ impl LinkHub {
         if policy.revision <= attached.policy.revision {
             return;
         }
+        let lent = attached
+            .lends()
+            .then(|| (attached.epoch, policy.roots.clone()));
         attached.policy = policy;
         self.note_presence(id, Some(node), false);
         drop(linked);
+        if let Some((lender, roots)) = lent {
+            self.lend_roots(lender, &roots);
+        }
         self.changed.notify_one();
+    }
+
+    /// Has the server's own projects list the folders among `roots` that
+    /// exist, in place of what the link of `lender` lent before.
+    fn lend_roots(&self, lender: u64, roots: &[String]) {
+        if let Some(projects) = self.own_projects.get() {
+            projects.lend_roots(lender, canonical_roots(roots));
+        }
+    }
+
+    /// Lists the folders the TUIs of this machine lend while they link
+    /// among `projects`, the server's own.
+    pub(crate) fn lend_local_roots_to(&self, projects: Arc<Projects>) {
+        if self.own_projects.set(projects).is_err() {
+            tracing::warn!("the server's own projects were handed to its link hub twice");
+        }
     }
 
     fn linked(&self) -> MutexGuard<'_, HashMap<String, Linked>> {

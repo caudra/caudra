@@ -53,7 +53,7 @@ use tokio::task::JoinError;
 
 use crate::browser::Browsers;
 use crate::lifetime::Lifetime;
-use crate::link::spawn_blocking;
+use crate::link::{LentRoots, spawn_blocking};
 use crate::node::{NodeChanges, NodeState};
 use crate::plain_text::plain;
 #[cfg(all(test, unix))]
@@ -1081,6 +1081,9 @@ pub struct Projects {
     databases: Mutex<HashMap<PathBuf, SessionDatabase>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
     roots: Option<Arc<Roots>>,
+    /// The folders the TUIs of this machine lend the server while they link
+    /// to it, each listed as a project in use.
+    lent: Mutex<LentRoots>,
     /// Where terminals run so they outlive the server, when they do.
     #[cfg(unix)]
     terminal_holders: Option<TerminalHolders>,
@@ -1249,6 +1252,7 @@ impl Projects {
             code_hosts: Mutex::default(),
             databases: Mutex::default(),
             roots: None,
+            lent: Mutex::default(),
             #[cfg(unix)]
             terminal_holders: None,
             caudra_dirs: CaudraDirs::resolve(),
@@ -1365,6 +1369,22 @@ impl Projects {
 
     pub(crate) fn roots(&self) -> Option<&Arc<Roots>> {
         self.roots.as_ref()
+    }
+
+    /// Lists `roots` too, in place of what `lender` lent before.
+    pub(crate) fn lend_roots(&self, lender: u64, roots: Vec<PathBuf>) {
+        self.relend(|lent| lent.lend(lender, roots));
+    }
+
+    /// Takes back what `lender` lent.
+    pub(crate) fn withdraw_roots(&self, lender: u64) {
+        self.relend(|lent| lent.withdraw(lender));
+    }
+
+    fn relend(&self, edit: impl FnOnce(&mut LentRoots) -> bool) {
+        if edit(&mut self.lent.lock().unwrap_or_else(PoisonError::into_inner)) {
+            self.changes.projects();
+        }
     }
 
     #[cfg(test)]
@@ -1498,10 +1518,18 @@ impl Projects {
             found.entry(root).or_default().repository = repository;
         }
         let mut in_use = HashSet::new();
+        let lent: Vec<PathBuf> = self
+            .lent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .paths()
+            .cloned()
+            .collect();
         let opened = open
             .iter()
             .filter(|session| visible.contains(session.id))
-            .filter_map(|session| session.cwd.as_deref());
+            .filter_map(|session| session.cwd.as_deref())
+            .chain(lent.iter().map(PathBuf::as_path));
         for (root, repository) in opened.filter_map(locate) {
             found.entry(root.clone()).or_default().repository = repository;
             in_use.insert(root);

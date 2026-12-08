@@ -63,17 +63,19 @@ use crate::link::headless::{
     NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, manage_hub,
     own_node_id, pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
-#[cfg(unix)]
-use crate::link::routing::MACHINE_NOT_SERVED;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
 #[cfg(unix)]
 use crate::manage::CAPABILITIES_PATH;
 use crate::manage::library::mirror::{Manifest, ManifestEntry, ManifestFile, MirrorLock, apply};
 use crate::manage::library::store::{EntryFile, Kind, revision_of};
 use crate::node::{NODES_PREFIX, NOT_SERVED};
+#[cfg(unix)]
+use crate::node::{SELF_NODE, SELF_PREFIX};
 use crate::node_instance::NodeClaim;
 #[cfg(unix)]
 use crate::node_instance::{NODE_RECORD_FILE, read_node_record};
+#[cfg(unix)]
+use crate::projects::path_id;
 use crate::projects::{PROJECTS_PATH, ProjectError, Projects};
 use crate::removals::HostClaim;
 use crate::roots::Roots;
@@ -123,6 +125,10 @@ const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed
 const NEVER_LENT: &str = "the hub never listed the TUI's folder on the node";
 #[cfg(unix)]
 const NEVER_WITHDRAWN: &str = "the node kept the folder of a TUI that left";
+#[cfg(unix)]
+const NEVER_LENT_TO_SERVER: &str = "the server never listed the folder its TUI lends";
+#[cfg(unix)]
+const NEVER_WITHDRAWN_FROM_SERVER: &str = "the server kept the folder of a TUI that left";
 #[cfg(unix)]
 const CACHE_DIRECTORY: &str = "cache";
 #[cfg(unix)]
@@ -1357,6 +1363,74 @@ fn a_node_beside_a_tui_reaches_its_folders_until_it_leaves() {
     );
 }
 
+/// A TUI on the hub's own machine lends the server its folder while it
+/// links: the server lists it among its own projects and serves its files
+/// and terminals, under its own node and under the node the TUI links as,
+/// until the TUI leaves.
+#[cfg(unix)]
+#[test]
+fn the_server_serves_the_folder_a_tui_of_its_machine_lends_until_it_leaves() {
+    let rig = Rig::around(TestServer::start_claimed());
+    let state = private_dir();
+    tree(state.path());
+    let tui_root = state.path().join(ELSEWHERE).canonicalize().unwrap();
+    let storage = rig.hub.state_dir.clone();
+    let id = LinkStore::open(storage.persistent_path())
+        .unwrap()
+        .identity()
+        .public()
+        .node_id()
+        .to_string();
+    let worktree = path_id(&tui_root);
+    let read = |node: &str| {
+        rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{node}/worktrees/{worktree}/read?path={FILE}"),
+            None,
+        )
+    };
+    let listed_by_server = || {
+        let listed = rig.send(Method::GET, &format!("{SELF_PREFIX}{PROJECTS_PATH}"), None);
+        serde_json::from_str::<Vec<Value>>(&listed.body)
+            .unwrap()
+            .iter()
+            .any(|project| project[WORKTREES_FIELD][0][ID_FIELD] == worktree)
+    };
+    let tui = LinkedProcess::tui(
+        LinkStore::open(storage.persistent_path()).unwrap(),
+        parts(&storage, &tui_root, LinkService::ALL.into(), true),
+    )
+    .unwrap();
+    eventually(NEVER_LENT_TO_SERVER, || {
+        listed_instance(&rig, &id, true).is_some() && listed_by_server()
+    });
+
+    let lent = [read(SELF_NODE), read(&id)];
+    let echoed = echoes(&rig, &id, &tui_root);
+    tui.disconnect().unwrap();
+    eventually(NEVER_WITHDRAWN_FROM_SERVER, || {
+        rig.node(&id).is_none() && !listed_by_server()
+    });
+    let withdrawn = [read(SELF_NODE), read(&id)];
+    let opened = rig.send(
+        Method::POST,
+        &format!("{NODES_PREFIX}{id}{TERMINALS_PATH}"),
+        Some(json!({ "cwd": tui_root, "command": ECHOES_INPUT })),
+    );
+
+    for read in lent {
+        assert_eq!(
+            (read.status, read.body.as_str()),
+            (StatusCode::OK, ORIGINAL)
+        );
+    }
+    assert!(echoed, "{NEVER_ECHOED}");
+    for read in withdrawn {
+        assert_eq!(read.status, StatusCode::NOT_FOUND, "{}", read.body);
+    }
+    assert_eq!(opened.status, StatusCode::NOT_FOUND, "{}", opened.body);
+}
+
 /// A settings reload asks for the reach again, and keeps the one a TUI's
 /// links installed until they stop.
 #[cfg(unix)]
@@ -1663,14 +1737,18 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
             );
         }
     }
-    for path in [
-        format!("{TERMINALS_PATH}?instance={second_instance}"),
-        TERMINALS_PATH.to_owned(),
-        CAPABILITIES_PATH.to_owned(),
+    for (path, own) in [
+        (
+            format!("{TERMINALS_PATH}?instance={second_instance}"),
+            TERMINALS_PATH,
+        ),
+        (TERMINALS_PATH.to_owned(), TERMINALS_PATH),
+        (CAPABILITIES_PATH.to_owned(), CAPABILITIES_PATH),
     ] {
-        let denied = rig.send(Method::GET, &format!("{NODES_PREFIX}{id}{path}"), None);
-        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
-        assert!(denied.body.contains(MACHINE_NOT_SERVED), "{}", denied.body);
+        let served = rig.send(Method::GET, &format!("{NODES_PREFIX}{id}{path}"), None);
+        let by_server = rig.send(Method::GET, &format!("{SELF_PREFIX}{own}"), None);
+        assert_eq!(served.status, StatusCode::OK, "{}", served.body);
+        assert_eq!(served.body, by_server.body);
     }
 
     first.disconnect().unwrap();

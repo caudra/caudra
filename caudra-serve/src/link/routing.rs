@@ -190,6 +190,15 @@ impl Selection {
                 .is_some_and(|service| MACHINE_SERVICES.contains(&service))
     }
 
+    /// Whether the hub's own node serves it for a node of this machine,
+    /// which shares the hub's state directory, that `only_tuis` link: the
+    /// browsers of the server that state directory runs, and while only
+    /// TUIs link the node, the rest of what a process serves for its whole
+    /// machine, for the folders they lend the hub.
+    pub(crate) fn served_by_hub(&self, only_tuis: bool) -> bool {
+        self.service == Some(LinkService::Browser) || (only_tuis && self.machine())
+    }
+
     /// Why `attached` never serves this request: a TUI serves hubs only the
     /// sessions it announced, so never one `unannounced` asks for, and none
     /// of its machine's services.

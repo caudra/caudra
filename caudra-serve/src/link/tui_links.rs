@@ -45,7 +45,7 @@ use super::directory::announced_name;
 use super::lending_relay::LendingRelay;
 use super::mail::{MAIL_CHANNELS_FULL, NodeMail};
 use super::moves::Runner;
-use super::policy::LiveNodePolicy;
+use super::policy::{LiveNodePolicy, canonical_roots};
 
 const NOT_A_TUI: &str = "refused a link from a process other than a TUI";
 const NOT_MAIL: &str = "refused a channel a TUI opened: the node takes only its mail";
@@ -287,7 +287,7 @@ impl TuiLinks {
     /// Notes the TUI `hello` names as linked over `link`, in place of any
     /// earlier link of the same TUI, and lends its folders.
     fn attach(&self, hello: &Hello, generation: u64, link: &Link) {
-        let roots = canonical_roots(&hello.policy);
+        let roots = canonical_roots(&hello.policy.roots);
         let mut tuis = self.lock();
         let superseded = tuis.linked.insert(
             hello.instance.clone(),
@@ -412,7 +412,7 @@ impl TuiLinks {
     /// folders in place of those it lent before, unless a later link of it
     /// superseded the one of `generation`.
     pub(super) fn note_policy(&self, instance: &Locator, generation: u64, policy: Policy) {
-        let roots = canonical_roots(&policy);
+        let roots = canonical_roots(&policy.roots);
         let tuis = self.lock();
         if tuis
             .linked
@@ -615,13 +615,4 @@ fn forget_claims(claims: &mut BTreeMap<SessionId, Vec<SessionHolder>>, instance:
         held.retain(|claim| claim.instance != *instance);
     }
     claims.retain(|_, held| !held.is_empty());
-}
-
-/// The folders `policy` names that exist, resolved.
-fn canonical_roots(policy: &Policy) -> Vec<PathBuf> {
-    policy
-        .roots
-        .iter()
-        .filter_map(|root| PathBuf::from(root).canonicalize().ok())
-        .collect()
 }

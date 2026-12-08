@@ -183,8 +183,8 @@ impl Nodes {
         Self { own, links }
     }
 
-    /// The node `id` names. A process of this machine reaches the browsers of the server its
-    /// state directory shares, so its browser routes go to the hub's own node.
+    /// The node `id` names. The hub's own node serves what the processes of this machine link
+    /// for it, as [`LinkHub::local`] says.
     pub(crate) async fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
         let own = || NodeLookup::Found(Arc::clone(&self.own), Scope::held(Scope::all(), true));
         if id == SELF_NODE {
@@ -196,9 +196,7 @@ impl Nodes {
         let Ok(links) = &self.links else {
             return NodeLookup::Unknown;
         };
-        if selection.service == Some(LinkService::Browser)
-            && let Some(local) = links.local(id, selection.instance.as_deref())
-        {
+        if let Some(local) = links.local(id, selection) {
             return match local {
                 Ok(()) => own(),
                 Err(refusal) => NodeLookup::Refused(refusal),
