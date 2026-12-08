@@ -236,8 +236,9 @@ test("Add to session adds a screenshot to the session chosen for the browser tab
     }
     await sendTo()
     await page.getByRole("menuitem", { name: /^New session in / }).click()
-    await expect.poll(() => sessionOf(page.url())).not.toBe(first)
+    await expect.poll(() => [first, ""].includes(sessionOf(page.url()))).toBe(false)
     const second = sessionOf(page.url())
+    await expect(page.locator(`[data-testid="chat-tab"][data-session-id="${second}"]`)).toHaveAttribute("aria-selected", "true")
     await page.locator(`[data-tab-id="${browserTab}"] [role="tab"]`).click()
 
     await sendTo()
