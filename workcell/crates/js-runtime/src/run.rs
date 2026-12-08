@@ -77,6 +77,10 @@ impl Guest {
                 None => UpdateDeadline::Continue(EPOCH_TICKS),
             })
         });
+        // Without a copy-on-write memory image (macOS, Windows), instantiating runs guest code.
+        let started = Instant::now();
+        store.data_mut().deadline = started + wall_time;
+        store.set_epoch_deadline(EPOCH_TICKS);
         let instance = runtime
             .pre()
             .instantiate(&mut store)
@@ -125,7 +129,7 @@ impl Guest {
             store,
             memory,
             exports,
-            remaining: wall_time,
+            remaining: wall_time.saturating_sub(started.elapsed()),
             ended: false,
         })
     }
