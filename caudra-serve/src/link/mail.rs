@@ -468,7 +468,8 @@ pub(super) fn mail_hub<'a>(
     if let Some(name) = named {
         return named_among(hubs, name, |hub| match hub {
             Hub::Paired { id, label } => Some((id, label)),
-            _ => None,
+            #[cfg(unix)]
+            Hub::Local(_) | Hub::Node(_) => None,
         })
         .map(Some)
         .map_err(|unnamed| match unnamed {

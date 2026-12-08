@@ -20,9 +20,10 @@ use caudra_agent::worktree::Backend;
 #[cfg(unix)]
 use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest};
 use caudra_config::LinkService;
+#[cfg(unix)]
+use caudra_link::CloseCode;
 use caudra_link::{
-    AddressKind, CloseCode, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity,
-    TrustState,
+    AddressKind, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity, TrustState,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -36,15 +37,15 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
-use super::PID_FIELD;
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, FIRST_INPUT, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE,
     INSTANCE_FIELD, INSTANCES_FIELD, LABEL_FIELD, NEVER_ECHOED, NEW_SESSION, NODE_EVENT,
     NODE_FIELD, NODES_EVENT, NODES_PATH, ORIGINAL, PAGE_ID, PAUSED_FIELD, PROJECT_DIRECTORY,
     PROJECTS_EVENT, PROMPT, PROTOCOL_VERSION, REPLY, REVISION_FIELD, Rig, StatusStream,
-    TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git, told_status,
+    TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git,
 };
+#[cfg(unix)]
+use super::{PID_FIELD, told_status};
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 #[cfg(unix)]
 use crate::browser::{NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, browser_reach};
@@ -52,6 +53,7 @@ use crate::browser::{NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, browser_reach
 use crate::client::Client;
 #[cfg(unix)]
 use crate::instance::{read_record, record_path};
+#[cfg(unix)]
 use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
@@ -104,10 +106,14 @@ const STILL_LINKS: &str = "a node with no hub left to link to started";
 const PROCESS_KIND_FIELD: &str = "process_kind";
 #[cfg(unix)]
 const TUI_KIND: &str = "tui";
+#[cfg(unix)]
 const HELD_BY_FIELD: &str = "held_by";
+#[cfg(unix)]
 const SESSION_FIELD: &str = "session";
 const KIND_FIELD: &str = "kind";
+#[cfg(unix)]
 const NEVER_LISTED_INSTANCES: &str = "the hub did not list both TUI instances";
+#[cfg(unix)]
 const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed";
 #[cfg(unix)]
 const NEVER_LENT: &str = "the hub never listed the TUI's folder on the node";
@@ -115,20 +121,33 @@ const NEVER_LENT: &str = "the hub never listed the TUI's folder on the node";
 const NEVER_WITHDRAWN: &str = "the node kept the folder of a TUI that left";
 #[cfg(unix)]
 const CACHE_DIRECTORY: &str = "cache";
+#[cfg(unix)]
 const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
 const RUNNING_HEADLESS: &str = "stopping a headless node left its host running";
+#[cfg(unix)]
 const SECOND_ROOT: &str = "second-root";
+#[cfg(unix)]
 const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
+#[cfg(unix)]
 const CLIENT_NOT_COUNTED: &str = "the ACP client was not counted";
+#[cfg(unix)]
 const CLIENT_NOT_REMOVED: &str = "the closed ACP client stayed counted";
+#[cfg(unix)]
 const OFF_INITIALIZE_ID: u64 = 1;
+#[cfg(unix)]
 const ALLOW_NEW_FIELD: &str = "allow_new_sessions";
+#[cfg(unix)]
 const MODE_FIELD: &str = "max_permission_mode";
+#[cfg(unix)]
 const SERVICES_FIELD: &str = "services";
+#[cfg(unix)]
 const NEW_SESSION_FIELD: &str = "new_session";
+#[cfg(unix)]
 const CWD_FIELD: &str = "cwd";
 const RESULT_FIELD: &str = "result";
+#[cfg(unix)]
 const AGENT_INFO_FIELD: &str = "agentInfo";
+#[cfg(unix)]
 const NAME_FIELD: &str = "name";
 const CANDIDATES_FIELD: &str = "candidates";
 const REASON_FIELD: &str = "reason";
