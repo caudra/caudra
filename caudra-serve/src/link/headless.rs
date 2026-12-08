@@ -57,6 +57,7 @@ use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::credentials::{self, Credentials};
+use crate::manage::library;
 use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::projects::Changing;
@@ -671,6 +672,7 @@ impl LinkedProcess {
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: None,
+            library: library::own_roots(&state_dir),
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),

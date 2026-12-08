@@ -6,8 +6,9 @@ use caudra_config::SkillPacks;
 use caudra_skillpack::{Library, Skill};
 
 use crate::command::{ARGUMENTS_PLACEHOLDER, CommandScope, CommandSource, CustomCommand};
+use crate::pstack::PSTACK;
 use crate::tools::native::skill::{
-    BuiltinSkill, SkillServe, install_builtin_skill, remove_builtin_skill,
+    BuiltinSkill, SkillServe, builtin_skill_names, install_builtin_skill, remove_builtin_skill,
 };
 
 const PACK_SEPARATOR: char = '/';
@@ -64,7 +65,7 @@ pub struct SuggestedSkill {
 }
 
 fn packs() -> [&'static Pack; 4] {
-    [&crate::pstack::PSTACK, &MATTPOCOCK, &EMIL, &KNOWLEDGE_WORK]
+    [&PSTACK, &MATTPOCOCK, &EMIL, &KNOWLEDGE_WORK]
 }
 
 fn pack_named(name: &str) -> Option<&'static Pack> {
@@ -108,6 +109,19 @@ pub fn install_all(packs: &SkillPacks) {
     install(&MATTPOCOCK, packs.mattpocock);
     install(&EMIL, packs.emil);
     install(&KNOWLEDGE_WORK, packs.knowledge_work);
+}
+
+/// The packs whose skill this process offers now, as [`install_all`] last
+/// turned them on.
+pub fn installed_packs() -> SkillPacks {
+    let installed = builtin_skill_names();
+    let on = |pack: &Pack| installed.iter().any(|name| name == (pack.library)().name());
+    SkillPacks {
+        pstack: on(&PSTACK),
+        mattpocock: on(&MATTPOCOCK),
+        emil: on(&EMIL),
+        knowledge_work: on(&KNOWLEDGE_WORK),
+    }
 }
 
 /// The `/<pack>:` commands of every pack that is on.
@@ -167,6 +181,7 @@ fn skill_commands(pack: &Pack) -> Vec<CustomCommand> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::hub_managed::HUB_SCOPE;
     use test_case::test_case;
 
     use super::*;
@@ -209,6 +224,12 @@ mod tests {
                 .all(|address| address != USER_ONLY && !address.starts_with(PRINCIPLE)),
             "{UNSUGGESTED_MSG}"
         );
+    }
+
+    /// `/hub:` belongs to the commands a hub assigns, so no pack may name it.
+    #[test]
+    fn no_pack_takes_the_hub_scope() {
+        assert!(!is_pack(HUB_SCOPE));
     }
 
     #[test]

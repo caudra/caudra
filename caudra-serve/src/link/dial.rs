@@ -46,6 +46,7 @@ use super::channels::serve_control;
 use super::channels::{Served, admit_from_hub, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::hub_leases::HubLeases;
+use super::library_sync::{changing_management, settle_library};
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::policy::LiveNodePolicy;
@@ -95,9 +96,14 @@ pub struct LinkStore {
     direct_offers: DirectOffers,
     /// The hub credentials this node may use, and what its hubs lend it.
     hub_leases: Arc<HubLeases>,
+    /// Moves each time this process sees which hub manages the node change.
+    management: watch::Sender<u64>,
     /// Counts each probe that no target took a link at.
     #[cfg(test)]
     failed_probes: watch::Sender<usize>,
+    /// Counts each time the node settled which hub's library it keeps.
+    #[cfg(test)]
+    library_settled: watch::Sender<u64>,
 }
 
 /// The hubs a node trusts. Every call reads or writes their file, so async
@@ -138,7 +144,7 @@ impl LinkStore {
         let trust = Arc::new(HubTrust::open(&root)?);
         trust.list()?;
         let hub_leases = Arc::new(HubLeases::open(&root, Arc::clone(&trust) as Managers)?);
-        Ok(Self {
+        let store = Self {
             identity,
             root,
             pins: Arc::new(Pins {
@@ -152,14 +158,41 @@ impl LinkStore {
             pins_saved: watch::Sender::new(()),
             direct_offers: DirectOffers::new(),
             hub_leases,
+            management: watch::Sender::new(0),
             #[cfg(test)]
             failed_probes: watch::Sender::new(0),
-        })
+            #[cfg(test)]
+            library_settled: watch::Sender::new(0),
+        };
+        if let Err(error) = settle_library(&store) {
+            tracing::warn!(%error, "could not settle the hub-managed library as the link store opened");
+        }
+        Ok(store)
+    }
+
+    /// The state's persistent root, resolved.
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Wakes each time this process sees which hub manages the node change.
+    pub(super) fn management_changes(&self) -> watch::Receiver<u64> {
+        self.management.subscribe()
+    }
+
+    /// Tells each subscriber which hub manages the node may have changed.
+    pub(super) fn management_changed(&self) {
+        self.management.send_modify(|generation| *generation += 1);
     }
 
     #[cfg(test)]
     pub(super) fn failed_probes(&self) -> &watch::Sender<usize> {
         &self.failed_probes
+    }
+
+    #[cfg(test)]
+    pub(super) fn library_settled(&self) -> &watch::Sender<u64> {
+        &self.library_settled
     }
 
     #[cfg(test)]
@@ -236,7 +269,10 @@ impl LinkStore {
     /// Forgets hub `id`, so a new invitation pairs it again. False when no
     /// hub has that id.
     pub(crate) fn remove(&self, id: &str) -> Result<bool, LinkError> {
-        when_unlocked(|| self.pins.trust()?.remove(id))
+        let removed =
+            changing_management(self, || when_unlocked(|| self.pins.trust()?.remove(id)))?;
+        self.management_changed();
+        Ok(removed)
     }
 
     /// Sets whether hub `id` manages this node, taking management from any
@@ -246,7 +282,11 @@ impl LinkStore {
         id: &str,
         management: Management,
     ) -> Result<bool, LinkError> {
-        when_unlocked(|| self.pins.trust()?.set_management(id, management))
+        let set = changing_management(self, || {
+            when_unlocked(|| self.pins.trust()?.set_management(id, management))
+        })?;
+        self.management_changed();
+        Ok(set)
     }
 
     /// Which hub manages this node, as its pins say when asked.
@@ -278,15 +318,17 @@ impl LinkStore {
             return Ok(());
         };
         let key = &pin.identity.ed25519_public;
-        when_unlocked(|| {
-            let trust = self.pins.trust()?;
-            match (code, paired_at) {
-                (CloseCode::Removed, Some(paired_at)) => {
-                    trust.mark_removed(key, paired_at, now_ms())
+        changing_management(self, || {
+            when_unlocked(|| {
+                let trust = self.pins.trust()?;
+                match (code, paired_at) {
+                    (CloseCode::Removed, Some(paired_at)) => {
+                        trust.mark_removed(key, paired_at, now_ms())
+                    }
+                    (CloseCode::Removed, None) => Ok(()),
+                    _ => trust.revoke(key, now_ms()),
                 }
-                (CloseCode::Removed, None) => Ok(()),
-                _ => trust.revoke(key, now_ms()),
-            }
+            })
         })
     }
 }
@@ -659,7 +701,7 @@ impl Dialer {
                 () = self.policy.disabled_since(admitted) => continue,
             };
             match tried {
-                Tried::Ended(end) => return Ok(end),
+                Tried::Ended(end) => return Ok(self.ended(end).await),
                 Tried::Linked(linked) => {
                     self.activity.connected(&hub, linked.path, linked.transport);
                     backoff = Backoff::default();
@@ -679,7 +721,7 @@ impl Dialer {
                         }
                     }
                     if let Some(end) = end {
-                        return Ok(end);
+                        return Ok(self.ended(end).await);
                     }
                     self.activity.phase(&hub, LinkPhase::Connecting);
                     if !self.policy.snapshot().enabled {
@@ -706,6 +748,19 @@ impl Dialer {
                 () = self.policy.disabled_since(admitted) => {},
             }
         }
+    }
+
+    /// `end`, once the node emptied its hub-managed library unless the hub
+    /// that wrote it still manages it, as a removal or a revocation ends
+    /// that.
+    async fn ended(&self, end: HubEnd) -> HubEnd {
+        if !matches!(end, HubEnd::Stopped) {
+            let store = Arc::clone(&self.store);
+            if let Ok(Err(error)) = blocking(move || settle_library(&store)).await {
+                tracing::warn!(%error, "could not read which hub manages this node to empty its hub-managed library");
+            }
+        }
+        end
     }
 
     fn tell(&self, line: fmt::Arguments<'_>) {
@@ -1040,6 +1095,7 @@ impl Dialer {
                             tracing::debug!(%hub, %error, "could not tell a hub whether it manages this node");
                         }
                     }
+                    self.store.management_changed();
                 }
                 Ok(Some((pin, _))) => return Ok(HubEnd::of(&pin)),
                 Ok(None) => return Ok(HubEnd::Forgotten),

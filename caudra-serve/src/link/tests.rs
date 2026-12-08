@@ -87,6 +87,7 @@ use crate::events::{
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
 use crate::manage::credentials::{self, Credentials};
+use crate::manage::library::test_library_roots;
 use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
@@ -510,6 +511,7 @@ impl TestNode {
                 model_tests: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
+                library: test_library_roots(state_dir.persistent_path()),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -634,18 +636,23 @@ impl TestNode {
         link_versions: BTreeSet<u16>,
     ) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
-        let management = self
+        let pin = self
             .trust
             .list()?
             .into_iter()
-            .find(|pin| pin.identity == hub)
-            .map(|pin| pin.management)
-            .unwrap_or_default();
+            .find(|pin| pin.identity == hub);
+        let management = pin.as_ref().map(|pin| pin.management).unwrap_or_default();
+        let tenure = self
+            .trust
+            .managing_hub(now_ms())?
+            .filter(|(managing, _)| pin.as_ref().is_some_and(|pin| pin.id == *managing))
+            .map(|(_, enrollment)| enrollment.tenure().clone());
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
                 link_versions,
                 management,
+                tenure,
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
                     allow_new_sessions: true,
@@ -2640,7 +2647,9 @@ mod hub_assignments;
 mod hub_credentials;
 mod hub_endpoints;
 mod hub_env;
+mod hub_library;
 mod hub_mcp;
+mod library;
 mod limits;
 #[cfg(unix)]
 mod mail;

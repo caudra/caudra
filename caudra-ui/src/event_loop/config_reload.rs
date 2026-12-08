@@ -12,6 +12,7 @@ use caudra_agent::McpConfigErrors;
 use caudra_agent::command::{CustomCommand, discover_commands};
 use caudra_agent::config_watch::{ConfigSource, ConfigWatcher, WatchRoots, source_files};
 use caudra_agent::decisions::{Decisions, PERMISSION_QUESTION_FILE, resolve_active_decisions};
+use caudra_agent::library::{self, LibraryListener};
 use caudra_agent::mcp::config::try_load_config;
 use caudra_agent::mcp::start_with_config;
 use caudra_agent::prompt::profile::{PROFILE_EXTENSION, PromptProfileCatalog};
@@ -288,6 +289,8 @@ pub(super) struct ConfigReload {
     tab_roots: HashMap<PathBuf, TabRootWatch>,
     fingerprints: Fingerprints,
     tables: SettingsTables,
+    /// Hears the library writes this process makes itself, ahead of the watch.
+    _library: LibraryListener,
 }
 
 /// Sources that changed, under the process's own directory or, with `root`,
@@ -309,6 +312,7 @@ impl ConfigReload {
         let watcher = watch(roots.clone(), None, &changed_tx);
         Self {
             reloader,
+            _library: follow_library(&changed_tx),
             changed_tx,
             changed_rx,
             watcher,
@@ -414,6 +418,17 @@ fn watch(
     })
     .map_err(|error| warn!(%error, "config files are not watched; /reload applies edits"))
     .ok()
+}
+
+/// Hands the process's own library writes to the reload as changes to its own directory.
+fn follow_library(changed: &flume::Sender<ConfigChange>) -> LibraryListener {
+    let changed = changed.clone();
+    library::listen(move |sources| {
+        let _ = changed.send(ConfigChange {
+            root: None,
+            sources: sources.clone(),
+        });
+    })
 }
 
 /// The global `.env` changed, which `{env:NAME}` references in `[websearch]` and the variables
@@ -1103,7 +1118,8 @@ pub(super) mod tests {
     use std::time::Duration;
 
     use caudra_agent::code::drawing::skill::slide_decks_skill;
-    use caudra_agent::config_watch::{ConfigSource, WatchRoots};
+    use caudra_agent::config_watch::{ConfigSource, LIBRARY_SOURCES, WatchRoots};
+    use caudra_agent::library;
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
     use caudra_agent::session::turn::ModelSlot;
     use caudra_agent::tools::ToolRegistry;
@@ -1133,7 +1149,8 @@ pub(super) mod tests {
     use super::{
         ApplyTiming, Change, ConfigChange, ConfigReload, EventLoop, Fingerprints, LIST_SEPARATOR,
         RELOADED, Report, SEPARATOR, SETTINGS_FILE, SettingsReloader, SettingsTables, TabRootWatch,
-        apply_websearch, canonical_cwd, profile_problem, settings_note, websearch_env_changed,
+        apply_websearch, canonical_cwd, follow_library, profile_problem, settings_note,
+        websearch_env_changed,
     };
     use crate::AppSession;
     use crate::components::{register_native_tools, test_model};
@@ -1180,6 +1197,7 @@ pub(super) mod tests {
     const GLOBAL_POLICY: &str = "version = 2\n";
     const PROMPT: &str = "Warm the cache.";
     const ANSWER: &str = "Warmed.";
+    const LIBRARY_UNHEARD: &str = "a library notice never reached the process's reload";
     const WARMER_UNREACHED: &str =
         "the tab's next turn must warm as the reloaded settings say, never as it opened";
 
@@ -1188,6 +1206,7 @@ pub(super) mod tests {
             global: Some(global.to_path_buf()),
             home: None,
             project: Vec::new(),
+            hub_managed: None,
         }
     }
 
@@ -1208,6 +1227,7 @@ pub(super) mod tests {
         let reloader: SettingsReloader = Arc::new(|_| Err(String::new()));
         ConfigReload {
             reloader,
+            _library: follow_library(&changed_tx),
             changed_tx,
             changed_rx,
             watcher: None,
@@ -1217,6 +1237,23 @@ pub(super) mod tests {
             tables: SettingsTables::read(&roots),
             roots,
         }
+    }
+
+    /// A library write this process made reloads the library at once, as a change to the
+    /// process's own directory.
+    #[test]
+    fn a_library_notice_reaches_the_reload() {
+        let process = TempDir::new().unwrap();
+        let reload = tab_roots_only(process.path());
+
+        library::notify_library_changed();
+
+        let change = reload.changes().try_recv().expect(LIBRARY_UNHEARD);
+        assert!(change.root.is_none(), "{LIBRARY_UNHEARD}");
+        assert_eq!(
+            change.sources,
+            LIBRARY_SOURCES.iter().copied().collect::<BTreeSet<_>>()
+        );
     }
 
     #[test]

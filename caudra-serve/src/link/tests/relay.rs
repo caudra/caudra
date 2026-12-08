@@ -100,7 +100,7 @@ pub(super) struct Process {
     pub(super) instance: Locator,
     held: UnboundedReceiver<Held>,
     driven: JoinHandle<caudra_link::Result<()>>,
-    state: Option<TempDir>,
+    pub(super) state: Option<TempDir>,
 }
 
 impl Process {

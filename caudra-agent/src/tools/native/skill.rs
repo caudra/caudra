@@ -4,8 +4,10 @@
 //! directory, the user's home, and every project ancestor up to the repository
 //! root. Each of those places is a tier list: the first directory that exists
 //! wins outright, and the compatibility directories below it are never read.
-//! Only the names and descriptions go in the tool description; the body is
-//! paid for when the model asks for it.
+//! The skills a hub assigned this node load from the state directory as
+//! `hub:<name>`, beside the node's own rather than in place of them. Only the
+//! names and descriptions go in the tool description; the body is paid for
+//! when the model asks for it.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -14,9 +16,11 @@ use std::sync::{Arc, LazyLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_config::ModelPolicy;
+use caudra_storage::hub_managed::{self, HUB_SCOPE, HUB_SCOPE_PREFIX, hub_name};
 use caudra_terminal_host::skill::SkillSource;
 use serde_json::Value;
 
+use crate::library::LibraryRoots;
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, RegisteredTool, Tool, ToolError,
     ToolExecResult, ToolFailure, ToolInvocation, ToolRegistry,
@@ -31,7 +35,7 @@ pub(crate) mod snippets;
 pub const DESCRIPTION: &str =
     "Load a skill that provides instructions and workflows for specific tasks.";
 
-pub(crate) const SKILL_FILE: &str = "SKILL.md";
+pub const SKILL_FILE: &str = "SKILL.md";
 const NOT_FOUND: &str = "skill not found: ";
 const NO_SKILLS: &str = "No skills available.";
 pub(crate) const SKILLS_SUBDIR: &str = "skills";
@@ -40,6 +44,9 @@ const ADDRESS_SEPARATORS: [char; 2] = ['/', '?'];
 pub(crate) const PAGE_PREFIX: char = ADDRESS_SEPARATORS[0];
 const NAME_FIELD: &str = "name";
 const DESCRIPTION_FIELD: &str = "description";
+/// Starts the name of a directory no scan reads, such as one a writer stages
+/// a skill in before swapping it into place.
+const HIDDEN_PREFIX: char = '.';
 
 /// Tier lists, highest priority first. The first directory that exists is the
 /// only one read, so a Caudra directory shuts out the compatibility ones.
@@ -188,6 +195,17 @@ fn installed_builtins() -> Arc<Vec<Arc<BuiltinSkill>>> {
     BUILTINS.load_full()
 }
 
+/// The names of the builtin skills this process offers now, its skill packs
+/// among them, sorted.
+pub fn builtin_skill_names() -> Vec<String> {
+    let mut names: Vec<String> = installed_builtins()
+        .iter()
+        .map(|skill| skill.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
 /// Where a skill or a search directory came from, so a report can say why one
 /// name won and another was never read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +213,8 @@ pub enum SkillScope {
     Builtin,
     User,
     Project,
+    /// Assigned by the hub this node links to, and named `hub:<name>`.
+    Hub,
 }
 
 impl SkillScope {
@@ -203,6 +223,7 @@ impl SkillScope {
             Self::Builtin => "builtin",
             Self::User => "user",
             Self::Project => "project",
+            Self::Hub => HUB_SCOPE,
         }
     }
 }
@@ -284,12 +305,19 @@ impl SkillTool {
     /// ancestors, never from wherever this process runs.
     pub fn in_project(project: &Path) -> Self {
         let project = project.to_path_buf();
-        Self::new(move || skill_dirs(&project))
+        Self::new(move || skill_dirs(&project, &LibraryRoots::discover()))
+    }
+
+    /// [`Self::in_project`], with the user's and the hub's skills read under
+    /// `roots`.
+    pub fn in_project_within(project: &Path, roots: LibraryRoots) -> Self {
+        let project = project.to_path_buf();
+        Self::new(move || skill_dirs(&project, &roots))
     }
 
     /// Only the user's own skills, for a registry bound to no project.
     pub fn global() -> Self {
-        Self::new(global_skill_dirs)
+        Self::new(|| global_skill_dirs(&LibraryRoots::discover()))
     }
 
     fn new(locate: impl Fn() -> Vec<SkillDirCandidate> + Send + Sync + 'static) -> Self {
@@ -540,7 +568,12 @@ fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, Skill>) {
         return;
     };
     for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        if !entry.file_type().is_ok_and(|t| t.is_dir())
+            || entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(HIDDEN_PREFIX)
+        {
             continue;
         }
         let path = entry.path().join(SKILL_FILE);
@@ -555,6 +588,14 @@ fn scan(dir: &Path, scope: SkillScope, skills: &mut BTreeMap<String, Skill>) {
             .get("name")
             .cloned()
             .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+        let name = match scope {
+            SkillScope::Hub => hub_name(&name),
+            _ if name.starts_with(HUB_SCOPE_PREFIX) => {
+                tracing::warn!(path = %path.display(), name, "skill name takes the hub scope, skipping");
+                continue;
+            }
+            _ => name,
+        };
         let description = frontmatter.get("description").cloned().unwrap_or_default();
         skills.insert(
             name.clone(),
@@ -616,7 +657,7 @@ pub fn host_skill(source: SkillSource) -> BuiltinSkill {
 /// Only the scalar `key: value` pairs are read: `name` and `description` are
 /// all a skill header is allowed to carry, and a full YAML parse would accept
 /// shapes the rest of the code cannot use.
-pub(crate) fn parse_frontmatter(content: &str) -> (BTreeMap<String, String>, String) {
+pub fn parse_frontmatter(content: &str) -> (BTreeMap<String, String>, String) {
     let Some(rest) = content.trim_start().strip_prefix("---\n") else {
         return (BTreeMap::new(), content.trim().to_owned());
     };
@@ -663,8 +704,8 @@ fn resolve_group(
 /// project skill shadows a global one of the same name. The global tier is one
 /// group; each project ancestor is a group of its own, so levels still merge
 /// and a repo-root skill still shadows a nested one.
-fn skill_dirs(project: &Path) -> Vec<SkillDirCandidate> {
-    let mut dirs = global_skill_dirs();
+fn skill_dirs(project: &Path, roots: &LibraryRoots) -> Vec<SkillDirCandidate> {
+    let mut dirs = global_skill_dirs(roots);
     for ancestor in project_ancestors(project) {
         let level = PROJECT_SKILL_DIRS.iter().map(|rel| ancestor.join(rel));
         resolve_group(level, SkillScope::Project, &mut dirs);
@@ -683,18 +724,23 @@ pub(crate) fn project_skill_dir(root: &Path) -> PathBuf {
         .unwrap_or_else(|| root.join(PROJECT_SKILL_DIRS[0]))
 }
 
-fn global_skill_dirs() -> Vec<SkillDirCandidate> {
+/// The user's tier group, then the hub's directory, which is in no group: its
+/// skills carry the `hub:` prefix, so it never shuts out or is shut out.
+fn global_skill_dirs(roots: &LibraryRoots) -> Vec<SkillDirCandidate> {
     let mut dirs = Vec::new();
-    let config = caudra_storage::paths::config_dir().ok();
-    let home = caudra_storage::paths::home();
-    let global = caudra_storage::paths::user_config_dir(config.as_deref(), SKILLS_SUBDIR)
-        .into_iter()
-        .chain(
-            home.iter()
-                .flat_map(|home| GLOBAL_SKILL_DIRS.iter().map(|rel| home.join(rel))),
-        );
-    resolve_group(global, SkillScope::User, &mut dirs);
-
+    resolve_group(roots.skill_dirs(), SkillScope::User, &mut dirs);
+    if let Some(hub) = &roots.hub {
+        let path = hub.join(hub_managed::SKILLS_DIR);
+        let state = match path.is_dir() {
+            true => SkillDirState::Selected,
+            false => SkillDirState::Missing,
+        };
+        dirs.push(SkillDirCandidate {
+            path,
+            scope: SkillScope::Hub,
+            state,
+        });
+    }
     dirs
 }
 
@@ -716,6 +762,8 @@ fn project_ancestors(project: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use test_case::test_case;
 
@@ -1186,6 +1234,109 @@ mod tests {
         let found = discover(&[], &[Arc::new(builtin)]);
         assert_eq!(found[BUILTIN_NAME].scope, SkillScope::Builtin);
         assert_eq!(found[BUILTIN_NAME].location, builtin_location(BUILTIN_NAME));
+    }
+
+    const SHARED_SKILL: &str = "review";
+    const HUB_SKILL: &str = "hub:review";
+    const OWN_BODY: &str = "the node's own review";
+    const HUB_BODY: &str = "the hub's review";
+
+    fn write_skill(skills: &Path, dir: &str, content: &str) {
+        let dir = skills.join(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(SKILL_FILE), content).unwrap();
+    }
+
+    fn own_and_hub_skill() -> (tempfile::TempDir, tempfile::TempDir) {
+        let config = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
+        write_skill(
+            &config.path().join(SKILLS_SUBDIR),
+            SHARED_SKILL,
+            &format!("---\ndescription: own\n---\n{OWN_BODY}\n"),
+        );
+        write_skill(
+            &hub.path().join(hub_managed::SKILLS_DIR),
+            SHARED_SKILL,
+            &format!("---\ndescription: hub\n---\n{HUB_BODY}\n"),
+        );
+        (config, hub)
+    }
+
+    fn config_and_hub(config: &tempfile::TempDir, hub: &tempfile::TempDir) -> LibraryRoots {
+        LibraryRoots {
+            config: Some(config.path().to_path_buf()),
+            home: None,
+            hub: Some(hub.path().to_path_buf()),
+        }
+    }
+
+    #[test_case(SHARED_SKILL, SkillScope::User, OWN_BODY ; "a_bare_name_is_the_nodes_own")]
+    #[test_case(HUB_SKILL, SkillScope::Hub, HUB_BODY ; "the_hub_copy_is_reached_by_its_full_name")]
+    fn a_hub_skill_loads_beside_the_nodes_own_of_the_same_name(
+        name: &str,
+        scope: SkillScope,
+        body: &str,
+    ) {
+        let (config, hub) = own_and_hub_skill();
+        let dirs = global_skill_dirs(&config_and_hub(&config, &hub));
+
+        let found = discover(&dirs, &[]);
+        let out = load_from(name, &dirs, &[], &SkillServe::unrestricted()).unwrap();
+
+        assert_eq!(
+            found.keys().map(String::as_str).collect::<Vec<_>>(),
+            [HUB_SKILL, SHARED_SKILL]
+        );
+        assert_eq!(found[name].scope, scope);
+        assert_eq!(out.body, body);
+    }
+
+    #[test]
+    fn a_skill_staged_in_a_hidden_directory_is_not_listed() {
+        let (config, hub) = own_and_hub_skill();
+        write_skill(
+            &config.path().join(SKILLS_SUBDIR),
+            ".staging-0",
+            &format!("---\nname: staged\n---\n{OWN_BODY}\n"),
+        );
+
+        let found = discover(&global_skill_dirs(&config_and_hub(&config, &hub)), &[]);
+
+        assert_eq!(
+            found.keys().map(String::as_str).collect::<Vec<_>>(),
+            [HUB_SKILL, SHARED_SKILL]
+        );
+    }
+
+    #[test_case(true, Selected ; "an_existing_hub_directory_is_read")]
+    #[test_case(false, Missing ; "an_absent_hub_directory_is_missing")]
+    fn the_hub_directory_sits_outside_every_tier_group(exists: bool, expected: SkillDirState) {
+        let config = tempfile::tempdir().unwrap();
+        let hub = tempfile::tempdir().unwrap();
+        fs::create_dir_all(config.path().join(SKILLS_SUBDIR)).unwrap();
+        if exists {
+            fs::create_dir_all(hub.path().join(hub_managed::SKILLS_DIR)).unwrap();
+        }
+
+        let dirs = global_skill_dirs(&config_and_hub(&config, &hub));
+
+        let scoped: Vec<_> = dirs.iter().map(|dir| (dir.scope, dir.state)).collect();
+        assert_eq!(
+            scoped,
+            [(SkillScope::User, Selected), (SkillScope::Hub, expected)]
+        );
+    }
+
+    #[test]
+    fn a_skill_of_the_nodes_own_never_takes_the_hub_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = skill_dir(
+            &temp,
+            "spoof",
+            &format!("---\nname: {HUB_SKILL}\n---\nbody\n"),
+        );
+        assert!(discover(&[root], &[]).is_empty());
     }
 
     #[test_case("---\nname: a\n---\nbody", Some("a"), "body" ; "well_formed")]

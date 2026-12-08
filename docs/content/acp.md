@@ -386,14 +386,14 @@ Favorites are the [favorite models](/docs/providers/#model-jobs) you star with `
 
 ## Slash commands
 
-The editor gets an `available_commands_update` after it opens a session, and again when the list changes, for example once MCP servers finish connecting. A prompt that starts with `/name` runs that command when the session offers it. Any other text, including an unknown `/name`, goes to the model as typed.
+The editor gets an `available_commands_update` after it opens a session, and again when the list changes, for example once MCP servers finish connecting, or after a skill or custom command changes on disk, as [Hot reload](/docs/configuration/#hot-reload) describes. A prompt that starts with `/name` runs that command when the session offers it. Any other text, including an unknown `/name`, goes to the model as typed.
 
 | Command | What it does |
 | --- | --- |
 | `compact` | Summarizes and compacts the conversation, as the TUI's `/compact` does. The prompt ends with `end_turn` once compaction completes, or with `cancelled` after `session/cancel` stops it. |
 | A skill's name | Loads that skill into the turn, then sends your prompt. Text after the name is optional instructions. |
 | An MCP prompt's `server:prompt` name | Expands the prompt, as the TUI does. Words after the name fill its arguments in order, the last taking the rest of the line. A missing required argument gets an `invalid_params` error. |
-| A [custom command](/docs/commands/#custom-commands)'s name | Sends the command's text as the prompt, with the words after the name as its arguments. The session finds its custom commands once, when it opens. |
+| A [custom command](/docs/commands/#custom-commands)'s name | Sends the command's text as the prompt, with the words after the name as its arguments. The session finds its custom commands when it opens, and again when your personal command directory or the [hub's copies](/docs/skills/#hub-library) change. |
 
 When two commands share a name, `compact` wins, then a skill, then an MCP prompt, then a custom command. A custom command carries `_meta.caudra.custom: true` in the list, so a client can also offer it in [side questions](#side-questions-experimental).
 
