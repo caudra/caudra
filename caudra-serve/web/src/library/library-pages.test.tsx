@@ -9,7 +9,7 @@ import { NodeLibraryPage } from "#web/library/node-library-page"
 import { appRouter } from "#web/router"
 import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
 import { HUB_LIBRARY_PATH, hubLibraryEntryPath, LIBRARY_READ_OPERATION, LIBRARY_WRITE_OPERATION, libraryEntryPath, libraryPath, type HubLibraryReply, type LibraryEntry, type LibraryReply } from "@/library/api"
-import { deleteHubDetail, firstSkillDetail, HOLDER_LABELS, LIBRARY_READ_ONLY, LIBRARY_UNSUPPORTED, NO_MATCH, sameNameWarning, STALE_ENTRY, THIS_HUB } from "@/library/text"
+import { COPY_WAIT, deleteHubDetail, firstSkillDetail, HOLDER_LABELS, LIBRARY_READ_ONLY, LIBRARY_UNSUPPORTED, NO_MATCH, sameNameWarning, STALE_ENTRY, THIS_HUB } from "@/library/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
@@ -22,6 +22,7 @@ const STALE_STATUS = 412
 const LAZY_TICKS = 200
 const INVALID_STATUS = 422
 const SKILLS_FOLDER = "/home/me/.config/caudra/skills"
+const CLOSE = "Close"
 const linked = (id: string, label: string) => ({
   id, label, kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
 })
@@ -97,12 +98,14 @@ async function openMenu(row: HTMLElement) {
 interface Answers {
   operations?: string[]
   library?: LibraryReply
-  write?: (sent: Sent) => Response | null
+  write?: (sent: Sent) => Response | Promise<Response> | null
   entry?: () => LibraryEntry
+  read?: (path: string) => Response | null
+  listNodes?: boolean
 }
 
 /** Mounts `page` on a store that answers as a hub would, recording every write. */
-async function mount(page: ReactNode, { operations = [LIBRARY_READ_OPERATION, LIBRARY_WRITE_OPERATION], library = LIBRARY, write = () => null, entry }: Answers = {}) {
+async function mount(page: ReactNode, { operations = [LIBRARY_READ_OPERATION, LIBRARY_WRITE_OPERATION], library = LIBRARY, write = () => null, entry, read = () => null, listNodes = false }: Answers = {}) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
@@ -114,6 +117,8 @@ async function mount(page: ReactNode, { operations = [LIBRARY_READ_OPERATION, LI
         const answered = write(request)
         if (answered !== null) return answered
       }
+      const reply = read(path)
+      if (reply !== null) return reply
       if (path === NODES_PATH) return Response.json([linked(GPU, "gpu"), linked(NAS, "nas")])
       if (path === capabilitiesPath(SELF_NODE)) return Response.json({ version: 1, operations })
       if (path === libraryPath(SELF_NODE)) return Response.json(library)
@@ -129,6 +134,7 @@ async function mount(page: ReactNode, { operations = [LIBRARY_READ_OPERATION, LI
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
+  if (listNodes) await store.getState().refreshNodes()
   const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/library"] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
@@ -226,6 +232,54 @@ test("a save renames at the revision read; a stale one offers a reload, and the 
   await click(testId("library-editor-save", editor))
   expect(testId("library-editor-problem", editor)!.textContent).toBe(LOADER_MESSAGE)
   expect(document.querySelector('[data-testid="library-editor-reload"]')).toBeNull()
+})
+
+test("a copy to nodes shows each node's result as it lands, and the dialog stays open until every node answers", async () => {
+  const held = new Map<string, () => void>()
+  await mountNode({
+    listNodes: true,
+    entry: () => REVIEW,
+    read: (path) => {
+      if (path === capabilitiesPath(GPU) || path === capabilitiesPath(NAS)) return Response.json({ version: 1, operations: [LIBRARY_WRITE_OPERATION] })
+      if (path === libraryPath(GPU)) return Response.json(LIBRARY)
+      if (path === libraryPath(NAS)) return Response.json({ ...LIBRARY, skills: { ...LIBRARY.skills, own: [] } })
+      return null
+    },
+    write: (request) => new Promise((resolve) => held.set(request.path, () => resolve(Response.json({ name: "review", revision: "next" })))),
+  })
+  await openMenu(document.querySelector<HTMLElement>('[data-testid="library-own"][data-name="review"]')!)
+  await click(testId("library-copy-open"))
+  await shown("library-copy")
+  const dialog = testId("library-copy")!
+  for (const node of [GPU, NAS]) await click(dialog.querySelector(`[data-testid="library-copy-row"][data-node="${node}"] [role="checkbox"]`))
+  await click(testId("library-copy-next", dialog))
+  await shown("library-copy-review")
+  await click(testId("library-copy-confirm", dialog))
+
+  const outcomes = () => [...dialog.querySelectorAll<HTMLElement>('[data-testid="library-copy-result"]')].map((row) => [row.dataset.node, row.dataset.outcome])
+  const escape = () => act(async () => void dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
+  const closable = () => [...dialog.querySelectorAll("button")].some((button) => button.textContent === CLOSE)
+  expect(outcomes()).toEqual([[GPU, "copying"], [NAS, "copying"]])
+  expect(testId("library-copy-wait", dialog)!.textContent).toBe(COPY_WAIT)
+  expect((testId("library-copy-done", dialog) as HTMLButtonElement).disabled).toBe(true)
+  expect(closable()).toBe(false)
+  await escape()
+  expect(testId("library-copy")).toBe(dialog)
+
+  await act(async () => held.get(libraryEntryPath(NAS, "skills", "review"))!())
+  await settled()
+  expect(outcomes()).toEqual([[NAS, "created"], [GPU, "copying"]])
+  await escape()
+  expect(testId("library-copy")).toBe(dialog)
+
+  await act(async () => held.get(libraryEntryPath(GPU, "skills", "review"))!())
+  await settled()
+  expect(outcomes()).toEqual([[NAS, "created"], [GPU, "replaced"]])
+  expect(testId("library-copy-wait", dialog)).toBeNull()
+  expect(closable()).toBe(true)
+  await escape()
+  await settled()
+  expect(testId("library-copy")).toBeNull()
 })
 
 test("hub entries group by kind and name, each holder a badge of how far it is", async () => {

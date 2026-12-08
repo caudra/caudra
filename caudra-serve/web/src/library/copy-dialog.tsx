@@ -15,6 +15,7 @@ import {
   COPY_DETAIL,
   COPY_OUTCOMES,
   COPY_STEPS,
+  COPY_WAIT,
   COPYING,
   copySummary,
   copyTitle,
@@ -75,11 +76,14 @@ function Review({ flow }: { flow: LibraryCopy }) {
   )
 }
 
-function Results({ results }: { results: readonly CopyResult[] }) {
+function Results({ flow }: { flow: LibraryCopy }) {
+  const { results } = flow
   const counts = Object.fromEntries(Object.keys(COPY_OUTCOMES).map((outcome) => [outcome, results.filter((result) => result.outcome === outcome).length]))
+  const copying = flow.running ? flow.targets.filter((row) => !results.some((result) => result.node === row.id)) : []
   return (
     <>
       <p role="status" data-testid="library-copy-summary">{copySummary(counts)}</p>
+      {flow.running && <p className="text-muted-foreground" data-testid="library-copy-wait">{COPY_WAIT}</p>}
       <ul className="flex flex-col divide-y">
         {results.map((result) => (
           <li key={result.node} className="flex flex-col gap-1 py-2.5" data-testid="library-copy-result" data-node={result.node} data-outcome={result.outcome}>
@@ -88,6 +92,12 @@ function Results({ results }: { results: readonly CopyResult[] }) {
               <StatusPill size="sm" tone={OUTCOME_TONES[result.outcome]} label={COPY_OUTCOMES[result.outcome]} />
             </div>
             {result.reason && <p className="text-xs text-muted-foreground">{result.reason}</p>}
+          </li>
+        ))}
+        {copying.map((row) => (
+          <li key={row.id} className="flex flex-wrap items-center gap-2 py-2.5" data-testid="library-copy-result" data-node={row.id} data-outcome="copying">
+            <span className="font-medium break-words">{row.label}</span>
+            <StatusPill size="sm" tone="muted" label={COPYING} />
           </li>
         ))}
       </ul>
@@ -100,8 +110,8 @@ function Results({ results }: { results: readonly CopyResult[] }) {
 export function CopyDialog({ source, kind, name, open, onOpenChange }: { source: NodeId; kind: LibraryKind; name: string; open: boolean; onOpenChange: (open: boolean) => void }) {
   const flow = useLibraryCopy(source, kind, name, open)
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={SHEET} data-testid="library-copy">
+    <Dialog open={open} onOpenChange={(next) => { if (!flow.running) onOpenChange(next) }}>
+      <DialogContent className={SHEET} showCloseButton={!flow.running} data-testid="library-copy">
         <DialogHeader>
           <DialogTitle>{copyTitle(name)}</DialogTitle>
           <DialogDescription>{COPY_DETAIL}</DialogDescription>
@@ -115,7 +125,7 @@ export function CopyDialog({ source, kind, name, open, onOpenChange }: { source:
           {flow.failure && <Notice tone="danger" role="alert" data-testid="library-copy-failed">{flow.failure}</Notice>}
           {flow.step === "targets" && <Targets flow={flow} />}
           {flow.step === "review" && <Review flow={flow} />}
-          {flow.step === "results" && <Results results={flow.results} />}
+          {flow.step === "results" && <Results flow={flow} />}
         </DialogBody>
         <DialogFooter>
           {flow.step === "targets" && (
@@ -126,11 +136,11 @@ export function CopyDialog({ source, kind, name, open, onOpenChange }: { source:
           )}
           {flow.step === "review" && (
             <>
-              <Button variant="outline" disabled={flow.running} onClick={() => flow.setStep("targets")} className="pointer-coarse:min-h-11">{BACK}</Button>
-              <Button disabled={flow.running || flow.checks === null} onClick={() => void flow.apply()} className="pointer-coarse:min-h-11" data-testid="library-copy-confirm">{flow.running ? COPYING : COPY}</Button>
+              <Button variant="outline" onClick={() => flow.setStep("targets")} className="pointer-coarse:min-h-11">{BACK}</Button>
+              <Button disabled={flow.checks === null} onClick={() => void flow.apply()} className="pointer-coarse:min-h-11" data-testid="library-copy-confirm">{COPY}</Button>
             </>
           )}
-          {flow.step === "results" && <DialogClose asChild><Button className="pointer-coarse:min-h-11" data-testid="library-copy-done">{DONE}</Button></DialogClose>}
+          {flow.step === "results" && <DialogClose asChild><Button disabled={flow.running} className="pointer-coarse:min-h-11" data-testid="library-copy-done">{DONE}</Button></DialogClose>}
         </DialogFooter>
       </DialogContent>
     </Dialog>

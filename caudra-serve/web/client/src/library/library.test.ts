@@ -1,14 +1,15 @@
 import { expect, test } from "bun:test"
 
 import type { TargetRow } from "@/bulk/apply"
+import { NODES_AT_ONCE } from "@/credentials/fleet"
 import { rowsOf, withSelf } from "@/headless/use-hub-assignments"
 import { entriesByKind } from "@/headless/use-hub-library"
-import { checkTarget, copyTo } from "@/headless/use-library-copy"
+import { checkTarget, copyTo, copyToEach, type CopyResult } from "@/headless/use-library-copy"
 import { sentFiles } from "@/headless/use-library-editor"
 import { entryMatches, libraryRefusal } from "@/headless/use-node-library"
 import type { AssignmentsReply } from "@/hub-credentials/api"
 import { LIBRARY_WRITE_OPERATION, type LibraryClient, type LibraryReply, type SentFile } from "@/library/api"
-import { INVALID_ENTRY_NAME, INVALID_PATH, INVALID_PROFILE_NAME, nameProblem, NO_LIBRARY_WRITE, PATH_TAKEN, renamedFrontmatter, STALE_ENTRY } from "@/library/text"
+import { COPY_STOPPED, INVALID_ENTRY_NAME, INVALID_PATH, INVALID_PROFILE_NAME, nameProblem, NO_LIBRARY_WRITE, PATH_TAKEN, renamedFrontmatter, STALE_ENTRY } from "@/library/text"
 import { Refused } from "@/lib/api"
 import { SELF_NODE } from "@/lib/node"
 import type { SettingsClient } from "@/settings/api"
@@ -151,4 +152,39 @@ test("a copy replaces at the revision the review read, creates where none was, a
   expect(written).toEqual([{ node: testNodeId("gpu"), name: "review", revision: "rev-review" }, { node: testNodeId("nas"), name: "review", revision: null }])
   const taken = fakeClient({}, new Refused("taken", 409, { error: "taken", kind: "exists" }))
   expect(await copyTo(taken.client, row("gpu"), { state: "ready", existing: null, startsFolder: false }, "skills", "review", FILES)).toMatchObject({ outcome: "failed", reason: "An entry of this name already exists." })
+})
+
+test("a copy to many nodes settles each as it lands, and once stopped settles every node it never started as skipped", async () => {
+  const held = new Map<string, () => void>()
+  const client = {
+    create: (node: string, _kind: string, name: string) => new Promise((resolve) => held.set(node, () => resolve({ name, revision: "new" }))),
+  } as unknown as LibraryClient
+  const targets = Array.from({ length: NODES_AT_ONCE + 1 }, (_, index) => row(`node-${index}`))
+  const checks = new Map(targets.map((target) => [target.id, { state: "ready", existing: null, startsFolder: false } as const]))
+  const settled: CopyResult[] = []
+  let landed = () => {}
+  const lands = () => new Promise<void>((resolve) => { landed = resolve })
+  const stop = new AbortController()
+  const done = copyToEach(client, targets, checks, "skills", "review", FILES, { signal: stop.signal, settle: (result) => { settled.push(result); landed() } })
+  expect([...held.keys()]).toEqual(targets.slice(0, NODES_AT_ONCE).map((target) => target.id))
+
+  let next = lands()
+  held.get(targets[1]!.id)!()
+  await next
+  expect(settled.map((result) => [result.label, result.outcome])).toEqual([["node-1", "created"]])
+
+  stop.abort()
+  next = lands()
+  held.get(targets[0]!.id)!()
+  await next
+  expect(held.size).toBe(NODES_AT_ONCE)
+  for (const target of targets.slice(2, NODES_AT_ONCE)) held.get(target.id)!()
+  await done
+  expect(settled.map((result) => [result.label, result.outcome, result.reason])).toEqual([
+    ["node-1", "created", undefined],
+    ["node-0", "created", undefined],
+    ["node-2", "created", undefined],
+    ["node-3", "created", undefined],
+    ["node-4", "skipped", COPY_STOPPED],
+  ])
 })

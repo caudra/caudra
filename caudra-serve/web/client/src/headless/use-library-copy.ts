@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react"
 import { targetRows, type TargetRow } from "@/bulk/apply"
 import { eachAtMost, NODES_AT_ONCE } from "@/credentials/fleet"
 import { LIBRARY_WRITE_OPERATION, type LibraryClient, type LibraryKind, type SentFile } from "@/library/api"
-import { NO_LIBRARY_WRITE } from "@/library/text"
+import { COPY_STOPPED, NO_LIBRARY_WRITE } from "@/library/text"
 import { libraryRefusal } from "@/headless/use-node-library"
 import { sentFiles } from "@/headless/use-library-editor"
 import type { NodeId } from "@/lib/node"
@@ -52,9 +52,31 @@ export async function copyTo(client: LibraryClient, row: TargetRow, check: Targe
   }
 }
 
+export interface CopyOptions {
+  /** Hears each node's result as soon as it settles, before the rest. */
+  settle: (result: CopyResult) => void
+  /** Starts no further node. Writes already sent still settle, and every node never started settles as skipped. */
+  signal?: AbortSignal
+}
+
+/** Copies to each of `targets` as checked in `checks`, at most [`NODES_AT_ONCE`] at a time. */
+export async function copyToEach(client: LibraryClient, targets: readonly TargetRow[], checks: ReadonlyMap<NodeId, TargetCheck>, kind: LibraryKind, name: string, files: SentFile[], { settle, signal }: CopyOptions): Promise<void> {
+  const started = new Set<NodeId>()
+  try {
+    await eachAtMost(targets, NODES_AT_ONCE, async (row) => {
+      started.add(row.id)
+      settle(await copyTo(client, row, checks.get(row.id) ?? { state: "skipped", reason: NO_LIBRARY_WRITE }, kind, name, files))
+    }, signal)
+  } catch (error) {
+    if (!signal?.aborted) throw error
+    for (const row of targets) if (!started.has(row.id)) settle({ node: row.id, label: row.label, outcome: "skipped", reason: COPY_STOPPED })
+  }
+}
+
 /** Copies `source`'s own entry `name` of `kind` to many nodes while `open`: choose the nodes, review what each holds of
  * the name, then write to each at most [`NODES_AT_ONCE`] at a time. A node offline, not managed, or unable to change its
- * library is skipped. A node's own entry of the name is replaced only at the revision the review read. */
+ * library is skipped. A node's own entry of the name is replaced only at the revision the review read. Each node's
+ * result lands in `results` as it settles. */
 export function useLibraryCopy(source: NodeId, kind: LibraryKind, name: string, open: boolean) {
   const client = useApp((state) => state.libraryClient)
   const settings = useApp((state) => state.settingsClient)
@@ -110,13 +132,11 @@ export function useLibraryCopy(source: NodeId, kind: LibraryKind, name: string, 
   const apply = async () => {
     if (checks === null || files === null) return
     const signal = (cancel.current = new AbortController()).signal
+    setResults([])
+    setStep("results")
     setRunning(true)
     try {
-      const done = await eachAtMost(targets, NODES_AT_ONCE, (row) => copyTo(client, row, checks.get(row.id) ?? { state: "skipped", reason: NO_LIBRARY_WRITE }, kind, name, files), signal)
-      setResults(done)
-      setStep("results")
-    } catch {
-      return
+      await copyToEach(client, targets, checks, kind, name, files, { signal, settle: (result) => setResults((settled) => [...settled, result]) })
     } finally {
       setRunning(false)
     }
