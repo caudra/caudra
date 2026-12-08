@@ -1,19 +1,13 @@
-import { useContext, useEffect, useMemo, useState } from "react"
+import { useContext, useMemo } from "react"
 import { toast } from "sonner"
-import { useShallow } from "zustand/react/shallow"
 
 import { chatTabId } from "@/center/model"
-import { useAppSessionUsers } from "@/headless/use-apps"
 import { errorMessage } from "@/lib/error-message"
 import { useKept } from "@/lib/use-kept"
-import { SELF_NODE, type NodeId } from "@/lib/node"
-import { sessionsApi, type SessionMatch } from "@/sessions/api"
 import {
-  foundCandidates,
   NEW_SESSION,
   sendTo,
   sourcePlace,
-  targetCandidates,
   type Build,
   type Candidate,
   type Linked,
@@ -23,17 +17,15 @@ import {
   type SessionPlace,
 } from "@/sessions/send-to"
 import type { Source } from "@/sessions/source"
-import { NOT_LISTED, useActiveOutside } from "@/sessions/use-organized"
+import { useCandidates } from "@/sessions/use-candidates"
 import { readVisits } from "@/sessions/visits"
-import { linkedMachines, StoreContext, useApp } from "@/store"
+import { StoreContext, useApp } from "@/store"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useOpenSession, usePanel } from "#web/router"
 
 export const OPEN_CHAT = "Open chat"
-export const SEARCH_DELAY_MS = 250
 const NOT_LINKED: readonly Linked[] = []
 const NO_OPTIONS: SendToOptions = {}
-const NOTHING_FOUND: Candidate[] = []
 
 export function addedText(label: string, title: string): string {
   return `Added ${label} to ${title}`
@@ -84,11 +76,8 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   const store = useContext(StoreContext)!
   const phone = usePhoneLayout()
   const { sessionId: routed, setPanel } = usePanel()
-  const [now] = useState(Date.now)
   const visits = useMemo(() => readVisits(localStorage), [])
-  useActiveOutside(NOT_LISTED)
-  useAppSessionUsers(source.kind === "app" ? source.app : null)
-  const candidates = useApp(useKept((state) => targetCandidates(state, source, { routed, visits, linked, now, except: options.except })))
+  const candidates = useCandidates(source, { routed, visits, linked, except: options.except })
   const place = useApp(useKept((state) => sourcePlace(state, source)))
   const open = useApp((state) => state.open)
   const focusTab = useApp((state) => state.focusCenterTab)
@@ -145,51 +134,4 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
       return true
     },
   }
-}
-
-type Answer = { node: NodeId; archived: boolean; matches: SessionMatch[]; indexing: boolean }
-
-/** What the server of each linked machine finds for `query` beyond `shown` and `except`, older and archived
- * sessions alike, asked once the typing pauses and again while an index catches up. */
-export function useFoundSessions(query: string, shown: readonly Candidate[], except?: string): { found: Candidate[]; searching: boolean; indexing: boolean } {
-  const nodes = useApp(useShallow((state) => [SELF_NODE, ...linkedMachines(state).map((machine) => machine.id)]))
-  const [answers, setAnswers] = useState<Answer[]>([])
-  const [searching, setSearching] = useState(false)
-  const words = query.trim()
-  useEffect(() => {
-    setAnswers([])
-    setSearching(words !== "")
-    if (words === "") return
-    let disposed = false
-    const ask = async (node: NodeId, archived: boolean) => {
-      const api = sessionsApi(fetch, localStorage, node)
-      for (let indexing = true; indexing && !disposed; ) {
-        const answer = await api.search(words, null, archived)
-        if (disposed) return
-        indexing = answer.indexing
-        setAnswers((previous) => [...previous.filter((other) => other.node !== node || other.archived !== archived), { node, archived, ...answer }])
-      }
-    }
-    const timer = setTimeout(() => {
-      const asked = nodes.flatMap((node) => [false, true].map((archived) => ask(node, archived).catch((error: unknown) => console.debug("Caudra did not search a machine's sessions", error))))
-      void Promise.all(asked).then(() => {
-        if (!disposed) setSearching(false)
-      })
-    }, SEARCH_DELAY_MS)
-    return () => {
-      disposed = true
-      clearTimeout(timer)
-    }
-  }, [words, nodes])
-  if (words === "") return { found: NOTHING_FOUND, searching: false, indexing: false }
-  const seen = new Set(shown.map((candidate) => candidate.id))
-  if (except !== undefined) seen.add(except)
-  const found = [false, true].flatMap((archived) =>
-    answers.filter((answer) => answer.archived === archived).flatMap((answer) => {
-      const added = foundCandidates(answer.matches, archived, seen)
-      for (const candidate of added) seen.add(candidate.id)
-      return added
-    })
-  )
-  return { found, searching, indexing: answers.some((answer) => answer.indexing) }
 }

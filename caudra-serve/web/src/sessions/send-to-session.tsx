@@ -14,9 +14,9 @@ import {
   candidatePlace,
   defaultProject,
   GROUP_LABELS,
-  matchingCandidates,
   NEW_SESSION,
   projectChoices,
+  SEARCH_SESSIONS,
   TARGET_GROUPS,
   type Candidate,
   type Linked,
@@ -24,18 +24,15 @@ import {
   type SessionPlace,
 } from "@/sessions/send-to"
 import type { Source } from "@/sessions/source"
+import { usePickerRows } from "@/sessions/use-candidates"
 import { useKept } from "@/lib/use-kept"
 import { useApp } from "@/store"
-import { useFoundSessions, useSendTo, type SendTo, type SendToOptions } from "./use-send-to"
+import { useSendTo, type SendTo, type SendToOptions } from "./use-send-to"
 
 export const CHOOSE_SESSION = "Choose session…"
 export const ADD_TO_SESSION = "Add to session"
 export const PICKER_TITLE = "Add to a session"
 export const PICKER_DESCRIPTION = "The session you pick is used next time too."
-export const SEARCH_SESSIONS = "Search sessions"
-export const SEARCHING = "Searching…"
-export const INDEXING = "Still indexing older sessions…"
-export const NO_MATCHES = "No sessions match."
 export const NEW_SESSION_PROJECT = "Project for the new session"
 /** What a source adds when it adds only what is selected in it. */
 export const SELECTION = "selection"
@@ -94,9 +91,7 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
   const fallback = useApp((state) => defaultProject(state, choices))
   const [project, setProject] = useState<string | null>(null)
   const place = sendTo.place ?? choices.find((choice) => placeKey(choice) === project) ?? fallback
-  const local = matchingCandidates(sendTo.candidates, query)
-  const { found, searching, indexing } = useFoundSessions(query, sendTo.candidates, sendTo.options.except)
-  const rows = TARGET_GROUPS.flatMap((group) => [...local, ...found].filter((candidate) => candidate.group === group))
+  const { rows, status } = usePickerRows(query, sendTo.candidates, sendTo.options.except)
   const newRow = rows.length
   const selected = Math.min(selection, newRow)
   const optionId = (index: number) => `${prefix}-${index}`
@@ -118,7 +113,6 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
       else pick(row)
     }
   }
-  const status = searching ? SEARCHING : indexing ? INDEXING : rows.length === 0 && query.trim() !== "" ? NO_MATCHES : null
   return (
     <div className="flex min-h-0 flex-col gap-2" onKeyDown={keydown}>
       <Input

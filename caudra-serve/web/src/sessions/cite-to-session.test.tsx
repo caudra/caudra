@@ -12,7 +12,8 @@ import type { Source } from "@/sessions/source"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { appRouter } from "#web/router"
 import { CiteToSession } from "./cite-to-session"
-import { addToLabel, CHOOSE_SESSION, SEARCH_SESSIONS, SessionPickerHost } from "./send-to-session"
+import { SEARCH_SESSIONS } from "@/sessions/send-to"
+import { addToLabel, CHOOSE_SESSION, SessionPickerHost } from "./send-to-session"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 

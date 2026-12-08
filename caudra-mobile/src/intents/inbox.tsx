@@ -6,27 +6,23 @@ import { PDF_FEATURE } from "@/acp/composer"
 import { draftRefusal, joinedDrafts } from "@/composer/draft"
 import { featureNotice } from "@/connection/compatibility"
 import { errorMessage } from "@/lib/error-message"
-import { nodeOf } from "@/lib/node"
 import { PROMPT_LINK_SCHEME } from "@/navigation/prompt-link"
 import type { ListedSession } from "@/sessions/api"
-import { sessionFeatures, StoreContext, useApp, type AppStore } from "@/store"
+import { sessionFeatures, StoreContext, type AppStore } from "@/store"
 import { fileAttachment } from "~/composer/pick-attachment"
 import { handOff } from "~/intents/handoff"
 import { tookLaunchShare } from "~/intents/launch-share"
-import { SendToSheet, type ShareTarget } from "~/intents/send-to"
+import { SendToSheet, SHARE_SOURCE, type ShareTarget } from "~/intents/send-to"
 import { createShareQueue, type ShareQueue } from "~/intents/share-queue"
 import { SHARE_LIMITS, sharedDraft } from "~/intents/shared-draft"
-import { appShortcuts, recentSessions } from "~/intents/shortcuts"
+import { appShortcuts } from "~/intents/shortcuts"
 import { chatHref, newSessionHref } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import { nativeNotifier } from "~/servers/notifier"
 import { useServers } from "~/servers/provider"
 import { intents, type SharedContent } from "../../modules/intents"
 
-/** How many of the latest sessions the Send to sheet offers. */
-const SHARE_SESSIONS = 5
 const PDF_LABEL = "PDF attachments"
-const NO_SESSIONS: ListedSession[] = []
 
 function appScheme(): string {
   const scheme = Constants.expoConfig?.scheme
@@ -57,7 +53,7 @@ function useAppShortcuts(server: ServerConnection | null) {
   }, [server])
 }
 
-/** Fills the composer `target` names with `shared`, then opens it. */
+/** Fills the composer `target` names with `shared`, then opens it. A session it fills leads the next share. */
 async function deliver(store: AppStore, shared: SharedContent, target: ShareTarget) {
   const state = store.getState()
   const features = target.kind === "session" ? sessionFeatures(state, target.session.id) : state.serverFeatures
@@ -67,13 +63,13 @@ async function deliver(store: AppStore, shared: SharedContent, target: ShareTarg
   if (target.kind === "new") {
     router.navigate(newSessionHref(handOff(draft)))
   } else {
-    router.navigate(chatHref(nodeOf(target.session), target.session.id))
+    if (refusal === null) state.rememberTarget(SHARE_SOURCE, target.session.id)
+    router.navigate(chatHref(target.session.node, target.session.id))
   }
   return refusal === null ? problems : [...problems, refusal]
 }
 
 function ShareSheet({ store, shared, queue }: { store: AppStore; shared: SharedContent | null; queue: ShareQueue }) {
-  const listed = useApp((state) => state.listed) ?? NO_SESSIONS
   const [busy, setBusy] = useState(false)
 
   async function pick(target: ShareTarget) {
@@ -91,7 +87,7 @@ function ShareSheet({ store, shared, queue }: { store: AppStore; shared: SharedC
     }
   }
 
-  return <SendToSheet shared={shared} sessions={recentSessions(listed, SHARE_SESSIONS)} busy={busy} pick={(target) => void pick(target)} dismiss={() => { if (shared !== null) queue.finish(shared) }} />
+  return <SendToSheet shared={shared} busy={busy} pick={(target) => void pick(target)} dismiss={() => { if (shared !== null) queue.finish(shared) }} />
 }
 
 /** Takes what other apps share and asks where it goes, and keeps the launcher's shortcuts current. */

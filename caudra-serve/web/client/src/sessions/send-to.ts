@@ -27,6 +27,10 @@ export const RAN_THIS_APP = "Ran this app"
 export const CHECKED_OUT_THIS_APP = "Checked out this app"
 export const PUBLISHED_THIS_APP = "Published this app"
 export const MADE_THIS = "Made this"
+export const SEARCH_SESSIONS = "Search sessions"
+export const SEARCHING = "Searching…"
+export const INDEXING = "Still indexing older sessions…"
+export const NO_MATCHES = "No sessions match."
 
 export type TargetGroup = "suggested" | "needs" | "working" | "finished" | "older" | "archived"
 export const TARGET_GROUPS: readonly TargetGroup[] = ["suggested", "needs", "working", "finished", "older", "archived"]

@@ -1,4 +1,4 @@
-import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
+import { afterEach, expect, jest, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type MouseEvent as ReactMouseEvent } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -7,13 +7,14 @@ import { worktreeFileMention } from "@/composer/draft"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project, ProjectSession } from "@/projects/api"
 import type { SessionMatch } from "@/sessions/api"
-import { GROUP_LABELS, type Build } from "@/sessions/send-to"
+import { GROUP_LABELS, SEARCH_SESSIONS, SEARCHING, type Build } from "@/sessions/send-to"
 import { sourceKey, type Source } from "@/sessions/source"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { appRouter } from "#web/router"
 import { toastsFromNow } from "#web/test/toasts"
-import { CHOOSE_SESSION, NEW_SESSION_PROJECT, SEARCH_SESSIONS, SEARCHING, SendToSession } from "./send-to-session"
-import { addedText, OPEN_CHAT, SEARCH_DELAY_MS, useSendTo, type SendToOptions } from "./use-send-to"
+import { SEARCH_DELAY_MS } from "@/sessions/use-candidates"
+import { CHOOSE_SESSION, NEW_SESSION_PROJECT, SendToSession } from "./send-to-session"
+import { addedText, OPEN_CHAT, useSendTo, type SendToOptions } from "./use-send-to"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -168,14 +169,12 @@ test("a session that cannot take the file says why and shows nothing", async () 
 
 test("typing filters the sessions and adds what the server finds, older and archived, once each", async () => {
   jest.useFakeTimers()
-  const asked: string[] = []
-  spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
-    const url = new URL(String(input), "http://caudra.test")
-    asked.push(url.searchParams.get("archived") ?? "false")
-    const matches = url.searchParams.get("archived") === "true" ? [PUT_AWAY] : [OLDER, { ...OLDER, id: OPEN.id }]
-    return Response.json({ matches, indexing: false })
-  }) as unknown as typeof globalThis.fetch)
-  await mount(FILE, fileBuild)
+  const asked: boolean[] = []
+  const findSessions = async (_node: NodeId, _words: string, archived: boolean) => {
+    asked.push(archived)
+    return { matches: archived ? [PUT_AWAY] : [OLDER, { ...OLDER, id: OPEN.id }], indexing: false }
+  }
+  await mount(FILE, fileBuild, { findSessions })
   await openPicker()
 
   await type("login")
@@ -184,7 +183,7 @@ test("typing filters the sessions and adds what the server finds, older and arch
   await act(async () => jest.advanceTimersByTime(SEARCH_DELAY_MS))
   await act(async () => {})
 
-  expect(asked.toSorted()).toEqual(["false", "true"])
+  expect(asked.toSorted()).toEqual([false, true])
   expect(rows()).toEqual([OPEN.id, ELSEWHERE.id, OLDER.id, PUT_AWAY.id])
   expect(groupLabels()).toEqual([GROUP_LABELS.suggested, GROUP_LABELS.finished, GROUP_LABELS.older, GROUP_LABELS.archived])
   expect(document.querySelector('[role="status"]')).toBeNull()
