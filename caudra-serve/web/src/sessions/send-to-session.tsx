@@ -376,8 +376,8 @@ export function sendOrPick(sendTo: SendTo, build: Prepare, onSent?: () => void) 
 
 /** {@link sendOrPick} for what `source` adds, for a caller that ranks no sessions itself, such as a
  * shortcut. */
-export function sendOrPickFor(source: Source, build: Prepare) {
-  request({ source, linked: NOT_LINKED, options: NO_OPTIONS, build, direct: true })
+export function sendOrPickFor(source: Source, build: Prepare, options: SendToOptions = NO_OPTIONS) {
+  request({ source, linked: NOT_LINKED, options, build, direct: true })
 }
 
 function RequestedPicker({ asked }: { asked: PickerRequest }) {

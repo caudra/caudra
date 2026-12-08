@@ -21,6 +21,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
 import { useCiteToSession } from "#web/sessions/cite-to-session"
+import type { SendToOptions } from "#web/sessions/use-send-to"
 import type { AppSearch } from "./address"
 
 const CodeEditor = lazy(() => import("#web/workbench/code-editor"))
@@ -36,6 +37,8 @@ export const COPY = "Copy"
 export const SELECT_LINES = "Select lines to add them to the chat."
 export const SHOW_ACTIVE = "Show the active revision"
 const ENTRY = "app.ts"
+/** What the page adds leaves it in front: the toast's Open chat shows the session. */
+const STAY: SendToOptions = { stay: true }
 const ROW = "flex min-h-8 w-full min-w-0 items-center gap-1.5 rounded-md px-2 text-left text-sm hover:bg-accent hover:text-accent-foreground pointer-coarse:min-h-11"
 const OMITTED: Record<NonNullable<SourceFile["omitted"]>, string> = { binary: NOT_TEXT, too_large: TOO_LARGE, over_budget: OVER_BUDGET }
 
@@ -89,7 +92,7 @@ function SourceNode({ node, current, pick }: { node: ChangeNode<SourceFile>; cur
 function FileView({ app, revision, file }: { app: string; revision: string; file: SourceFile & { text: string } }) {
   const box = useRef<HTMLDivElement>(null)
   const coarse = useCoarsePointer()
-  const { ref, add, offer } = useCiteToSession({ kind: "app", app })
+  const { ref, add, offer } = useCiteToSession({ kind: "app", app }, STAY)
   const [picked, setPicked] = useState<Context | null>(null)
   const cite = (lines: EditorSelection) => sourceContext(app, revision, file.path, lines)
   return (
