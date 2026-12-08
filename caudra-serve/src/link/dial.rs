@@ -67,6 +67,12 @@ const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// stalls still fits in the rest.
 const QUIC_HANDSHAKE_SHARE: u32 = 2;
 const LAST_RETRY: Duration = Duration::from_secs(30);
+/// How long a link holds before losing it starts the backoff over. A hub
+/// closes a remote node's link when another process with the same identity
+/// links, which the closed side sees as an ordinary loss, so two live copies
+/// of one node's state each back off instead of taking the link from each
+/// other at once.
+const SETTLED_LINK: Duration = Duration::from_secs(10);
 /// How often a linked node reads its pins, so a `caudra link remove` ends
 /// the link soon after.
 const PINS_READ_EVERY: Duration = Duration::from_secs(1);
@@ -715,7 +721,7 @@ impl Dialer {
                 Tried::Ended(end) => return Ok(end),
                 Tried::Linked(linked) => {
                     self.activity.connected(&hub, linked.path, linked.transport);
-                    backoff = Backoff::default();
+                    let linked_at = Instant::now();
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
@@ -734,6 +740,7 @@ impl Dialer {
                     if let Some(end) = end {
                         return Ok(end);
                     }
+                    backoff.after_link(linked_at.elapsed());
                     self.activity.phase(&hub, LinkPhase::Connecting);
                     if !self.policy.snapshot().enabled {
                         continue;
@@ -1736,6 +1743,14 @@ impl Backoff {
         let jitter = getrandom::u64().map_or(0, |random| random % spread.saturating_add(1));
         half + Duration::from_millis(jitter)
     }
+
+    /// Starts over after a link that `held` [`SETTLED_LINK`] or longer, and
+    /// keeps growing after one lost sooner.
+    fn after_link(&mut self, held: Duration) {
+        if held >= SETTLED_LINK {
+            *self = Self::default();
+        }
+    }
 }
 
 /// The node's side of the server's socket on this machine.
@@ -1821,8 +1836,8 @@ mod tests {
     use caudra_h3::Families;
 
     use super::{
-        Backoff, FIRST_RETRY, HubEnd, LAST_RETRY, LinkStore, Standing, dial_order, ended_by,
-        ends_a_try_in, ends_the_dial, in_turn, linked_through, punchable,
+        Backoff, FIRST_RETRY, HubEnd, LAST_RETRY, LinkStore, SETTLED_LINK, Standing, dial_order,
+        ended_by, ends_a_try_in, ends_the_dial, in_turn, linked_through, punchable,
     };
     #[cfg(unix)]
     use super::{Hub, NODE_LOOK_EVERY};
@@ -2419,6 +2434,20 @@ mod tests {
             ceiling = ceiling.saturating_mul(2).min(LAST_RETRY);
         }
         assert_eq!(backoff.ceiling, LAST_RETRY);
+    }
+
+    #[test_case(Duration::ZERO, LAST_RETRY ; "a_link_taken_over_at_once")]
+    #[test_case(SETTLED_LINK - Duration::from_millis(1), LAST_RETRY ; "a_link_lost_before_it_settled")]
+    #[test_case(SETTLED_LINK, FIRST_RETRY ; "a_link_that_settled")]
+    fn only_a_link_that_settled_starts_the_backoff_over(held: Duration, ceiling: Duration) {
+        let mut backoff = Backoff::default();
+        for _ in 0..TRIES {
+            backoff.next_wait();
+        }
+
+        backoff.after_link(held);
+
+        assert_eq!(backoff.ceiling, ceiling);
     }
 
     #[cfg(unix)]
