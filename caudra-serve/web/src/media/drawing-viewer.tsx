@@ -484,7 +484,7 @@ export default function DrawingViewer({
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
       <div className="media-toolbar">
-        <span className="min-w-0 flex-1 px-1 text-xs break-words" role="status">
+        <span className="min-w-32 flex-1 px-1 text-xs break-words" role="status">
           {editing ? (locked ? agentEditingText(save) : savedText(save)) : status}
         </span>
         {!editing && error !== null && (

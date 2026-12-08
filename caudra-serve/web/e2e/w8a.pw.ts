@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
-import { ERROR, INFO, LOG_BUTTON, MAPPED_CREATED_LINE, MAPPED_LISTENER_LINE, MAPPED_SOURCE, SAVE_BUTTON, WARNING, addScreenshot, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, openScreenshotChoices, shot, showScreencast } from "./grab-page"
+import { ERROR, INFO, LOG_BUTTON, MAPPED_CREATED_LINE, MAPPED_LISTENER_LINE, MAPPED_SOURCE, SAVE_BUTTON, WARNING, addScreenshot, canvasClick, dragArea, grabFixture, openBrowserMenu, openBrowserTab, openScreenshotChoices, shot, showBrowserTab, showScreencast } from "./grab-page"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_REPLY } from "./model"
 import { startSession } from "./actions"
 
@@ -73,6 +73,7 @@ test("browser grabs an element into the composer and shows the page console", as
     if (phone) await copy.locator("#save").tap()
     else await copy.locator("#save").click()
     await expect.poll(() => grabbed.at(-1)).toBe("#save")
+    await showBrowserTab(page)
     await expect(grab).toHaveAttribute("aria-pressed", "false")
     await expect(page.getByTestId("browser-dom-highlight")).toHaveCount(0)
     if (!phone) {
@@ -81,6 +82,7 @@ test("browser grabs an element into the composer and shows the page console", as
       await copy.locator("#save").click({ button: "right" })
       await page.getByRole("menuitem", { name: /^Add selection to / }).click()
       await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Added Selection: Save changes" })).toBeVisible()
+      await showBrowserTab(page)
       await copy.locator("#save").click({ button: "right" })
       await expect(page.getByRole("menuitem", { name: "Copy link address" })).toHaveCount(0)
       await page.getByRole("menuitem", { name: "Copy text" }).click()
@@ -122,9 +124,8 @@ test("browser grabs an element into the composer and shows the page console", as
     await page.emulateMedia({ colorScheme: "light" })
     await messages.getByRole("button", { name: "Cite error in the composer" }).click()
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Added Console error" })).toBeVisible()
-    if (phone) await page.keyboard.press("Escape")
-    else await toggle.click()
-    await expect(messages).toHaveCount(0)
+    await showBrowserTab(page)
+    await expect(messages, "the browser tab opens again with its console closed").toHaveCount(0)
 
     await grab.click()
     await expect(grab).toHaveAttribute("aria-pressed", "true")
@@ -142,6 +143,7 @@ test("browser grabs an element into the composer and shows the page console", as
     await expect.poll(() => grabbed.at(-1)).toBe("#save")
     const added = page.locator("[data-sonner-toast]").filter({ hasText: /Added .*save.* to / }).last()
     await expect(added).toBeVisible()
+    await showBrowserTab(page)
     await expect(grab).toHaveAttribute("aria-pressed", "false")
     await page.emulateMedia({ colorScheme: "dark" })
     await shot(page, `${info.project.name}-w8a-grabbed-dark`)
@@ -150,6 +152,7 @@ test("browser grabs an element into the composer and shows the page console", as
     await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Visible page" }).click()
     await addScreenshot(page)
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })).toBeVisible()
+    await showBrowserTab(page)
     await expect.poll(() => shots.map((taken) => taken.kind)).toEqual(["visible"])
     expect(shots[0].selectors).toContain("#save")
     await (await openScreenshotChoices(page)).getByRole("menuitem", { name: "Select area" }).click()
@@ -165,7 +168,6 @@ test("browser grabs an element into the composer and shows the page console", as
     await expect.poll(() => shots.map((taken) => taken.kind)).toEqual(["visible", "region"])
     expect(shots[1].match).toBe("#save")
     await shot(page, `${info.project.name}-w8a-screenshot`)
-    await area.getByRole("button", { name: "Open chat" }).click()
 
     const chips = page.getByTestId("context-chip")
     await expect(chips.filter({ hasText: "Console error" })).toHaveCount(1)
@@ -207,7 +209,7 @@ test("browser grabs an element into the composer and shows the page console", as
   }
 })
 
-test("Send to adds a screenshot to the session chosen for the browser tab", async ({ page }, info) => {
+test("Add to session adds a screenshot to the session chosen for the browser tab", async ({ page }, info) => {
   test.setTimeout(120_000)
   test.skip(info.project.name !== "desktop", "Choosing a session works the same on every viewport.")
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -230,7 +232,7 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     await openBrowserTab(page, app.url)
     const browserTab = await page.getByRole("tab", { name: /Grab fixture/, selected: true }).locator("..").getAttribute("data-tab-id")
     const sendTo = async () => {
-      await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Send to / }).click()
+      await (await openBrowserMenu(page)).getByRole("menuitem", { name: /^Add to session/ }).click()
     }
     await sendTo()
     await page.getByRole("menuitem", { name: /^New session in / }).click()
@@ -239,7 +241,7 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     await page.locator(`[data-tab-id="${browserTab}"] [role="tab"]`).click()
 
     await sendTo()
-    await expect(page.getByRole("menuitemradio", { name: /^Open chat/ })).toHaveAttribute("aria-checked", "true")
+    await expect(page.locator(`[role="menuitemradio"][data-session-id="${second}"]`)).toHaveAttribute("aria-checked", "true")
     await page.locator(`[role="menuitemradio"][data-session-id="${first}"]`).click()
     await sendTo()
     await expect(page.locator(`[role="menuitemradio"][data-session-id="${first}"]`)).toHaveAttribute("aria-checked", "true")
@@ -251,7 +253,6 @@ test("Send to adds a screenshot to the session chosen for the browser tab", asyn
     const added = page.locator("[data-sonner-toast]").filter({ hasText: "visible page with its elements" })
     await expect(added).toBeVisible()
     await shot(page, `${info.project.name}-w8a-send-to`)
-    await added.getByRole("button", { name: "Open chat" }).click()
     await expect.poll(() => sessionOf(page.url())).toBe(first)
     await expect(page.locator(`[data-testid="chat-tab"][data-session-id="${first}"]`)).toHaveAttribute("aria-selected", "true")
     await expect(page.getByTestId("attachment-chip").filter({ hasText: "Screenshot of" })).toHaveCount(1)

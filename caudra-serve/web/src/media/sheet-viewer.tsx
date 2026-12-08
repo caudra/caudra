@@ -548,7 +548,7 @@ export default function SheetViewer({
   return (
     <section className="@container flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="sheet-viewer">
       <div className="media-toolbar">
-        <span className="min-w-0 flex-1 truncate px-1 text-xs" role="status">
+        <span className="min-w-32 flex-1 truncate px-1 text-xs" role="status">
           {status}
         </span>
         {current !== null && "error" in current && (
