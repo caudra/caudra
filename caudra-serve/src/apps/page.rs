@@ -29,7 +29,7 @@ use caudra_apps::{Apps, Installed, InvokeError, MAX_RUNS_PAGE, TriggerKind, trig
 use caudra_config::load_global_permissions;
 use caudra_storage::apps::{
     AppActivity, AppBinding, AppError, OccurrenceCursor, OccurrenceKind, OccurrenceRecord,
-    OccurrenceStatus, Principal as RunPrincipal, RunRecord, RunStatus,
+    OccurrenceStatus, Principal as RunPrincipal, RunRecord, RunStatus, SessionUse, SessionUser,
 };
 use caudra_storage::id::AppRunId;
 use http::StatusCode;
@@ -54,8 +54,11 @@ const PAUSE_ALL_PATH: &str = "/api/apps/{name}/triggers/pause";
 const RESUME_ALL_PATH: &str = "/api/apps/{name}/triggers/resume";
 const ROLLBACK_PATH: &str = "/api/apps/{name}/rollback";
 const SOURCE_PATH: &str = "/api/apps/{name}/revisions/{revision}/source";
+const SESSIONS_PATH: &str = "/api/apps/{name}/sessions";
 /// How many runs or occurrences a page holds when the request names no `limit`.
 const DEFAULT_PAGE: usize = 50;
+/// How many of the sessions that used an app `GET /api/apps/{name}/sessions` names.
+const MAX_SESSION_USERS: usize = 20;
 /// The largest file whose text a source answer carries.
 const MAX_SOURCE_FILE_BYTES: usize = 512 * 1024;
 /// How much text one source answer carries at most. Files take from it in path order, and a file
@@ -84,7 +87,8 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             .route(PAUSE_ALL_PATH, post(pause_all))
             .route(RESUME_ALL_PATH, post(resume_all))
             .route(ROLLBACK_PATH, post(rollback))
-            .route(SOURCE_PATH, get(source)),
+            .route(SOURCE_PATH, get(source))
+            .route(SESSIONS_PATH, get(sessions)),
     )
 }
 
@@ -158,6 +162,24 @@ struct RunView {
     effects: Option<Value>,
     started_at: u64,
     finished_at: Option<u64>,
+}
+
+/// A session that used the app, as `GET /api/apps/{name}/sessions` lists it.
+#[derive(Serialize)]
+struct SessionUserView {
+    session_id: String,
+    last_used_ms: u64,
+    via: SessionUse,
+}
+
+impl From<SessionUser> for SessionUserView {
+    fn from(user: SessionUser) -> Self {
+        Self {
+            session_id: user.session,
+            last_used_ms: user.used_at,
+            via: user.via,
+        }
+    }
 }
 
 impl From<RunRecord> for RunView {
@@ -598,6 +620,19 @@ async fn runs(
     .await
 }
 
+/// `GET /api/apps/{name}/sessions`: the sessions that called the app's tools, checked it out or
+/// published it, the one that did so last first.
+async fn sessions(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+    with_page(&state, move |_, apps| {
+        answered(apps.session_users(&name, MAX_SESSION_USERS).map(|users| {
+            let users: Vec<SessionUserView> =
+                users.into_iter().map(SessionUserView::from).collect();
+            Json(users).into_response()
+        }))
+    })
+    .await
+}
+
 /// `GET /api/apps/{name}/runs/{run}`: one run with its outcome and effects.
 async fn run(
     State(state): State<Arc<AppState>>,
@@ -969,7 +1004,7 @@ mod tests {
     use caudra_config::global_config_dir;
     use caudra_storage::apps::{
         AppBinding, Budget, NewOccurrence, OccurrenceKind, OccurrenceStatus,
-        Principal as RunPrincipal, RunStart,
+        Principal as RunPrincipal, RunStart, SourceUse,
     };
     use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
     use futures_lite::future;
@@ -1031,6 +1066,8 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     const RULES_VERSION: &str = "version = 4\n\n";
     const LONG_AGO: u64 = 1;
     const HUB: &str = "hub";
+    const CALLER: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
+    const PUBLISHER: &str = "01j2jxsb4pex5vsjsg42ctg1c0";
     const LOGO_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0, 0xff];
     const UNREAD: &str = "a file that does not fit is never read";
 
@@ -1648,8 +1685,8 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         assert_eq!(reply.status(), StatusCode::FORBIDDEN);
     }
 
-    /// Begins a run of the app as a session would, started `started_at`.
-    fn begin_run(rig: &Rig, started_at: u64) -> String {
+    /// Begins a run of the app as the session `caller` would, started `started_at`.
+    fn begin_run(rig: &Rig, caller: Option<&str>, started_at: u64) -> String {
         let database = SessionDatabase::open_state(&rig.server.state_dir).unwrap();
         let installation = database.app_installation(APP).unwrap().unwrap().id;
         let run = database
@@ -1658,7 +1695,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
                 revision: STALE_REVISION,
                 tool: NOTES,
                 principal: RunPrincipal::Session,
-                principal_id: None,
+                principal_id: caller,
                 input_digest: None,
             })
             .unwrap();
@@ -1687,7 +1724,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     fn a_run_left_started_past_its_limit_is_unknown_until_dismissed() {
         let rig = Rig::start();
         rig.publish(&standup());
-        let run = begin_run(&rig, LONG_AGO);
+        let run = begin_run(&rig, None, LONG_AGO);
         let stalled = rig.listed();
 
         let dismissed = dismiss(&rig, &run);
@@ -1717,7 +1754,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     fn a_run_within_its_limit_is_running_and_not_dismissed() {
         let rig = Rig::start();
         rig.publish(&standup());
-        let run = begin_run(&rig, now_ms());
+        let run = begin_run(&rig, None, now_ms());
 
         let refused = dismiss(&rig, &run);
 
@@ -1728,6 +1765,38 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         let listed = rig.listed();
         assert_eq!(listed["running"]["run"], run.as_str(), "{listed}");
         assert!(listed["changes_at"].is_u64(), "{listed}");
+    }
+
+    #[test]
+    fn the_sessions_that_used_an_app_list_by_their_newest_use() {
+        let rig = Rig::start();
+        rig.publish(&standup());
+        begin_run(&rig, Some(CALLER), LONG_AGO);
+        begin_run(&rig, None, LONG_AGO);
+        rig.apps()
+            .record_session_use(APP, PUBLISHER, SourceUse::Publish)
+            .unwrap();
+
+        let users = rig.get(&format!("/api/apps/{APP}/sessions"));
+        let missing = rig.send(Method::GET, &format!("/api/apps/{MISSING}/sessions"), None);
+
+        let used: Vec<(&str, &str)> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| {
+                (
+                    user["session_id"].as_str().unwrap(),
+                    user["via"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(used, [(PUBLISHER, "publish"), (CALLER, "run")], "{users}");
+        assert_eq!(users[1]["last_used_ms"], LONG_AGO);
+        assert_eq!(
+            (missing.status, missing.body.as_str()),
+            (StatusCode::NOT_FOUND, NO_APP)
+        );
     }
 
     /// A hub is refused before a route reads its path, query or body, so a malformed request
@@ -1744,6 +1813,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     #[test_case(Method::POST, "/api/apps/standup/triggers/resume" ; "resume_all")]
     #[test_case(Method::POST, "/api/apps/standup/rollback" ; "rollback_without_a_body")]
     #[test_case(Method::GET, "/api/apps/standup/revisions/not-a-digest/source" ; "source_of_an_unknown_revision")]
+    #[test_case(Method::GET, "/api/apps/standup/sessions" ; "sessions")]
     fn a_hub_is_refused_before_the_request_is_read(method: Method, path: &str) {
         let router = super::browsers_only(page_stand_ins());
         let request = Request::builder()
@@ -1777,6 +1847,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
             super::RESUME_ALL_PATH,
             super::ROLLBACK_PATH,
             super::SOURCE_PATH,
+            super::SESSIONS_PATH,
         ]
         .into_iter()
         .fold(Router::new(), |router, path| router.route(path, any(read)))

@@ -21,10 +21,11 @@ use caudra_apps::{
 };
 use caudra_config::{Feature, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
-use caudra_storage::apps::{AppBinding, Principal, RunRecord};
+use caudra_storage::apps::{AppBinding, Principal, RunRecord, SourceUse};
 use caudra_storage::id::{AppRunId, SessionRef};
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
+use tracing::warn;
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
 use super::app_tabs::{self, page_url};
@@ -502,10 +503,7 @@ impl AppsModule {
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
                 let host = host(&child, connections);
-                let session = child
-                    .session_id
-                    .as_ref()
-                    .map(|session| session.id().to_string());
+                let session = session_of(&child);
                 let invocation = smol::unblock(move || {
                     let caller = Caller {
                         principal: Principal::Session,
@@ -534,8 +532,9 @@ impl AppsModule {
         let apps = self.service()?;
         let scratch = scratch::local_dir()
             .ok_or_else(|| ScriptError::new(ScriptErrorKind::Runtime, NO_SCRATCH))?;
-        let run: CallRun = Box::new(move |_| {
+        let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
+                let session = session_of(&child);
                 let value = smol::unblock(move || {
                     let root = checkouts_root(&scratch)?;
                     if name.contains(BUNDLED_SEPARATOR) {
@@ -550,6 +549,7 @@ impl AppsModule {
                         .store()
                         .checkout(&name, Some(&revision.digest), &dir)
                         .map_err(|error| error.to_string())?;
+                    record_use(&apps, &name, session.as_deref(), SourceUse::Checkout);
                     Ok::<_, String>(json!({ "dir": dir, "revision": digest }))
                 })
                 .await
@@ -726,11 +726,14 @@ impl AppsModule {
                 change_risk(widens),
                 context,
             );
-            let run: CallRun = Box::new(move |_| {
+            let run: CallRun = Box::new(move |child: ToolContext| {
                 Box::pin(async move {
+                    let session = session_of(&child);
+                    let used = name.clone();
                     let (published, bound) = smol::unblock(move || {
-                        apps.publish(&bundle, previous.as_deref(), &bound)
-                            .map(|published| (published, bound))
+                        let published = apps.publish(&bundle, previous.as_deref(), &bound)?;
+                        record_use(&apps, &used, session.as_deref(), SourceUse::Publish);
+                        Ok::<_, InvokeError>((published, bound))
                     })
                     .await
                     .map_err(failure)?;
@@ -1638,6 +1641,23 @@ fn shadow(name: &str, taken: &BTreeSet<String>) -> Option<Shadow> {
         Some(Shadow::Mcp)
     } else {
         None
+    }
+}
+
+fn session_of(ctx: &ToolContext) -> Option<String> {
+    ctx.session_id
+        .as_ref()
+        .map(|session| session.id().to_string())
+}
+
+/// Records the session that checked out or published the app, which only ranks sessions on the
+/// apps page, so a failure is logged and the call still succeeds.
+fn record_use(apps: &Apps, name: &str, session: Option<&str>, kind: SourceUse) {
+    let Some(session) = session else {
+        return;
+    };
+    if let Err(error) = apps.record_session_use(name, session, kind) {
+        warn!(app = name, session, kind = kind.as_str(), %error, "could not record the session that used the app");
     }
 }
 
@@ -2690,6 +2710,7 @@ mod tests {
         use caudra_apps::{AppLimits, ConnectionAnswer, ConnectionCall, ConnectionReply};
         use caudra_config::{Effect, PermissionRule, PermissionsConfig};
         use caudra_integrations::cutoff::Cutoff;
+        use caudra_storage::apps::SessionUse;
         use caudra_storage::id::SessionId;
         use caudra_storage::sessions::SessionDatabase;
         use flume::Receiver;
@@ -2723,6 +2744,8 @@ mod tests {
         const BUNDLED_APP: &str = "pstack/benny";
         const BUNDLED_NAME: &str = "benny";
         const OPENED_PAGES: usize = 2;
+        const USED_BY_SESSION: &str =
+            "the session's newest publish or checkout must name it as using the app";
         const STATE_DIRECTORY: &str = "state";
         const DRAFT_DIRECTORY: &str = "draft";
         const FRESH_SCRATCH: &str = "fresh-scratch";
@@ -2997,6 +3020,42 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     ))
                     .await;
                 assert_eq!(opened.result["opened"], OPENED_PAGES, "{opened:?}");
+            });
+        }
+
+        #[test]
+        fn the_session_that_last_published_or_checked_out_an_app_uses_it() {
+            smol::block_on(async {
+                let mut fixture = Fixture::yolo();
+                let session = SessionId::generate();
+                fixture.ctx.session_id = Some(SessionRef::from_id(session));
+                let users = |fixture: &Fixture| -> Vec<(String, SessionUse)> {
+                    fixture
+                        .apps
+                        .session_users(APP, MAX_RUNS_PAGE)
+                        .unwrap()
+                        .into_iter()
+                        .map(|user| (user.session, user.via))
+                        .collect()
+                };
+
+                let published = fixture.run(&fixture.publish()).await;
+                assert_eq!(published.result[NAME_PARAM], APP, "{published:?}");
+                assert_eq!(
+                    users(&fixture),
+                    [(session.to_string(), SessionUse::Publish)],
+                    "{USED_BY_SESSION}"
+                );
+
+                let checked_out = fixture
+                    .run(&format!("return await apps.checkout({APP:?});"))
+                    .await;
+                assert!(checked_out.result[DIR_PARAM].is_string(), "{checked_out:?}");
+                assert_eq!(
+                    users(&fixture),
+                    [(session.to_string(), SessionUse::Checkout)],
+                    "{USED_BY_SESSION}"
+                );
             });
         }
 

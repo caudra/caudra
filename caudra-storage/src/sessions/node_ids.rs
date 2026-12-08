@@ -218,11 +218,16 @@ mod tests {
     /// Takes the database at `state` back to the schema before this one and
     /// opens it again, which renames what it stored.
     fn upgrade(state: &StateDir) {
-        SessionDatabase::open_state(state)
-            .unwrap()
+        let database = SessionDatabase::open_state(state).unwrap();
+        database
+            .connection
+            .execute_batch(app_session_uses_downgrade!())
+            .unwrap();
+        database
             .connection
             .pragma_update(None, "user_version", PREVIOUS_VERSION)
             .unwrap();
+        drop(database);
         SessionDatabase::open_state(state).unwrap();
     }
 
