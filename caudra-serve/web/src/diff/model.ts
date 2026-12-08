@@ -1,4 +1,4 @@
-import { Chunk } from "@codemirror/merge"
+import { Chunk, diff } from "@codemirror/merge"
 import { Text } from "@codemirror/state"
 
 import type { FileDiff } from "@/workbench/schema"
@@ -8,6 +8,10 @@ const CONTEXT_LINES = 3
 /** The shortest run of unchanged lines outside every hunk that folds behind an expander. */
 const MIN_UNCHANGED_FOLD = 4
 const SCAN_LIMIT = 500
+/** `lineStat` stands each distinct line for one UTF-16 code unit, skipping the surrogates, which the diff keeps paired. */
+const SURROGATES_START = 0xd800
+const SURROGATES = 0x800
+const LINE_SYMBOLS = 0x10000 - SURROGATES
 const LINE_BREAK = /\r?\n/
 const FINAL_BREAK = /\r?\n$/
 /** Changed spans read as one change when nothing but whitespace and at most this many other
@@ -268,6 +272,31 @@ export function unifiedLayout(model: DiffModel, expanded: ReadonlySet<string>): 
   layout.oldLines = oldLines
   layout.headers = model.hunks.map(hunk => ({ before: hunk.new.start, hunk: hunk.index }))
   return layout
+}
+
+/** Lines added and removed from `old` to `next`, from a diff of whole lines, which costs far less than
+ * `fallbackStructure` on a large file. */
+export function lineStat(old: string, next: string): DiffStructure["stat"] {
+  const symbols = new Map<string, string>()
+  const encode = (text: string) =>
+    (text === "" ? [] : withoutFinalBreak(text).split(LINE_BREAK)).map(line => {
+      let symbol = symbols.get(line)
+      if (symbol === undefined) {
+        const index = symbols.size
+        symbol = String.fromCharCode(index < SURROGATES_START ? index : index + SURROGATES)
+        symbols.set(line, symbol)
+      }
+      return symbol
+    }).join("")
+  const a = encode(old)
+  const b = encode(next)
+  if (symbols.size > LINE_SYMBOLS) return fallbackStructure(old, next).stat
+  const stat = { added: 0, removed: 0 }
+  for (const change of diff(a, b, { scanLimit: SCAN_LIMIT })) {
+    stat.removed += change.toA - change.fromA
+    stat.added += change.toB - change.fromB
+  }
+  return stat
 }
 
 /** A line diff built here, for two texts no server compared. */

@@ -23,8 +23,10 @@ export function textAttachment(name: string, text: string): Attachment {
   return { kind: "text", id: randomId(), name, text, size: byteLength(text) }
 }
 
+export const OPEN_A_SESSION = "Open a session to add this to chat."
+
 export function AddToChat({ name, text, onAdded }: { name: string; text: string; onAdded?: () => void }) {
   const add = useAddToChat()
   const { sessionId } = usePanel()
-  return <Button variant="outline" disabled={!sessionId} title={sessionId ? undefined : "Open a session to add this to chat."} onClick={() => { if (add(textAttachment(name, text))) onAdded?.() }}>Add to chat</Button>
+  return <Button variant="outline" disabled={!sessionId} title={sessionId ? undefined : OPEN_A_SESSION} onClick={() => { if (add(textAttachment(name, text))) onAdded?.() }}>Add to chat</Button>
 }

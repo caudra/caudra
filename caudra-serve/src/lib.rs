@@ -84,6 +84,8 @@ use std::pin::{Pin, pin};
 use std::process;
 #[cfg(unix)]
 use std::ptr;
+#[cfg(test)]
+use std::sync::Weak;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -561,6 +563,8 @@ pub struct Server {
     links: Option<Arc<LinkHub>>,
     #[cfg(test)]
     triggers: Option<Arc<Triggers>>,
+    #[cfg(test)]
+    state: Weak<AppState>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -908,7 +912,7 @@ impl Server {
         });
         #[cfg(test)]
         let triggers_held = triggers.clone();
-        let router = routes::router(AppState {
+        let state = Arc::new(AppState {
             host: Arc::clone(&acp),
             mail,
             auth: Arc::clone(&auth),
@@ -934,6 +938,9 @@ impl Server {
             apps,
             triggers,
         });
+        #[cfg(test)]
+        let state_held = Arc::downgrade(&state);
+        let router = routes::router(state);
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
@@ -982,7 +989,15 @@ impl Server {
             links: links_held,
             #[cfg(test)]
             triggers: triggers_held,
+            #[cfg(test)]
+            state: state_held,
         })
+    }
+
+    /// What the routes serve from, while the server runs.
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> Arc<AppState> {
+        self.state.upgrade().expect("the server stopped")
     }
 
     /// The apps' scheduler, unless apps are off.
