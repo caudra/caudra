@@ -311,6 +311,7 @@ mod tests {
     };
     use caudra_agent::tools::native::skill::SkillScope;
     use caudra_agent::{AgentMode, tools::ToolAudience};
+    use test_case::test_case;
 
     use super::{
         ContextSnapshot, NO_SKILLS, NOT_MEASURED, ON_DEMAND, SkillDirCandidate, SkillDirState,
@@ -319,6 +320,8 @@ mod tests {
     use crate::theme;
 
     const LOADED_SKILL: &str = "deploy";
+    const HUB_SKILL: &str = "hub:deploy";
+    const HUB_DIR: &str = "/home/u/.local/state/caudra/hub-managed/skills";
     const UNLOADED_SKILL: &str = "review";
     const CAUDRA_DIR: &str = "/home/u/.config/caudra/skills";
     const CLAUDE_DIR: &str = "/home/u/.claude/skills";
@@ -350,6 +353,11 @@ mod tests {
                 path: PathBuf::from(PROJECT_DIR),
                 scope: SkillScope::Project,
                 state: SkillDirState::Missing,
+            },
+            SkillDirCandidate {
+                path: PathBuf::from(HUB_DIR),
+                scope: SkillScope::Hub,
+                state: SkillDirState::Selected,
             },
         ]
     }
@@ -413,20 +421,22 @@ mod tests {
             format!("{CAUDRA_DIR}  selected \u{b7} user"),
             format!("{CLAUDE_DIR}  superseded \u{b7} user"),
             format!("{PROJECT_DIR}  missing \u{b7} project"),
+            format!("{HUB_DIR}  selected \u{b7} hub"),
         ] {
             assert!(out.contains(&expected), "missing {expected}:\n{out}");
         }
     }
 
-    #[test]
-    fn a_skill_carries_its_scope_and_location() {
-        let out = rendered(&[entry(LOADED_SKILL, SkillScope::Project)], None);
-        assert!(out.contains("deploy  on demand \u{b7} project"), "{out}");
+    #[test_case(LOADED_SKILL, SkillScope::Project, "deploy  on demand \u{b7} project" ; "project")]
+    #[test_case(HUB_SKILL, SkillScope::Hub, "hub:deploy  on demand \u{b7} hub" ; "hub")]
+    fn a_skill_carries_its_scope_and_location(name: &str, scope: SkillScope, row: &str) {
+        let out = rendered(&[entry(name, scope)], None);
+        assert!(out.contains(row), "{out}");
         assert!(
-            out.contains(&format!("{CAUDRA_DIR}/{LOADED_SKILL}/SKILL.md")),
+            out.contains(&format!("{CAUDRA_DIR}/{name}/SKILL.md")),
             "{out}"
         );
-        assert!(out.contains("deploy description"), "{out}");
+        assert!(out.contains(&format!("{name} description")), "{out}");
     }
 
     /// Without a request there are no token numbers, but the catalog is on

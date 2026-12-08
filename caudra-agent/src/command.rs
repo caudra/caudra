@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use caudra_config::SkillPacks;
+use caudra_storage::hub_managed::{self, HUB_SCOPE, default_hub_managed_dir};
 use serde::Deserialize;
 use tracing::{debug, warn};
 
@@ -60,6 +61,8 @@ pub enum CommandScope {
     User,
     /// Shipped with Caudra under its own `/<scope>:` prefix, such as `/pstack:`.
     Builtin(&'static str),
+    /// Assigned by the hub this node links to, under `/hub:`.
+    Hub,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +100,7 @@ impl CustomCommand {
             CommandScope::Project => "project",
             CommandScope::User => "user",
             CommandScope::Builtin(scope) => scope,
+            CommandScope::Hub => HUB_SCOPE,
         };
         format!("/{prefix}:{}", self.name)
     }
@@ -114,17 +118,33 @@ impl CustomCommand {
     }
 }
 
-/// Builtin commands follow the discovered ones: their own prefix keeps them
-/// apart, so a user command of the same name never shadows one. `packs` is
-/// `builtin_skills.packs()` from the caller's config.
+/// Hub and builtin commands follow the discovered ones: their own prefix keeps
+/// them apart, so a user command of the same name never shadows one. `packs`
+/// is `builtin_skills.packs()` from the caller's config.
 pub fn discover_commands(cwd: &Path, packs: &SkillPacks) -> Vec<CustomCommand> {
     let mut commands = discover_commands_inner(
         cwd,
         caudra_storage::paths::home().as_deref(),
         caudra_storage::paths::config_dir().ok().as_deref(),
     );
+    if let Some(hub) = default_hub_managed_dir() {
+        commands.extend(hub_commands(&hub));
+    }
     commands.extend(crate::skill_pack::all_commands(packs));
     commands
+}
+
+/// The `/hub:` commands in the hub-managed root `hub`, sorted by name.
+pub fn hub_commands(hub: &Path) -> Vec<CustomCommand> {
+    let mut commands = HashMap::new();
+    scan_command_dir(
+        &hub.join(hub_managed::COMMANDS_DIR),
+        CommandScope::Hub,
+        &mut commands,
+    );
+    let mut result: Vec<_> = commands.into_values().collect();
+    result.sort_by(|a, b| a.name.cmp(&b.name));
+    result
 }
 
 /// One tier group: the first directory that exists is the only one read.
@@ -282,6 +302,7 @@ mod tests {
 
     #[test_case(CommandScope::Project, "/project:review" ; "project_scope")]
     #[test_case(CommandScope::User, "/user:review" ; "user_scope")]
+    #[test_case(CommandScope::Hub, "/hub:review" ; "hub_scope")]
     fn display_name_prefix(scope: CommandScope, expected: &str) {
         let cmd = CustomCommand {
             name: "review".into(),
@@ -293,6 +314,42 @@ mod tests {
             source: CommandSource::Local(PathBuf::from("/fake/review.md")),
         };
         assert_eq!(cmd.display_name(), expected);
+    }
+
+    const HUB_COMMAND: &str = "/hub:review";
+    const USER_COMMAND: &str = "/user:review";
+    const HUB_COMMAND_TEXT: &str =
+        "---\ndescription: Hub review\n---\nReview $ARGUMENTS as the hub says";
+    const HUB_RENDERED: &str = "Review src/lib.rs as the hub says";
+    const RENDER_ARGS: &str = "src/lib.rs";
+
+    #[test]
+    fn a_hub_command_sits_beside_the_users_own_of_the_same_name() {
+        let cwd = TempDir::new().unwrap();
+        let config = TempDir::new().unwrap();
+        let hub = TempDir::new().unwrap();
+        for (dir, text) in [
+            (config.path().join(COMMANDS_SUBDIR), "Review"),
+            (hub.path().join(hub_managed::COMMANDS_DIR), HUB_COMMAND_TEXT),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("review.md"), text).unwrap();
+        }
+
+        let mut commands = discover_commands_inner(cwd.path(), None, Some(config.path()));
+        commands.extend(hub_commands(hub.path()));
+
+        let names: Vec<_> = commands.iter().map(CustomCommand::display_name).collect();
+        assert_eq!(names, [USER_COMMAND, HUB_COMMAND]);
+        let hub_command = &commands[1];
+        assert_eq!(hub_command.scope, CommandScope::Hub);
+        assert_eq!(hub_command.render(RENDER_ARGS), HUB_RENDERED);
+    }
+
+    #[test]
+    fn a_missing_hub_directory_has_no_commands() {
+        let hub = TempDir::new().unwrap();
+        assert!(hub_commands(hub.path()).is_empty());
     }
 
     #[test]

@@ -167,6 +167,7 @@ fn skill_commands(pack: &Pack) -> Vec<CustomCommand> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::hub_managed::HUB_SCOPE;
     use test_case::test_case;
 
     use super::*;
@@ -209,6 +210,12 @@ mod tests {
                 .all(|address| address != USER_ONLY && !address.starts_with(PRINCIPLE)),
             "{UNSUGGESTED_MSG}"
         );
+    }
+
+    /// `/hub:` belongs to the commands a hub assigns, so no pack may name it.
+    #[test]
+    fn no_pack_takes_the_hub_scope() {
+        assert!(!is_pack(HUB_SCOPE));
     }
 
     #[test]
