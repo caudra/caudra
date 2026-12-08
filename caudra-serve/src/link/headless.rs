@@ -42,6 +42,8 @@ use super::channels::{HostedSessions, Relayed, Served};
 use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+#[cfg(unix)]
+use super::lending_relay::LendingRelay;
 use super::lent_env::install_node_side;
 use super::limits::{LimitDefaults, NodeLimits};
 use super::mail::NodeMail;
@@ -716,22 +718,28 @@ impl LinkedProcess {
             .as_ref()
             .filter(|_| headless)
             .map(|mail| {
+                let lending = Arc::new(LendingRelay::new(Arc::clone(store.hub_leases())));
                 store.load_identity().map(|identity| {
-                    Arc::new(TuiLinks::new(
+                    let tuis = TuiLinks::new(
                         identity,
                         hello.clone(),
                         policy.clone(),
                         Arc::clone(mail),
+                        Arc::clone(&lending),
                         stop.clone(),
-                    ))
+                    );
+                    (Arc::new(tuis), lending)
                 })
             })
             .transpose()?;
         #[cfg(unix)]
-        let relayed = tui_links.as_ref().map(|tuis| Relayed {
+        let relayed = tui_links.as_ref().map(|(tuis, lending)| Relayed {
             tuis: Arc::clone(tuis) as _,
             tenures: Arc::default(),
+            lending: Arc::clone(lending),
         });
+        #[cfg(unix)]
+        let tui_links = tui_links.map(|(tuis, _)| tuis);
         #[cfg(not(unix))]
         let relayed: Option<Relayed> = None;
         let node_state = Arc::new(NodeState {

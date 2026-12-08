@@ -41,7 +41,8 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use super::acp_scope;
 use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
-use super::hub_leases::{HubLeases, TERMS_CHECKED_EVERY};
+use super::hub_leases::{HubLeases, LinkedHub, TERMS_CHECKED_EVERY};
+use super::lending_relay::LendingRelay;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves, Runner, Tenures};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
@@ -145,6 +146,22 @@ pub(crate) trait TuiSessions: Send + Sync {
 pub(crate) struct Relayed {
     pub tuis: Arc<dyn TuiSessions>,
     pub tenures: Arc<Tenures>,
+    /// What passes the hub's lending on to the TUIs and their requests back.
+    pub lending: Arc<LendingRelay>,
+}
+
+/// What a hub lends this process over a link.
+#[derive(Clone, Copy)]
+enum Lending<'a> {
+    /// The hub at the other end lends to this process, and to the TUIs
+    /// `relay` passes it on to.
+    Direct {
+        leases: &'a HubLeases,
+        relay: Option<&'a LendingRelay>,
+    },
+    /// The node of this state at the other end relays what the hub that
+    /// manages the machine lends.
+    ThroughNode(&'a HubLeases),
 }
 
 /// The sessions an ACP host runs, each named as the node's store names it
@@ -227,7 +244,8 @@ pub(crate) struct NativeHost {
 
 /// Serves the hub at the other end of `link`, whose key is `hub`, until the
 /// link ends: every channel the hub opens, and the node's sessions as they
-/// change.
+/// change. `through_node` holds what a TUI leases when the other end is the
+/// node of its state.
 pub(crate) async fn serve_link(
     link: Link,
     hub: &PublicIdentity,
@@ -235,9 +253,18 @@ pub(crate) async fn serve_link(
     policy: Option<(LiveNodePolicy, Counter)>,
     activity: Option<(LinkActivity, Hub)>,
     pins: Option<Arc<LinkStore>>,
+    through_node: Option<Arc<HubLeases>>,
 ) -> CloseCode {
     let served = Arc::new(served);
     let hub = hub.node_id().to_string();
+    let lending = match (&pins, &through_node) {
+        (Some(store), _) => Some(Lending::Direct {
+            leases: store.hub_leases(),
+            relay: served.relayed.as_ref().map(|relayed| &*relayed.lending),
+        }),
+        (None, Some(leases)) => Some(Lending::ThroughNode(leases)),
+        (None, None) => None,
+    };
     let mut channels = JoinSet::new();
     let accepting = async {
         loop {
@@ -299,7 +326,7 @@ pub(crate) async fn serve_link(
                     &link,
                     pins.as_deref().map(|store| store as &dyn HubPins),
                     pins.as_deref().map(LinkStore::direct_offers),
-                    pins.as_deref().map(|store| &**store.hub_leases()),
+                    lending,
                     &hub,
                     &served.moves,
                     Some(&*served.node),
@@ -1123,13 +1150,13 @@ fn inventory(
 
 /// Notes each control message the hub sends until the link ends, the
 /// addresses it lists in `pins`, what its direct endpoint offers in
-/// `offers`, the credentials it lends in `leases` and the devices signed in to
+/// `offers`, what it lends as `lending` takes it and the devices signed in to
 /// it in `node`, and answers each Move it asks with `moves`.
 async fn hear(
     link: &Link,
     pins: Option<&dyn HubPins>,
     offers: Option<&DirectOffers>,
-    leases: Option<&HubLeases>,
+    lending: Option<Lending<'_>>,
     hub: &str,
     moves: &Moves,
     node: Option<&dyn Node>,
@@ -1145,7 +1172,13 @@ async fn hear(
     {
         return error;
     }
+    let (leases, relay) = match lending {
+        Some(Lending::Direct { leases, relay }) => (Some(leases), relay),
+        Some(Lending::ThroughNode(_)) | None => (None, None),
+    };
+    let _relayed = relay.map(|relay| relay.linked(hub));
     let linked = leases.map(|leases| leases.linked(hub, link.control()));
+    let mut through_node: Option<(String, LinkedHub<'_>)> = None;
     let mut terms = time::interval(TERMS_CHECKED_EVERY);
     terms.reset();
     let mut control = link.control();
@@ -1154,13 +1187,16 @@ async fn hear(
         let heard = tokio::select! {
             heard = control.recv() => heard,
             Some(_) = asked_moves.join_next() => continue,
-            _ = terms.tick(), if linked.is_some() => {
-                if let Some(linked) = &linked {
+            _ = terms.tick(), if linked.is_some() || through_node.is_some() => {
+                if let Some(linked) = linked.as_ref().or(through_node.as_ref().map(|(_, linked)| linked)) {
                     linked.renew();
                 }
                 continue;
             }
         };
+        if let (Some(relay), Ok(message)) = (relay, &heard) {
+            relay.heard(hub, message);
+        }
         match heard {
             Ok(Message::Addresses { addresses }) => {
                 if let Some(pins) = pins
@@ -1240,9 +1276,23 @@ async fn hear(
                 mcp,
                 variables,
             }) => {
-                if let Some(leases) = leases {
+                let lender = match lending {
+                    Some(Lending::Direct { leases, .. }) => Some((leases, hub.to_owned())),
+                    Some(Lending::ThroughNode(leases)) => leases.managing_hub().map(|managing| {
+                        if through_node
+                            .as_ref()
+                            .is_none_or(|(relayed, _)| *relayed != managing)
+                        {
+                            let linked = leases.linked_through_node(&managing, link.control());
+                            through_node = Some((managing.clone(), linked));
+                        }
+                        (leases, managing)
+                    }),
+                    None => None,
+                };
+                if let Some((leases, lender)) = lender {
                     leases.told(
-                        hub,
+                        &lender,
                         tenure,
                         credentials,
                         providers,
@@ -1253,8 +1303,20 @@ async fn hear(
                 }
             }
             Ok(Message::Lease { request, outcome }) => {
-                if let Some(linked) = &linked {
-                    linked.answered(&request.to_string(), outcome);
+                match relay.and_then(|relay| relay.asker(&request)) {
+                    Some(tui) => {
+                        if let Err(error) = tui.send(Message::Lease { request, outcome }) {
+                            tracing::debug!(%error, "could not pass a hub's lease on to a TUI");
+                        }
+                    }
+                    None => {
+                        if let Some(linked) = linked
+                            .as_ref()
+                            .or(through_node.as_ref().map(|(_, linked)| linked))
+                        {
+                            linked.answered(&request.to_string(), outcome);
+                        }
+                    }
                 }
             }
             Ok(Message::LeaseRevoked {
@@ -1262,8 +1324,15 @@ async fn hear(
                 provider,
                 credential,
             }) => {
-                if let Some(leases) = leases {
-                    leases.revoked(hub, &provider, &credential);
+                let lender = match lending {
+                    Some(Lending::Direct { leases, .. }) => Some((leases, hub)),
+                    Some(Lending::ThroughNode(leases)) => through_node
+                        .as_ref()
+                        .map(|(managing, _)| (leases, managing.as_str())),
+                    None => None,
+                };
+                if let Some((leases, lender)) = lender {
+                    leases.revoked(lender, &provider, &credential);
                 }
             }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),

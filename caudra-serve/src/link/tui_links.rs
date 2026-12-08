@@ -4,7 +4,8 @@
 //! each holds and what each does, which it shows its paired hubs as its own.
 //! Over each link it relays the channels a paired hub opens to a session
 //! that TUI holds, and the TUI's mail channels to the hub that holds this
-//! machine's mail, and takes no other channel a TUI opens.
+//! machine's mail, and takes no other channel a TUI opens. It passes on what
+//! the hub that manages the machine lends, and the TUI's lease requests.
 //!
 //! Two TUIs may announce one session. The first to announce it holds it
 //! until it stops announcing it or its link ends. Then the next to have
@@ -41,6 +42,7 @@ use super::LINK_PATH;
 use super::api::local::{TRANSPORT, switch, switched};
 use super::channels::{Told, TuiRoute, TuiSession, TuiSessions};
 use super::directory::announced_name;
+use super::lending_relay::LendingRelay;
 use super::mail::NodeMail;
 use super::moves::Runner;
 use super::policy::LiveNodePolicy;
@@ -56,6 +58,8 @@ pub(crate) struct TuiLinks {
     policy: LiveNodePolicy,
     /// Where each TUI's mail channel goes on to.
     mail: Arc<NodeMail>,
+    /// What passes the hub's lending on to each TUI and its requests back.
+    lending: Arc<LendingRelay>,
     stop: CancellationToken,
     generations: AtomicU64,
     tuis: Mutex<Tuis>,
@@ -139,13 +143,15 @@ pub(crate) struct LinkedTuiView {
 
 impl TuiLinks {
     /// Takes links of `identity`, the state's own key, saying `hello`,
-    /// lends the folders of each TUI to `policy`, and relays each TUI's mail
-    /// channel as `mail` routes it, until `stop`.
+    /// lends the folders of each TUI to `policy`, relays each TUI's mail
+    /// channel as `mail` routes it, and passes on what a hub lends through
+    /// `lending`, until `stop`.
     pub(crate) fn new(
         identity: NodeIdentity,
         hello: Hello,
         policy: LiveNodePolicy,
         mail: Arc<NodeMail>,
+        lending: Arc<LendingRelay>,
         stop: CancellationToken,
     ) -> Self {
         Self {
@@ -153,6 +159,7 @@ impl TuiLinks {
             hello,
             policy,
             mail,
+            lending,
             stop,
             generations: AtomicU64::default(),
             tuis: Mutex::default(),
@@ -242,11 +249,13 @@ impl TuiLinks {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
                 self.attach(&negotiated.peer, generation, &link);
+                self.lending.attach(generation, link.control());
                 future::or(
                     self.listen(&instance, generation, &link),
                     self.relay_mail(&link),
                 )
                 .await;
+                self.lending.detach(generation);
                 Some(instance)
             }
             Err(error) => {
@@ -362,6 +371,14 @@ impl TuiLinks {
                 }
                 Ok(Message::Changed { .. }) => {
                     self.lists.send_replace(());
+                    Ok(())
+                }
+                Ok(
+                    message @ (Message::LeaseRequest { .. }
+                    | Message::QuotaReading { .. }
+                    | Message::HubProvidersRefused { .. }),
+                ) => {
+                    self.lending.told_by(generation, message);
                     Ok(())
                 }
                 Ok(message) => {

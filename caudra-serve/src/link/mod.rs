@@ -20,6 +20,7 @@ mod hub_leases;
 mod hub_mcp;
 mod hub_providers;
 mod lease_work;
+mod lending_relay;
 mod lent_env;
 mod limits;
 mod linked;

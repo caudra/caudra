@@ -226,9 +226,9 @@ impl NativeLink {
             },
             relayed,
         };
-        tokio::spawn(
-            async move { serve_link(node_link, &hub_key, served, None, None, None).await },
-        );
+        tokio::spawn(async move {
+            serve_link(node_link, &hub_key, served, None, None, None, None).await
+        });
         Self {
             hub: hub_link,
             node_key,

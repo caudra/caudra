@@ -917,6 +917,7 @@ impl Dialer {
             let policy = self.policy.clone();
             let activity = (self.activity.clone(), hub.clone());
             let pins = matches!(hub, Hub::Paired { .. }).then(|| Arc::clone(&self.store));
+            let through_node = hub.is_node().then(|| Arc::clone(self.store.hub_leases()));
             async move {
                 serve_link(
                     link,
@@ -925,6 +926,7 @@ impl Dialer {
                     Some((policy, admitted)),
                     Some(activity),
                     pins,
+                    through_node,
                 )
                 .await
             }

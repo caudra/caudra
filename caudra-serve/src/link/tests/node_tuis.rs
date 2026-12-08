@@ -23,11 +23,14 @@ use caudra_link::{
     Acceptor, Acting, ChannelKind, CloseCode, Link, LinkError, LinkOptions, NodeIdentity,
     OpenHeader, Session,
 };
+use caudra_providers::credentials::hub::{HubLeases as _, Lease};
 use caudra_storage::StateDir;
+use caudra_storage::auth::OAuthTokens;
 use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::{OpenSession, SessionName};
 use futures_lite::future::block_on;
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
+use http::StatusCode;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -36,6 +39,9 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::headless::{StopOnDrop, parts, run, state_dir};
+use super::hub_credentials::{
+    ACCESS, SUBSCRIPTION_PROVIDER, etag, put, read, vault, work, work_name,
+};
 use super::mail::{
     Machine, REQUEST as MAIL_REQUEST, TEXT, follow, listed, messaging, register, routing_mail,
 };
@@ -51,6 +57,8 @@ use crate::link::channels::{
 use crate::link::controls::LinkPhase;
 use crate::link::dial::{Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeError, NodeParts, pair_hub};
+use crate::link::hub_leases::HubLeases;
+use crate::link::lending_relay::LendingRelay;
 use crate::link::moves::{Moves, Runner};
 use crate::link::tui_links::StateKeyOnly;
 use crate::link::{WORKING, hello};
@@ -70,6 +78,10 @@ const NEVER_ONE_INSTANCE: &str = "the hub never listed the machine as the node a
 const NEVER_TUI_INSTANCE: &str = "the TUI never linked to the hub itself";
 const NEVER_LEFT_TO_THE_NODE: &str = "the TUI kept its own link to the hub beside the node's";
 const NEVER_DELIVERED: &str = "the mail never reached its recipient";
+const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
+const NEVER_LEASED: &str = "the TUI never held the hub's lease through the node";
+const NEVER_WITHDRAWN: &str = "the TUI kept what the hub lent through the node";
+const MANAGED_FIELD: &str = "managed";
 const NEVER_ANSWERED: &str = "the relayed channel never answered";
 const NEVER_ENDED: &str = "the node kept a channel to a session its TUI no longer holds";
 const REQUEST: &str = "request";
@@ -200,6 +212,16 @@ async fn status_of(control: &mut Control, session: SessionId) -> String {
     .expect(NEVER_ANNOUNCED)
 }
 
+/// `tuis` as a node of `state` relays them.
+fn node_relaying(tuis: Arc<dyn TuiSessions>, state: &TempDir) -> Relayed {
+    let store = LinkStore::open(state.path()).unwrap();
+    Relayed {
+        tuis,
+        tenures: Arc::default(),
+        lending: Arc::new(LendingRelay::new(Arc::clone(store.hub_leases()))),
+    }
+}
+
 fn entry(sessions: &[InventorySession], session: SessionId) -> Option<&InventorySession> {
     sessions
         .iter()
@@ -213,12 +235,10 @@ async fn a_node_shows_its_tuis_sessions_as_its_own_with_a_new_tenure_as_each_cha
     let showing = Arc::new(Showing::default());
     showing.add(own);
     let behind = Behind::new(vec![run_by(relayed, &first, Some(working()))]);
+    let state = private_dir();
     let link = NativeLink::relaying(
         Arc::clone(&showing) as _,
-        Relayed {
-            tuis: Arc::clone(&behind) as _,
-            tenures: Arc::default(),
-        },
+        node_relaying(Arc::clone(&behind) as _, &state),
     )
     .await;
     let mut control = link.hub.control();
@@ -267,10 +287,7 @@ fn a_node_shows_its_tuis_sessions_to_paired_hubs_alone(hub: Hub, shown: bool) {
         CancellationToken::new(),
         Arc::new(NoSessions),
         None,
-        Some(Relayed {
-            tuis: Behind::new(Vec::new()),
-            tenures: Arc::default(),
-        }),
+        Some(node_relaying(Behind::new(Vec::new()), &state)),
     );
 
     assert_eq!(dialer.served_to(&hub).relayed.is_some(), shown);
@@ -309,25 +326,29 @@ fn holding(root: &Path, session: SessionId) -> Arc<Agent> {
 
 /// A TUI of `storage` serving `root` with `host`.
 fn tui(storage: &StateDir, root: &Path, host: Arc<Agent>) -> LinkedProcess {
-    messaging_tui(storage, root, host, None)
+    messaging_tui(storage, root, host, None).0
 }
 
-/// [`tui`] whose sessions message through `peer_host`.
+/// [`tui`] whose sessions message through `peer_host`, and what it leases
+/// from hubs.
 fn messaging_tui(
     storage: &StateDir,
     root: &Path,
     host: Arc<Agent>,
     peer_host: Option<PeerHost>,
-) -> LinkedProcess {
-    LinkedProcess::tui(
-        LinkStore::open(storage.persistent_path()).unwrap(),
+) -> (LinkedProcess, Arc<HubLeases>) {
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    let leases = Arc::clone(store.hub_leases());
+    let tui = LinkedProcess::tui(
+        store,
         NodeParts {
             acp: host,
             peer_host,
             ..parts(storage, root, LinkService::ALL.into(), false)
         },
     )
-    .unwrap()
+    .unwrap();
+    (tui, leases)
 }
 
 /// The instances the hub of `rig` lists for node `id`.
@@ -489,9 +510,9 @@ async fn echoing_tui(node_key: NodeId, session: SessionId) -> (Link, Arc<Echo>, 
         },
         relayed: None,
     };
-    tokio::spawn(
-        async move { serve_link(tui_link, &node_identity, served, None, None, None).await },
-    );
+    tokio::spawn(async move {
+        serve_link(tui_link, &node_identity, served, None, None, None, None).await
+    });
     (node_link, host, state)
 }
 
@@ -512,12 +533,10 @@ fn native_header(address: Option<String>) -> OpenHeader {
 async fn a_node_relays_a_native_channel_to_its_tui_until_the_tui_no_longer_shows_the_session() {
     let session = SessionId::generate();
     let behind = Behind::new(Vec::new());
+    let state = private_dir();
     let link = NativeLink::relaying(
         Arc::new(NoSessions),
-        Relayed {
-            tuis: Arc::clone(&behind) as _,
-            tenures: Arc::default(),
-        },
+        node_relaying(Arc::clone(&behind) as _, &state),
     )
     .await;
     let (to_tui, host, _state) = echoing_tui(link.node_key.parse().unwrap(), session).await;
@@ -568,6 +587,8 @@ struct Relaying {
     id: String,
     node_instance: String,
     tui: LinkedProcess,
+    /// What the TUI leases from hubs.
+    leases: Arc<HubLeases>,
     host: Arc<Agent>,
     _node: (StopOnDrop, Receiver<Result<(), NodeError>>),
     state: TempDir,
@@ -605,7 +626,7 @@ impl Relaying {
         let node_instance = only_node(rig, &id);
         let mut stream = StatusStream::open(rig);
         let host = holding(&tui_root, session);
-        let tui = messaging_tui(&storage, &tui_root, Arc::clone(&host), peer_host);
+        let (tui, leases) = messaging_tui(&storage, &tui_root, Arc::clone(&host), peer_host);
         stream.until(rig, |_, status| {
             of(session)(status)
                 && status[HELD_BY_FIELD][KIND_FIELD] == TUI_KIND
@@ -615,6 +636,7 @@ impl Relaying {
             id,
             node_instance,
             tui,
+            leases,
             host,
             _node: (stop, ended),
             state,
@@ -631,6 +653,33 @@ impl Relaying {
                 .hubs
                 .iter()
                 .all(|hub| hub.phase != LinkPhase::Connected)
+        });
+    }
+
+    /// Gives the node `work` once `rig`'s hub manages it, and waits until
+    /// the TUI holds the hub's lease of it through the node. The hub's id.
+    fn leased(&self, rig: &Rig) -> String {
+        vault(rig);
+        eventually(NEVER_MANAGED, || {
+            rig.node(&self.id)
+                .is_some_and(|node| node[MANAGED_FIELD] == true)
+        });
+        let given = put(rig, &self.id, Some(&etag(&read(rig, &self.id))), work());
+        assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+        let hub = self.leases.managing_hub().unwrap();
+        eventually(NEVER_LEASED, || self.held(&hub) == Some(lent_work()));
+        hub
+    }
+
+    /// What the TUI holds of `hub`'s `work`.
+    fn held(&self, hub: &str) -> Option<Lease> {
+        self.leases.held(hub, SUBSCRIPTION_PROVIDER, &work_name())
+    }
+
+    /// Waits until the TUI holds nothing `hub` lent.
+    fn withdrawn(&self, hub: &str) {
+        eventually(NEVER_WITHDRAWN, || {
+            self.held(hub).is_none() && self.leases.assigned().is_empty()
         });
     }
 
@@ -784,5 +833,52 @@ fn a_tuis_mail_through_the_node_comes_back_once_the_node_links_to_its_restarted_
 
     assert_eq!(answered, STATUS_QUEUED);
     eventually(NEVER_DELIVERED, || behind.has_pending());
+    relaying.tui.disconnect().unwrap();
+}
+
+/// The lease of `work` the hub's vault lends.
+fn lent_work() -> Lease {
+    Lease::Access(OAuthTokens {
+        access: ACCESS.into(),
+        refresh: String::new(),
+        expires: u64::MAX,
+        account_id: None,
+    })
+}
+
+#[test]
+fn a_tui_leases_what_its_hub_lends_through_the_node_until_the_hub_takes_it_off() {
+    let rig = Rig::start();
+    let relaying = Relaying::start(&rig, SessionId::generate(), SessionId::generate());
+    relaying.left_to_the_node();
+    let hub = relaying.leased(&rig);
+
+    put(
+        &rig,
+        &relaying.id,
+        Some(&etag(&read(&rig, &relaying.id))),
+        json!([]),
+    );
+
+    relaying.withdrawn(&hub);
+    assert_eq!(only_node(&rig, &relaying.id), relaying.node_instance);
+    relaying.tui.disconnect().unwrap();
+}
+
+#[test]
+fn a_tui_drops_what_its_hub_lent_through_the_node_while_the_node_cannot_reach_the_hub() {
+    let rig = Rig::start();
+    let relaying = Relaying::start(&rig, SessionId::generate(), SessionId::generate());
+    relaying.left_to_the_node();
+    let hub = relaying.leased(&rig);
+
+    let rig = Rig {
+        hub: rig.hub.restart(),
+        token: rig.token,
+    };
+    relaying.withdrawn(&hub);
+    follow(relaying.state.path(), &rig);
+
+    eventually(NEVER_LEASED, || relaying.held(&hub) == Some(lent_work()));
     relaying.tui.disconnect().unwrap();
 }

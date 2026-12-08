@@ -693,7 +693,7 @@ impl TestNode {
         };
         let store = self.store.clone();
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None, None, store).await });
+            .spawn(async move { serve_link(link, &hub, served, None, None, store, None).await });
         Ok(OpenLink { driven, link: told })
     }
 
