@@ -736,26 +736,12 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     });
 
     let path = |suffix: &str| format!("/api/n/{node}{suffix}?instance={first_id}");
-    let terminal = hub.json(
+    let (refused, _) = hub.send(
         Method::POST,
         &path("/terminals"),
         Some(json!({"cwd":first_cwd,"command":"cat"})),
-    )["id"]
-        .to_string();
-    let ticket = hub.json(
-        Method::POST,
-        &path(&format!("/terminals/{terminal}/ticket")),
-        None,
     );
-    let mut terminal = socket(
-        &hub,
-        &runtime,
-        &path(&format!("/terminals/{terminal}/connect")),
-        &format!(
-            "caudra.terminal, caudra.ticket.{}",
-            ticket["ticket"].as_str().unwrap()
-        ),
-    );
+    assert_eq!(refused, StatusCode::FORBIDDEN);
     let projects = hub.json(Method::GET, &path("/projects"), None);
     let project = projects.as_array().unwrap()[0]["id"].as_str().unwrap();
     let sessions = hub.json(
@@ -827,7 +813,6 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     drop(status);
     first.command("/link off");
     closed(&runtime, &mut first_rpc.socket, OFF_CODE, OFF_REASON);
-    closed(&runtime, &mut terminal, OFF_CODE, OFF_REASON);
     check.wait("only first instance removed", || {
         instance(&hub, &node, first.pid()).is_none().then_some(())
     });

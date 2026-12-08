@@ -20,6 +20,14 @@ const SESSION_OUTSIDE_ROOTS: &str =
 const SESSION_NOT_SERVED: &str = "session is not served by this process";
 const MISSING_DIRECTORY: &str = "Choose the new session's directory";
 const NO_INSTANCE: &str = "No linked instance admits this request";
+pub(crate) const MACHINE_NOT_SERVED: &str = "A TUI serves hubs only its sessions. caudra node serves its machine's terminals, browser, workbench, and settings";
+/// What a process serves for its whole machine, which a TUI never serves a
+/// hub.
+const MACHINE_SERVICES: [LinkService; 3] = [
+    LinkService::Terminal,
+    LinkService::Browser,
+    LinkService::Workbench,
+];
 /// The first segment of each node route, relative to the node's prefix.
 const TERMINALS_SEGMENT: &str = "terminals";
 const BROWSER_SEGMENT: &str = "browser";
@@ -173,6 +181,28 @@ impl Selection {
         Some(self)
     }
 
+    /// Whether it reaches what a process serves for its whole machine: its
+    /// terminals, browser, workbench, or management.
+    fn machine(&self) -> bool {
+        self.manage
+            || self
+                .service
+                .is_some_and(|service| MACHINE_SERVICES.contains(&service))
+    }
+
+    /// Why `attached` never serves this request: a TUI serves hubs only the
+    /// sessions it announced, so never one `unannounced` asks for, and none
+    /// of its machine's services.
+    fn refused_by_kind(&self, attached: &Attached, unannounced: bool) -> Option<&'static str> {
+        if attached.process_kind != ProcessKind::Tui {
+            None
+        } else if unannounced {
+            Some(SESSION_NOT_SERVED)
+        } else {
+            self.machine().then_some(MACHINE_NOT_SERVED)
+        }
+    }
+
     fn reason(&self, policy: &PolicyView) -> Option<String> {
         if policy.paused && (self.new_session || self.mutation) {
             return Some(CONTROL_PAUSED.to_owned());
@@ -229,16 +259,31 @@ impl Linked {
 
     pub(super) fn select(&self, selection: &Selection) -> Result<&Attached, RoutingRefusal> {
         if let Some(instance) = &selection.instance {
-            return self.serving_instance(instance);
+            let attached = self.serving_instance(instance)?;
+            return match selection.refused_by_kind(attached, false) {
+                None => Ok(attached),
+                Some(reason) => Err(RoutingRefusal::PolicyDenied {
+                    candidates: vec![InstanceRefusal::new(attached, reason.to_owned())],
+                }),
+            };
         }
         if selection.manage {
-            return preferred(self.serving()).ok_or(RoutingRefusal::OfflineInstance);
+            let (tuis, others): (Vec<&Attached>, Vec<&Attached>) = self
+                .serving()
+                .partition(|attached| attached.process_kind == ProcessKind::Tui);
+            return preferred(others.into_iter()).ok_or_else(|| RoutingRefusal::PolicyDenied {
+                candidates: tuis
+                    .into_iter()
+                    .map(|tui| InstanceRefusal::new(tui, MACHINE_NOT_SERVED.to_owned()))
+                    .collect(),
+            });
         }
         let owner = selection.session.as_ref().and_then(|session| {
             session
                 .parse::<SessionRef>()
                 .ok()
                 .and_then(|session| self.sessions.get(&session.id()))
+                .filter(|_| !selection.machine())
         });
         if let Some(owner) = owner {
             let attached = self
@@ -287,11 +332,10 @@ impl Linked {
         let mut admitted = Vec::new();
         let mut candidates = Vec::new();
         for attached in self.serving() {
-            let reason = if unannounced && attached.process_kind == ProcessKind::Tui {
-                Some(SESSION_NOT_SERVED.to_owned())
-            } else {
-                selection.reason(&attached.policy)
-            };
+            let reason = selection
+                .refused_by_kind(attached, unannounced)
+                .map(str::to_owned)
+                .or_else(|| selection.reason(&attached.policy));
             match reason {
                 Some(reason) => candidates.push(InstanceRefusal::new(attached, reason)),
                 None => admitted.push(attached),

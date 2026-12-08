@@ -77,6 +77,8 @@ pub(crate) const SELF_FRAME_PREFIX: &str = "/f/self";
 pub(crate) const FRAME_ROUTES: &str = "/f";
 pub(crate) const NOT_SERVED: &str =
     "This machine does not serve it to hubs: its link limits leave out";
+pub(crate) const TUI_SERVES_SESSIONS: &str =
+    "A TUI serves hubs only its sessions, so caudra node on this machine serves its";
 const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
 /// How long reading the names of sessions waits for a SQLite writer.
@@ -446,8 +448,10 @@ pub(crate) struct NodeState {
 }
 
 impl NodeState {
+    /// Whether a hub may use `service` here now. A TUI serves none of its
+    /// machine's services.
     pub(crate) fn serves(&self, service: LinkService) -> bool {
-        serves(self.policy.as_ref(), service)
+        self.kind != ProcessKind::Tui && serves(self.policy.as_ref(), service)
     }
 }
 
@@ -526,10 +530,16 @@ impl Node for LocalNode {
 /// [`FRAME_ROUTES`] and needs neither: a ticket or a capability in its URL
 /// opens it. A service the node does not serve refuses each of its routes.
 fn services(state: Arc<NodeState>) -> Router {
+    let tui = state.kind == ProcessKind::Tui;
     let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
         let policy = state.policy.clone();
         routes.route_layer(middleware::from_fn(move |request: Request, next: Next| {
-            served_only(serves(policy.as_ref(), service), service, request, next)
+            let refusal = if tui {
+                Some(TUI_SERVES_SESSIONS)
+            } else {
+                (!serves(policy.as_ref(), service)).then_some(NOT_SERVED)
+            };
+            served_only(refusal, service, request, next)
         }))
     };
     let browsing = |routes: Router<Arc<NodeState>>| {
@@ -578,7 +588,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .route_layer(middleware::from_fn(require_admitted_origin))
         .route_layer(middleware::from_fn(audit));
     let policy = state.policy.clone();
-    Router::new()
+    let routes = Router::new()
         .merge(media::routes())
         .merge(interfaces)
         .nest(FRAME_ROUTES, frames)
@@ -611,9 +621,12 @@ fn services(state: Arc<NodeState>) -> Router {
                     .insert(PolicyAdmission(policy.revision));
                 admitted.scope(next.run(request)).await
             }
-        }))
-        .merge(management)
-        .with_state(state)
+        }));
+    if tui {
+        routes.with_state(state)
+    } else {
+        routes.merge(management).with_state(state)
+    }
 }
 
 /// Logs each request a hub sends across a link, with whom it acts for, so
@@ -679,15 +692,21 @@ fn compressed_reads(workbench: Router<Arc<NodeState>>) -> Router<Arc<NodeState>>
     )
 }
 
-/// Runs `request` when the link limits in force let hubs reach `service`,
-/// else refuses it, naming the service. Management routes sit outside it.
-async fn served_only(served: bool, service: LinkService, request: Request, next: Next) -> Response {
-    if served {
+/// Runs `request` unless `refusal` says why hubs may not reach `service`
+/// here, else refuses it, naming the service. Management routes sit outside
+/// it.
+async fn served_only(
+    refusal: Option<&str>,
+    service: LinkService,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(refusal) = refusal else {
         return next.run(request).await;
-    }
+    };
     (
         StatusCode::FORBIDDEN,
-        Json(json!({ ERROR_FIELD: format!("{NOT_SERVED} {}", service.name()), KIND_FIELD: SERVICE_DENIED_KIND, "service": service.name() })),
+        Json(json!({ ERROR_FIELD: format!("{refusal} {}", service.name()), KIND_FIELD: SERVICE_DENIED_KIND, "service": service.name() })),
     )
         .into_response()
 }

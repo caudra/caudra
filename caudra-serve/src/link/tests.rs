@@ -92,6 +92,7 @@ use crate::manage::credentials::{self, Credentials};
 use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
+    TUI_SERVES_SESSIONS,
 };
 use crate::projects::{PROJECTS_PATH, Projects};
 use crate::push::{Live, Timing};
@@ -108,6 +109,7 @@ use crate::terminal::{
 use crate::test_server::{
     RAW_MODE, Reply, TestServer, no_status, private_dir, projects_of, self_path, terminal_hello,
 };
+use crate::workbench::OVERVIEW_PATH;
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
 const INTEL_SOURCE: &str = "intel.rs";
@@ -462,13 +464,23 @@ impl TestNode {
     /// A node whose own projects, files and terminals it serves, with
     /// `agent` as its ACP host.
     fn local(agent: Arc<Agent>) -> Self {
-        Self::local_with(None, agent)
+        Self::local_with(None, agent, ProcessKind::Headless)
+    }
+
+    /// A node whose services are a TUI's, linking as a `caudra node` does,
+    /// so the hub routes it what it would never route a TUI.
+    fn serving_as_a_tui(agent: Arc<Agent>) -> Self {
+        Self::local_with(None, agent, ProcessKind::Tui)
     }
 
     /// A process that shares the state at `shared`, and so its key.
     fn sharing(shared: &StateDir, agent: Arc<Agent>) -> Self {
         let root = shared.persistent_path().canonicalize().unwrap();
-        Self::local_with(Some(NodeIdentity::load_or_create(&root).unwrap()), agent)
+        Self::local_with(
+            Some(NodeIdentity::load_or_create(&root).unwrap()),
+            agent,
+            ProcessKind::Headless,
+        )
     }
 
     /// A process that shares the state at `shared`, and so its key, and only notes the requests
@@ -487,7 +499,7 @@ impl TestNode {
         )
     }
 
-    fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>) -> Self {
+    fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>, kind: ProcessKind) -> Self {
         Self::new(identity, |state_dir, prefix| {
             let feed = no_status();
             let pins = state_dir.persistent_path().to_path_buf();
@@ -509,7 +521,7 @@ impl TestNode {
                 projects: Arc::clone(&projects),
                 take_overs: TakeOvers::new(None),
                 frame_prefix: prefix,
-                kind: ProcessKind::Tui,
+                kind,
                 policy: None,
                 diffs: Arc::default(),
                 pages: Default::default(),
@@ -1277,6 +1289,24 @@ fn paired_node_terminal_streams_over_its_ticketed_socket() {
     let echoed = linked.rig.hub.block_on(echoes(&mut socket));
 
     assert!(echoed, "{NEVER_ECHOED}");
+}
+
+#[test_case(TERMINALS_PATH, LinkService::Terminal ; "terminals")]
+#[test_case(OVERVIEW_PATH, LinkService::Workbench ; "workbench")]
+#[test_case(&status_path(PROJECT_DIRECTORY), LinkService::Browser ; "browser")]
+fn a_tui_serves_a_hub_none_of_its_machines_services(path: &str, service: LinkService) {
+    let linked = Linked::start_with(TestNode::serving_as_a_tui(Arc::default()));
+
+    let reply = linked.rig.send(Method::GET, &linked.path(path), None);
+
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert!(
+        reply
+            .body
+            .contains(&format!("{TUI_SERVES_SESSIONS} {}", service.name())),
+        "{}",
+        reply.body
+    );
 }
 
 #[cfg(unix)]

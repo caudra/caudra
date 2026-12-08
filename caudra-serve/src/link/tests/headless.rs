@@ -59,7 +59,11 @@ use crate::link::headless::{
     NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, own_node_id,
     pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
+#[cfg(unix)]
+use crate::link::routing::MACHINE_NOT_SERVED;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
+#[cfg(unix)]
+use crate::manage::CAPABILITIES_PATH;
 use crate::node::{NODES_PREFIX, NOT_SERVED};
 use crate::node_instance::NodeClaim;
 #[cfg(unix)]
@@ -1234,9 +1238,8 @@ fn a_node_beside_a_tui_reaches_its_folders_until_it_leaves() {
         store,
         parts(&storage, &node_root, LinkService::ALL.into(), false),
     );
-    let node_lists_tui_root = || {
-        listed_instance(&rig, &id, false).is_some_and(|node| lists_root(&node, &tui_root))
-    };
+    let node_lists_tui_root =
+        || listed_instance(&rig, &id, false).is_some_and(|node| lists_root(&node, &tui_root));
     eventually(NEVER_LENT, node_lists_tui_root);
     let node_instance = listed_instance(&rig, &id, false).unwrap()[INSTANCE_FIELD]
         .as_str()
@@ -1578,18 +1581,15 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
             );
         }
     }
-    let denied = rig.send(
-        Method::GET,
-        &format!("{NODES_PREFIX}{id}{TERMINALS_PATH}?instance={first_instance}"),
-        None,
-    );
-    assert_eq!(denied.status, StatusCode::FORBIDDEN);
-    let terminals = rig.send(
-        Method::GET,
-        &format!("{NODES_PREFIX}{id}{TERMINALS_PATH}"),
-        None,
-    );
-    assert_eq!(terminals.status, StatusCode::OK, "{}", terminals.body);
+    for path in [
+        format!("{TERMINALS_PATH}?instance={second_instance}"),
+        TERMINALS_PATH.to_owned(),
+        CAPABILITIES_PATH.to_owned(),
+    ] {
+        let denied = rig.send(Method::GET, &format!("{NODES_PREFIX}{id}{path}"), None);
+        assert_eq!(denied.status, StatusCode::FORBIDDEN, "{}", denied.body);
+        assert!(denied.body.contains(MACHINE_NOT_SERVED), "{}", denied.body);
+    }
 
     first.disconnect().unwrap();
     eventually(STILL_LISTED_INSTANCE, || {
@@ -1613,7 +1613,7 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
 
 #[test]
 #[cfg(unix)]
-fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() {
+fn turning_off_a_tui_closes_its_chat_socket_and_leaves_the_other_instance_online() {
     let rig = Rig::around(TestServer::start_claimed());
     let state = private_dir();
     let root = tree(state.path());
@@ -1644,42 +1644,6 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
                 .is_some_and(|instances| instances.len() == 2)
         })
     });
-    let at = |path: &str| format!("{NODES_PREFIX}{id}{path}?instance={first_instance}");
-    let opened = rig.send(
-        Method::POST,
-        &at(TERMINALS_PATH),
-        Some(json!({ "cwd": root, "command": ECHOES_INPUT })),
-    );
-    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
-    let terminal: Value = serde_json::from_str(&opened.body).unwrap();
-    let unselected = rig.send(
-        Method::GET,
-        &format!("{NODES_PREFIX}{id}{TERMINALS_PATH}"),
-        None,
-    );
-    assert_eq!(unselected.status, StatusCode::OK, "{}", unselected.body);
-    let listed: Value = serde_json::from_str(&unselected.body).unwrap();
-    assert_eq!(listed[0][ID_FIELD], terminal[ID_FIELD]);
-    let of =
-        |template: &str| at(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()));
-    let ticket = rig.send(Method::POST, &of(TERMINAL_TICKET_PATH), None);
-    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
-    let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
-    let mut socket = rig.open_socket(
-        &of(TERMINAL_CONNECT_PATH),
-        &format!(
-            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
-            ticket[TICKET_FIELD].as_str().unwrap()
-        ),
-    );
-    rig.hub
-        .block_on(socket.send(Message::binary(terminal_hello(
-            PAGE_ID,
-            FIRST_INPUT,
-            0,
-            RAW_MODE,
-        ))))
-        .unwrap();
     let mut acp = rig.open_acp_selected(&id, &[(INSTANCE_FIELD, &first_instance)]);
     let initialized = rig.exchange(&mut acp, json!({"jsonrpc": "2.0", "id": OFF_INITIALIZE_ID, "method": INITIALIZE, "params": {"protocolVersion": 1, "clientCapabilities": {}}}));
     assert!(initialized.last().unwrap()[RESULT_FIELD].is_object());
@@ -1687,21 +1651,19 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
     eventually(CLIENT_NOT_COUNTED, || control.status().hubs[0].clients == 1);
     control.set_enabled(false).unwrap();
     assert!(!first.policy().snapshot().enabled);
-    for socket in [&mut socket, &mut acp] {
-        let closed = rig.hub.block_on(async {
-            time::timeout(WAIT, async {
-                loop {
-                    if let Message::Close(frame) = socket.next().await.unwrap().unwrap() {
-                        break frame.unwrap();
-                    }
+    let closed = rig.hub.block_on(async {
+        time::timeout(WAIT, async {
+            loop {
+                if let Message::Close(frame) = acp.next().await.unwrap().unwrap() {
+                    break frame.unwrap();
                 }
-            })
-            .await
-            .unwrap()
-        });
-        assert_eq!(u16::from(closed.code), POLICY_CLOSE_CODE);
-        assert_eq!(closed.reason, LINK_DISABLED_REASON);
-    }
+            }
+        })
+        .await
+        .unwrap()
+    });
+    assert_eq!(u16::from(closed.code), POLICY_CLOSE_CODE);
+    assert_eq!(closed.reason, LINK_DISABLED_REASON);
     eventually(STILL_LISTED_INSTANCE, || {
         rig.node(&id).is_some_and(|node| {
             node[INSTANCES_FIELD].as_array().is_some_and(|instances| {
