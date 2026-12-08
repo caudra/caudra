@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use serde::{Deserialize, Serialize};
 use workcell_snapshot_store::{
-    Content, Entry, EntryKind, Meta, ObjectStore, ROOT_SCOPE, SnapshotId, StoreOptions,
+    Content, Entry, EntryKind, Meta, ObjectId, ObjectStore, ROOT_SCOPE, SnapshotId, StoreOptions,
 };
 
 use crate::bundle::{Bundle, BundleError, MAX_FILE_BYTES};
@@ -55,6 +55,21 @@ pub struct Revision {
     /// Unix milliseconds.
     pub published_at: u64,
     pub state_version: u32,
+}
+
+/// One file of a published revision, as the object store keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    pub path: String,
+    pub bytes: u64,
+    oid: ObjectId,
+}
+
+impl StoredFile {
+    /// The content's object id in hex, the same for two files exactly when their content is.
+    pub fn id(&self) -> String {
+        self.oid.to_string()
+    }
 }
 
 /// When the definition of one trigger became active.
@@ -395,6 +410,29 @@ impl RevisionStore {
             .entries(revision)?
             .iter()
             .any(|entry| entry.path == path))
+    }
+
+    /// Every file of a revision in path byte order, sized from the object store without reading
+    /// any.
+    pub fn files(&self, revision: &Revision) -> Result<Vec<StoredFile>, StoreError> {
+        let mut files = self
+            .entries(revision)?
+            .into_iter()
+            .map(|entry| {
+                Ok(StoredFile {
+                    bytes: self.objects.blob_size(&entry.content.oid)?,
+                    path: entry.path,
+                    oid: entry.content.oid,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        files.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(files)
+    }
+
+    /// The content of a file [`Self::files`] listed, verified against its object id.
+    pub fn read_file(&self, file: &StoredFile) -> Result<Vec<u8>, StoreError> {
+        Ok(self.objects.read_blob(&file.oid)?)
     }
 
     /// Every file of a revision, checked against its digest.
@@ -777,6 +815,38 @@ mod tests {
         );
         let refused = store.checkout(NAME, None, &target).unwrap_err();
         assert!(matches!(refused, StoreError::DestinationExists(_)));
+    }
+
+    #[test]
+    fn a_revisions_files_are_listed_in_path_order_and_read_one_at_a_time() {
+        let (_root, store) = store();
+        let first = publish(&store, "One", None).unwrap();
+        let second = publish(&store, "Two", Some(&first.digest)).unwrap();
+        let listed = |digest: &str| {
+            store
+                .files(&store.revision(NAME, Some(digest)).unwrap())
+                .unwrap()
+        };
+
+        let (before, after) = (listed(&first.digest), listed(&second.digest));
+
+        let expected = bundle("Two");
+        assert_eq!(
+            after
+                .iter()
+                .map(|file| (file.path.as_str(), file.bytes))
+                .collect::<Vec<_>>(),
+            expected
+                .files()
+                .iter()
+                .map(|(path, content)| (path.as_str(), content.len() as u64))
+                .collect::<Vec<_>>()
+        );
+        for (file, (_, content)) in after.iter().zip(expected.files()) {
+            assert_eq!(&store.read_file(file).unwrap(), content);
+        }
+        assert_ne!(before[0].id(), after[0].id());
+        assert_eq!(before[1].id(), after[1].id());
     }
 
     #[test_case("../active" ; "a_path")]

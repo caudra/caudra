@@ -173,6 +173,18 @@ const rollbackRefusalSchema = z.discriminatedUnion("reason", [
   z.object({ reason: z.enum(["state_version", "unbindable", "denied"]), message: z.string() }),
 ])
 const rolledBackSchema = z.object({ revision: z.string(), previous: z.string().nullable() })
+const sourceFileSchema = z.object({
+  path: z.string(),
+  bytes: z.number(),
+  /** The content's id, the same for two files exactly when their content is, which tells two revisions' files apart
+   * without their text. */
+  id: z.string(),
+  /** Null when `omitted` says why: `too_large` for a file past the per-file limit, `over_budget` for one after files
+   * that filled the answer's limit. */
+  text: z.string().nullable(),
+  omitted: z.enum(["binary", "too_large", "over_budget"]).nullable(),
+})
+const sourceSchema = z.object({ revision: z.string(), files: z.array(sourceFileSchema) })
 
 export type AppTool = z.infer<typeof toolSchema>
 export type AppSummary = z.infer<typeof appSchema>
@@ -186,6 +198,9 @@ export type AppTrigger = z.infer<typeof triggerSchema>
 export type AppBinding = z.infer<typeof bindingSchema>
 export type AppRevision = z.infer<typeof revisionSchema>
 export type AppRun = z.infer<typeof runSchema>
+export type SourceFile = z.infer<typeof sourceFileSchema>
+/** Every file of one revision, in path byte order. */
+export type AppSource = z.infer<typeof sourceSchema>
 export type Occurrence = z.infer<typeof occurrenceSchema>
 export type OccurrenceStatus = z.infer<typeof occurrenceStatusSchema>
 /** A page of a list, newest first, and what continues it while the page came back full. */
@@ -268,6 +283,8 @@ export interface AppsApi {
   rollback: (app: string, request: { revision: string; expected: string; approval?: string }) => Promise<{ revision: string }>
   /** Uninstalls the app while `revision` is still active. Throws `RevisionChanged`. */
   uninstall: (app: string, revision: string) => Promise<void>
+  /** Every file of `revision`, which must be in the app's history. */
+  source: (app: string, revision: string) => Promise<AppSource>
 }
 
 export function appPath(app: string): string {
@@ -385,5 +402,6 @@ export function appsApi(fetch: Fetch, storage: TokenStorage): AppsApi {
         throw error
       }
     },
+    source: async (app, revision) => sourceSchema.parse(await send(`${appPath(app)}/revisions/${encodeURIComponent(revision)}/source`, {})),
   }
 }

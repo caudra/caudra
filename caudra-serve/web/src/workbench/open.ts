@@ -1,11 +1,18 @@
 import { worktreeRef, type CenterTab, type CompareSide, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
+import type { Worktree } from "@/projects/api"
 import { usePanel, useShowPanel } from "#web/router"
-import { useApp } from "@/store"
+import { useApp, type AppState } from "@/store"
 import type { CompareOptions, DiffOptions, OpenFileOptions, Placing } from "@/store/center"
+import { folderHolding } from "@/workbench/model"
+import { workbenchClientIn, worktreeRefOf } from "./use-worktree"
 
 export const OPEN_IN_MERGE_EDITOR = "Open in Merge Editor"
 const MIDDLE_BUTTON = 1
+
+export function outsideFolders(path: string): string {
+  return `${path} is outside the session's project and Caudra's folders, so the workbench cannot open it.`
+}
 
 /** How a gesture opens a tab. */
 export type OpenIntent = Omit<Placing, "source">
@@ -66,4 +73,15 @@ export function useOpenInTab(source?: TabId) {
     /** Shows one file as merging commit `head` into commit `base` would leave it. */
     mergePreview: (worktree: WorktreeRef, preview: MergePreview) => { openCenterTab({ kind: "merge-preview", ...worktreeRef(worktree), ...preview }, { focus: true }); show() },
   }
+}
+
+/** Opens absolute `path` from the Caudra folder of `tree` that holds it, such as the project's
+ * scratch directory, where `apps.checkout` puts its drafts. */
+export async function openInCaudraFolder(state: AppState, tree: Worktree, path: string, options: OpenFileOptions) {
+  const { mounts } = await workbenchClientIn(state, tree).caudraMounts()
+  const parent = worktreeRefOf(tree)
+  state.setCaudraMounts(parent, mounts)
+  const held = folderHolding(path, mounts)
+  if (held === null) throw new Error(outsideFolders(path))
+  state.openFile(worktreeRef({ ...parent, worktree: held.folder.id }), held.path, options)
 }

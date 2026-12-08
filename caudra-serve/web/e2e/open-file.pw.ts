@@ -125,6 +125,42 @@ test("caudra open and a ctrl-clicked path open the file beside the terminal at i
   expect(errors).toEqual([])
 })
 
+/** The root of the scratch folder of the project at `root`, as the workbench lists Caudra's folders. */
+async function scratchRoot(page: Page, root: string): Promise<string> {
+  return page.evaluate(async (root) => {
+    const headers = { Authorization: `Bearer ${localStorage.getItem("caudra-device-token")}` }
+    const get = async (path: string) => (await fetch(path, { headers })).json()
+    const projects: { worktrees: { id: string; root: string }[] | null }[] = await get("/api/n/self/projects")
+    const tree = projects.flatMap((project) => project.worktrees ?? []).find((tree) => tree.root === root)!
+    const { mounts }: { mounts: { kind: string; root: string }[] } = await get(`/api/n/self/worktrees/${encodeURIComponent(tree.id)}/caudra`)
+    return mounts.find((mount) => mount.kind === "scratch")!.root
+  }, root)
+}
+
+test("a link to an absolute path opens it from the project or Caudra's scratch folder, and says why not elsewhere", async ({ page }, info) => {
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const root = await repository(`open-file-absolute-${info.project.name}`, ["a.ts"])
+  await signIn(page, root)
+  const session = new URL(page.url()).pathname
+  const scratch = await scratchRoot(page, root)
+  const draft = "apps/todo-5f6b42056837/ui/index.tsx"
+  await mkdir(join(scratch, "apps/todo-5f6b42056837/ui"), { recursive: true })
+  await writeFile(join(scratch, draft), LINES)
+
+  await page.goto(`${session}?file=${encodeURIComponent(`${join(scratch, draft)}:3`)}`)
+  await expect(fileTab(page, draft)).toHaveAttribute("aria-selected", "true")
+  await expect(activeLine(page, draft)).toHaveText(THIRD_LINE)
+
+  await page.goto(`${session}?file=${encodeURIComponent(join(root, "a.ts"))}`)
+  await expect(fileTab(page, "a.ts")).toHaveAttribute("aria-selected", "true")
+
+  const outside = join(process.env.E2E_ARTIFACTS!, "outside.ts")
+  await page.goto(`${session}?file=${encodeURIComponent(outside)}`)
+  await expect(page.getByText(`${outside} is outside the session's project and Caudra's folders`)).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 test("an open goes only to the page that typed into the terminal last", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers which page an open reaches")
   const { binary } = await runtime()
