@@ -13,6 +13,8 @@ Profiles are Markdown files in the user config directory:
 
 The filename is the profile name. Names may contain ASCII letters, digits, `-`, and `_`, with a maximum length of 64 characters. `builtin` is reserved.
 
+A machine that a hub manages also loads the profiles its [hub library](/docs/skills/#hub-library) gave it, from `hub-managed/system-prompts/` in the state directory. Each one is named `hub:` and its file name, such as `hub:review`, and sits beside your own `review`. A bare name always means your own profile.
+
 ## Add guidance
 
 Plain Markdown creates an overlay profile:
@@ -235,7 +237,7 @@ Set the default in `caudra.toml`:
 system_prompt_profile = "review"
 ```
 
-Use `builtin` to clear a default inherited from another config file.
+Use `builtin` to clear a default inherited from another config file. Select a hub profile by its full name, in each place a profile is named: `system_prompt_profile = "hub:review"`, `--system-prompt-profile hub:review`, `profile: hub:review` on a task, or `hub:review` in the picker.
 
 Override the default for one invocation:
 
@@ -255,7 +257,7 @@ Drag the pointer to select a passage. Releasing the mouse button copies it witho
 
 Line numbers count source lines in both views. Each rendered row uses its source line number, so headings and fenced code point to the corresponding text in the profile file. A line too long for the modal wraps across several rows and shows its number only on the first row.
 
-Switching a profile from that picker stores the selected name with the session and rebuilds the system prompt, so the next request reads the whole conversation at full price. Profile content stays in the config directory. In the TUI, a saved edit applies from the next turn, and the model reads the change as a reminder until its system prompt is rebuilt. See [Edit a system prompt profile](/docs/configuration/#edit-a-system-prompt-profile). Elsewhere, edits apply when the session is resumed. A profile deleted or broken while a session uses it stays loaded in that session as it was. A profile that fails to load shows a red `[system prompts invalid]` chip in the status bar until it loads again.
+Switching a profile from that picker stores the selected name with the session and rebuilds the system prompt, so the next request reads the whole conversation at full price. Profile content stays in the config directory. A saved edit applies from the next turn, in the TUI, `caudra serve`, `caudra node`, `caudra acp`, and headless runs alike, and the model reads the change as a reminder until its system prompt is rebuilt. A sync from the hub applies the same way. See [Edit a system prompt profile](/docs/configuration/#edit-a-system-prompt-profile). A profile deleted or broken while a session uses it stays loaded in that session as it was. A profile that fails to load shows a red `[system prompts invalid]` chip in the status bar until it loads again.
 
 A selected profile that is missing or invalid is rejected across the TUI, print/headless, SDK, and ACP. Caudra does not fall back to unrestricted built-in behavior. Select `builtin` explicitly to reset it.
 
