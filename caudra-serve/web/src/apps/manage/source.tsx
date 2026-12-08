@@ -1,7 +1,7 @@
 import "#web/workbench/workbench.css"
 
 import { lazy, Suspense, useMemo, useRef, useState } from "react"
-import { ChevronRightIcon, CopyIcon, FileIcon, FolderIcon, MessageSquarePlusIcon } from "lucide-react"
+import { ChevronRightIcon, CopyIcon, FileIcon, FolderIcon, SendIcon } from "lucide-react"
 import { cn } from "cn"
 
 import type { AppRevision, SourceFile } from "@/apps/api"
@@ -10,17 +10,18 @@ import { shortDigest } from "@/apps/text"
 import type { Context } from "@/composer/draft"
 import { useAppSessionUsers, useAppSource } from "@/headless/use-apps"
 import { byteSize } from "@/chat/tools/output"
-import { keyLabel, MAC } from "#web/annotate/keys"
+import type { Source } from "@/sessions/source"
 import { changeTree, type ChangeNode } from "#web/changes/tree"
-import { CITE_KEYS, editorSelectionContext, type EditorSelection } from "#web/chat/cite-source"
+import { editorSelectionContext, type EditorSelection } from "#web/chat/cite-source"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuShortcut, ContextMenuTrigger } from "#web/components/ui/context-menu"
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, ContextMenuTrigger } from "#web/components/ui/context-menu"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
 import { useCiteToSession } from "#web/sessions/cite-to-session"
+import { ADD_TO_SESSION, SessionMenuFor } from "#web/sessions/send-to-session"
 import type { SendToOptions } from "#web/sessions/use-send-to"
 import type { AppSearch } from "./address"
 
@@ -32,9 +33,8 @@ export const NOT_TEXT = "This file is not text, so it is not shown here."
 export const TOO_LARGE = "This file is too large to show here."
 export const OVER_BUDGET = "The files before this one filled the page's size limit, so this one is not shown."
 export const READ_ONLY = "Read-only. To change the app, use Edit in a session."
-export const ADD_TO_CHAT = "Add to chat"
 export const COPY = "Copy"
-export const SELECT_LINES = "Select lines to add them to the chat."
+export const SELECT_LINES = "Select lines to add them to a session."
 export const SHOW_ACTIVE = "Show the active revision"
 const ENTRY = "app.ts"
 /** What the page adds leaves it in front: the toast's Open chat shows the session. */
@@ -92,7 +92,8 @@ function SourceNode({ node, current, pick }: { node: ChangeNode<SourceFile>; cur
 function FileView({ app, revision, file }: { app: string; revision: string; file: SourceFile & { text: string } }) {
   const box = useRef<HTMLDivElement>(null)
   const coarse = useCoarsePointer()
-  const { ref, add, offer } = useCiteToSession({ kind: "app", app }, STAY)
+  const source: Source = { kind: "app", app }
+  const { ref, offer } = useCiteToSession(source, STAY)
   const [picked, setPicked] = useState<Context | null>(null)
   const cite = (lines: EditorSelection) => sourceContext(app, revision, file.path, lines)
   return (
@@ -106,11 +107,14 @@ function FileView({ app, revision, file }: { app: string; revision: string; file
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent className="max-w-72">
-          <ContextMenuItem disabled={!picked} onSelect={() => picked && add(picked)} data-testid="source-add-to-chat">
-            <MessageSquarePlusIcon />
-            {ADD_TO_CHAT}
-            <ContextMenuShortcut>{keyLabel(CITE_KEYS, MAC)}</ContextMenuShortcut>
-          </ContextMenuItem>
+          {picked ? (
+            <SessionMenuFor kind="context" source={source} options={STAY} build={() => ({ context: picked })} />
+          ) : (
+            <ContextMenuItem disabled>
+              <SendIcon />
+              {ADD_TO_SESSION}
+            </ContextMenuItem>
+          )}
           <ContextMenuItem disabled={!picked} onSelect={() => picked && copy(picked.text, picked.label)}>
             <CopyIcon />
             {COPY}

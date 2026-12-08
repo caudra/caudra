@@ -454,9 +454,9 @@ export function AddToSessionMenu({
   )
 }
 
-/** {@link AddToSessionMenu} for what `source` adds, the sessions `linked` names first. */
-export function SessionMenuFor({ source, linked, build, kind }: { source: Source; linked?: readonly Linked[]; build: Prepare; kind?: MenuKind }) {
-  return <AddToSessionMenu sendTo={useSendTo(source, linked)} build={build} kind={kind} />
+/** {@link AddToSessionMenu} for what `source` adds, the sessions `linked` names first, as `options` say. */
+export function SessionMenuFor({ source, linked, options, build, kind }: { source: Source; linked?: readonly Linked[]; options?: SendToOptions; build: Prepare; kind?: MenuKind }) {
+  return <AddToSessionMenu sendTo={useSendTo(source, linked, options)} build={build} kind={kind} />
 }
 
 function SessionMenuItem({ kind, candidate, radio, onSelect }: { kind: MenuKind; candidate: Candidate; radio: boolean; onSelect: () => void }) {
