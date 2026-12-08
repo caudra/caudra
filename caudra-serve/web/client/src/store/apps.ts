@@ -58,6 +58,8 @@ export function createAppsSlice(fetch: Fetch, storage: TokenStorage): StateCreat
     const api = appsApi(fetch, storage)
     let running: Promise<void> | null = null
     let stale = false
+    /** The latest read of each app's users, so an earlier one answering last keeps none of its own. */
+    const userReads = new Map<string, number>()
 
     async function list() {
       try {
@@ -101,9 +103,11 @@ export function createAppsSlice(fetch: Fetch, storage: TokenStorage): StateCreat
       appSessionUsers: {},
       refreshApps,
       readAppSessionUsers: async (app) => {
+        const read = (userReads.get(app) ?? 0) + 1
+        userReads.set(app, read)
         try {
           const users = await api.sessionUsers(app)
-          set({ appSessionUsers: { ...get().appSessionUsers, [app]: users } })
+          if (userReads.get(app) === read) set({ appSessionUsers: { ...get().appSessionUsers, [app]: users } })
         } catch (error) {
           console.debug("Caudra did not read the sessions that used an app", error)
         }
