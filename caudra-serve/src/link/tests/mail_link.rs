@@ -31,6 +31,7 @@ use crate::link::{LimitsChange, MailLink, change_limits};
 use crate::test_server::{TestServer, private_dir};
 
 const NOT_LINKED: &str = "the process found no hub to link to";
+const KEPT_MAIL_LINK: &str = "the process kept its mail link";
 
 /// A messaging host with one session in `workspace`.
 struct Messenger {
@@ -219,10 +220,32 @@ fn a_process_drops_its_mail_link_while_the_limits_leave_out_mail() {
     assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
 
     limit_services(BTreeSet::new());
-    eventually("the process kept its mail link", || {
+    eventually(KEPT_MAIL_LINK, || {
         block_on(process.session.list()).map(drop) == Err(NO_HUB.to_owned())
     });
     limit_services(BTreeSet::from([LinkService::Mail]));
+
+    assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
+}
+
+#[test]
+fn a_mail_link_turned_off_drops_its_link_until_turned_on() {
+    let rig = routing_mail(None);
+    let machine = Machine::linked(&rig);
+    let in_tui = machine.register(None);
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL), false).unwrap();
+    let workspace = private_dir();
+    let process = Messenger::new(workspace.path());
+    let link = process.link(&state_dir(&state), &paired_only());
+    assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
+
+    link.set_enabled(false).unwrap();
+    eventually(KEPT_MAIL_LINK, || {
+        block_on(process.session.list()).map(drop) == Err(NO_HUB.to_owned())
+    });
+    link.set_enabled(true).unwrap();
 
     assert_eq!(process.exchange(&in_tui), [STATUS_QUEUED, STATUS_QUEUED]);
 }

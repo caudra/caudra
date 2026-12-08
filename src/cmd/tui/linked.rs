@@ -12,7 +12,7 @@ use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
     AcpConnector, AttachError, CloseCode, HostSessions, Instance, LimitDefaults, LinkError,
     LinkPath, LinkPhase, LinkStore, LinkTransport, LinkedControl, LinkedProcess, LiveNodePolicy,
-    NodeError, NodeParts, Projects, StatusFeed, move_to_server, pairing_qr,
+    MailLink, NodeError, NodeParts, Projects, StatusFeed, move_to_server, pairing_qr,
 };
 use caudra_storage::id::ControllerId;
 use caudra_storage::{StateDir, paths};
@@ -162,13 +162,16 @@ pub(super) struct Embedded {
 
 /// Builds the host, then links it when `[experimental] serve` is on and the
 /// link storage opens, with `peer_host`'s sessions sending mail through the
-/// hub that holds it. Linking that fails leaves the host running unlinked.
+/// hub that holds it, over `mail_link` where the TUI links to no node.
+/// `/link off` closes that one too. Linking that fails leaves the host
+/// running unlinked.
 pub(super) fn start(
     config: &Config,
     model: &Model,
     storage: &StateDir,
     state: &LinkState,
     peer_host: Option<&PeerHost>,
+    mail_link: Option<Arc<MailLink>>,
     warnings: &mut Vec<String>,
 ) -> Embedded {
     let handoff = TabHandoff::default();
@@ -226,6 +229,7 @@ pub(super) fn start(
     let controls = Controls {
         control,
         clients_seen: Arc::clone(&state.clients_seen),
+        mail_link,
     };
     let tabs = tabs.with_controls(Arc::new(controls), async move {
         while watch.changed().await && changed() {}
@@ -321,6 +325,7 @@ fn connect(
 struct Controls {
     control: LinkedControl,
     clients_seen: Arc<ClientsSeen>,
+    mail_link: Option<Arc<MailLink>>,
 }
 
 impl LinkControl for Controls {
@@ -397,6 +402,11 @@ impl LinkControl for Controls {
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        if let Some(mail_link) = &self.mail_link {
+            mail_link
+                .set_enabled(enabled)
+                .map_err(|error| error.to_string())?;
+        }
         self.control
             .set_enabled(enabled)
             .map_err(|error| error.to_string())
@@ -471,6 +481,7 @@ mod tests {
             &storage,
             &super::LinkState::default(),
             None,
+            None,
             &mut warnings,
         );
 
@@ -503,6 +514,7 @@ mod tests {
             &login_placeholder_model().unwrap(),
             &storage,
             &LinkState::default(),
+            None,
             None,
             &mut warnings,
         );

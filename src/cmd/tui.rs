@@ -1616,10 +1616,13 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         }
     };
     #[cfg(not(unix))]
-    let _mail_link = peer_host
+    let mail_link = peer_host
         .as_deref()
         .filter(|host| host.messaging() && stack.config.agent.features.enabled(Feature::Serve))
-        .and_then(|host| MailLink::start(&storage, &stack.config.link, host));
+        .and_then(|host| MailLink::start(&storage, &stack.config.link, host))
+        .map(Arc::new);
+    #[cfg(unix)]
+    let mail_link = None;
     if messaging_flags {
         let host = peer_host
             .as_deref()
@@ -1741,6 +1744,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             &storage,
             &link_state,
             peer_host.as_deref(),
+            mail_link.clone(),
             &mut warnings,
         );
         let opener: caudra_ui::TabOpener = {

@@ -358,6 +358,7 @@ fn mail_only_options(store: &LinkStore, instance: Locator, epoch: u64) -> LinkOp
 /// Dropping it ends the link.
 pub struct MailLink {
     runtime: Option<Runtime>,
+    policy: LiveNodePolicy,
 }
 
 impl MailLink {
@@ -426,7 +427,15 @@ impl MailLink {
         );
         Some(Self {
             runtime: Some(runtime),
+            policy,
         })
+    }
+
+    /// Closes the link and keeps it closed while `enabled` is false, as
+    /// `/link off` does in a TUI whose mail goes over this link, and links
+    /// again once it is true.
+    pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
+        self.policy.set_enabled(enabled)
     }
 }
 
@@ -548,12 +557,10 @@ async fn carry_mail(
     attached
 }
 
+/// Whether `policy` is on and serves mail.
 fn serves_mail(policy: &mut watch::Receiver<Arc<PolicySnapshot>>) -> bool {
-    policy
-        .borrow_and_update()
-        .policy
-        .services
-        .contains(&LinkService::Mail)
+    let snapshot = policy.borrow_and_update();
+    snapshot.enabled && snapshot.policy.services.contains(&LinkService::Mail)
 }
 
 /// Returns once `policy` serves mail as `served` says.
