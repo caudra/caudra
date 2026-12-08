@@ -253,7 +253,7 @@ impl NativeLink {
             .expect(NEVER_ANSWERED)
     }
 
-    fn address(&self, session: SessionId) -> Option<String> {
+    pub(super) fn address(&self, session: SessionId) -> Option<String> {
         Some(format!("{}/{session}", self.node_key))
     }
 }

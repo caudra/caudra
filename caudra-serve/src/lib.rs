@@ -872,6 +872,7 @@ impl Server {
                 .as_ref()
                 .ok()
                 .map(|links| Arc::clone(links.hub_credentials())),
+            tuis: None,
         })));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());

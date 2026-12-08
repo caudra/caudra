@@ -138,7 +138,9 @@ impl LinkHub {
             .and_then(|(node, session)| self.holder(&node.to_string(), session));
         let requester = Requester::Local;
         match (holder, own) {
-            (Some(Ok(holder)), _) => relay(header, responder, control, holder).await,
+            (Some(Ok(holder)), _) => {
+                relay(header, responder, control, holder, future::pending()).await
+            }
             (Some(Err(refusal)), _) => {
                 let _ = responder.refuse(refusal.close_code());
             }
@@ -192,9 +194,15 @@ async fn shows(host: &NativeHost, session: SessionId) -> bool {
 /// Opens `header` on `holder` as the opener sent it, then copies what each
 /// side sends to the other unchanged, closing each side once the other has
 /// said all it will, until both have. A side that fails, the holder's link
-/// ending, or a relay dropped as the opener's link ends, ends both, each
-/// told why on its link's `control`.
-async fn relay(header: OpenHeader, responder: Responder, control: Control, holder: Link) {
+/// ending, a relay dropped as the opener's link ends, or `revoked`
+/// resolving with why, ends both, each told why on its link's `control`.
+pub(super) async fn relay(
+    header: OpenHeader,
+    responder: Responder,
+    control: Control,
+    holder: Link,
+    revoked: impl Future<Output = CloseCode>,
+) {
     let relayed = match holder.open(header).await {
         Ok(relayed) => relayed,
         Err(error) => {
@@ -220,16 +228,18 @@ async fn relay(header: OpenHeader, responder: Responder, control: Control, holde
         copy(from_holder, &mut to_opener).await?;
         to_opener.close().await
     };
-    ends.code = future::try_zip(upstream, downstream)
-        .await
-        .map_err(|error| {
-            tracing::debug!(%error, "a relayed native channel failed");
-            error
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<LinkError>())
-                .map_or(CloseCode::LinkLost, LinkError::close_code)
-        })
-        .err();
+    ends.code = tokio::select! {
+        relayed = future::try_zip(upstream, downstream) => relayed
+            .map_err(|error| {
+                tracing::debug!(%error, "a relayed channel failed");
+                error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<LinkError>())
+                    .map_or(CloseCode::LinkLost, LinkError::close_code)
+            })
+            .err(),
+        code = revoked => Some(code),
+    };
 }
 
 /// Both channels of a relay, by the control of each one's link, told with

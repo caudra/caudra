@@ -30,7 +30,8 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::Frames;
 use caudra_link::{
     AddressKind, CloseCode, Enrollment, HANDSHAKE_DEADLINE, HubAddress, HubPin, HubPins, HubTrust,
-    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
+    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, OpenHeader, PublicIdentity,
+    Session,
 };
 #[cfg(unix)]
 use caudra_storage::StateDir;
@@ -45,7 +46,7 @@ use url::{Host, Url};
 
 #[cfg(unix)]
 use super::channels::serve_control;
-use super::channels::{Served, admit_from_hub, serve_link};
+use super::channels::{Served, admit_from_hub, admit_from_node, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
 use super::hub_leases::HubLeases;
 use super::mail::NodeMail;
@@ -831,6 +832,11 @@ impl Dialer {
             ip,
         } = linked;
         let hub_identity = session.peer_identity().clone();
+        let admit: fn(&OpenHeader) -> Result<(), LinkError> = if hub.is_node() {
+            admit_from_node
+        } else {
+            admit_from_hub
+        };
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
@@ -840,7 +846,7 @@ impl Dialer {
                 ..self.hello.clone()
             },
             link_epoch: Counter(epoch),
-            authorize: Arc::new(admit_from_hub),
+            authorize: Arc::new(admit),
         };
         match Link::start(session, options) {
             Ok((link, driver)) => Some(Live {

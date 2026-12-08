@@ -2,7 +2,8 @@
 //! with the state's own key. The node keeps which TUIs link, lends hubs the
 //! folders each TUI's policy names while it links, and notes which sessions
 //! each holds and what each does, which it shows its paired hubs as its own.
-//! It opens no channel over these links yet, and takes none a TUI opens.
+//! Over each link it relays the channels a paired hub opens to a session
+//! that TUI holds, and takes none a TUI opens.
 //!
 //! Two TUIs may announce one session. The first to announce it holds it
 //! until it stops announcing it or its link ends. Then the next to have
@@ -35,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::LINK_PATH;
 use super::api::local::{TRANSPORT, switch, switched};
-use super::channels::{Told, TuiSession, TuiSessions};
+use super::channels::{Told, TuiRoute, TuiSession, TuiSessions};
 use super::directory::announced_name;
 use super::moves::Runner;
 use super::policy::LiveNodePolicy;
@@ -59,7 +60,7 @@ pub(crate) struct TuiLinks {
 }
 
 /// Admits no pairing and no paired node: only the state's own key links.
-struct StateKeyOnly;
+pub(super) struct StateKeyOnly;
 
 impl HubAuthenticator for StateKeyOnly {
     fn invitation<'a>(&'a self, _: &'a Locator) -> BoxFuture<'a, caudra_link::Result<[u8; 32]>> {
@@ -90,7 +91,6 @@ struct Tuis {
 struct LinkedTui {
     generation: u64,
     pid: u32,
-    policy: Policy,
     link: Link,
     /// Each session it announced last, as it did.
     shown: BTreeMap<SessionId, InventorySession>,
@@ -107,14 +107,26 @@ pub(crate) struct SessionHolder {
     pub tenure: Counter,
 }
 
+impl Tuis {
+    /// The first claim on `session` and the TUI that made it, while it is
+    /// linked over the link it claimed it on.
+    fn holding(&self, session: &SessionId) -> Option<(&SessionHolder, &LinkedTui)> {
+        let claim = self.claims.get(session)?.first()?;
+        let tui = self
+            .linked
+            .get(&claim.instance)
+            .filter(|tui| tui.generation == claim.generation)?;
+        Some((claim, tui))
+    }
+}
+
 /// A TUI linked to the node, as it last told it.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "phase 3 announces them"))]
 pub(crate) struct LinkedTuiView {
     pub instance: Locator,
     pub pid: u32,
     pub generation: u64,
-    pub policy: Policy,
     /// What it announced, whether or not it holds each.
     pub sessions: Vec<SessionId>,
 }
@@ -149,7 +161,7 @@ impl TuiLinks {
     }
 
     /// Every TUI linked now.
-    #[cfg_attr(not(test), expect(dead_code, reason = "phase 3 announces them"))]
+    #[cfg(test)]
     pub(crate) fn tuis(&self) -> Vec<LinkedTuiView> {
         let tuis = self.lock();
         tuis.linked
@@ -158,7 +170,6 @@ impl TuiLinks {
                 instance: instance.clone(),
                 pid: tui.pid,
                 generation: tui.generation,
-                policy: tui.policy.clone(),
                 sessions: tuis
                     .claims
                     .iter()
@@ -170,7 +181,7 @@ impl TuiLinks {
     }
 
     /// The TUI that holds `session`, if a linked one does.
-    #[cfg_attr(not(test), expect(dead_code, reason = "phase 4 routes by it"))]
+    #[cfg(test)]
     pub(crate) fn holder(&self, session: SessionId) -> Option<SessionHolder> {
         self.lock().claims.get(&session)?.first().cloned()
     }
@@ -251,7 +262,6 @@ impl TuiLinks {
             LinkedTui {
                 generation,
                 pid: hello.pid,
-                policy: hello.policy.clone(),
                 link: link.clone(),
                 shown: BTreeMap::new(),
                 told: HashMap::new(),
@@ -363,16 +373,14 @@ impl TuiLinks {
     /// superseded the one of `generation`.
     pub(super) fn note_policy(&self, instance: &Locator, generation: u64, policy: Policy) {
         let roots = canonical_roots(&policy);
-        let mut tuis = self.lock();
-        let Some(tui) = tuis
+        let tuis = self.lock();
+        if tuis
             .linked
-            .get_mut(instance)
-            .filter(|tui| tui.generation == generation)
-        else {
-            return;
-        };
-        tui.policy = policy;
-        self.lend(generation, roots);
+            .get(instance)
+            .is_some_and(|tui| tui.generation == generation)
+        {
+            self.lend(generation, roots);
+        }
     }
 
     /// Takes `sessions` as all TUI `instance` holds now, unless a later
@@ -463,13 +471,9 @@ impl TuiSessions for TuiLinks {
     fn sessions(&self) -> Vec<TuiSession> {
         let tuis = self.lock();
         tuis.claims
-            .iter()
-            .filter_map(|(id, claims)| {
-                let claim = claims.first()?;
-                let tui = tuis
-                    .linked
-                    .get(&claim.instance)
-                    .filter(|tui| tui.generation == claim.generation)?;
+            .keys()
+            .filter_map(|id| {
+                let (claim, tui) = tuis.holding(id)?;
                 let shown = tui.shown.get(id)?;
                 Some(TuiSession {
                     id: *id,
@@ -483,6 +487,17 @@ impl TuiSessions for TuiLinks {
                 })
             })
             .collect()
+    }
+
+    fn route(&self, session: SessionId) -> Option<TuiRoute> {
+        let tuis = self.lock();
+        let (claim, tui) = tuis
+            .holding(&session)
+            .filter(|(_, tui)| tui.shown.contains_key(&session))?;
+        Some(TuiRoute {
+            link: tui.link.clone(),
+            generation: claim.generation,
+        })
     }
 
     fn changes(&self) -> watch::Receiver<()> {

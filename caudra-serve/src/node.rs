@@ -40,7 +40,7 @@ use crate::compression::compressed;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
     HubCredentialsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
-    PolicyAdmission, RoutingRefusal, Selection,
+    PolicyAdmission, RoutingRefusal, Selection, TuiSessions,
 };
 use crate::manage::credentials::Credentials;
 use crate::manage::mcp::McpSignIns;
@@ -438,6 +438,9 @@ pub(crate) struct NodeState {
     /// What the hub lends its nodes, told each time its own global
     /// `mcp.toml` changes here. `None` on a node that lends nothing.
     pub hub_lending: Option<Arc<HubCredentialsStore>>,
+    /// The sessions the TUIs linked to a `caudra node` run, `None` on any
+    /// other process.
+    pub tuis: Option<Arc<dyn TuiSessions>>,
     /// The headless kind is its state directory's `caudra node`.
     pub kind: ProcessKind,
 }

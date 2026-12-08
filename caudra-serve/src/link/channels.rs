@@ -46,6 +46,7 @@ use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves, Runner, Tenures};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
+use super::relay::relay;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
     BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING,
@@ -77,6 +78,9 @@ const FROM_HUB: [ChannelKind; 4] = [
     ChannelKind::Agent,
     ChannelKind::Native,
 ];
+/// What the node of a TUI's state opens toward it: a paired hub's channel
+/// to one session the TUI holds, relayed.
+const FROM_NODE: [ChannelKind; 2] = [ChannelKind::Acp, ChannelKind::Native];
 
 /// One session a node holds, as it tells its hub.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,10 +118,20 @@ pub(crate) struct Told {
     pub activity: Option<StatusActivity>,
 }
 
+/// The link to the TUI that holds a session, and which of that TUI's links
+/// it is.
+#[derive(Clone)]
+pub(crate) struct TuiRoute {
+    pub link: Link,
+    pub generation: u64,
+}
+
 /// The sessions the TUIs linked to a node run.
 pub(crate) trait TuiSessions: Send + Sync {
     /// Each session a linked TUI holds and shows.
     fn sessions(&self) -> Vec<TuiSession>;
+    /// The link to the TUI that holds and shows `session`, while one does.
+    fn route(&self, session: SessionId) -> Option<TuiRoute>;
     /// Marked each time what [`Self::sessions`] answers may have changed.
     fn changes(&self) -> watch::Receiver<()>;
     /// Marked each time a linked TUI tells that a list it serves may have
@@ -316,6 +330,20 @@ pub(super) fn admit_from_hub(header: &OpenHeader) -> Result<(), LinkError> {
     }
 }
 
+/// Admits only the channels the node of a TUI's state relays to it, each
+/// to one session, before the TUI hears of one. The TUI then admits that
+/// session as it would for a hub.
+pub(super) fn admit_from_node(header: &OpenHeader) -> Result<(), LinkError> {
+    if FROM_NODE.iter().any(|kind| header.kind == kind.as_str())
+        && header.session.is_some()
+        && acts_as_it_may(header)
+    {
+        Ok(())
+    } else {
+        Err(LinkError::Closed(CloseCode::PolicyDenied))
+    }
+}
+
 /// Whether the hub may open `header`'s channel for whom it names: a native
 /// one only for a process on its machine, ACP only for someone, and its
 /// own work only its agent host and its HTTP requests, which each route
@@ -348,6 +376,14 @@ async fn serve_channel(
             session = header.session,
             "the hub opened a channel"
         );
+    }
+    if let Some(tuis) = served
+        .relayed
+        .as_ref()
+        .map(|relayed| Arc::clone(&relayed.tuis))
+        && let Some(routed) = routed(&header, served.node_key, tuis.as_ref())
+    {
+        return relay_to_tui(header, responder, control, tuis, routed, policy, activity).await;
     }
     if kind == ChannelKind::Native.as_str() {
         let host = served.native_host();
@@ -420,6 +456,81 @@ async fn serve_channel(
             });
         }
     }
+}
+
+/// The session `header` opens an `acp` or `native` channel to, and the
+/// link to the TUI of the node that holds it, while one does.
+fn routed(
+    header: &OpenHeader,
+    node_key: NodeId,
+    tuis: &dyn TuiSessions,
+) -> Option<(SessionId, TuiRoute)> {
+    let address = header.session.as_deref()?;
+    let kind = header.kind.as_str();
+    let session = if kind == ChannelKind::Acp.as_str() {
+        address.parse::<SessionRef>().ok()?.id()
+    } else if kind == ChannelKind::Native.as_str() {
+        native_session(address, node_key)?
+    } else {
+        return None;
+    };
+    Some((session, tuis.route(session)?))
+}
+
+/// Relays a channel the hub opened to a session a TUI of the node holds,
+/// header and bytes unchanged, to that TUI, which admits it again under its
+/// own policy. The relay ends once either side ends it, the TUI no longer
+/// holds the session over the link it was opened on, as when the session
+/// goes private or the TUI leaves, or the node turns linking off. A native
+/// channel is refused first while the node's own policy refuses any.
+async fn relay_to_tui(
+    header: OpenHeader,
+    responder: Responder,
+    control: Control,
+    tuis: Arc<dyn TuiSessions>,
+    (session, route): (SessionId, TuiRoute),
+    policy: Option<(LiveNodePolicy, Counter)>,
+    activity: Option<(LinkActivity, Hub)>,
+) {
+    if header.kind == ChannelKind::Native.as_str() {
+        let admitted = check_version(header.native_version)
+            .map_err(|_| CloseCode::VersionMismatch)
+            .and_then(|()| {
+                policy
+                    .as_ref()
+                    .map_or(Ok(()), |(policy, _)| native_allowed(&policy.in_effect()))
+            });
+        if let Err(code) = admitted {
+            tracing::debug!(?code, %session, "refused a native channel to a TUI's session");
+            let _ = responder.refuse(code);
+            return;
+        }
+    }
+    let _client = activity.map(|(activity, hub)| activity.client(&hub));
+    let disabled = async {
+        let Some((policy, admitted)) = &policy else {
+            return future::pending().await;
+        };
+        policy.disabled_since(*admitted).await;
+        CloseCode::LinkDisabled
+    };
+    let revoked = future::or(unrouted(tuis.as_ref(), session, route.generation), disabled);
+    relay(header, responder, control, route.link, revoked).await;
+}
+
+/// Resolves once no TUI holds `session` over the link of `generation`: the
+/// TUI let it go or made it private, or that link ended.
+async fn unrouted(tuis: &dyn TuiSessions, session: SessionId, generation: u64) -> CloseCode {
+    let mut changes = tuis.changes();
+    while tuis
+        .route(session)
+        .is_some_and(|route| route.generation == generation)
+    {
+        if changes.changed().await.is_err() {
+            break;
+        }
+    }
+    CloseCode::PolicyDenied
 }
 
 /// Bridges an ACP channel to the node's host through two pipes, as a
@@ -602,12 +713,26 @@ fn admit_native(
         .iter()
         .find(|held| held.id == session)
         .ok_or(CloseCode::PolicyDenied)?;
-    match policy {
-        Some(policy) if !policy.enabled => Err(CloseCode::LinkDisabled),
-        Some(policy) if policy.paused || !policy.reaches(Path::new(&held.project)) => {
-            Err(CloseCode::PolicyDenied)
-        }
-        _ => Ok(session),
+    let Some(policy) = policy else {
+        return Ok(session);
+    };
+    native_allowed(policy)?;
+    if policy.reaches(Path::new(&held.project)) {
+        Ok(session)
+    } else {
+        Err(CloseCode::PolicyDenied)
+    }
+}
+
+/// Refuses every native channel while the node's `policy` turns linking off
+/// or pauses remote control.
+fn native_allowed(policy: &PolicySnapshot) -> Result<(), CloseCode> {
+    if !policy.enabled {
+        Err(CloseCode::LinkDisabled)
+    } else if policy.paused {
+        Err(CloseCode::PolicyDenied)
+    } else {
+        Ok(())
     }
 }
 
@@ -1260,7 +1385,10 @@ mod tests {
     use tokio_tungstenite::accept_async_with_config;
     use url::Url;
 
-    use super::{Moves, NodeSession, Shown, admit_from_hub, admit_native, hear, inventory, told};
+    use super::{
+        Moves, NodeSession, Shown, admit_from_hub, admit_from_node, admit_native, hear, inventory,
+        told,
+    };
     use crate::events::{Activity, MAX_LISTED_SUBAGENTS};
     use crate::link::headless::NodePolicy;
     use crate::link::policy::LiveNodePolicy;
@@ -1637,6 +1765,28 @@ mod tests {
         let header = OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into()).on_behalf_of(acting);
 
         assert_eq!(admit_from_hub(&header).is_ok(), admitted);
+    }
+
+    #[test_case(ChannelKind::Acp, Some(device()), true, true ; "acp_to_a_session")]
+    #[test_case(ChannelKind::Acp, Some(device()), false, false ; "acp_to_no_session")]
+    #[test_case(ChannelKind::Acp, None, true, false ; "acp_for_no_one")]
+    #[test_case(ChannelKind::Native, Some(local()), true, true ; "native_to_a_session")]
+    #[test_case(ChannelKind::Native, Some(device()), true, false ; "native_for_a_device")]
+    #[test_case(ChannelKind::Http, Some(device()), true, false ; "http")]
+    #[test_case(ChannelKind::Agent, None, true, false ; "agent_host")]
+    #[test_case(ChannelKind::Mail, Some(local()), true, false ; "mail")]
+    fn a_tui_admits_only_the_channels_its_node_relays_to_one_session(
+        kind: ChannelKind,
+        acting: Option<Acting>,
+        to_a_session: bool,
+        admitted: bool,
+    ) {
+        let header = OpenHeader {
+            session: to_a_session.then(|| SessionId::generate().to_string()),
+            ..OpenHeader::new(kind, REQUEST.into(), CONTROLLER.into()).on_behalf_of(acting)
+        };
+
+        assert_eq!(admit_from_node(&header).is_ok(), admitted);
     }
 
     fn device() -> Acting {

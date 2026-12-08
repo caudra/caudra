@@ -513,6 +513,7 @@ impl TestNode {
                 model_tests: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
+                tuis: None,
             }));
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -855,6 +856,8 @@ struct Agent {
     stopped: AtomicBool,
     connections: AtomicUsize,
     marker: Option<SessionId>,
+    /// Lists none of `open` once set, as a host whose sessions went private.
+    hidden: AtomicBool,
 }
 
 impl Agent {
@@ -871,6 +874,9 @@ impl Agent {
 
 impl HostSessions for Agent {
     fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        if self.hidden.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
         Some(self.open.clone())
     }
 

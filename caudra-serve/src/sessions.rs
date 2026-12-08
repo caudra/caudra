@@ -546,22 +546,34 @@ pub(crate) async fn projects(
 }
 
 /// `GET /api/n/<node>/sessions/held`: the sessions another live process holds open,
-/// such as a TUI, so every row is one this server cannot open.
+/// such as a TUI, so every row is one this server cannot open. A session a
+/// TUI linked to this node runs is never offered for a take-over: it runs in
+/// that TUI, which a hub reaches through the node.
 pub(crate) async fn held(
     State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<HeldSession>>, SessionsRefusal> {
     let state_dir = state.state_dir.clone();
     let host = Arc::clone(&state.host);
+    let tuis = state.tuis.clone();
     let held = spawn_blocking(move || {
         let visible = host.session_visibility().snapshot(&state_dir)?;
-        Ok::<_, SessionError>(held_elsewhere(
-            || session_holders(&state_dir),
-            host.as_ref(),
-            &visible,
-        ))
+        let mut held = held_elsewhere(|| session_holders(&state_dir), host.as_ref(), &visible);
+        if let Some(tuis) = tuis {
+            let run: Vec<SessionId> = tuis.sessions().iter().map(|tui| tui.id).collect();
+            run_by_tuis(&mut held, &run);
+        }
+        Ok::<_, SessionError>(held)
     })
     .await??;
     Ok(Json(held))
+}
+
+/// Offers none of `held` that TUIs linked to the node `run` for a
+/// take-over.
+fn run_by_tuis(held: &mut [HeldSession], run: &[SessionId]) {
+    for held in held.iter_mut().filter(|held| run.contains(&held.id)) {
+        held.take_over = false;
+    }
 }
 
 /// The held sessions but the host's own, as [`split_holders`] tells them.
@@ -1630,5 +1642,15 @@ pub(crate) mod tests {
         let held: Vec<HeldSession> = get_ok(&server, HELD_PATH);
 
         assert_eq!(held, [HeldSession::new(theirs, their_holder.named_pid())]);
+    }
+
+    #[test]
+    fn held_offers_no_take_over_of_a_session_a_tui_of_the_node_runs() {
+        let (run, other) = (SessionId::generate(), SessionId::generate());
+        let mut held = [run, other].map(|id| HeldSession::new(id, Some(process::id())));
+
+        run_by_tuis(&mut held, &[run]);
+
+        assert_eq!(held.map(|held| held.take_over), [false, RELEASE_SUPPORTED]);
     }
 }

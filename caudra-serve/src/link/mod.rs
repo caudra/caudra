@@ -105,8 +105,8 @@ pub(crate) use api::{
 };
 use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
-pub(crate) use channels::HostedSessions;
 use channels::NativeHost;
+pub(crate) use channels::{HostedSessions, TuiSessions};
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, grant_node, invite_node,
     node_lines, remove_node, revoke_node,

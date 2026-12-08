@@ -90,13 +90,12 @@ impl Node {
             .any(|reached| reached == root)
     }
 
-    /// The TUI linked to the node that serves `root`.
-    fn serving(&self, root: &Path) -> Option<LinkedTuiView> {
-        let root = root.display().to_string();
+    /// The TUI linked to the node that announced `session`.
+    fn serving(&self, session: SessionId) -> Option<LinkedTuiView> {
         self.links
             .tuis()
             .into_iter()
-            .find(|tui| tui.policy.roots.contains(&root))
+            .find(|tui| tui.sessions.contains(&session))
     }
 
     fn linked(&self, instance: &Locator) -> Option<LinkedTuiView> {
@@ -226,22 +225,22 @@ fn a_node_tracks_each_tui_its_sessions_and_folders_until_it_leaves() {
 
     let first = tui(&storage, &first_root, first_session);
     let second = tui(&storage, &second_root, second_session);
-    let announced = |root: &Path, session| {
-        node.serving(root)
+    let announced = |session| {
+        node.serving(session)
             .is_some_and(|tui| tui.sessions == [session])
     };
     eventually(NEVER_ANNOUNCED, || {
-        announced(&first_root, first_session) && announced(&second_root, second_session)
+        announced(first_session) && announced(second_session)
     });
     let (first_view, second_view) = (
-        node.serving(&first_root).unwrap(),
-        node.serving(&second_root).unwrap(),
+        node.serving(first_session).unwrap(),
+        node.serving(second_session).unwrap(),
     );
     let reached = (node.reaches(&first_root), node.reaches(&second_root));
     let holders = (node.holder(first_session), node.holder(second_session));
     first.disconnect().unwrap();
     eventually(NEVER_LEFT, || {
-        node.serving(&first_root).is_none() && !node.reaches(&first_root)
+        node.serving(first_session).is_none() && !node.reaches(&first_root)
     });
     let left = (
         node.holder(first_session),
@@ -272,11 +271,12 @@ fn a_tui_shows_no_link_to_the_node_whether_or_not_one_runs() {
     let state = private_dir();
     let storage = state_dir(&state);
     let [node_root, tui_root] = [NODE_ROOT, FIRST_ROOT].map(|name| folder(&state, name));
-    let tui = tui(&storage, &tui_root, SessionId::generate());
+    let session = SessionId::generate();
+    let tui = tui(&storage, &tui_root, session);
 
     let alone = tui.control().status().hubs;
     let node = Node::start(&storage, &node_root);
-    eventually(NEVER_LINKED, || node.serving(&tui_root).is_some());
+    eventually(NEVER_LINKED, || node.serving(session).is_some());
     let linked = tui.control().status().hubs;
     tui.disconnect().unwrap();
     node.stop().unwrap();
@@ -290,8 +290,9 @@ fn a_tui_links_again_to_a_node_that_restarts() {
     let state = private_dir();
     let storage = state_dir(&state);
     let [node_root, tui_root] = [NODE_ROOT, FIRST_ROOT].map(|name| folder(&state, name));
-    let tui = tui(&storage, &tui_root, SessionId::generate());
-    let linked = |node: &Node| node.serving(&tui_root).is_some() && node.reaches(&tui_root);
+    let session = SessionId::generate();
+    let tui = tui(&storage, &tui_root, session);
+    let linked = |node: &Node| node.serving(session).is_some() && node.reaches(&tui_root);
 
     let first = Node::start(&storage, &node_root);
     eventually(NEVER_LINKED, || linked(&first));
@@ -309,13 +310,14 @@ fn turning_linking_off_in_a_tui_ends_its_link_to_the_node() {
     let storage = state_dir(&state);
     let [node_root, tui_root] = [NODE_ROOT, FIRST_ROOT].map(|name| folder(&state, name));
     let node = Node::start(&storage, &node_root);
-    let tui = tui(&storage, &tui_root, SessionId::generate());
-    let linked = || node.serving(&tui_root).is_some() && node.reaches(&tui_root);
+    let session = SessionId::generate();
+    let tui = tui(&storage, &tui_root, session);
+    let linked = || node.serving(session).is_some() && node.reaches(&tui_root);
 
     eventually(NEVER_LINKED, linked);
     tui.set_enabled(false).unwrap();
     eventually(NEVER_LEFT, || {
-        node.serving(&tui_root).is_none() && !node.reaches(&tui_root)
+        node.serving(session).is_none() && !node.reaches(&tui_root)
     });
     tui.set_enabled(true).unwrap();
     eventually(NEVER_RELINKED, linked);

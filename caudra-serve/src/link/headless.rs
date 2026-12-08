@@ -679,30 +679,6 @@ impl LinkedProcess {
             Timestamp::now(),
         )?;
         let identity = store.identity().public().clone();
-        let node_state = Arc::new(NodeState {
-            auth: Arc::new(Auth::new(Secret::generate()?, devices)),
-            stop: stop.clone(),
-            sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
-            host: Arc::clone(&acp),
-            terminals: Arc::clone(&terminals),
-            state_dir: state_dir.clone(),
-            take_overs: TakeOvers::new(None),
-            projects: Arc::clone(&projects),
-            frame_prefix: format!("{FRAMES_PREFIX}{}", identity.node_id()),
-            policy: Some(policy.clone()),
-            kind: kind.clone(),
-            diffs: Arc::default(),
-            pages: Default::default(),
-            merges: Arc::default(),
-            credentials: Arc::new(Credentials::new(credentials::registry())),
-            config_path: caudra_config::global_config_path(),
-            managers: Some(store.managers()),
-            limits,
-            model_tests: Arc::default(),
-            mcp_sign_ins: McpSignIns::default(),
-            hub_lending: None,
-        });
-        let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),
             status,
@@ -730,7 +706,7 @@ impl LinkedProcess {
         let hello = Hello {
             label: label.or_else(host_label),
             policy: policy.snapshot().wire(),
-            ..hello(&identity, holder.instance.clone(), kind)
+            ..hello(&identity, holder.instance.clone(), kind.clone())
         };
         #[cfg(unix)]
         let tui_links = headless
@@ -751,7 +727,32 @@ impl LinkedProcess {
             tenures: Arc::default(),
         });
         #[cfg(not(unix))]
-        let relayed = None;
+        let relayed: Option<Relayed> = None;
+        let node_state = Arc::new(NodeState {
+            auth: Arc::new(Auth::new(Secret::generate()?, devices)),
+            stop: stop.clone(),
+            sockets: Arc::new(Sockets::new(SOCKET_LIMITS)),
+            host: Arc::clone(&acp),
+            terminals: Arc::clone(&terminals),
+            state_dir: state_dir.clone(),
+            take_overs: TakeOvers::new(None),
+            projects: Arc::clone(&projects),
+            frame_prefix: format!("{FRAMES_PREFIX}{}", identity.node_id()),
+            policy: Some(policy.clone()),
+            kind,
+            diffs: Arc::default(),
+            pages: Default::default(),
+            merges: Arc::default(),
+            credentials: Arc::new(Credentials::new(credentials::registry())),
+            config_path: caudra_config::global_config_path(),
+            managers: Some(store.managers()),
+            limits,
+            model_tests: Arc::default(),
+            mcp_sign_ins: McpSignIns::default(),
+            hub_lending: None,
+            tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
+        });
+        let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let dialer = Arc::new(Dialer {
             hello,
             store: Arc::new(store),

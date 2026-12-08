@@ -1,39 +1,55 @@
 //! A `caudra node` shows each paired hub the sessions of the TUIs of its
 //! state as its own: the hub sees one process for the machine, which holds
 //! each TUI's sessions, and never the TUIs themselves while the node runs.
+//! A channel the hub opens to one of those sessions reaches the TUI that
+//! holds it through the node, until the TUI no longer does.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_config::LinkService;
 use caudra_link::control::{
     Control, Counter, Holder, Inventory, InventorySession, Message, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
+use caudra_link::testing::verified_local;
+use caudra_link::transport::memory_pair;
+use caudra_link::{
+    Acceptor, Acting, ChannelKind, CloseCode, Link, LinkError, LinkOptions, NodeIdentity,
+    OpenHeader, Session,
+};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::{OpenSession, SessionName};
-use serde_json::Value;
+use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::watch;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
-use super::headless::{parts, run, state_dir};
-use super::native::NativeLink;
+use super::headless::{StopOnDrop, parts, run, state_dir};
+use super::native::{Echo, NativeLink, Shown};
 use super::{
-    Agent, HUB_LABEL, INSTANCE_FIELD, INSTANCES_FIELD, KIND_FIELD, NODE_FIELD, NoSessions, Rig,
-    Showing, StatusStream, WAIT, dialer_holding, eventually, told_status,
+    Agent, HUB_LABEL, INITIALIZE, INSTANCE_FIELD, INSTANCES_FIELD, KIND_FIELD, NODE_FIELD,
+    NoSessions, PROMPT, PROTOCOL_VERSION, Rig, Showing, Socket, StatusStream, WAIT, dialer_holding,
+    eventually, told_status,
 };
-use crate::link::WORKING;
-use crate::link::channels::{Relayed, Told, TuiSession, TuiSessions};
+use crate::link::channels::{
+    Relayed, Served, Told, TuiRoute, TuiSession, TuiSessions, admit_from_node, serve_link,
+};
 use crate::link::controls::LinkPhase;
 use crate::link::dial::{Hub, LinkStore};
-use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
-use crate::link::moves::Runner;
-use crate::test_server::private_dir;
+use crate::link::headless::{LinkedProcess, NodeError, NodeParts, pair_hub};
+use crate::link::moves::{Moves, Runner};
+use crate::link::tui_links::StateKeyOnly;
+use crate::link::{WORKING, hello};
+use crate::test_server::{private_dir, projects_of};
 
 const NODE_ROOT: &str = "node-root";
 const TUI_ROOT: &str = "tui-root";
@@ -48,10 +64,18 @@ const NEVER_ANNOUNCED: &str = "the node never announced what the test waited for
 const NEVER_ONE_INSTANCE: &str = "the hub never listed the machine as the node alone";
 const NEVER_TUI_INSTANCE: &str = "the TUI never linked to the hub itself";
 const NEVER_LEFT_TO_THE_NODE: &str = "the TUI kept its own link to the hub beside the node's";
+const NEVER_ANSWERED: &str = "the relayed channel never answered";
+const NEVER_ENDED: &str = "the node kept a channel to a session its TUI no longer holds";
+const REQUEST: &str = "request";
+const CONTROLLER: &str = "controller";
+const ECHOED: &[u8] = b"frames both ways";
+const TUI_GENERATION: u64 = 1;
 
-/// What the TUIs behind a node run, as the test sets it.
+/// What the TUIs behind a node run, as the test sets it, each reached over
+/// one link once the test sets it.
 struct Behind {
     sessions: Mutex<Vec<TuiSession>>,
+    link: Mutex<Option<Link>>,
     changes: watch::Sender<()>,
     lists: watch::Sender<()>,
 }
@@ -60,6 +84,7 @@ impl Behind {
     fn new(sessions: Vec<TuiSession>) -> Arc<Self> {
         Arc::new(Self {
             sessions: Mutex::new(sessions),
+            link: Mutex::default(),
             changes: watch::Sender::new(()),
             lists: watch::Sender::new(()),
         })
@@ -69,6 +94,10 @@ impl Behind {
         *self.sessions.lock().unwrap_or_else(PoisonError::into_inner) = sessions;
         self.changes.send_replace(());
     }
+
+    fn reach_over(&self, link: Link) {
+        *self.link.lock().unwrap_or_else(PoisonError::into_inner) = Some(link);
+    }
 }
 
 impl TuiSessions for Behind {
@@ -77,6 +106,21 @@ impl TuiSessions for Behind {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn route(&self, session: SessionId) -> Option<TuiRoute> {
+        let link = self
+            .link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        self.sessions()
+            .iter()
+            .any(|shown| shown.id == session)
+            .then_some(TuiRoute {
+                link,
+                generation: TUI_GENERATION,
+            })
     }
 
     fn changes(&self) -> watch::Receiver<()> {
@@ -244,17 +288,21 @@ fn paired(rig: &Rig) -> (TempDir, StateDir, String) {
     (state, storage, id)
 }
 
-/// A TUI of `storage` serving `root`, whose host holds `session` and names
-/// it as it answers `initialize`.
-fn tui(storage: &StateDir, root: &Path, session: SessionId) -> LinkedProcess {
-    let host = Arc::new(Agent {
+/// A host that holds `session` in `root` and names it as it answers
+/// `initialize`.
+fn holding(root: &Path, session: SessionId) -> Arc<Agent> {
+    Arc::new(Agent {
         open: vec![OpenSession {
             id: session,
             cwd: Some(root.to_path_buf()),
         }],
         marker: Some(session),
         ..Agent::default()
-    });
+    })
+}
+
+/// A TUI of `storage` serving `root` with `host`.
+fn tui(storage: &StateDir, root: &Path, host: Arc<Agent>) -> LinkedProcess {
     LinkedProcess::tui(
         LinkStore::open(storage.persistent_path()).unwrap(),
         NodeParts {
@@ -303,7 +351,7 @@ fn a_paired_hub_sees_a_node_and_its_tui_as_one_process_until_the_tui_leaves() {
     let node_instance = only_node(&rig, &id);
 
     let mut stream = StatusStream::open(&rig);
-    let tui = tui(&storage, &tui_root, session);
+    let tui = tui(&storage, &tui_root, holding(&tui_root, session));
     let held = stream.until(&rig, |_, status| {
         of(session)(status)
             && status[HELD_BY_FIELD][KIND_FIELD] == TUI_KIND
@@ -340,7 +388,7 @@ fn a_tui_links_its_paired_hub_itself_only_while_no_node_runs() {
                 && status.get(OFFLINE_FIELD).is_none()
         }
     };
-    let tui = tui(&storage, &tui_root, session);
+    let tui = tui(&storage, &tui_root, holding(&tui_root, session));
     let mut stream = StatusStream::open(&rig);
     let alone = stream.until(&rig, |_, status| held_by(TUI_KIND)(status));
 
@@ -372,4 +420,252 @@ fn a_tui_links_its_paired_hub_itself_only_while_no_node_runs() {
         again[HELD_BY_FIELD][INSTANCE_FIELD],
         alone[HELD_BY_FIELD][INSTANCE_FIELD]
     );
+}
+
+/// A TUI of the node whose key is `node_key`, linked to it over memory as
+/// a TUI links to its node, serving `session` with [`Echo`] as its host,
+/// and the node's end of that link.
+async fn echoing_tui(node_key: NodeId, session: SessionId) -> (Link, Arc<Echo>, TempDir) {
+    let state = private_dir();
+    let root = state.path().canonicalize().unwrap();
+    let identity = NodeIdentity::load_or_create(&root).unwrap();
+    let acceptor = Acceptor::new(NodeIdentity::load_or_create(&root).unwrap(), StateKeyOnly);
+    let (tui_frames, node_frames) = memory_pair();
+    let (tui_session, node_session) = futures_util::try_join!(
+        Session::local(verified_local(tui_frames), &identity, true),
+        acceptor.accept_local(verified_local(node_frames), true),
+    )
+    .unwrap();
+    let node_identity = tui_session.peer_identity().clone();
+    let instance = random_id().unwrap();
+    let options = |kind, authorize: fn(&OpenHeader) -> Result<(), LinkError>| LinkOptions {
+        addresses: Vec::new(),
+        hello: hello(identity.public(), random_id().unwrap(), kind),
+        link_epoch: Counter(TUI_GENERATION),
+        authorize: Arc::new(authorize),
+    };
+    let (tui_link, tui_driver) =
+        Link::start(tui_session, options(ProcessKind::Tui, admit_from_node)).unwrap();
+    let (node_link, node_driver) = Link::start(
+        node_session,
+        options(ProcessKind::Headless, |_| {
+            Err(LinkError::Closed(CloseCode::PolicyDenied))
+        }),
+    )
+    .unwrap();
+    tokio::spawn(tui_driver);
+    tokio::spawn(node_driver);
+    let host = Arc::new(Echo::default());
+    let served = Served {
+        node: Arc::clone(&host) as _,
+        sessions: Arc::new(Shown(session)),
+        holder: Holder {
+            instance: instance.clone(),
+            kind: ProcessKind::Tui,
+        },
+        projects: Arc::new(projects_of(&StateDir::from_path(root))),
+        node_key,
+        moves: Moves {
+            instance,
+            tenures: Arc::default(),
+            releases: None,
+        },
+        relayed: None,
+    };
+    tokio::spawn(
+        async move { serve_link(tui_link, &node_identity, served, None, None, None).await },
+    );
+    (node_link, host, state)
+}
+
+/// A native channel to the session at `address`, for a process of the
+/// hub's machine.
+fn native_header(address: Option<String>) -> OpenHeader {
+    OpenHeader {
+        session: address,
+        native_version: Some(NATIVE_PROTOCOL_VERSION),
+        ..OpenHeader::new(ChannelKind::Native, REQUEST.into(), CONTROLLER.into())
+    }
+    .on_behalf_of(Some(Acting::Local {
+        instance: random_id().unwrap(),
+    }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_relays_a_native_channel_to_its_tui_until_the_tui_no_longer_shows_the_session() {
+    let session = SessionId::generate();
+    let behind = Behind::new(Vec::new());
+    let link = NativeLink::relaying(
+        Arc::new(NoSessions),
+        Relayed {
+            tuis: Arc::clone(&behind) as _,
+            tenures: Arc::default(),
+        },
+    )
+    .await;
+    let (to_tui, host, _state) = echoing_tui(link.node_key.parse().unwrap(), session).await;
+    behind.reach_over(to_tui);
+    behind.set(vec![run_by(session, &link.instance, None)]);
+    let open = || async {
+        time::timeout(WAIT, link.hub.open(native_header(link.address(session))))
+            .await
+            .expect(NEVER_ANSWERED)
+    };
+
+    let mut channel = open().await.unwrap();
+    channel.write_all(ECHOED).await.unwrap();
+    let mut echoed = vec![0; ECHOED.len()];
+    time::timeout(WAIT, channel.read_exact(&mut echoed))
+        .await
+        .expect(NEVER_ANSWERED)
+        .unwrap();
+    behind.set(Vec::new());
+    let mut rest = Vec::new();
+    time::timeout(WAIT, channel.read_to_end(&mut rest))
+        .await
+        .expect(NEVER_ENDED)
+        .ok();
+    let refused = open().await.map(drop).map_err(|error| error.close_code());
+
+    assert_eq!(echoed, ECHOED);
+    assert_eq!(host.joined(), [(session, CONTROLLER.to_owned())]);
+    assert_eq!(refused, Err(CloseCode::PolicyDenied));
+}
+
+/// A JSON-RPC request.
+fn request(id: u64, method: &str, params: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+}
+
+/// The name the agent that answered `initialize` among `heard` gave.
+fn agent_name(heard: &[Value]) -> &Value {
+    &heard
+        .iter()
+        .find(|frame| frame.get("result").is_some())
+        .unwrap()["result"]["agentInfo"]["name"]
+}
+
+/// A node of a state a hub paired, and a TUI of it whose host holds a
+/// session, while they run.
+struct Relaying {
+    id: String,
+    tui: LinkedProcess,
+    host: Arc<Agent>,
+    _node: (StopOnDrop, Receiver<Result<(), NodeError>>),
+    _state: TempDir,
+}
+
+impl Relaying {
+    /// A node of a state `rig`'s hub paired, whose host names `marker` as
+    /// it answers `initialize`, and a TUI of it holding `session`, once the
+    /// hub shows `session` held through the node.
+    fn start(rig: &Rig, marker: SessionId, session: SessionId) -> Self {
+        let (state, storage, id) = paired(rig);
+        let [node_root, tui_root] = [NODE_ROOT, TUI_ROOT].map(|name| folder(&state, name));
+        let (stop, _, ended) = run(
+            LinkStore::open(storage.persistent_path()).unwrap(),
+            NodeParts {
+                acp: Arc::new(Agent {
+                    marker: Some(marker),
+                    ..Agent::default()
+                }),
+                ..parts(&storage, &node_root, LinkService::ALL.into(), false)
+            },
+        );
+        rig.until_online(&id, true);
+        let node_instance = only_node(rig, &id);
+        let mut stream = StatusStream::open(rig);
+        let host = holding(&tui_root, session);
+        let tui = tui(&storage, &tui_root, Arc::clone(&host));
+        stream.until(rig, |_, status| {
+            of(session)(status)
+                && status[HELD_BY_FIELD][KIND_FIELD] == TUI_KIND
+                && status[HELD_BY_FIELD][INSTANCE_FIELD] == node_instance
+        });
+        Self {
+            id,
+            tui,
+            host,
+            _node: (stop, ended),
+            _state: state,
+        }
+    }
+
+    /// The ACP socket of the hub's `rig` kept to `session` on the node.
+    fn open(&self, rig: &Rig, session: SessionId) -> Socket {
+        rig.open_acp_selected(&self.id, &[(SESSION_FIELD, &session.to_string())])
+    }
+}
+
+fn initialize() -> Value {
+    request(
+        1,
+        INITIALIZE,
+        json!({ "protocolVersion": PROTOCOL_VERSION }),
+    )
+}
+
+#[test]
+fn a_paired_hub_reaches_a_tuis_session_through_the_node_and_anything_else_in_the_node() {
+    let rig = Rig::start();
+    let (session, node_marker, unknown) = (
+        SessionId::generate(),
+        SessionId::generate(),
+        SessionId::generate(),
+    );
+    let relaying = Relaying::start(&rig, node_marker, session);
+
+    let mut kept = relaying.open(&rig, session);
+    let started = rig.exchange(&mut kept, initialize());
+    let prompted = rig.exchange(
+        &mut kept,
+        request(2, PROMPT, json!({ "sessionId": session.to_string() })),
+    );
+    let mut unscoped = rig.open_acp(&relaying.id);
+    let fresh = rig.exchange(&mut unscoped, initialize());
+    let mut refused = relaying.open(&rig, unknown);
+    let refusal = rig.close_code(&mut refused);
+    relaying.tui.disconnect().unwrap();
+
+    assert_eq!(*agent_name(&started), session.to_string());
+    assert!(
+        prompted
+            .iter()
+            .any(|frame| frame["id"] == 2 && frame.get("result").is_some()),
+        "{prompted:?}"
+    );
+    assert_eq!(*agent_name(&fresh), node_marker.to_string());
+    assert_eq!(refusal, Some(CloseCode::PolicyDenied.websocket_code()));
+}
+
+#[test]
+fn a_node_closes_a_relayed_channel_once_its_session_goes_private_and_refuses_another() {
+    let rig = Rig::start();
+    let session = SessionId::generate();
+    let relaying = Relaying::start(&rig, SessionId::generate(), session);
+
+    let mut kept = relaying.open(&rig, session);
+    let started = rig.exchange(&mut kept, initialize());
+    relaying.host.hidden.store(true, Ordering::Relaxed);
+    rig.close_code(&mut kept);
+    let mut again = relaying.open(&rig, session);
+    let refusal = rig.close_code(&mut again);
+    relaying.tui.disconnect().unwrap();
+
+    assert_eq!(*agent_name(&started), session.to_string());
+    assert_eq!(refusal, Some(CloseCode::PolicyDenied.websocket_code()));
+}
+
+#[test]
+fn a_node_closes_a_relayed_channel_once_its_tui_leaves() {
+    let rig = Rig::start();
+    let session = SessionId::generate();
+    let relaying = Relaying::start(&rig, SessionId::generate(), session);
+
+    let mut kept = relaying.open(&rig, session);
+    let started = rig.exchange(&mut kept, initialize());
+    relaying.tui.disconnect().unwrap();
+    rig.close_code(&mut kept);
+
+    assert_eq!(*agent_name(&started), session.to_string());
 }
