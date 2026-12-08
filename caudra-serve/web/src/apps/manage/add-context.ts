@@ -11,16 +11,21 @@ export function addedToChat(label: string): string {
   return `Added ${label} to the chat`
 }
 
-/** Adds a context from an app's pages to the composer of the session the workspace behind them shows. `add` is null
- * while no session is open, and `unavailable` then says why. Every Add to chat on the app pages goes through here. */
-export function useAddAppContext(): { add: ((context: Context) => void) | null; unavailable: string | null } {
+/** Adds a context from an app's pages to the composer of the session the workspace behind them shows, and says
+ * whether it did. While no session is open, `unavailable` says why and `add` says it too. Every Add to chat on the
+ * app pages goes through here. */
+export function useAddAppContext(): { add: (context: Context) => boolean; unavailable: string | null } {
   const { sessionId } = usePanel()
   const addContext = useApp((state) => state.addContext)
   const openSession = useOpenSession()
-  if (sessionId === null) return { add: null, unavailable: OPEN_A_SESSION }
   const add = (context: Context) => {
-    if (!addContext(sessionId, context)) return
+    if (sessionId === null) {
+      toast.error(OPEN_A_SESSION)
+      return false
+    }
+    if (!addContext(sessionId, context)) return false
     toast.success(addedToChat(context.label), { action: { label: OPEN_CHAT, onClick: () => openSession(sessionId) } })
+    return true
   }
-  return { add, unavailable: null }
+  return { add, unavailable: sessionId === null ? OPEN_A_SESSION : null }
 }

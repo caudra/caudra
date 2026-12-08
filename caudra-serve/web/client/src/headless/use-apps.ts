@@ -2,13 +2,14 @@ import { useEffect, useRef, useState } from "react"
 
 import { NoApp, RevisionChanged, RollbackConfirmNeeded, type AppDetail, type AppRun, type AppSource, type AppsApi, type Occurrence, type Paged, type RollbackConfirmRequest } from "@/apps/api"
 import { withNewest, withOlder } from "@/apps/runs"
+import { sourceReader } from "@/apps/source"
 import type { AppChange } from "@/events/stream"
 import { errorMessage } from "@/lib/error-message"
 import { useApp } from "@/store"
 
 export const ROLLBACK_MOVED = "The app changed since this page read it. Check its revisions again before you roll back."
-/** Each server's revision sources read so far, by app and digest. A digest names its files for good, so they are read once. */
-const sources = new WeakMap<AppsApi, Map<string, Promise<AppSource>>>()
+/** Each server's reader of revision sources. */
+const readers = new WeakMap<AppsApi, (app: string, revision: string) => Promise<AppSource>>()
 const NO_REVISION: SourceView = { state: "ready", source: { revision: "", files: [] } }
 const LOADING_SOURCE: SourceView = { state: "loading" }
 
@@ -177,15 +178,9 @@ export function useAppRun(app: string, run: string) {
 export type SourceView = { state: "loading" } | { state: "ready"; source: AppSource } | { state: "failed"; message: string }
 
 function readSource(api: AppsApi, app: string, revision: string): Promise<AppSource> {
-  const read = sources.get(api) ?? new Map<string, Promise<AppSource>>()
-  sources.set(api, read)
-  const key = `${app}\n${revision}`
-  const cached = read.get(key)
-  if (cached) return cached
-  const reading = api.source(app, revision)
-  read.set(key, reading)
-  reading.catch(() => read.delete(key))
-  return reading
+  const read = readers.get(api) ?? sourceReader(api.source)
+  readers.set(api, read)
+  return read(app, revision)
 }
 
 /** Every file of revision `revision` of app `app`, or none for no revision. */

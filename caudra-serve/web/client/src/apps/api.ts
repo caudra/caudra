@@ -176,11 +176,13 @@ const rolledBackSchema = z.object({ revision: z.string(), previous: z.string().n
 const sourceFileSchema = z.object({
   path: z.string(),
   bytes: z.number(),
-  /** The content's SHA-256, which tells two revisions' files apart without their text. */
-  sha256: z.string(),
-  /** Null when `omitted` says why. */
+  /** The content's id, the same for two files exactly when their content is, which tells two revisions' files apart
+   * without their text. */
+  id: z.string(),
+  /** Null when `omitted` says why: `too_large` for a file past the per-file limit, `over_budget` for one after files
+   * that filled the answer's limit. */
   text: z.string().nullable(),
-  omitted: z.enum(["binary", "too_large"]).nullable(),
+  omitted: z.enum(["binary", "too_large", "over_budget"]).nullable(),
 })
 const sourceSchema = z.object({ revision: z.string(), files: z.array(sourceFileSchema) })
 
@@ -282,7 +284,7 @@ export interface AppsApi {
   /** Uninstalls the app while `revision` is still active. Throws `RevisionChanged`. */
   uninstall: (app: string, revision: string) => Promise<void>
   /** Every file of `revision`, which must be in the app's history. */
-  source: (app: string, revision: string, signal?: AbortSignal) => Promise<AppSource>
+  source: (app: string, revision: string) => Promise<AppSource>
 }
 
 export function appPath(app: string): string {
@@ -400,6 +402,6 @@ export function appsApi(fetch: Fetch, storage: TokenStorage): AppsApi {
         throw error
       }
     },
-    source: async (app, revision, signal) => sourceSchema.parse(await send(`${appPath(app)}/revisions/${encodeURIComponent(revision)}/source`, { signal })),
+    source: async (app, revision) => sourceSchema.parse(await send(`${appPath(app)}/revisions/${encodeURIComponent(revision)}/source`, {})),
   }
 }

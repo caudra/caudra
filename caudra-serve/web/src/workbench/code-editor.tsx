@@ -26,6 +26,12 @@ import { useWordWrap } from "./word-wrap-setting"
 
 const minimapSlot = new Compartment()
 const compareSlot = new Compartment()
+const separatorSlot = new Compartment()
+const CRLF = "\r\n"
+const LF = "\n"
+
+/** The line break `text` uses, which the editor splits it by and joins it with again. */
+const lineBreakOf = (text: string) => (text.includes(CRLF) ? CRLF : LF)
 
 /** `cite` makes what the person selects into the context the composer quotes, in place of lines of `path`.
  * `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
@@ -54,7 +60,7 @@ export default function CodeEditor(props: Props) {
       extensions: [
         EditorView.cspNonce.of(getNonce() ?? ""), EditorState.readOnly.of(!current.current.onChange), lineNumbers(), changeGutter, folding, drawSelection(), highlightActiveLine(),
         highlight.of(highlighting()), wrapSlot.of(wordWrap(wrap)), occurrences,
-        EditorState.lineSeparator.of(current.current.value.includes("\r\n") ? "\r\n" : "\n"),
+        separatorSlot.of(EditorState.lineSeparator.of(lineBreakOf(current.current.value))),
         find, current.current.onChange ? editing({ path: props.path, save: () => current.current.save?.() }) : reading({ path: props.path }),
         EditorView.contentAttributes.of({ "aria-label": `Editor for ${props.path}`, spellcheck: "false", autocapitalize: "off", autocorrect: "off" }),
         EditorView.updateListener.of(update => {
@@ -119,7 +125,10 @@ export default function CodeEditor(props: Props) {
   }, [comparable, props.path])
   useEffect(() => {
     const editor = view.current
-    if (editor && editor.state.sliceDoc() !== props.value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: props.value } })
+    if (!editor || editor.state.sliceDoc() === props.value) return
+    const lineBreak = lineBreakOf(props.value)
+    if (editor.state.lineBreak !== lineBreak) editor.dispatch({ effects: separatorSlot.reconfigure(EditorState.lineSeparator.of(lineBreak)) })
+    editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: props.value } })
   }, [props.value])
   useEffect(() => {
     if (view.current && (props.intel || props.problems)) updateDiagnostics(view.current, props.path, props.intel, props.problems)

@@ -53,7 +53,9 @@ interface ListCardProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
   meta?: ReactNode
   /** Opens the row's details when its title is pressed. */
   onOpen?: () => void
-  /** A press anywhere on the card outside its controls opens it too. The title stays its one keyboard stop. */
+  /** A press anywhere on the card outside its controls opens it too, at once, so the first press of a double click
+   * opens it as well: waiting to tell the two apart would slow every open. A drag that selects text does not open it.
+   * The title stays its one keyboard stop. */
   wholeCard?: boolean
   /** A control before the icon, such as a box that chooses the row. */
   leading?: ReactNode

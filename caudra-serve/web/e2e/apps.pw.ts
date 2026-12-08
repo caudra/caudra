@@ -223,10 +223,12 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
   await page.keyboard.press("ControlOrMeta+Home")
   await page.keyboard.press("Shift+ArrowDown")
   await page.keyboard.press("Shift+ArrowDown")
+  const cited = `app ${name}@${revision.slice(0, SHORT_DIGEST)}:app.ts:1-2`
+  await page.keyboard.press("ControlOrMeta+Shift+L")
+  await expect(page.locator("[data-sonner-toast]").filter({ hasText: cited }), "the cite shortcut adds the lines from the app's page").toBeVisible()
+  expect(new URL(page.url()).pathname, "and leaves the page where it is").toBe(`/hub/apps/${name}`)
   await editor.locator(".cm-line").first().click({ button: "right", position: { x: 4, y: 4 } })
   await page.getByRole("menuitem", { name: /^Add to chat/ }).click()
-  await page.getByRole("button", { name: "Open chat", exact: true }).click()
-  await expect(page.getByTestId("context-chip").filter({ visible: true }), "the selected lines join the session's message box, named by app, revision, file, and lines").toContainText(
-    `app ${name}@${revision.slice(0, SHORT_DIGEST)}:app.ts:1-2`
-  )
+  await page.getByRole("button", { name: "Open chat", exact: true }).first().click()
+  await expect(page.getByTestId("context-chip").filter({ visible: true }), "the selected lines join the session's message box, named by app, revision, file, and lines").toContainText(cited)
 })

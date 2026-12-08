@@ -9,7 +9,6 @@
 //! the run resolved already hidden.
 
 use std::collections::BTreeMap;
-use std::str;
 use std::sync::Arc;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -18,8 +17,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use caudra_agent::apps::connections;
 use caudra_agent::code::apps::{RollbackPlan, plan_rollback, web_rollback_refusal};
 use caudra_agent::code::names::is_reserved;
@@ -38,7 +35,6 @@ use caudra_storage::id::AppRunId;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::{
     AppFrames, Conflict, ConnectionView, NO_APP, NOT_A_BROWSER, ToolView, blocking, failed, frames,
@@ -62,7 +58,8 @@ const SOURCE_PATH: &str = "/api/apps/{name}/revisions/{revision}/source";
 const DEFAULT_PAGE: usize = 50;
 /// The largest file whose text a source answer carries.
 const MAX_SOURCE_FILE_BYTES: usize = 512 * 1024;
-/// How much text one source answer carries at most; files past it, in path order, come without.
+/// How much text one source answer carries at most. Files take from it in path order, and a file
+/// that no longer fits comes without its text while a smaller one after it may still fit.
 const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const NO_RUN: &str = "The app has no run with this id.\n";
 pub(crate) const NO_TRIGGER: &str = "The app's active revision has no trigger with this name.\n";
@@ -340,20 +337,24 @@ struct SourceReply {
 #[derive(Serialize)]
 struct SourceFile {
     path: String,
-    bytes: usize,
-    /// Its content's SHA-256, base64, which tells two revisions' files apart without their text.
-    sha256: String,
+    bytes: u64,
+    /// Its content's object id, the same for two files exactly when their content is, which
+    /// tells two revisions' files apart without their text.
+    id: String,
     /// `None` when `omitted` says why.
     text: Option<String>,
     omitted: Option<Omitted>,
 }
 
 /// Why a source file comes without its text.
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Omitted {
     Binary,
+    /// Past [`MAX_SOURCE_FILE_BYTES`].
     TooLarge,
+    /// The files before it in path order took what [`MAX_SOURCE_BYTES`] leaves.
+    OverBudget,
 }
 
 /// Why a rollback did not run.
@@ -839,7 +840,8 @@ async fn uninstall(
 }
 
 /// `GET /api/apps/{name}/revisions/{revision}/source`: every file of a revision in the app's
-/// history, read and checked against its digest, with the text of each text file.
+/// history, with the text of each text file that fits, read one file at a time and checked
+/// against its object id.
 async fn source(
     State(state): State<Arc<AppState>>,
     Path((name, revision)): Path<(String, String)>,
@@ -856,38 +858,51 @@ fn source_files(apps: &Apps, name: &str, digest: &str) -> Result<SourceReply, In
         return Err(InvokeError::NotInstalled(name.to_owned()));
     }
     let revision = store.revision(name, Some(digest))?;
-    let bundle = store.bundle(&revision)?;
     let mut budget = MAX_SOURCE_BYTES;
-    let files = bundle
-        .files()
-        .iter()
-        .map(|(path, content)| source_file(path, content, &mut budget))
-        .collect();
+    let files = store
+        .files(&revision)?
+        .into_iter()
+        .map(|file| {
+            let (text, omitted) =
+                match source_text(file.bytes, &mut budget, || store.read_file(&file))? {
+                    Ok(text) => (Some(text), None),
+                    Err(why) => (None, Some(why)),
+                };
+            Ok(SourceFile {
+                id: file.id(),
+                path: file.path,
+                bytes: file.bytes,
+                text,
+                omitted,
+            })
+        })
+        .collect::<Result<_, StoreError>>()?;
     Ok(SourceReply {
         revision: revision.digest,
         files,
     })
 }
 
-/// `content` as a source answer carries it, its text taken out of `budget`.
-fn source_file(path: &str, content: &[u8], budget: &mut usize) -> SourceFile {
-    let (text, omitted) = match str::from_utf8(content) {
-        Ok(text) if text.contains('\0') => (None, Some(Omitted::Binary)),
-        Err(_) => (None, Some(Omitted::Binary)),
-        Ok(_) if content.len() > MAX_SOURCE_FILE_BYTES.min(*budget) => {
-            (None, Some(Omitted::TooLarge))
+/// The text of a file of `bytes` bytes, taken out of `budget`, or why a source answer carries
+/// none. `read` runs only for a file that fits.
+fn source_text<E>(
+    bytes: u64,
+    budget: &mut usize,
+    read: impl FnOnce() -> Result<Vec<u8>, E>,
+) -> Result<Result<String, Omitted>, E> {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    if bytes > MAX_SOURCE_FILE_BYTES {
+        return Ok(Err(Omitted::TooLarge));
+    }
+    if bytes > *budget {
+        return Ok(Err(Omitted::OverBudget));
+    }
+    match String::from_utf8(read()?) {
+        Ok(text) if !text.contains('\0') => {
+            *budget -= bytes;
+            Ok(Ok(text))
         }
-        Ok(text) => {
-            *budget -= content.len();
-            (Some(text.to_owned()), None)
-        }
-    };
-    SourceFile {
-        path: path.to_owned(),
-        bytes: content.len(),
-        sha256: STANDARD.encode(Sha256::digest(content)),
-        text,
-        omitted,
+        _ => Ok(Err(Omitted::Binary)),
     }
 }
 
@@ -935,6 +950,8 @@ fn stored_json(text: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::convert::Infallible;
     use std::env;
     use std::fs;
     use std::path::Path;
@@ -944,8 +961,6 @@ mod tests {
     use axum::extract::{Path as Captured, Query, Request};
     use axum::routing::any;
     use axum::{Json, Router};
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
     use caudra_agent::apps::host::{AgentAppHost, SecretSources};
     use caudra_agent::cancel::CancelToken;
     use caudra_apps::bundle::APP_SOURCE;
@@ -962,12 +977,11 @@ mod tests {
     use hyper::service::Service;
     use hyper_util::service::TowerToHyperService;
     use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
     use test_case::test_case;
 
     use super::{
         ALREADY_ACTIVE, MAX_SOURCE_BYTES, MAX_SOURCE_FILE_BYTES, NO_APP, NO_REVISION, NO_RUN,
-        NO_TRIGGER, RUN_FINISHED, RUN_NOT_STALLED, source_file,
+        NO_TRIGGER, Omitted, RUN_FINISHED, RUN_NOT_STALLED, source_text,
     };
     use crate::Access;
     use crate::app_triggers::now_ms;
@@ -1017,10 +1031,8 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     const RULES_VERSION: &str = "version = 4\n\n";
     const LONG_AGO: u64 = 1;
     const HUB: &str = "hub";
-    const LOGO: &str = "ui/logo.png";
     const LOGO_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0, 0xff];
-    const BINARY: &str = "binary";
-    const TOO_LARGE: &str = "too_large";
+    const UNREAD: &str = "a file that does not fit is never read";
 
     struct Rig {
         server: TestServer,
@@ -1503,45 +1515,106 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
             .unwrap();
         assert_eq!(app["text"], bundle.source().unwrap());
         assert_eq!(app["omitted"], Value::Null);
-        assert_eq!(
-            app["sha256"],
-            STANDARD.encode(Sha256::digest(bundle.source().unwrap()))
-        );
-    }
-
-    #[test_case(LOGO_BYTES.to_vec(), BINARY ; "bytes_that_are_not_utf8")]
-    #[test_case(b"a\0b".to_vec(), BINARY ; "text_holding_a_nul")]
-    #[test_case(vec![b'a'; MAX_SOURCE_FILE_BYTES + 1], TOO_LARGE ; "a_file_over_the_file_cap")]
-    fn a_source_file_without_text_says_why(content: Vec<u8>, why: &str) {
-        let mut budget = MAX_SOURCE_BYTES;
-
-        let file = serde_json::to_value(source_file(LOGO, &content, &mut budget)).unwrap();
-
-        assert_eq!(file["text"], Value::Null);
-        assert_eq!(file["omitted"], why);
-        assert_eq!(file["bytes"], content.len());
-        assert_eq!(file["sha256"], STANDARD.encode(Sha256::digest(&content)));
-        assert_eq!(budget, MAX_SOURCE_BYTES);
+        assert_eq!(app["bytes"], bundle.source().unwrap().len());
     }
 
     #[test]
-    fn text_past_the_remaining_budget_is_left_out() {
-        let text = "a".repeat(MAX_SOURCE_FILE_BYTES);
-        let mut budget = MAX_SOURCE_FILE_BYTES + 1;
+    fn two_revisions_files_share_an_id_exactly_when_their_content_is_the_same() {
+        let rig = Rig::start();
+        let first = rig.publish(&standup());
+        let second = rig.publish(&wider());
+        let files = |revision: &str| {
+            rig.get(&format!("/api/apps/{APP}/revisions/{revision}/source"))["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| {
+                    (
+                        file["path"].as_str().unwrap().to_owned(),
+                        file["id"].clone(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
 
-        let first = serde_json::to_value(source_file(APP_SOURCE, text.as_bytes(), &mut budget));
-        let second = serde_json::to_value(source_file(APP_SOURCE, text.as_bytes(), &mut budget));
+        let (before, after) = (files(&first), files(&second));
 
-        assert_eq!(first.unwrap()["text"], text);
-        assert_eq!(second.unwrap()["omitted"], TOO_LARGE);
-        assert_eq!(budget, 1);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        for (path, id) in &before {
+            assert_eq!(*id == after[path], path != APP_SOURCE, "{path}");
+        }
     }
 
-    #[test_case(APP, STALE_REVISION, NO_REVISION ; "a_revision_outside_the_history")]
-    #[test_case(MISSING, STALE_REVISION, NO_APP ; "an_unknown_app")]
-    fn source_of_what_does_not_exist_is_not_found(app: &str, revision: &str, told: &str) {
+    #[test_case(LOGO_BYTES.to_vec(), Omitted::Binary ; "bytes_that_are_not_utf8")]
+    #[test_case(b"a\0b".to_vec(), Omitted::Binary ; "text_holding_a_nul")]
+    fn a_file_read_as_binary_comes_without_text(content: Vec<u8>, why: Omitted) {
+        let mut budget = MAX_SOURCE_BYTES;
+
+        let text = source_text(content.len() as u64, &mut budget, || {
+            Ok::<_, Infallible>(content.clone())
+        });
+
+        assert_eq!(text, Ok(Err(why)));
+        assert_eq!(budget, MAX_SOURCE_BYTES);
+    }
+
+    #[test_case(MAX_SOURCE_FILE_BYTES + 1, MAX_SOURCE_BYTES, Omitted::TooLarge ; "a_file_over_the_file_cap")]
+    #[test_case(MAX_SOURCE_FILE_BYTES, MAX_SOURCE_FILE_BYTES - 1, Omitted::OverBudget ; "a_file_past_what_the_answer_has_left")]
+    fn a_file_that_does_not_fit_is_never_read(bytes: usize, left: usize, why: Omitted) {
+        let mut budget = left;
+
+        let text = source_text(
+            bytes as u64,
+            &mut budget,
+            || -> Result<Vec<u8>, Infallible> { panic!("{UNREAD}") },
+        );
+
+        assert_eq!(text, Ok(Err(why)));
+        assert_eq!(budget, left);
+    }
+
+    #[test]
+    fn a_smaller_file_after_one_past_the_budget_still_fits() {
+        let large = "a".repeat(MAX_SOURCE_FILE_BYTES);
+        let small = "b";
+        let mut budget = MAX_SOURCE_FILE_BYTES + small.len();
+        let mut next = |text: &str| {
+            source_text(text.len() as u64, &mut budget, || {
+                Ok::<_, Infallible>(text.as_bytes().to_vec())
+            })
+        };
+
+        let taken = [next(&large), next(&large), next(small)];
+
+        assert_eq!(
+            taken,
+            [
+                Ok(Ok(large.clone())),
+                Ok(Err(Omitted::OverBudget)),
+                Ok(Ok(small.to_owned()))
+            ]
+        );
+        assert_eq!(budget, 0);
+    }
+
+    #[test_case(APP, Some(STALE_REVISION), NO_REVISION ; "a_revision_outside_the_history")]
+    #[test_case(APP, None, NO_REVISION ; "a_revision_of_another_app")]
+    #[test_case(MISSING, Some(STALE_REVISION), NO_APP ; "an_unknown_app")]
+    fn source_of_what_does_not_exist_is_not_found(app: &str, revision: Option<&str>, told: &str) {
         let rig = Rig::start();
         rig.publish(&standup());
+        let renamed = rewritten(|source| {
+            source.replacen(
+                &format!("name: {APP:?}"),
+                &format!("name: {TRIAGE_APP:?}"),
+                1,
+            )
+        });
+        let other = rig.apps().publish(&renamed, None, &[]).unwrap().digest;
+        let revision = revision.unwrap_or(&other);
 
         let reply = rig.send(
             Method::GET,
@@ -1551,6 +1624,28 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
 
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
         assert_eq!(reply.body, told);
+    }
+
+    #[test]
+    fn a_hub_is_refused_a_revisions_source_by_the_page_routes() {
+        let rig = Rig::start();
+        let revision = rig.publish(&standup());
+        let request = Request::builder()
+            .uri(format!("/api/apps/{APP}/revisions/{revision}/source"))
+            .extension(Principal::Hub(HubCaller {
+                hub: HUB.to_owned(),
+                on_behalf_of: None,
+            }))
+            .body(Body::empty())
+            .unwrap();
+        let router = super::routes().with_state(rig.server.server.state());
+
+        let reply = rig
+            .server
+            .block_on(TowerToHyperService::new(router).call(request))
+            .unwrap();
+
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
     }
 
     /// Begins a run of the app as a session would, started `started_at`.

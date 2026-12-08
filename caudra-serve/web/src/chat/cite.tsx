@@ -1,13 +1,15 @@
-import { TextQuoteIcon } from "lucide-react"
-import { useEffect, useState } from "react"
+import { TextQuoteIcon, type LucideIcon } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { toast } from "sonner"
 
+import { keyLabel, MAC } from "#web/annotate/keys"
 import {
   CITE_KEYS,
   NOTHING_TO_CITE,
   citedRange,
-  selectedContext
+  selectedContext,
+  type Cited
 } from "#web/chat/cite-source"
 import { CITE_LABEL, CITED_OUT_OF_VIEW } from "@/chat/cite-words"
 import type { Context } from "@/composer/draft"
@@ -27,9 +29,9 @@ interface Offer {
   left: number
 }
 
-function offerAt(): Offer | null {
+function offerAt(accepts: (cited: Cited) => boolean): Offer | null {
   const cited = citedRange()
-  if (!cited) return null
+  if (!cited || !accepts(cited)) return null
   const rects = cited.range.getClientRects()
   const first = rects[0] ?? cited.range.getBoundingClientRect()
   const last = rects[rects.length - 1] ?? first
@@ -69,15 +71,26 @@ export function cite(
   return true
 }
 
-export function CiteSelection({ sessionId }: { sessionId: string }) {
-  const addContext = useApp((state) => state.addContext)
+interface SelectionOfferProps {
+  /** Whether this offer takes what the selection cites. */
+  accepts: (cited: Cited) => boolean
+  /** Adds the cited context, and says whether it did, which takes the offer away. */
+  add: (context: Context) => boolean
+  label: string
+  icon: LucideIcon
+}
+
+/** A button over the page's selection, while it cites something `accepts` takes, that adds it. */
+export function SelectionOffer({ accepts, add, label, icon: Icon }: SelectionOfferProps) {
   const [offer, setOffer] = useState<Offer | null>(null)
+  const accepting = useRef(accepts)
+  accepting.current = accepts
   useEffect(() => {
     let pressed = false
     let offered = false
     let frame = 0
     const show = () => {
-      const next = pressed ? null : offerAt()
+      const next = pressed ? null : offerAt(accepting.current)
       offered = next !== null
       setOffer(next)
     }
@@ -122,15 +135,21 @@ export function CiteSelection({ sessionId }: { sessionId: string }) {
       data-cite-offer
       className="fixed z-50 h-9 border shadow-md animate-in fade-in zoom-in-95 duration-150"
       style={{ top: offer.top, left: offer.left }}
-      title={`${CITE_LABEL} (${CITE_KEYS})`}
+      title={`${label} (${keyLabel(CITE_KEYS, MAC)})`}
       onPointerDown={(event) => event.preventDefault()}
       onClick={() => {
-        if (cite(addContext, sessionId, offer.context)) setOffer(null)
+        if (add(offer.context)) setOffer(null)
       }}
     >
-      <TextQuoteIcon />
-      {CITE_LABEL}
+      <Icon />
+      {label}
     </Button>,
     document.body
   )
+}
+
+/** The chat's offer to cite a selection in `sessionId`'s composer, for every source that names no destination of its own. */
+export function CiteSelection({ sessionId }: { sessionId: string }) {
+  const addContext = useApp((state) => state.addContext)
+  return <SelectionOffer accepts={(cited) => cited.destination === null} add={(context) => cite(addContext, sessionId, context)} label={CITE_LABEL} icon={TextQuoteIcon} />
 }

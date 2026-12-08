@@ -7,6 +7,17 @@ export const CITE_CONVERSATION = "Conversation"
 export const NOTHING_TO_CITE = "Select text in the conversation or an open file first."
 const CITE_SOURCE = "[data-cite]"
 const editors = new WeakMap<Element, CitedEditor>()
+const destinations = new WeakMap<Element, CiteDestination>()
+
+/** Adds a cited context where its source chose, and says whether it took it. */
+export type CiteDestination = (context: Context) => boolean
+
+export interface Cited {
+  range: Range
+  context: Context
+  /** Where the source inside an element `citeInto` named sends it, in place of the open session's composer. */
+  destination: CiteDestination | null
+}
 
 export interface EditorSelection {
   text: string
@@ -35,6 +46,21 @@ export function watchEditorSelection(
   return () => editors.delete(host)
 }
 
+/** Sends what the sources inside `within` cite to `destination`, by the cite shortcut and the offer over a selection,
+ * until the returned function runs. A chat's own offer leaves those sources alone. */
+export function citeInto(within: Element, destination: CiteDestination): () => void {
+  destinations.set(within, destination)
+  return () => destinations.delete(within)
+}
+
+function destinationOf(source: Element): CiteDestination | null {
+  for (let node: Element | null = source; node; node = node.parentElement) {
+    const destination = destinations.get(node)
+    if (destination) return destination
+  }
+  return null
+}
+
 function editorContext(path: string, { read, cite }: CitedEditor): Context | null {
   const picked = read()
   if (!picked?.text.trim()) return null
@@ -61,7 +87,7 @@ function holds(source: HTMLElement, range: Range): boolean {
   return inside.toString().trim() === range.toString().trim()
 }
 
-export function citedRange(): { range: Range; context: Context } | null {
+export function citedRange(): Cited | null {
   const selection = document.getSelection()
   if (
     !selection?.rangeCount ||
@@ -76,7 +102,7 @@ export function citedRange(): { range: Range; context: Context } | null {
   if (!source || !label) return null
   const editor = editors.get(source)
   const context = editor ? editorContext(label, editor) : selectionContext(label, source, range, selection)
-  return context && { range, context }
+  return context && { range, context, destination: destinationOf(source) }
 }
 
 /** What the editor inside `within` has selected, as `citedRange` would cite it, wherever the page's selection is. */

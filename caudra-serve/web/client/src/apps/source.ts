@@ -19,6 +19,43 @@ export interface PickedLines {
   to: number
 }
 
+/** How many revisions' sources a reader keeps once read. */
+export const KEPT_SOURCES = 8
+
+/** Reads revisions' sources through `read`. Callers of a source still being read share that read, and the
+ * `KEPT_SOURCES` sources used last stay read, since a digest names the same files for good. */
+export function sourceReader(read: (app: string, revision: string) => Promise<AppSource>): (app: string, revision: string) => Promise<AppSource> {
+  const kept = new Map<string, { source: Promise<AppSource>; settled: boolean }>()
+  const trim = () => {
+    let settled = [...kept.values()].filter((entry) => entry.settled).length
+    for (const [key, entry] of kept) {
+      if (settled <= KEPT_SOURCES) return
+      if (!entry.settled) continue
+      kept.delete(key)
+      settled--
+    }
+  }
+  return (app, revision) => {
+    const key = `${app}\n${revision}`
+    const found = kept.get(key)
+    if (found) {
+      kept.delete(key)
+      kept.set(key, found)
+      return found.source
+    }
+    const entry = { source: read(app, revision), settled: false }
+    kept.set(key, entry)
+    entry.source.then(
+      () => {
+        entry.settled = true
+        trim()
+      },
+      () => kept.get(key) === entry && kept.delete(key)
+    )
+    return entry.source
+  }
+}
+
 const byPath = (source: AppSource | null) => new Map((source?.files ?? []).map((file) => [file.path, file]))
 
 /** The files `next` changed against `base`, in path order. Against no base, every file is added. */
@@ -29,7 +66,7 @@ export function revisionChanges(base: AppSource | null, next: AppSource): FileCh
   return paths.flatMap((path): FileChange[] => {
     const old = before.get(path) ?? null
     const latest = after.get(path) ?? null
-    if (old && latest && old.sha256 === latest.sha256) return []
+    if (old && latest && old.id === latest.id) return []
     return [{ path, kind: old === null ? "added" : latest === null ? "removed" : "changed", old, next: latest }]
   })
 }
