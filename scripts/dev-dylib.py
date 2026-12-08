@@ -2,12 +2,13 @@
 
 On a `*-linux-gnu` host, test binaries above caudra-agent link it and its dependencies from one
 shared library, `dev-dylib`, instead of each carrying a copy of several hundred megabytes. The
-file sets the `caudra_dev_dylib` cfg that turns on that dev-dependency, and the linker and rustc
-wrappers in `scripts/dev-dylib/` that make the library linkable. Release builds never link it.
+file names the rustc wrapper in `scripts/dev-dylib/`, which Cargo runs for workspace members
+only. It sets the `caudra_dev_dylib` cfg that turns on that dev-dependency, and names the linker
+wrapper beside it, which makes the library linkable. Release builds never link it.
 
 Elsewhere, or with `DEV_DYLIB=0`, the file goes, and every binary links its dependencies
-statically. Adding or removing the file changes the flags of every unit, so the next build
-compiles everything once.
+statically. Adding or removing the file rebuilds the workspace members once; dependencies build
+the same either way.
 """
 
 import os
@@ -23,10 +24,6 @@ TEMPLATE = """\
 # Written by scripts/dev-dylib.py, which `make` runs. Remove it with DEV_DYLIB=0.
 [build]
 rustc-workspace-wrapper = "scripts/dev-dylib/rustc"
-
-[target.{host}]
-linker = "scripts/dev-dylib/cc"
-rustflags = ["--cfg", "caudra_dev_dylib"]
 """
 
 
@@ -44,10 +41,9 @@ def host_triple() -> str:
 def wanted_config() -> str | None:
     if os.environ.get(SWITCH_VARIABLE, "1") == "0":
         return None
-    host = host_triple()
-    if not host.endswith(SUPPORTED_HOST_SUFFIX):
+    if not host_triple().endswith(SUPPORTED_HOST_SUFFIX):
         return None
-    return TEMPLATE.format(host=host)
+    return TEMPLATE
 
 
 def main() -> None:
@@ -58,13 +54,13 @@ def main() -> None:
     if wanted is None:
         CONFIG.unlink()
         print(
-            f"removed {CONFIG.relative_to(ROOT)}; the next build compiles everything once"
+            f"removed {CONFIG.relative_to(ROOT)}; the next build rebuilds workspace members once"
         )
     else:
         CONFIG.write_text(wanted)
         print(
             f"wrote {CONFIG.relative_to(ROOT)}: test binaries link dev-dylib; "
-            "the next build compiles everything once"
+            "the next build rebuilds workspace members once"
         )
 
 
