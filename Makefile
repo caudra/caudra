@@ -43,7 +43,7 @@ SYNTAX_PARITY := --locked --manifest-path workcell/crates/syntax-parity/Cargo.to
 ANDROID_TARGET := aarch64-linux-android
 ANDROID_FORBIDDEN := crossterm|image|hyper
 
-.PHONY: help hooks js-guest syntax-guest syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil sync-knowledge-work workcell-check-native workcell-doc-test machete hakari web web-dev ci
+.PHONY: help hooks js-guest syntax-guest dev-dylib syntax-parity fuzz-grammars target-sweep jobserver-status jobserver-reset install install-fast build check run test test-all test-mcp-servers test-ui-hosts lint lint-all lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check features-lint standalone-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil sync-knowledge-work workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -57,6 +57,7 @@ help:
 		'  make syntax-guest   Build the tree-sitter guest wasm without building Caudra' \
 		'  make syntax-parity  Run Clippy and the suite that checks the syntax guest against native tree-sitter' \
 		'  make fuzz-grammars  Fuzz every shipped tree-sitter grammar for FUZZ_SECONDS each (GRAMMARS= to pick)' \
+		'  make dev-dylib      Link test binaries against one shared library on Linux (DEV_DYLIB=0 to opt out)' \
 		'  make target-sweep   Trim build units and incremental caches to TARGET_CACHE_SIZE (default 40G)' \
 		'  make jobserver-status  Show the free tokens of the build jobserver every checkout shares' \
 		'  make jobserver-reset   Restart the shared build jobserver with BUILD_JOBS tokens' \
@@ -127,6 +128,9 @@ syntax-parity: syntax-guest target-sweep
 fuzz-grammars:
 	$(PYTHON) scripts/fuzz-grammars.py --seconds $(FUZZ_SECONDS) $(foreach grammar,$(GRAMMARS),--grammar $(grammar))
 
+dev-dylib:
+	$(PYTHON) scripts/dev-dylib.py
+
 target-sweep:
 	$(PYTHON) scripts/sweep-target.py
 
@@ -136,49 +140,49 @@ jobserver-status:
 jobserver-reset:
 	$(PYTHON) scripts/host-jobserver.py reset
 
-install: js-guest syntax-guest target-sweep
+install: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
 
-install-fast: js-guest syntax-guest target-sweep
+install-fast: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) install --locked --path . --force --profile release-fast $(WEB_UI_FEATURES)
 
-build: js-guest syntax-guest target-sweep
+build: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS)
 
-check: js-guest syntax-guest target-sweep
+check: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) check --workspace --tests $(WEB_UI_FEATURES) $(ARGS)
 
-run: js-guest syntax-guest target-sweep
+run: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) run --package caudra $(WEB_UI_FEATURES) $(ARGS)
 
 test: export CARGO := $(CARGO)
-test: js-guest syntax-guest target-sweep
+test: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) nextest run --workspace --no-run $(WEB_UI_FEATURES) $(ARGS)
 	$(PYTHON) scripts/changed-tests.py $(WEB_UI_FEATURES) $(ARGS)
 
-test-all: js-guest syntax-guest target-sweep
+test-all: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
 
-test-ui-hosts: js-guest syntax-guest target-sweep
+test-ui-hosts: js-guest syntax-guest dev-dylib target-sweep
 	CAUDRA_UI_TEST_HOST=slots $(CARGO) nextest run -p caudra-ui $(ARGS)
 	CAUDRA_UI_TEST_HOST=native $(CARGO) nextest run -p caudra-ui $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
-test-mcp-servers: js-guest syntax-guest target-sweep
+test-mcp-servers: js-guest syntax-guest dev-dylib target-sweep
 	$(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
 lint: export CARGO := $(CARGO)
-lint: js-guest syntax-guest target-sweep
+lint: js-guest syntax-guest dev-dylib target-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(PYTHON) scripts/build-syntax-guest.py --lint
 	$(PYTHON) scripts/changed-lint.py $(WEB_UI_FEATURES)
 
-lint-all: js-guest syntax-guest target-sweep
+lint-all: js-guest syntax-guest dev-dylib target-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(PYTHON) scripts/build-syntax-guest.py --lint
 	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
-lint-fix: js-guest syntax-guest target-sweep
+lint-fix: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) clippy --all --tests --fix $(WEB_UI_FEATURES)
 
 fmt-check:
@@ -202,6 +206,7 @@ pylint:
 distribution-tests:
 	$(PYTHON) scripts/test-ci-runners.py
 	$(PYTHON) scripts/test-sweep-target.py
+	$(PYTHON) scripts/test-dev-dylib.py
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
 	$(PYTHON) scripts/test-nextest.py
@@ -237,10 +242,10 @@ standalone-check: target-sweep
 	$(CARGO) tree -p caudra-mobile-transport --target $(ANDROID_TARGET) -e normal,build --prefix none \
 		| { ! grep -E '^($(ANDROID_FORBIDDEN)) '; }
 
-gen-docs: js-guest syntax-guest target-sweep
+gen-docs: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) run -p caudra-docgen
 
-gen-docs-check: js-guest syntax-guest target-sweep
+gen-docs-check: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) run -p caudra-docgen -- --check
 
 sync-pstack:
@@ -255,10 +260,10 @@ sync-emil:
 sync-knowledge-work:
 	$(PYTHON) scripts/sync-skillpack.py knowledge-work $(ARGS)
 
-workcell-check-native: js-guest syntax-guest target-sweep
+workcell-check-native: js-guest syntax-guest dev-dylib target-sweep
 	$(MAKE) -C workcell check-native
 
-workcell-doc-test: js-guest syntax-guest target-sweep
+workcell-doc-test: js-guest syntax-guest dev-dylib target-sweep
 	$(CARGO) test --locked --doc --package 'workcell*'
 
 machete:

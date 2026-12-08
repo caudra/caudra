@@ -1082,6 +1082,7 @@ dependencies = [
  "clap",
  "color-eyre",
  "crossterm",
+ "dev-dylib",
  "flume",
  "futures-lite",
  "futures-util",
@@ -1133,6 +1134,7 @@ dependencies = [
  "caudra-workcell",
  "caudra-workspace",
  "color-eyre",
+ "dev-dylib",
  "flume",
  "futures",
  "jiff 0.2.38",
@@ -1449,6 +1451,7 @@ dependencies = [
  "caudra-ui",
  "caudra-workcell",
  "color-eyre",
+ "dev-dylib",
  "jiff 0.2.38",
  "regex",
  "serde_json",
@@ -1699,6 +1702,7 @@ dependencies = [
  "caudra-storage",
  "criterion",
  "crossterm",
+ "dev-dylib",
  "event-listener",
  "flume",
  "futures",
@@ -2019,6 +2023,7 @@ dependencies = [
  "caudra-terminal-host",
  "caudra-typst",
  "crossterm",
+ "dev-dylib",
  "flate2",
  "flume",
  "futures-lite",
@@ -2217,6 +2222,7 @@ dependencies = [
  "color-eyre",
  "criterion",
  "crossterm",
+ "dev-dylib",
  "flume",
  "futures-lite",
  "getrandom 0.4.3",
@@ -2295,6 +2301,7 @@ dependencies = [
  "caudra-terminal-host",
  "caudra-workbench",
  "caudra-workspace",
+ "dev-dylib",
  "flume",
  "futures-lite",
  "globset",
@@ -3339,6 +3346,14 @@ dependencies = [
  "rustc_version",
  "syn 2.0.119",
  "unicode-xid",
+]
+
+[[package]]
+name = "dev-dylib"
+version = "0.2.0-preview.17"
+dependencies = [
+ "caudra-agent",
+ "workspace-hack",
 ]
 
 [[package]]

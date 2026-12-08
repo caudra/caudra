@@ -2,6 +2,9 @@
 //! `typst` tool's own tests compile in their test binary.
 #![cfg(debug_assertions)]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::fs;
 use std::path::PathBuf;
 

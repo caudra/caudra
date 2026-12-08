@@ -56,11 +56,17 @@ caudra-agent = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 
+[target.'cfg(caudra_dev_dylib)'.dev-dependencies]
+dev-dylib = { workspace = true }
+
 [[bench]]
 name = "luau_perf"
 harness = false
 
 # The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(caudra_dev_dylib)"] }
+
 [lints.clippy]
 dbg_macro = "deny"
 todo = "deny"

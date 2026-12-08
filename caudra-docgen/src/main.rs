@@ -1,3 +1,6 @@
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 mod gen_commands;
 mod gen_config;
 mod gen_keybindings;

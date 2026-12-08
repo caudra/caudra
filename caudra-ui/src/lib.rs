@@ -3,6 +3,9 @@
 //! `Action`s returned by `App::update()`. Scroll and drag events are coalesced from
 //! the queue to avoid jank.
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 pub mod animation;
 pub mod app;
 mod appearance;

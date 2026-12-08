@@ -2,6 +2,9 @@
 // data directory on drop. A `process::exit` anywhere below `main` skips it.
 #![deny(clippy::exit)]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 #[cfg(unix)]
 mod broken_pipe;
 mod cli;
@@ -38,6 +41,7 @@ use caudra_files::scm::engine as git_engine;
 #[cfg(unix)]
 use caudra_terminal_holder::{HOLD_COMMAND, ZYGOTE_COMMAND, hold_main, zygote_main};
 use clap::error::ErrorKind;
+#[cfg(not(all(test, caudra_dev_dylib)))]
 use mimalloc::MiMalloc;
 
 use cli::Cli;
@@ -59,6 +63,9 @@ const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// at the flag that does send one.
 const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --prompt \"<text>\"`";
 
+/// Not in tests that link dev-dylib: an executable's allocator never reaches code in a Rust dylib,
+/// so memory would be freed by an allocator other than the one that allocated it.
+#[cfg(not(all(test, caudra_dev_dylib)))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 

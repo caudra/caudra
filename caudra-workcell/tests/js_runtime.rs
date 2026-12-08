@@ -1,3 +1,6 @@
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use caudra_agent::CancelToken;
 use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::output::{CodeOutcome, CodeOutput};
