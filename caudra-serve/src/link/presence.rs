@@ -1,9 +1,8 @@
 //! A TUI beside the `caudra node` of its state directory holds a connection
 //! to the node's socket while both run. Meanwhile the node reaches the
-//! TUI's folders as well as its own, and serves the machine's terminals,
-//! browsers and management in the TUI's place. Each side learns that the
-//! other went when the connection closes, which the kernel does for a
-//! process that died too.
+//! TUI's folders as well as its own. Each side learns that the other went
+//! when the connection closes, which the kernel does for a process that
+//! died too.
 
 use std::io;
 use std::path::PathBuf;
@@ -57,10 +56,9 @@ struct Presence {
     roots: Vec<PathBuf>,
 }
 
-/// The node's answer to each [`Presence`]: it reaches those folders and
-/// serves the machine in the TUI's place.
+/// The node's answer to each [`Presence`]: it reaches those folders.
 #[derive(Serialize, Deserialize)]
-struct Serving {
+struct Borrowed {
     pid: u32,
 }
 
@@ -122,7 +120,7 @@ async fn lend(policy: LiveNodePolicy, connection: impl AsyncRead + AsyncWrite + 
                 "a TUI beside this node lent its folders"
             );
             lent.policy.lend_roots(lent.lender, roots)?;
-            send(&mut write, &Serving { pid: process::id() }).await?;
+            send(&mut write, &Borrowed { pid: process::id() }).await?;
         }
         Ok(())
     }
@@ -133,9 +131,8 @@ async fn lend(policy: LiveNodePolicy, connection: impl AsyncRead + AsyncWrite + 
 }
 
 /// Holds a connection to the `caudra node` of `state_dir` while one runs
-/// and linking is on, so the node reaches this TUI's folders and `policy`
-/// yields the machine's terminals and browsers to it. Looks for a node
-/// again with backoff, at most [`NODE_LOOK_EVERY`] apart, until `stop`.
+/// and linking is on, so the node reaches this TUI's folders. Looks for a
+/// node again with backoff, at most [`NODE_LOOK_EVERY`] apart, until `stop`.
 pub(super) async fn follow_node(
     state_dir: StateDir,
     policy: LiveNodePolicy,
@@ -147,15 +144,12 @@ pub(super) async fn follow_node(
             () = policy.enabled() => {}
             () = stop.cancelled() => return,
         }
-        let served = tokio::select! {
-            served = lend_to_node(&state_dir, &policy) => served,
+        let borrowed = tokio::select! {
+            borrowed = lend_to_node(&state_dir, &policy) => borrowed,
             () = policy.disabled() => false,
             () = stop.cancelled() => return,
         };
-        if let Err(error) = policy.set_node_serves(None) {
-            tracing::warn!(%error, "could not take back the services a node served");
-        }
-        if served {
+        if borrowed {
             backoff = Backoff::default();
         }
         tokio::select! {
@@ -165,9 +159,8 @@ pub(super) async fn follow_node(
     }
 }
 
-/// Lends this TUI's folders to the node of `state_dir`, if one runs, and
-/// lets it serve the machine until the connection closes. Whether the node
-/// took them.
+/// Lends this TUI's folders to the node of `state_dir`, if one runs, until
+/// the connection closes. Whether the node took them.
 async fn lend_to_node(state_dir: &StateDir, policy: &LiveNodePolicy) -> bool {
     let record = match read_node_record(state_dir) {
         Ok(Some(record)) => record,
@@ -189,27 +182,20 @@ async fn lend_to_node(state_dir: &StateDir, policy: &LiveNodePolicy) -> bool {
     let mut read = BufReader::new(read);
     let mut changes = policy.subscribe();
     let mut roots = own_roots(&changes.borrow_and_update());
-    let served = async {
+    let borrowed = async {
         send(&mut write, &presence(roots.clone())).await?;
-        receive::<Serving>(&mut read).await
+        receive::<Borrowed>(&mut read).await
     };
-    let node = match served.await {
-        Ok(Some(serving)) => serving.pid,
+    let node = match borrowed.await {
+        Ok(Some(borrowed)) => borrowed.pid,
         Ok(None) => return false,
         Err(error) => {
             tracing::debug!(%error, "the node of this state did not take this TUI's folders");
             return false;
         }
     };
-    if let Err(error) = policy.set_node_serves(Some(node)) {
-        tracing::warn!(%error, "could not yield the machine's services to the node");
-        return false;
-    }
-    tracing::info!(
-        node,
-        "caudra node serves this machine's terminals and browsers"
-    );
-    let answers = async { while let Ok(Some(_)) = receive::<Serving>(&mut read).await {} };
+    tracing::info!(node, "caudra node reaches this TUI's folders");
+    let answers = async { while let Ok(Some(_)) = receive::<Borrowed>(&mut read).await {} };
     let relend = async {
         while changes.changed().await.is_ok() {
             let current = own_roots(&changes.borrow_and_update());

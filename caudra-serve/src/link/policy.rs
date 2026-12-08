@@ -18,19 +18,12 @@ const REVISION_EXHAUSTED: &str = "linked policy revision is exhausted";
 pub(crate) const PAUSED: &str = "Remote control is paused in this process";
 pub(crate) const POLICY_CHANGED: &str = "policy changed";
 const DIRECTORY_REMOVED: &str = "directory is outside the shared roots";
-pub(crate) const SERVED_BY_NODE: &str = "Served by caudra node on this machine";
-/// What the `caudra node` of a state directory serves for the whole machine
-/// in place of the TUIs beside it.
-const MACHINE_SERVICES: [LinkService; 2] = [LinkService::Terminal, LinkService::Browser];
 
 #[derive(Clone, Debug)]
 pub struct PolicySnapshot {
     pub policy: NodePolicy,
     pub paused: bool,
     pub enabled: bool,
-    /// The PID of the `caudra node` beside this TUI that serves the
-    /// machine's terminals and browsers in its place. Never stored.
-    pub node_serves: Option<u32>,
     /// The folders each TUI connected to this node lends it, by connection.
     /// Never stored.
     lent_roots: BTreeMap<u64, Vec<PathBuf>>,
@@ -39,16 +32,6 @@ pub struct PolicySnapshot {
 }
 
 impl PolicySnapshot {
-    /// Whether hubs may use `service` here: the policy offers it, and no
-    /// node serves it in this process's place.
-    pub fn offers(&self, service: LinkService) -> bool {
-        self.policy.services.contains(&service) && !self.yields(service)
-    }
-
-    fn yields(&self, service: LinkService) -> bool {
-        self.node_serves.is_some() && MACHINE_SERVICES.contains(&service)
-    }
-
     /// The folders hubs reach: the policy's roots, then those lent to it.
     pub(crate) fn roots(&self) -> Vec<PathBuf> {
         let mut roots = self.policy.roots.paths().into_owned();
@@ -81,22 +64,10 @@ impl PolicySnapshot {
                 .policy
                 .services
                 .iter()
-                .filter(|service| self.offers(**service))
                 .map(|service| service.name().to_owned())
                 .collect(),
             scopes: BTreeSet::new(),
             paused: self.paused || !self.enabled,
-        }
-    }
-
-    /// Why a hub may not use `service` here, `None` when it may.
-    pub(crate) fn service_refusal(&self, service: LinkService) -> Option<String> {
-        if self.yields(service) {
-            Some(SERVED_BY_NODE.to_owned())
-        } else if !self.policy.services.contains(&service) {
-            Some(format!("{} {}", crate::node::NOT_SERVED, service.name()))
-        } else {
-            None
         }
     }
 
@@ -105,8 +76,8 @@ impl PolicySnapshot {
             Some(CloseCode::LinkDisabled.websocket_reason().to_owned())
         } else if self.paused {
             Some(PAUSED.to_owned())
-        } else if let Some(refusal) = self.service_refusal(service) {
-            Some(refusal)
+        } else if !self.policy.services.contains(&service) {
+            Some(format!("{} {}", crate::node::NOT_SERVED, service.name()))
         } else if !self.reaches(cwd) {
             Some(DIRECTORY_REMOVED.to_owned())
         } else {
@@ -213,7 +184,6 @@ impl LiveNodePolicy {
                 policy,
                 paused: false,
                 enabled: true,
-                node_serves: None,
                 lent_roots: BTreeMap::new(),
                 revision: FIRST_REVISION,
                 disabled_at: Counter(0),
@@ -283,19 +253,6 @@ impl LiveNodePolicy {
     pub fn set_enabled(&self, enabled: bool) -> io::Result<()> {
         self.change(|current| PolicySnapshot {
             enabled,
-            ..current.clone()
-        })
-    }
-
-    /// Notes that the `caudra node` with PID `node` serves the machine's
-    /// terminals and browsers in this process's place, or with `None` that
-    /// none does. Starting to closes the ones hubs opened here.
-    pub(crate) fn set_node_serves(&self, node: Option<u32>) -> io::Result<()> {
-        if self.snapshot().node_serves == node {
-            return Ok(());
-        }
-        self.change(|current| PolicySnapshot {
-            node_serves: node,
             ..current.clone()
         })
     }
@@ -466,7 +423,6 @@ mod tests {
 
     use super::{
         ChannelPolicy, DIRECTORY_REMOVED, LiveNodePolicy, PAUSED, POLICY_CHANGED, PolicyAdmission,
-        SERVED_BY_NODE,
     };
     use crate::link::NodePolicy;
     use crate::node::NOT_SERVED;
@@ -474,7 +430,6 @@ mod tests {
 
     const INSIDE: &str = "inside";
     const OUTSIDE: &str = "outside";
-    const NODE_PID: u32 = 4242;
     const LENDER: u64 = 7;
 
     fn open_channel(source: &LiveNodePolicy, service: LinkService, cwd: &Path) -> ChannelPolicy {
@@ -658,43 +613,6 @@ mod tests {
                 Some(format!("{POLICY_CHANGED}: {reason}"))
             );
         }
-    }
-
-    fn wired_services(source: &LiveNodePolicy) -> Vec<String> {
-        source.snapshot().wire().services.into_iter().collect()
-    }
-
-    #[test_case(LinkService::Terminal; "terminal")]
-    #[test_case(LinkService::Browser; "browser")]
-    fn a_node_beside_the_tui_takes_its_machine_service_until_it_goes(service: LinkService) {
-        let root = TempDir::new().unwrap();
-        let source = LiveNodePolicy::from(NodePolicy {
-            services: [service, LinkService::Workbench].into(),
-            ..policy(root.path())
-        });
-        let channel = open_channel(&source, service, root.path());
-
-        source.set_node_serves(Some(NODE_PID)).unwrap();
-        let yielded = source.snapshot();
-        let wired = wired_services(&source);
-        source.set_node_serves(None).unwrap();
-
-        assert_eq!(wired, [LinkService::Workbench.name()]);
-        assert_eq!(
-            yielded.refusal(service, root.path()),
-            Some(SERVED_BY_NODE.to_owned())
-        );
-        assert_eq!(yielded.refusal(LinkService::Workbench, root.path()), None);
-        assert_eq!(
-            channel.revoked().now_or_never(),
-            Some(format!("{POLICY_CHANGED}: {SERVED_BY_NODE}"))
-        );
-        assert_eq!(
-            source.snapshot().refusal(service, root.path()),
-            None,
-            "the TUI offers it again once the node goes"
-        );
-        assert_eq!(wired_services(&source).len(), 2);
     }
 
     #[test]

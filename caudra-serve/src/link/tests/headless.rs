@@ -35,6 +35,8 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use super::PID_FIELD;
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, FIRST_INPUT, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE,
     INSTANCE_FIELD, INSTANCES_FIELD, LABEL_FIELD, NEVER_ECHOED, NEW_SESSION, NODE_EVENT,
@@ -42,21 +44,16 @@ use super::{
     PROJECTS_EVENT, PROMPT, PROTOCOL_VERSION, REPLY, REVISION_FIELD, Rig, StatusStream,
     TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git, told_status,
 };
-#[cfg(unix)]
-use super::{PID_FIELD, Socket};
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 #[cfg(unix)]
 use crate::browser::{
-    NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, PORTS_PATH, PROJECT_PARAMETER, RUN_BY_NODE,
-    STATUS_PATH, browser_reach,
+    NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, PORTS_PATH, RUN_BY_NODE, browser_reach,
 };
 #[cfg(unix)]
 use crate::client::Client;
 #[cfg(unix)]
 use crate::instance::{read_record, record_path};
 use crate::link::LinkPhase;
-#[cfg(unix)]
-use crate::link::SERVED_BY_NODE;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     ALREADY_PAIRED_LINE, HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE,
@@ -64,8 +61,6 @@ use crate::link::headless::{
     pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
-#[cfg(unix)]
-use crate::manage::CAPABILITIES_PATH;
 use crate::node::{NODES_PREFIX, NOT_SERVED};
 use crate::node_instance::NodeClaim;
 #[cfg(unix)]
@@ -114,12 +109,9 @@ const NEVER_LISTED_INSTANCES: &str = "the hub did not list both TUI instances";
 const NEVER_LISTED_TUI_AND_NODE: &str = "the hub did not list both the TUI and the node";
 const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed";
 #[cfg(unix)]
-const NEVER_LISTED_TUI_SERVICES: &str = "the hub never listed the TUI with terminal and browser";
+const NEVER_LENT: &str = "the hub never listed the TUI's folder on the node";
 #[cfg(unix)]
-const NEVER_SPLIT: &str =
-    "the hub never listed terminal and browser and the TUI's folder on the node alone";
-#[cfg(unix)]
-const NEVER_RESTORED: &str = "the TUI did not offer terminal and browser again";
+const NEVER_WITHDRAWN: &str = "the node kept the folder of a TUI that left";
 #[cfg(unix)]
 const CACHE_DIRECTORY: &str = "cache";
 const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
@@ -1234,69 +1226,18 @@ fn listed_instance(rig: &Rig, id: &str, tui: bool) -> Option<Value> {
 }
 
 #[cfg(unix)]
-fn offers_machine_services(instance: &Value) -> bool {
-    let services = &instance[POLICY_FIELD][SERVICES_FIELD];
-    [LinkService::Terminal, LinkService::Browser]
-        .iter()
-        .all(|service| {
-            services
-                .as_array()
-                .is_some_and(|offered| offered.contains(&json!(service.name())))
-        })
-}
-
-#[cfg(unix)]
 fn lists_root(instance: &Value, root: &Path) -> bool {
     instance[POLICY_FIELD][ROOTS_FIELD]
         .as_array()
         .is_some_and(|roots| roots.contains(&json!(root.display().to_string())))
 }
 
-/// A terminal node `id` opened in `cwd`, connected and greeted.
-#[cfg(unix)]
-fn connected_terminal(rig: &Rig, id: &str, cwd: &Path) -> Socket {
-    let at = |path: &str| format!("{NODES_PREFIX}{id}{path}");
-    let opened = rig.send(
-        Method::POST,
-        &at(TERMINALS_PATH),
-        Some(json!({ "cwd": cwd, "command": ECHOES_INPUT })),
-    );
-    assert_eq!(opened.status, StatusCode::CREATED, "{}", opened.body);
-    let terminal: Value = serde_json::from_str(&opened.body).unwrap();
-    let of =
-        |template: &str| at(&template.replace(ID_PLACEHOLDER, &terminal[ID_FIELD].to_string()));
-    let ticket = rig.send(Method::POST, &of(TERMINAL_TICKET_PATH), None);
-    assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
-    let ticket: Value = serde_json::from_str(&ticket.body).unwrap();
-    let mut socket = rig.open_socket(
-        &of(TERMINAL_CONNECT_PATH),
-        &format!(
-            "{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
-            ticket[TICKET_FIELD].as_str().unwrap()
-        ),
-    );
-    rig.hub.block_on(async {
-        socket
-            .send(Message::binary(terminal_hello(
-                PAGE_ID,
-                FIRST_INPUT,
-                0,
-                RAW_MODE,
-            )))
-            .await
-            .unwrap();
-    });
-    socket
-}
-
-/// A TUI that starts before the node of its state directory offers the hub
-/// its terminals and browser. Once the node starts, the node serves them and
-/// management for the whole machine, and reaches the TUI's folders as well
-/// as its own, while the TUI keeps its sessions. Once the node stops, the
-/// TUI offers them again.
+/// A node that starts beside a linked TUI of its state directory reaches
+/// the TUI's folders as well as its own while the TUI runs, and only its
+/// own once the TUI leaves.
 #[cfg(unix)]
 #[test]
-fn a_node_beside_a_tui_serves_the_machine_and_its_folders_until_it_stops() {
+fn a_node_beside_a_tui_reaches_its_folders_until_it_leaves() {
     let rig = Rig::start();
     let state = private_dir();
     let node_root = tree(state.path());
@@ -1306,80 +1247,36 @@ fn a_node_beside_a_tui_serves_the_machine_and_its_folders_until_it_stops() {
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     let id = store.identity().public().node_id().to_string();
     let project = projects_of(&storage).add(&tui_root).unwrap();
-    let session = SessionId::generate();
     let tui = LinkedProcess::tui(
         LinkStore::open(state.path()).unwrap(),
-        NodeParts {
-            acp: Agent::holding(session),
-            ..parts(&storage, &tui_root, LinkService::ALL.into(), false)
-        },
+        parts(&storage, &tui_root, LinkService::ALL.into(), false),
     )
     .unwrap();
-    eventually(NEVER_LISTED_TUI_SERVICES, || {
-        listed_instance(&rig, &id, true).is_some_and(|tui| offers_machine_services(&tui))
-    });
-    let mut hosted = connected_terminal(&rig, &id, &tui_root);
-
     let (stop, _, ended) = run(
         store,
         parts(&storage, &node_root, LinkService::ALL.into(), false),
     );
-    eventually(NEVER_SPLIT, || {
-        listed_instance(&rig, &id, true).is_some_and(|tui| !offers_machine_services(&tui))
-            && listed_instance(&rig, &id, false)
-                .is_some_and(|node| offers_machine_services(&node) && lists_root(&node, &tui_root))
-    });
-    let closed = rig.hub.block_on(async {
-        time::timeout(WAIT, async {
-            loop {
-                if let Message::Close(frame) = hosted.next().await.unwrap().unwrap() {
-                    break frame.unwrap();
-                }
-            }
-        })
-        .await
-        .unwrap()
-    });
-    let instance = |tui: bool| {
-        listed_instance(&rig, &id, tui).unwrap()[INSTANCE_FIELD]
-            .as_str()
-            .unwrap()
-            .to_owned()
+    let node_lists_tui_root = || {
+        listed_instance(&rig, &id, false).is_some_and(|node| lists_root(&node, &tui_root))
     };
-    let at = |path: &str| format!("{NODES_PREFIX}{id}{path}");
+    eventually(NEVER_LENT, node_lists_tui_root);
+    let node_instance = listed_instance(&rig, &id, false).unwrap()[INSTANCE_FIELD]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let node_projects = rig.send(
         Method::GET,
-        &format!("{}?instance={}", at(PROJECTS_PATH), instance(false)),
+        &format!("{NODES_PREFIX}{id}{PROJECTS_PATH}?instance={node_instance}"),
         None,
     );
-    let browser_status = rig.send(
-        Method::GET,
-        &at(&STATUS_PATH.replace(PROJECT_PARAMETER, &project.id)),
-        None,
-    );
-    let terminal_by_node = echoes(&rig, &id, &tui_root);
-    let managed = rig.send(Method::GET, &at(CAPABILITIES_PATH), None);
-    let managed_by_tui = rig.send(
-        Method::GET,
-        &format!("{}?instance={}", at(CAPABILITIES_PATH), instance(true)),
-        None,
-    );
-    let held = told_status(&rig, |status| status[SESSION_FIELD] == session.to_string());
+
+    tui.disconnect().unwrap();
+    eventually(NEVER_WITHDRAWN, || {
+        listed_instance(&rig, &id, true).is_none() && !node_lists_tui_root()
+    });
     stop.0.cancel();
     ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
-    eventually(NEVER_RESTORED, || {
-        rig.node(&id).is_some_and(|node| {
-            node[INSTANCES_FIELD].as_array().is_some_and(|instances| {
-                instances.len() == 1
-                    && instances[0][PROCESS_KIND_FIELD] == TUI_KIND
-                    && offers_machine_services(&instances[0])
-            })
-        })
-    });
-    tui.disconnect().unwrap();
 
-    assert_eq!(u16::from(closed.code), POLICY_CLOSE_CODE);
-    assert_eq!(closed.reason, format!("{POLICY_CHANGED}: {SERVED_BY_NODE}"));
     assert_eq!(
         node_projects.status,
         StatusCode::OK,
@@ -1395,21 +1292,6 @@ fn a_node_beside_a_tui_serves_the_machine_and_its_folders_until_it_stops() {
             .any(|listed| listed[ID_FIELD] == project.id),
         "{listed}"
     );
-    assert_eq!(
-        browser_status.status,
-        StatusCode::OK,
-        "{}",
-        browser_status.body
-    );
-    assert!(terminal_by_node, "{NEVER_ECHOED}");
-    assert_eq!(managed.status, StatusCode::OK, "{}", managed.body);
-    assert_eq!(
-        managed_by_tui.status,
-        StatusCode::CONFLICT,
-        "{}",
-        managed_by_tui.body
-    );
-    assert_eq!(held[HELD_BY_FIELD][KIND_FIELD], TUI_KIND);
 }
 
 /// A settings reload asks for the reach again, and keeps the one a TUI's

@@ -380,10 +380,8 @@ impl LinkControl for Controls {
             services: policy
                 .services
                 .iter()
-                .filter(|service| snapshot.offers(**service))
                 .map(|service| service.name().to_owned())
                 .collect(),
-            node_pid: snapshot.node_serves,
             permission_cap: serde_json::to_value(&policy.max_permission_mode)
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_owned))

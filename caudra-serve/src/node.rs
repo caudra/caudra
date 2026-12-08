@@ -449,7 +449,7 @@ impl NodeState {
 /// Whether a hub may use `service` now. A node without a policy is the
 /// hub's own, which serves everything.
 fn serves(policy: Option<&LiveNodePolicy>, service: LinkService) -> bool {
-    policy.is_none_or(|policy| policy.in_effect().offers(service))
+    policy.is_none_or(|policy| policy.in_effect().policy.services.contains(&service))
 }
 
 /// A node in the hub's process: its ACP host and the services over it.
@@ -524,10 +524,7 @@ fn services(state: Arc<NodeState>) -> Router {
     let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
         let policy = state.policy.clone();
         routes.route_layer(middleware::from_fn(move |request: Request, next: Next| {
-            let refusal = policy
-                .as_ref()
-                .and_then(|policy| policy.in_effect().service_refusal(service));
-            served_only(refusal, service, request, next)
+            served_only(serves(policy.as_ref(), service), service, request, next)
         }))
     };
     let browsing = |routes: Router<Arc<NodeState>>| {
@@ -571,11 +568,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(browsing(browser::frame_routes()))
         .merge(serving(LinkService::Workbench, workbench::frame_routes()))
         .merge(media::frame_routes());
-    let manager_policy = state.policy.clone();
     let management = manage::routes(state.managers.clone())
-        .route_layer(middleware::from_fn(move |request: Request, next: Next| {
-            managed_here(manager_policy.clone(), request, next)
-        }))
         .route_layer(middleware::from_fn(require_principal))
         .route_layer(middleware::from_fn(require_admitted_origin))
         .route_layer(middleware::from_fn(audit));
@@ -681,31 +674,17 @@ fn compressed_reads(workbench: Router<Arc<NodeState>>) -> Router<Arc<NodeState>>
     )
 }
 
-/// Runs `request` unless `refusal` says why hubs may not reach `service`
-/// here, naming the service. Management routes sit outside it.
-async fn served_only(
-    refusal: Option<String>,
-    service: LinkService,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(refusal) = refusal else {
+/// Runs `request` when the link limits in force let hubs reach `service`,
+/// else refuses it, naming the service. Management routes sit outside it.
+async fn served_only(served: bool, service: LinkService, request: Request, next: Next) -> Response {
+    if served {
         return next.run(request).await;
-    };
+    }
     (
         StatusCode::FORBIDDEN,
-        Json(json!({ ERROR_FIELD: refusal, KIND_FIELD: SERVICE_DENIED_KIND, "service": service.name() })),
+        Json(json!({ ERROR_FIELD: format!("{NOT_SERVED} {}", service.name()), KIND_FIELD: SERVICE_DENIED_KIND, "service": service.name() })),
     )
         .into_response()
-}
-
-/// Runs a management request unless a `caudra node` beside this TUI
-/// manages the machine in its place.
-async fn managed_here(policy: Option<LiveNodePolicy>, request: Request, next: Next) -> Response {
-    if policy.is_some_and(|policy| policy.snapshot().node_serves.is_some()) {
-        return RoutingRefusal::NotMachineManager.into_response();
-    }
-    next.run(request).await
 }
 
 #[cfg(test)]

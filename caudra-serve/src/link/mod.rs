@@ -146,10 +146,10 @@ pub use memory_command::{
     CollectionsError, accept_collection, collection_lines, leave_collection, share_collection,
 };
 pub(crate) use policy::PAUSED;
+#[cfg(test)]
+pub(crate) use policy::POLICY_CHANGED;
 pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
-#[cfg(test)]
-pub(crate) use policy::{POLICY_CHANGED, SERVED_BY_NODE};
 #[cfg(unix)]
 pub(crate) use presence::tui_routes;
 pub use quic::LinkTransport;

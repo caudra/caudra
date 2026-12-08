@@ -74,7 +74,7 @@ pub(crate) use reach::{NODE_UNREACHABLE, NOT_SERVING};
 const INSTALL_PATH: &str = "/browser/install";
 pub(crate) const PORTS_PATH: &str = "/browser/ports";
 pub(crate) const STATUS_PATH: &str = "/browser/{project}/status";
-pub(crate) const PROJECT_PARAMETER: &str = "{project}";
+const PROJECT_PARAMETER: &str = "{project}";
 pub(crate) const VIEWER_TICKET_PATH: &str = "/browser/{project}/viewer/{kind}/ticket";
 const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}/connect";
 const DEVTOOLS_TICKET_PATH: &str = "/browser/{project}/devtools-ticket";

@@ -3234,7 +3234,6 @@ mod tests {
             }],
             roots: Vec::new(),
             services: Vec::new(),
-            node_pid: None,
             permission_cap: LINK_CAP.into(),
             allow_new_sessions: false,
             private: false,
