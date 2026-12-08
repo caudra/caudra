@@ -763,6 +763,9 @@ impl Server {
         #[cfg(unix)]
         terminals.adopt();
         let projects = Arc::new(projects);
+        if let Ok(links) = &links {
+            links.lend_local_roots_to(Arc::clone(&projects));
+        }
         let info = ServerInfo {
             version: VERSION.to_owned(),
             pid: process::id(),

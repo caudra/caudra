@@ -19,14 +19,44 @@ pub(crate) const PAUSED: &str = "Remote control is paused in this process";
 pub(crate) const POLICY_CHANGED: &str = "policy changed";
 const DIRECTORY_REMOVED: &str = "directory is outside the shared roots";
 
+/// The folders the TUIs linked to this process lend it, by the link that
+/// lends them. Never stored.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LentRoots(BTreeMap<u64, Vec<PathBuf>>);
+
+impl LentRoots {
+    /// Takes `roots` in place of what `lender` lent before. False when it
+    /// lent them already.
+    pub(crate) fn lend(&mut self, lender: u64, roots: Vec<PathBuf>) -> bool {
+        let changed = self.0.get(&lender) != Some(&roots);
+        self.0.insert(lender, roots);
+        changed
+    }
+
+    /// False when `lender` lent nothing.
+    pub(crate) fn withdraw(&mut self, lender: u64) -> bool {
+        self.0.remove(&lender).is_some()
+    }
+
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.values().flatten()
+    }
+}
+
+/// The folders among `roots`, as a policy names them, that exist, resolved.
+pub(crate) fn canonical_roots(roots: &[String]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| PathBuf::from(root).canonicalize().ok())
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct PolicySnapshot {
     pub policy: NodePolicy,
     pub paused: bool,
     pub enabled: bool,
-    /// The folders each TUI connected to this node lends it, by connection.
-    /// Never stored.
-    lent_roots: BTreeMap<u64, Vec<PathBuf>>,
+    lent_roots: LentRoots,
     pub revision: Counter,
     disabled_at: Counter,
 }
@@ -35,7 +65,7 @@ impl PolicySnapshot {
     /// The folders hubs reach: the policy's roots, then those lent to it.
     pub(crate) fn roots(&self) -> Vec<PathBuf> {
         let mut roots = self.policy.roots.paths().into_owned();
-        for root in self.lent_roots.values().flatten() {
+        for root in self.lent_roots.paths() {
             if !roots.contains(root) {
                 roots.push(root.clone());
             }
@@ -184,7 +214,7 @@ impl LiveNodePolicy {
                 policy,
                 paused: false,
                 enabled: true,
-                lent_roots: BTreeMap::new(),
+                lent_roots: LentRoots::default(),
                 revision: FIRST_REVISION,
                 disabled_at: Counter(0),
             }))
@@ -261,7 +291,7 @@ impl LiveNodePolicy {
     #[cfg(unix)]
     pub(crate) fn lend_roots(&self, lender: u64, roots: Vec<PathBuf>) -> io::Result<()> {
         self.relend(|lent| {
-            lent.insert(lender, roots);
+            lent.lend(lender, roots);
         })
     }
 
@@ -270,12 +300,12 @@ impl LiveNodePolicy {
     #[cfg(unix)]
     pub(crate) fn withdraw_roots(&self, lender: u64) -> io::Result<()> {
         self.relend(|lent| {
-            lent.remove(&lender);
+            lent.withdraw(lender);
         })
     }
 
     #[cfg(unix)]
-    fn relend(&self, edit: impl FnOnce(&mut BTreeMap<u64, Vec<PathBuf>>)) -> io::Result<()> {
+    fn relend(&self, edit: impl FnOnce(&mut LentRoots)) -> io::Result<()> {
         self.publish(
             |current| {
                 let mut edited = current.clone();

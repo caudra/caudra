@@ -736,12 +736,12 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     });
 
     let path = |suffix: &str| format!("/api/n/{node}{suffix}?instance={first_id}");
-    let (refused, _) = hub.send(
+    let (opened, body) = hub.send(
         Method::POST,
         &path("/terminals"),
         Some(json!({"cwd":first_cwd,"command":"cat"})),
     );
-    assert_eq!(refused, StatusCode::FORBIDDEN);
+    assert_eq!(opened, StatusCode::CREATED, "{body}");
     let projects = hub.json(Method::GET, &path("/projects"), None);
     let project = projects.as_array().unwrap()[0]["id"].as_str().unwrap();
     let sessions = hub.json(
