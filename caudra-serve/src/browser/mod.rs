@@ -29,6 +29,7 @@ use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, Agent
 use caudra_browser::deck_export::MAX_ENCODED_DECK_BYTES;
 use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
 use caudra_browser::ports::{self, ListeningPort};
+use caudra_browser::upload::MAX_ENCODED_UPLOAD_BYTES;
 use caudra_browser::wire::{
     BrowserStatus, DevtoolsTicketReply, DevtoolsTicketRequest, InstallProgress, InstallRequest,
     ViewerKind,
@@ -105,10 +106,13 @@ const NOT_A_PROJECT: &str = "the session's directory is in no project";
 pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
 /// The largest agent call is `render.screenshot` of a page at the `render.html` limit, where JSON
-/// escapes a control character to six bytes, or a drawing export of the largest deck in base64,
-/// whichever is larger; the rest of the call fits in the headroom.
-const AGENT_BODY_LIMIT: usize =
-    larger(6 * MAX_HTML_BYTES, MAX_ENCODED_DECK_BYTES) + AGENT_CALL_HEADROOM;
+/// escapes a control character to six bytes, a drawing export of the largest deck in base64, or
+/// an upload of the most files it takes in base64, whichever is largest; the rest of the call fits
+/// in the headroom.
+const AGENT_BODY_LIMIT: usize = larger(
+    larger(6 * MAX_HTML_BYTES, MAX_ENCODED_DECK_BYTES),
+    MAX_ENCODED_UPLOAD_BYTES,
+) + AGENT_CALL_HEADROOM;
 const AGENT_CALL_HEADROOM: usize = 64 * 1024;
 
 const fn larger(one: usize, other: usize) -> usize {

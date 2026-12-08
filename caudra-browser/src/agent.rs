@@ -23,7 +23,8 @@ use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Naming, Settled, normalize_url};
-use crate::wire::{Dialog, Download, Owner, TabSummary};
+use crate::upload;
+use crate::wire::{Dialog, Download, Owner, TabSummary, UploadFile};
 use crate::{BrowserError, CdpError, Flavor};
 
 pub const DIALOG_OPEN: &str =
@@ -35,7 +36,7 @@ pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 12;
+pub const AGENT_PROTOCOL_VERSION: u32 = 13;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -197,6 +198,24 @@ pub enum AgentRequest {
         /// to [`AWAIT_SLICE`] for the answer, then answers `waiting` with the approval to await.
         #[serde(default)]
         approve: Option<String>,
+    },
+    /// Attaches `files` to a file input of the page, or to the one whose file chooser a click
+    /// opened when the call names no element, answered with [`upload::Uploaded`]'s shape.
+    Upload {
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        element: Option<String>,
+        #[serde(default)]
+        guard: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        role: Option<String>,
+        /// A CSS selector of the file input, which finds one the page hides too.
+        #[serde(default)]
+        selector: Option<String>,
+        files: Vec<UploadFile>,
     },
     /// Tells the tab's viewers of the run that drives it, answered with the tab. A start claims
     /// the tab for the agent.
@@ -418,6 +437,7 @@ impl AgentRequest {
             | Self::Html { tab, .. }
             | Self::Screenshot { tab }
             | Self::Perform { tab, .. }
+            | Self::Upload { tab, .. }
             | Self::Drive { tab, .. }
             | Self::Evaluate { tab, .. }
             | Self::Console { tab }
@@ -567,6 +587,33 @@ pub async fn run(
                     let outcome = perform::perform(&browser, tab, project, action).await?;
                     browser.co_drive(tab, CoDrive::stepped)?;
                     Ok(json!(outcome))
+                })
+                .await
+        }
+        AgentRequest::Upload {
+            tab,
+            element,
+            guard,
+            label,
+            role,
+            selector,
+            files,
+        } => {
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let tab = &admitted.tab;
+            let target = upload::Target {
+                element,
+                guard,
+                label,
+                role,
+                selector,
+            };
+            admitted
+                .acting(async {
+                    browser.admit_action(tab)?;
+                    let uploaded = upload::upload(&browser, tab, target, &files).await?;
+                    browser.co_drive(tab, CoDrive::stepped)?;
+                    Ok(json!(uploaded))
                 })
                 .await
         }

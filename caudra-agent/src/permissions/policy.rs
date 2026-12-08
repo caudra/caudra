@@ -45,6 +45,9 @@ use thiserror::Error;
 use tracing::warn;
 
 const MAX_LOCAL_POLICY_BYTES: u64 = 4 * 1024 * 1024;
+/// Tools that read files to send them elsewhere, which the file tools' denials hold but whose
+/// calls no file tool allow covers.
+const FILE_SENDING_TOOLS: &[&str] = &[native::browser::NAME];
 const LOCAL_SOURCE_PATH_CHANGED: &str = "local policy source path differs from verified loading";
 const LOCAL_SOURCE_TOO_LARGE: &str = "local policy source exceeds its bound";
 const LOCAL_SOURCE_CHANGED: &str = "local policy source changed since verified loading";
@@ -759,7 +762,11 @@ pub(super) fn compile_configured_rule(
 /// Whether `tool` reads or writes files on its own, outside the file tools, so the denials those
 /// tools hold on a file hold it too.
 fn holds_file_denials(tool: &ToolKey) -> bool {
-    matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
+    let ToolKey::Native(name) = tool else {
+        return false;
+    };
+    let name = name.as_ref();
+    (FILE_WRITE_TOOLS.contains(&name) || FILE_SENDING_TOOLS.contains(&name))
         && file_rule_access(tool).is_none()
 }
 
@@ -2313,6 +2320,7 @@ mod tests {
     #[test_case("file_write", "docs", PermissionResourceAccess::Write, true ; "a_write_deny_holds_a_write")]
     #[test_case("file_edit", "typst", PermissionResourceAccess::Write, true ; "an_edit_deny_holds_a_write")]
     #[test_case("file_write", "typst", PermissionResourceAccess::Read, false ; "a_write_deny_leaves_a_read")]
+    #[test_case("file_read", "browser", PermissionResourceAccess::Read, true ; "a_read_deny_holds_an_upload")]
     #[test_case("file_read", "view_image", PermissionResourceAccess::Read, false ; "a_tool_outside_the_family_keeps_its_own_rules")]
     fn file_tool_denials_hold_the_tools_that_handle_files(
         rule_tool: &str,

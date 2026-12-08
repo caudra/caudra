@@ -1056,7 +1056,7 @@ The browser runs inside Chromium's sandbox. On Linux, the sandbox cannot run whe
 
 Many sites refuse a headless browser. The browser therefore sends its own user agent and client hints with `HeadlessChrome` changed to `Chrome`, from its tabs, their workers, and the pages `webfetch` loads in it. To send another user agent, set `user_agent` under `[browser]` in the global `caudra.toml`. Caudra sends it as written, without client hints.
 
-A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. `status`, `observe`, `read`, `console`, `network`, and `wait_for` ask for approval like other reads. `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot ask like edits.
+A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. `status`, `observe`, `read`, `console`, `network`, and `wait_for` ask for approval like other reads. `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot ask like edits. An [upload](#browser-uploads) asks to read each file it sends.
 
 **DevTools** in the browser menu opens the shown page's tools inside its tab, through the server's scoped proxy. It needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend. The viewer draws streamed frames and raster favicons without loading the page's images or scripts into Caudra's own origin. Date, color, and other pickers that the browser draws itself never appear in the stream, so type into those fields instead. Over plain `http` from another device, copy and paste work only through the page's own copy and paste events. Windows is untested.
 
@@ -1091,6 +1091,12 @@ The agent opens a tab in a named profile with `browser.open(url, { profile: "wor
 `browser.read()` returns what a page says as Markdown or text. It runs the same extraction as `webfetch` on the HTML that the page's scripts left, so it works on pages that render in the browser and on pages behind a login. `selector` reads only the first element that matches. `low_signal: true` means it found little readable text, and `observe` suits such a page better. `browser.read({ download })` returns the text of a finished PDF download, within the PDF limits of `webfetch`, and a CSV, JSON, text, or Markdown download as it is, up to 6 MiB. It picks by the file name the page gave.
 
 The browser keeps downloads outside the project, and the agent never learns where. `browser.save(download, path)` copies a finished download into the project, and asks to write the file as `screenshot` does. When `status` or `perform` lists downloads, the answer reminds the agent of `save` and `read`.
+
+### Browser uploads
+
+`browser.upload(files, { selector })` attaches files from this machine to a file input, as if you picked them. Chromium reads them from disk, and the page gets the same events as a real pick. Nothing leaves the machine until the page sends its form. Name the input with `element` and `guard`, with `label`, or with a CSS `selector`, which also finds an input that the page hides. When a button opens a file dialog, the agent clicks it with `perform`, then calls `upload` without naming an input to answer the dialog. An input without `multiple` takes one file, and one upload takes at most 16 MiB. The answer lists the name and size of each file the input holds.
+
+The page can send an attached file anywhere, so an upload asks to read each file even inside the project, and file read deny rules apply to it. When the agent can reach no input or dialog, it hands the tab to you with `handoff` so you pick the file.
 
 ### Browser runs
 

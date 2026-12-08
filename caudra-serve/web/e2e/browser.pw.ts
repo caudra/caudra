@@ -11,7 +11,7 @@ import { chooseTab, closeTabList, expectTabCount, openNewTab, tabsOf } from "./t
 import { startSession } from "./actions"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
-const AGENT_PROTOCOL_VERSION = 12
+const AGENT_PROTOCOL_VERSION = 13
 const UNSANDBOXED = "Running without Chromium's sandbox:"
 const SELECT_PATH = "/select"
 const SELECT_LINE = "alpha bravo charlie delta"
