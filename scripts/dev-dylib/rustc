@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """The workspace rustc wrapper `.cargo/dev-dylib.toml` names (scripts/dev-dylib.py).
 
-It links std into libdev_dylib.so dynamically, as the test binaries that link it need. A copy of
-std inside it would collide with the one each binary links: "cannot satisfy dependencies so `std`
-only shows up once".
+Cargo runs workspace members and its own `--print=cfg` probe through it, never dependencies. For
+builds for the host, it sets the `caudra_dev_dylib` cfg, which turns on the dev-dylib
+dev-dependency, and names the linker beside it. So every dependency keeps the exact flags of a
+build without dev-dylib, and with them its unit hash and its sccache key. `rustflags` or a `linker`
+key would reach every dependency and rebuild them all.
+
+It also links std into libdev_dylib.so dynamically, as the test binaries that link it need. A copy
+of std inside it would collide with the one each binary links: "cannot satisfy dependencies so
+`std` only shows up once".
 
 Python rather than sh: dash drops environment variables whose names are not identifiers, such as
 `CARGO_BIN_EXE_caudra-terminal-holder-test`, which `env!` reads. sccache, as RUSTC_WRAPPER, probes
@@ -11,19 +17,39 @@ this script as the compiler itself before it passes rustc's path.
 """
 
 import os
+import subprocess
 import sys
 from itertools import pairwise
+from pathlib import Path
 
 CRATE_NAME_FLAG = "--crate-name"
 LIBRARY_CRATE = "dev_dylib"
 PREFER_DYNAMIC = "-Cprefer-dynamic"
+DEV_DYLIB_CFG = ("--cfg", "caudra_dev_dylib")
+LINKER = Path(__file__).resolve().with_name("cc")
+TARGET_FLAG = "--target"
+HOST_PREFIX = "host: "
+
+
+def value_of(command: list[str], flag: str) -> str | None:
+    return next((value for name, value in pairwise(command) if name == flag), None)
+
+
+def builds_for_host(command: list[str]) -> bool:
+    target = value_of(command, TARGET_FLAG)
+    if target is None:
+        return True
+    version = subprocess.run(
+        [command[0], "-vV"], check=True, capture_output=True, text=True
+    ).stdout
+    return f"{HOST_PREFIX}{target}" in version.splitlines()
+
 
 command = sys.argv[1:]
 if command and command[0].startswith("-"):
     command.insert(0, "rustc")
-if any(
-    flag == CRATE_NAME_FLAG and name == LIBRARY_CRATE
-    for flag, name in pairwise(command)
-):
-    command.append(PREFER_DYNAMIC)
+if builds_for_host(command):
+    command += [*DEV_DYLIB_CFG, f"-Clinker={LINKER}"]
+    if value_of(command, CRATE_NAME_FLAG) == LIBRARY_CRATE:
+        command.append(PREFER_DYNAMIC)
 os.execvp(command[0], command)
