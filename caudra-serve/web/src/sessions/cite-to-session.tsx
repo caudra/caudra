@@ -48,7 +48,6 @@ export function useCiteToSession(source: Source, options: SendToOptions = NO_OPT
   })
   const [add] = useState<CiteDestination>(() => (context: Context) => {
     sendOrPickFor(latest.current.source, citing(context), latest.current.options)
-    document.getSelection()?.removeAllRanges()
     return true
   })
   const ref = useCallback((element: HTMLElement | null) => (element ? citeInto(element, add) : undefined), [add])

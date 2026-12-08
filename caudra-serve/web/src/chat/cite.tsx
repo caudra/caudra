@@ -174,27 +174,33 @@ export function quoteElsewhere(sessionId: string, context: Context) {
 }
 
 /** The chat's offer to cite a selection in `sessionId`'s composer, or in another session's, for
- * every source that names no destination of its own. */
+ * the sources beside it that name no destination of their own, so a chat kept open behind
+ * another offers nothing. */
 export function CiteSelection({ sessionId }: { sessionId: string }) {
   const addContext = useApp((state) => state.addContext)
+  const anchor = useRef<HTMLSpanElement>(null)
+  const beside = (cited: Cited) => cited.destination === null && (anchor.current?.parentElement?.contains(cited.range.commonAncestorContainer) ?? false)
   return (
-    <SelectionOffer accepts={(cited) => cited.destination === null} label={CITE_LABEL}>
-      {(context, done) => (
-        <OfferButtons
-          label={CITE_LABEL}
-          icon={TextQuoteIcon}
-          add={() => {
-            if (cite(addContext, sessionId, context)) done()
-          }}
-          more={{
-            label: QUOTE_ELSEWHERE,
-            pick: () => {
-              done()
-              quoteElsewhere(sessionId, context)
-            },
-          }}
-        />
-      )}
-    </SelectionOffer>
+    <>
+      <span ref={anchor} hidden />
+      <SelectionOffer accepts={beside} label={CITE_LABEL}>
+        {(context, done) => (
+          <OfferButtons
+            label={CITE_LABEL}
+            icon={TextQuoteIcon}
+            add={() => {
+              if (cite(addContext, sessionId, context)) done()
+            }}
+            more={{
+              label: QUOTE_ELSEWHERE,
+              pick: () => {
+                done()
+                quoteElsewhere(sessionId, context)
+              },
+            }}
+          />
+        )}
+      </SelectionOffer>
+    </>
   )
 }

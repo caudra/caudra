@@ -8,6 +8,7 @@ import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_QUOTE, CITE_REPLY
 import { chooseTab } from "./tabs"
 import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, QUOTE_ELSEWHERE } from "../client/src/chat/cite-words"
 import { addedToast, addToSession, startSession } from "./actions"
+import { appAction } from "./menus"
 
 const FILE_TEXT = "composer-cite-file-context-5521"
 const FILE_CHIP = "fixture.txt:1"
@@ -180,7 +181,7 @@ test("a quote from a chat goes to another session picked for it, which shows", a
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   const receiver = await startSession(page, project)
-  await page.goto("/")
+  await appAction(page, "New session")
   const quoting = await startSession(page, project)
   const input = page.getByTestId("prompt").filter({ visible: true })
   await input.fill(CITE_PROMPT)
