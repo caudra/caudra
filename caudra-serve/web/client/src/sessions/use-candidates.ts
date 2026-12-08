@@ -65,7 +65,8 @@ function searchedOf(key: string): Searched {
  * catches up. */
 function useFoundSessions(query: string, shown: readonly Candidate[], except?: string): { found: Candidate[]; searching: boolean; indexing: boolean } {
   const searched = useApp(
-    useShallow((state) => [SELF_NODE, ...linkedMachines(state).flatMap((machine) => machine.instances.map(({ instance }) => searchedKey({ node: machine.id, instance })))])
+    useShallow((state) => [SELF_NODE, ...linkedMachines(state).flatMap((machine) =>
+      machine.instances.length === 0 ? [machine.id] : machine.instances.map(({ instance }) => searchedKey({ node: machine.id, instance })))])
   )
   const findSessions = useApp((state) => state.findSessions)
   const [answers, setAnswers] = useState<Answer[]>([])
