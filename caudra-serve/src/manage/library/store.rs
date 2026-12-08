@@ -18,41 +18,43 @@ use caudra_agent::prompt::profile::{
     MAX_PROFILE_BYTES, PROFILE_EXTENSION, PromptProfileError, parse_profile, validate_profile_name,
 };
 use caudra_agent::tools::native::skill::{SKILL_FILE, parse_frontmatter};
-use caudra_storage::hub_managed::{self, MANIFEST_FILE};
+use caudra_storage::hub_managed;
 use caudra_storage::{StorageError, atomic_write_permissions};
 #[cfg(target_os = "linux")]
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 #[cfg(target_os = "linux")]
 use rustix::io::Errno;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use super::mirror::read_manifest;
+
 pub(super) const MAX_SKILL_FILES: usize = 256;
-pub(super) const MAX_SKILL_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_SKILL_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_COMMAND_BYTES: u64 = 256 * 1024;
 const MAX_NAME_BYTES: usize = 128;
 const MAX_PATH_BYTES: usize = 1024;
 const PATH_SEPARATOR: char = '/';
 const CURRENT_DIRECTORY: &str = ".";
 const PARENT_DIRECTORY: &str = "..";
-const HIDDEN_PREFIX: char = '.';
+pub(crate) const HIDDEN_PREFIX: char = '.';
 const EXTENSION_SEPARATOR: char = '.';
 /// What a Windows file name may not end in.
 const TRAILING_REFUSED: [char; 2] = [' ', '.'];
 const SEGMENT_REFUSED: [char; 3] = [PATH_SEPARATOR, '\\', ':'];
 /// What a staged or retired skill directory is called, beside the directory
 /// its kind lives in. Loaders and listings skip hidden names.
-const STAGING_PREFIX: &str = ".caudra-library-";
+pub(crate) const STAGING_PREFIX: &str = ".caudra-library-";
 const DESCRIPTION_FIELD: &str = "description";
 #[cfg(unix)]
-const FILE_MODE: u32 = 0o644;
+pub(crate) const FILE_MODE: u32 = 0o644;
 #[cfg(unix)]
 const EXECUTABLE_MODE: u32 = 0o755;
 #[cfg(unix)]
 const EXECUTABLE_BITS: u32 = 0o111;
 #[cfg(not(unix))]
-const FILE_MODE: u32 = 0;
+pub(crate) const FILE_MODE: u32 = 0;
 const SKILL_KIND: &str = "skill";
 const PROFILE_KIND: &str = "profile";
 const COMMAND_KIND: &str = "command";
@@ -76,12 +78,12 @@ const STALE: &str = "The entry changed since it was read. Read it again and make
 const NO_DIRECTORY: &str =
     "This node cannot resolve its configuration directory, so it has nowhere to keep this entry";
 const WRITE_FAILED: &str = "The node could not change its library";
-const UNREADABLE_MANIFEST: &str = "the hub-managed manifest does not parse";
 
 /// Held by every write, so two of them never interleave in one process.
 static WRITES: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     Skill,
     Profile,
@@ -89,14 +91,14 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(super) const ALL: [Self; 3] = [Self::Skill, Self::Profile, Self::Command];
+    pub(crate) const ALL: [Self; 3] = [Self::Skill, Self::Profile, Self::Command];
 
     /// The kind a route's `{kind}` segment names.
-    pub(super) fn from_segment(segment: &str) -> Option<Self> {
+    pub(crate) fn from_segment(segment: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.segment() == segment)
     }
 
-    pub(super) fn segment(self) -> &'static str {
+    pub(crate) fn segment(self) -> &'static str {
         match self {
             Self::Skill => SKILLS_SEGMENT,
             Self::Profile => PROFILES_SEGMENT,
@@ -104,8 +106,8 @@ impl Kind {
         }
     }
 
-    /// How the hub-managed manifest names the kind.
-    fn manifest_kind(self) -> &'static str {
+    /// How the hub-managed manifest and the hub library name the kind.
+    pub(crate) fn manifest_kind(self) -> &'static str {
         match self {
             Self::Skill => SKILL_KIND,
             Self::Profile => PROFILE_KIND,
@@ -113,7 +115,7 @@ impl Kind {
         }
     }
 
-    fn hub_dir(self) -> &'static str {
+    pub(crate) fn hub_dir(self) -> &'static str {
         match self {
             Self::Skill => hub_managed::SKILLS_DIR,
             Self::Profile => hub_managed::SYSTEM_PROMPTS_DIR,
@@ -129,7 +131,7 @@ impl Kind {
         }
     }
 
-    fn is_single_file(self) -> bool {
+    pub(crate) fn is_single_file(self) -> bool {
         self != Self::Skill
     }
 
@@ -197,7 +199,7 @@ pub(crate) struct EntryFile {
 
 impl EntryFile {
     /// Whether the file is shown as base64 rather than as text.
-    pub(super) fn is_binary(&self) -> bool {
+    pub(crate) fn is_binary(&self) -> bool {
         self.bytes.contains(&0) || std::str::from_utf8(&self.bytes).is_err()
     }
 }
@@ -215,7 +217,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(super) fn revision(&self) -> String {
+    pub(crate) fn revision(&self) -> String {
         revision_of(&self.files)
     }
 
@@ -284,14 +286,14 @@ pub(super) fn hub_dir(kind: Kind, roots: &LibraryRoots) -> Option<PathBuf> {
 
 /// Whether `name` is an entry name a write may use, and so one the audit
 /// may name.
-pub(super) fn is_entry_name(name: &str) -> bool {
+pub(crate) fn is_entry_name(name: &str) -> bool {
     name.len() <= MAX_NAME_BYTES
         && is_path_segment(name)
         && !name.starts_with(HIDDEN_PREFIX)
         && !name.ends_with(TRAILING_REFUSED)
 }
 
-fn checked_name(kind: Kind, name: &str) -> Result<(), LibraryError> {
+pub(crate) fn checked_name(kind: Kind, name: &str) -> Result<(), LibraryError> {
     let valid = match kind {
         Kind::Profile => validate_profile_name(name).is_ok(),
         Kind::Skill | Kind::Command => is_entry_name(name),
@@ -308,11 +310,11 @@ fn is_path_segment(segment: &str) -> bool {
             .any(|character| character.is_control() || SEGMENT_REFUSED.contains(&character))
 }
 
-fn single_file_name(name: &str) -> String {
+pub(crate) fn single_file_name(name: &str) -> String {
     format!("{name}{EXTENSION_SEPARATOR}{PROFILE_EXTENSION}")
 }
 
-fn entry_path(kind: Kind, dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn entry_path(kind: Kind, dir: &Path, name: &str) -> PathBuf {
     match kind.is_single_file() {
         true => dir.join(single_file_name(name)),
         false => dir.join(name),
@@ -352,7 +354,7 @@ pub(super) fn list(kind: Kind, dir: &Path) -> Vec<Entry> {
 }
 
 /// The entry `name` of `kind` in `dir`, `None` when there is none.
-pub(super) fn read(kind: Kind, dir: &Path, name: &str) -> io::Result<Option<Entry>> {
+pub(crate) fn read(kind: Kind, dir: &Path, name: &str) -> io::Result<Option<Entry>> {
     let path = entry_path(kind, dir, name);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -486,16 +488,25 @@ pub(crate) fn revision_of(files: &[EntryFile]) -> String {
         digest.update((file.bytes.len() as u64).to_le_bytes());
         digest.update(&file.bytes);
     }
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&digest.finalize())
+}
+
+/// The SHA-256 of one file's `bytes`, as a manifest lists it.
+pub(crate) fn file_digest(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The description of the entry `files` make, or why the session's loader
 /// would skip or refuse it.
-fn describe(kind: Kind, name: &str, files: &[EntryFile]) -> Result<Option<String>, LibraryError> {
+pub(crate) fn describe(
+    kind: Kind,
+    name: &str,
+    files: &[EntryFile],
+) -> Result<Option<String>, LibraryError> {
     match kind {
         Kind::Skill => {
             let skill_file = files
@@ -537,7 +548,7 @@ fn describe(kind: Kind, name: &str, files: &[EntryFile]) -> Result<Option<String
 }
 
 /// `files` as the entry `name` of `kind` keeps them, or why they do not fit.
-fn checked_files(
+pub(crate) fn checked_files(
     kind: Kind,
     name: &str,
     mut files: Vec<EntryFile>,
@@ -689,7 +700,7 @@ fn current(kind: Kind, dir: &Path, name: &str, expected: &str) -> Result<(), Lib
     }
 }
 
-fn exists(path: &Path) -> io::Result<bool> {
+pub(crate) fn exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
@@ -710,7 +721,7 @@ fn writable_dir(kind: Kind, roots: &LibraryRoots) -> Result<PathBuf, LibraryErro
 }
 
 /// A fresh path beside `dir`, where no loader of `dir` looks.
-fn staging_path(dir: &Path) -> io::Result<PathBuf> {
+pub(crate) fn staging_path(dir: &Path) -> io::Result<PathBuf> {
     let parent = dir.parent().unwrap_or(dir);
     let suffix = getrandom::u64().map_err(io::Error::other)?;
     Ok(parent.join(format!("{STAGING_PREFIX}{suffix:016x}")))
@@ -718,7 +729,7 @@ fn staging_path(dir: &Path) -> io::Result<PathBuf> {
 
 /// Writes `files` into a staged directory, then puts it at `destination`,
 /// taking the skill at `target` away when `replacing`.
-fn commit_skill(
+pub(crate) fn commit_skill(
     dir: &Path,
     target: &Path,
     destination: &Path,
@@ -744,14 +755,14 @@ fn commit_skill(
 }
 
 /// Moves the skill at `target` out of `dir`'s view at once, then deletes it.
-fn retire(dir: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn retire(dir: &Path, target: &Path) -> io::Result<()> {
     let retired = staging_path(dir)?;
     fs::rename(target, &retired)?;
     remove_quietly(&retired);
     Ok(())
 }
 
-fn remove_quietly(path: &Path) {
+pub(crate) fn remove_quietly(path: &Path) {
     if let Err(error) = fs::remove_dir_all(path)
         && error.kind() != ErrorKind::NotFound
     {
@@ -790,7 +801,7 @@ fn swap_by_renames(dir: &Path, staged: &Path, target: &Path) -> io::Result<()> {
 }
 
 /// Creates `root` and writes `files` under it, each a new file.
-fn write_tree(root: &Path, files: &[EntryFile]) -> io::Result<()> {
+pub(crate) fn write_tree(root: &Path, files: &[EntryFile]) -> io::Result<()> {
     fs::create_dir(root)?;
     for file in files {
         let path = root.join(&file.path);
@@ -809,36 +820,13 @@ fn write_tree(root: &Path, files: &[EntryFile]) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct Manifest {
-    #[serde(default)]
-    entries: Vec<ManifestEntry>,
-}
-
-#[derive(Deserialize)]
-struct ManifestEntry {
-    id: String,
-    kind: String,
-    name: String,
-}
-
-/// The hub's id of each hub entry, by its manifest kind and bare name: none
-/// until the hub wrote a manifest.
-pub(super) struct HubIds(BTreeMap<(String, String), String>);
+/// The hub's id of each hub entry, by its kind and bare name: none until
+/// the hub wrote a manifest.
+pub(super) struct HubIds(BTreeMap<(Kind, String), String>);
 
 impl HubIds {
     pub(super) fn read(roots: &LibraryRoots) -> Self {
-        let Some(path) = roots.hub.as_ref().map(|hub| hub.join(MANIFEST_FILE)) else {
-            return Self(BTreeMap::new());
-        };
-        let manifest = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Manifest>(&bytes)
-                .inspect_err(|error| {
-                    tracing::warn!(%error, path = %path.display(), "{UNREADABLE_MANIFEST}");
-                })
-                .ok(),
-            Err(_) => None,
-        };
+        let manifest = roots.hub.as_deref().and_then(read_manifest);
         Self(
             manifest
                 .into_iter()
@@ -849,9 +837,7 @@ impl HubIds {
     }
 
     pub(super) fn get(&self, kind: Kind, name: &str) -> Option<String> {
-        self.0
-            .get(&(kind.manifest_kind().to_owned(), name.to_owned()))
-            .cloned()
+        self.0.get(&(kind, name.to_owned())).cloned()
     }
 }
 

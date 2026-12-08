@@ -1,5 +1,7 @@
 //! `/api/hub-assignments`: which of the hub's credentials, model endpoints,
-//! and MCP servers every paired node may use, read and changed for many nodes at once. A
+//! MCP servers, shell variables and library entries every paired node may
+//! use, read and changed for many nodes at once. The hub itself holds library
+//! entries too, as the node [`SELF_NODE`]. A
 //! change adds one resource to some nodes and takes it off others, all in
 //! one save of [`super::hub_credentials::HubCredentialsStore`] at the revision the
 //! client read, and answers what it did for each node. A node the hub
@@ -32,11 +34,14 @@ use super::hub_credentials::{
 };
 use super::hub_endpoints::{EndpointAssignment, EndpointExports};
 use super::hub_env::{CONFLICT_KIND, INVALID_NAME_KIND, UNKNOWN_VARIABLE_KIND};
+use super::hub_library::{UNKNOWN_ENTRY_KIND, same_names};
 use super::hub_mcp::{McpAssignment, McpExports, McpHeld, UNKNOWN_MCP_KIND};
 use super::hub_providers::Exports;
 use super::lent_env::LentEnv;
 use super::{LinkHub, blocking};
 use crate::auth::{Auth, Principal};
+use crate::manage::library::store::Kind;
+use crate::node::SELF_NODE;
 use crate::precondition::{if_match_counter, refused, with_etag};
 use crate::routes::AppState;
 
@@ -73,6 +78,16 @@ pub(crate) enum Resource {
     Endpoint(EndpointAssignment),
     Mcp(McpAssignment),
     Variable(VariableAssignment),
+    Skill(LibraryAssignment),
+    Profile(LibraryAssignment),
+    Command(LibraryAssignment),
+}
+
+/// One of the hub library's entries, by id, of the kind its resource names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LibraryAssignment {
+    pub id: String,
 }
 
 /// One of the hub's lent shell variables, by entry id.
@@ -92,6 +107,16 @@ pub(crate) struct HeldVariable {
 }
 
 impl Resource {
+    /// The kind and id of a library entry.
+    pub(super) fn library(&self) -> Option<(Kind, &str)> {
+        match self {
+            Self::Skill(entry) => Some((Kind::Skill, &entry.id)),
+            Self::Profile(entry) => Some((Kind::Profile, &entry.id)),
+            Self::Command(entry) => Some((Kind::Command, &entry.id)),
+            _ => None,
+        }
+    }
+
     /// Whether `held` holds it without its key, `None` when it does not
     /// hold it: a credential as named, an endpoint with or without its key.
     fn held_by(&self, held: &Held) -> Option<bool> {
@@ -111,6 +136,9 @@ impl Resource {
                 .find(|given| given.name == server.name)
                 .map(|given| given.keyless),
             Self::Variable(variable) => held.variables.contains(&variable.id).then_some(false),
+            Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
+                held.library.contains(&entry.id).then_some(false)
+            }
         }
     }
 
@@ -122,7 +150,9 @@ impl Resource {
             (Self::Endpoint(endpoint), Self::Endpoint(other)) => same_endpoint(endpoint, other),
             (Self::Mcp(server), Self::Mcp(other)) => server.name == other.name,
             (Self::Variable(variable), Self::Variable(other)) => variable == other,
-            _ => false,
+            _ => self
+                .library()
+                .is_some_and(|entry| other.library() == Some(entry)),
         }
     }
 
@@ -132,6 +162,9 @@ impl Resource {
             Self::Endpoint(endpoint) => endpoint.name.len() > MAX_NAME_BYTES,
             Self::Mcp(server) => server.name.len() > MAX_NAME_BYTES,
             Self::Variable(variable) => variable.id.len() > MAX_HUB_VARIABLE_ID_CHARS,
+            Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
+                entry.id.len() > MAX_NAME_BYTES
+            }
         }
     }
 
@@ -146,6 +179,9 @@ impl Resource {
                 by: by.cloned(),
             }),
             Self::Variable(variable) => held.variables.push(variable.id.clone()),
+            Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
+                held.library.push(entry.id.clone());
+            }
         }
     }
 
@@ -160,6 +196,9 @@ impl Resource {
                 .retain(|given| !same_endpoint(given, endpoint)),
             Self::Mcp(server) => held.mcp.retain(|given| given.name != server.name),
             Self::Variable(variable) => held.variables.retain(|given| *given != variable.id),
+            Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
+                held.library.retain(|given| *given != entry.id);
+            }
         }
         Some(keyless)
     }
@@ -187,6 +226,7 @@ impl Resource {
                 .iter()
                 .find(|refusal| refusal.id == variable.id)
                 .map(|refusal| refusal.code.as_str()),
+            Self::Skill(_) | Self::Profile(_) | Self::Command(_) => None,
         }
     }
 }
@@ -348,6 +388,8 @@ pub(crate) struct NodeHolding {
     pub variables: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_variables: Vec<RefusedVariable>,
+    /// The ids of the hub library's entries it holds.
+    pub library: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -355,9 +397,27 @@ pub(crate) struct NodeHolding {
 pub(crate) struct AssignmentsReply {
     pub revision: String,
     pub nodes: Vec<NodeHolding>,
+    /// The ids of the hub library's entries the hub holds itself.
+    pub hub_library: Vec<String>,
     /// What the change answered did for each node it named.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<NodeOutcome>,
+    /// Each library entry the change gave, with the holders it reached that
+    /// keep an entry of their own of its kind and name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same_name_on_node: Vec<SameName>,
+}
+
+/// A library entry a holder got whose own entry of the same kind and name
+/// it keeps too, which its sessions reach by the bare name, the hub's as
+/// `hub:<name>`.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct SameName {
+    pub id: String,
+    pub kind: Kind,
+    pub name: String,
+    pub nodes: Vec<String>,
 }
 
 /// What a change checks each node against, read before it saves.
@@ -379,6 +439,14 @@ struct Known<'a> {
     switches: BTreeMap<(String, String), String>,
     /// Who asked for the change.
     by: Option<Acting>,
+}
+
+impl Known<'_> {
+    /// Whether `node` may hold `resource` at all: a paired node, or the hub
+    /// itself a library entry.
+    fn holds_any(&self, resource: &Resource, node: &str) -> bool {
+        self.paired.contains(node) || (node == SELF_NODE && resource.library().is_some())
+    }
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -420,13 +488,49 @@ async fn change(
         },
         Err(_) => return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND),
     };
-    answer(
-        blocking(move || {
-            let results = applied(&links, &principal, Some(expected), &request)?;
-            listing(&links, results)
+    let acting = principal.clone();
+    let answered = blocking(move || {
+        let results = applied(&links, &acting, Some(expected), &request)?;
+        let given = given_library(&links, &results)?;
+        Ok::<_, Failure>((listing(&links, results)?, given))
+    })
+    .await;
+    let (mut reply, given) = match answered {
+        Ok(Ok(answered)) => answered,
+        Ok(Err(failure)) => return failure.into_response(),
+        Err(error) => return unreadable(&error),
+    };
+    reply.same_name_on_node = same_names(&state, principal, given).await;
+    with_etag(&reply.revision.clone(), Json(reply))
+}
+
+/// Each library entry `results` gave or found given, with every holder it
+/// reached, for [`same_names`] to narrow.
+fn given_library(links: &LinkHub, results: &[NodeOutcome]) -> Result<Vec<SameName>, Failure> {
+    let mut given: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for result in results {
+        if let Some((_, id)) = result.resource.library()
+            && matches!(result.outcome, Outcome::Assigned | Outcome::AlreadyAssigned)
+        {
+            given.entry(id).or_default().push(result.node.clone());
+        }
+    }
+    if given.is_empty() {
+        return Ok(Vec::new());
+    }
+    let library = links.hub_library.read()?;
+    Ok(given
+        .into_iter()
+        .filter_map(|(id, nodes)| {
+            let entry = library.entry(id)?;
+            Some(SameName {
+                id: entry.id.clone(),
+                kind: entry.kind,
+                name: entry.name.clone(),
+                nodes,
+            })
         })
-        .await,
-    )
+        .collect())
 }
 
 /// Applies `request` in one save at `expected`, or at the revision it reads
@@ -486,6 +590,12 @@ fn applied_in_turn(
         }
     }
     audit(principal, &results);
+    if results.iter().any(|result| {
+        result.resource.library().is_some()
+            && matches!(result.outcome, Outcome::Assigned | Outcome::Removed)
+    }) {
+        links.library_changed();
+    }
     Ok(results)
 }
 
@@ -542,6 +652,7 @@ fn answer(answered: Result<Result<AssignmentsReply, Failure>, LinkError>) -> Res
 fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsReply, Failure> {
     let tenures = tenures(links)?;
     let (revision, mut held) = links.hub_credentials.held(&tenures)?;
+    let hub_library = held.remove(SELF_NODE).unwrap_or_default().library;
     let nodes = links
         .pairing
         .registry
@@ -554,6 +665,7 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
                 endpoints,
                 mcp,
                 variables,
+                library,
             } = held.remove(&node.id).unwrap_or_default();
             let refusals = links.hub_credentials.refused(&node.id);
             NodeHolding {
@@ -567,6 +679,7 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
                 refused_mcp: refusals.mcp,
                 variables,
                 refused_variables: refusals.variables,
+                library,
                 node: node.id,
             }
         })
@@ -574,7 +687,9 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
     Ok(AssignmentsReply {
         revision: revision.to_string(),
         nodes,
+        hub_library,
         results,
+        same_name_on_node: Vec::new(),
     })
 }
 
@@ -595,6 +710,11 @@ fn known<'a>(
         vault(&links.store)?
     } else {
         Vec::new()
+    };
+    let library = if request.adds() {
+        Some(links.hub_library.read()?)
+    } else {
+        None
     };
     let unoffered = changes
         .iter()
@@ -634,6 +754,14 @@ fn known<'a>(
                     }
                     Some(_) => None,
                 },
+                Resource::Skill(_) | Resource::Profile(_) | Resource::Command(_) => {
+                    let (kind, id) = change.resource.library()?;
+                    let kept = library
+                        .as_ref()
+                        .and_then(|library| library.entry(id))
+                        .is_some_and(|entry| entry.kind == kind);
+                    (!kept).then(|| Refusal::of(UNKNOWN_ENTRY_KIND))
+                }
             };
             refusal.map(|refusal| (change.resource.clone(), refusal))
         })
@@ -777,7 +905,7 @@ fn add(
     held: &mut BTreeMap<String, Held>,
     known: &Known,
 ) -> Done {
-    if !known.paired.contains(node) {
+    if !known.holds_any(resource, node) {
         return Err(Refusal::of(NO_NODE_KIND));
     }
     let holding = held.get_mut(node).ok_or(Refusal::of(NOT_MANAGING_KIND))?;
@@ -863,7 +991,7 @@ fn remove(
     held: &mut BTreeMap<String, Held>,
     known: &Known,
 ) -> Done {
-    if !known.paired.contains(node) {
+    if !known.holds_any(resource, node) {
         return Err(Refusal::of(NO_NODE_KIND));
     }
     Ok(
@@ -922,6 +1050,16 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
                 change,
                 "changed which hub shell variables a node may use"
             ),
+            Resource::Skill(entry) | Resource::Profile(entry) | Resource::Command(entry) => {
+                tracing::info!(
+                    ?acting,
+                    node = %result.node,
+                    entry = %entry.id,
+                    kind = ?result.resource.library().map(|(kind, _)| kind.manifest_kind()),
+                    change,
+                    "changed which hub library entries a node holds"
+                );
+            }
         }
     }
 }

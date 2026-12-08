@@ -147,6 +147,9 @@ id_kinds! {
     SignIn / SignInId => "sgn",
     /// A shell variable or secret the hub keeps to lend its nodes.
     LentVariable / LentVariableId => "env",
+    /// A skill, system prompt profile or command the hub keeps to assign its
+    /// nodes.
+    LibraryEntry / LibraryEntryId => "lib",
     /// An installed app: its namespace, state and run ledger.
     App / AppId => "app",
     /// One call of an app's tool.

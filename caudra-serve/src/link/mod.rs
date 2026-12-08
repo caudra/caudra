@@ -16,10 +16,12 @@ mod hub_credentials;
 mod hub_endpoints;
 mod hub_env;
 mod hub_leases;
+mod hub_library;
 mod hub_mcp;
 mod hub_providers;
 mod lease_work;
 mod lent_env;
+mod library_store;
 mod limits;
 mod linked;
 mod lists;
@@ -71,6 +73,7 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::credentials::CredentialName;
+use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
@@ -93,6 +96,7 @@ use crate::connect::{
 use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
+use crate::manage::library::mirror::{self, read_manifest};
 use crate::node::{Node, NodeLookup};
 use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
@@ -128,6 +132,7 @@ use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use lent_env::install_hub_choices;
 pub(crate) use lent_env::{LentEnvStore, config_id, install_hub_side};
+pub(crate) use library_store::HubLibrary;
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -458,6 +463,8 @@ pub(crate) struct LinkHub {
     /// The shell variables the hub lends, and which its own shell commands
     /// use.
     lent_env: Arc<LentEnvStore>,
+    /// The skills, profiles and commands the hub keeps to assign.
+    hub_library: Arc<HubLibrary>,
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
@@ -488,6 +495,7 @@ impl LinkHub {
             StateDir::from_path(root.clone()),
         )?);
         lent_env.sweep();
+        let hub_library = Arc::new(HubLibrary::open(&root.join(SERVE_DIRECTORY))?);
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
@@ -517,12 +525,14 @@ impl LinkHub {
             store: StateDir::from_path(root),
             hub_credentials,
             lent_env,
+            hub_library,
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         };
         hub.take_back_removed();
+        hub.mirror_own_library();
         Ok(hub)
     }
 
@@ -856,6 +866,47 @@ impl LinkHub {
     /// commands take.
     pub(crate) fn lent_env(&self) -> &Arc<LentEnvStore> {
         &self.lent_env
+    }
+
+    /// Tells each subscriber the library or its holders changed, and brings
+    /// the hub's own hub-managed directory to what it holds now. Runs off
+    /// the runtime's workers.
+    pub(crate) fn library_changed(&self) {
+        self.hub_library.announce();
+        self.mirror_own_library();
+    }
+
+    /// Brings the hub's own hub-managed directory to the library entries
+    /// the hub holds itself, unless another hub manages that directory.
+    fn mirror_own_library(&self) {
+        let root = hub_managed_dir(self.store.persistent_path());
+        let hub = self.own_id().to_string();
+        if let Some(managing) = read_manifest(&root).map(|manifest| manifest.hub)
+            && managing != hub
+        {
+            tracing::warn!(%managing, root = %root.display(), "left the hub-managed library alone: another hub manages it");
+            return;
+        }
+        let desired = match self
+            .hub_credentials
+            .hub_library()
+            .map_err(|error| error.to_string())
+            .and_then(|ids| {
+                self.hub_library
+                    .manifest(&hub, &ids)
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(desired) => desired,
+            Err(error) => {
+                tracing::warn!(%error, "left the hub's own library as it was: what it holds did not read");
+                return;
+            }
+        };
+        if let Err(error) = mirror::apply(&root, &desired, |entry, file| {
+            self.hub_library.file(entry, file)
+        }) {
+            tracing::warn!(%error, root = %root.display(), "the hub's own library did not take what it holds");
+        }
     }
 
     async fn tell_hub_credentials(self: &Arc<Self>, id: &str, link: &HubLink) {

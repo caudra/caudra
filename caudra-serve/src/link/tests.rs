@@ -2642,6 +2642,7 @@ mod hub_assignments;
 mod hub_credentials;
 mod hub_endpoints;
 mod hub_env;
+mod hub_library;
 mod hub_mcp;
 mod library;
 mod limits;

@@ -7,7 +7,8 @@
 //! read in `If-Match`. Writes reach only the user's own directories, never
 //! the hub's copies, and every process on the node takes them up at once.
 
-mod store;
+pub(crate) mod mirror;
+pub(crate) mod store;
 
 #[cfg(test)]
 use std::path::Path as FilePath;
@@ -124,7 +125,7 @@ struct EntryReply {
 }
 
 #[derive(Serialize)]
-struct FileReply {
+pub(crate) struct FileReply {
     path: String,
     size: u64,
     executable: bool,
@@ -142,21 +143,21 @@ struct Written {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SaveBody {
-    files: Vec<SentFile>,
+pub(crate) struct SaveBody {
+    pub files: Vec<SentFile>,
     #[serde(default)]
-    rename: Option<String>,
+    pub rename: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SentFile {
-    path: String,
-    content: String,
+pub(crate) struct SentFile {
+    pub path: String,
+    pub content: String,
     #[serde(default)]
-    binary: bool,
+    pub binary: bool,
     #[serde(default)]
-    executable: bool,
+    pub executable: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -183,41 +184,41 @@ impl From<ManageRefusal> for Refusal {
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        let error = match self {
-            Self::Managing(refusal) => return refusal.into_response(),
-            Self::Library(error) => error,
-        };
-        let (status, kind) = match &error {
-            LibraryError::InvalidName => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_NAME_KIND),
-            LibraryError::InvalidPath => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_PATH_KIND),
-            LibraryError::OneFile
-            | LibraryError::InvalidSkill
-            | LibraryError::EmptyCommand
-            | LibraryError::NotText => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_ENTRY_KIND),
-            LibraryError::InvalidProfile(_) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, INVALID_PROFILE_KIND)
-            }
-            LibraryError::TooManyFiles | LibraryError::TooLarge(_) => {
-                (StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_KIND)
-            }
-            LibraryError::Exists => (StatusCode::CONFLICT, EXISTS_KIND),
-            LibraryError::Symlink => (StatusCode::CONFLICT, SYMLINK_KIND),
-            LibraryError::NotFound => (StatusCode::NOT_FOUND, NOT_FOUND_KIND),
-            LibraryError::Stale => (StatusCode::PRECONDITION_FAILED, STALE_KIND),
-            LibraryError::NoDirectory => {
-                (StatusCode::SERVICE_UNAVAILABLE, NO_CONFIG_DIRECTORY_KIND)
-            }
-            LibraryError::Io(source) => {
-                tracing::error!(error = %source, "the library was not changed");
-                (StatusCode::INTERNAL_SERVER_ERROR, WRITE_FAILED_KIND)
-            }
-            LibraryError::Storage(source) => {
-                tracing::error!(error = %source, "the library was not changed");
-                (StatusCode::INTERNAL_SERVER_ERROR, WRITE_FAILED_KIND)
-            }
-        };
-        refused(status, &error.to_string(), kind)
+        match self {
+            Self::Managing(refusal) => refusal.into_response(),
+            Self::Library(error) => library_refused(&error),
+        }
     }
+}
+
+/// What a library write or read answers for `error`.
+pub(crate) fn library_refused(error: &LibraryError) -> Response {
+    let (status, kind) = match error {
+        LibraryError::InvalidName => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_NAME_KIND),
+        LibraryError::InvalidPath => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_PATH_KIND),
+        LibraryError::OneFile
+        | LibraryError::InvalidSkill
+        | LibraryError::EmptyCommand
+        | LibraryError::NotText => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_ENTRY_KIND),
+        LibraryError::InvalidProfile(_) => (StatusCode::UNPROCESSABLE_ENTITY, INVALID_PROFILE_KIND),
+        LibraryError::TooManyFiles | LibraryError::TooLarge(_) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE_KIND)
+        }
+        LibraryError::Exists => (StatusCode::CONFLICT, EXISTS_KIND),
+        LibraryError::Symlink => (StatusCode::CONFLICT, SYMLINK_KIND),
+        LibraryError::NotFound => (StatusCode::NOT_FOUND, NOT_FOUND_KIND),
+        LibraryError::Stale => (StatusCode::PRECONDITION_FAILED, STALE_KIND),
+        LibraryError::NoDirectory => (StatusCode::SERVICE_UNAVAILABLE, NO_CONFIG_DIRECTORY_KIND),
+        LibraryError::Io(source) => {
+            tracing::error!(error = %source, "the library was not changed");
+            (StatusCode::INTERNAL_SERVER_ERROR, WRITE_FAILED_KIND)
+        }
+        LibraryError::Storage(source) => {
+            tracing::error!(error = %source, "the library was not changed");
+            (StatusCode::INTERNAL_SERVER_ERROR, WRITE_FAILED_KIND)
+        }
+    };
+    refused(status, &error.to_string(), kind)
 }
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
@@ -360,7 +361,7 @@ fn entry_reply(kind: Kind, entry: &Entry, ids: Option<&HubIds>, content: bool) -
     }
 }
 
-fn file_reply(file: &EntryFile, content: bool) -> FileReply {
+pub(crate) fn file_reply(file: &EntryFile, content: bool) -> FileReply {
     let binary = file.is_binary();
     FileReply {
         path: file.path.clone(),
@@ -413,7 +414,7 @@ async fn read(
 }
 
 /// What a write's headers ask it to find: no entry, or the one it read.
-fn precondition(headers: &HeaderMap) -> Result<Precondition, Box<Response>> {
+pub(crate) fn precondition(headers: &HeaderMap) -> Result<Precondition, Box<Response>> {
     if let Some(value) = headers.get(IF_NONE_MATCH) {
         return match value.as_bytes() == ANY_REVISION.as_bytes() {
             true => Ok(Precondition::Absent),
@@ -429,7 +430,7 @@ fn precondition(headers: &HeaderMap) -> Result<Precondition, Box<Response>> {
         .map_err(|unmet| Box::new(unmet.refusal(REVISION_REQUIRED, STALE)))
 }
 
-fn decoded(files: Vec<SentFile>) -> Option<Vec<EntryFile>> {
+pub(crate) fn decoded(files: Vec<SentFile>) -> Option<Vec<EntryFile>> {
     files
         .into_iter()
         .map(|file| {
@@ -559,6 +560,7 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
+    use super::mirror::{Manifest, ManifestEntry};
     use super::store::{MAX_COMMAND_BYTES, MAX_SKILL_FILES};
     use super::*;
     use crate::precondition::REVISION_REQUIRED_KIND;
@@ -576,6 +578,8 @@ mod tests {
     const IMAGE_PATH: &str = "assets/logo.png";
     const IMAGE: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 0xff];
     const HUB_ID: &str = "lib_0123";
+    const HUB_NODE: &str = "node_hub";
+    const HUB_REVISION: &str = "hub-revision";
     const RENAMED: &str = "audit";
     const STALE_REVISION: &str = "stale";
     const CLAUDE_SKILLS: &str = ".claude/skills";
@@ -750,8 +754,17 @@ mod tests {
         );
         write(
             node.hub().join(MANIFEST_FILE),
-            &json!({ "entries": [{ "id": HUB_ID, "kind": "skill", "name": SKILL_NAME }] })
-                .to_string(),
+            &serde_json::to_string(&Manifest::new(
+                HUB_NODE.to_owned(),
+                vec![ManifestEntry {
+                    id: HUB_ID.to_owned(),
+                    kind: Kind::Skill,
+                    name: SKILL_NAME.to_owned(),
+                    revision: HUB_REVISION.to_owned(),
+                    files: Vec::new(),
+                }],
+            ))
+            .unwrap(),
         );
 
         let listed = node.list();

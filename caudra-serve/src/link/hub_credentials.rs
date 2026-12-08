@@ -53,11 +53,12 @@ use super::hub_mcp::{McpExports, McpHeld};
 use super::hub_providers::{self, Exports, HUB_PROVIDERS_PATH};
 use super::lease_work::Lent;
 use super::lent_env::LentEnvError;
+use super::library_store::LibraryStoreError;
 use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
 use crate::manage::credentials::CREDENTIALS_REFRESH_PATH;
-use crate::node::Caller;
+use crate::node::{Caller, SELF_NODE};
 use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
 use crate::routes::{AppState, post_to_node};
 
@@ -66,10 +67,12 @@ pub(crate) const FLEET_CREDENTIALS_PATH: &str = "/api/hub-credentials";
 pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-credentials/refresh";
 /// The version of the file: 2 adds each node's lent shell variables, which
 /// a file of version 1 holds none of. 3 keys nodes by `node_` ids, which an
-/// older build would not match.
-pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 3;
+/// older build would not match. 4 adds the library entries each node and the
+/// hub itself hold, which a file of version 3 holds none of.
+pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 4;
 const PRE_VARIABLES_HUB_CREDENTIALS_VERSION: u32 = 1;
 const PRE_NODE_ID_HUB_CREDENTIALS_VERSION: u32 = 2;
+const PRE_LIBRARY_HUB_CREDENTIALS_VERSION: u32 = 3;
 const HUB_CREDENTIALS_FILE: &str = "hub-credentials.json";
 const HUB_CREDENTIALS_FILE_NAME: &str = "serve/hub-credentials.json";
 /// What builds before the credentials rename called [`HUB_CREDENTIALS_FILE`].
@@ -148,6 +151,9 @@ struct Stored {
     version: u32,
     revision: u64,
     nodes: BTreeMap<String, Given>,
+    /// The ids of the hub library's entries the hub holds itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hub_library: Vec<String>,
 }
 
 /// The credentials, model endpoints, and MCP servers a node was given while it
@@ -165,6 +171,9 @@ struct Given {
     /// The ids of the hub's lent shell variables, at most one per name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     variables: Vec<String>,
+    /// The ids of the hub library's entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    library: Vec<String>,
 }
 
 impl Given {
@@ -175,6 +184,7 @@ impl Given {
             endpoints: Vec::new(),
             mcp: Vec::new(),
             variables: Vec::new(),
+            library: Vec::new(),
         }
     }
 
@@ -183,6 +193,7 @@ impl Given {
             && self.endpoints.is_empty()
             && self.mcp.is_empty()
             && self.variables.is_empty()
+            && self.library.is_empty()
     }
 }
 
@@ -213,6 +224,8 @@ pub(crate) struct Held {
     pub mcp: Vec<McpHeld>,
     /// The ids of the hub's shell variables it holds.
     pub variables: Vec<String>,
+    /// The ids of the hub library's entries it holds.
+    pub library: Vec<String>,
 }
 
 impl Held {
@@ -225,13 +238,20 @@ impl Held {
         self.mcp.dedup_by(|held, other| held.name == other.name);
         self.variables.sort();
         self.variables.dedup();
+        self.library.sort();
+        self.library.dedup();
         self
     }
 }
 
 /// What each node `tenures` names holds in `stored`, of what it was given
-/// in that tenure, nothing for the rest.
+/// in that tenure, nothing for the rest, and the library entries the hub
+/// holds itself under [`SELF_NODE`].
 fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
+    let own = Held {
+        library: stored.hub_library.clone(),
+        ..Held::default()
+    };
     tenures
         .iter()
         .map(|(id, tenure)| {
@@ -244,10 +264,12 @@ fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
                     endpoints: given.endpoints.clone(),
                     mcp: given.mcp.clone(),
                     variables: given.variables.clone(),
+                    library: given.library.clone(),
                 })
                 .unwrap_or_default();
             (id.clone(), held.sorted())
         })
+        .chain([(SELF_NODE.to_owned(), own.sorted())])
         .collect()
 }
 
@@ -548,6 +570,38 @@ impl HubCredentialsStore {
             self.mcp_generation.fetch_add(1, Ordering::SeqCst);
         }
         self.changed.send_modify(|_| {});
+    }
+
+    /// Takes the hub library's entry `entry` off every node that holds it,
+    /// whatever its tenure, and off the hub itself, answering each holder.
+    pub(crate) fn withdraw_library(&self, entry: &str) -> Result<Vec<String>, StoreError> {
+        let mut withdrawn = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            withdrawn.clear();
+            for (node, given) in &mut stored.nodes {
+                if given.library.iter().any(|held| held == entry) {
+                    given.library.retain(|held| held != entry);
+                    withdrawn.push(node.clone());
+                }
+            }
+            if stored.hub_library.iter().any(|held| held == entry) {
+                stored.hub_library.retain(|held| held != entry);
+                withdrawn.push(SELF_NODE.to_owned());
+            }
+            stored.nodes.retain(|_, given| !given.is_empty());
+            (!withdrawn.is_empty()).then_some(())
+        })?;
+        for node in &withdrawn {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(withdrawn)
+    }
+
+    /// The ids of the hub library's entries the hub holds itself.
+    pub(crate) fn hub_library(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self.read()?.hub_library)
     }
 
     /// Takes the hub's shell variable `entry` off every node that holds it,
@@ -892,15 +946,20 @@ impl HubCredentialsStore {
             change(&mut after);
             for (id, held) in after {
                 let held = held.sorted();
-                if before.get(&id).is_some_and(|was| *was != held) {
-                    give(stored, &id, tenures.get(&id), |given| {
+                if !before.get(&id).is_some_and(|was| *was != held) {
+                    continue;
+                }
+                match id == SELF_NODE {
+                    true => stored.hub_library.clone_from(&held.library),
+                    false => give(stored, &id, tenures.get(&id), |given| {
                         given.assigned = held.credentials.clone();
                         given.endpoints = held.endpoints.clone();
                         given.mcp = held.mcp.clone();
                         given.variables = held.variables.clone();
-                    });
-                    moved.insert(id, held);
+                        given.library = held.library.clone();
+                    }),
                 }
+                moved.insert(id, held);
             }
             (!moved.is_empty()).then_some(())
         })?;
@@ -1032,6 +1091,10 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     let mut stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
     match stored.version {
         HUB_CREDENTIALS_VERSION => Ok(stored),
+        PRE_LIBRARY_HUB_CREDENTIALS_VERSION => {
+            stored.version = HUB_CREDENTIALS_VERSION;
+            Ok(stored)
+        }
         PRE_VARIABLES_HUB_CREDENTIALS_VERSION | PRE_NODE_ID_HUB_CREDENTIALS_VERSION => {
             stored.version = HUB_CREDENTIALS_VERSION;
             stored.nodes = mem::take(&mut stored.nodes)
@@ -1774,6 +1837,12 @@ impl From<StoreError> for Failure {
     }
 }
 
+impl From<LibraryStoreError> for Failure {
+    fn from(error: LibraryStoreError) -> Self {
+        Self::Unreadable(error.to_string())
+    }
+}
+
 impl From<LentEnvError> for Failure {
     fn from(error: LentEnvError) -> Self {
         Self::Unreadable(error.to_string())
@@ -2015,8 +2084,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Given, HUB_CREDENTIALS_VERSION, MEASURED_TENURE, PRE_NODE_ID_HUB_CREDENTIALS_VERSION,
-        PRE_VARIABLES_HUB_CREDENTIALS_VERSION, Stored, decode,
+        Given, HUB_CREDENTIALS_VERSION, MEASURED_TENURE, PRE_LIBRARY_HUB_CREDENTIALS_VERSION,
+        PRE_NODE_ID_HUB_CREDENTIALS_VERSION, PRE_VARIABLES_HUB_CREDENTIALS_VERSION, Stored, decode,
     };
 
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
@@ -2025,22 +2094,32 @@ mod tests {
     #[test_case(PRE_VARIABLES_HUB_CREDENTIALS_VERSION ; "pre_variables")]
     #[test_case(PRE_NODE_ID_HUB_CREDENTIALS_VERSION ; "pre_node_id")]
     fn an_older_file_keys_its_nodes_by_node_ids(version: u32) {
-        let given = Given {
-            tenure: MEASURED_TENURE,
-            assigned: Vec::new(),
-            endpoints: Vec::new(),
-            mcp: Vec::new(),
-            variables: Vec::new(),
-        };
         let old = Stored {
             version,
             revision: 0,
-            nodes: BTreeMap::from([(LEGACY_NODE.to_owned(), given)]),
+            nodes: BTreeMap::from([(LEGACY_NODE.to_owned(), Given::new(MEASURED_TENURE))]),
+            hub_library: Vec::new(),
         };
 
         let stored = decode(Some(&serde_json::to_vec(&old).unwrap())).unwrap();
 
         assert_eq!(stored.version, HUB_CREDENTIALS_VERSION);
         assert_eq!(stored.nodes.keys().collect::<Vec<_>>(), [NODE]);
+    }
+
+    #[test]
+    fn a_file_from_before_the_library_holds_no_entries() {
+        let old = Stored {
+            version: PRE_LIBRARY_HUB_CREDENTIALS_VERSION,
+            revision: 0,
+            nodes: BTreeMap::from([(NODE.to_owned(), Given::new(MEASURED_TENURE))]),
+            hub_library: Vec::new(),
+        };
+
+        let stored = decode(Some(&serde_json::to_vec(&old).unwrap())).unwrap();
+
+        assert_eq!(stored.version, HUB_CREDENTIALS_VERSION);
+        assert!(stored.hub_library.is_empty());
+        assert!(stored.nodes[NODE].library.is_empty());
     }
 }

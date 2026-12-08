@@ -517,8 +517,30 @@ pub(crate) async fn post_to_node(
     path: &str,
     within: Duration,
 ) -> Response {
+    ask_node(nodes, caller, Method::POST, id, path, within).await
+}
+
+/// [`post_to_node`] for a `GET`.
+pub(crate) async fn get_from_node(
+    nodes: &Nodes,
+    caller: Caller,
+    id: &str,
+    path: &str,
+    within: Duration,
+) -> Response {
+    ask_node(nodes, caller, Method::GET, id, path, within).await
+}
+
+async fn ask_node(
+    nodes: &Nodes,
+    caller: Caller,
+    method: Method,
+    id: &str,
+    path: &str,
+    within: Duration,
+) -> Response {
     let mut request = Request::new(Body::empty());
-    *request.method_mut() = Method::POST;
+    *request.method_mut() = method;
     match format!("{NODES_PREFIX}{id}{path}").parse() {
         Ok(uri) => *request.uri_mut() = uri,
         Err(_) => return (StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response(),
