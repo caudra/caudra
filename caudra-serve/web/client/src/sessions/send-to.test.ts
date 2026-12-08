@@ -113,6 +113,15 @@ test("a source with no place puts the open session first, then the sessions it n
   expect(groups(candidates)[VISITED.id]).toBe("finished")
 })
 
+test("a session left out lists nowhere, even when open or chosen before", () => {
+  const app = store()
+  app.getState().rememberTarget(FILE, ROUTED.id)
+
+  const candidates = targetCandidates(app.getState(), FILE, { ...SIGNALS, except: ROUTED.id })
+
+  expect(ids(candidates)).toEqual([VISITED.id, OLDER.id, CHOSEN.id, ELSEWHERE.id])
+})
+
 test("a browser tab names the sessions of its project, and keeps its choice on the tab", () => {
   const app = store()
   app.getState().openCenterTab(BROWSER_TAB)

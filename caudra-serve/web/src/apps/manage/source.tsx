@@ -1,6 +1,6 @@
 import "#web/workbench/workbench.css"
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
+import { lazy, Suspense, useMemo, useRef, useState } from "react"
 import { ChevronRightIcon, CopyIcon, FileIcon, FolderIcon, MessageSquarePlusIcon } from "lucide-react"
 import { cn } from "cn"
 
@@ -12,8 +12,7 @@ import { useAppSource } from "@/headless/use-apps"
 import { byteSize } from "@/chat/tools/output"
 import { keyLabel, MAC } from "#web/annotate/keys"
 import { changeTree, type ChangeNode } from "#web/changes/tree"
-import { SelectionOffer } from "#web/chat/cite"
-import { CITE_KEYS, citeInto, editorSelectionContext, type CiteDestination, type EditorSelection } from "#web/chat/cite-source"
+import { CITE_KEYS, editorSelectionContext, type EditorSelection } from "#web/chat/cite-source"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
@@ -21,7 +20,7 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuLabel, Con
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { useCoarsePointer } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
-import { useAddAppContext } from "./add-context"
+import { useCiteToSession } from "#web/sessions/cite-to-session"
 import type { AppSearch } from "./address"
 
 const CodeEditor = lazy(() => import("#web/workbench/code-editor"))
@@ -85,20 +84,16 @@ function SourceNode({ node, current, pick }: { node: ChangeNode<SourceFile>; cur
   )
 }
 
-/** One file, read-only. Its selected lines go to the chat through the offer over the selection, the cite shortcut, or
+/** One file, read-only. Its selected lines go to a session through the offer over the selection, the cite shortcut, or
  * the context menu, which also copies them. A touch screen keeps its own selection gestures and has no menu. */
 function FileView({ app, revision, file }: { app: string; revision: string; file: SourceFile & { text: string } }) {
   const box = useRef<HTMLDivElement>(null)
   const coarse = useCoarsePointer()
-  const { add, unavailable } = useAddAppContext()
-  const adding = useRef(add)
-  adding.current = add
-  const [destination] = useState<CiteDestination>(() => (context: Context) => adding.current(context))
+  const { ref, add, offer } = useCiteToSession({ kind: "app", app })
   const [picked, setPicked] = useState<Context | null>(null)
-  useEffect(() => (box.current ? citeInto(box.current, destination) : undefined), [destination])
   const cite = (lines: EditorSelection) => sourceContext(app, revision, file.path, lines)
   return (
-    <>
+    <div ref={ref} className="contents">
       <ContextMenu onOpenChange={(open) => open && box.current && setPicked(editorSelectionContext(box.current))}>
         <ContextMenuTrigger asChild disabled={coarse}>
           <div ref={box} className="workbench flex h-[70vh] min-h-80 flex-col overflow-hidden rounded-md border" data-testid="source-editor">
@@ -108,7 +103,7 @@ function FileView({ app, revision, file }: { app: string; revision: string; file
           </div>
         </ContextMenuTrigger>
         <ContextMenuContent className="max-w-72">
-          <ContextMenuItem disabled={!picked || unavailable !== null} onSelect={() => picked && destination(picked)} data-testid="source-add-to-chat">
+          <ContextMenuItem disabled={!picked} onSelect={() => picked && add(picked)} data-testid="source-add-to-chat">
             <MessageSquarePlusIcon />
             {ADD_TO_CHAT}
             <ContextMenuShortcut>{keyLabel(CITE_KEYS, MAC)}</ContextMenuShortcut>
@@ -117,11 +112,11 @@ function FileView({ app, revision, file }: { app: string; revision: string; file
             <CopyIcon />
             {COPY}
           </ContextMenuItem>
-          {(!picked || unavailable) && <ContextMenuLabel className="text-xs font-normal text-muted-foreground">{unavailable ?? SELECT_LINES}</ContextMenuLabel>}
+          {!picked && <ContextMenuLabel className="text-xs font-normal text-muted-foreground">{SELECT_LINES}</ContextMenuLabel>}
         </ContextMenuContent>
       </ContextMenu>
-      <SelectionOffer accepts={(cited) => cited.destination === destination} add={destination} label={ADD_TO_CHAT} icon={MessageSquarePlusIcon} />
-    </>
+      {offer}
+    </div>
   )
 }
 

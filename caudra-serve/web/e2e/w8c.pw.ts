@@ -6,8 +6,8 @@ import { promisify } from "node:util"
 
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { chooseTab } from "./tabs"
-import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, CITED_OUT_OF_VIEW } from "../client/src/chat/cite-words"
-import { startSession } from "./actions"
+import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, QUOTE_ELSEWHERE } from "../client/src/chat/cite-words"
+import { addedToast, addToSession, startSession } from "./actions"
 
 const FILE_TEXT = "composer-cite-file-context-5521"
 const FILE_CHIP = "fixture.txt:1"
@@ -34,6 +34,10 @@ async function select(target: Locator, phrase: string) {
     }
     throw new Error(`No text node holds ${phrase}`)
   }, phrase)
+}
+
+function sessionId(path: string): string {
+  return path.split("/").at(-1)!
 }
 
 async function shot(page: Page, name: string) {
@@ -106,10 +110,13 @@ test("composer highlights tokens, quotes a selection and sends the quote with th
   const editor = page.getByRole("textbox", { name: "Editor for fixture.txt", exact: true })
   await expect(editor).toContainText(FILE_TEXT)
   await editor.press("Control+a")
-  await expect(offer).toBeVisible()
+  const editorOffer = addToSession(page)
+  await expect(editorOffer, "a file's selection offers the session it adds to").toBeVisible()
+  await expect(offer).toHaveCount(0)
   await shot(page, `${info.project.name}-w8c-cite-editor`)
-  await offer.click()
-  if (phone) await expect(page.getByText(CITED_OUT_OF_VIEW, { exact: true })).toBeVisible()
+  await editorOffer.click()
+  await expect(addedToast(page, FILE_CHIP)).toBeVisible()
+  await expect(page, "adding the selection shows the session's chat").toHaveURL((url) => url.pathname === session)
   await page.evaluate(() => localStorage.setItem("caudra-theme", "dark"))
   await page.goto(`${session}?panel=chat`)
   await chooseTab(page, (scope) => scope.getByTestId("chat-tab"), page.getByTestId("center-pane"))
@@ -161,4 +168,39 @@ test("composer highlights tokens, quotes a selection and sends the quote with th
   await expect(chips).toHaveCount(0)
   await page.evaluate(() => localStorage.removeItem("caudra-theme"))
   expect(errors).toEqual([])
+})
+
+test("a quote from a chat goes to another session picked for it, which shows", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const project = join(runtime.project, `w8c-quote-${info.project.name}`)
+  const phone = info.project.name !== "desktop"
+  await mkdir(project, { recursive: true })
+  await exec("git", ["init", "-b", "w8c-quote"], { cwd: project, env: runtime.env })
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  const receiver = await startSession(page, project)
+  await page.goto("/")
+  const quoting = await startSession(page, project)
+  const input = page.getByTestId("prompt").filter({ visible: true })
+  await input.fill(CITE_PROMPT)
+  await input.press("Enter")
+  const reply = page.getByTestId("agent-message").filter({ hasText: CITE_REPLY })
+  await expect(reply).toBeVisible()
+  await expect(page.getByTestId("chat").filter({ visible: true })).toHaveAttribute("data-busy", "false")
+
+  if (phone) await select(reply, CITE_QUOTE)
+  else await reply.getByText(CITE_REPLY).click({ clickCount: 3 })
+  await page.getByRole("button", { name: QUOTE_ELSEWHERE, exact: true }).click()
+  const rows = page.getByRole("option").and(page.locator("[data-session-id]"))
+  await expect(rows.and(page.locator(`[data-session-id="${sessionId(receiver)}"]`))).toBeVisible()
+  await expect(rows.and(page.locator(`[data-session-id="${sessionId(quoting)}"]`)), "the chat quoted from is not offered").toHaveCount(0)
+  await shot(page, `${info.project.name}-w8c-quote-elsewhere`)
+  await rows.and(page.locator(`[data-session-id="${sessionId(receiver)}"]`)).click()
+
+  await expect(addedToast(page, CITE_REPLY_LABEL)).toBeVisible()
+  await expect(page, "the session the quote went to shows").toHaveURL((url) => url.pathname === receiver)
+  const chips = page.getByTestId("context-chip").filter({ visible: true })
+  await expect(chips).toHaveCount(1)
+  await expect(chips).toContainText(CITE_QUOTE)
 })

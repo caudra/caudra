@@ -31,6 +31,7 @@ import { usePanel } from "#web/router"
 export const OPEN_CHAT = "Open chat"
 export const SEARCH_DELAY_MS = 250
 const NOT_LINKED: readonly Linked[] = []
+const NO_OPTIONS: SendToOptions = {}
 const NOTHING_FOUND: Candidate[] = []
 
 export function addedText(label: string, title: string): string {
@@ -45,10 +46,17 @@ function imageNotes(made: Payload): string | undefined {
 
 type SendOptions = { to?: Candidate; stay?: boolean }
 
+/** How a source adds beyond what it is: `except` leaves out a session, such as the one a quote
+ * comes from. */
+export interface SendToOptions {
+  except?: string
+}
+
 /** Where a source adds, and how. */
 export interface SendTo {
   source: Source
   linked: readonly Linked[]
+  options: SendToOptions
   /** The session it adds to in one click: the first of `candidates`. */
   target: Candidate | null
   candidates: Candidate[]
@@ -69,14 +77,14 @@ export interface SendTo {
 
 /** The sessions `source` can add to, ranked by what the page knows and by `linked`, the sessions
  * the source names itself. */
-export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED): SendTo {
+export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED, options: SendToOptions = NO_OPTIONS): SendTo {
   const store = useContext(StoreContext)!
   const phone = usePhoneLayout()
   const { sessionId: routed, setPanel } = usePanel()
   const [now] = useState(Date.now)
   const visits = useMemo(() => readVisits(localStorage), [])
   useActiveOutside(NOT_LISTED)
-  const candidates = useApp(useKept((state) => targetCandidates(state, source, { routed, visits, linked, now })))
+  const candidates = useApp(useKept((state) => targetCandidates(state, source, { routed, visits, linked, now, except: options.except })))
   const place = useApp(useKept((state) => sourcePlace(state, source)))
   const open = useApp((state) => state.open)
   const focusTab = useApp((state) => state.focusCenterTab)
@@ -113,6 +121,7 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   return {
     source,
     linked,
+    options,
     target,
     candidates,
     place,
@@ -133,9 +142,9 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
 
 type Answer = { node: NodeId; archived: boolean; matches: SessionMatch[]; indexing: boolean }
 
-/** What the server of each linked machine finds for `query` beyond `shown`, older and archived
+/** What the server of each linked machine finds for `query` beyond `shown` and `except`, older and archived
  * sessions alike, asked once the typing pauses and again while an index catches up. */
-export function useFoundSessions(query: string, shown: readonly Candidate[]): { found: Candidate[]; searching: boolean; indexing: boolean } {
+export function useFoundSessions(query: string, shown: readonly Candidate[], except?: string): { found: Candidate[]; searching: boolean; indexing: boolean } {
   const nodes = useApp(useShallow((state) => [SELF_NODE, ...linkedMachines(state).map((machine) => machine.id)]))
   const [answers, setAnswers] = useState<Answer[]>([])
   const [searching, setSearching] = useState(false)
@@ -167,6 +176,7 @@ export function useFoundSessions(query: string, shown: readonly Candidate[]): { 
   }, [words, nodes])
   if (words === "") return { found: NOTHING_FOUND, searching: false, indexing: false }
   const seen = new Set(shown.map((candidate) => candidate.id))
+  if (except !== undefined) seen.add(except)
   const found = [false, true].flatMap((archived) =>
     answers.filter((answer) => answer.archived === archived).flatMap((answer) => {
       const added = foundCandidates(answer.matches, archived, seen)

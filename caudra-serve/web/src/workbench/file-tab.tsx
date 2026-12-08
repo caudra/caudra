@@ -24,6 +24,7 @@ import { useFileChanges } from "./use-file-changes"
 import { isTypst, typstProblems } from "@/workbench/typst"
 import { graphPath, isGraphFile } from "@/graph/link"
 import type { WorktreeFile } from "@/sessions/source"
+import { CiteToSession } from "#web/sessions/cite-to-session"
 import { TypstPreviewPane, typstReveal, useTypstPreview } from "./typst-preview"
 
 const CodeEditor = lazy(() => import("./code-editor"))
@@ -134,7 +135,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const viewed = media && document && shown && <PreviewFragment value={fragment}>
     <Preview key={path} item={media} contents={document.draft} panel sync={split ? scroll.sync : undefined} onOpenFile={openLinked} />
   </PreviewFragment>
-  return <>
+  return <CiteToSession source={sendSource}>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
       <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : streamed ? CHANGED_ON_DISK : "The file changed on disk. Your unsaved edits have been kept."}</p>
       <div className="flex flex-wrap">
@@ -177,5 +178,5 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
         </div> : editing}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
-  </>
+  </CiteToSession>
 }

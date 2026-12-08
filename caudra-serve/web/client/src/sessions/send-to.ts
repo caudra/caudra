@@ -61,6 +61,8 @@ export interface Signals {
   visits: Visits
   linked: readonly Linked[]
   now: number
+  /** A session left out, such as the one a quote comes from. */
+  except?: string
 }
 
 /** Where a new session for a source starts. */
@@ -177,6 +179,7 @@ export function targetCandidates(state: AppState, source: Source, signals: Signa
   const named = new Map<string, string[]>()
   for (const { id, reason } of signals.linked) named.set(id, [...(named.get(id) ?? []), reason])
   const ranked = knownSessions(state)
+    .filter((row) => row.id !== signals.except)
     .map((row) => {
       const suited = suits?.(row)
       const linked = named.get(row.id) ?? []

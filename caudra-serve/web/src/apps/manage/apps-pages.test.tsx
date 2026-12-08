@@ -12,6 +12,7 @@ import { HEALTH, UNKNOWN_OUTCOME_ADVICE } from "@/apps/text"
 import { createAppStore, StoreContext } from "@/store"
 import { CiteSelection } from "#web/chat/cite"
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
 import { appRouter } from "#web/router"
 import { AppDetailPage } from "./app-detail"
 import { DISMISS } from "./parts"
@@ -19,7 +20,7 @@ import { AppsPage, APPS_OFF, NO_APPS } from "./apps-page"
 import { triggerSwitchLabel } from "./triggers"
 import { EFFECTS_UNRECORDED, RunTrace, UNKNOWN_OUTCOME } from "./runs"
 import { CHANGE_KINDS, changesSummary, NO_TEXT_DIFF } from "./revision-diff"
-import { ADD_TO_CHAT, noFile, noRevision, NOT_TEXT, SHOW_ACTIVE, showFile } from "./source"
+import { noFile, noRevision, NOT_TEXT, SHOW_ACTIVE, showFile } from "./source"
 
 const APPS_OFF_TEXT = "Apps are experimental and off on the running server."
 const NOT_FOUND = 404
@@ -308,7 +309,7 @@ test("a file shown again from another revision splits its lines by its own line 
   expect((await editorView()).state.doc.lines).toBe(LF_LINES.length)
 })
 
-test("lines added from the Source tab join only the composer of the session behind the page, never another chat's", async () => {
+test("lines added from the Source tab join the session the app adds to, never another chat's", async () => {
   const { router, store } = await mount(
     <>
       <AppDetailPage name={APP} />
@@ -318,6 +319,7 @@ test("lines added from the Source tab join only the composer of the session behi
     `/sessions/${SHOWN_SESSION}`,
     sourceServer()
   )
+  listTarget(store, SHOWN_SESSION)
   await act(async () => router.navigate({ href: `/hub/apps/${APP}?tab=source` }))
   const view = await editorView()
   await act(async () => {
@@ -327,9 +329,9 @@ test("lines added from the Source tab join only the composer of the session behi
     await new Promise<void>((done) => requestAnimationFrame(() => done()))
   })
   const offers = [...document.querySelectorAll<HTMLElement>("[data-cite-offer]")]
-  expect(offers.map((offer) => offer.textContent)).toEqual([ADD_TO_CHAT])
+  expect(offers.map((offer) => offer.textContent)).toEqual([ADD_TO_TARGET])
 
-  await act(async () => offers[0]!.click())
+  await act(async () => offers[0]!.querySelector("button")!.click())
 
   const quoted = (session: string) => (store.getState().drafts[session]?.attachments ?? []).map((item) => item.name)
   expect(quoted(SHOWN_SESSION)).toEqual([sourceContext(APP, ACTIVE_REVISION, ENTRY, { text: NEW_SOURCE.trimEnd(), from: 1, to: 1 }).label])

@@ -26,7 +26,7 @@ import {
 import type { Source } from "@/sessions/source"
 import { useKept } from "@/lib/use-kept"
 import { useApp } from "@/store"
-import { useFoundSessions, useSendTo, type SendTo } from "./use-send-to"
+import { useFoundSessions, useSendTo, type SendTo, type SendToOptions } from "./use-send-to"
 
 export const CHOOSE_SESSION = "Choose session…"
 export const ADD_TO_SESSION = "Add to session"
@@ -42,6 +42,8 @@ export const SELECTION = "selection"
 /** How many sessions the submenu lists before Choose session. */
 export const MAX_MENU_SESSIONS = 5
 const NO_CHOICES: SessionPlace[] = []
+const NOT_LINKED: readonly Linked[] = []
+const NO_OPTIONS: SendToOptions = {}
 
 /** What adds `what`, or the whole source, to `target`, or to a new session without one. */
 export function addToLabel(target: Pick<Candidate, "title"> | null, what?: string): string {
@@ -93,7 +95,7 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
   const [project, setProject] = useState<string | null>(null)
   const place = sendTo.place ?? choices.find((choice) => placeKey(choice) === project) ?? fallback
   const local = matchingCandidates(sendTo.candidates, query)
-  const { found, searching, indexing } = useFoundSessions(query, sendTo.candidates)
+  const { found, searching, indexing } = useFoundSessions(query, sendTo.candidates, sendTo.options.except)
   const rows = TARGET_GROUPS.flatMap((group) => [...local, ...found].filter((candidate) => candidate.group === group))
   const newRow = rows.length
   const selected = Math.min(selection, newRow)
@@ -337,13 +339,16 @@ export function useSessionPickerDialog(sendTo: SendTo, build?: Prepare): { choos
   return { choose: () => setOpen(true), picker: <SessionPicker sendTo={sendTo} build={build} open={open} setOpen={setOpen} /> }
 }
 
-type PickerRequest = { source: Source; linked: readonly Linked[]; build?: Prepare; onSent?: () => void }
+/** A picker the page shows, or, while `direct` and the source has a session to add to, an add
+ * there without one. */
+type PickerRequest = { id: number; source: Source; linked: readonly Linked[]; options: SendToOptions; build?: Prepare; onSent?: () => void; direct: boolean }
 
 let requested: PickerRequest | null = null
+let requests = 0
 const watchers = new Set<() => void>()
 
-function request(next: PickerRequest | null) {
-  requested = next
+function request(next: Omit<PickerRequest, "id"> | null) {
+  requested = next && { ...next, id: ++requests }
   for (const watcher of watchers) watcher()
 }
 
@@ -355,7 +360,12 @@ function watch(watcher: () => void): () => void {
 /** Opens the picker for `sendTo` in {@link SessionPickerHost}, so it outlives the menu that asked,
  * which closes as it opens. */
 export function openSessionPicker(sendTo: SendTo, build?: Prepare, onSent?: () => void) {
-  request({ source: sendTo.source, linked: sendTo.linked, build, onSent })
+  request({ source: sendTo.source, linked: sendTo.linked, options: sendTo.options, build, onSent, direct: false })
+}
+
+/** Opens the picker for what `source` adds, for a caller that ranks no sessions itself. */
+export function pickSessionFor(source: Source, build: Prepare, options: SendToOptions = NO_OPTIONS) {
+  request({ source, linked: NOT_LINKED, options, build, direct: false })
 }
 
 /** Adds what `build` makes to the session `sendTo` adds to, or opens the picker without one. */
@@ -364,15 +374,30 @@ export function sendOrPick(sendTo: SendTo, build: Prepare, onSent?: () => void) 
   else openSessionPicker(sendTo, build, onSent)
 }
 
+/** {@link sendOrPick} for what `source` adds, for a caller that ranks no sessions itself, such as a
+ * shortcut. */
+export function sendOrPickFor(source: Source, build: Prepare) {
+  request({ source, linked: NOT_LINKED, options: NO_OPTIONS, build, direct: true })
+}
+
 function RequestedPicker({ asked }: { asked: PickerRequest }) {
-  const sendTo = useSendTo(asked.source, asked.linked)
+  const sendTo = useSendTo(asked.source, asked.linked, asked.options)
+  const [direct] = useState(asked.direct && asked.build !== undefined && sendTo.target !== null)
+  useEffect(() => {
+    if (!direct || !asked.build) return
+    request(null)
+    void sendTo.sendPrepared(asked.build).then((sent) => sent && asked.onSent?.())
+  }, [direct])
+  if (direct) return null
   return <SessionPicker sendTo={sendTo} build={asked.build} onSent={asked.onSent} open setOpen={(open) => open || request(null)} />
 }
 
-/** Where the pickers that {@link openSessionPicker} opens show, once per page. */
+/** Where the pickers that {@link openSessionPicker} opens show, once per page, which drops the
+ * one asked for as it goes. */
 export function SessionPickerHost() {
   const asked = useSyncExternalStore(watch, () => requested)
-  return asked && <RequestedPicker asked={asked} />
+  useEffect(() => () => request(null), [])
+  return asked && <RequestedPicker key={asked.id} asked={asked} />
 }
 
 /** A menu's "Add to session" submenu: the default session first, then the other suggested ones,

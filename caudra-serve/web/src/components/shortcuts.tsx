@@ -419,7 +419,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     {
       id: "cite",
       keys: CITE_KEYS,
-      label: "Cite selection in composer",
+      label: "Cite selection",
       when: (context) => {
         if (context.terminal || context.dialog) return false
         const cited = citedRange()
