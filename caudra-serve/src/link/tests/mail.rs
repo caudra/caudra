@@ -207,7 +207,10 @@ async fn a_link_serves_mail_channels_up_to_its_limit_and_frees_a_closed_ones_slo
     })
     .await;
 
-    assert!(welcomes.iter().all(|node| *node == process.key), "{welcomes:?}");
+    assert!(
+        welcomes.iter().all(|node| *node == process.key),
+        "{welcomes:?}"
+    );
     assert_eq!(refusal(over), CloseCode::PolicyDenied);
     let mut reopened = reopened.expect(NEVER_FREED);
     assert_eq!(
@@ -326,24 +329,30 @@ impl Machine {
     }
 
     /// Dials the hub at the address it listens on after a restart.
-    fn follow(&self, rig: &Rig) {
-        let trust = HubTrust::open(&self.state.path().canonicalize().unwrap()).unwrap();
-        let mut pin = trust.list().unwrap().pop().unwrap();
-        pin.url = format!(
-            "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
-            rig.hub.server.url().addr()
-        );
-        pin.addresses = vec![HubAddress {
-            url: pin.url.clone(),
-            kind: AddressKind::Direct,
-        }];
-        pin.url_kind = AddressKind::Direct;
-        trust.save(&pin).unwrap();
+    pub(super) fn follow(&self, rig: &Rig) {
+        follow(self.state.path(), rig);
     }
 
     pub(super) fn register(&self, alias: Option<&str>) -> PeerSession {
         register(&self.host, self.peers.path(), alias)
     }
+}
+
+/// Points the pin of the state at `root` to the address `rig`'s hub
+/// listens on after a restart.
+pub(super) fn follow(root: &Path, rig: &Rig) {
+    let trust = HubTrust::open(&root.canonicalize().unwrap()).unwrap();
+    let mut pin = trust.list().unwrap().pop().unwrap();
+    pin.url = format!(
+        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+        rig.hub.server.url().addr()
+    );
+    pin.addresses = vec![HubAddress {
+        url: pin.url.clone(),
+        kind: AddressKind::Direct,
+    }];
+    pin.url_kind = AddressKind::Direct;
+    trust.save(&pin).unwrap();
 }
 
 pub(super) fn register(host: &PeerHost, cwd: &Path, alias: Option<&str>) -> PeerSession {

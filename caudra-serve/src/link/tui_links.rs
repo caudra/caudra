@@ -3,7 +3,8 @@
 //! folders each TUI's policy names while it links, and notes which sessions
 //! each holds and what each does, which it shows its paired hubs as its own.
 //! Over each link it relays the channels a paired hub opens to a session
-//! that TUI holds, and takes none a TUI opens.
+//! that TUI holds, and the TUI's mail channels to the hub that holds this
+//! machine's mail, and takes no other channel a TUI opens.
 //!
 //! Two TUIs may announce one session. The first to announce it holds it
 //! until it stops announcing it or its link ends. Then the next to have
@@ -24,25 +25,28 @@ use caudra_link::control::{
 };
 use caudra_link::identity::Locator;
 use caudra_link::{
-    Acceptor, CloseCode, HubAuthenticator, Link, LinkError, LinkOptions, NodeIdentity, OpenHeader,
-    PublicIdentity, Session,
+    Acceptor, ChannelKind, CloseCode, HubAuthenticator, Link, LinkError, LinkOptions, NodeIdentity,
+    OpenHeader, PublicIdentity, Session,
 };
 use caudra_storage::id::SessionId;
+use futures_lite::future;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use hyper::upgrade::Upgraded;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use super::LINK_PATH;
 use super::api::local::{TRANSPORT, switch, switched};
 use super::channels::{Told, TuiRoute, TuiSession, TuiSessions};
 use super::directory::announced_name;
+use super::mail::NodeMail;
 use super::moves::Runner;
 use super::policy::LiveNodePolicy;
 
 const NOT_A_TUI: &str = "refused a link from a process other than a TUI";
-const NO_CHANNELS: &str = "refused a channel a TUI opened: the node takes none yet";
+const NOT_MAIL: &str = "refused a channel a TUI opened: the node takes only its mail";
 const SHARED_SESSION: &str = "two TUIs announce one session; the first to announce it holds it";
 
 /// The TUIs linked to the node, and the sessions they hold.
@@ -50,6 +54,8 @@ pub(crate) struct TuiLinks {
     acceptor: Acceptor<StateKeyOnly>,
     hello: Hello,
     policy: LiveNodePolicy,
+    /// Where each TUI's mail channel goes on to.
+    mail: Arc<NodeMail>,
     stop: CancellationToken,
     generations: AtomicU64,
     tuis: Mutex<Tuis>,
@@ -132,18 +138,21 @@ pub(crate) struct LinkedTuiView {
 }
 
 impl TuiLinks {
-    /// Takes links of `identity`, the state's own key, saying `hello`, and
-    /// lends the folders of each TUI to `policy`, until `stop`.
+    /// Takes links of `identity`, the state's own key, saying `hello`,
+    /// lends the folders of each TUI to `policy`, and relays each TUI's mail
+    /// channel as `mail` routes it, until `stop`.
     pub(crate) fn new(
         identity: NodeIdentity,
         hello: Hello,
         policy: LiveNodePolicy,
+        mail: Arc<NodeMail>,
         stop: CancellationToken,
     ) -> Self {
         Self {
             acceptor: Acceptor::new(identity, StateKeyOnly),
             hello,
             policy,
+            mail,
             stop,
             generations: AtomicU64::default(),
             tuis: Mutex::default(),
@@ -211,7 +220,7 @@ impl TuiLinks {
             addresses: Vec::new(),
             hello: self.hello.clone(),
             link_epoch: Counter(generation),
-            authorize: Arc::new(refuse_channel),
+            authorize: Arc::new(admit_mail),
         };
         let (link, driver) = match Link::start(session, options) {
             Ok(started) => started,
@@ -233,7 +242,11 @@ impl TuiLinks {
             Ok(negotiated) => {
                 let instance = negotiated.peer.instance.clone();
                 self.attach(&negotiated.peer, generation, &link);
-                self.listen(&instance, generation, &link).await;
+                future::or(
+                    self.listen(&instance, generation, &link),
+                    self.relay_mail(&link),
+                )
+                .await;
                 Some(instance)
             }
             Err(error) => {
@@ -365,6 +378,23 @@ impl TuiLinks {
                 link.close(error.close_code());
                 return;
             }
+        }
+    }
+
+    /// Relays each mail channel the TUI opens over `link` to the hub that
+    /// holds this machine's mail, until the link ends.
+    async fn relay_mail(&self, link: &Link) {
+        let mut channels = JoinSet::new();
+        loop {
+            let opened = tokio::select! {
+                opened = link.accept() => opened,
+                _ = channels.join_next(), if !channels.is_empty() => continue,
+            };
+            let Ok((header, responder)) = opened else {
+                return;
+            };
+            let (mail, control) = (Arc::clone(&self.mail), link.control());
+            channels.spawn(async move { mail.bridge(header, responder, control).await });
         }
     }
 
@@ -524,8 +554,12 @@ async fn upgrade(State(links): State<Arc<TuiLinks>>, request: Request) -> Respon
     })
 }
 
-fn refuse_channel(header: &OpenHeader) -> Result<(), LinkError> {
-    tracing::debug!(kind = header.kind, "{NO_CHANNELS}");
+/// Admits only the mail channels a TUI opens, before the node hears of one.
+fn admit_mail(header: &OpenHeader) -> Result<(), LinkError> {
+    if header.kind == ChannelKind::Mail.as_str() {
+        return Ok(());
+    }
+    tracing::debug!(kind = header.kind, "{NOT_MAIL}");
     Err(LinkError::Closed(CloseCode::PolicyDenied))
 }
 

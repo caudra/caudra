@@ -598,8 +598,9 @@ pub(crate) struct Dialer {
     pub activity: LinkActivity,
     /// What it serves each hub, made anew for every link.
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
-    /// How its messaging sessions reach the hub that holds their mail.
-    pub mail: Option<NodeMail>,
+    /// How its messaging sessions, and a node's TUIs, reach the hub that
+    /// holds their mail.
+    pub mail: Option<Arc<NodeMail>>,
     /// How it keeps the global memory collections its machine accepted in
     /// step with each paired hub.
     pub memory: Option<NodeMemory>,
@@ -897,13 +898,11 @@ impl Dialer {
             .mail
             .as_ref()
             .filter(|_| {
-                !hub.is_node()
-                    && self
-                        .policy
-                        .snapshot()
-                        .policy
-                        .services
-                        .contains(&LinkService::Mail)
+                self.policy
+                    .snapshot()
+                    .policy
+                    .services
+                    .contains(&LinkService::Mail)
             })
             .map(|mail| mail.open(hub, &link, self.hello.instance.to_string()));
         let syncing = self.memory.as_ref().and_then(|memory| {

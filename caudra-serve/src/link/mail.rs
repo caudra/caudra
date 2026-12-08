@@ -2,9 +2,12 @@
 //! each `mail` channel a node opens through its [`MailRouter`], with the
 //! server's own sessions as one more endpoint, and a node opens one channel
 //! to the hub that holds its mail, through which its [`PeerHost`] sends.
+//! A TUI linked to the node of its state opens its channel to that node,
+//! which relays it to the hub that holds the node's mail.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use caudra_agent::peers::PeerHost;
 use caudra_agent::peers::hub::{
@@ -16,7 +19,7 @@ use caudra_agent::peers::mail::{
 use caudra_config::{LinkService, MessagingConfig};
 use caudra_link::control::{Control, Message, Policy};
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
 use caudra_storage::StateDir;
 use caudra_storage::id::{Node, canonical_id};
 use futures_lite::future;
@@ -26,15 +29,22 @@ use futures_util::future::BoxFuture;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
+use tokio::time;
 
 use super::dial::Hub;
 use super::headless::host_label;
+use super::relay::relay;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
 const MAX_MAIL_TASKS: usize = 256;
+/// How long a TUI waits before it opens its mail channel through the node
+/// of its state again, after the node held no hub's mail or the channel
+/// ended.
+const NODE_MAIL_RETRY: Duration = Duration::from_secs(2);
+const NO_MAIL_HOLDER: &str = "refused a TUI's mail channel: no hub holds this machine's mail now";
 /// Mail channels one link holds open at once. A node opens one for itself
 /// and one for each TUI it carries the mail of, which no machine runs this
 /// many of, while a link that opens channels without end holds no more.
@@ -252,20 +262,26 @@ async fn serve_mail(router: HubRouter, node: SenderNode, channel: Channel, contr
 
 /// A process's way to the hub that holds its machine's mail: the hub
 /// `[link] mail_hub` names, else the server of this machine while it links
-/// there, else the only paired hub it links to. The mail channel moves as
-/// links to those hubs open and end.
+/// there, else the only paired hub it links to. A TUI reaches a paired hub
+/// through the node of its state while it links there instead. The mail
+/// channel moves as links to those hubs open and end. A node without
+/// messaging of its own keeps the way too, for the TUIs whose mail it
+/// relays.
 pub(crate) struct NodeMail {
-    host: PeerHost,
+    host: Option<PeerHost>,
     named: Option<String>,
     runtime: Handle,
     routes: Mutex<MailRoutes>,
+    /// The route the mail goes over now, which each mail channel the node
+    /// relays for a TUI follows.
+    holder: watch::Sender<Option<MailRoute>>,
 }
 
 #[derive(Default)]
 struct MailRoutes {
     selected: Vec<Hub>,
     linked: Vec<MailRoute>,
-    carrying: Option<(Hub, JoinHandle<()>)>,
+    carrying: Option<JoinHandle<()>>,
 }
 
 #[derive(Clone)]
@@ -290,12 +306,14 @@ impl Drop for MailTurn<'_> {
 }
 
 impl NodeMail {
-    pub(crate) fn new(host: PeerHost, named: Option<String>, runtime: Handle) -> Self {
+    /// The way `host`, when the process has messaging, sends its mail.
+    pub(crate) fn new(host: Option<PeerHost>, named: Option<String>, runtime: Handle) -> Self {
         Self {
             host,
             named,
             runtime,
             routes: Mutex::default(),
+            holder: watch::Sender::new(None),
         }
     }
 
@@ -327,51 +345,96 @@ impl NodeMail {
         self.routes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Opens the mail channel over the link to the hub that holds the mail
+    /// Opens the mail channel over the route to the hub that holds the mail
     /// now, closing the one to any other, and logs which key to set when no
     /// hub fits.
     fn reroute(&self, routes: &mut MailRoutes) {
-        let local_linked = routes
-            .linked
-            .iter()
-            .any(|route| !matches!(route.hub, Hub::Paired { .. }));
-        let holder = match mail_hub(&routes.selected, self.named.as_deref(), local_linked) {
-            Ok(holder) => holder,
+        let route = match held_over(routes, self.named.as_deref()) {
+            Ok(route) => route.cloned(),
             Err(reason) => {
-                tracing::warn!(named = ?self.named, reason, "messaging has no hub");
+                if self.host.is_some() {
+                    tracing::warn!(named = ?self.named, reason, "messaging has no hub");
+                }
                 None
             }
         };
-        let route =
-            holder.and_then(|holder| routes.linked.iter().find(|route| route.hub == *holder));
-        let carried = routes.carrying.as_ref().map(|(hub, _)| hub);
-        if carried == route.map(|route| &route.hub) {
+        if self.holder.borrow().as_ref().map(|held| &held.hub)
+            == route.as_ref().map(|route| &route.hub)
+        {
             return;
         }
-        let route = route.cloned();
-        if let Some((_, task)) = routes.carrying.take() {
+        if let Some(task) = routes.carrying.take() {
             task.abort();
         }
-        routes.carrying = route.map(
-            |MailRoute {
-                 hub,
-                 link,
-                 controller,
-             }| {
+        routes.carrying = route.clone().zip(self.host.clone()).map(
+            |(
+                MailRoute {
+                    hub,
+                    link,
+                    controller,
+                },
+                host,
+            )| {
                 tracing::info!(%hub, "messaging sends through this hub");
-                let task = self
-                    .runtime
-                    .spawn(link_mail(link, self.host.clone(), controller));
-                (hub, task)
+                if hub.is_node() {
+                    self.runtime
+                        .spawn(mail_through_node(link, host, controller))
+                } else {
+                    self.runtime.spawn(link_mail(link, host, controller))
+                }
             },
         );
+        self.holder.send_replace(route);
     }
+
+    /// Relays a mail channel a TUI of this state opened over the link
+    /// `control` belongs to, header and frames unchanged, to the hub that
+    /// holds the mail now, until either side ends it or the mail moves to
+    /// another hub. Refused while no hub holds it.
+    pub(crate) async fn bridge(&self, header: OpenHeader, responder: Responder, control: Control) {
+        let mut holder = self.holder.subscribe();
+        let Some(route) = holder.borrow_and_update().clone() else {
+            tracing::debug!("{NO_MAIL_HOLDER}");
+            let _ = responder.refuse(CloseCode::PolicyDenied);
+            return;
+        };
+        let moved = async move {
+            let _ = holder.changed().await;
+            CloseCode::Superseded
+        };
+        relay(header, responder, control, route.link, moved).await;
+    }
+}
+
+/// The route of `routes` the mail goes over: the link to the hub that holds
+/// it, else, while that is a paired hub, the link to the node of this
+/// state, which carries it there. `None` while neither is linked, or why
+/// no hub fits.
+fn held_over<'a>(
+    routes: &'a MailRoutes,
+    named: Option<&str>,
+) -> Result<Option<&'a MailRoute>, &'static str> {
+    let local_linked = routes
+        .linked
+        .iter()
+        .any(|route| !matches!(route.hub, Hub::Paired { .. }) && !route.hub.is_node());
+    let Some(holder) = mail_hub(&routes.selected, named, local_linked)? else {
+        return Ok(None);
+    };
+    let direct = routes.linked.iter().find(|route| route.hub == *holder);
+    let through_node = || {
+        routes
+            .linked
+            .iter()
+            .find(|route| matches!(holder, Hub::Paired { .. }) && route.hub.is_node())
+    };
+    Ok(direct.or_else(through_node))
 }
 
 /// The hub of `hubs` that holds the mail, `None` for none at all, or why
 /// none fits: the one `named` names, else the server of this machine while
 /// `local_runs` or no paired hub is left, else the only paired hub. The node
-/// of the state never holds it.
+/// of the state never holds it, though it may carry it there.
 pub(super) fn mail_hub<'a>(
     hubs: &'a [Hub],
     named: Option<&str>,
@@ -426,67 +489,71 @@ pub(super) fn mail_only_policy() -> Policy {
 /// `host`'s hello, and once welcomed sends `host`'s mail through it until
 /// it ends, which detaches the host again.
 async fn link_mail(link: Link, host: PeerHost, controller: String) {
-    if let Some(carrying) = attach_mail(&link, &host, controller).await {
-        carrying.await;
+    match attach_mail(&link, &host, controller).await {
+        Ok(carrying) => carrying.await,
+        Err(error) => tracing::warn!(%error, "messaging did not attach to its hub"),
     }
+}
+
+/// [`link_mail`] over `link`, the link to the node of this state, again
+/// every [`NODE_MAIL_RETRY`] after the node took no channel or the channel
+/// ended, as while the node links to no hub that holds its mail, until
+/// aborted.
+async fn mail_through_node(link: Link, host: PeerHost, controller: String) {
+    loop {
+        match attach_mail(&link, &host, controller.clone()).await {
+            Ok(carrying) => carrying.await,
+            Err(error) => tracing::debug!(%error, "the node of this state carries no mail for now"),
+        }
+        time::sleep(NODE_MAIL_RETRY).await;
+    }
+}
+
+/// Why a mail channel carries none of a host's mail.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Unattached {
+    #[error("the hub took no mail channel from this machine: {0}")]
+    Refused(#[from] LinkError),
+    #[error("the mail channel closed before the hub welcomed it: {0}")]
+    Unwelcomed(#[from] MailError),
 }
 
 /// Opens a `mail` channel over `link` as controller `controller`, says
 /// `host`'s hello, and once welcomed attaches `host` to it. Answers what
-/// carries its frames until it ends, which detaches the host again, or
-/// `None` when the hub took no channel or welcomed none.
+/// carries its frames until it ends, which detaches the host again.
 pub(super) async fn attach_mail(
     link: &Link,
     host: &PeerHost,
     controller: String,
-) -> Option<BoxFuture<'static, ()>> {
-    let opened = match random_id() {
-        Ok(request) => {
-            let header = OpenHeader::new(ChannelKind::Mail, request.to_string(), controller);
-            link.open(header).await
-        }
-        Err(error) => Err(error),
-    };
-    let channel = match opened {
-        Ok(channel) => channel,
-        Err(error) => {
-            tracing::warn!(%error, "the hub took no mail channel from this machine");
-            return None;
-        }
-    };
+) -> Result<BoxFuture<'static, ()>, Unattached> {
+    let request = random_id()?;
+    let header = OpenHeader::new(ChannelKind::Mail, request.to_string(), controller);
+    let channel = link.open(header).await?;
     let (mut reader, mut writer) = split(channel);
-    let node = match welcomed(&mut reader, &mut writer, host).await {
-        Ok(node) => node,
-        Err(error) => {
-            tracing::warn!(%error, "the mail channel closed before the hub welcomed it");
-            return None;
-        }
-    };
+    let node = welcomed(&mut reader, &mut writer, host).await?;
     let (outbound, to_hub) = flume::bounded(MAIL_BACKLOG);
     let (from_hub, inbound) = flume::bounded(MAIL_BACKLOG);
     MailClient::attach(host, node, outbound, inbound, None);
-    Some(
-        async move {
-            let reading = async {
-                while let Some(frame) = read_frame(&mut reader).await? {
-                    if from_hub.send_async(frame).await.is_err() {
-                        break;
-                    }
+    Ok(async move {
+        let reading = async {
+            while let Some(frame) = read_frame(&mut reader).await? {
+                if from_hub.send_async(frame).await.is_err() {
+                    break;
                 }
-                Ok::<_, MailError>(())
-            };
-            let writing = async {
-                while let Ok(frame) = to_hub.recv_async().await {
-                    write_frame(&mut writer, &frame).await?;
-                }
-                Ok::<_, MailError>(())
-            };
-            if let Err(error) = future::or(reading, writing).await {
-                tracing::debug!(%error, "the mail channel to the hub ended");
             }
+            Ok::<_, MailError>(())
+        };
+        let writing = async {
+            while let Ok(frame) = to_hub.recv_async().await {
+                write_frame(&mut writer, &frame).await?;
+            }
+            Ok::<_, MailError>(())
+        };
+        if let Err(error) = future::or(reading, writing).await {
+            tracing::debug!(%error, "the mail channel to the hub ended");
         }
-        .boxed(),
-    )
+    }
+    .boxed())
 }
 
 /// Says `host`'s hello and answers the machine the hub's welcome names.

@@ -708,14 +708,20 @@ impl LinkedProcess {
             policy: policy.snapshot().wire(),
             ..hello(&identity, holder.instance.clone(), kind.clone())
         };
+        let messaging = peer_host.filter(PeerHost::messaging);
+        let mail = (headless || messaging.is_some())
+            .then(|| Arc::new(NodeMail::new(messaging, mail_hub, runtime.handle().clone())));
         #[cfg(unix)]
-        let tui_links = headless
-            .then(|| {
+        let tui_links = mail
+            .as_ref()
+            .filter(|_| headless)
+            .map(|mail| {
                 store.load_identity().map(|identity| {
                     Arc::new(TuiLinks::new(
                         identity,
                         hello.clone(),
                         policy.clone(),
+                        Arc::clone(mail),
                         stop.clone(),
                     ))
                 })
@@ -767,9 +773,7 @@ impl LinkedProcess {
                 moves: moves.clone(),
                 relayed: relayed.clone(),
             }),
-            mail: peer_host
-                .filter(PeerHost::messaging)
-                .map(|host| NodeMail::new(host, mail_hub, runtime.handle().clone())),
+            mail,
             memory: memory.then(|| NodeMemory::new(state_dir.clone())),
             stop: stop.clone(),
         });

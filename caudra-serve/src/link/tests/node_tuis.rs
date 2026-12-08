@@ -11,6 +11,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
+use caudra_agent::peers::{PeerHost, PeerSession, RequestIdentity, STATUS_QUEUED};
 use caudra_config::LinkService;
 use caudra_link::control::{
     Control, Counter, Holder, Inventory, InventorySession, Message, ProcessKind,
@@ -25,6 +26,7 @@ use caudra_link::{
 use caudra_storage::StateDir;
 use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::{OpenSession, SessionName};
+use futures_lite::future::block_on;
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -34,6 +36,9 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::headless::{StopOnDrop, parts, run, state_dir};
+use super::mail::{
+    Machine, REQUEST as MAIL_REQUEST, TEXT, follow, listed, messaging, register, routing_mail,
+};
 use super::native::{Echo, NativeLink, Shown};
 use super::{
     Agent, HUB_LABEL, INITIALIZE, INSTANCE_FIELD, INSTANCES_FIELD, KIND_FIELD, NODE_FIELD,
@@ -64,6 +69,7 @@ const NEVER_ANNOUNCED: &str = "the node never announced what the test waited for
 const NEVER_ONE_INSTANCE: &str = "the hub never listed the machine as the node alone";
 const NEVER_TUI_INSTANCE: &str = "the TUI never linked to the hub itself";
 const NEVER_LEFT_TO_THE_NODE: &str = "the TUI kept its own link to the hub beside the node's";
+const NEVER_DELIVERED: &str = "the mail never reached its recipient";
 const NEVER_ANSWERED: &str = "the relayed channel never answered";
 const NEVER_ENDED: &str = "the node kept a channel to a session its TUI no longer holds";
 const REQUEST: &str = "request";
@@ -303,10 +309,21 @@ fn holding(root: &Path, session: SessionId) -> Arc<Agent> {
 
 /// A TUI of `storage` serving `root` with `host`.
 fn tui(storage: &StateDir, root: &Path, host: Arc<Agent>) -> LinkedProcess {
+    messaging_tui(storage, root, host, None)
+}
+
+/// [`tui`] whose sessions message through `peer_host`.
+fn messaging_tui(
+    storage: &StateDir,
+    root: &Path,
+    host: Arc<Agent>,
+    peer_host: Option<PeerHost>,
+) -> LinkedProcess {
     LinkedProcess::tui(
         LinkStore::open(storage.persistent_path()).unwrap(),
         NodeParts {
             acp: host,
+            peer_host,
             ..parts(storage, root, LinkService::ALL.into(), false)
         },
     )
@@ -549,10 +566,11 @@ fn agent_name(heard: &[Value]) -> &Value {
 /// session, while they run.
 struct Relaying {
     id: String,
+    node_instance: String,
     tui: LinkedProcess,
     host: Arc<Agent>,
     _node: (StopOnDrop, Receiver<Result<(), NodeError>>),
-    _state: TempDir,
+    state: TempDir,
 }
 
 impl Relaying {
@@ -560,6 +578,17 @@ impl Relaying {
     /// it answers `initialize`, and a TUI of it holding `session`, once the
     /// hub shows `session` held through the node.
     fn start(rig: &Rig, marker: SessionId, session: SessionId) -> Self {
+        Self::messaging(rig, marker, session, None)
+    }
+
+    /// [`Self::start`] with the TUI's sessions messaging through
+    /// `peer_host`.
+    fn messaging(
+        rig: &Rig,
+        marker: SessionId,
+        session: SessionId,
+        peer_host: Option<PeerHost>,
+    ) -> Self {
         let (state, storage, id) = paired(rig);
         let [node_root, tui_root] = [NODE_ROOT, TUI_ROOT].map(|name| folder(&state, name));
         let (stop, _, ended) = run(
@@ -576,7 +605,7 @@ impl Relaying {
         let node_instance = only_node(rig, &id);
         let mut stream = StatusStream::open(rig);
         let host = holding(&tui_root, session);
-        let tui = tui(&storage, &tui_root, Arc::clone(&host));
+        let tui = messaging_tui(&storage, &tui_root, Arc::clone(&host), peer_host);
         stream.until(rig, |_, status| {
             of(session)(status)
                 && status[HELD_BY_FIELD][KIND_FIELD] == TUI_KIND
@@ -584,11 +613,25 @@ impl Relaying {
         });
         Self {
             id,
+            node_instance,
             tui,
             host,
             _node: (stop, ended),
-            _state: state,
+            state,
         }
+    }
+
+    /// Waits until the TUI keeps no link of its own to the hub, as it leaves
+    /// the hub to the node once it links there.
+    fn left_to_the_node(&self) {
+        eventually(NEVER_LEFT_TO_THE_NODE, || {
+            self.tui
+                .control()
+                .status()
+                .hubs
+                .iter()
+                .all(|hub| hub.phase != LinkPhase::Connected)
+        });
     }
 
     /// The ACP socket of the hub's `rig` kept to `session` on the node.
@@ -668,4 +711,78 @@ fn a_node_closes_a_relayed_channel_once_its_tui_leaves() {
     rig.close_code(&mut kept);
 
     assert_eq!(*agent_name(&started), session.to_string());
+}
+
+/// A messaging host of its own, whose sessions work in the directory it
+/// answers.
+fn messaging_host() -> (PeerHost, TempDir) {
+    let peers = private_dir();
+    let host = PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
+    (host, peers)
+}
+
+fn call(session: &PeerSession, target: &str) -> String {
+    block_on(session.send(
+        target,
+        TEXT,
+        None,
+        RequestIdentity::Call(MAIL_REQUEST.into()),
+    ))
+    .unwrap()
+    .status
+}
+
+#[test]
+fn a_tuis_agents_send_and_take_mail_through_the_node() {
+    let rig = routing_mail(None);
+    let (host, peers) = messaging_host();
+    let relaying = Relaying::messaging(
+        &rig,
+        SessionId::generate(),
+        SessionId::generate(),
+        Some(host.clone()),
+    );
+    relaying.left_to_the_node();
+    let elsewhere = Machine::linked(&rig);
+    let behind = register(&host, peers.path(), None);
+    let other = elsewhere.register(None);
+
+    let sent = call(&behind, &listed(&behind, other.session_id()).target);
+    let answered = call(&other, &listed(&other, behind.session_id()).target);
+
+    assert_eq!([sent, answered], [STATUS_QUEUED; 2]);
+    eventually(NEVER_DELIVERED, || {
+        other.has_pending() && behind.has_pending()
+    });
+    assert_eq!(only_node(&rig, &relaying.id), relaying.node_instance);
+    relaying.tui.disconnect().unwrap();
+}
+
+#[test]
+fn a_tuis_mail_through_the_node_comes_back_once_the_node_links_to_its_restarted_hub() {
+    let rig = routing_mail(None);
+    let (host, peers) = messaging_host();
+    let relaying = Relaying::messaging(
+        &rig,
+        SessionId::generate(),
+        SessionId::generate(),
+        Some(host.clone()),
+    );
+    relaying.left_to_the_node();
+    let elsewhere = Machine::linked(&rig);
+    let behind = register(&host, peers.path(), None);
+    let other = elsewhere.register(None);
+    listed(&other, behind.session_id());
+
+    let rig = Rig {
+        hub: rig.hub.restart_with_access(messaging(None)),
+        token: rig.token,
+    };
+    follow(relaying.state.path(), &rig);
+    elsewhere.follow(&rig);
+    let answered = call(&other, &listed(&other, behind.session_id()).target);
+
+    assert_eq!(answered, STATUS_QUEUED);
+    eventually(NEVER_DELIVERED, || behind.has_pending());
+    relaying.tui.disconnect().unwrap();
 }
