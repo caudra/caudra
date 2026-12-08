@@ -55,6 +55,9 @@ ratatui = { workspace = true }
 test-case = { workspace = true }
 workcell-syntax-runtime = { workspace = true }
 
+[target.'cfg(caudra_dev_dylib)'.dev-dependencies]
+dev-dylib = { workspace = true }
+
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["fs"] }
 

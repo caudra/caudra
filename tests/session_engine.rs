@@ -2,6 +2,9 @@
 //! fresh one after whatever ends it.
 #![cfg(debug_assertions)]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;

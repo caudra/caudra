@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""The linker `.cargo/dev-dylib.toml` names (scripts/dev-dylib.py).
+
+It hands every link to `cc` and changes two kinds:
+
+- Linking libdev_dylib.so: rustc keeps the C symbols of bundled static libraries local to a dylib,
+  and leaves out archive members only `#[inline]` functions instantiated downstream reach (SQLite's
+  `sqlite3_bind_parameter_count`). So every archive goes in whole and every symbol is exported.
+- Linking against libdev_dylib.so or libstd: an rpath to their directories, so a test binary that
+  re-executes itself with a cleared environment still finds them without LD_LIBRARY_PATH.
+
+The name must not end in `ld`, or rustc passes it raw `ld` flags instead of `cc` ones.
+"""
+
+import os
+import re
+import sys
+from itertools import pairwise
+
+OUTPUT_FLAG = "-o"
+VERSION_SCRIPT_FLAG = "-Wl,--version-script="
+LIBRARY = re.compile(r"/libdev_dylib\.so$")
+SHARED_DEPENDENCY = re.compile(r"/(libdev_dylib|libstd-[^/]*)\.so$")
+ARCHIVE_SUFFIXES = (".rlib", ".a")
+EXPORT_ALL = "{ global: *; };\n"
+
+
+def library_link(arguments: list[str], output: str) -> list[str]:
+    exports = f"{output}.exports"
+    with open(exports, "w") as file:
+        file.write(EXPORT_ALL)
+    linked = []
+    for argument in arguments:
+        if argument.startswith(VERSION_SCRIPT_FLAG):
+            linked.append(VERSION_SCRIPT_FLAG + exports)
+        elif argument.endswith(ARCHIVE_SUFFIXES):
+            linked += ["-Wl,--whole-archive", argument, "-Wl,--no-whole-archive"]
+        else:
+            linked.append(argument)
+    return linked + ["-Wl,--allow-multiple-definition"]
+
+
+def rpaths(arguments: list[str], output: str) -> list[str]:
+    directories = dict.fromkeys(
+        os.path.dirname(os.path.abspath(argument))
+        for argument in arguments
+        if argument != output and SHARED_DEPENDENCY.search(argument)
+    )
+    return [f"-Wl,-rpath,{directory}" for directory in directories]
+
+
+def main() -> None:
+    arguments = sys.argv[1:]
+    output = next(
+        (value for flag, value in pairwise(arguments) if flag == OUTPUT_FLAG),
+        "",
+    )
+    if LIBRARY.search(output):
+        arguments = library_link(arguments, output)
+    arguments += rpaths(arguments, output)
+    os.execvp("cc", ["cc", *arguments])
+
+
+if __name__ == "__main__":
+    main()

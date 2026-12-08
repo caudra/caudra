@@ -1,6 +1,9 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 mod access;
 mod acp_socket;
 mod addresses;

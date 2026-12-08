@@ -1,4 +1,5 @@
 /target
+/.cargo/dev-dylib.toml
 __pycache__/
 runs.csv
 /.direnv/

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 mod annotations;
 mod app_http;
 mod changes;

@@ -4,6 +4,9 @@
 //! of the session its host serves, or in the process's when it serves none. An
 //! event, command or keymap of one session acts in that session's directory.
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
