@@ -1,6 +1,6 @@
-//! The apps page: how each installed app is doing, its runs, its triggers' occurrences and its
-//! revisions, and what the user changes from it: pausing and resuming triggers, rolling back to
-//! an earlier revision, and uninstalling.
+//! The apps page: how each installed app is doing, its runs, its triggers' occurrences, its
+//! revisions and their source, and what the user changes from it: pausing and resuming triggers,
+//! rolling back to an earlier revision, and uninstalling.
 //!
 //! A rollback that reaches anything the active revision could not asks first, through a 409 the
 //! page answers by sending the rollback again with the `approval` it was shown, as a call of a
@@ -29,7 +29,7 @@ use caudra_apps::{Apps, Installed, InvokeError, MAX_RUNS_PAGE, TriggerKind, trig
 use caudra_config::load_global_permissions;
 use caudra_storage::apps::{
     AppActivity, AppBinding, AppError, OccurrenceCursor, OccurrenceKind, OccurrenceRecord,
-    OccurrenceStatus, Principal as RunPrincipal, RunRecord, RunStatus,
+    OccurrenceStatus, Principal as RunPrincipal, RunRecord, RunStatus, SessionUse, SessionUser,
 };
 use caudra_storage::id::AppRunId;
 use http::StatusCode;
@@ -53,8 +53,17 @@ const RESUME_PATH: &str = "/api/apps/{name}/triggers/{trigger}/resume";
 const PAUSE_ALL_PATH: &str = "/api/apps/{name}/triggers/pause";
 const RESUME_ALL_PATH: &str = "/api/apps/{name}/triggers/resume";
 const ROLLBACK_PATH: &str = "/api/apps/{name}/rollback";
+const SOURCE_PATH: &str = "/api/apps/{name}/revisions/{revision}/source";
+const SESSIONS_PATH: &str = "/api/apps/{name}/sessions";
 /// How many runs or occurrences a page holds when the request names no `limit`.
 const DEFAULT_PAGE: usize = 50;
+/// How many of the sessions that used an app `GET /api/apps/{name}/sessions` names.
+const MAX_SESSION_USERS: usize = 20;
+/// The largest file whose text a source answer carries.
+const MAX_SOURCE_FILE_BYTES: usize = 512 * 1024;
+/// How much text one source answer carries at most. Files take from it in path order, and a file
+/// that no longer fits comes without its text while a smaller one after it may still fit.
+const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const NO_RUN: &str = "The app has no run with this id.\n";
 pub(crate) const NO_TRIGGER: &str = "The app's active revision has no trigger with this name.\n";
 pub(crate) const NO_REVISION: &str = "The app's history has no revision with this digest.\n";
@@ -77,7 +86,9 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             .route(RESUME_PATH, post(resume_one))
             .route(PAUSE_ALL_PATH, post(pause_all))
             .route(RESUME_ALL_PATH, post(resume_all))
-            .route(ROLLBACK_PATH, post(rollback)),
+            .route(ROLLBACK_PATH, post(rollback))
+            .route(SOURCE_PATH, get(source))
+            .route(SESSIONS_PATH, get(sessions)),
     )
 }
 
@@ -151,6 +162,24 @@ struct RunView {
     effects: Option<Value>,
     started_at: u64,
     finished_at: Option<u64>,
+}
+
+/// A session that used the app, as `GET /api/apps/{name}/sessions` lists it.
+#[derive(Serialize)]
+struct SessionUserView {
+    session_id: String,
+    last_used_ms: u64,
+    via: SessionUse,
+}
+
+impl From<SessionUser> for SessionUserView {
+    fn from(user: SessionUser) -> Self {
+        Self {
+            session_id: user.session,
+            last_used_ms: user.used_at,
+            via: user.via,
+        }
+    }
 }
 
 impl From<RunRecord> for RunView {
@@ -317,6 +346,37 @@ struct RollbackRequest {
 struct UninstallRequest {
     /// The revision the page shows as active.
     revision: String,
+}
+
+/// `GET /api/apps/{name}/revisions/{revision}/source`.
+#[derive(Serialize)]
+struct SourceReply {
+    revision: String,
+    /// In path byte order.
+    files: Vec<SourceFile>,
+}
+
+#[derive(Serialize)]
+struct SourceFile {
+    path: String,
+    bytes: u64,
+    /// Its content's object id, the same for two files exactly when their content is, which
+    /// tells two revisions' files apart without their text.
+    id: String,
+    /// `None` when `omitted` says why.
+    text: Option<String>,
+    omitted: Option<Omitted>,
+}
+
+/// Why a source file comes without its text.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Omitted {
+    Binary,
+    /// Past [`MAX_SOURCE_FILE_BYTES`].
+    TooLarge,
+    /// The files before it in path order took what [`MAX_SOURCE_BYTES`] leaves.
+    OverBudget,
 }
 
 /// Why a rollback did not run.
@@ -555,6 +615,19 @@ async fn runs(
                 next,
             })
             .into_response()
+        }))
+    })
+    .await
+}
+
+/// `GET /api/apps/{name}/sessions`: the sessions that called the app's tools, checked it out or
+/// published it, the one that did so last first.
+async fn sessions(State(state): State<Arc<AppState>>, Path(name): Path<String>) -> Response {
+    with_page(&state, move |_, apps| {
+        answered(apps.session_users(&name, MAX_SESSION_USERS).map(|users| {
+            let users: Vec<SessionUserView> =
+                users.into_iter().map(SessionUserView::from).collect();
+            Json(users).into_response()
         }))
     })
     .await
@@ -801,6 +874,73 @@ async fn uninstall(
     .await
 }
 
+/// `GET /api/apps/{name}/revisions/{revision}/source`: every file of a revision in the app's
+/// history, with the text of each text file that fits, read one file at a time and checked
+/// against its object id.
+async fn source(
+    State(state): State<Arc<AppState>>,
+    Path((name, revision)): Path<(String, String)>,
+) -> Response {
+    with_page(&state, move |_, apps| {
+        answered(source_files(apps, &name, &revision).map(|reply| Json(reply).into_response()))
+    })
+    .await
+}
+
+fn source_files(apps: &Apps, name: &str, digest: &str) -> Result<SourceReply, InvokeError> {
+    let store = apps.store();
+    if store.active(name)?.is_none() {
+        return Err(InvokeError::NotInstalled(name.to_owned()));
+    }
+    let revision = store.revision(name, Some(digest))?;
+    let mut budget = MAX_SOURCE_BYTES;
+    let files = store
+        .files(&revision)?
+        .into_iter()
+        .map(|file| {
+            let (text, omitted) =
+                match source_text(file.bytes, &mut budget, || store.read_file(&file))? {
+                    Ok(text) => (Some(text), None),
+                    Err(why) => (None, Some(why)),
+                };
+            Ok(SourceFile {
+                id: file.id(),
+                path: file.path,
+                bytes: file.bytes,
+                text,
+                omitted,
+            })
+        })
+        .collect::<Result<_, StoreError>>()?;
+    Ok(SourceReply {
+        revision: revision.digest,
+        files,
+    })
+}
+
+/// The text of a file of `bytes` bytes, taken out of `budget`, or why a source answer carries
+/// none. `read` runs only for a file that fits.
+fn source_text<E>(
+    bytes: u64,
+    budget: &mut usize,
+    read: impl FnOnce() -> Result<Vec<u8>, E>,
+) -> Result<Result<String, Omitted>, E> {
+    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+    if bytes > MAX_SOURCE_FILE_BYTES {
+        return Ok(Err(Omitted::TooLarge));
+    }
+    if bytes > *budget {
+        return Ok(Err(Omitted::OverBudget));
+    }
+    match String::from_utf8(read()?) {
+        Ok(text) if !text.contains('\0') => {
+            *budget -= bytes;
+            Ok(Ok(text))
+        }
+        _ => Ok(Err(Omitted::Binary)),
+    }
+}
+
 /// `answer`, or the response its error comes to.
 fn answered(answer: Result<Response, InvokeError>) -> Response {
     match answer {
@@ -845,6 +985,8 @@ fn stored_json(text: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::convert::Infallible;
     use std::env;
     use std::fs;
     use std::path::Path;
@@ -862,7 +1004,7 @@ mod tests {
     use caudra_config::global_config_dir;
     use caudra_storage::apps::{
         AppBinding, Budget, NewOccurrence, OccurrenceKind, OccurrenceStatus,
-        Principal as RunPrincipal, RunStart,
+        Principal as RunPrincipal, RunStart, SourceUse,
     };
     use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
     use futures_lite::future;
@@ -873,7 +1015,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ALREADY_ACTIVE, NO_APP, NO_REVISION, NO_RUN, NO_TRIGGER, RUN_FINISHED, RUN_NOT_STALLED,
+        ALREADY_ACTIVE, MAX_SOURCE_BYTES, MAX_SOURCE_FILE_BYTES, NO_APP, NO_REVISION, NO_RUN,
+        NO_TRIGGER, Omitted, RUN_FINISHED, RUN_NOT_STALLED, source_text,
     };
     use crate::Access;
     use crate::app_triggers::now_ms;
@@ -923,6 +1066,10 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     const RULES_VERSION: &str = "version = 4\n\n";
     const LONG_AGO: u64 = 1;
     const HUB: &str = "hub";
+    const CALLER: &str = "01j2jxsb4pex5vsjsg42ctg1bz";
+    const PUBLISHER: &str = "01j2jxsb4pex5vsjsg42ctg1c0";
+    const LOGO_BYTES: &[u8] = &[0x89, b'P', b'N', b'G', 0, 0xff];
+    const UNREAD: &str = "a file that does not fit is never read";
 
     struct Rig {
         server: TestServer,
@@ -1377,8 +1524,169 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         assert_eq!(rig.get(super::super::APPS_PATH)["apps"], json!([]));
     }
 
-    /// Begins a run of the app as a session would, started `started_at`.
-    fn begin_run(rig: &Rig, started_at: u64) -> String {
+    #[test]
+    fn a_revisions_source_lists_every_file_in_path_order() {
+        let rig = Rig::start();
+        let bundle = standup();
+        let first = rig.publish(&bundle);
+        rig.publish(&wider());
+
+        let source = rig.get(&format!("/api/apps/{APP}/revisions/{first}/source"));
+
+        assert_eq!(source["revision"], first);
+        let files = source["files"].as_array().unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["path"].clone())
+                .collect::<Vec<_>>(),
+            bundle
+                .files()
+                .iter()
+                .map(|(path, _)| json!(path))
+                .collect::<Vec<_>>()
+        );
+        let app = files
+            .iter()
+            .find(|file| file["path"] == APP_SOURCE)
+            .unwrap();
+        assert_eq!(app["text"], bundle.source().unwrap());
+        assert_eq!(app["omitted"], Value::Null);
+        assert_eq!(app["bytes"], bundle.source().unwrap().len());
+    }
+
+    #[test]
+    fn two_revisions_files_share_an_id_exactly_when_their_content_is_the_same() {
+        let rig = Rig::start();
+        let first = rig.publish(&standup());
+        let second = rig.publish(&wider());
+        let files = |revision: &str| {
+            rig.get(&format!("/api/apps/{APP}/revisions/{revision}/source"))["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| {
+                    (
+                        file["path"].as_str().unwrap().to_owned(),
+                        file["id"].clone(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        let (before, after) = (files(&first), files(&second));
+
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        for (path, id) in &before {
+            assert_eq!(*id == after[path], path != APP_SOURCE, "{path}");
+        }
+    }
+
+    #[test_case(LOGO_BYTES.to_vec(), Omitted::Binary ; "bytes_that_are_not_utf8")]
+    #[test_case(b"a\0b".to_vec(), Omitted::Binary ; "text_holding_a_nul")]
+    fn a_file_read_as_binary_comes_without_text(content: Vec<u8>, why: Omitted) {
+        let mut budget = MAX_SOURCE_BYTES;
+
+        let text = source_text(content.len() as u64, &mut budget, || {
+            Ok::<_, Infallible>(content.clone())
+        });
+
+        assert_eq!(text, Ok(Err(why)));
+        assert_eq!(budget, MAX_SOURCE_BYTES);
+    }
+
+    #[test_case(MAX_SOURCE_FILE_BYTES + 1, MAX_SOURCE_BYTES, Omitted::TooLarge ; "a_file_over_the_file_cap")]
+    #[test_case(MAX_SOURCE_FILE_BYTES, MAX_SOURCE_FILE_BYTES - 1, Omitted::OverBudget ; "a_file_past_what_the_answer_has_left")]
+    fn a_file_that_does_not_fit_is_never_read(bytes: usize, left: usize, why: Omitted) {
+        let mut budget = left;
+
+        let text = source_text(
+            bytes as u64,
+            &mut budget,
+            || -> Result<Vec<u8>, Infallible> { panic!("{UNREAD}") },
+        );
+
+        assert_eq!(text, Ok(Err(why)));
+        assert_eq!(budget, left);
+    }
+
+    #[test]
+    fn a_smaller_file_after_one_past_the_budget_still_fits() {
+        let large = "a".repeat(MAX_SOURCE_FILE_BYTES);
+        let small = "b";
+        let mut budget = MAX_SOURCE_FILE_BYTES + small.len();
+        let mut next = |text: &str| {
+            source_text(text.len() as u64, &mut budget, || {
+                Ok::<_, Infallible>(text.as_bytes().to_vec())
+            })
+        };
+
+        let taken = [next(&large), next(&large), next(small)];
+
+        assert_eq!(
+            taken,
+            [
+                Ok(Ok(large.clone())),
+                Ok(Err(Omitted::OverBudget)),
+                Ok(Ok(small.to_owned()))
+            ]
+        );
+        assert_eq!(budget, 0);
+    }
+
+    #[test_case(APP, Some(STALE_REVISION), NO_REVISION ; "a_revision_outside_the_history")]
+    #[test_case(APP, None, NO_REVISION ; "a_revision_of_another_app")]
+    #[test_case(MISSING, Some(STALE_REVISION), NO_APP ; "an_unknown_app")]
+    fn source_of_what_does_not_exist_is_not_found(app: &str, revision: Option<&str>, told: &str) {
+        let rig = Rig::start();
+        rig.publish(&standup());
+        let renamed = rewritten(|source| {
+            source.replacen(
+                &format!("name: {APP:?}"),
+                &format!("name: {TRIAGE_APP:?}"),
+                1,
+            )
+        });
+        let other = rig.apps().publish(&renamed, None, &[]).unwrap().digest;
+        let revision = revision.unwrap_or(&other);
+
+        let reply = rig.send(
+            Method::GET,
+            &format!("/api/apps/{app}/revisions/{revision}/source"),
+            None,
+        );
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(reply.body, told);
+    }
+
+    #[test]
+    fn a_hub_is_refused_a_revisions_source_by_the_page_routes() {
+        let rig = Rig::start();
+        let revision = rig.publish(&standup());
+        let request = Request::builder()
+            .uri(format!("/api/apps/{APP}/revisions/{revision}/source"))
+            .extension(Principal::Hub(HubCaller {
+                hub: HUB.to_owned(),
+                on_behalf_of: None,
+            }))
+            .body(Body::empty())
+            .unwrap();
+        let router = super::routes().with_state(rig.server.server.state());
+
+        let reply = rig
+            .server
+            .block_on(TowerToHyperService::new(router).call(request))
+            .unwrap();
+
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// Begins a run of the app as the session `caller` would, started `started_at`.
+    fn begin_run(rig: &Rig, caller: Option<&str>, started_at: u64) -> String {
         let database = SessionDatabase::open_state(&rig.server.state_dir).unwrap();
         let installation = database.app_installation(APP).unwrap().unwrap().id;
         let run = database
@@ -1387,7 +1695,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
                 revision: STALE_REVISION,
                 tool: NOTES,
                 principal: RunPrincipal::Session,
-                principal_id: None,
+                principal_id: caller,
                 input_digest: None,
             })
             .unwrap();
@@ -1416,7 +1724,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     fn a_run_left_started_past_its_limit_is_unknown_until_dismissed() {
         let rig = Rig::start();
         rig.publish(&standup());
-        let run = begin_run(&rig, LONG_AGO);
+        let run = begin_run(&rig, None, LONG_AGO);
         let stalled = rig.listed();
 
         let dismissed = dismiss(&rig, &run);
@@ -1446,7 +1754,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     fn a_run_within_its_limit_is_running_and_not_dismissed() {
         let rig = Rig::start();
         rig.publish(&standup());
-        let run = begin_run(&rig, now_ms());
+        let run = begin_run(&rig, None, now_ms());
 
         let refused = dismiss(&rig, &run);
 
@@ -1457,6 +1765,38 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         let listed = rig.listed();
         assert_eq!(listed["running"]["run"], run.as_str(), "{listed}");
         assert!(listed["changes_at"].is_u64(), "{listed}");
+    }
+
+    #[test]
+    fn the_sessions_that_used_an_app_list_by_their_newest_use() {
+        let rig = Rig::start();
+        rig.publish(&standup());
+        begin_run(&rig, Some(CALLER), LONG_AGO);
+        begin_run(&rig, None, LONG_AGO);
+        rig.apps()
+            .record_session_use(APP, PUBLISHER, SourceUse::Publish)
+            .unwrap();
+
+        let users = rig.get(&format!("/api/apps/{APP}/sessions"));
+        let missing = rig.send(Method::GET, &format!("/api/apps/{MISSING}/sessions"), None);
+
+        let used: Vec<(&str, &str)> = users
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|user| {
+                (
+                    user["session_id"].as_str().unwrap(),
+                    user["via"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(used, [(PUBLISHER, "publish"), (CALLER, "run")], "{users}");
+        assert_eq!(users[1]["last_used_ms"], LONG_AGO);
+        assert_eq!(
+            (missing.status, missing.body.as_str()),
+            (StatusCode::NOT_FOUND, NO_APP)
+        );
     }
 
     /// A hub is refused before a route reads its path, query or body, so a malformed request
@@ -1472,6 +1812,8 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
     #[test_case(Method::POST, "/api/apps/standup/triggers/pause" ; "pause_all")]
     #[test_case(Method::POST, "/api/apps/standup/triggers/resume" ; "resume_all")]
     #[test_case(Method::POST, "/api/apps/standup/rollback" ; "rollback_without_a_body")]
+    #[test_case(Method::GET, "/api/apps/standup/revisions/not-a-digest/source" ; "source_of_an_unknown_revision")]
+    #[test_case(Method::GET, "/api/apps/standup/sessions" ; "sessions")]
     fn a_hub_is_refused_before_the_request_is_read(method: Method, path: &str) {
         let router = super::browsers_only(page_stand_ins());
         let request = Request::builder()
@@ -1504,6 +1846,8 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
             super::PAUSE_ALL_PATH,
             super::RESUME_ALL_PATH,
             super::ROLLBACK_PATH,
+            super::SOURCE_PATH,
+            super::SESSIONS_PATH,
         ]
         .into_iter()
         .fold(Router::new(), |router, path| router.route(path, any(read)))

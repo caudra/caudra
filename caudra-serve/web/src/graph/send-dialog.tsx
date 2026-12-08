@@ -1,12 +1,11 @@
-import { MessageSquarePlusIcon } from "lucide-react"
-
-import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { sentHeading } from "@/composer/draft"
 import { graphAttachment } from "@/graph/chat"
 import type { GraphClient } from "@/graph/client"
 import type { GraphTarget, View } from "@/graph/schema"
-import { ADD_TO_CHAT, notAtView, PREPARING, SEND_DESCRIPTION, SEND_TITLE } from "./graph-words"
+import { SendToSession } from "#web/sessions/send-to-session"
+import type { SendTo } from "#web/sessions/use-send-to"
+import { notAtView, PREPARING, SEND_DESCRIPTION, SEND_TITLE } from "./graph-words"
 import { useRead } from "./use-read"
 
 type SendProps = {
@@ -17,13 +16,12 @@ type SendProps = {
   ids: readonly string[]
   open: boolean
   close: () => void
-  /** Adds the chip to the chat's message box, answering whether it could. */
-  add: (attachment: ReturnType<typeof graphAttachment>) => boolean
+  sendTo: SendTo
 }
 
 /** The selection as the engine renders it for chat, the exact text the model reads, and a button
- * that adds it to the message box as a chip. */
-export function SendDialog({ graph, target, view, scope, ids, open, close, add }: SendProps) {
+ * that adds it to a session's message box as a chip. */
+export function SendDialog({ graph, target, view, scope, ids, open, close, sendTo }: SendProps) {
   const read = useRead(open ? JSON.stringify([scope, ids]) : null, signal => graph.attachment(target, [...ids], view, { signal }))
   const attachment = read.kind === "ready" ? graphAttachment(read.data) : null
   const sent = attachment && `${sentHeading(attachment) ?? ""}\n${read.kind === "ready" ? read.data.text : ""}`
@@ -40,7 +38,7 @@ export function SendDialog({ graph, target, view, scope, ids, open, close, add }
         {sent && <pre className="max-h-96 overflow-auto rounded-md border bg-muted p-2 font-mono text-xs whitespace-pre-wrap break-words" data-testid="graph-send-text">{sent}</pre>}
       </DialogBody>
       <DialogFooter>
-        <Button disabled={!attachment} className="pointer-coarse:min-h-11" onClick={() => { if (attachment && add(attachment)) close() }}><MessageSquarePlusIcon />{ADD_TO_CHAT}</Button>
+        <SendToSession sendTo={sendTo} build={() => (attachment ? { attachments: [attachment] } : { refused: PREPARING })} onSent={close} disabled={!attachment} />
       </DialogFooter>
     </DialogContent>
   </Dialog>

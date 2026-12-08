@@ -205,6 +205,28 @@ pub(crate) async fn call(
     method: &str,
     args: Value,
 ) -> Result<Value, BrowserError> {
+    invoke(browser, tab, method, args, true)
+        .await
+        .map(|mut result| result["value"].take())
+}
+
+/// What `method` of the agent script answers as a remote object, such as the element it found.
+pub(crate) async fn call_for_object(
+    browser: &Browser,
+    tab: &str,
+    method: &str,
+    args: Value,
+) -> Result<Value, BrowserError> {
+    invoke(browser, tab, method, args, false).await
+}
+
+async fn invoke(
+    browser: &Browser,
+    tab: &str,
+    method: &str,
+    args: Value,
+    by_value: bool,
+) -> Result<Value, BrowserError> {
     let session = browser.session_of(tab)?;
     let frame = browser.target_of(tab)?;
     let world = browser
@@ -215,7 +237,7 @@ pub(crate) async fn call(
             Some(&session),
         )
         .await?;
-    let reply = browser
+    let mut reply = browser
         .cdp
         .call(
             "Runtime.callFunctionOn",
@@ -223,14 +245,14 @@ pub(crate) async fn call(
                 "functionDeclaration": CALL,
                 "executionContextId": world["executionContextId"],
                 "arguments": [{ "value": method }, { "value": args }],
-                "returnByValue": true,
+                "returnByValue": by_value,
                 "awaitPromise": true,
             }),
             Some(&session),
         )
         .await?;
     agent::page_exception(&reply)?;
-    Ok(reply["result"]["value"].clone())
+    Ok(reply["result"].take())
 }
 
 /// The guard of `element` in document `doc` at `url`: it changes with the element's role,

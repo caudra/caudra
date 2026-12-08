@@ -103,6 +103,14 @@ export function linkedMachines(state: Pick<NodesState, "nodeListing">): LinkedNo
   return remoteMachines(state).filter((node) => node.online)
 }
 
+/** Whether the page cannot reach `node` now: once the hub listed its nodes, one it lists offline,
+ * revoked, or not at all. The server's own is always reachable. */
+export function nodeOffline(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
+  if (node === SELF_NODE || state.nodeListing === null) return false
+  const listed = listedNode(state, node)
+  return listed === undefined || !listed.online || listed.revoked_at !== null
+}
+
 /** Whether the hub revoked `node`. */
 export function isRevoked(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
   return (listedNode(state, node)?.revoked_at ?? null) !== null

@@ -46,6 +46,7 @@ const FORMAT_PARAM: &str = "format";
 const DOWNLOAD_PARAM: &str = "download";
 const EXPRESSION_PARAM: &str = "expression";
 const SELECTOR_PARAM: &str = "selector";
+const FILES_PARAM: &str = "files";
 const WAIT_FOR_PARAM: &str = "wait_for";
 const TIMEOUT_MS_PARAM: &str = "timeout_ms";
 const ACCEPT_PARAM: &str = "accept";
@@ -1993,6 +1994,7 @@ static BROWSER: ToolBacking = ToolBacking {
         action("network"),
         action("wait_for"),
         action("dialog"),
+        action("upload"),
         action("run"),
         action("step"),
         action("handoff"),
@@ -2280,6 +2282,51 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: false,
             read_first: false,
             page: "Accepts or dismisses the tab's open alert, confirm, prompt or leave-page dialog, answering a prompt with `text`. Accepting a leave-page dialog discards what the page has not saved. A dialog pauses the page, so other calls on it fail until it is answered.",
+        },
+        MemberDoc {
+            name: "upload",
+            params: &[
+                Param::required(
+                    FILES_PARAM,
+                    Type::List(&Type::Str),
+                    "Paths of the files to attach, relative to the project directory unless absolute.",
+                ),
+                Param::optional(
+                    ELEMENT_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "An element `id` from the latest `observe`: the file input, its label, or an element holding exactly one file input.",
+                ),
+                Param::optional(
+                    GUARD_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The element's `guard` from the same `observe`.",
+                ),
+                Param::optional(
+                    LABEL_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The element's `label`, in place of `element` and `guard`, found as `perform` finds it.",
+                ),
+                Param::optional(
+                    ROLE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The `role` of the element `label` names.",
+                ),
+                Param::optional(
+                    SELECTOR_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "A CSS selector of the file input, such as `#resume`. It finds an input the page hides, which `observe` leaves out.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Attaches local files to a file input the way a user's pick does: the browser reads them from disk, and the page gets its `input` and `change` events. Nothing leaves the machine until the page sends it. Name the input with `element` and `guard`, `label`, or `selector`. Pass none of them to answer the file dialog that a click with `perform` opened, for a button that hides its input. Asks to read each file as the file tools do, since the page can send it anywhere. An input without `multiple` takes one file, and one upload takes 16 MiB at most. Returns `{ tab, files }`, each file with the `name` and `size` the input now holds, or `{ tab, files: [], dialog }` when the page opened a dialog. If you can reach no input or file dialog, call `browser.handoff(\"Pick the file ...\")` and let the user choose it in the tab. Never serve a file over a local HTTP server or pass its bytes to `evaluate` to get it into a page.",
         },
         MemberDoc {
             name: "run",

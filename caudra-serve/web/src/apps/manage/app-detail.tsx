@@ -1,10 +1,10 @@
-import { useState } from "react"
+import { lazy, Suspense, useState } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
 import { ArrowLeftIcon, ExternalLinkIcon, MessageSquarePlusIcon, Trash2Icon } from "lucide-react"
 import { toast } from "sonner"
 
 import { RevisionChanged, type AppBinding, type AppDetail, type RunStatus } from "@/apps/api"
-import { RUN_STATUS } from "@/apps/text"
+import { RUN_STATUS, shortDigest } from "@/apps/text"
 import { byteSize } from "@/chat/tools/output"
 import { useAppDetail, useAppRuns } from "@/headless/use-apps"
 import { errorMessage } from "@/lib/error-message"
@@ -21,12 +21,15 @@ import { Progress } from "#web/components/ui/progress"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { PageHeader } from "#web/fleet/layout"
 import { useAppParam, useLeaveFleet } from "#web/router"
+import { APP_TABS, useAppAddress, type AppTab } from "./address"
 import { APPS_OFF, useOpenAppTab } from "./apps-page"
 import { HealthPill, OPEN_INTEGRATIONS, ReasonList, When } from "./parts"
 import { RevisionsSection } from "./revisions"
-import { RunSheet, RunsSection, shortDigest, type RunsFeed } from "./runs"
+import { RunSheet, RunsSection, type RunsFeed } from "./runs"
 import { TriggersSection } from "./triggers"
 import { ToolsSection } from "./tools"
+
+const SourceSection = lazy(() => import("./source"))
 
 export const ALL_APPS = "All apps"
 export const OPEN_UI = "Open UI"
@@ -47,6 +50,7 @@ const BINDING_STATUS: Record<AppBinding["status"], { label: string; tone: PillTo
   unknown: { label: "Unknown", tone: "muted" },
 }
 const COUNTED: RunStatus[] = ["completed", "failed", "refused", "started"]
+const TAB_NAMES: Record<AppTab, string> = { overview: "Overview", triggers: "Triggers", runs: "Runs", tools: "Tools", revisions: "Revisions", source: "Source" }
 
 export function noApp(name: string): string {
   return `No app named ${name} is installed.`
@@ -175,6 +179,7 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
   const api = useApp((state) => state.appsApi)
   const refreshApps = useApp((state) => state.refreshApps)
   const navigate = useNavigate()
+  const [address, setAddress] = useAppAddress()
   const [run, setRun] = useState<string | null>(null)
   const uninstall = (revision: string) =>
     void api.uninstall(detail.name, revision).then(
@@ -202,13 +207,13 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
         </span>
       </div>
       <Actions detail={detail} uninstall={uninstall} />
-      <Tabs defaultValue="overview">
+      <Tabs value={address.tab ?? "overview"} onValueChange={(tab) => setAddress({ tab: tab === "overview" ? undefined : (tab as AppTab) })}>
         <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
-          <TabsTrigger value="overview">Overview</TabsTrigger>
-          <TabsTrigger value="triggers">Triggers</TabsTrigger>
-          <TabsTrigger value="runs">Runs</TabsTrigger>
-          <TabsTrigger value="tools">Tools</TabsTrigger>
-          <TabsTrigger value="revisions">Revisions</TabsTrigger>
+          {APP_TABS.map((tab) => (
+            <TabsTrigger key={tab} value={tab}>
+              {TAB_NAMES[tab]}
+            </TabsTrigger>
+          ))}
         </TabsList>
         <TabsContent value="overview" className="pt-2">
           <Overview detail={detail} runs={runs} dismiss={dismiss} />
@@ -223,7 +228,19 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
           <ToolsSection app={detail.name} revision={detail.revision} tools={detail.tools} changed={reload} />
         </TabsContent>
         <TabsContent value="revisions" className="pt-2">
-          <RevisionsSection key={detail.revision} app={detail.name} active={detail.revision} revisions={detail.revisions} done={reload} />
+          <RevisionsSection
+            key={detail.revision}
+            app={detail.name}
+            active={detail.revision}
+            revisions={detail.revisions}
+            done={reload}
+            showSource={(revision) => setAddress({ tab: "source", revision: revision === detail.revision ? undefined : revision, file: undefined })}
+          />
+        </TabsContent>
+        <TabsContent value="source" className="pt-2">
+          <Suspense fallback={null}>
+            <SourceSection app={detail.name} revisions={detail.revisions} active={detail.revision} address={address} show={setAddress} />
+          </Suspense>
         </TabsContent>
       </Tabs>
       <RunSheet app={detail.name} run={run} close={() => setRun(null)} />
@@ -231,8 +248,8 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
   )
 }
 
-/** App `name`'s own page: how it is doing and why, its triggers, runs, tools and revisions, and what the user
- * changes from here. It reads the app again as the server says it moved. */
+/** App `name`'s own page: how it is doing and why, its triggers, runs, tools, revisions and source, and what the user
+ * changes from here. The address names the tab it shows. It reads the app again as the server says it moved. */
 export function AppDetailPage({ name }: { name: string }) {
   const { view, reload, setPaused } = useAppDetail(name)
   const runs = useAppRuns(name)

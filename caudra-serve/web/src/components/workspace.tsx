@@ -1,6 +1,7 @@
-import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type ComponentProps, type RefObject } from "react"
+import { lazy, Suspense, useContext, useEffect, useEffectEvent, useRef, useState, type ComponentProps, type RefObject } from "react"
 import { AppWindowIcon, BookOpenIcon, FileIcon, GitBranchIcon, LayersIcon, ListTreeIcon, XIcon } from "lucide-react"
 import { usePanelRef } from "react-resizable-panels"
+import { toast } from "sonner"
 
 import { CenterArea } from "#web/center/center-area"
 import { isWorktreeTab, tabId, worktreeKey } from "@/center/model"
@@ -13,14 +14,16 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tool
 import { HelpButton, isHelpTopic } from "#web/docs/help-button"
 import { DocsLinks } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
+import { errorMessage } from "@/lib/error-message"
 import { isEdgeSwipe, type Point } from "#web/lib/edge-swipe"
 import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "#web/lib/layout"
 import { undoToast } from "#web/lib/toast"
 import { useArtifactAutoOpen } from "#web/media/auto-open"
 import { useFleetShown, usePanel } from "#web/router"
-import { useApp } from "@/store"
+import { StoreContext, useApp } from "@/store"
 import { useCaudraFilesView } from "#web/workbench/files-view-setting"
-import { fileLocation } from "@/workbench/model"
+import { fileLocation, pathBelow } from "@/workbench/model"
+import { openInCaudraFolder } from "#web/workbench/open"
 import { useWorktree, worktreeRefOf } from "#web/workbench/use-worktree"
 
 const WorkbenchPanel = lazy(() => import("#web/workbench/panel"))
@@ -187,16 +190,20 @@ function useSwipeBack(enabled: boolean, back: () => void) {
 }
 
 /** Opens the tab a `?file=` or `?diff=` link names in the session's
- * worktree, then drops it from the address. A phone shows the tab. A file
- * the link presents stays in the address while Present shows it, and its tab
- * opens when it is not open already, and comes forward when it is. */
+ * worktree, then drops it from the address. An absolute path outside the
+ * worktree opens from the Caudra folder that holds it, such as the project's
+ * scratch directory. A phone shows the tab. A file the link presents stays in
+ * the address while Present shows it, and its tab opens when it is not open
+ * already, and comes forward when it is. */
 function useFileLinks(phone: boolean) {
   const { search, panel, setPanel } = usePanel()
   const worktree = useWorktree()
+  const store = useContext(StoreContext)!
   const openFile = useApp((state) => state.openFile)
   const openDiff = useApp((state) => state.openDiff)
   const focusCenterTab = useApp((state) => state.focusCenterTab)
-  const presented = search.present === undefined || search.file === undefined || worktree === null ? null : { path: fileLocation(search.file).path, tree: worktreeKey(worktreeRefOf(worktree)) }
+  const presentedPath = search.present === undefined || search.file === undefined || worktree === null ? null : pathBelow(worktree.root, fileLocation(search.file).path)
+  const presented = presentedPath === null || worktree === null ? null : { path: presentedPath, tree: worktreeKey(worktreeRefOf(worktree)) }
   const presentedOpen = useApp((state) => presented !== null && Object.values(state.center.tabs).some((tab) => tab.kind === "file" && tab.path === presented.path && worktreeKey(tab) === presented.tree))
   const follow = useEffectEvent(() => {
     if (worktree === null || (search.file === undefined && search.diff === undefined)) return
@@ -204,7 +211,10 @@ function useFileLinks(phone: boolean) {
     if (presented !== null && presentedOpen) focusCenterTab(tabId({ kind: "file", ...ref, path: presented.path }))
     else if (search.file !== undefined) {
       const { path, line } = fileLocation(search.file)
-      openFile(ref, path, presented === null ? { line } : {})
+      const options = presented === null ? { line } : {}
+      const below = pathBelow(worktree.root, path)
+      if (below !== null) openFile(ref, below, options)
+      else openInCaudraFolder(store.getState(), worktree, path, options).catch((error: unknown) => toast.error(errorMessage(error)))
     }
     if (search.diff !== undefined) openDiff(ref, search.diff, search.staged ? "staged" : "working")
     setPanel(phone ? "chat" : panel, { file: presented === null ? undefined : search.file, diff: undefined, staged: undefined })

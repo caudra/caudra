@@ -44,6 +44,8 @@ export type BrowserViewProps = {
   grab?: GrabControl
   /** Adds text from the page to the composer, null without a session. */
   quote?: ((text: string) => void) | null
+  /** The title of the session `quote` adds to. */
+  target?: string | null
   /** Set while the user drags out a screenshot's area. */
   area?: AreaControl | null
 }

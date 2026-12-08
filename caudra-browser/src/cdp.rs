@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::io::{Read, Write};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
@@ -26,6 +27,13 @@ const READ_CHUNK: usize = 64 * 1024;
 #[cfg(unix)]
 const MESSAGE_END: u8 = 0;
 const UNKNOWN_ERROR: &str = "unknown CDP error";
+const UNICODE_ESCAPE: &[u8] = b"\\u";
+const UNICODE_ESCAPE_LEN: usize = 6;
+const SHORT_ESCAPE_LEN: usize = 2;
+const REPLACEMENT_ESCAPE: &[u8] = b"\\uFFFD";
+const SURROGATES: RangeInclusive<u16> = 0xD800..=0xDFFF;
+const HIGH_SURROGATES: RangeInclusive<u16> = 0xD800..=0xDBFF;
+const LOW_SURROGATES: RangeInclusive<u16> = 0xDC00..=0xDFFF;
 
 /// One CDP event as Chromium sent it, `sessionId` included.
 pub type Event = Arc<Value>;
@@ -273,9 +281,12 @@ impl Cdp {
     }
 
     fn dispatch(&self, raw: &[u8]) {
-        let Ok(mut message) = serde_json::from_slice::<Value>(raw) else {
-            tracing::debug!(bytes = raw.len(), "unreadable CDP message");
-            return;
+        let mut message = match parse(raw) {
+            Ok(message) => message,
+            Err(error) => {
+                tracing::warn!(bytes = raw.len(), %error, "unreadable CDP message");
+                return;
+            }
         };
         if let Some(id) = message.get("id").and_then(Value::as_u64) {
             match locked(&self.pending).remove(&id) {
@@ -315,6 +326,55 @@ impl Cdp {
     }
 }
 
+/// Chromium escapes a string it cannot encode as UTF-8, such as the `postData` of a paused
+/// request whose body is binary, with lone UTF-16 surrogates. serde_json refuses those, and a
+/// dropped `Fetch.requestPaused` would leave its request paused for good, so they read as U+FFFD.
+fn parse(raw: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(raw).or_else(|error| match without_lone_surrogates(raw) {
+        Some(repaired) => serde_json::from_slice(&repaired),
+        None => Err(error),
+    })
+}
+
+/// `raw` with every escaped surrogate outside a pair swapped for `\uFFFD`, or `None` when it
+/// holds none.
+fn without_lone_surrogates(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut repaired = Vec::with_capacity(raw.len());
+    let mut replaced = false;
+    let mut rest = raw;
+    while let Some(at) = rest.iter().position(|byte| *byte == b'\\') {
+        repaired.extend_from_slice(&rest[..at]);
+        rest = &rest[at..];
+        let kept = match escaped_surrogate(rest) {
+            Some(high)
+                if HIGH_SURROGATES.contains(&high)
+                    && escaped_surrogate(&rest[UNICODE_ESCAPE_LEN..])
+                        .is_some_and(|low| LOW_SURROGATES.contains(&low)) =>
+            {
+                2 * UNICODE_ESCAPE_LEN
+            }
+            Some(_) => {
+                repaired.extend_from_slice(REPLACEMENT_ESCAPE);
+                rest = &rest[UNICODE_ESCAPE_LEN..];
+                replaced = true;
+                continue;
+            }
+            None => rest.len().min(SHORT_ESCAPE_LEN),
+        };
+        repaired.extend_from_slice(&rest[..kept]);
+        rest = &rest[kept..];
+    }
+    repaired.extend_from_slice(rest);
+    replaced.then_some(repaired)
+}
+
+/// The UTF-16 surrogate that a `\uXXXX` escape at the start of `text` names.
+fn escaped_surrogate(text: &[u8]) -> Option<u16> {
+    let hex = text.strip_prefix(UNICODE_ESCAPE)?.get(..4)?;
+    let unit = u16::from_str_radix(str::from_utf8(hex).ok()?, 16).ok()?;
+    SURROGATES.contains(&unit).then_some(unit)
+}
+
 fn message(id: u64, method: &str, params: Value, session: Option<&str>) -> String {
     let mut message = json!({ "id": id, "method": method, "params": params });
     if let Some(session) = session {
@@ -348,6 +408,8 @@ fn reply_of(message: &mut Value) -> Result<Value, CdpError> {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     const SESSION: &str = "S1";
@@ -356,6 +418,7 @@ mod tests {
     const SECRET: &str = "cookie-value";
     const INSERT_TEXT: &str = "Input.insertText";
     const KEY_EVENT: &str = "Input.dispatchKeyEvent";
+    const PAUSED_REQUEST: &str = "interception-job-1.0";
 
     #[tokio::test]
     async fn a_reply_reaches_its_caller_and_an_event_its_session() {
@@ -455,6 +518,39 @@ mod tests {
                 .iter()
                 .any(|recorded| recorded.ends_with(KEY_EVENT)),
             "{recorded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paused_request_with_a_binary_body_still_reaches_its_session() {
+        let (cdp, _sent) = Cdp::new();
+        let mut events = cdp.subscribe(SESSION);
+        let frame = format!(
+            r#"{{"method":"Fetch.requestPaused","sessionId":"{SESSION}","params":{{"requestId":"{PAUSED_REQUEST}","request":{{"method":"POST","postData":"PDF\udcff\ud800x"}}}}}}"#
+        );
+        assert!(serde_json::from_str::<Value>(&frame).is_err());
+
+        cdp.dispatch(frame.as_bytes());
+
+        let event = events.recv().await.unwrap();
+        assert_eq!(event["params"]["requestId"], PAUSED_REQUEST);
+        assert_eq!(
+            event["params"]["request"]["postData"],
+            "PDF\u{FFFD}\u{FFFD}x"
+        );
+    }
+
+    #[test_case(r#""\udc80""#, Some(r#""\uFFFD""#) ; "lone_low_surrogate")]
+    #[test_case(r#""\uD83D!""#, Some(r#""\uFFFD!""#) ; "lone_high_surrogate")]
+    #[test_case(r#""\ude00\ud83d""#, Some(r#""\uFFFD\uFFFD""#) ; "pair_in_wrong_order")]
+    #[test_case(r#""\ud83d\ude00""#, None ; "pair_kept")]
+    #[test_case(r#""\\udc80""#, None ; "escaped_backslash_kept")]
+    #[test_case(r#""\\\udc80""#, Some(r#""\\\uFFFD""#) ; "surrogate_after_escaped_backslash")]
+    #[test_case(r#""\u00e9\n""#, None ; "other_escapes_kept")]
+    fn lone_surrogates_read_as_replacement_characters(raw: &str, repaired: Option<&str>) {
+        assert_eq!(
+            without_lone_surrogates(raw.as_bytes()),
+            repaired.map(|repaired| repaired.as_bytes().to_vec())
         );
     }
 

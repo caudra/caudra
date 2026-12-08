@@ -21,6 +21,12 @@ const STEP = /^\*\/(\d+)$/
 const NUMBER = /^\d+$/
 const DAY_LIST = /^[0-7](,[0-7])*$/
 const CRON_FIELDS = 5
+const SHORT_DIGEST = 12
+
+/** The first characters of a revision's digest, enough to tell it from the others. */
+export function shortDigest(digest: string): string {
+  return digest.slice(0, SHORT_DIGEST)
+}
 
 export const HEALTH: Record<AppHealth, { label: string; tone: PillTone }> = {
   failing: { label: "Failing", tone: "error" },

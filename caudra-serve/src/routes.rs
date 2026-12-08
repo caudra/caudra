@@ -277,8 +277,7 @@ pub(crate) struct AppState {
     pub triggers: Option<Arc<Triggers>>,
 }
 
-pub(crate) fn router(state: AppState) -> Router {
-    let state = Arc::new(state);
+pub(crate) fn router(state: Arc<AppState>) -> Router {
     let command_line = Router::new()
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
     AppBinding, AppError, FinishOutcome, Installation, OccurrenceCursor, OccurrenceRecord,
-    Principal, RunEnd, RunFinish, RunRecord, RunStart, StateRefusal,
+    Principal, RunEnd, RunFinish, RunRecord, RunStart, SessionUser, SourceUse, StateRefusal,
 };
 use caudra_storage::id::{AppId, AppRunId};
 use caudra_storage::sessions::SessionDatabase;
@@ -710,6 +710,28 @@ impl Apps {
             before,
             limit.min(MAX_RUNS_PAGE),
         )?)
+    }
+
+    /// Records that `session` checked out or published the installed app, as `kind` says.
+    pub fn record_session_use(
+        &self,
+        name: &str,
+        session: &str,
+        kind: SourceUse,
+    ) -> Result<(), InvokeError> {
+        let installation = self.installation(name)?;
+        self.database()
+            .record_app_session_use(installation.id, session, kind)?;
+        Ok(())
+    }
+
+    /// Up to `limit` sessions, at most [`MAX_RUNS_PAGE`], that called the app's tools, checked
+    /// it out or published it, the one that did so last first.
+    pub fn session_users(&self, name: &str, limit: usize) -> Result<Vec<SessionUser>, InvokeError> {
+        let installation = self.installation(name)?;
+        Ok(self
+            .database()
+            .app_session_users(installation.id, limit.min(MAX_RUNS_PAGE))?)
     }
 
     /// The state version a call on `revision` runs against. The database decides: a revision

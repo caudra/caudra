@@ -343,13 +343,20 @@ export function fileMention(cwd: string, path: string): Attachment | null {
   }
 }
 
+/** `path`, relative to the worktree at `root`, as a session working in
+ * `cwd` names it, or null when the file lies outside `cwd`. */
+export function worktreePathIn(cwd: string, root: string, path: string): string | null {
+  if (cwd === root) return path
+  if (!within(root, cwd)) return null
+  const prefix = `${cwd.slice(root.length + 1)}/`
+  return path.startsWith(prefix) ? path.slice(prefix.length) : null
+}
+
 /** Links `path`, relative to the worktree at `root`, for a session working
  * in `cwd`, or null when the file lies outside `cwd`. */
 export function worktreeFileMention(cwd: string, root: string, path: string): Attachment | null {
-  if (cwd === root) return fileMention(cwd, path)
-  if (!within(root, cwd)) return null
-  const prefix = `${cwd.slice(root.length + 1)}/`
-  return path.startsWith(prefix) ? fileMention(cwd, path.slice(prefix.length)) : null
+  const inside = worktreePathIn(cwd, root, path)
+  return inside === null ? null : fileMention(cwd, inside)
 }
 
 /** The folds a text block's `_meta.caudra.pasteRanges` names, moved by

@@ -558,5 +558,19 @@
   // The document and URL an observation names, to tell whether its captures span a navigation.
   const page = () => ({ doc, url: location.href });
 
-  return { observe, page, resolve, focusForTyping, focus, setValue, choose, scroll, settle, challenge };
+  const isFileInput = (element) => element?.localName === 'input' && element.type === 'file';
+
+  // The file input element `id` is, labels, or alone holds; with `selector`, the first element of
+  // the page it matches, shown or not. Else why there is none: 'missing', 'unmatched' or 'other'.
+  function fileInput(id, selector) {
+    const element = selector === null ? find(id) : document.querySelector(selector);
+    if (!element) return selector === null ? 'missing' : 'unmatched';
+    if (isFileInput(element)) return element;
+    if (selector !== null) return 'other';
+    if (isFileInput(element.control)) return element.control;
+    const held = element.querySelectorAll('input[type="file"]');
+    return held.length === 1 ? held[0] : 'other';
+  }
+
+  return { observe, page, resolve, focusForTyping, focus, setValue, choose, scroll, settle, challenge, fileInput };
 })

@@ -62,6 +62,7 @@ export {
   modelsOf,
   sessionFeatures,
   sessionNode,
+  targetFeatures,
   waitsForChat,
 } from "@/chat/machine/selectors"
 export { CLOSE_UNANSWERED, explained, type ChatDeps, type SessionRoute } from "@/store/chat-runtime"

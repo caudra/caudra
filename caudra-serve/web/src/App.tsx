@@ -13,6 +13,7 @@ import { useKeyboardDismissal } from "#web/hooks/use-keyboard-dismissal"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useVisualViewport } from "#web/hooks/use-visual-viewport"
 import { useFleetShown } from "#web/router"
+import { SessionPickerHost } from "#web/sessions/send-to-session"
 
 const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }
 
@@ -46,6 +47,7 @@ export function App() {
         <Shortcuts>
           <ConnectionBanner />
           <Pages />
+          <SessionPickerHost />
         </Shortcuts>
       </SidebarProvider>
       <Toaster

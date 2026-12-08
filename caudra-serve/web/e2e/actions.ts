@@ -4,12 +4,26 @@ import { ACTION_LOG_GLOBAL, type ActionEntry, type ActionLogView, type Summary }
 
 const SESSION_PATH = /\/sessions\/[^/?]+/
 const PICK_STEP_MS = 5_000
+const ADD_TO_SESSION = "Add to session"
+const TOAST = "[data-sonner-toast]"
 
 /** Starts a session in `root` from the session starter the page shows,
  * sending `prompt` as its first message when given, and answers the new
  * session's path once its chat shows. */
 export function startSession(page: Page, root: string, prompt?: string): Promise<string> {
   return startSessionIn(page, page, root, prompt)
+}
+
+/** The button in `scope` that adds its source, or the `what` of it, to the session the button
+ * names in one click. */
+export function addToSession(scope: Page | Locator, what?: string): Locator {
+  const controls = scope.getByRole("group", { name: ADD_TO_SESSION, exact: true }).filter({ visible: true })
+  return (what === undefined ? controls : controls.filter({ hasText: `Add ${what} to ` })).getByRole("button").first()
+}
+
+/** The toast that says `label` went to a session. */
+export function addedToast(page: Page, label: string): Locator {
+  return page.locator(TOAST).filter({ hasText: `Added ${label} to ` })
 }
 
 /** Like `startSession`, with the starter found inside `scope`. */

@@ -1,4 +1,4 @@
-import { UNTITLED } from "#web/browser/target"
+import { UNTITLED } from "@/sessions/send-to"
 import { SHORT_HASH } from "@/workbench/model"
 import type { Board, BoardCard, BoardLane, CardCommit, CardRef } from "@/board/api"
 import { boardSessions, filtering, LINK_HOW, shows, type BoardFilter } from "./model"

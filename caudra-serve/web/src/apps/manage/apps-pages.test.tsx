@@ -1,19 +1,28 @@
 import { afterEach, expect, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { act, type ReactNode } from "react"
+import { act, type MouseEvent as ReactMouseEvent, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { APPS_PATH, appPath } from "@/apps/api"
+import { EditorView } from "@codemirror/view"
+
+import { APPS_PATH, appPath, type AppSource, type SourceFile } from "@/apps/api"
 import { ACTIVE_REVISION, APP, DAILY, detail, OLDER_REVISION, run, RUN_ID, summary } from "@/apps/fixture"
+import { sourceContext } from "@/apps/source"
 import { HEALTH, UNKNOWN_OUTCOME_ADVICE } from "@/apps/text"
 import { createAppStore, StoreContext } from "@/store"
+import { CiteSelection } from "#web/chat/cite"
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
+import { toastsFromNow } from "#web/test/toasts"
+import { OPEN_CHAT } from "#web/sessions/use-send-to"
 import { appRouter } from "#web/router"
 import { AppDetailPage } from "./app-detail"
 import { DISMISS } from "./parts"
 import { AppsPage, APPS_OFF, NO_APPS } from "./apps-page"
 import { triggerSwitchLabel } from "./triggers"
 import { EFFECTS_UNRECORDED, RunTrace, UNKNOWN_OUTCOME } from "./runs"
+import { CHANGE_KINDS, changesSummary, NO_TEXT_DIFF } from "./revision-diff"
+import { noFile, noRevision, NOT_TEXT, SHOW_ACTIVE, showFile } from "./source"
 
 const APPS_OFF_TEXT = "Apps are experimental and off on the running server."
 const NOT_FOUND = 404
@@ -22,6 +31,39 @@ const CONTEXT = "+ http https://wider.example.com"
 const APPROVAL = "approval-1"
 const NEWER_REVISION = "9a8b7c6d5e4f3a2b1c0d"
 const NO_CONTENT = 204
+const ENTRY = "app.ts"
+const NOTES = "tests/notes.json"
+const LOGO = "ui/logo.png"
+const BIG = "ui/big.tsx"
+const BIG_BYTES = 600_000
+const MISSING_FILE = "ui/gone.tsx"
+const OLD_SOURCE = "export const app = {}\n"
+const NEW_SOURCE = "export const app = { name: \"standup\" }\n"
+const CRLF_LINES = ["export const a = 1", "export const b = 2", "export const c = 3"]
+const LF_LINES = ["export const a = 1", "export const b = 2"]
+const SHOWN_SESSION = "s1"
+const OTHER_SESSION = "s2"
+/** Turns the lazy editor's import may take before it shows. */
+const EDITOR_TRIES = 20
+
+function sourceFile(path: string, text: string | null): SourceFile {
+  return { path, bytes: text?.length ?? 4, id: text ?? path, text, omitted: text === null ? "binary" : null }
+}
+
+function tooLarge(id: string): SourceFile {
+  return { path: BIG, bytes: BIG_BYTES, id, text: null, omitted: "too_large" }
+}
+
+const SOURCES: Record<string, AppSource> = {
+  [ACTIVE_REVISION]: { revision: ACTIVE_REVISION, files: [sourceFile(ENTRY, NEW_SOURCE), sourceFile(NOTES, "[]"), tooLarge(NEW_SOURCE), sourceFile(LOGO, null)] },
+  [OLDER_REVISION]: { revision: OLDER_REVISION, files: [sourceFile(ENTRY, OLD_SOURCE), sourceFile(NOTES, "[]"), tooLarge(OLD_SOURCE)] },
+}
+
+/** The detail page's server with each revision's source in `sources`. */
+const sourceServer = (sources = SOURCES): Answer => (path, method) => {
+  const revision = Object.keys(sources).find((known) => path === `${appPath(APP)}/revisions/${known}/source`)
+  return revision ? Response.json(sources[revision]) : detailServer()(path, method)
+}
 
 interface Sent {
   path: string
@@ -71,7 +113,7 @@ async function mount(page: ReactNode, address: string, answer: Answer) {
     </RouterContextProvider>,
   ))
   await settled()
-  return { sent, store }
+  return { sent, store, router }
 }
 
 const listing = (apps: unknown[]): Answer => (path) => (path === APPS_PATH ? Response.json({ apps }) : undefined)
@@ -196,4 +238,110 @@ test("uninstall removes the revision the dialog opened on, even after the app mo
 test("a run that never finished says what it sent is not known", async () => {
   await mount(<RunTrace run={run({ status: "started", finished_at: null, outcome: null, effects: null })} />, "/hub/apps", () => undefined)
   expect(testId("run-no-effects")?.textContent).toBe(EFFECTS_UNRECORDED)
+})
+
+test("a press anywhere on an app's card outside its buttons opens its page", async () => {
+  const { router } = await mount(<AppsPage />, "/hub/apps", listing([summary({ ui: true })]))
+  await act(async () => testId("app-open")!.click())
+  expect(router.state.location.pathname).toBe("/hub/apps")
+  await act(async () => testId("app-activity")!.click())
+  await settled()
+  expect(router.state.location.pathname).toBe(`/hub/apps/${APP}`)
+})
+
+test("the Source tab shows the active revision's files and keeps the chosen file in the address", async () => {
+  const { router } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}?tab=source`, sourceServer())
+  await settled()
+  const files = [...document.querySelectorAll<HTMLElement>('[data-testid="source-file"]')].map((file) => file.dataset.path)
+  expect(files).toEqual([NOTES, BIG, LOGO, ENTRY])
+  expect(testId("app-source")?.dataset.revision).toBe(ACTIVE_REVISION)
+  expect(testId("source-path")?.textContent).toBe(ENTRY)
+  await act(async () => document.querySelector<HTMLElement>(`[data-testid="source-file"][data-path="${LOGO}"]`)!.click())
+  await settled()
+  expect(router.state.location.search).toMatchObject({ tab: "source", file: LOGO })
+  expect(testId("source-omitted")?.textContent).toBe(NOT_TEXT)
+})
+
+test("a revision's changes list each file it changed against the revision before it, counting only what they compared", async () => {
+  await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}?tab=revisions`, sourceServer())
+  const active = document.querySelector<HTMLElement>(`[data-testid="revision"][data-revision="${ACTIVE_REVISION}"]`)!
+  await act(async () => testId("revision-changes-toggle", active)!.click())
+  await settled()
+  await settled()
+  const changes = [...active.querySelectorAll<HTMLElement>('[data-testid="revision-change"]')]
+  expect(changes.map((change) => [change.dataset.path, change.dataset.kind])).toEqual([[ENTRY, "changed"], [BIG, "changed"], [LOGO, "added"]])
+  expect(changes[0]!.textContent).toContain(`${CHANGE_KINDS.changed}+1−1`)
+  expect(changes[1]!.textContent).toContain(NO_TEXT_DIFF)
+  expect(testId("revision-diff-summary", active)?.textContent).toBe(changesSummary(3, 1, 1, 2))
+})
+
+test.each([
+  [`revision=${NEWER_REVISION}`, noRevision(NEWER_REVISION), SHOW_ACTIVE, ENTRY],
+  [`file=${MISSING_FILE}`, noFile(MISSING_FILE, ACTIVE_REVISION), showFile(ENTRY), ENTRY],
+])("an address naming what the app lacks (%s) says so and links to the default", async (search, notice, action, shown) => {
+  const { router } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}?tab=source&${search}`, sourceServer())
+  await settled()
+  expect(testId("source-path")).toBeNull()
+  expect(testId("source-missing")?.textContent).toBe(notice)
+
+  await act(async () => [...document.querySelectorAll("button")].find((button) => button.textContent === action)!.click())
+  await settled()
+
+  expect(router.state.location.search).toEqual({ tab: "source" })
+  expect(testId("source-path")?.textContent).toBe(shown)
+})
+
+/** Waits for the lazy editor, and answers its view. */
+async function editorView(): Promise<EditorView> {
+  for (let tries = 0; tries < EDITOR_TRIES && !document.querySelector(".cm-editor"); tries++) await settled()
+  return EditorView.findFromDOM(document.querySelector<HTMLElement>(".cm-editor")!)!
+}
+
+test("a file shown again from another revision splits its lines by its own line breaks", async () => {
+  const sources = {
+    [OLDER_REVISION]: { revision: OLDER_REVISION, files: [sourceFile(ENTRY, CRLF_LINES.join("\r\n"))] },
+    [ACTIVE_REVISION]: { revision: ACTIVE_REVISION, files: [sourceFile(ENTRY, LF_LINES.join("\n"))] },
+  }
+  const { router } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}?tab=source&revision=${OLDER_REVISION}`, sourceServer(sources))
+  expect((await editorView()).state.doc.lines).toBe(CRLF_LINES.length)
+
+  await act(async () => router.navigate({ to: ".", search: { tab: "source" } }))
+  await settled()
+
+  expect((await editorView()).state.doc.lines).toBe(LF_LINES.length)
+})
+
+test("lines added from the Source tab join the session the app adds to, never another chat's, and Open chat leaves the page for it", async () => {
+  const { router, store } = await mount(
+    <>
+      <AppDetailPage name={APP} />
+      <CiteSelection sessionId={SHOWN_SESSION} />
+      <CiteSelection sessionId={OTHER_SESSION} />
+    </>,
+    `/sessions/${SHOWN_SESSION}`,
+    sourceServer()
+  )
+  listTarget(store, SHOWN_SESSION)
+  await act(async () => router.navigate({ href: `/hub/apps/${APP}?tab=source` }))
+  const view = await editorView()
+  await act(async () => {
+    view.dispatch({ selection: { anchor: 0, head: view.state.doc.line(1).to } })
+    document.getSelection()!.selectAllChildren(view.contentDOM.querySelector(".cm-line")!)
+    document.dispatchEvent(new Event("selectionchange"))
+    await new Promise<void>((done) => requestAnimationFrame(() => done()))
+  })
+  const offers = [...document.querySelectorAll<HTMLElement>("[data-cite-offer]")]
+  expect(offers.map((offer) => offer.textContent)).toEqual([ADD_TO_TARGET])
+
+  const toasts = toastsFromNow()
+  await act(async () => offers[0]!.querySelector("button")!.click())
+
+  const quoted = (session: string) => (store.getState().drafts[session]?.attachments ?? []).map((item) => item.name)
+  expect(quoted(SHOWN_SESSION)).toEqual([sourceContext(APP, ACTIVE_REVISION, ENTRY, { text: NEW_SOURCE.trimEnd(), from: 1, to: 1 }).label])
+  expect(quoted(OTHER_SESSION)).toEqual([])
+  expect(router.state.location.pathname, "the page stays in front").toBe(`/hub/apps/${APP}`)
+  const action = toasts().flatMap((entry) => ("action" in entry && entry.action && typeof entry.action === "object" && "onClick" in entry.action ? [entry.action] : []))[0]!
+  expect(action.label).toBe(OPEN_CHAT)
+  await act(async () => action.onClick({ currentTarget: document.createElement("button") } as unknown as ReactMouseEvent<HTMLButtonElement>))
+  expect(router.state.location.pathname).toBe(`/sessions/${SHOWN_SESSION}`)
 })

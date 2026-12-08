@@ -1,7 +1,7 @@
 import { isSidecar, originalPath, sidecarPath } from "@/annotate/sidecar"
 import type { DiffTarget } from "@/center/model"
 import { errorMessage } from "@/lib/error-message"
-import { within } from "@/lib/paths"
+import { isAbsolute, within } from "@/lib/paths"
 import { inProject, placeLabel, type Project, type Worktree } from "@/projects/api"
 import type { FileRead } from "./client"
 import type { GitEntry, GitStatus, Stream, Tree, TreeEntry } from "./schema"
@@ -85,6 +85,23 @@ export function noWorktreeReason(projects: Project[] | null, sessionId: string |
 export function fileLocation(value: string): { path: string; line: number } {
   const match = /^(.*):(\d+)$/.exec(value)
   return match && match[1] ? { path: match[1], line: Math.max(1, Math.min(Number(match[2]), Number.MAX_SAFE_INTEGER)) } : { path: value, line: 1 }
+}
+
+/** `path` relative to `root`: a relative path as it is, an absolute one inside `root` without it,
+ * and null for an absolute path elsewhere or `root` itself. */
+export function pathBelow(root: string, path: string): string | null {
+  if (!isAbsolute(path)) return path
+  return within(root, path) ? path.slice(root.length).replace(/^\/+/, "") || null : null
+}
+
+/** The folder among `folders` that holds absolute `path` most closely, and `path` below it. */
+export function folderHolding<T extends { root: string }>(path: string, folders: readonly T[]): { folder: T; path: string } | null {
+  if (!isAbsolute(path)) return null
+  for (const folder of [...folders].sort((a, b) => b.root.length - a.root.length)) {
+    const below = pathBelow(folder.root, path)
+    if (below !== null) return { folder, path: below }
+  }
+  return null
 }
 
 /** Every changed file with the diff it opens, in the order the Changes panel lists them. */

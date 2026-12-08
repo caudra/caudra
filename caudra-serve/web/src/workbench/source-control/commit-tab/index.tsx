@@ -89,7 +89,7 @@ function CommitView({ id, tab, shown, focused, hosted }: CommitTabProps & { host
           cards={<CommitCards client={client} tree={worktree} commit={detail.value.id} />} />
         <NearRoot.Provider value={scroller}>
           <PageHeld value={hold}>
-            <ChangesetFiles files={files} client={client} commands={commands} query={file => ({ path: file.path, from: file.from, target: "commit", revision: commands.revision })} />
+            <ChangesetFiles files={files} client={client} worktree={worktree} commands={commands} query={file => ({ path: file.path, from: file.from, target: "commit", revision: commands.revision })} />
           </PageHeld>
         </NearRoot.Provider>
         {files.length === 0 && <p className="wb-empty">No files changed.</p>}

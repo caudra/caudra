@@ -5,17 +5,17 @@ import { FileCodeIcon, MessageSquarePlusIcon, XIcon } from "lucide-react"
 import { Button } from "#web/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
-import { usePanel } from "#web/router"
-import { useAddToChat } from "#web/workbench/open"
+import { useSendTo } from "#web/sessions/use-send-to"
 import { graphClient } from "@/graph/client"
 import { EMPTY_GRAPH_STATE, GRAPH_PANES, linkOf, parseGraphLink, targetOf, viewOf, type GraphPane, type GraphState } from "@/graph/link"
 import type { GraphNode } from "@/graph/schema"
+import type { WorktreeFile } from "@/sessions/source"
 import type { workbenchClient } from "@/workbench/client"
 import { ChangesPane } from "./changes-pane"
 import { EvidencePane } from "./evidence-pane"
 import { FocusPane } from "./focus-pane"
 import {
-  ADD_TO_CHAT, CLEAR_SELECTION, counted, EVIDENCE, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, LOADING_GRAPH, NO_SESSION, OPEN_AS_TEXT, OUTLINE_LABEL,
+  ADD_SELECTION, CLEAR_SELECTION, counted, EVIDENCE, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, LOADING_GRAPH, OPEN_AS_TEXT, OUTLINE_LABEL,
   PANE_NAMES, SEARCH_HINT, SEARCH_LABEL, SEARCH_PLACEHOLDER, SELECTION_LABEL, TRY_AGAIN,
 } from "./graph-words"
 import { OutlineTree, type TableQuery } from "./outline"
@@ -41,6 +41,8 @@ type GraphViewProps = {
   /** Whether the tab has the keyboard, so its state goes in the address. */
   focused: boolean
   openSource: () => void
+  /** The file, as what it adds to a session came from. */
+  source: WorktreeFile
 }
 
 /** The state the address keeps for tab `tab`, or none. */
@@ -54,7 +56,7 @@ function linkedState(search: unknown, tab: string): GraphState {
 /** A `.cgraph` file read through the graph engine: search, the schema, a table of its records,
  * the links around a focus, paths, changes between revisions, the records waiting for review, and
  * the evidence for one record, each at one view of valid and known time. The browser never reads the file itself. */
-export default function GraphView({ tab, path, client, version, focused, openSource }: GraphViewProps) {
+export default function GraphView({ tab, path, client, version, focused, openSource, source }: GraphViewProps) {
   const router = useRouter({ warn: false })
   const graph = useMemo(() => graphClient(client), [client])
   const [state, setState] = useState<GraphState>(() => linkedState(router?.latestLocation.search, tab))
@@ -62,8 +64,7 @@ export default function GraphView({ tab, path, client, version, focused, openSou
   const [sending, setSending] = useState(false)
   const [nonce, setNonce] = useState(0)
   const phone = usePhoneLayout()
-  const { sessionId } = usePanel()
-  const addToChat = useAddToChat()
+  const sendTo = useSendTo(source)
   useEffect(() => {
     if (focused && router) void router.navigate({ to: ".", search: previous => ({ ...previous, graph: linkOf(tab, state) }), replace: true })
   }, [focused, state])
@@ -95,8 +96,8 @@ export default function GraphView({ tab, path, client, version, focused, openSou
           <span role="status" className="text-xs text-muted-foreground">{counted(state.selected.length, "selected", "selected")}</span>
           <Button size="icon-xs" variant="ghost" className="pointer-coarse:size-11" aria-label={CLEAR_SELECTION} title={CLEAR_SELECTION} onClick={() => update({ selected: [] })}><XIcon /></Button>
         </>}
-        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={state.selected.length === 0 || !sessionId} title={sessionId ? undefined : NO_SESSION} onClick={() => setSending(true)}>
-          <MessageSquarePlusIcon />{ADD_TO_CHAT}
+        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={state.selected.length === 0} onClick={() => setSending(true)}>
+          <MessageSquarePlusIcon />{ADD_SELECTION}
         </Button>
       </div>
     </div>
@@ -134,7 +135,7 @@ export default function GraphView({ tab, path, client, version, focused, openSou
         <EvidencePane graph={graph} target={target} view={view} scope={scope} outline={schema} id={current} show={id => select(id, false)} />
       </aside>
     </div>}
-    <SendDialog graph={graph} target={target} view={view} scope={scope} ids={state.selected} open={sending} close={() => setSending(false)} add={attachment => addToChat(attachment)} />
+    <SendDialog graph={graph} target={target} view={view} scope={scope} ids={state.selected} open={sending} close={() => setSending(false)} sendTo={sendTo} />
   </div>
 }
 

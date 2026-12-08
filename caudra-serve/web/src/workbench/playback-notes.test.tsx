@@ -15,7 +15,8 @@ import { goNoteLabel, noteLabel } from "#web/annotate/notes-list"
 import { NOTES_NOT_SAVED } from "#web/annotate/use-sidecar"
 import { dragOnEditor, editorOpen } from "#web/test/annotate"
 import type { HostedWorkbench } from "./editors"
-import { ATTACH_TO_CHAT, NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
+import { NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
+import { ADD_TO_TARGET, listTarget, targetFile } from "#web/test/send-target"
 import PlaybackNotes from "./playback-notes"
 import { mountInApp, unmountAll } from "./source-control/testing"
 import type { Workbench } from "./use-workbench"
@@ -138,9 +139,9 @@ async function mount(
   prepare(client)
   const path = item.source.type === "file" ? item.source.path : ""
   const mounted = await mountInApp(
-    <PlaybackNotes item={item as FileMedia & { kind: "audio" | "video" }} path={path} client={client as unknown as HostedWorkbench["client"]} workbench={WORKBENCH} stream={stream} />
+    <PlaybackNotes item={item as FileMedia & { kind: "audio" | "video" }} path={path} client={client as unknown as HostedWorkbench["client"]} workbench={WORKBENCH} stream={stream} source={targetFile(path)} />,
+    (store) => { if (session) listTarget(store, SESSION) }
   )
-  if (session) await act(() => mounted.router.navigate({ to: "/sessions/$sessionId", params: { sessionId: SESSION } } as never))
   await until(() => played() !== null && (locked ? status() !== null : button(ADD_NOTE)?.disabled === false))
   return { client, ...mounted }
 }
@@ -313,7 +314,7 @@ test("attaching notes made on the version shown adds the first four marked frame
   const notes = sidecar([...marked.slice(0, 2), PLAIN, ...marked.slice(2)].map((note, index) => ({ ...note, id: `n${index + 1}` })))
   const { store } = await mount(JSON.stringify(notes), { session: true })
   strokes = []
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
 
   const attachments = await attached(store)
   expect(attachments.map(item => [item.kind, item.name])).toEqual([
@@ -330,7 +331,7 @@ test("attaching notes made on the version shown adds the first four marked frame
 test("attaching notes made before the file changed adds them in words alone, with no frame", async () => {
   const notes = sidecar(undefined, OTHER_HASH)
   const { store } = await mount(JSON.stringify(notes), { session: true })
-  await click(ATTACH_TO_CHAT)
+  await click(ADD_TO_TARGET)
 
   const attachments = await attached(store)
   expect(attachments.map(item => [item.kind, item.name])).toEqual([["text", notesName(NAME)]])

@@ -12,6 +12,8 @@ import { EVENTS_PATH } from "@/events/stream"
 import { EDITOR_KEYS, TAB_KEYS, type Keybinding } from "#web/lib/keybindings"
 import { SELF_NODE } from "@/lib/node"
 import { offerAttach } from "@/media/editors"
+import { UNTITLED } from "@/sessions/send-to"
+import { ADD_TO_SESSION } from "#web/sessions/send-to-session"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppState, type AppStore } from "@/store"
 import { publishWorkbench, retractWorkbench, type HostedWorkbench } from "#web/workbench/editors"
@@ -119,7 +121,7 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
     SEPARATOR,
     "Reveal in Files",
     "Open changes",
-    "Add to chat",
+    `${ADD_TO_SESSION}${UNTITLED}`,
     SEPARATOR,
     COMPARE_LABELS.select,
     COMPARE_LABELS.withRevision,
@@ -138,40 +140,46 @@ test("a file tab's menu shows its path and groups close, copy, files, editor, pi
   ])
 })
 
-test("Add to chat in a file tab's menu adds a mention of the file, and in a drawing's tab adds the drawing as its toolbar does", async () => {
+/** Adds through the tab menu's Add to session to the session the test opens. */
+async function addToSession() {
+  await act(async () => item(ADD_TO_SESSION).dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowRight" })))
+  const session = document.querySelector<HTMLElement>(`[role="menuitem"][data-session-id="${SESSION}"]`)!
+  await act(async () => session.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })))
+  await act(async () => { await Promise.resolve() })
+}
+
+test("Add to session in a file tab's menu adds a mention of the file, and in a drawing's tab adds the drawing as its toolbar does", async () => {
   const store = setup()
   const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
   const drawingTab = tabId(file(OTHER))
   const drawingAttached: string[] = []
-  const withdraw = offerAttach(drawingTab, () => drawingAttached.push(drawingTab))
+  const withdraw = offerAttach(drawingTab, async () => (drawingAttached.push(drawingTab), null))
   await openMenu(store, tabId(file(CHANGED)))
-  await act(async () => item("Add to chat").click())
+  await addToSession()
   closeMenus()
   await openMenu(store, drawingTab)
-  await act(async () => item("Add to chat").click())
+  await addToSession()
   withdraw()
 
   expect(attachments()).toMatchObject([{ name: CHANGED }])
   expect(drawingAttached).toEqual([drawingTab])
 })
 
-test("Add to chat in a drawing's tab waits until the drawing offers its picture, and adds no mention of the file meanwhile", async () => {
+test("Add to session in a drawing's tab waits until the drawing offers its picture, and adds no mention of the file meanwhile", async () => {
   const store = setup()
   const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
   const drawing = file(DRAWING)
   const attached: string[] = []
   store.getState().openCenterTab(drawing, { focus: true })
   await openMenu(store, tabId(drawing))
-  const loading = item("Add to chat").getAttribute("aria-disabled")
-  await act(async () => item("Add to chat").click())
+  const loading = item(ADD_TO_SESSION) === undefined
   closeMenus()
-  const withdraw = offerAttach(tabId(drawing), () => attached.push(DRAWING))
+  const withdraw = offerAttach(tabId(drawing), async () => (attached.push(DRAWING), null))
   await openMenu(store, tabId(drawing))
-  const offered = item("Add to chat").getAttribute("aria-disabled")
-  await act(async () => item("Add to chat").click())
+  await addToSession()
   withdraw()
 
-  expect([loading, offered, attachments(), attached]).toEqual(["true", null, [], [DRAWING]])
+  expect([loading, attachments(), attached]).toEqual([true, [], [DRAWING]])
 })
 
 test.each([WRAP, MINIMAP, "Code intelligence", "Automatic completion"])("%s in a file tab's menu turns the setting over for every editor", async (label) => {

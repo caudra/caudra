@@ -16,7 +16,7 @@ export const NO_SERVERS = "No dev servers found. Start one in a terminal, or ask
 export const FINDING = "Looking for dev servers…"
 export const RECENT_PAGES = "Recent pages"
 const NO_RECENTS: RecentPage[] = []
-const TIPS = "Type an address above, or ask the agent to open a page. On a page, Grab adds an element to the chat and Screenshot adds a capture."
+const TIPS = "Type an address above, or ask the agent to open a page. On a page, Grab adds an element to a session and Screenshot adds a capture. The toolbar names the session."
 
 /** What a blank page shows: the servers on the browser's machine to open, this project's first. */
 export function BrowserHome({ node, project, scan, send, blocked }: {

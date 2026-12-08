@@ -1,7 +1,12 @@
 import { ATTACHMENTS_TOO_LARGE, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, type Attachment, type Draft } from "@/composer/draft"
 import { errorMessage } from "@/lib/error-message"
+import type { Source } from "@/sessions/source"
 import type { LocalFile } from "~/composer/pick-attachment"
 import type { ShareLimits, ShareRefusal, SharedContent } from "../../modules/intents"
+
+/** Every share is one source, since another app's share names no source of its own: the session the
+ * last share went to leads the next. */
+export const SHARE_SOURCE: Source = { kind: "other", key: "share" }
 
 /** What a share may bring in: what one message may carry. */
 export const SHARE_LIMITS: ShareLimits = { maxFiles: MAX_ATTACHMENTS, maxBytes: MAX_ATTACHMENT_BYTES }

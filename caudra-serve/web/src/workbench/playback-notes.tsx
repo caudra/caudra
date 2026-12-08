@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent } from "react"
-import { AtSignIcon, FlagTriangleLeftIcon, FlagTriangleRightIcon, PencilIcon, StickyNoteIcon } from "lucide-react"
+import { FlagTriangleLeftIcon, FlagTriangleRightIcon, PencilIcon, StickyNoteIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Mark } from "@/annotate/marks"
@@ -26,16 +26,18 @@ import { MAX_IMAGE_BYTES, WITH_MARKS, textAttachment, type ImageAttachment } fro
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
 import type { FileMedia } from "@/media/model"
+import type { Made } from "@/sessions/send-to"
+import type { WorktreeFile } from "@/sessions/source"
 import type { Stream } from "@/workbench/schema"
 import { NotesList, type NoteAction } from "#web/annotate/notes-list"
 import { canvasPicture, drawMarks, type Picture } from "#web/annotate/render"
 import { NOTES_NOT_SAVED, isConflict, useSidecar } from "#web/annotate/use-sidecar"
 import { keyContext } from "#web/lib/keybindings"
 import { changedSince } from "#web/media/client"
-import { usePanel } from "#web/router"
+import { SendToSession } from "#web/sessions/send-to-session"
+import { useSendTo } from "#web/sessions/use-send-to"
 import type { HostedWorkbench } from "./editors"
-import { ATTACH_TO_CHAT, NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
-import { useAddToChat } from "./open"
+import { NEWER_NOTES, SAVE_NOTES, notesName } from "./image-notes"
 import type { Workbench } from "./use-workbench"
 
 const PlaybackPreview = lazy(() => import("#web/media/playback-preview"))
@@ -66,7 +68,7 @@ type Editing = { picture: Picture; stretch: Stretch; limit: number }
  * same on a video, once the frame where the note starts is marked in the annotation editor. Notes
  * save with the hash of the version played, never to the file, so the tab says when the file has
  * changed since. The list below edits each note's text, deletes notes, and plays the stretch a note
- * points at. Attach to chat adds the notes in words and, while they were made on this version, the
+ * points at. Adding to a session adds the notes in words and, while they were made on this version, the
  * frames of the first marked notes with their marks drawn in. A large file streams at the version
  * `stream` names until the tab reloads, and `changed` hears when the file has left it; otherwise the
  * tab probes for a version, and probes again once the file has left it. */
@@ -76,7 +78,8 @@ export default function PlaybackNotes({
   client,
   workbench,
   stream,
-  changed
+  changed,
+  source
 }: {
   item: FileMedia & { kind: Playback }
   path: string
@@ -84,6 +87,7 @@ export default function PlaybackNotes({
   workbench: Workbench
   stream?: Pick<Stream, "version">
   changed?: () => void
+  source: WorktreeFile
 }) {
   const media = item.kind
   const { notes, save, change, settled } = useSidecar(client, workbench, path, media)
@@ -101,8 +105,7 @@ export default function PlaybackNotes({
   /** The notes being added, one after another, so each numbers after the last. */
   const adding = useRef(Promise.resolve())
   const stopPlaying = useRef<(() => void) | null>(null)
-  const { sessionId } = usePanel()
-  const addToChat = useAddToChat()
+  const sendTo = useSendTo(source)
   const name = path.split("/").at(-1) || path
   const version = stream?.version ?? probed
   const sidecar = notes.kind === "read" ? notes.sidecar : null
@@ -234,15 +237,21 @@ export default function PlaybackNotes({
     setMarking({})
   }
 
-  const attach = async () => {
+  const attach = async (): Promise<Made | null> => {
     const written = await settled()
-    if (written.kind !== "read" || !version) return
+    if (written.kind !== "read" || !version) return null
     const kept = written.sidecar
     const matches = kept.source.sha256 === (await hashOf(version))
     // Frames of another version would show the marks where they no longer belong.
     const frames = matches && player?.currentSrc ? await markedFrames(player.currentSrc, kept.notes, name) : []
-    addToChat(...frames, { ...textAttachment(describeSidecar(kept, matches ? "matches" : "changed")), name: notesName(name) })
+    return { attachments: [...frames, { ...textAttachment(describeSidecar(kept, matches ? "matches" : "changed")), name: notesName(name) }] }
   }
+  const prepare = () =>
+    attach().catch((error: unknown) => {
+      if (!changedSince(error)) throw error
+      left()
+      return null
+    })
 
   const run = (action: () => Promise<unknown>) => () => {
     action().catch(report)
@@ -313,10 +322,7 @@ export default function PlaybackNotes({
                       {MARK_FRAME}
                     </button>
                   )}
-                  <button className="media-action" disabled={!sessionId || !sidecar?.notes.length} onClick={run(attach)}>
-                    <AtSignIcon className="size-4" />
-                    {ATTACH_TO_CHAT}
-                  </button>
+                  <SendToSession media sendTo={sendTo} build={prepare} disabled={!sidecar?.notes.length} />
                   <p aria-live="polite" className="order-last basis-full text-center text-xs text-muted-foreground">
                     {markingPhrase(marking)}
                   </p>

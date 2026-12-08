@@ -175,7 +175,7 @@ function CompareView({ id, tab, hosted }: CompareTabProps & { hosted: HostedWork
         : <>
           <NearRoot.Provider value={scroller}>
             <PageHeld value={hold}>
-              <ChangesetFiles key={`${comparison.old_id}:${comparison.head?.id}`} files={files} client={client} query={query} commands={commands} refresh={working ? reread : undefined} />
+              <ChangesetFiles key={`${comparison.old_id}:${comparison.head?.id}`} files={files} client={client} worktree={worktree} query={query} commands={commands} refresh={working ? reread : undefined} />
             </PageHeld>
           </NearRoot.Provider>
           {comparison.no_merge_base

@@ -38,6 +38,12 @@ export function featuresOf(state: Features, node: NodeId, instance?: string): st
   return node === SELF_NODE ? state.serverFeatures : (state.nodeChats[instanceKey(node, instance)] ?? NO_NODE_CHAT).features
 }
 
+/** What the session `target` names supports, the page having loaded it or not: the controls its
+ * last load listed, or what the host of the node and instance it works on supports. */
+export function targetFeatures(state: Features & { sessionControls: Record<string, SessionControls> }, target: { id: string; node: NodeId; instance?: string }): string[] {
+  return state.sessionControls[target.id]?.features ?? featuresOf(state, target.node, target.instance)
+}
+
 /** What `sessionId` supports: the controls its last load listed, or what
  * the ACP host of its owning instance supports when the host lists none per session. */
 export function sessionFeatures(
