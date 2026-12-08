@@ -156,7 +156,7 @@ With [agent messaging](/docs/messaging/) on, **Inbox** at the top of the home sc
 
 ### Share to Caudra
 
-On Android, choose **Caudra** in another app's share menu. In **Send to**, choose **New session** or a recent chat. The shared text and supported files go into the draft for you to review before sending.
+On Android, choose **Caudra** in another app's share menu. In **Send to**, choose **New session** or a chat. The chats show in the groups of the web UI's [session picker](/docs/serve/#add-to-a-session), and the chat you shared to last on that server comes first under **Suggested**. Type in **Search sessions** to find older and archived chats too. The shared text and supported files go into the draft for you to review before sending.
 
 A link such as `caudra://new?prompt=Review%20the%20tests` opens **New session** with a draft for the chat you start. To open an existing chat on a particular paired server, use `caudra://n/<node>/s/<session>?server=<server-id>`. Add `&prompt=<encoded-text>` to fill its composer. Links never send the draft. Touch and hold the Caudra launcher icon for **New session** and up to three recent chats on the selected server.
 
