@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The linker `.cargo/dev-dylib.toml` names (scripts/dev-dylib.py).
+"""The linker the rustc wrapper beside it names for workspace members (scripts/dev-dylib.py).
 
 It hands every link to `cc` and changes two kinds:
 

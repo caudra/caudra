@@ -10,12 +10,18 @@ SCRIPTS = Path(__file__).parent
 LINKER = SCRIPTS / "dev-dylib" / "cc"
 RUSTC = SCRIPTS / "dev-dylib" / "rustc"
 CONFIG = runpy.run_path(str(SCRIPTS / "dev-dylib.py"))
-RECORDER = """#!/usr/bin/env python3
-import json, sys
-print(json.dumps(sys.argv[1:]))
+HOST = "x86_64-test-linux-gnu"
+FOREIGN_TARGET = "wasm32-unknown-unknown"
+RECORDER = f"""#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] == ["-vV"]:
+    print("host: {HOST}")
+else:
+    print(json.dumps({{"arguments": sys.argv[1:], "environment": dict(os.environ)}}))
 """
 EXPORT_ALL = "{ global: *; };\n"
 PREFER_DYNAMIC = "-Cprefer-dynamic"
+HOST_FLAGS = ["--cfg", "caudra_dev_dylib", f"-Clinker={LINKER.resolve()}"]
 HYPHENATED_VARIABLE = "CARGO_BIN_EXE_caudra-terminal-holder-test"
 
 
@@ -35,16 +41,19 @@ class WrapperTests(unittest.TestCase):
             "PATH": f"{bin}{os.pathsep}{os.environ['PATH']}",
         }
 
-    def run_wrapper(self, wrapper: Path, *arguments: str) -> list[str]:
+    def record(self, wrapper: Path, *arguments: str, **variables: str) -> dict:
         result = subprocess.run(
             [wrapper, *arguments],
             cwd=self.root,
-            env=self.environment,
+            env={**self.environment, **variables},
             check=True,
             capture_output=True,
             text=True,
         )
         return json.loads(result.stdout)
+
+    def run_wrapper(self, wrapper: Path, *arguments: str) -> list[str]:
+        return self.record(wrapper, *arguments)["arguments"]
 
     def test_library_link_takes_whole_archives_and_exports_everything(self):
         output = self.root / "deps" / "libdev_dylib.so"
@@ -103,22 +112,31 @@ class WrapperTests(unittest.TestCase):
             RUSTC, "rustc", "--crate-name", "dev_dylib_x", "src/lib.rs"
         )
         self.assertEqual(
-            library, ["--crate-name", "dev_dylib", "src/lib.rs", PREFER_DYNAMIC]
+            library,
+            ["--crate-name", "dev_dylib", "src/lib.rs", *HOST_FLAGS, PREFER_DYNAMIC],
         )
         self.assertNotIn(PREFER_DYNAMIC, other)
 
+    def test_rustc_wrapper_sets_the_cfg_and_linker_for_the_host(self):
+        for arguments in (["src/lib.rs"], ["--target", HOST, "src/lib.rs"]):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(
+                    self.run_wrapper(RUSTC, "rustc", *arguments),
+                    [*arguments, *HOST_FLAGS],
+                )
+
+    def test_rustc_wrapper_leaves_other_targets_alone(self):
+        arguments = ["--crate-name", "dev_dylib", "--target", FOREIGN_TARGET]
+        self.assertEqual(self.run_wrapper(RUSTC, "rustc", *arguments), arguments)
+
     def test_rustc_wrapper_keeps_variables_whose_names_are_not_identifiers(self):
-        result = subprocess.run(
-            [RUSTC, "env"],
-            env={**self.environment, HYPHENATED_VARIABLE: "holder"},
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        self.assertIn(f"{HYPHENATED_VARIABLE}=holder", result.stdout.splitlines())
+        environment = self.record(RUSTC, "rustc", **{HYPHENATED_VARIABLE: "holder"})
+        self.assertEqual(environment["environment"][HYPHENATED_VARIABLE], "holder")
 
     def test_rustc_wrapper_answers_a_probe_as_rustc(self):
-        self.assertEqual(self.run_wrapper(RUSTC, "-vV"), ["-vV"])
+        self.assertEqual(
+            self.run_wrapper(RUSTC, "--print=cfg"), ["--print=cfg", *HOST_FLAGS]
+        )
 
 
 class ConfigTests(unittest.TestCase):
