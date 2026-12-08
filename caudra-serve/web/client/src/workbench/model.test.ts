@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import type { Project, Worktree } from "@/projects/api"
 import { WorkbenchError } from "./client"
-import { boardWorktree, dirty, fileLocation, folderOf, notListed, noWorktreeReason, OUTSIDE_PROJECTS, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
+import { boardWorktree, dirty, fileLocation, folderHolding, folderOf, notListed, noWorktreeReason, OUTSIDE_PROJECTS, pathBelow, PICK_WORKTREE, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
 import type { GitStatus, Tree, TreeEntry } from "./schema"
 
 const HASH = "a".repeat(64)
@@ -128,6 +128,25 @@ describe("streamed files", () => {
 
 test.each([["src/a.ts:42", "src/a.ts", 42], ["file:with:colon:2", "file:with:colon", 2], ["a.txt", "a.txt", 1], ["a:0", "a", 1]])("deep link %s", (value, path, line) => {
   expect(fileLocation(String(value))).toEqual({ path, line })
+})
+
+test.each([
+  ["a relative path", "src/a.ts", "src/a.ts"],
+  ["an absolute path inside", "/repo/src/a.ts", "src/a.ts"],
+  ["an absolute path elsewhere", "/tmp/caudra/a.ts", null],
+  ["a sibling sharing the root's prefix", "/repository/a.ts", null],
+  ["the root itself", "/repo", null],
+])("pathBelow takes %s", (_, path, below) => {
+  expect(pathBelow("/repo", path)).toBe(below)
+})
+
+test("folderHolding picks the folder that holds an absolute path most closely", () => {
+  const scratch = { id: "scratch", root: "/tmp/caudra/repo-a-b" }
+  const nested = { id: "nested", root: "/tmp/caudra/repo-a-b/apps" }
+  expect(folderHolding("/tmp/caudra/repo-a-b/apps/todo/ui/index.tsx", [scratch, nested])).toEqual({ folder: nested, path: "todo/ui/index.tsx" })
+  expect(folderHolding("/tmp/caudra/repo-a-b/notes.md", [scratch, nested])).toEqual({ folder: scratch, path: "notes.md" })
+  expect(folderHolding("/etc/hosts", [scratch])).toBeNull()
+  expect(folderHolding("notes.md", [scratch])).toBeNull()
 })
 
 test("resolves the server-listed session worktree before directory heuristics", () => {
