@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 import { APP_NAME } from "@/apps/name"
-import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { canonicalNodePath, nodeIdSchema, type NodeId } from "@/lib/node"
 import type { SessionGroup } from "@/projects/api"
 
 /** Where a browser kept its one layout before each scope had its own. */
@@ -846,7 +846,10 @@ export function parseLayouts(text: string | null): SavedLayouts {
     .filter(([key, { scope }]) => key === scopeKey(scope))
     .sort(([, a], [, b]) => b.used - a.used)
     .slice(0, MAX_SAVED_SCOPES)
-  for (const [key, { scope, layout, used }] of kept) layouts[key] = { scope, layout: repairLayout(layout), used }
+  for (const [, { scope: stored, layout, used }] of kept) {
+    const scope = stored && { ...stored, sessions: canonicalNodePath(stored.sessions) }
+    layouts[scopeKey(scope)] = { scope, layout: repairLayout(layout), used }
+  }
   return layouts
 }
 
@@ -865,21 +868,32 @@ function repairLayout(stored: unknown): CenterLayout {
   }
   const tabs: Record<TabId, CenterTab> = {}
   const groups: Record<GroupId, TabGroup> = {}
+  /** The id the tab saved under `key` has now, which a key saved before node ids took their `node_` form lacks. */
+  const idOf = (key: TabId | undefined) => {
+    const tab = key === undefined ? undefined : parsed.tabs[key]
+    return tab && tabId(tab)
+  }
   for (const group of groupOrder(parsed.root)) {
     const stored = parsed.groups[group]
     if (stored === undefined || groups[group] !== undefined) continue
-    const kept = stored.tabs.filter((id) => {
-      const tab = parsed.tabs[id]
-      if (tab === undefined || tab.kind === "browser-new" || tabs[id] !== undefined || tabId(tab) !== id) return false
+    const kept: TabId[] = []
+    let pinned = 0
+    stored.tabs.forEach((key, index) => {
+      const tab = parsed.tabs[key]
+      if (tab === undefined || tab.kind === "browser-new") return
+      const id = tabId(tab)
+      if (tabs[id] !== undefined) return
       tabs[id] = tab
-      return true
+      kept.push(id)
+      if (index < (stored.pinned ?? 0)) pinned++
     })
     if (kept.length === 0) continue
-    const recent = stored.recent.filter((id) => kept.includes(id))
-    const active = kept.includes(stored.active) ? stored.active : (recent[0] ?? kept[0]!)
-    const pinned = kept.filter((id) => stored.tabs.indexOf(id) < (stored.pinned ?? 0)).length
+    const recent = stored.recent.map(idOf).filter((id): id is TabId => id !== undefined && kept.includes(id))
+    const storedActive = idOf(stored.active)
+    const active = storedActive !== undefined && kept.includes(storedActive) ? storedActive : (recent[0] ?? kept[0]!)
     const repaired = withPinned({ tabs: kept, active, recent: remember(recent, active) }, pinned)
-    groups[group] = stored.preview !== undefined && kept.indexOf(stored.preview) >= pinned ? { ...repaired, preview: stored.preview } : repaired
+    const preview = idOf(stored.preview)
+    groups[group] = preview !== undefined && kept.indexOf(preview) >= pinned ? { ...repaired, preview } : repaired
   }
   const placed = new Set<GroupId>()
   const placeOnce = (group: GroupId) => {

@@ -30,8 +30,9 @@ import { ESCAPE } from "~/terminal/use-terminal-keys"
 import { COPIED } from "~/ui/clipboard"
 import { fullScreenChoices } from "~/ui/full-screen"
 import { terminalKeys, type VolumeKey } from "../../modules/terminal-keys"
+import { testNodeId } from "@/test/ids"
 
-const mockParams = { node: "n".repeat(43), id: "3" }
+const mockParams = { node: testNodeId("node"), id: "3" }
 const NODE = mockParams.node as NodeId
 const ID = Number(mockParams.id)
 const LABEL = "htop"

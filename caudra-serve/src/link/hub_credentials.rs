@@ -10,6 +10,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::fs;
+use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,6 +38,7 @@ use caudra_providers::credentials::hub::{
 use caudra_providers::credentials::login_flow::{LoginRequest, Subscription};
 use caudra_storage::auth::now_millis;
 use caudra_storage::credentials::CredentialName;
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
@@ -63,9 +65,11 @@ pub(crate) const HUB_CREDENTIALS_PATH: &str = "/api/nodes/{id}/hub-credentials";
 pub(crate) const FLEET_CREDENTIALS_PATH: &str = "/api/hub-credentials";
 pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-credentials/refresh";
 /// The version of the file: 2 adds each node's lent shell variables, which
-/// a file of version 1 holds none of.
-pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 2;
+/// a file of version 1 holds none of. 3 keys nodes by `node_` ids, which an
+/// older build would not match.
+pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 3;
 const PRE_VARIABLES_HUB_CREDENTIALS_VERSION: u32 = 1;
+const PRE_NODE_ID_HUB_CREDENTIALS_VERSION: u32 = 2;
 const HUB_CREDENTIALS_FILE: &str = "hub-credentials.json";
 const HUB_CREDENTIALS_FILE_NAME: &str = "serve/hub-credentials.json";
 /// What builds before the credentials rename called [`HUB_CREDENTIALS_FILE`].
@@ -1028,8 +1032,12 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     let mut stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
     match stored.version {
         HUB_CREDENTIALS_VERSION => Ok(stored),
-        PRE_VARIABLES_HUB_CREDENTIALS_VERSION => {
+        PRE_VARIABLES_HUB_CREDENTIALS_VERSION | PRE_NODE_ID_HUB_CREDENTIALS_VERSION => {
             stored.version = HUB_CREDENTIALS_VERSION;
+            stored.nodes = mem::take(&mut stored.nodes)
+                .into_iter()
+                .map(|(node, given)| (canonical_id::<Node>(&node), given))
+                .collect();
             Ok(stored)
         }
         version => Err(StoreError::Version(version)),
@@ -1803,6 +1811,7 @@ impl From<caudra_providers::AgentError> for Failure {
 
 /// `GET /api/nodes/{id}/hub-credentials`.
 async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> Response {
+    let id = canonical_id::<Node>(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
@@ -1820,6 +1829,7 @@ async fn replace(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let id = canonical_id::<Node>(&id);
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
@@ -1996,4 +2006,41 @@ fn base_url(exports: &Exports, provider: &str) -> Option<String> {
     exports
         .definition(provider)
         .map(|defined| defined.base_url.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use test_case::test_case;
+
+    use super::{
+        Given, HUB_CREDENTIALS_VERSION, MEASURED_TENURE, PRE_NODE_ID_HUB_CREDENTIALS_VERSION,
+        PRE_VARIABLES_HUB_CREDENTIALS_VERSION, Stored, decode,
+    };
+
+    const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+
+    #[test_case(PRE_VARIABLES_HUB_CREDENTIALS_VERSION ; "pre_variables")]
+    #[test_case(PRE_NODE_ID_HUB_CREDENTIALS_VERSION ; "pre_node_id")]
+    fn an_older_file_keys_its_nodes_by_node_ids(version: u32) {
+        let given = Given {
+            tenure: MEASURED_TENURE,
+            assigned: Vec::new(),
+            endpoints: Vec::new(),
+            mcp: Vec::new(),
+            variables: Vec::new(),
+        };
+        let old = Stored {
+            version,
+            revision: 0,
+            nodes: BTreeMap::from([(LEGACY_NODE.to_owned(), given)]),
+        };
+
+        let stored = decode(Some(&serde_json::to_vec(&old).unwrap())).unwrap();
+
+        assert_eq!(stored.version, HUB_CREDENTIALS_VERSION);
+        assert_eq!(stored.nodes.keys().collect::<Vec<_>>(), [NODE]);
+    }
 }

@@ -23,7 +23,7 @@ use caudra_link::{
     PIPE_CAPACITY, PublicIdentity, Responder,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
@@ -44,7 +44,6 @@ use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
-use super::registry::node_id;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
     BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING,
@@ -144,8 +143,8 @@ pub(crate) struct Served {
     pub holder: Holder,
     /// What tells how often the node's lists changed.
     pub projects: Arc<Projects>,
-    /// The node's own key, which a native channel's session address names.
-    pub node_key: String,
+    /// The node's own id, which a native channel's session address names.
+    pub node_key: NodeId,
     /// What it answers a Move from the server of its state with.
     pub moves: Moves,
 }
@@ -155,7 +154,7 @@ impl Served {
         NativeHost {
             node: Arc::clone(&self.node),
             sessions: Arc::clone(&self.sessions),
-            node_key: self.node_key.clone(),
+            node_key: self.node_key,
         }
     }
 }
@@ -166,7 +165,7 @@ impl Served {
 pub(crate) struct NativeHost {
     pub node: Arc<dyn Node>,
     pub sessions: Arc<dyn SessionSource>,
-    pub node_key: String,
+    pub node_key: NodeId,
 }
 
 /// Serves the hub at the other end of `link`, whose key is `hub`, until the
@@ -181,7 +180,7 @@ pub(crate) async fn serve_link(
     pins: Option<Arc<LinkStore>>,
 ) -> CloseCode {
     let served = Arc::new(served);
-    let hub = node_id(hub);
+    let hub = hub.node_id().to_string();
     let mut channels = JoinSet::new();
     let accepting = async {
         loop {
@@ -486,14 +485,14 @@ pub(super) async fn open_native(
     link.open(header).await
 }
 
-/// The node's key and the session's id `address` names.
-pub(super) fn native_target(address: &str) -> Option<(&str, SessionId)> {
+/// The node's id and the session's id `address` names.
+pub(super) fn native_target(address: &str) -> Option<(NodeId, SessionId)> {
     let (node, session) = address.split_once(NATIVE_ADDRESS_SEPARATOR)?;
-    Some((node, session.parse().ok()?))
+    Some((node.parse().ok()?, session.parse().ok()?))
 }
 
-/// The session `address` names on the node whose key is `node_key`.
-fn native_session(address: &str, node_key: &str) -> Option<SessionId> {
+/// The session `address` names on the node whose id is `node_key`.
+fn native_session(address: &str, node_key: NodeId) -> Option<SessionId> {
     native_target(address)
         .filter(|(node, _)| *node == node_key)
         .map(|(_, session)| session)
@@ -506,7 +505,7 @@ fn native_session(address: &str, node_key: &str) -> Option<SessionId> {
 /// Blocks on the file system.
 fn admit_native(
     header: &OpenHeader,
-    node_key: &str,
+    node_key: NodeId,
     policy: Option<&PolicySnapshot>,
     sessions: &[NodeSession],
 ) -> Result<SessionId, CloseCode> {
@@ -541,7 +540,7 @@ async fn admitted_now(
     task::spawn_blocking(move || {
         admit_native(
             &header,
-            &host.node_key,
+            host.node_key,
             policy.as_deref(),
             &host.sessions.sessions(),
         )
@@ -1070,8 +1069,9 @@ mod tests {
     use crate::route::tests::loopback;
     use crate::test_server::private_dir;
 
-    const NODE_KEY: &str = "node-key";
-    const OTHER_NODE_KEY: &str = "other-node-key";
+    const NODE_KEY: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const LEGACY_NODE_KEY: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const OTHER_NODE_KEY: &str = "node_01h455vb4pex5vsknk084sn02q";
     const REQUEST: &str = "request";
     const CONTROLLER: &str = "controller";
     const DEVICE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -1261,7 +1261,7 @@ mod tests {
             hub.accept(hub_frames),
         )
         .unwrap();
-        let hub_id = node_session.peer_identity().fingerprint().to_string();
+        let hub_id = node_session.peer_identity().node_id().to_string();
         changes.borrow_and_update();
         let (link, driver) = Link::start(
             node_session,
@@ -1396,7 +1396,7 @@ mod tests {
         fn admit(&self, header: &OpenHeader) -> Result<SessionId, CloseCode> {
             admit_native(
                 header,
-                NODE_KEY,
+                NODE_KEY.parse().unwrap(),
                 Some(&self.policy.in_effect()),
                 &self.sessions(),
             )
@@ -1448,12 +1448,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_shown_session_of_this_node_is_admitted() {
+    #[test_case(NODE_KEY ; "node_id")]
+    #[test_case(LEGACY_NODE_KEY ; "legacy_node_id")]
+    fn a_shown_session_of_this_node_is_admitted(node: &str) {
         let held = Held::new();
 
         let admitted = held.admit(&header(
-            address(NODE_KEY, held.shown),
+            address(node, held.shown),
             Some(NATIVE_PROTOCOL_VERSION),
         ));
 
@@ -1506,7 +1507,7 @@ mod tests {
 
         let refused = admit_native(
             &header(address(NODE_KEY, held.shown), Some(NATIVE_PROTOCOL_VERSION)),
-            NODE_KEY,
+            NODE_KEY.parse().unwrap(),
             Some(&held.policy.in_effect()),
             &sessions,
         );

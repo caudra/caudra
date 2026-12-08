@@ -2,15 +2,16 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import PlacePicker from "#web/sessions/place-picker"
 import type { SessionPlace } from "@/sessions/place"
 import { createAppStore, NO_NEW_SESSIONS, StoreContext } from "@/store"
 
-const NODE = nodeIdSchema.parse("r".repeat(43))
-const CLOSED = nodeIdSchema.parse("c".repeat(43))
+const NODE = testNodeId("node")
+const CLOSED = testNodeId("closed")
 const LABEL = "build box"
 const CLOSED_LABEL = "kiosk"
 const HOST = "gpu-01"

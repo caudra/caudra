@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_link::identity::Locator;
 use caudra_link::{CloseCode, LinkError, Management, PublicIdentity, PublicKey};
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError, PrivateFileSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -21,15 +22,19 @@ use crate::access::Scope;
 /// node paired under v1 gets on upgrade, as it messaged and woke then. v3
 /// adds `memory`, which every node paired before gets, as a node paired now
 /// does. v4 keeps the nodes removed, which an older build would not know.
-pub(crate) const NODES_VERSION: u32 = 4;
+/// v5 names nodes by `node_` ids, which an older build would not match.
+pub(crate) const NODES_VERSION: u32 = 5;
 const UNSCOPED_NODES_VERSION: u32 = 1;
 const PRE_MEMORY_NODES_VERSION: u32 = 2;
 const PRE_REMOVAL_NODES_VERSION: u32 = 3;
+const PRE_NODE_ID_NODES_VERSION: u32 = 4;
 const NODES_FILE: &str = "nodes.json";
 const NODES_FILE_NAME: &str = "serve/nodes.json";
 const REGISTRY_LIMIT: usize = 1024 * 1024;
 const VERSION_FIELD: &str = "version";
 const NODES_FIELD: &str = "nodes";
+const REMOVED_FIELD: &str = "removed";
+const ID_FIELD: &str = "id";
 const SCOPES_FIELD: &str = "scopes";
 /// The scope that once let a node's TUI open sessions through the hub, which
 /// a v1 record may still hold.
@@ -195,7 +200,7 @@ impl NodeRegistry {
     ) -> Result<NodeRecord, LinkError> {
         identity.verify()?;
         self.save_revocations(now_ms)?;
-        let id = node_id(identity);
+        let id = identity.node_id().to_string();
         self.update(|registry| {
             if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
                 if removed.revoked_at.is_some() {
@@ -244,7 +249,7 @@ impl NodeRegistry {
         now_ms: u64,
     ) -> Result<NodeRecord, LinkError> {
         self.save_revocations(now_ms)?;
-        let id = node_id(identity);
+        let id = identity.node_id().to_string();
         let registry = self.read()?;
         if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
             return Err(LinkError::Closed(match removed.revoked_at {
@@ -472,11 +477,6 @@ impl NodeRegistry {
     }
 }
 
-/// The id a node's key gives it, in the hub's URLs and its registry.
-pub(crate) fn node_id(identity: &PublicIdentity) -> String {
-    identity.fingerprint().to_string()
-}
-
 fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
     let Some(data) = data else {
         return Ok(Registry {
@@ -495,13 +495,14 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
     }
     if (UNSCOPED_NODES_VERSION..=PRE_MEMORY_NODES_VERSION).contains(&version) {
         grant_memory(&mut stored).ok_or_else(|| corrupt(()))?;
-    } else if version == PRE_REMOVAL_NODES_VERSION {
-        stored[VERSION_FIELD] = Value::from(NODES_VERSION);
-    } else if version != NODES_VERSION {
+    } else if !(PRE_REMOVAL_NODES_VERSION..=NODES_VERSION).contains(&version) {
         return Err(LinkError::StoreVersion {
             file: NODES_FILE_NAME,
             version,
         });
+    }
+    if version <= PRE_NODE_ID_NODES_VERSION {
+        name_by_node_ids(&mut stored).ok_or_else(|| corrupt(()))?;
     }
     let registry: Registry = serde_json::from_value(stored).map_err(corrupt)?;
     for node in &registry.nodes {
@@ -529,6 +530,22 @@ fn grant(stored: &mut Value, scopes: &[Scope]) -> Option<()> {
     for node in stored.get_mut(NODES_FIELD)?.as_array_mut()? {
         let held = node.get_mut(SCOPES_FIELD)?.as_array_mut()?;
         held.extend(scopes.iter().map(|scope| Value::from(scope.name())));
+    }
+    stored[VERSION_FIELD] = Value::from(NODES_VERSION);
+    Some(())
+}
+
+/// Brings a v4 registry to v5: each node, removed ones too, goes by the
+/// `node_` id its legacy id names.
+fn name_by_node_ids(stored: &mut Value) -> Option<()> {
+    for field in [NODES_FIELD, REMOVED_FIELD] {
+        let Some(nodes) = stored.get_mut(field) else {
+            continue;
+        };
+        for node in nodes.as_array_mut()? {
+            let id = node.get_mut(ID_FIELD)?;
+            *id = Value::from(canonical_id::<Node>(id.as_str()?));
+        }
     }
     stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     Some(())
@@ -612,7 +629,7 @@ mod tests {
         let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
 
-        assert_eq!(record.id, node_id(&node));
+        assert_eq!(record.id, node.node_id().to_string());
         assert_eq!(record.credential_sha256, node.credential_sha256());
         assert_eq!(reopened.authorize(&node, LATER).unwrap(), record);
     }
@@ -834,7 +851,7 @@ mod tests {
             registry.revoke(&record.id, LATER).unwrap();
             record.id
         } else {
-            node_id(&identity())
+            identity().node_id().to_string()
         };
 
         let removal = registry.remove(&id, LATER).unwrap();
@@ -852,7 +869,7 @@ mod tests {
     #[test]
     fn unknown_node_is_neither_revoked_nor_relabelled() {
         let (_directory, registry) = registry();
-        let unknown = node_id(&identity());
+        let unknown = identity().node_id().to_string();
 
         assert!(!registry.revoke(&unknown, LATER).unwrap());
         assert_eq!(registry.change(&unknown, Some(LABEL), None).unwrap(), None);
@@ -939,6 +956,45 @@ mod tests {
             granted.iter().copied().collect()
         );
         assert_eq!(saved[VERSION_FIELD], Value::from(NODES_VERSION));
+    }
+
+    #[test]
+    fn a_v4_registry_names_its_nodes_removed_or_not_by_node_ids() {
+        let (_directory, registry) = registry();
+        let (paired, removed) = (identity(), identity());
+        registry
+            .trust(&paired, PAIRED_AT, &Grant::default())
+            .unwrap();
+        let gone = registry
+            .trust(&removed, PAIRED_AT, &Grant::default())
+            .unwrap();
+        registry.remove(&gone.id, LATER).unwrap();
+        let snapshot = registry.load().unwrap();
+        let mut stored: Value = serde_json::from_slice(snapshot.data.as_deref().unwrap()).unwrap();
+        stored[VERSION_FIELD] = Value::from(PRE_NODE_ID_NODES_VERSION);
+        stored[NODES_FIELD][0][ID_FIELD] = Value::from(paired.fingerprint().to_string());
+        stored[REMOVED_FIELD][0][ID_FIELD] = Value::from(removed.fingerprint().to_string());
+        registry
+            .file
+            .compare_exchange(
+                &snapshot.revision,
+                Some(&serde_json::to_vec(&stored).unwrap()),
+            )
+            .unwrap();
+
+        registry.seen(&paired.node_id().to_string(), LATER).unwrap();
+        let saved: Value =
+            serde_json::from_slice(registry.load().unwrap().data.as_deref().unwrap()).unwrap();
+
+        assert_eq!(saved[VERSION_FIELD], Value::from(NODES_VERSION));
+        assert_eq!(
+            saved[NODES_FIELD][0][ID_FIELD],
+            Value::from(paired.node_id().to_string())
+        );
+        assert_eq!(
+            saved[REMOVED_FIELD][0][ID_FIELD],
+            Value::from(removed.node_id().to_string())
+        );
     }
 
     #[test]

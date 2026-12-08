@@ -20,7 +20,7 @@ import { credentialsSources } from "@/credentials/fleet"
 import { credentialName, lowestLeft } from "@/credentials/usage"
 import { useFleetCredentials } from "@/headless/use-credentials"
 import { useUsage } from "@/headless/use-usage"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
 import { hubName, listedNodes, useApp } from "@/store"
 import { DIMENSIONS } from "@/usage/api"
 import { sliceTokens, USAGE_OFFLINE, type FleetUsage, type UsageRow } from "@/usage/fleet"
@@ -89,8 +89,6 @@ import {
 const ALL = "*"
 /** A selected path that isn't in the current breakdown. */
 const UNLISTED_PATH = "\n"
-/** How much of a node's id names it where no listing does. */
-const SHORT_NODE = 8
 const TOGGLE_ITEM = "px-2.5 pointer-coarse:min-h-11"
 
 type Change = (changes: Partial<UsageSearch>, replace?: boolean) => void
@@ -115,7 +113,7 @@ export function UsageView({ only }: { only?: NodeId }) {
   const hub = useApp(hubName)
   const listed = useApp(listedNodes)
   const sources = credentialsSources(hub, listed, USAGE_OFFLINE)
-  const nodeLabel = (node: NodeId) => sources.find((source) => source.node === node)?.label ?? node.slice(0, SHORT_NODE)
+  const nodeLabel = (node: NodeId) => sources.find((source) => source.node === node)?.label ?? shortNodeId(node)
   const range = search.range ?? DEFAULT_RANGE
   const shownSplit = data?.series.split ?? search.split
   const measure = shownMeasure({ measure: search.measure, split: shownSplit })

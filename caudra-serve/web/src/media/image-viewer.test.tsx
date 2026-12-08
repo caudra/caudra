@@ -3,7 +3,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { drag, hold, lift, settled, touch, type At, type Finger } from "#web/test/touch"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { imageCache } from "./image-cache"
 import { images as shared, readImage } from "./image-store"
 import { LOADING_IMAGE } from "./client"
@@ -26,7 +27,7 @@ const AROUND_SECOND: Neighbours = { previous: FIRST, next: THIRD }
 const AROUND_THIRD: Neighbours = { previous: SECOND, next: FIRST }
 const AROUND_THIRD_OF_FOUR: Neighbours = { previous: SECOND, next: FOURTH }
 const COARSE_POINTER = "(pointer: coarse)"
-const NODE = nodeIdSchema.parse("a".repeat(43))
+const NODE = testNodeId("node")
 const INSTANCE = "first-instance"
 const mounted: Root[] = []
 let drawn: Mock<(...args: unknown[]) => void>

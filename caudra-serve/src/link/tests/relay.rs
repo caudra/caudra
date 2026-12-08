@@ -33,7 +33,7 @@ use url::Url;
 use super::native::{Echo, Shown};
 use super::{FIRST_EPOCH, POLL, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::link::channels::open_native;
-use crate::link::registry::{Grant, node_id};
+use crate::link::registry::Grant;
 use crate::link::{LINK_PATH, LinkHub, hello, now_ms};
 use crate::route::tests::loopback;
 use crate::test_server::private_dir;
@@ -222,7 +222,7 @@ impl Process {
         tokio::spawn(hold(link.clone(), holding));
         Self {
             link,
-            key: node_id(identity.public()),
+            key: identity.public().node_id().to_string(),
             instance,
             held,
             driven,
@@ -381,7 +381,9 @@ async fn a_remote_links_native_channel_is_refused_before_any_host_hears_of_it() 
     holder.announce(&hub, held).await;
     let opener = Process::link(&hub).await;
 
-    let to_hub = opener.open(&node_id(hub.acceptor.identity()), shown).await;
+    let to_hub = opener
+        .open(&hub.acceptor.identity().node_id().to_string(), shown)
+        .await;
     let to_holder = opener.open(&holder.key, held).await;
 
     assert_eq!(
@@ -439,7 +441,7 @@ async fn the_hubs_own_session_is_joined_on_its_own_host() {
     let opener = Process::sharing(&hub, &state).await;
 
     let mut opened = opener
-        .open(&node_id(hub.acceptor.identity()), shown)
+        .open(&hub.acceptor.identity().node_id().to_string(), shown)
         .await
         .unwrap();
     opened.write_all(ECHOED).await.unwrap();
@@ -468,7 +470,7 @@ async fn a_session_on_the_servers_key_is_opened_where_its_lease_is(moved: bool) 
         SessionId::generate()
     };
     let (hub, host, state) = hub_hosting(shown);
-    let hub_key = node_id(hub.acceptor.identity());
+    let hub_key = hub.acceptor.identity().node_id().to_string();
     let mut holder = Process::sharing(&hub, &state).await;
     holder.announce(&hub, session).await;
     let opener = Process::sharing(&hub, &state).await;

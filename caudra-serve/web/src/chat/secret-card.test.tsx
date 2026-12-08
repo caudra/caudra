@@ -7,13 +7,14 @@ import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_ON_HUB, notKept, otherHolder
 import type { QuestionAsk } from "@/chat/question"
 import { emptySession } from "@/chat/reducer"
 import { HUB_ENV_KEEP_PATH, HUB_ENV_PATH, type HubEntry, type HubEnvReply } from "@/env/api"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { QuestionCard } from "#web/chat/question-card"
 import { LONE_SEAT, SEAT_SESSION } from "#web/test/seat"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
-const NAS = nodeIdSchema.parse("n".repeat(43))
+const GPU = testNodeId("gpu")
+const NAS = testNodeId("nas")
 const NAME = "DEPLOY_TOKEN"
 const VALUE = "secret-canary-4711"
 const NEW_ID = "env_new"

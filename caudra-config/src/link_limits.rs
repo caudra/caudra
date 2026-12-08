@@ -14,6 +14,7 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_storage::StateDir;
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use caudra_storage::sessions::PermissionMode;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,9 @@ use crate::interpolation::{self, Lookup};
 use crate::link::{LINK_TABLE, LinkService};
 
 pub const LIMITS_FILE: &str = "link-limits.json";
-pub const LIMITS_VERSION: u32 = 1;
+/// v2 names the managing hub by its `node_` id.
+pub const LIMITS_VERSION: u32 = 2;
+const PRE_NODE_ID_LIMITS_VERSION: u32 = 1;
 /// The `caudra.toml` format that moved the limits out of `[link]`.
 pub const LIMITS_MOVED_IN: u32 = 9;
 pub const ROOTS_KEY: &str = "roots";
@@ -60,7 +63,7 @@ pub struct LinkLimits {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HubLimits {
-    /// The fingerprint of the hub's key.
+    /// The hub's node id.
     pub hub: String,
     /// The hub's management tenure when it set them. They hold only while
     /// that tenure lasts, so pairing the hub again or handing management
@@ -183,8 +186,8 @@ fn named(flags: [bool; 4]) -> impl Iterator<Item = &'static str> {
 }
 
 impl StoredLimits {
-    /// The limits in force while the hub whose key has the fingerprint in
-    /// `managing` manages the node under the tenure beside it, or no hub
+    /// The limits in force while the hub with the id in `managing` manages
+    /// the node under the tenure beside it, or no hub
     /// when `None`: that hub's once it set them in that tenure, else the
     /// node's own.
     pub fn in_force(&self, managing: Option<(&str, &str)>) -> (&LinkLimits, LimitsSource) {
@@ -285,13 +288,18 @@ fn decode(data: Option<&[u8]>) -> Result<StoredLimits, LimitsError> {
         return Ok(StoredLimits::default());
     };
     let file: LimitsFile = serde_json::from_slice(data).map_err(|_| LimitsError::Corrupt)?;
-    if file.version != LIMITS_VERSION {
-        return Err(LimitsError::Version(file.version));
-    }
+    let managed = match file.version {
+        LIMITS_VERSION => file.managed,
+        PRE_NODE_ID_LIMITS_VERSION => file.managed.map(|managed| HubLimits {
+            hub: canonical_id::<Node>(&managed.hub),
+            ..managed
+        }),
+        version => return Err(LimitsError::Version(version)),
+    };
     Ok(StoredLimits {
         revision: file.revision,
         own: file.own,
-        managed: file.managed,
+        managed,
     })
 }
 
@@ -397,8 +405,8 @@ mod tests {
     use caudra_storage::StateDir;
 
     use super::{
-        HubLimits, LIMITS_FILE, LimitsError, LimitsSource, LimitsStore, LinkLimits,
-        keep_before_rewrite, legacy_limits,
+        HubLimits, LIMITS_FILE, LIMITS_VERSION, LimitsError, LimitsSource, LimitsStore, LinkLimits,
+        PRE_NODE_ID_LIMITS_VERSION, keep_before_rewrite, legacy_limits,
     };
     use crate::ENV_FILE;
     use crate::link::LinkService;
@@ -424,6 +432,11 @@ mod tests {
 
     const PRIVATE_MODE: u32 = 0o700;
     const READ_ONLY_MODE: u32 = 0o500;
+    const LEGACY_HUB: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
+    const HUB_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const VERSION_FIELD: &str = "version";
+    const MANAGED_FIELD: &str = "managed";
+    const HUB_FIELD: &str = "hub";
 
     fn private_dir() -> TempDir {
         let directory = TempDir::new().unwrap();
@@ -582,6 +595,31 @@ mod tests {
             LimitsSource::Own => legacy(),
         };
         assert_eq!(limits, &want);
+    }
+
+    #[test]
+    fn a_v1_store_names_its_managing_hub_by_its_node_id() {
+        let directory = private_dir();
+        let store = store(directory.path());
+        store
+            .set_managed(None, hub_limits(LEGACY_HUB, TENURE))
+            .unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        file[VERSION_FIELD] = PRE_NODE_ID_LIMITS_VERSION.into();
+        fs::write(store.path(), serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let read = store.load().unwrap();
+        store.set_own(None, legacy()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+
+        assert_eq!(
+            read.in_force(Some((HUB_ID, TENURE))).1,
+            LimitsSource::Managed
+        );
+        assert_eq!(saved[VERSION_FIELD], LIMITS_VERSION);
+        assert_eq!(saved[MANAGED_FIELD][HUB_FIELD], HUB_ID);
     }
 
     #[test]

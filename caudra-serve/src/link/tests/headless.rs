@@ -20,7 +20,9 @@ use caudra_agent::worktree::Backend;
 #[cfg(unix)]
 use caudra_browser::agent::{AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest};
 use caudra_config::LinkService;
-use caudra_link::{AddressKind, HubAddress, HubTrust, NodeIdentity};
+use caudra_link::{
+    AddressKind, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity, TrustState,
+};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{OpenSession, PermissionMode};
@@ -61,7 +63,6 @@ use crate::link::headless::{
     NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, own_node_id,
     pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
-use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
 #[cfg(unix)]
 use crate::manage::CAPABILITIES_PATH;
@@ -156,7 +157,7 @@ fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let projects = projects_of(&storage);
     let inside = projects.add(&root.join(PROJECT_DIRECTORY)).unwrap();
     let outside = projects.add(&state.path().join(ELSEWHERE)).unwrap();
@@ -242,7 +243,7 @@ fn a_request_runs_under_the_policy_it_was_admitted_with() {
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let host = Arc::new(NarrowsMidRequest::default());
     let projects = Projects::new(
         storage.clone(),
@@ -298,7 +299,7 @@ fn a_live_terminal_keeps_widened_authority_and_closes_with_a_narrowing_reason(pa
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let process = LinkedProcess::tui(
         store,
         parts(&storage, &root, LinkService::ALL.into(), false),
@@ -426,7 +427,7 @@ impl RunningNode {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-        let id = node_id(store.identity().public());
+        let id = store.identity().public().node_id().to_string();
         let root = tree(state.path());
         let (stop, ready, ended) = run(
             store,
@@ -864,7 +865,7 @@ fn a_new_key_waits_for_the_node_to_stop_then_forgets_every_hub() {
     assert!(preview.contains(HUB_LABEL), "{preview}");
     assert!(printed.contains(HUB_LABEL), "{printed}");
     let store = node.store();
-    assert_ne!(node_id(store.identity().public()), node.id);
+    assert_ne!(store.identity().public().node_id().to_string(), node.id);
     assert_eq!(hub_lines(&store).unwrap(), NO_PAIRED_HUB_LINE);
     let backups: Vec<_> = fs::read_dir(node.at(LINK_BACKUPS)).unwrap().collect();
     assert_eq!(backups.len(), 1);
@@ -894,11 +895,44 @@ fn an_invitation_pairs_a_node_once_and_again_only_after_a_key_reset() {
 
     assert!(paired.is_some());
     assert_eq!(restarted, None);
-    assert_eq!(second, node_id(store.identity().public()));
+    assert_eq!(second, store.identity().public().node_id().to_string());
     assert!(repaired.is_some());
     assert_ne!(second, first);
     assert!(rig.node(&first).is_some());
     assert!(rig.node(&second).is_some());
+}
+
+/// A pin under the invitation's hub id, of a key other than the one the
+/// invitation pins, is no pairing with that hub.
+#[test]
+fn a_pin_of_another_key_under_the_hub_id_is_not_already_paired() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    let url = rig.invite();
+    let hub_id = Invitation::parse(&url).unwrap().hub_id().to_string();
+    let impostor = HubPin {
+        id: hub_id.clone(),
+        url: url.clone(),
+        url_kind: AddressKind::Direct,
+        addresses: Vec::new(),
+        label: HUB_LABEL.to_owned(),
+        identity: NodeIdentity::generate().unwrap().public().clone(),
+        state: TrustState::Active,
+        created_at: 0,
+        expires_at: None,
+        revoked_at: None,
+        removed_at: None,
+        management: Management::Operational,
+    };
+    HubTrust::open(&state.path().canonicalize().unwrap())
+        .unwrap()
+        .save(&impostor)
+        .unwrap();
+
+    let paired = pair_unless_paired(&store, &url);
+
+    assert!(!matches!(paired, Ok(None)), "{paired:?}");
 }
 
 #[test]
@@ -971,7 +1005,7 @@ fn a_key_reset_that_cannot_back_up_the_hubs_changes_nothing() {
     assert!(opened.is_some());
     assert!(matches!(reset, Err(NodeError::KeyInUse)), "{reset:?}");
     let store = node.store();
-    assert_eq!(node_id(store.identity().public()), node.id);
+    assert_eq!(store.identity().public().node_id().to_string(), node.id);
     assert!(hub_lines(&store).unwrap().contains(HUB_LABEL));
 }
 
@@ -1049,7 +1083,7 @@ fn a_node_of_the_servers_state_links_to_it_over_its_socket() {
     let rig = Rig::around(TestServer::start_claimed());
     let root = private_dir();
     let store = LinkStore::open(rig.hub.state_dir.persistent_path()).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let (_stop, _, _ended) = run(
         store,
         parts(
@@ -1137,7 +1171,7 @@ fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
     let storage = state_dir(&state);
     let store = LinkStore::open(state.path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let node_parts = || parts(&storage, state.path(), LinkService::ALL.into(), false);
     let tui = LinkedProcess::tui(LinkStore::open(state.path()).unwrap(), node_parts()).unwrap();
     let reach = tui.tui_browser_reach();
@@ -1270,7 +1304,7 @@ fn a_node_beside_a_tui_serves_the_machine_and_its_folders_until_it_stops() {
     let storage = state_dir(&state);
     let store = LinkStore::open(state.path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let project = projects_of(&storage).add(&tui_root).unwrap();
     let session = SessionId::generate();
     let tui = LinkedProcess::tui(
@@ -1430,7 +1464,7 @@ fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: 
     if !local {
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
     }
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let first_session = SessionId::generate();
     let second_session = SessionId::generate();
     let first_host = Agent::holding(first_session);
@@ -1518,7 +1552,7 @@ fn two_tuis_route_sessions_to_their_owner_and_keep_separate_policies(
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let first_root = state.path().join(ROOT_DIRECTORY);
     let second_root = if shared_cwd {
         first_root.clone()
@@ -1738,7 +1772,7 @@ fn turning_off_a_tui_closes_its_terminal_and_leaves_the_other_instance_online() 
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let first = LinkedProcess::tui(
         store,
         parts(&storage, &root, LinkService::ALL.into(), false),
@@ -1851,7 +1885,7 @@ fn pairing_after_start_keeps_a_disabled_tui_off_until_enabled() {
     let state = private_dir();
     let storage = state_dir(&state);
     let store = LinkStore::open(storage.persistent_path()).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let process =
         LinkedProcess::tui(store, parts(&storage, state.path(), BTreeSet::new(), false)).unwrap();
     let control = process.control();
@@ -1879,7 +1913,7 @@ fn revoking_a_hub_disconnects_tuis_without_stopping_their_hosts(count: usize) {
     let storage = state_dir(&state);
     let store = LinkStore::open(state.path()).unwrap();
     pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let hosts: Vec<_> = (0..count)
         .map(|_| Agent::holding(SessionId::generate()))
         .collect();

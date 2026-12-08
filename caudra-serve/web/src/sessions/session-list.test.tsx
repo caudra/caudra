@@ -11,7 +11,8 @@ import type { Ask } from "@/chat/types"
 import { APP_TITLE, documentTitle } from "#web/lib/document-title"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { LONG_PRESS_MS } from "#web/lib/long-press"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { undoHistory } from "@/lib/undo"
 import { PLACE_SEPARATOR, type Project, type SessionGroup } from "@/projects/api"
 import {
@@ -73,7 +74,7 @@ const ONE_NEEDS = "(1) Caudra"
 const LOAD_TURNS = 50
 const MATCH_ROW = '[data-testid="match"]'
 const GROUP_LABEL = '[data-sidebar="group-label"]'
-const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const OTHER_NODE = testNodeId("other_node")
 const OTHER_INSTANCE = "tui-1"
 const MIDDLE = 1
 const MAIN_GROUP = "main"

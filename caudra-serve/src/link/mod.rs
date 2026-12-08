@@ -73,7 +73,7 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::credentials::CredentialName;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{NodeId, SessionId};
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 use futures_util::FutureExt;
@@ -154,7 +154,7 @@ pub(crate) use policy::{POLICY_CHANGED, SERVED_BY_NODE};
 pub(crate) use presence::tui_routes;
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
-use registry::{Grant, NodeRecord, NodeRegistry, node_id};
+use registry::{Grant, NodeRecord, NodeRegistry};
 pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT};
 #[cfg(test)]
 pub(crate) use vault_quota::NodeDeadlines;
@@ -691,7 +691,7 @@ impl LinkHub {
         seen: Option<SocketAddr>,
     ) {
         let peer = session.peer_identity().clone();
-        let id = node_id(&peer);
+        let id = peer.node_id().to_string();
         let kind = if peer == *self.acceptor.identity() {
             NodeKind::Local
         } else {
@@ -849,6 +849,11 @@ impl LinkHub {
     /// a message.
     pub(crate) fn hub_credentials(&self) -> &Arc<HubCredentialsStore> {
         &self.hub_credentials
+    }
+
+    /// The id the hub's link key names it by.
+    pub(crate) fn own_id(&self) -> NodeId {
+        self.acceptor.identity().node_id()
     }
 
     /// The shell variables the hub lends, whose choices its own shell
@@ -1326,7 +1331,7 @@ impl LinkHub {
     /// What the session `session` does on node `node`, the hub's own or a
     /// linked one's, while a live process holds it. Blocks.
     pub(crate) fn session_state(&self, node: &str, session: SessionId) -> Option<PaneState> {
-        if node == node_id(self.acceptor.identity()) {
+        if node == self.own_id().to_string() {
             return self
                 .own
                 .get()?

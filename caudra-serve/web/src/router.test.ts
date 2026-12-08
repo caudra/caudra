@@ -2,6 +2,7 @@ import { expect, mock, test } from "bun:test"
 import { createMemoryHistory } from "@tanstack/react-router"
 
 import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { appRouter, followFocusedChat, onFleetPage, routedSession, routerSessionRoute, syncSessionRoute, takePromptLink } from "#web/router"
 import type { AppState, AppStore } from "@/store"
 
@@ -81,7 +82,7 @@ test.each([
   ["/usage", true],
   ["/nodes/self/overview", true],
   ["/nodes/self/usage", true],
-  [`/nodes/${"g".repeat(43)}/credentials`, true],
+  [`/nodes/${testNodeId("g")}/credentials`, true],
   ["/hub/devices", true],
   ["/hub/integrations", true],
   ["/hub/apps", true],

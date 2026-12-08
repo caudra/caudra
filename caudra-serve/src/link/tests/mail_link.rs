@@ -27,7 +27,6 @@ use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::mail::mail_only_policy;
 use crate::link::mail_client::FIRST_TRY_WAIT;
-use crate::link::registry::node_id;
 use crate::link::{LimitsChange, MailLink, change_limits};
 use crate::test_server::{TestServer, private_dir};
 
@@ -97,7 +96,9 @@ async fn only_a_link_that_carries_channels_opens_a_session(
     };
     let opener = Process::sharing_under(&hub, &state, policy).await;
 
-    let opened = opener.open(&node_id(hub.acceptor.identity()), shown).await;
+    let opened = opener
+        .open(&hub.acceptor.identity().node_id().to_string(), shown)
+        .await;
 
     assert_eq!(
         opened.map(drop).map_err(|error| error.close_code()),
@@ -112,7 +113,7 @@ fn a_process_and_a_tui_message_each_other_through_their_local_server() {
     let workspace = private_dir();
     let tui = Messenger::new(workspace.path());
     let store = LinkStore::open(rig.hub.state_dir.persistent_path()).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let root = private_dir();
     let _tui_link = LinkedProcess::tui(
         store,
@@ -189,7 +190,9 @@ fn a_process_messages_through_its_paired_hub_without_showing_as_a_node(link: Lin
     let statuses = process.exchange(&in_tui);
 
     assert_eq!(statuses, [STATUS_QUEUED, STATUS_QUEUED]);
-    let node = rig.node(&node_id(store.identity().public())).unwrap();
+    let node = rig
+        .node(&store.identity().public().node_id().to_string())
+        .unwrap();
     assert_eq!(
         (&node[ONLINE_FIELD], &node[INSTANCES_FIELD]),
         (&json!(false), &json!([]))

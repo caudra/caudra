@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { fetchImage, type ImageRead } from "./client"
 import { SESSION_FIELD } from "@/media/source"
 import { imageKey, imageStore, readImage, type ImageLoad } from "./image-store"
@@ -13,8 +13,8 @@ const SESSION = "0123456789abcdef0123456789abcdef"
 const HASH = "a".repeat(64)
 const FILE: ImageSource = { type: "file", path: "chart.png", worktreeId: "tree" }
 const STORED: ImageSource = { type: "media", sha256: HASH, bytes: 5 }
-const NODE = nodeIdSchema.parse("a".repeat(43))
-const OTHER_NODE = nodeIdSchema.parse("b".repeat(43))
+const NODE = testNodeId("node")
+const OTHER_NODE = testNodeId("other_node")
 const restore: (() => void)[] = []
 
 afterEach(() => {

@@ -8,7 +8,8 @@ import type { WorktreeRef } from "@/center/model"
 import { EMPTY_DRAFT } from "@/composer/draft"
 import { HANDOFF_BUSY, HANDOFF_CHANGED, HANDOFF_DONE, issueDraft, type HandoffOutcome, type HandoffSource } from "@/dispatch/handoff"
 import type { Integrations, IssueDetail } from "@/integrations/schema"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { StoreContext, type AppState, type AppStore } from "@/store"
@@ -30,7 +31,7 @@ const REPO = "team/app"
 const CONNECTION = "gh-1"
 const CATALOG_FAILED = "Integrations are unavailable"
 const ISSUE_URL = "https://github.com/team/app/issues/7"
-const REMOTE = nodeIdSchema.parse("r".repeat(43))
+const REMOTE = testNodeId("remote")
 const LOCAL_MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [] }
 const REMOTE_MAIN: Worktree = { ...LOCAL_MAIN, root: "/home/laptop/app", instance: INSTANCE }
 const REMOTE_FEATURE: Worktree = { id: "feature", root: "/home/laptop/app-feature", branch: "feature", main: false, sessions: [], instance: INSTANCE }

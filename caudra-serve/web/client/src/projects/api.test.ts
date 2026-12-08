@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test"
 
 import type { CenterTab } from "@/center/model"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { checkoutAt, goneTabs, groupHolds, groupsHolding, projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
 
-const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
+const OTHER_NODE = testNodeId("other_node")
 const IN_APP = "s-app"
 const IN_NOTES = "s-notes"
 const UNKNOWN = "s-unknown"

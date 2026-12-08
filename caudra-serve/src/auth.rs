@@ -418,7 +418,7 @@ pub(crate) enum Principal {
     Hub(HubCaller),
 }
 
-/// A hub calling a node: its key's fingerprint, and whom it says it acts
+/// A hub calling a node: its node id, and whom it says it acts
 /// for, `None` for its own work.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct HubCaller {

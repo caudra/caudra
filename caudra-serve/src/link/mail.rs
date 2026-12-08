@@ -19,6 +19,7 @@ use caudra_link::control::{Control, Message, Policy};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
 use caudra_storage::StateDir;
+use caudra_storage::id::{Node, canonical_id};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, split};
 use futures_util::FutureExt;
@@ -29,7 +30,6 @@ use tokio::task::JoinHandle;
 
 use super::dial::Hub;
 use super::headless::host_label;
-use super::registry::node_id;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 
@@ -186,7 +186,7 @@ impl LinkHub {
 
     pub(crate) fn own_mail_node(&self) -> SenderNode {
         SenderNode {
-            id: node_id(self.acceptor.identity()),
+            id: self.acceptor.identity().node_id().to_string(),
             label: host_label()
                 .map_or_else(|| LOCAL_LABEL.to_owned(), |label| label.as_str().to_owned()),
         }
@@ -373,9 +373,12 @@ pub(super) fn mail_hub<'a>(
     local_runs: bool,
 ) -> Result<Option<&'a Hub>, &'static str> {
     if let Some(name) = named {
+        let named_id = canonical_id::<Node>(name);
         return hubs
             .iter()
-            .find(|hub| matches!(hub, Hub::Paired { id, label } if id == name || label == name))
+            .find(
+                |hub| matches!(hub, Hub::Paired { id, label } if *id == named_id || label == name),
+            )
             .map(Some)
             .ok_or(MAIL_HUB_UNKNOWN);
     }
@@ -504,6 +507,8 @@ mod tests {
     const SECOND: &str = "second";
     const UNKNOWN: &str = "unknown";
     const LOCAL_SOCKET: &str = "socket";
+    const HUB_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const LEGACY_HUB_ID: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
 
     fn id_of(name: &str) -> String {
         format!("{name}-id")
@@ -541,6 +546,19 @@ mod tests {
             mail_hub(&hubs, Some(&id_of(SECOND)), false),
             Ok(Some(&hubs[1]))
         );
+    }
+
+    #[test_case(HUB_ID ; "node_id")]
+    #[test_case(LEGACY_HUB_ID ; "legacy_id")]
+    fn a_hub_is_named_by_its_node_id_in_either_form(named: &str) {
+        let hubs = [
+            paired(FIRST),
+            Hub::Paired {
+                id: HUB_ID.to_owned(),
+                label: SECOND.to_owned(),
+            },
+        ];
+        assert_eq!(mail_hub(&hubs, Some(named), false), Ok(Some(&hubs[1])));
     }
 
     #[cfg(unix)]

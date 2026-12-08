@@ -47,7 +47,7 @@ use crate::link::channels::{HostedSessions, Served, open_native, serve_control};
 use crate::link::dial::{self, Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeParts};
 use crate::link::moves::{Holding, Moves, Releases};
-use crate::link::registry::{Grant, node_id};
+use crate::link::registry::Grant;
 use crate::link::{LINK_PATH, LinkHub, hello};
 use crate::node::{NODES_PREFIX, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
@@ -137,7 +137,7 @@ impl Sharing {
                 kind: ProcessKind::Tui,
             },
             projects: Arc::new(projects_of(&StateDir::from_path(root.to_owned()))),
-            node_key: node_id(identity.public()),
+            node_key: identity.public().node_id(),
             moves: Moves {
                 instance,
                 tenures: Arc::default(),
@@ -149,7 +149,7 @@ impl Sharing {
         until_announced(hub, session).await;
         Self {
             link,
-            key: node_id(identity.public()),
+            key: identity.public().node_id().to_string(),
             driven,
             asked,
             _host: host,
@@ -256,12 +256,12 @@ fn a_tuis_sessions_reach_the_status_of_its_server_with_messaging_off(
     let root = private_dir();
     let session = SessionId::generate();
     let storage = rig.hub.state_dir.clone();
-    let id = node_id(
-        LinkStore::open(storage.persistent_path())
-            .unwrap()
-            .identity()
-            .public(),
-    );
+    let id = (LinkStore::open(storage.persistent_path())
+        .unwrap()
+        .identity()
+        .public())
+    .node_id()
+    .to_string();
 
     let process = tui(&storage, root.path(), &[session], auto_local, enabled);
 
@@ -452,7 +452,7 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
             hub.accept(accepted(&listener).await).await
         });
     let (pin, _) = (pin.unwrap(), accepted_pairing.unwrap());
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let held = SessionId::generate();
     let terminal = PeerHost::listed().unwrap();
     let mut presence = terminal.show(held).unwrap();

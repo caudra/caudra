@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
 import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, OFF, STALE_FORM, TURNED_OFF } from "@/models/form"
 import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-credentials"
@@ -16,7 +16,7 @@ import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 
-const GPU = nodeIdSchema.parse("g".repeat(43))
+const GPU = testNodeId("gpu")
 const REVISION = "rev-1"
 const CHANGED_REVISION = "rev-2"
 const STALE_STATUS = 412

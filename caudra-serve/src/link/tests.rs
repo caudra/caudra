@@ -66,7 +66,7 @@ use super::headless::NodePolicy;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
 use super::moves::{Moves, Releases};
-use super::registry::{Grant, node_id};
+use super::registry::Grant;
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
     punchable, round_targets,
@@ -550,7 +550,7 @@ impl TestNode {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let identity = identity.unwrap_or_else(|| NodeIdentity::load_or_create(&root).unwrap());
-        let prefix = format!("{FRAMES_PREFIX}{}", node_id(identity.public()));
+        let prefix = format!("{FRAMES_PREFIX}{}", identity.public().node_id());
         let (node, sessions, projects) = serves(&StateDir::from_path(root.clone()), prefix);
         Self {
             identity,
@@ -570,7 +570,7 @@ impl TestNode {
     }
 
     fn id(&self) -> String {
-        node_id(self.identity.public())
+        self.identity.public().node_id().to_string()
     }
 
     fn root(&self) -> &Path {
@@ -678,7 +678,7 @@ impl TestNode {
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&self.projects),
-            node_key: node_id(self.identity.public()),
+            node_key: self.identity.public().node_id(),
             moves: Moves {
                 instance: self.instance.clone(),
                 tenures: Arc::default(),
@@ -2537,7 +2537,7 @@ fn dialer_holding(
 ) -> Arc<Dialer> {
     let instance = random_id().unwrap();
     let projects = Arc::new(projects_of(&StateDir::from_path(state.to_owned())));
-    let node_key = node_id(store.identity().public());
+    let node_key = store.identity().public().node_id();
     let moves = Moves {
         instance: instance.clone(),
         tenures: Arc::default(),
@@ -2566,7 +2566,7 @@ fn dialer_holding(
                 kind: ProcessKind::Headless,
             },
             projects: Arc::clone(&projects),
-            node_key: node_key.clone(),
+            node_key,
             moves: moves.clone(),
         }),
         mail: None,
@@ -2759,10 +2759,10 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        FRAMES_PREFIX, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD,
-        LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH, NODES_PREFIX,
-        OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH,
-        TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
+        FRAMES_PREFIX, GRANTED_LABEL, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH,
+        KIND_FIELD, LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH,
+        NODES_PREFIX, OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED,
+        TERMINALS_PATH, TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
     };
     use crate::access::{Refusal, Scope};
     use crate::browser;
@@ -3197,6 +3197,30 @@ mod over_the_socket {
         });
 
         assert_eq!(refused, [StatusCode::UNPROCESSABLE_ENTITY; 4]);
+    }
+
+    #[test]
+    fn a_node_is_reached_and_changed_by_its_legacy_id() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        let legacy = node.identity.public().fingerprint().to_string();
+        rig.until_online(&id, true);
+        let relabel = json!({ LABEL_FIELD: GRANTED_LABEL });
+
+        let reached = rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{legacy}{PROJECTS_PATH}"),
+            None,
+        );
+        let changed = rig.send(Method::PATCH, &node_path(&legacy), Some(relabel));
+
+        assert_eq!(reached.status, StatusCode::OK, "{}", reached.body);
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let changed: Value = serde_json::from_str(&changed.body).unwrap();
+        assert_eq!(changed[ID_FIELD], id.as_str());
+        assert_eq!(changed[LABEL_FIELD], GRANTED_LABEL);
     }
 
     #[test]

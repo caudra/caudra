@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { lastScreenHref, parseLastScreen, type LastScreen } from "~/navigation/last-screen"
 import { chatHref, terminalHref } from "~/navigation/routes"
 
-const NODE = nodeIdSchema.parse("n".repeat(43))
+const NODE = testNodeId("node")
 const SERVER = "server-1"
 const SESSION = "ses_1"
 const TERMINAL = 3

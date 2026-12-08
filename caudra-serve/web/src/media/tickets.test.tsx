@@ -3,7 +3,8 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import { signedIn } from "@/lib/api"
-import { framePath, nodeIdSchema } from "@/lib/node"
+import { framePath } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { frameTicket, playTicket, svgFrameTicket } from "./client"
 import type { FileMedia, MediaSource } from "@/media/model"
@@ -13,7 +14,7 @@ import SvgPreview from "./svg-preview"
 const HASH = "a".repeat(64)
 const TOKEN = "private-device-token"
 const TICKET = "t".repeat(43)
-const NODE = nodeIdSchema.parse("a".repeat(43))
+const NODE = testNodeId("node")
 const INSTANCE = "first-instance"
 const LIFETIME = 600_000
 const STORED: MediaSource = { type: "media", sha256: HASH, bytes: 44 }

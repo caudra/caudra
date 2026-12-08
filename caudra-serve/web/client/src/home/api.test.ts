@@ -2,9 +2,10 @@ import { expect, test } from "bun:test"
 
 import { EMPTY_OVERVIEW, fetchOverview, mergeOverviews, type OverviewCard, type OverviewCommit } from "./api"
 import { signedIn } from "@/lib/api"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const INSTANCE = "i-node"
 const STORAGE = { getItem: () => null, setItem: () => undefined, removeItem: () => undefined }
 const COMMIT = { project: "app", worktree: "main", branch: "main", id: "c1", summary: "Fix the build", author: "Ada", time: 100, origin: null }

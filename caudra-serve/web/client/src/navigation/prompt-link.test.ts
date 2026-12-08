@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test"
 
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { linkedPlace, linkedServer, newSessionLink, parsePromptLink, promptLinkUrl, type PromptLink } from "@/navigation/prompt-link"
 
-const LINKED = nodeIdSchema.parse("L".repeat(43))
+const LINKED = testNodeId("linked")
 const SERVER = "srv-7f3a"
 const PROMPT = "Fix the flaky test & explain why: 100% sure?"
 const APP = { id: "p-app", name: "app", root: "/work/app" }

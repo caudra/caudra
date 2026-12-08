@@ -4,7 +4,8 @@ import { RefreshControl } from "react-native"
 import { router } from "expo-router"
 
 import type { BlockKind, SessionStatus } from "@/events/stream"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { RECEIPT_LABEL } from "@/receipt/review"
 import type { ListedSession } from "@/sessions/api"
@@ -25,7 +26,7 @@ const DONE: ListedSession = { id: "done", cwd: "/repo", title: "Bump the version
 const OTHER: ListedSession = { id: "other", cwd: "/elsewhere", title: "Tidy the docs", name: "other" }
 const CONNECTION: { reconnect: () => Promise<void> } = { reconnect: async () => undefined }
 const mockServerName = "Studio"
-const REMOTE: LinkedNode = { id: nodeIdSchema.parse("a".repeat(43)), kind: "remote", label: "Laptop", online: true, created_at: null, last_seen: null,
+const REMOTE: LinkedNode = { id: testNodeId("remote"), kind: "remote", label: "Laptop", online: true, created_at: null, last_seen: null,
   revoked_at: null, sessions: { total: 0, offline: 0 }, scopes: [], instances: [] }
 
 jest.mock("expo-router", () => ({ router: { push: jest.fn() }, useFocusEffect: () => undefined }))

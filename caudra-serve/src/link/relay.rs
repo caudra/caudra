@@ -19,7 +19,6 @@ use futures_lite::io::{AsyncWriteExt, copy, split};
 use tokio::task::JoinSet;
 
 use super::channels::{NativeHost, SessionSource, native_target, serve_native};
-use super::registry::node_id;
 use super::{HubLink, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Refusal, Requester, Resource, Scope, Target, authorize};
 use crate::node::Node;
@@ -45,7 +44,7 @@ impl LinkHub {
         let host = NativeHost {
             node,
             sessions,
-            node_key: node_id(self.acceptor.identity()),
+            node_key: self.acceptor.identity().node_id(),
         };
         if self.own.set(host).is_err() {
             tracing::warn!("the server's own host was handed to its link hub twice");
@@ -135,7 +134,7 @@ impl LinkHub {
         };
         let holder = target
             .filter(|_| !runs_here)
-            .and_then(|(node, session)| self.holder(node, session));
+            .and_then(|(node, session)| self.holder(&node.to_string(), session));
         let requester = Requester::Local;
         match (holder, own) {
             (Some(Ok(holder)), _) => relay(header, responder, control, holder).await,
@@ -143,8 +142,9 @@ impl LinkHub {
                 let _ = responder.refuse(refusal.close_code());
             }
             (None, Some(own)) => {
+                let own_id = own.node_key.to_string();
                 let target = Target {
-                    id: &own.node_key,
+                    id: &own_id,
                     scopes: &Scope::all(),
                 };
                 match authorize(requester, target, Resource::Native, Action::Change) {

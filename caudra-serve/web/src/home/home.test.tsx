@@ -11,14 +11,15 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import type { OpenTarget } from "@/chat/machine/messages"
 import { ALL_APPS, APPS } from "#web/home/apps"
 import Home, { MACHINES } from "#web/home/home"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore, type RecentFile } from "@/store"
 import type { GitGraph } from "@/workbench/schema"
 
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [{ id: "s1", title: "Fix the login", cwd: "/work/app", updated_at: 100 }] }
 const APP: Project = { id: "app", root: "/work/app", name: "app", worktrees: [MAIN], sessions: [] }

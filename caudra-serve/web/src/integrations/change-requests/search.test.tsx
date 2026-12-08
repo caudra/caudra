@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { act, useState } from "react"
 import { tabId } from "@/center/model"
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { Project } from "@/projects/api"
 import { button, cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount, REPO, REQUEST } from "../testing"
 import type { ChangeRef, Integrations, SearchEntry, SearchQuery, SearchResult } from "@/integrations/schema"
@@ -12,7 +12,7 @@ import { RETRY } from "../parts"
 import { useOpenPullRequests } from "./open"
 
 const TAB = { kind: "pull-requests" as const, host: HOST, repo: REPO }
-const NODE = nodeIdSchema.parse("p".repeat(43))
+const NODE = testNodeId("node")
 const ENTRY: SearchEntry = { ...REQUEST, repo: REPO, review_requested: true, mergeable: null }
 const PROJECT: Project = { id: "project", root: "/project", name: "Project", sessions: [], worktrees: [{ id: "main", root: "/project", branch: "main", main: true, sessions: [], remote: { host: HOST, path: REPO } }] }
 const FAILURE = "The search could not be read"

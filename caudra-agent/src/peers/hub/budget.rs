@@ -8,7 +8,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use caudra_storage::agents::{AgentBudget, WakeLimits};
-use caudra_storage::chains::{Chain, MICROS_PER_USD, Spend, SpendReport, day_of};
+use caudra_storage::chains::{
+    Chain, MICROS_PER_USD, Spend, SpendReport, TURN_KEY_NODE_SEPARATOR, day_of,
+};
 use caudra_storage::id::AgentId;
 
 use super::wake::{AdmissionRefusal, AdmissionRequest, Stage, WakeAdmission};
@@ -104,7 +106,7 @@ impl<S: MailStore> RouterState<S> {
             return Err(SPENT_ELSEWHERE.into());
         }
         let report = SpendReport {
-            turn_key: format!("{node}/{}", spend.turn_key),
+            turn_key: format!("{node}{TURN_KEY_NODE_SEPARATOR}{}", spend.turn_key),
             agent: spend.agent,
             chain_id: spend.chain,
             spend: Spend {

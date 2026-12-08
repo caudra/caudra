@@ -2,14 +2,15 @@ import { expect, test } from "bun:test"
 
 import { credentialsPath, credentialsRefreshPath, fetchCredentials, refreshCredentials } from "@/credentials/api"
 import { PROVIDER } from "@/credentials/fixture"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED } from "@/store/shell"
 
 const TOKEN = "device-token"
 const ACCEPTED = 202
 const STORAGE = { getItem: (key: string) => (key === DEVICE_TOKEN ? TOKEN : null), setItem: () => undefined, removeItem: () => undefined }
 const LISTED = { providers: [PROVIDER] }
-const LINKED = nodeIdSchema.parse("x".repeat(43))
+const LINKED = testNodeId("linked")
 
 interface Asked {
   path: string

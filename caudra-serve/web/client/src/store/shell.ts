@@ -25,6 +25,8 @@ export interface ServerInfo {
   host?: string
   /** The name the hub goes by, chosen or its host name; absent from a server too old to name itself. */
   name?: string
+  /** The hub's own node id; absent while the server has no link key. */
+  node_id?: string
 }
 
 export type Fetch = (path: string, init?: RequestInit) => Promise<Response>

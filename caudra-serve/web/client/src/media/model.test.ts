@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { baseName } from "@/lib/paths"
 import { sourceUrl } from "./source"
 import {
@@ -21,7 +21,7 @@ const HASH = "a".repeat(64)
 const MEDIA = { sha256: HASH, bytes: 42, width: 640, height: 480 }
 const TREE = { id: "tree 1", root: "/project" }
 const CWD = "/project/docs"
-const NODE = nodeIdSchema.parse("a".repeat(43))
+const NODE = testNodeId("node")
 const INSTANCE = "first-instance"
 const OTHER_INSTANCE = "second-instance"
 

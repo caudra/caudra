@@ -38,7 +38,6 @@ use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, WEBSOCKET_SCHEME, eventually, lin
 use crate::access::Scope;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
-use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LinkHub, mail_command};
 use crate::test_server::{TestServer, private_dir};
 use crate::{Access, Messaging};
@@ -245,7 +244,7 @@ impl Machine {
         let host =
             PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
         let mut machine = Self {
-            id: node_id(store.identity().public()),
+            id: store.identity().public().node_id().to_string(),
             host,
             linked: None,
             auto_local,
@@ -432,7 +431,7 @@ fn a_process_sharing_the_servers_state_mails_the_servers_sessions_as_this_machin
         PeerHost::unlinked_in(process_peers.path().canonicalize().unwrap(), Arc::default())
             .unwrap();
     let store = LinkStore::open(rig.hub.state_dir.persistent_path()).unwrap();
-    let id = node_id(store.identity().public());
+    let id = store.identity().public().node_id().to_string();
     let _linked = LinkedProcess::tui(
         store,
         NodeParts {

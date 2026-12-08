@@ -366,6 +366,29 @@ test("a replay answers none of its queries, and the live output after it does", 
   expect(input).toHaveBeenCalledTimes(1)
 })
 
+test("a replay answers the queries after an answering mark, and still rings no bell", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const bell = mock()
+  const session = open({ input, bell })
+  session.reset()
+  const replay = DEVICE_ATTRIBUTES + SCHEME_QUERY
+  await draw(session, replay + DEVICE_ATTRIBUTES + BELL, [{ at: replay.length, mark: { kind: "answering" } }])
+
+  expect(input).toHaveBeenCalledTimes(1)
+  expect(bell).not.toHaveBeenCalled()
+})
+
+test("a reset stops answering a replay's queries until its next answering mark", async () => {
+  const input = mock<TerminalSessionHost["input"]>(() => null)
+  const session = open({ input })
+  session.reset()
+  await new Promise<void>((done) => session.mark({ kind: "answering" }, done))
+  session.reset()
+  await draw(session, SCHEME_QUERY + DEVICE_ATTRIBUTES)
+
+  expect(input).not.toHaveBeenCalled()
+})
+
 test("a live mark on its own lets the output after it ring", async () => {
   const bell = mock()
   const session = open({ bell })

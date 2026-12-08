@@ -3,7 +3,8 @@ import { expect, test } from "bun:test"
 import { TEST_PAGE } from "@/test/page"
 import { activeTab, ALL_SCOPE, HOME_TAB, CENTER_LAYOUT_KEY, CENTER_LAYOUTS_KEY, DEFAULT_LAYOUT, openTab, parseLayouts, tabId } from "@/center/model"
 import { emptySession } from "@/chat/reducer"
-import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import {
   createAppStore,
@@ -47,7 +48,7 @@ const CLICKED = { path: "src/a.ts", line: 3 }
 const CLICKED_TARGET = { worktree: "w1", root: DIR, branch: null, loose: false, path: CLICKED.path, line: CLICKED.line, column: null }
 
 const terminal = (id: number, exited = false): TerminalInfo => ({ id, cwd: DIR, command: null, exited })
-const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE = testNodeId("node")
 const REMOTE_ROOT = "/srv/build"
 const SEEN = Date.UTC(2026, 9, 30, 12)
 const MACHINE: LinkedNode = {

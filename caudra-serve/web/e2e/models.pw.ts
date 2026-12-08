@@ -8,6 +8,7 @@ import { promisify } from "node:util"
 import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-credentials"
 import { endpointRefusedBecause, hubModelWords, NEVER_LENT, USED_ON_THIS_HUB } from "../client/src/hub-credentials/text"
 import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
+import { testNodeId } from "../client/src/test/ids"
 
 const exec = promisify(execFile)
 const MODELS_PAGE = "/nodes/self/models"
@@ -18,7 +19,7 @@ const REFUSED_PREFIX = "/refused"
 const REFUSED_STATUS = 401
 const API_KEY = "sk-e2e-canary-models-4417"
 const NODES = "/api/nodes"
-const GPU = "g".repeat(43)
+const GPU = testNodeId("gpu")
 const GPU_MODELS = `/api/n/${GPU}/manage/models`
 const GPU_HUB_MODELS = `/api/nodes/${GPU}/hub-models`
 const LENT = "hub-judge"

@@ -37,7 +37,7 @@ use super::{Agent, CWD, FIRST_EPOCH, MODEL, NoSessions, WAIT, WEBSOCKET_SCHEME, 
 use crate::acp_socket::{NativeJoin, NativeServing};
 use crate::link::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link};
 use crate::link::moves::Moves;
-use crate::link::registry::{Grant, node_id};
+use crate::link::registry::Grant;
 use crate::link::{LINK_PATH, hello, now_ms};
 use crate::node::{AcpClient, Node};
 use crate::sessions::tests::Message as StoredMessage;
@@ -176,7 +176,7 @@ impl NativeLink {
             authorize: Arc::new(|_| Ok(())),
         };
         let instance = random_id().unwrap();
-        let node_key = node_id(identity.public());
+        let node_key = identity.public().node_id().to_string();
         let hub_key = node_session.peer_identity().clone();
         let (node_link, node_driver) = Link::start(
             node_session,
@@ -207,7 +207,7 @@ impl NativeLink {
                 kind: ProcessKind::Headless,
             },
             projects: Arc::new(projects_of(&StateDir::from_path(node_root))),
-            node_key: node_key.clone(),
+            node_key: identity.public().node_id(),
             moves: Moves {
                 instance,
                 tenures: Arc::default(),

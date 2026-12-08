@@ -352,6 +352,8 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   })
   // Off from a reset until the replay that follows it ends, so a replay fires no side effect again.
   let live = true
+  // From where the replay holds output no page received, whose queries still wait for an answer.
+  let answering = false
   let reportsChanges = false
   const report = () => void host.input(SCHEME_REPORT[appearance], false)
   const handlers = [
@@ -371,12 +373,12 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     ...(options.advertisesClipboard
       ? [xterm.parser.registerDcsHandler(CAPABILITY_QUERY, (data) => {
           const answers = capabilityAnswers(data)
-          if (live && answers !== "") void host.input(answers, false)
+          if ((live || answering) && answers !== "") void host.input(answers, false)
           return true
         })]
       : []),
     // xterm tries the newest handler first, so replay swallows even the scheme query.
-    ...quietQueries(xterm, () => !live),
+    ...quietQueries(xterm, () => !live && !answering),
   ]
   const prompts = new PromptMarks()
   /** Answers a live query into the stream that asked, as the host reads the clipboard for it. */
@@ -540,6 +542,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   const stopTyping = options.keyboardAppKeys ? typeKeyboardAppKeys(element, xterm) : () => undefined
   const act = (mark: ScreenMark) => {
     if (mark.kind === "echoed") predict({ kind: "echoed", seq: mark.seq, grid })
+    else if (mark.kind === "answering") answering = true
     else {
       live = true
       if (reportsChanges) report()
@@ -567,6 +570,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
     reset: () => {
       generation++
       live = false
+      answering = false
       predictor = startPredictor(predictor.setting)
       overlay.draw([])
       releaseAll()

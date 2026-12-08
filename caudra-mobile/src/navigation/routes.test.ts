@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
 
-import { nodeIdSchema } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { pushTarget } from "@/push/route"
 import type { HandoffSource } from "@/dispatch/handoff"
 import { chatHref, handoffHref, handoffOf, INBOX_ROUTE, pushHref, queueHref, queuePlaceOf, SETTINGS_ROUTE, watchHref } from "~/navigation/routes"
 
-const NODE = nodeIdSchema.parse("n".repeat(43))
+const NODE = testNodeId("node")
 const SESSION = "ses_1"
 
 test("Watch names the hub commission, not its current session or machine", () => {

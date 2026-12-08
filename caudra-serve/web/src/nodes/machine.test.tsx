@@ -1,15 +1,16 @@
 import { expect, test } from "bun:test"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE, shortNodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { MachineChip, MachineName, REACH_TEXT } from "#web/nodes/machine"
 import { createAppStore, machineOf, StoreContext, type AppStore, type Reach } from "@/store"
 
 const SESSION = "s1"
 const LABEL = "build box"
-const NODE = nodeIdSchema.parse("r".repeat(43))
-const SHORT_LABEL = "rrrrrrrr…"
+const NODE = testNodeId("node")
+const SHORT_LABEL = shortNodeId(NODE)
 const HUB = "Studio"
 
 const LISTED: LinkedNode = {

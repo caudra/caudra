@@ -23,7 +23,8 @@ import {
   type TokenStorage,
 } from "@/store"
 import { LINK_LOST_CLOSE } from "@/lib/link-end"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { instanceKey } from "@/nodes/routing"
 import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessions/api"
@@ -43,7 +44,7 @@ import { MESSAGE_ID } from "@/test/ids"
 
 const HELD_PATH = heldPath()
 const TERMINALS_PATH = terminalsPath()
-const LINKED = nodeIdSchema.parse("L".repeat(43))
+const LINKED = testNodeId("linked")
 const INSTANCE = "i-linked"
 const SECOND_INSTANCE = "i-second"
 

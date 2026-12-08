@@ -10,6 +10,7 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use caudra_agent::memory::store::MemoryError;
 use caudra_agent::memory::sync::{HubSync, SyncError};
+use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::memory_collections::Collection;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -174,7 +175,7 @@ async fn share(
     State(state): State<Arc<AppState>>,
     Path((collection, node)): Path<(String, String)>,
 ) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, node, true).await
+    change(&state, &collection, canonical_id::<Node>(&node), true).await
 }
 
 /// `DELETE /api/memory/collections/{collection}/members/{node}`: stops
@@ -183,7 +184,7 @@ async fn unshare(
     State(state): State<Arc<AppState>>,
     Path((collection, node)): Path<(String, String)>,
 ) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, node, false).await
+    change(&state, &collection, canonical_id::<Node>(&node), false).await
 }
 
 async fn change(

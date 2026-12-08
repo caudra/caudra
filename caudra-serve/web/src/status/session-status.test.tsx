@@ -3,7 +3,8 @@ import type { ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "#web/components/ui/sidebar"
-import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import { SELF_NODE, shortNodeId } from "@/lib/node"
+import { testNodeId } from "@/test/ids"
 import { IN_TERMINAL, SessionHolder, shellsLabel, subagentsLabel } from "#web/status/session-status"
 import type { PaneState, SessionStatus as Status } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
@@ -12,8 +13,8 @@ import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 const ID = "s1"
 const STATUS_LINE = 'data-testid="session-status"'
 const NOT_LISTED = 3
-const NODE = nodeIdSchema.parse("r".repeat(43))
-const NODE_SHORT = "rrrrrrrr…"
+const NODE = testNodeId("node")
+const NODE_SHORT = shortNodeId(NODE)
 const NODE_NAME = 'data-testid="status-node"'
 const LOCAL_NODE: LinkedNode = {
   id: NODE,
