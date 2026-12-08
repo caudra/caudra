@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react"
 import { Link, Outlet, useRouterState } from "@tanstack/react-router"
 import { cn } from "cn"
-import { ArrowLeftIcon, BellIcon, BlocksIcon, ChartColumnIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon, XIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, BellIcon, BlocksIcon, ChartColumnIcon, KeyRoundIcon, LibraryBigIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import { NOTIFICATIONS } from "#web/components/settings-menu"
 import { Button } from "#web/components/ui/button"
@@ -10,6 +10,7 @@ import { DocsLinks } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
 import { ENV_TITLE } from "@/env/text"
 import { HUB_CREDENTIALS } from "@/hub-credentials/text"
+import { LIBRARY_TITLE } from "@/library/text"
 import { MCP_SERVERS } from "@/mcp-servers/text"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useCloseFleetDocs, useFleetDocs, useLeaveFleet } from "#web/router"
@@ -20,13 +21,14 @@ export const WORKSPACE = "Workspace"
 export const SERVER_PAGES = "Server"
 export const DOCS = "Docs"
 export const CLOSE_DOCS = "Close docs"
-export type FleetAddress = "/nodes" | "/usage" | "/hub/credentials" | "/hub/mcp" | "/hub/env" | "/hub/devices" | "/hub/integrations" | "/hub/apps" | "/hub/connect" | "/hub/push"
+export type FleetAddress = "/nodes" | "/usage" | "/hub/credentials" | "/hub/mcp" | "/hub/env" | "/hub/library" | "/hub/devices" | "/hub/integrations" | "/hub/apps" | "/hub/connect" | "/hub/push"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
   { id: "usage", to: "/usage", label: "Usage", icon: ChartColumnIcon },
   { id: "credentials", to: "/hub/credentials", label: HUB_CREDENTIALS, icon: KeyRoundIcon },
   { id: "mcp", to: "/hub/mcp", label: MCP_SERVERS, icon: ServerCogIcon },
   { id: "env", to: "/hub/env", label: ENV_TITLE, icon: VariableIcon },
+  { id: "library", to: "/hub/library", label: LIBRARY_TITLE, icon: LibraryBigIcon },
   { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon },
   { id: "integrations", to: "/hub/integrations", label: "Integrations", icon: PlugIcon },
   { id: "apps", to: "/hub/apps", label: "Apps", icon: BlocksIcon },

@@ -11,6 +11,7 @@ import { LOADING_CREDENTIALS, LOADING_SETTINGS, REVOKED_CREDENTIALS, selectAll }
 import { PAGE_SIZE } from "@/lib/pages"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
+import { LIBRARY_READ_OPERATION } from "@/library/api"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath, schemaPath, settingsPath, type SettingField } from "@/settings/api"
 import { USES_REFERENCE } from "@/settings/form"
@@ -119,7 +120,7 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
 }
 
 test("a node's pages name it and mark the section shown", async () => {
-  await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>)
+  await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>, [NODE], CREDENTIALS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [LIBRARY_READ_OPERATION] } })
 
   expect(document.querySelector("h1")?.textContent).toBe(NODE.label)
   const tabs = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Node pages"] a')]
@@ -130,8 +131,18 @@ test("a node's pages name it and mark the section shown", async () => {
     [`/nodes/${GPU}/models`, null],
     [`/nodes/${GPU}/mcp`, null],
     [`/nodes/${GPU}/env`, null],
+    [`/nodes/${GPU}/library`, null],
     [`/nodes/${GPU}/settings`, null],
   ])
+})
+
+test.each([
+  ["hides it elsewhere", "credentials", false],
+  ["keeps it on its own address", "library", true],
+] as const)("a node that does not let the page read its library %s", async (_, section, shown) => {
+  await mountAt(`/nodes/${GPU}/${section}`, <NodePage>{null}</NodePage>, [NODE], CREDENTIALS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [] } })
+
+  expect(document.querySelector('nav[aria-label="Node pages"] a[data-testid="node-section-library"]') !== null).toBe(shown)
 })
 
 test("a settings section's address marks the Settings tab", async () => {

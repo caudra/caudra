@@ -44,6 +44,8 @@
   "hub-mcp": "serve#hub-mcp-servers",
   "node-env": "serve#node-env-and-secrets",
   "hub-env": "serve#hub-env-and-secrets",
+  "library": "skills#hub-library",
+  "node-library": "skills#hub-library",
   "mcp-sign-in": "mcp#sign-in-from-the-web",
   "mcp-project-trust": "mcp#project-server-trust",
   "apps": "apps#how-an-app-is-made",
