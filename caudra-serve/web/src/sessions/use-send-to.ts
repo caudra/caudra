@@ -26,7 +26,7 @@ import { NOT_LISTED, useActiveOutside } from "@/sessions/use-organized"
 import { readVisits } from "@/sessions/visits"
 import { linkedMachines, StoreContext, useApp } from "@/store"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
-import { usePanel } from "#web/router"
+import { useOpenSession, usePanel } from "#web/router"
 
 export const OPEN_CHAT = "Open chat"
 export const SEARCH_DELAY_MS = 250
@@ -90,6 +90,7 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   const place = useApp(useKept((state) => sourcePlace(state, source)))
   const open = useApp((state) => state.open)
   const focusTab = useApp((state) => state.focusCenterTab)
+  const openSession = useOpenSession()
   const startSession = useApp((state) => state.newSession)
   const rememberTarget = useApp((state) => state.rememberTarget)
   const rememberProject = useApp((state) => state.rememberProject)
@@ -97,6 +98,7 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
   const show = (to: Candidate) => {
     open({ id: to.id, title: to.title, cwd: to.cwd, node: to.node, ...(to.instance === undefined ? {} : { instance: to.instance }) }, "tab")
     focusTab(chatTabId(to.id))
+    openSession(to.id)
     if (phone) setPanel("chat")
   }
   /** Adds `made` to `to`. Open chat takes the focus out of the toast first: the toaster hands it

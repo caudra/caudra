@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { act, type ReactNode } from "react"
+import { act, type MouseEvent as ReactMouseEvent, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { EditorView } from "@codemirror/view"
@@ -13,6 +13,8 @@ import { createAppStore, StoreContext } from "@/store"
 import { CiteSelection } from "#web/chat/cite"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
+import { toastsFromNow } from "#web/test/toasts"
+import { OPEN_CHAT } from "#web/sessions/use-send-to"
 import { appRouter } from "#web/router"
 import { AppDetailPage } from "./app-detail"
 import { DISMISS } from "./parts"
@@ -309,7 +311,7 @@ test("a file shown again from another revision splits its lines by its own line 
   expect((await editorView()).state.doc.lines).toBe(LF_LINES.length)
 })
 
-test("lines added from the Source tab join the session the app adds to, never another chat's", async () => {
+test("lines added from the Source tab join the session the app adds to, never another chat's, and Open chat leaves the page for it", async () => {
   const { router, store } = await mount(
     <>
       <AppDetailPage name={APP} />
@@ -331,9 +333,15 @@ test("lines added from the Source tab join the session the app adds to, never an
   const offers = [...document.querySelectorAll<HTMLElement>("[data-cite-offer]")]
   expect(offers.map((offer) => offer.textContent)).toEqual([ADD_TO_TARGET])
 
+  const toasts = toastsFromNow()
   await act(async () => offers[0]!.querySelector("button")!.click())
 
   const quoted = (session: string) => (store.getState().drafts[session]?.attachments ?? []).map((item) => item.name)
   expect(quoted(SHOWN_SESSION)).toEqual([sourceContext(APP, ACTIVE_REVISION, ENTRY, { text: NEW_SOURCE.trimEnd(), from: 1, to: 1 }).label])
   expect(quoted(OTHER_SESSION)).toEqual([])
+  expect(router.state.location.pathname, "the page stays in front").toBe(`/hub/apps/${APP}`)
+  const action = toasts().flatMap((entry) => ("action" in entry && entry.action && typeof entry.action === "object" && "onClick" in entry.action ? [entry.action] : []))[0]!
+  expect(action.label).toBe(OPEN_CHAT)
+  await act(async () => action.onClick({ currentTarget: document.createElement("button") } as unknown as ReactMouseEvent<HTMLButtonElement>))
+  expect(router.state.location.pathname).toBe(`/sessions/${SHOWN_SESSION}`)
 })
