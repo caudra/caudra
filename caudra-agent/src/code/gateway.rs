@@ -309,6 +309,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::host(ctx)),
         super::hooks::module(ctx),
         Arc::new(ToolModule::browser(ctx)),
+        super::integrations::module(),
     ];
     if ctx.config.builtin_skills.pstack {
         modules.push(Arc::new(PstackModule));

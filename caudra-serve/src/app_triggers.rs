@@ -46,21 +46,26 @@ use axum::extract::{Path as RoutePath, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use caudra_agent::apps::health::{Dependencies, DependencyStamp};
 use caudra_agent::apps::host::AgentAppHost;
 use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
+use caudra_apps::health::preflight;
 use caudra_apps::host::StopHandle;
+use caudra_apps::meta::AppMeta;
 use caudra_apps::notify::{PUSH_OFF, QUEUED as NOTICE_QUEUED};
 use caudra_apps::sessions::framed_prompt;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
-    ConnectionCall, FailureKind, Fired, HostFailure, HttpAnswer, MessageRequest, NotifyRequest,
-    OutboundRequest, Received, Reply, Secret, ToolSpec, TriggerPolicy, Unreceived,
+    ConnectionCall, DecisionCall, DecisionFailure, FailureKind, Fired, HostFailure, HttpAnswer,
+    McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest, Received,
+    Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
+use caudra_storage::apps::AppBinding;
 use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -75,7 +80,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::{AcpInput, AcpOutput, SOCKET_LIMITS};
 use crate::events::StatusFeed;
 use crate::mail_ingress::MailIngress;
-use crate::push::{AppNotice, AppNotices, NoticesBusy};
+use crate::push::{AppNotice, AppNotices, NoticeTitle, NoticesBusy};
 use crate::routes::AppState;
 
 pub(crate) const WEBHOOK_PATH: &str = "/apps/webhooks/{app}/{trigger}";
@@ -663,7 +668,7 @@ impl AppHost for TriggerHost<'_> {
         };
         let notice = AppNotice {
             app: self.app.to_owned(),
-            title: request.title,
+            title: NoticeTitle::Handler(request.title),
             text: request.text,
         };
         notices
@@ -672,6 +677,17 @@ impl AppHost for TriggerHost<'_> {
         let (app, trigger) = (self.app, self.trigger);
         tracing::info!(%app, %trigger, "an app's handler pushed a notification");
         Ok(NOTICE_QUEUED.to_owned())
+    }
+
+    /// Logged under the trigger that fired, `on_commission_finished` included.
+    fn decide(&self, mut call: DecisionCall) -> Result<Value, DecisionFailure> {
+        call.origin.runner = self.trigger.to_owned();
+        call.origin.handler = true;
+        self.host.decide(call)
+    }
+
+    fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
+        self.host.mcp(call)
     }
 
     fn watch(&self, stop: StopHandle) {
@@ -728,6 +744,8 @@ pub(crate) struct Triggers {
     received: Notify,
     deliveries: Arc<Semaphore>,
     routes: Mutex<HashMap<String, RouteWindow>>,
+    /// What apps depended on at the last pass, which held-back occurrences wait to move.
+    stamp: Mutex<Option<DependencyStamp>>,
     /// How many passes ended, which a test waits on for a run to settle.
     #[cfg(test)]
     passes: watch::Sender<u64>,
@@ -750,6 +768,7 @@ impl Triggers {
             received: Notify::new(),
             deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
             routes: Mutex::default(),
+            stamp: Mutex::default(),
             #[cfg(test)]
             passes: watch::Sender::new(0),
         }
@@ -833,6 +852,8 @@ impl Triggers {
         {
             tracing::warn!(%error, "could not prune the apps' settled occurrences");
         }
+        self.release_on_change(&apps, clock());
+        let dependencies = Dependencies::read(&self.state_dir);
         let claim = match apps.claim(&self.holder, clock(), &policy, CLAIM_BATCH) {
             Ok(claim) => claim,
             Err(error) => {
@@ -849,7 +870,8 @@ impl Triggers {
                     web_secrets(),
                     Some(connections(&self.state_dir)),
                     cancel.clone(),
-                ),
+                )
+                .serving_in(Some(self.state_dir.clone())),
                 apps: &apps,
                 commissioner: &self.commissioner,
                 mail: self.mail.as_deref(),
@@ -861,8 +883,12 @@ impl Triggers {
             let denied = |spec: &ToolSpec, event: &Value| {
                 trigger_refusal(load_global_permissions(), &occurrence.app, spec, event)
             };
+            let ready = |meta: &AppMeta, revision: &Revision, bindings: &[AppBinding]| {
+                let context = dependencies.context(clock(), apps.stalled_after());
+                preflight(meta, revision, bindings, &context)
+            };
             let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
-            match apps.fire(occurrence, &self.holder, &policy, &host, &denied) {
+            match apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready) {
                 Ok(Fired::Ran(invocation)) => {
                     tracing::info!(%app, %trigger, occurrence = %key, run = %invocation.run, "an app's trigger ran");
                 }
@@ -871,6 +897,12 @@ impl Triggers {
                 }
                 Ok(Fired::Failed(reason)) => {
                     tracing::warn!(%app, %trigger, occurrence = %key, %reason, "an app's trigger occurrence failed before its run started");
+                }
+                Ok(Fired::NeedsSetup(detail)) => {
+                    tracing::info!(%app, %trigger, occurrence = %key, %detail, "refused an app's trigger occurrence: the app needs setup");
+                }
+                Ok(Fired::Waiting(detail)) => {
+                    tracing::info!(%app, %trigger, occurrence = %key, %detail, "an app's trigger occurrence waits: the app needs setup");
                 }
                 Ok(Fired::LeaseLost) => {
                     tracing::warn!(%app, %trigger, occurrence = %key, "another server leased an app's trigger occurrence first; nothing ran");
@@ -884,6 +916,30 @@ impl Triggers {
         Pass {
             next,
             full: claim.full,
+        }
+    }
+
+    /// Makes the occurrences this server holds back for a dependency leasable again at `now_ms`
+    /// when what apps depend on moved since the last pass.
+    fn release_on_change(&self, apps: &Apps, now_ms: u64) {
+        let stamp = DependencyStamp::read(&self.state_dir);
+        let moved = self
+            .stamp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(stamp.clone())
+            .is_some_and(|before| before != stamp);
+        if !moved {
+            return;
+        }
+        match apps.release_held_back(&self.holder, now_ms) {
+            Ok(0) => {}
+            Ok(released) => {
+                tracing::info!(%released, "what apps depend on changed: retrying the occurrences that waited on it");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not release the apps' occurrences that wait on a dependency");
+            }
         }
     }
 
@@ -1098,11 +1154,13 @@ mod tests {
 
     use axum::response::IntoResponse;
     use caudra_agent::AgentMode;
+    use caudra_agent::apps::mcp::{DISCOVERY_TIMEOUT, install, stub_pool};
     use caudra_agent::apps::shared;
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::apps::TRIGGER_ASKED;
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
-    use caudra_apps::bindings::{Holder, session_binding};
+    use caudra_apps::bindings::{Holder, mcp_binding, session_binding};
+    use caudra_apps::meta::McpRole;
     use caudra_apps::sessions::framed_prompt;
     use caudra_apps::testing::TEST_MESSAGE_STATUS;
     use caudra_apps::webhook::{
@@ -1136,7 +1194,7 @@ mod tests {
         now_ms,
     };
     use crate::events::{Activity, StatusFeed};
-    use crate::push::{AppNotice, AppNotices};
+    use crate::push::{AppNotice, AppNotices, NoticeTitle};
     use crate::test_server::{
         OWN_CONFIG_DONE, OWN_CONFIG_ENV, TestServer, in_own_config, private_dir,
     };
@@ -1202,6 +1260,28 @@ mod tests {
     const BELL: &str = "bell";
     const TEXT_MARK: &str = "TEXT";
     const BELL_TEXT: &str = "It is on the hour.";
+    const READER: &str = "reader";
+    const TRACKER: &str = "tracker";
+    const LINEAR: &str = "linear";
+    const LIST_ISSUES: &str = "list_issues";
+    const ISSUE: &str = "PROJ-1 Fix reconnect";
+    const READER_SOURCE: &str = r#"export const meta = {
+  name: "reader",
+  description: "Reads the issues every hour.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
+  uses: { mcp: { tracker: { server: "linear", tools: ["list_issues"] } } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  const answer = await ctx.mcp.tracker.call("list_issues", { team: "core" });
+  await ctx.state.put("issues", answer.text);
+}
+"#;
 
     const TELLER_SOURCE: &str = r#"export const meta = {
   name: "teller",
@@ -1916,6 +1996,67 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         println!("{OWN_CONFIG_DONE}");
     }
 
+    #[test]
+    fn a_handler_calls_the_mcp_tool_its_role_was_granted() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
+        let runtime = Runtime::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_path_buf());
+        let pool = Arc::new(stub_pool(
+            LINEAR,
+            &[(LIST_ISSUES, true)],
+            json!({ "content": [{ "type": "text", "text": ISSUE }] }),
+        ));
+        install(&state_dir, Arc::clone(&pool));
+        let server = pool
+            .server(
+                LINEAR,
+                Instant::now() + DISCOVERY_TIMEOUT,
+                &CancelToken::none(),
+            )
+            .unwrap()
+            .unwrap();
+        let role = McpRole {
+            name: TRACKER.to_owned(),
+            server: Some(LINEAR.to_owned()),
+            tools: vec![LIST_ISSUES.to_owned()],
+        };
+        let apps = shared(&state_dir).unwrap();
+        apps.publish(
+            &bundle(READER_SOURCE),
+            None,
+            &[mcp_binding(&role, &server, "").unwrap()],
+        )
+        .unwrap();
+        let triggers = Triggers::new(
+            state_dir,
+            Commissioner::new(
+                |_, _, _| false,
+                runtime.handle().clone(),
+                StatusFeed::default(),
+            ),
+            None,
+            None,
+        );
+
+        triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
+
+        let runs = trigger_runs(&apps, READER);
+        let [run] = &runs[..] else {
+            panic!("{RUN_AS_TRIGGER}: {runs:?}");
+        };
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.outcome);
+        let effects: Value = serde_json::from_str(run.effects.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            effects,
+            json!([{ "kind": "mcp", "role": TRACKER, "server": LINEAR, "tool": LIST_ISSUES }])
+        );
+        assert_eq!(pool.observed(LINEAR).unwrap().calls, 0);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
     #[test_case(true, BELL_TEXT, json!({ "kind": "notify", "status": NOTICE_QUEUED }), true ; "pushed")]
     #[test_case(false, BELL_TEXT, json!({ "kind": "notify", "status": PUSH_OFF }), false ; "push_off")]
     fn a_handlers_notification_reaches_the_notifier_under_the_apps_name(
@@ -1955,7 +2096,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         assert_eq!(effects, json!([effect]));
         let expected = heard.then(|| AppNotice {
             app: BELL.to_owned(),
-            title: Some(HOURLY.to_owned()),
+            title: NoticeTitle::Handler(Some(HOURLY.to_owned())),
             text: text.to_owned(),
         });
         assert_eq!(waiting.try_recv().ok(), expected);

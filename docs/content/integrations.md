@@ -5,7 +5,7 @@ description: "Review pull requests on GitHub, GitLab, Gitea, Forgejo, and Codebe
 
 Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub, GitLab, Gitea, Forgejo, and Codeberg you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With every service you find issues and hand them to a session.
 
-Integrations are part of the [web server](/docs/serve/), which is experimental. The agent does not use them directly. It keeps using `gh`, `glab`, its shell, and your [MCP servers](/docs/mcp/). An [app](/docs/apps/#connections) can call a service through one of your connections without seeing its token.
+Integrations are part of the [web server](/docs/serve/), which is experimental. The agent can call a service through one of your connections with the `code` tool's [`integrations` module](#agent-access), and an [app](/docs/apps/#connections) can too. Neither sees the connection's token.
 
 | Service | What you can do |
 | --- | --- |
@@ -172,6 +172,30 @@ The parent directory must exist, and the new folder must not exist or must be em
 A project with no remote on a connected host shows **Publish to** and the service name, such as **Publish to GitHub**. In the sidebar it is in the project row's **⋯** menu and its right-click menu, and in the Changes panel it is in **More Actions**. Pick the owner, which is your account or one of your organizations or groups, a name, an optional description, and whether it is private. **Publish** creates the repository, adds it as the remote `origin`, or as `github` or `gitlab` when `origin` exists, and pushes the current branch with its upstream set.
 
 If the repository was created but the push failed, the form says so and **Retry push** pushes again without creating another repository.
+
+## Agent access
+
+The [`code`](/docs/code/) tool's `integrations` module lets the agent use the connections saved on the machine its session runs on, whether or not `caudra serve` runs:
+
+| Call | What it does |
+|---|---|
+| `integrations.list()` | The saved connections, each with its `id`, `service`, `label` such as `alice on github.com`, and the user it signs in as |
+| `integrations.request(connection, method, path, { query?, headers?, json?, body?, timeout? })` | Sends one request to the service's REST API and returns `{ status, headers, text, json? }` |
+| `integrations.issue(connection, key, { repo? })` | Reads one issue with its body and comments |
+| `integrations.search(connection, query, { cursor?, repo? })` | Returns one page of issues, `{ items, next_cursor }`. An empty query lists the open issues assigned to the connection's user |
+
+A call names a connection by its id or its label. `request` follows the rules of an app's [connection requests](/docs/apps/#connections): a path under the API root, the same short list of headers, no `sudo` or `_method` query parameter, bodies up to 1 MiB, and a timeout of at most 30 seconds. `issue` and `search` take `repo` as an app's calls do. Caudra adds the token and hides it as `[secret:connection:<label>]` in every answer and error.
+
+`list()` never asks. Every other call asks as the `code` tool, scoped to `integration:<service>:<label>`, such as `integration:github:alice on github.com`. A rule matches the scope by prefix, so `integration:github:*` covers every GitHub connection, and `integration:jira:*` every Jira connection:
+
+```toml
+[code]
+deny = ["integration:jira:*"]
+```
+
+GET and HEAD requests, `issue()`, and `search()` are reads at low risk, and plan mode and [read-only agents](/docs/permissions/#read-only-agents) allow them. Every other method changes the service. POST, PUT, and PATCH are medium risk, DELETE is high risk, and plan mode refuses all four. A write prompt shows the method, the path, and the start of what the call sends, or the GraphQL operation it runs. A write never runs again when a session resumes. When a write times out after Caudra sent it, the error says it may have taken effect, so check the service before the agent tries again.
+
+Answers hold the service's data, such as issue text other people wrote. Caudra treats the `code` tool's result as untrusted and [screens it](/docs/permissions/#decision-engine-advice) like any other.
 
 ## GitHub
 

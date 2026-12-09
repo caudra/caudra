@@ -1,4 +1,5 @@
 import type { ConfirmRequest, Confirmation } from "@/apps/api"
+import { boundText, grantText } from "@/apps/text"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import {
   AlertDialog,
@@ -34,9 +35,9 @@ export function ConfirmDialog({ app, request, answer }: { app: string; request: 
             <ul className="flex flex-col gap-1" data-testid="app-confirm-connections">
               {request.connections.map((connection) => (
                 <li key={connection.role} className="rounded-md border px-2 py-1">
-                  <span className="font-medium">{connection.label}</span> ({connection.service}) as {connection.identity}
+                  <span className="font-medium">{boundText(connection)}</span>
                   <span className="block text-xs text-muted-foreground">
-                    Connection {connection.connection}, role {connection.role}: {connection.methods.join(", ")}
+                    Connection {connection.connection}, role {connection.role}: {grantText(connection)}
                   </span>
                 </li>
               ))}

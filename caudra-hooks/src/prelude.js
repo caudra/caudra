@@ -165,6 +165,8 @@
     part !== null && typeof part === "object" && !(part instanceof Untrusted) ? stringify(part) : String(part);
   define("log", (...parts) => action("log", [parts.map(shown).join(" ")]));
   define("git_compare", (base) => action("git_compare", [base]));
+  define("decide", (input, questions, options) => action("decide", [input, questions, options ?? null]));
+  define("rerank", (query, candidates, options) => action("rerank", [query, candidates, options ?? null]));
   define("now", () => syncJson("now", []));
   define("skip", ending("skip"));
   define("done", ending("done"));

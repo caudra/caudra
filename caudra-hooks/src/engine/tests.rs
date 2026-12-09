@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::time::Instant;
 
 use serde_json::json;
 use test_case::test_case;
@@ -10,7 +11,7 @@ use crate::event::{
     Admission, ArmedReason, Audience, Delivery, EventDetail, MessageDetail, SenderKind,
     SessionStatus, SessionView, WorkView,
 };
-use crate::host::{GoalSet, HostResult};
+use crate::host::{GoalSet, HostResult, NO_DECISIONS};
 use crate::limits::LimitReason;
 use crate::state::MAX_STATE_BYTES;
 use crate::untrusted::{DELIMITER_REPLACEMENT, TEXT_TAG, TOKEN_CLOSE, TOKEN_OPEN};
@@ -66,6 +67,8 @@ const EXPECTED_FAILURE: &str = "expected a failed firing";
 const EXPECTED_CHECK: &str = "expected a type error";
 const GIT_HEAD: &str = "1111111111111111111111111111111111111111";
 const GIT_BASE_HEAD: &str = "2222222222222222222222222222222222222222";
+const DECISION_NAME: &str = "release";
+const PROBABILITY: f64 = 0.75;
 
 type Responder = Box<dyn Fn(&ActionRequest) -> HostResult<ActionReply>>;
 
@@ -87,8 +90,10 @@ struct Probe {
     interruption: Option<Interruption>,
     stop_on_watch: bool,
     respond: Responder,
+    decision: Option<Value>,
     admitted: Cell<u32>,
     requests: RefCell<Vec<(CallSite, ActionRequest)>>,
+    decided: RefCell<Vec<(DecisionKind, Map<String, Value>)>>,
 }
 
 impl HookHost for Probe {
@@ -98,6 +103,18 @@ impl HookHost for Probe {
 
     fn git_compare(&self, _base: &str) -> Result<Option<GitCompare>, Failure> {
         self.comparison.clone()
+    }
+
+    fn decide(
+        &self,
+        kind: DecisionKind,
+        arguments: Map<String, Value>,
+        _deadline: Instant,
+    ) -> Result<Value, Failure> {
+        self.decided.borrow_mut().push((kind, arguments));
+        self.decision
+            .clone()
+            .ok_or_else(|| Failure::new(FailureKind::Unavailable, NO_DECISIONS))
     }
 
     fn interrupted(&self) -> Option<Interruption> {
@@ -157,8 +174,17 @@ fn answering(respond: impl Fn(&ActionRequest) -> HostResult<ActionReply> + 'stat
         interruption: None,
         stop_on_watch: false,
         respond: Box::new(respond),
+        decision: None,
         admitted: Cell::default(),
         requests: RefCell::default(),
+        decided: RefCell::default(),
+    }
+}
+
+fn deciding(answer: Value) -> Probe {
+    Probe {
+        decision: Some(answer),
+        ..probe()
     }
 }
 
@@ -1144,6 +1170,100 @@ fn git_compare_costs_no_action_and_its_query_limit_cannot_be_caught() {
     assert_eq!(
         stop_of(&past),
         (StopKind::FiringLimit, GIT_QUERIES_EXCEEDED)
+    );
+}
+
+#[test]
+fn decide_answers_are_trusted_and_its_input_goes_as_plain_text() {
+    let probe = deciding(json!({
+        "answers": [{ "type": "predicate", "name": DECISION_NAME, "probability": PROBABILITY }],
+        "by_name": { DECISION_NAME: { "type": "predicate", "name": DECISION_NAME, "probability": PROBABILITY } },
+    }));
+    let outcome = run(
+        &probe,
+        &format!(
+            r#"const decided = await decide({{ title: event.session.title }}, [{{ type: "predicate", name: "{DECISION_NAME}", instructions: "Is `title` about a release?" }}], {{ timeout_ms: 500 }});
+const answer = decided.by_name["{DECISION_NAME}"];
+if (answer?.type === "predicate") state.probability = answer.probability;
+await message("answered");"#
+        ),
+    );
+    assert_eq!(committed(outcome), json!({ "probability": PROBABILITY }));
+    let decided = probe.decided.take();
+    assert_eq!(decided.len(), 1);
+    let (kind, arguments) = &decided[0];
+    assert_eq!(*kind, DecisionKind::Decide);
+    assert_eq!(arguments[ARG_INPUT], json!({ "title": TITLE }));
+    assert_eq!(arguments[ARG_QUESTIONS][0]["name"], json!(DECISION_NAME));
+    assert_eq!(arguments[OPT_TIMEOUT], json!(500));
+    assert_eq!(probe.requests().len(), 1);
+}
+
+#[test]
+fn rerank_takes_untrusted_query_and_candidates() {
+    let probe = deciding(json!([{ "index": 0, "score": PROBABILITY }]));
+    let outcome = run(
+        &probe,
+        r#"const ranked = await rerank(event.session.title, [event.session.title, "other"], { top_k: 1 }); state.first = ranked[0]?.index;"#,
+    );
+    assert_eq!(committed(outcome), json!({ "first": 0 }));
+    let decided = probe.decided.take();
+    let (kind, arguments) = &decided[0];
+    assert_eq!(*kind, DecisionKind::Rerank);
+    assert_eq!(arguments[ARG_QUERY], json!(TITLE));
+    assert_eq!(arguments[ARG_CANDIDATES], json!([TITLE, "other"]));
+    assert_eq!(arguments[OPT_TOP_K], json!(1));
+}
+
+#[test_case(r#"await decide({}, [{ type: "predicate", name: "x", instructions: event.session.title as any }]);"#; "question")]
+#[test_case(r#"await decide({}, [], { model: event.session.title as any });"#; "option")]
+fn untrusted_decision_questions_stop_the_firing(body: &str) {
+    let probe = deciding(json!({}));
+    let outcome = run(&probe, body);
+    assert_eq!(
+        stop_of(&outcome),
+        (StopKind::Untrusted, UNTRUSTED_QUESTIONS)
+    );
+    assert!(probe.decided.take().is_empty());
+}
+
+#[test_case("decide({}, [])"; "decide")]
+#[test_case("rerank(\"need\", [])"; "rerank")]
+fn decisions_without_an_engine_are_catchable(call: &str) {
+    let outcome = run(
+        &probe(),
+        &format!(
+            "try {{ await {call}; }} catch (error) {{ state.kind = (error as HookError).kind; }}"
+        ),
+    );
+    assert_eq!(
+        committed(outcome),
+        json!({ "kind": FailureKind::Unavailable.as_str() })
+    );
+}
+
+#[test]
+fn decisions_cost_no_action_and_their_query_limit_cannot_be_caught() {
+    let probe = Probe {
+        admission: Err(refusal(LimitReason::MaxPerHour)),
+        ..deciding(json!([]))
+    };
+    let within = run(
+        &probe,
+        &format!(
+            "for (let i = 0; i < {MAX_DECISION_QUERIES}; i++) {{ await (i % 2 ? decide({{}}, []) : rerank(\"need\", [])); }}"
+        ),
+    );
+    assert_eq!((within.end, within.charged), (FiringEnd::Completed, false));
+    let past = run(
+        &probe,
+        &format!(
+            "try {{ for (let i = 0; i <= {MAX_DECISION_QUERIES}; i++) {{ await rerank(\"need\", []); }} }} catch {{ state.caught = true; }}"
+        ),
+    );
+    assert_eq!(
+        stop_of(&past),
+        (StopKind::FiringLimit, DECISION_QUERIES_EXCEEDED)
     );
 }
 

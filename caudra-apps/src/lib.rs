@@ -5,11 +5,13 @@
 pub mod bindings;
 pub mod bundle;
 pub mod connections;
+pub mod decisions;
 pub mod engine;
 pub mod health;
 pub mod host;
 mod http;
 pub mod invoke;
+pub mod mcp;
 pub mod meta;
 pub mod notify;
 pub mod schedule;
@@ -24,16 +26,19 @@ pub mod validate;
 pub mod webhook;
 
 pub use bundle::{Bundle, BundleError};
+pub use decisions::{DecisionCall, DecisionCause, DecisionFailure, DecisionKind, Origin};
 pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Program, ToolError};
 pub use host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
     ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
-    Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_SECRET,
+    Operation, OutboundRequest, Redactor, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS, TRIAL_MCP,
+    TRIAL_SECRET,
 };
 pub use invoke::{
     AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,
     UiAuthority,
 };
+pub use mcp::{McpAnswer, McpCall, McpCause, McpFailure};
 pub use meta::{
     AppMeta, COMMISSION_FINISHED, MetaError, Sessions, ToolSpec, TriggerKind, TriggerSpec, Uses,
     WebhookScheme, parse_app,
@@ -41,8 +46,8 @@ pub use meta::{
 pub use store::{Activation, Active, Published, Revision, RevisionStore, StoreError};
 pub use testing::{TestResult, run_tests};
 pub use triggers::{
-    CommissionOutcome, Due, Fired, MAX_REPLY_BYTES, Received, Reply, TriggerFailure, TriggerPolicy,
-    TriggerView, Unreceived, trigger_views,
+    CommissionOutcome, Due, Fired, MAX_REPLY_BYTES, Preflight, Received, Reply, TriggerFailure,
+    TriggerPolicy, TriggerView, Unreceived, trigger_views,
 };
 pub use validate::{Diagnostic, Report, validate, validate_dir};
 

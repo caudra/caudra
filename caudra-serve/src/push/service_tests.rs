@@ -57,8 +57,8 @@ use super::triggers::{
 };
 use super::vapid::KEY_DIRECTORY;
 use super::{
-    AES128GCM, AppNotice, AppNotices, Live, LiveNotifier, Notifier, Registration, TOPIC, TTL,
-    Topic, URGENCY, URGENCY_HIGH, URGENCY_NORMAL, WebPush,
+    AES128GCM, AppNotice, AppNotices, Live, LiveNotifier, NoticeTitle, Notifier, Registration,
+    TOPIC, TTL, Topic, URGENCY, URGENCY_HIGH, URGENCY_NORMAL, WebPush,
 };
 use crate::Access;
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
@@ -1496,7 +1496,7 @@ fn an_apps_notice_reaches_each_device_under_the_apps_name(quiet: bool) {
     rig.notices
         .send(AppNotice {
             app: NOTICE_APP.to_owned(),
-            title: Some(NOTICE_TITLE.to_owned()),
+            title: NoticeTitle::Handler(Some(NOTICE_TITLE.to_owned())),
             text: NOTICE_TEXT.to_owned(),
         })
         .unwrap();

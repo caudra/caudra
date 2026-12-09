@@ -1,7 +1,7 @@
 import type { AppHealth, AppSummary } from "@/apps/api"
 
 /** Health from the weightiest down, as the server ranks it. */
-const HEALTH_ORDER: readonly AppHealth[] = ["failing", "unknown", "needs_connection", "limited", "paused", "ok"]
+const HEALTH_ORDER: readonly AppHealth[] = ["failing", "unknown", "needs_setup", "limited", "paused", "ok"]
 
 /** Whether `app` waits on the user. Paused means the user paused every trigger, which asks nothing of them. */
 export function needsAttention(app: Pick<AppSummary, "health">): boolean {

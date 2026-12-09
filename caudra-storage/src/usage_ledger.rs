@@ -341,6 +341,8 @@ pub enum LedgerPurpose {
     CacheWarm,
     Learning,
     Browser,
+    /// An app's own calls, such as its `ctx.decisions`, which no session makes.
+    App,
 }
 
 impl LedgerPurpose {
@@ -361,6 +363,7 @@ impl LedgerPurpose {
             Self::CacheWarm => "cache_warm",
             Self::Learning => "learning",
             Self::Browser => "browser",
+            Self::App => "app",
         }
     }
 
@@ -381,6 +384,7 @@ impl LedgerPurpose {
             "cache_warm" => Some(Self::CacheWarm),
             "learning" => Some(Self::Learning),
             "browser" => Some(Self::Browser),
+            "app" => Some(Self::App),
             _ => None,
         }
     }
@@ -388,13 +392,16 @@ impl LedgerPurpose {
     /// Whether whoever spends writes the ledger row itself, so a runtime that also
     /// sees the spend as an event must not write another.
     pub const fn ledgered_at_source(self) -> bool {
-        matches!(self, Self::Decision | Self::Memory | Self::Learning)
+        matches!(
+            self,
+            Self::Decision | Self::Memory | Self::Learning | Self::App
+        )
     }
 
     /// Whether a missing cost must stay missing. Its tokens are not chat
     /// tokens, so pricing them at the session model's rates would invent one.
     pub const fn never_estimated(self) -> bool {
-        matches!(self, Self::Decision | Self::Image)
+        matches!(self, Self::Decision | Self::Image | Self::App)
     }
 }
 
@@ -1413,6 +1420,7 @@ mod tests {
     #[test_case(LedgerPurpose::CacheWarm ; "cache_warm")]
     #[test_case(LedgerPurpose::Learning ; "learning")]
     #[test_case(LedgerPurpose::Browser ; "browser")]
+    #[test_case(LedgerPurpose::App ; "app")]
     fn a_purpose_round_trips_through_the_ledger(purpose: LedgerPurpose) {
         let (_temp, dir) = state_dir();
         ledger(&dir)

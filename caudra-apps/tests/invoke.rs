@@ -7,12 +7,15 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_apps::testing::{TEST_NOW_MS, UNKNOWN_OUTCOME};
+use caudra_apps::testing::{
+    TEST_NOW_MS, UNASKED_DECISIONS, UNKNOWN_OUTCOME, UNMADE_MCP, UNSCRIPTED_DECISION,
+    UNSCRIPTED_MCP,
+};
 use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, Caller, ConnectionAnswer, ConnectionCall, ConnectionReply,
     ErrorKind, HostFailure, HttpAnswer, InvokeError, OutboundRequest, Secret, StoreError,
-    TRIAL_CONNECTION, TRIAL_SECRET, TrialState, TriggerPolicy, run_tests, validate,
+    TRIAL_CONNECTION, TRIAL_MCP, TRIAL_SECRET, TrialState, TriggerPolicy, run_tests, validate,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
@@ -775,7 +778,7 @@ fn a_rollback_to_an_older_state_version_is_refused() {
         .unwrap();
     let error = fixture
         .apps
-        .rollback(APP, &first, &next.digest, &[])
+        .rollback(APP, &first, &next.digest, &[], &[])
         .unwrap_err();
     assert!(
         matches!(error, InvokeError::StateVersion { .. }),
@@ -941,6 +944,138 @@ fn a_fixture_test_with_an_unknown_outcome_fails() {
             .iter()
             .any(|failure| failure.starts_with(UNKNOWN_OUTCOME)),
         "{failures:?}"
+    );
+}
+
+const JUDGE_SOURCE: &str = r#"export const meta = {
+  name: "judge",
+  description: "Ranks reports.",
+  tools: { rank: { description: "Ranks reports.", input: { type: "object" }, read_only: true } },
+  uses: { decisions: true },
+};
+
+export async function rank(_input: {}, ctx: AppContext) {
+  const verdict = await ctx.decisions.decide({ body: "crash" }, [{ type: "predicate", name: "bug", instructions: "A bug?" }]);
+  const ranked = await ctx.decisions.rerank("crashes", ["a", "b"], { top_k: 1 });
+  const bug = verdict.by_name.bug;
+  return { bug: bug.type === "predicate" ? bug.probability : null, best: ranked[0].index };
+}
+"#;
+
+fn judge_failures(test: Value) -> Vec<String> {
+    let bundle = Bundle::new(vec![
+        (APP_SOURCE.to_owned(), JUDGE_SOURCE.as_bytes().to_vec()),
+        ("tests/case.json".to_owned(), test.to_string().into_bytes()),
+    ])
+    .unwrap();
+    run_tests(&bundle).unwrap().remove(0).failures
+}
+
+#[test]
+fn a_fixture_test_scripts_the_engine_answers() {
+    let failures = judge_failures(json!({
+        "tool": "rank",
+        "decisions": [
+            { "answer": { "answers": [], "by_name": { "bug": { "type": "predicate", "name": "bug", "probability": 0.9 } }, "model": "m" } },
+            { "answer": [{ "index": 1, "score": 0.8 }] },
+        ],
+        "expect": {
+            "result": { "bug": 0.9, "best": 1 },
+            "effects": [
+                { "kind": "decision", "call": "decide", "items": 1 },
+                { "kind": "decision", "call": "rerank", "items": 2 },
+            ],
+        },
+    }));
+
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test_case(json!([{ "answer": {} }]), UNSCRIPTED_DECISION ; "a_call_past_the_script")]
+#[test_case(json!([{ "error": "unavailable" }, { "answer": [] }, { "answer": [] }]), UNASKED_DECISIONS ; "an_answer_never_asked_for")]
+fn a_fixture_test_fails_on_decisions_it_does_not_script(decisions: Value, wanted: &str) {
+    let failures = judge_failures(json!({ "tool": "rank", "decisions": decisions }));
+
+    assert!(
+        failures.iter().any(|failure| failure.starts_with(wanted)),
+        "{failures:?}"
+    );
+}
+
+const ISSUES_SOURCE: &str = r#"export const meta = {
+  name: "issues",
+  description: "Lists open issues.",
+  tools: { open: { description: "Lists open issues.", input: { type: "object" }, read_only: true } },
+  uses: { mcp: { tracker: { server: "linear", tools: ["list_issues"] } } },
+};
+
+export async function open(_input: {}, ctx: AppContext) {
+  const listed = await ctx.mcp.tracker.call("list_issues", { state: "open" });
+  return { text: listed.text, count: listed.structured?.count ?? null };
+}
+"#;
+
+fn issues_bundle(test: Option<Value>) -> Bundle {
+    let mut files = vec![(APP_SOURCE.to_owned(), ISSUES_SOURCE.as_bytes().to_vec())];
+    files.extend(test.map(|test| ("tests/case.json".to_owned(), test.to_string().into_bytes())));
+    Bundle::new(files).unwrap()
+}
+
+fn listed_issues(arguments: Value) -> Value {
+    json!({ "role": "tracker", "tool": "list_issues", "arguments": arguments, "text": "PROJ-1", "structured": { "count": 1 } })
+}
+
+#[test]
+fn a_fixture_test_scripts_the_mcp_answers() {
+    let bundle = issues_bundle(Some(json!({
+        "tool": "open",
+        "mcp": [listed_issues(json!({ "state": "open" }))],
+        "expect": {
+            "result": { "text": "PROJ-1", "count": 1 },
+            "effects": [{ "kind": "mcp", "role": "tracker", "server": "linear", "tool": "list_issues" }],
+        },
+    })));
+
+    let failures = run_tests(&bundle).unwrap().remove(0).failures;
+
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test_case(json!([]), UNSCRIPTED_MCP ; "a_call_past_the_script")]
+#[test_case(json!([listed_issues(json!({ "state": "closed" }))]), UNSCRIPTED_MCP ; "other_arguments")]
+#[test_case(json!([listed_issues(json!({ "state": "open" })), listed_issues(json!({}))]), UNMADE_MCP ; "a_call_never_made")]
+fn a_fixture_test_fails_on_mcp_calls_it_does_not_script(mcp: Value, wanted: &str) {
+    let bundle = issues_bundle(Some(json!({ "tool": "open", "mcp": mcp })));
+
+    let failures = run_tests(&bundle).unwrap().remove(0).failures;
+
+    assert!(
+        failures.iter().any(|failure| failure.starts_with(wanted)),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn a_trial_reaches_no_mcp_server() {
+    let root = private_dir();
+    let state_dir = StateDir::from_path(root.path().to_path_buf());
+    let database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
+    let apps = Apps::new(&state_dir, database, AppLimits::default()).unwrap();
+
+    let tried = apps
+        .try_draft(
+            &issues_bundle(None),
+            "open",
+            json!({}),
+            TrialState::Empty,
+            &Host::default(),
+        )
+        .unwrap();
+
+    assert!(
+        matches!(&tried.result, Err(error) if error.message.contains(TRIAL_MCP)),
+        "{:?}",
+        tried.result
     );
 }
 
@@ -1123,6 +1258,48 @@ fn a_bind_prepared_for_another_revision_is_refused() {
     );
 }
 
+#[test]
+fn a_change_planned_before_a_role_was_bound_otherwise_is_refused() {
+    let (_root, _database, apps, first) = published_triage();
+    let second = apps
+        .publish(&triage_with_a_timer(), Some(&first), &[tracker_binding()])
+        .unwrap()
+        .digest;
+    let read = apps.bindings(TRIAGE).unwrap();
+    apps.bind(
+        TRIAGE,
+        &AppBinding {
+            revision: second.clone(),
+            connection: OTHER_CONNECTION_ID.to_owned(),
+            ..tracker_binding()
+        },
+    )
+    .unwrap();
+    let example =
+        Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(CONNECTED_EXAMPLE)).unwrap();
+
+    let published = apps.publish_over(&example, Some(&second), &read, &read);
+    let rolled_back = apps.rollback(TRIAGE, &first, &second, &read, &read);
+
+    for refused in [published, rolled_back] {
+        assert!(
+            matches!(&refused, Err(InvokeError::BindingsChanged(name)) if name == TRIAGE),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        apps.active(TRIAGE).unwrap().unwrap().revision.digest,
+        second
+    );
+    assert_eq!(
+        apps.bindings(TRIAGE).unwrap()[0].connection,
+        OTHER_CONNECTION_ID
+    );
+    let read = apps.bindings(TRIAGE).unwrap();
+    apps.rollback(TRIAGE, &first, &second, &read, &read)
+        .unwrap();
+}
+
 /// The triage example with a timer whose handler sends the same nudge as the tool.
 fn triage_with_a_timer() -> Bundle {
     let source = fs::read_to_string(
@@ -1163,8 +1340,15 @@ fn a_write_no_grant_allows_is_refused_whoever_calls(principal: Principal, id: Op
                 .unwrap()
                 .occurrences;
             assert_eq!(claimed.len(), 1);
-            apps.fire(&claimed[0], TIMER_HOLDER, &policy, &host, &|_, _| None)
-                .unwrap_err()
+            apps.fire(
+                &claimed[0],
+                TIMER_HOLDER,
+                &policy,
+                &host,
+                &|_, _| None,
+                &|_, _, _| Ok(()),
+            )
+            .unwrap_err()
         }
         _ => apps
             .invoke(

@@ -1,6 +1,7 @@
-//! Notifications that apps' trigger handlers push. [`AppNotices`] hands each to the notifier,
-//! which pushes it to every device that takes pushes, without sound in the device's quiet hours.
-//! A tap opens the app's page.
+//! Notifications about apps: the ones their trigger handlers push, and the server's own when an
+//! app starts to fail or to need setup. [`AppNotices`] hands each to the notifier, which pushes
+//! it to every device that takes pushes, without sound in the device's quiet hours. A tap opens
+//! the app's page.
 
 use std::ops::Not;
 
@@ -17,12 +18,20 @@ const ID_SEPARATOR: char = ':';
 const URL_PREFIX: &str = "caudra://app/";
 const TITLE_SEPARATOR: &str = " · ";
 
-/// What an app's handler asked to push.
+/// A notification about an app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppNotice {
     pub app: String,
-    pub title: Option<String>,
+    pub title: NoticeTitle,
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoticeTitle {
+    /// What the app's handler titled it, which shows after the app's name.
+    Handler(Option<String>),
+    /// The server's own, which shows as it is.
+    Server(String),
 }
 
 /// Where trigger handlers hand their notifications to the notifier.
@@ -75,8 +84,9 @@ pub(super) fn payload(
     serde_json::to_vec(&Payload {
         id: key,
         title: match &notice.title {
-            Some(title) => format!("{}{TITLE_SEPARATOR}{title}", notice.app),
-            None => notice.app.clone(),
+            NoticeTitle::Handler(Some(title)) => format!("{}{TITLE_SEPARATOR}{title}", notice.app),
+            NoticeTitle::Handler(None) => notice.app.clone(),
+            NoticeTitle::Server(title) => title.clone(),
         },
         body: &notice.text,
         url: format!("{URL_PREFIX}{}", notice.app),
@@ -92,7 +102,7 @@ mod tests {
     use caudra_apps::meta::MAX_NAME_BYTES;
     use caudra_apps::notify::{MAX_NOTIFICATION_BYTES, MAX_TITLE_BYTES};
 
-    use super::{AppNotice, payload};
+    use super::{AppNotice, NoticeTitle, payload};
     use crate::push::ledger::Stamp;
     use crate::push::live::LIVE_BUDGET_BYTES;
 
@@ -102,7 +112,7 @@ mod tests {
     fn the_largest_notice_fits_a_push() {
         let notice = AppNotice {
             app: "a".repeat(MAX_NAME_BYTES),
-            title: Some(ESCAPED.repeat(MAX_TITLE_BYTES)),
+            title: NoticeTitle::Handler(Some(ESCAPED.repeat(MAX_TITLE_BYTES))),
             text: ESCAPED.repeat(MAX_NOTIFICATION_BYTES),
         };
         let stamp = Stamp {

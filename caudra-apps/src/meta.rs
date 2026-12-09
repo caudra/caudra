@@ -31,9 +31,12 @@ pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_TOOL_NAME_BYTES: usize = 64;
 pub const MAX_DESCRIPTION_BYTES: usize = 1024;
 pub const MAX_TOOLS: usize = 32;
-/// The most entries `meta.uses.http`, `meta.uses.secrets` or `meta.uses.connections` holds.
+/// The most entries `meta.uses.http`, `meta.uses.secrets`, `meta.uses.connections`,
+/// `meta.uses.mcp` or one MCP role's `tools` holds.
 pub const MAX_ENTRIES: usize = 16;
 pub const MAX_SECRET_BYTES: usize = 128;
+/// The longest MCP server or tool name, as Caudra's MCP client takes them.
+pub const MAX_MCP_NAME_BYTES: usize = 64;
 /// Names the engine defines beside the app's own, which no tool may take.
 pub const RESERVED_PREFIX: &str = "__";
 
@@ -78,6 +81,8 @@ const FIELD_SECRET: &str = "secret";
 const FIELD_SESSIONS: &str = "sessions";
 const FIELD_CWD: &str = "cwd";
 const FIELD_MESSAGE: &str = "message";
+const FIELD_MCP: &str = "mcp";
+const FIELD_SERVER: &str = "server";
 pub(crate) const MESSAGING_PREFIX: char = '@';
 /// The longest messaging name, without its `@`.
 const MAX_MESSAGING_NAME_BYTES: usize = 32;
@@ -105,6 +110,13 @@ pub const ROLE_SHAPE: &str =
 pub const UNKNOWN_SERVICE: &str = "is not a service Caudra connects to; one of";
 pub const SAFE_WRITE: &str =
     "lists GET or HEAD, which every role may send: list only POST, PUT, PATCH or DELETE";
+pub const MCP_ROLE_SHAPE: &str = "must be { server?: \"linear\", tools: [\"list_issues\"] }: the server in your MCP config, the role's name when left out, and the tools the app calls";
+pub const INVALID_MCP_SERVER: &str =
+    "must be an MCP server name: ASCII letters, digits and `-`, at most 64 bytes";
+pub const INVALID_MCP_TOOL: &str =
+    "must be an MCP tool name: ASCII letters, digits, `_` and `-`, at most 64 bytes";
+pub const NO_MCP_TOOLS: &str = "must list at least one tool";
+pub const ROLE_CLASH: &str = "is also a role in meta.uses.connections: rename one of them";
 pub const STATE_VERSION_RANGE: &str = "must be a non-negative integer that fits 32 bits";
 pub const INVALID_TRIGGER: &str =
     "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
@@ -310,6 +322,28 @@ pub struct Uses {
     pub sessions: Option<Sessions>,
     /// Trigger handlers may push notifications to the user's devices through `ctx.notify`.
     pub notify: bool,
+    /// Tools and handlers may ask the user's decision engine through `ctx.decisions`.
+    pub decisions: bool,
+    /// MCP servers the tools reach through `ctx.mcp`, by role.
+    pub mcp: Vec<McpRole>,
+}
+
+/// An MCP server an app asks for: the name its tools use, the server in the user's MCP config,
+/// and the tools it may call there once the user grants them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpRole {
+    pub name: String,
+    /// `None` when the header names no server, which then is the role's name.
+    pub server: Option<String>,
+    /// In declared order.
+    pub tools: Vec<String>,
+}
+
+impl McpRole {
+    /// The server the header asks for.
+    pub fn server(&self) -> &str {
+        self.server.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// What `ctx.sessions` may reach.
@@ -337,6 +371,10 @@ pub struct Role {
 impl Uses {
     pub fn role(&self, name: &str) -> Option<&Role> {
         self.connections.iter().find(|role| role.name == name)
+    }
+
+    pub fn mcp_role(&self, name: &str) -> Option<&McpRole> {
+        self.mcp.iter().find(|role| role.name == name)
     }
 
     /// The messaging names `ctx.sessions.message` may write to.
@@ -475,6 +513,17 @@ struct RawUses {
     sessions: Option<Value>,
     #[serde(default)]
     notify: bool,
+    #[serde(default)]
+    decisions: bool,
+    #[serde(default)]
+    mcp: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcpRole {
+    server: Option<String>,
+    tools: Vec<String>,
 }
 
 /// An exported function: its name and the byte range of its `export` keyword.
@@ -721,6 +770,8 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
     if !raw.apps.is_empty() {
         return Err(invalid(&field(path, FIELD_APPS), NOT_SUPPORTED_YET));
     }
+    let connections = roles(&field(path, FIELD_CONNECTIONS), raw.connections)?;
+    let mcp = mcp_roles(&field(path, FIELD_MCP), raw.mcp, &connections)?;
     Ok(Uses {
         http: entries(&field(path, FIELD_HTTP), raw.http, origin)?,
         secrets: entries(&field(path, FIELD_SECRETS), raw.secrets, |path, name| {
@@ -730,13 +781,78 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
                 Err(invalid(path, INVALID_SECRET))
             }
         })?,
-        connections: roles(&field(path, FIELD_CONNECTIONS), raw.connections)?,
+        connections,
         sessions: raw
             .sessions
             .map(|sessions| parse_sessions(&field(path, FIELD_SESSIONS), sessions))
             .transpose()?,
         notify: raw.notify,
+        decisions: raw.decisions,
+        mcp,
     })
+}
+
+/// Each role of `meta.uses.mcp`, as `{ server?, tools }`, none named like a connection role.
+fn mcp_roles(
+    path: &str,
+    given: Map<String, Value>,
+    connections: &[Role],
+) -> Result<Vec<McpRole>, MetaError> {
+    if given.len() > MAX_ENTRIES {
+        return Err(invalid(path, TOO_MANY_ENTRIES));
+    }
+    given
+        .into_iter()
+        .map(|(name, value)| {
+            let path = field(path, &name);
+            if !is_app_name(&name) || is_reserved(&name) {
+                return Err(invalid(&path, INVALID_ROLE));
+            }
+            if connections.iter().any(|role| role.name == name) {
+                return Err(invalid(&path, ROLE_CLASH));
+            }
+            let raw: RawMcpRole = match value {
+                Value::Object(_) => {
+                    serde_json::from_value(value).map_err(|_| invalid(&path, MCP_ROLE_SHAPE))?
+                }
+                _ => return Err(invalid(&path, MCP_ROLE_SHAPE)),
+            };
+            if let Some(server) = &raw.server
+                && !is_mcp_server_name(server)
+            {
+                return Err(invalid(&field(&path, FIELD_SERVER), INVALID_MCP_SERVER));
+            }
+            let tools_path = field(&path, FIELD_TOOLS);
+            if raw.tools.is_empty() {
+                return Err(invalid(&tools_path, NO_MCP_TOOLS));
+            }
+            let tools = entries(&tools_path, raw.tools, |path, tool| {
+                match is_mcp_name(&tool, b'_') {
+                    true => Ok(tool),
+                    false => Err(invalid(path, INVALID_MCP_TOOL)),
+                }
+            })?;
+            Ok(McpRole {
+                name,
+                server: raw.server,
+                tools,
+            })
+        })
+        .collect()
+}
+
+/// A server name Caudra's MCP config takes: ASCII letters, digits and `-`.
+pub fn is_mcp_server_name(name: &str) -> bool {
+    is_mcp_name(name, b'-')
+}
+
+/// ASCII letters, digits, `-` and `extra`, within [`MAX_MCP_NAME_BYTES`].
+fn is_mcp_name(name: &str, extra: u8) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MCP_NAME_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == extra)
 }
 
 /// `meta.uses.sessions`: the roots a commissioned session may work under, and the sessions a
@@ -1051,6 +1167,15 @@ mod tests {
     #[test_case(", uses: { connections: { tracker: 1 } }", "meta.uses.connections.tracker", ROLE_SHAPE ; "role_not_a_service")]
     #[test_case(", uses: { connections: { tracker: { service: \"jira\", write: [\"GET\"] } } }", "meta.uses.connections.tracker.write", SAFE_WRITE ; "safe_write")]
     #[test_case(", uses: { connections: { tracker: { service: \"jira\", write: [\"POST\", \"POST\"] } } }", "meta.uses.connections.tracker.write", DUPLICATE_ENTRY ; "duplicate_write")]
+    #[test_case(", uses: { mcp: { Tracker: { tools: [\"list\"] } } }", "meta.uses.mcp.Tracker", INVALID_ROLE ; "upper_case_mcp_role")]
+    #[test_case(", uses: { mcp: { tracker: \"linear\" } }", "meta.uses.mcp.tracker", MCP_ROLE_SHAPE ; "mcp_role_not_an_object")]
+    #[test_case(", uses: { mcp: { tracker: { tools: [\"list\"], write: true } } }", "meta.uses.mcp.tracker", MCP_ROLE_SHAPE ; "mcp_role_unknown_key")]
+    #[test_case(", uses: { mcp: { tracker: { server: \"lin ear\", tools: [\"list\"] } } }", "meta.uses.mcp.tracker.server", INVALID_MCP_SERVER ; "invalid_mcp_server")]
+    #[test_case(", uses: { mcp: { tracker: { tools: [] } } }", "meta.uses.mcp.tracker.tools", NO_MCP_TOOLS ; "no_mcp_tools")]
+    #[test_case(", uses: { mcp: { tracker: { tools: [\"list issues\"] } } }", "meta.uses.mcp.tracker.tools[0]", INVALID_MCP_TOOL ; "invalid_mcp_tool")]
+    #[test_case(", uses: { mcp: { tracker: { tools: [\"list\", \"list\"] } } }", "meta.uses.mcp.tracker.tools[1]", DUPLICATE_ENTRY ; "duplicate_mcp_tool")]
+    #[test_case(", uses: { mcp: { tracker: { tools: [\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\",\"k\",\"l\",\"m\",\"n\",\"o\",\"p\",\"q\"] } } }", "meta.uses.mcp.tracker.tools", TOO_MANY_ENTRIES ; "too_many_mcp_tools")]
+    #[test_case(", uses: { connections: { tracker: \"jira\" }, mcp: { tracker: { tools: [\"list\"] } } }", "meta.uses.mcp.tracker", ROLE_CLASH ; "mcp_role_named_like_a_connection_role")]
     #[test_case(", uses: { apps: [\"other\"] }", "meta.uses.apps", NOT_SUPPORTED_YET ; "apps")]
     #[test_case(", state_version: -1", "meta.state_version", STATE_VERSION_RANGE ; "negative_state_version")]
     fn invalid_uses_name_their_path(extra: &str, path: &str, expected: &str) {
@@ -1080,6 +1205,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn an_mcp_role_reaches_the_server_of_its_name_unless_it_names_one() {
+        let uses = parse_app(&with_tool(
+            ", uses: { mcp: { linear: { tools: [\"list_issues\"] }, tracker: { server: \"my-linear\", tools: [\"create_issue\"] } } }",
+        ))
+        .unwrap()
+        .meta
+        .uses;
+        let servers: Vec<&str> = uses.mcp.iter().map(McpRole::server).collect();
+        assert_eq!(servers, ["linear", "my-linear"]);
     }
 
     #[test]

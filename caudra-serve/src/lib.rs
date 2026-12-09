@@ -804,14 +804,19 @@ impl Server {
         let device_sessions = Arc::new(DeviceSessions::load(
             &state_dir.persistent_path().join(SERVE_DIRECTORY),
         ));
+        let (notices, waiting) = push.as_ref().ok().map(|_| AppNotices::channel()).unzip();
         let apps = access.apps.then(|| {
             #[cfg(test)]
             if let Some(runtime) = access.app_frame_runtime.clone() {
-                return Arc::new(AppFrames::with_runtime(state_dir.clone(), runtime));
+                return Arc::new(AppFrames::with_runtime(
+                    state_dir.clone(),
+                    runtime,
+                    notices.clone(),
+                ));
             }
-            Arc::new(AppFrames::new(state_dir.clone()))
+            Arc::new(AppFrames::new(state_dir.clone(), notices.clone()))
         });
-        let (serving, signals, events, notices) = {
+        let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
                 status.clone(),
@@ -825,8 +830,7 @@ impl Server {
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
-            let notices = push.as_ref().ok().map(|push| {
-                let (notices, waiting) = AppNotices::channel();
+            if let (Ok(push), Some(waiting)) = (&push, waiting) {
                 Notifier {
                     host: Arc::clone(&acp),
                     live: Arc::clone(&live),
@@ -845,8 +849,10 @@ impl Server {
                     Arc::clone(auth.devices()),
                 )
                 .start(stop.clone());
-                notices
-            });
+            }
+            if let Some(apps) = apps.as_ref().filter(|apps| apps.pushes()) {
+                tokio::spawn(Arc::clone(apps).watch_health(stop.clone()));
+            }
             let serving = Serving {
                 web: Pool::new(web_listener(TcpListener::from_std(listener)?), limits),
                 #[cfg(unix)]
@@ -855,7 +861,7 @@ impl Server {
                 sockets: Arc::clone(&sockets),
                 stop: stop.clone(),
             };
-            (serving, StopSignals::register()?, events, notices)
+            (serving, StopSignals::register()?, events)
         };
         let changing = projects.changing();
         let browsers = projects.browsers();

@@ -5,17 +5,51 @@
 //! Each messaging name `meta.uses.sessions.message` lists is bound the same way, as a role named
 //! for it, to the id of the session that held the name when the user approved it. A handler's
 //! message goes to that session only, so a session that takes the name later gets nothing.
+//!
+//! Each role `meta.uses.mcp` lists is bound to one of the user's global or hub MCP servers, its
+//! `connection` and `label` the server's name and its `identity` the authority digest of the
+//! server's definition. Its `methods` are the granted tools, each one the server did not say only
+//! reads when it was granted marked with [`WRITE_MARK`].
 
 use std::collections::BTreeMap;
 
 use caudra_storage::apps::AppBinding;
 
-use crate::meta::{Role, Uses};
+use crate::meta::{McpRole, Role, Uses};
 
 /// The Integrations page of the user docs, where a connection is made.
 pub const INTEGRATIONS_DOCS: &str = "https://caudra.ai/docs/integrations/";
 /// The service of a binding that names the session a messaging name is bound to.
 pub const SESSION_SERVICE: &str = "session";
+/// The service of a binding that grants an MCP server's tools.
+pub const MCP_SERVICE: &str = "mcp";
+/// Marks a granted MCP tool that may write: its server did not say it only reads.
+pub const WRITE_MARK: char = '*';
+const GRANT_SEPARATOR: &str = ", ";
+/// What to do about an MCP server a role cannot be bound to.
+pub const MCP_PAGE_ADVICE: &str = "on the MCP page, then publish again";
+
+/// One of the user's MCP servers, as a publish or bind finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServer {
+    pub name: String,
+    /// The digest of the server's definition and where it came from; a binding holds while it
+    /// stays the same.
+    pub authority: String,
+    pub disabled: bool,
+    /// What the server lists now; empty while it is disabled.
+    pub tools: Vec<McpTool>,
+}
+
+/// A tool an MCP server lists, whether it only reads, and why the user keeps it from every
+/// agent, if they do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpTool {
+    pub name: String,
+    /// A server trusted to say so says it only reads (`readOnlyHint`), or the user vouched for it.
+    pub read_only: bool,
+    pub refused: Option<String>,
+}
 
 /// One of the user's connections, as the integrations hub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +109,33 @@ pub enum BindingError {
         "no open session holds {0}: open the session with that messaging name, then publish or bind again"
     )]
     NoSession(String),
+    #[error("mcp.{0} names no role in meta.uses.mcp")]
+    UnknownMcpRole(String),
+    #[error(
+        "role {role}: no MCP server named {server} in your global mcp.toml or hub; add it {MCP_PAGE_ADVICE}"
+    )]
+    NoMcpServer { role: String, server: String },
+    #[error("role {role}: the MCP server {server} is disabled; enable it {MCP_PAGE_ADVICE}")]
+    McpServerDisabled { role: String, server: String },
+    #[error(
+        "role {role} declares the tool {tool}, which the MCP server {server} does not list; it lists: {}",
+        .listed.join(GRANT_SEPARATOR)
+    )]
+    UnknownMcpTool {
+        role: String,
+        server: String,
+        tool: String,
+        listed: Vec<String>,
+    },
+    #[error(
+        "role {role} declares the tool {tool} of the MCP server {server}, which {reason}: change that, then publish or bind again"
+    )]
+    McpToolRefused {
+        role: String,
+        server: String,
+        tool: String,
+        reason: String,
+    },
 }
 
 /// Binds every role of `roles` for the revision `revision`. A role `chosen` names gets the
@@ -141,11 +202,183 @@ pub fn plan(
             .iter()
             .filter(|binding| {
                 binding.service != SESSION_SERVICE
+                    && binding.service != MCP_SERVICE
                     && !plan.bindings.iter().any(|kept| kept.role == binding.role)
             })
             .map(|binding| format!("- connection {}", binding.role)),
     );
     Ok(plan)
+}
+
+/// The MCP server `role` is bound to: the one `chosen` names, else the one its binding `before`
+/// names while the header names the server it named when that binding was made, `named_then`,
+/// else the one the header names, else the server of the role's name.
+pub fn mcp_server_for(
+    role: &McpRole,
+    before: Option<&AppBinding>,
+    named_then: Option<&str>,
+    chosen: Option<&String>,
+) -> String {
+    chosen
+        .cloned()
+        .or_else(|| {
+            before
+                .filter(|_| role.server.as_deref() == named_then)
+                .map(|before| before.connection.clone())
+        })
+        .or_else(|| role.server.clone())
+        .unwrap_or_else(|| role.name.clone())
+}
+
+/// Binds every role of `roles` for the revision `revision` to the server of `servers`
+/// [`mcp_server_for`] picks, `named_then` holding the server each role's header named when its
+/// binding was made, granting the tools it declares. A tool the server does not say only
+/// reads is granted as a write. It widens on a new role, another server or definition of it, a
+/// tool not granted before, or one granted as a read that is now a write.
+pub fn plan_mcp(
+    roles: &[McpRole],
+    current: &[AppBinding],
+    servers: &[McpServer],
+    named_then: &BTreeMap<String, Option<String>>,
+    chosen: &BTreeMap<String, String>,
+    revision: &str,
+) -> Result<Plan, BindingError> {
+    if let Some(unknown) = chosen
+        .keys()
+        .find(|name| !roles.iter().any(|role| role.name == **name))
+    {
+        return Err(BindingError::UnknownMcpRole(unknown.clone()));
+    }
+    let mut plan = Plan {
+        bindings: Vec::with_capacity(roles.len()),
+        lines: Vec::new(),
+        widens: false,
+    };
+    for role in roles {
+        let before = current
+            .iter()
+            .find(|binding| binding.role == role.name && binding.service == MCP_SERVICE);
+        let name = mcp_server_for(
+            role,
+            before,
+            named_then.get(&role.name).and_then(Option::as_deref),
+            chosen.get(&role.name),
+        );
+        let server = servers
+            .iter()
+            .find(|server| server.name == name)
+            .ok_or_else(|| BindingError::NoMcpServer {
+                role: role.name.clone(),
+                server: name.clone(),
+            })?;
+        let binding = mcp_binding(role, server, revision)?;
+        let gains = before.is_none_or(|before| {
+            before.connection != binding.connection
+                || before.identity != binding.identity
+                || binding
+                    .methods
+                    .iter()
+                    .map(|tool| granted_tool(tool))
+                    .any(|(tool, write)| {
+                        !before
+                            .methods
+                            .iter()
+                            .map(|granted| granted_tool(granted))
+                            .any(|(granted, granted_write)| {
+                                granted == tool && (granted_write || !write)
+                            })
+                    })
+        });
+        plan.widens |= gains;
+        plan.lines.push(format!(
+            "{} {}",
+            if gains { "+" } else { "=" },
+            describe_mcp(&binding)
+        ));
+        plan.bindings.push(binding);
+    }
+    plan.lines.extend(
+        current
+            .iter()
+            .filter(|binding| {
+                binding.service == MCP_SERVICE
+                    && !roles.iter().any(|role| role.name == binding.role)
+            })
+            .map(|binding| format!("- {MCP_SERVICE} {}", binding.role)),
+    );
+    Ok(plan)
+}
+
+/// The binding of `role` to `server` for the revision `revision`, granting the tools the role
+/// declares, each one `server` does not say only reads marked as a write. Refused while the
+/// server is disabled or lists no tool the role declares.
+pub fn mcp_binding(
+    role: &McpRole,
+    server: &McpServer,
+    revision: &str,
+) -> Result<AppBinding, BindingError> {
+    if server.disabled {
+        return Err(BindingError::McpServerDisabled {
+            role: role.name.clone(),
+            server: server.name.clone(),
+        });
+    }
+    let methods = role
+        .tools
+        .iter()
+        .map(|tool| {
+            let listed = server
+                .tools
+                .iter()
+                .find(|listed| listed.name == *tool)
+                .ok_or_else(|| BindingError::UnknownMcpTool {
+                    role: role.name.clone(),
+                    server: server.name.clone(),
+                    tool: tool.clone(),
+                    listed: server.tools.iter().map(|tool| tool.name.clone()).collect(),
+                })?;
+            if let Some(reason) = &listed.refused {
+                return Err(BindingError::McpToolRefused {
+                    role: role.name.clone(),
+                    server: server.name.clone(),
+                    tool: tool.clone(),
+                    reason: reason.clone(),
+                });
+            }
+            Ok(match listed.read_only {
+                true => tool.clone(),
+                false => format!("{tool}{WRITE_MARK}"),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(AppBinding {
+        role: role.name.clone(),
+        service: MCP_SERVICE.to_owned(),
+        connection: server.name.clone(),
+        label: server.name.clone(),
+        identity: server.authority.clone(),
+        methods,
+        revision: revision.to_owned(),
+        granted_at: 0,
+    })
+}
+
+/// A granted tool's name, and whether it was granted as a write.
+pub fn granted_tool(granted: &str) -> (&str, bool) {
+    match granted.strip_suffix(WRITE_MARK) {
+        Some(tool) => (tool, true),
+        None => (granted, false),
+    }
+}
+
+/// An MCP binding for a prompt: the role, the server and the tools it grants.
+pub fn describe_mcp(binding: &AppBinding) -> String {
+    format!(
+        "{MCP_SERVICE} {} -> {} ({})",
+        binding.role,
+        binding.label,
+        binding.methods.join(GRANT_SEPARATOR)
+    )
 }
 
 /// Binds every messaging name of `targets` for the revision `revision` to the session that holds
@@ -216,10 +449,22 @@ pub fn describe_session(binding: &AppBinding) -> String {
     )
 }
 
-/// Every role bound to a connection named after it, its declared writes granted, and every
-/// messaging name to a session named after it: for fixture tests, whose host scripts each role
-/// and delivers no message, and trials, whose host refuses every connection call.
+/// Every role bound to a connection named after it, its declared writes granted, every
+/// messaging name to a session named after it, and every MCP role to a server named after it,
+/// each tool granted as a read so a read-only tool may call it too: for fixture tests, whose
+/// host scripts each role and delivers no message, and trials, whose host refuses every
+/// connection and MCP call.
 pub(crate) fn stand_ins(uses: &Uses) -> Vec<AppBinding> {
+    let servers = uses.mcp.iter().map(|role| AppBinding {
+        role: role.name.clone(),
+        service: MCP_SERVICE.to_owned(),
+        connection: role.name.clone(),
+        label: role.server().to_owned(),
+        identity: String::new(),
+        methods: role.tools.clone(),
+        revision: String::new(),
+        granted_at: 0,
+    });
     let sessions = uses.message_targets().iter().map(|target| {
         session_binding(
             &Holder {
@@ -247,6 +492,7 @@ pub(crate) fn stand_ins(uses: &Uses) -> Vec<AppBinding> {
             granted_at: 0,
         })
         .chain(sessions)
+        .chain(servers)
         .collect()
 }
 
@@ -455,6 +701,172 @@ mod tests {
 
         assert!(plan.widens);
         assert_eq!(plan.bindings[0].identity, SECOND);
+    }
+
+    const LINEAR: &str = "linear";
+    const OTHER_SERVER: &str = "other";
+    const MISSING_SERVER: &str = "missing";
+    const DISABLED_SERVER: &str = "disabled";
+    const REFUSING_SERVER: &str = "refusing";
+    const REFUSAL: &str = "is in your global disabled_tools";
+    const AUTHORITY: &str = "authority-1";
+    const OTHER_AUTHORITY: &str = "authority-2";
+    const LIST: &str = "list_issues";
+    const CREATE: &str = "create_issue";
+    const LIST_WRITE: &str = "list_issues*";
+    const CREATE_WRITE: &str = "create_issue*";
+    const UNLISTED: &str = "delete_everything";
+
+    fn mcp_role(tools: &[&str]) -> McpRole {
+        McpRole {
+            name: ROLE.to_owned(),
+            server: Some(LINEAR.to_owned()),
+            tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        }
+    }
+
+    fn server(name: &str, authority: &str, list_reads: bool) -> McpServer {
+        McpServer {
+            name: name.to_owned(),
+            authority: authority.to_owned(),
+            disabled: name == DISABLED_SERVER,
+            tools: vec![
+                McpTool {
+                    name: LIST.to_owned(),
+                    read_only: list_reads,
+                    refused: None,
+                },
+                McpTool {
+                    name: CREATE.to_owned(),
+                    read_only: false,
+                    refused: (name == REFUSING_SERVER).then(|| REFUSAL.to_owned()),
+                },
+            ],
+        }
+    }
+
+    fn mcp_bound(methods: &[&str]) -> AppBinding {
+        AppBinding {
+            role: ROLE.to_owned(),
+            service: MCP_SERVICE.to_owned(),
+            connection: LINEAR.to_owned(),
+            label: LINEAR.to_owned(),
+            identity: AUTHORITY.to_owned(),
+            methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+            revision: "before".to_owned(),
+            granted_at: 0,
+        }
+    }
+
+    fn mcp_planned(
+        role: &McpRole,
+        before: Option<&[&str]>,
+        linear_authority: &str,
+        list_reads: bool,
+        chosen: Option<&str>,
+    ) -> Result<Plan, BindingError> {
+        let servers = [
+            server(LINEAR, linear_authority, list_reads),
+            server(OTHER_SERVER, AUTHORITY, list_reads),
+            server(DISABLED_SERVER, AUTHORITY, list_reads),
+            server(REFUSING_SERVER, AUTHORITY, list_reads),
+        ];
+        let current: Vec<AppBinding> = before.map(mcp_bound).into_iter().collect();
+        let chosen = chosen
+            .map(|server| (ROLE.to_owned(), server.to_owned()))
+            .into_iter()
+            .collect();
+        plan_mcp(
+            slice::from_ref(role),
+            &current,
+            &servers,
+            &BTreeMap::new(),
+            &chosen,
+            REVISION,
+        )
+    }
+
+    #[test_case(None, &[LIST], AUTHORITY, true, None => true ; "new_role")]
+    #[test_case(Some(&[LIST]), &[LIST], AUTHORITY, true, None => false ; "unchanged")]
+    #[test_case(Some(&[LIST]), &[LIST], AUTHORITY, true, Some(OTHER_SERVER) => true ; "another_server")]
+    #[test_case(Some(&[LIST]), &[LIST], OTHER_AUTHORITY, true, None => true ; "changed_definition")]
+    #[test_case(Some(&[LIST]), &[LIST, CREATE], AUTHORITY, true, None => true ; "new_tool")]
+    #[test_case(Some(&[LIST]), &[LIST], AUTHORITY, false, None => true ; "read_now_writes")]
+    #[test_case(Some(&[LIST_WRITE]), &[LIST], AUTHORITY, true, None => false ; "write_now_reads")]
+    #[test_case(Some(&[LIST, CREATE_WRITE]), &[LIST], AUTHORITY, true, None => false ; "dropped_tool")]
+    fn an_mcp_plan_widens_when_its_role_reaches_more(
+        before: Option<&[&str]>,
+        tools: &[&str],
+        linear_authority: &str,
+        list_reads: bool,
+        chosen: Option<&str>,
+    ) -> bool {
+        let plan = mcp_planned(
+            &mcp_role(tools),
+            before,
+            linear_authority,
+            list_reads,
+            chosen,
+        )
+        .unwrap();
+        assert_eq!(plan.lines[0].starts_with('+'), plan.widens);
+        plan.widens
+    }
+
+    #[test]
+    fn an_mcp_grant_marks_each_tool_that_may_write() {
+        let plan = mcp_planned(&mcp_role(&[LIST, CREATE]), None, AUTHORITY, true, None).unwrap();
+        assert_eq!(plan.bindings[0].methods, [LIST, CREATE_WRITE]);
+        assert_eq!(plan.bindings[0].identity, AUTHORITY);
+        assert_eq!(
+            plan.lines,
+            [format!("+ mcp {ROLE} -> {LINEAR} ({LIST}, {CREATE_WRITE})")]
+        );
+    }
+
+    #[test_case(&[LIST], Some(MISSING_SERVER) => matches BindingError::NoMcpServer { .. } ; "missing_server")]
+    #[test_case(&[LIST], Some(DISABLED_SERVER) => matches BindingError::McpServerDisabled { .. } ; "disabled_server")]
+    #[test_case(&[LIST, UNLISTED], None => matches BindingError::UnknownMcpTool { ref tool, ref listed, .. } if tool == UNLISTED && listed == &[LIST, CREATE] ; "unlisted_tool")]
+    #[test_case(&[CREATE], Some(REFUSING_SERVER) => matches BindingError::McpToolRefused { ref tool, ref reason, .. } if tool == CREATE && reason == REFUSAL ; "tool_the_user_keeps_from_agents")]
+    fn an_mcp_role_the_server_cannot_serve_is_refused(
+        tools: &[&str],
+        chosen: Option<&str>,
+    ) -> BindingError {
+        mcp_planned(&mcp_role(tools), None, AUTHORITY, true, chosen).unwrap_err()
+    }
+
+    #[test_case(Some(MISSING_SERVER), Some(LINEAR), Some(LINEAR) => MISSING_SERVER ; "a_choice_wins")]
+    #[test_case(None, Some(LINEAR), Some(LINEAR) => OTHER_SERVER ; "the_binding_outlasts_an_unchanged_header")]
+    #[test_case(None, Some(LINEAR), Some(OTHER_SERVER) => LINEAR ; "a_changed_header_moves_the_binding")]
+    #[test_case(None, Some(LINEAR), None => LINEAR ; "a_header_naming_a_server_it_did_not_moves_it")]
+    #[test_case(None, None, None => OTHER_SERVER ; "the_binding_outlasts_no_header")]
+    fn an_mcp_role_keeps_its_server_until_the_user_or_the_header_moves_it(
+        chosen: Option<&str>,
+        header: Option<&str>,
+        named_then: Option<&str>,
+    ) -> String {
+        let role = McpRole {
+            server: header.map(str::to_owned),
+            ..mcp_role(&[LIST])
+        };
+        let mut before = mcp_bound(&[LIST]);
+        before.connection = OTHER_SERVER.to_owned();
+        let chosen = chosen.map(str::to_owned);
+        mcp_server_for(&role, Some(&before), named_then, chosen.as_ref())
+    }
+
+    #[test]
+    fn a_missing_mcp_server_says_where_to_add_it() {
+        let error = mcp_planned(
+            &mcp_role(&[LIST]),
+            None,
+            AUTHORITY,
+            true,
+            Some(MISSING_SERVER),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(MCP_PAGE_ADVICE), "{error}");
     }
 
     #[test]

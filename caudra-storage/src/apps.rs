@@ -316,7 +316,11 @@ const CLAIMABLE: &str = concat!(
     " ORDER BY o.scheduled_for, o.id LIMIT ?2"
 );
 const LEASE: &str = "UPDATE app_occurrences SET status = 'leased', lease_holder = ?2, \
-     lease_expires = ?3, attempts = attempts + 1, updated_at = ?4 WHERE id = ?1";
+     lease_expires = ?3, attempts = attempts + 1, detail = NULL, updated_at = ?4 WHERE id = ?1";
+const HOLD_BACK: &str = "UPDATE app_occurrences SET attempts = max(attempts - 1, 0), detail = ?3, \
+     updated_at = ?4 WHERE id = ?1 AND status = 'leased' AND lease_holder = ?2";
+const RELEASE_HELD_BACK: &str = "UPDATE app_occurrences SET lease_expires = ?2, updated_at = ?2 \
+     WHERE status = 'leased' AND lease_holder = ?1 AND run IS NULL AND detail IS NOT NULL";
 const SETTLE_EXHAUSTED: &str = "UPDATE app_occurrences SET status = ?2, detail = ?3, \
      event = NULL, lease_holder = NULL, lease_expires = NULL, updated_at = ?4 \
      WHERE id = ?1 AND status IN ('pending', 'leased')";
@@ -730,6 +734,18 @@ pub struct TriggerStart<'a> {
     pub limited: &'a str,
     /// Why the occurrence settles as skipped while its trigger is paused.
     pub paused: &'a str,
+    /// A dependency of the app does not hold, which keeps the run from starting once neither
+    /// the pause nor the budget settled the occurrence.
+    pub held_back: Option<HeldBack<'a>>,
+}
+
+/// Why an occurrence's run does not start, and whether it waits for the dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldBack<'a> {
+    pub detail: &'a str,
+    /// It stays leased until its lease runs out, the lease not counted against its attempts;
+    /// else it settles as refused.
+    pub wait: bool,
 }
 
 /// What starting a leased occurrence came to.
@@ -740,6 +756,10 @@ pub enum Started {
     Limited,
     /// The trigger is paused; the occurrence settled as skipped.
     Paused,
+    /// A dependency does not hold; the occurrence settled as refused.
+    Refused,
+    /// A dependency does not hold; the occurrence waits for it, leased.
+    Waiting,
 }
 
 /// An occurrence as the ledger lists it.
@@ -1383,6 +1403,31 @@ impl SessionDatabase {
             transaction.commit()?;
             return Ok(Started::Limited);
         }
+        if let Some(held_back) = &start.held_back {
+            let held = match held_back.wait {
+                true => {
+                    transaction.prepare_cached(HOLD_BACK)?.execute(params![
+                        start.occurrence,
+                        start.holder,
+                        held_back.detail,
+                        now
+                    ])?;
+                    Started::Waiting
+                }
+                false => {
+                    transaction.prepare_cached(SETTLE_LEASED)?.execute(params![
+                        start.occurrence,
+                        start.holder,
+                        OccurrenceStatus::Refused.as_str(),
+                        held_back.detail,
+                        now
+                    ])?;
+                    Started::Refused
+                }
+            };
+            transaction.commit()?;
+            return Ok(held);
+        }
         let id = begin_run(&transaction, &run, now)?;
         transaction
             .prepare_cached(START_OCCURRENCE)?
@@ -1394,6 +1439,19 @@ impl SessionDatabase {
             ])?;
         transaction.commit()?;
         Ok(Started::Run(id))
+    }
+
+    /// Makes every occurrence `holder` holds back for a dependency leasable again at `now`, as
+    /// a change of what apps depend on may let it run. How many.
+    pub fn release_held_back_app_occurrences(
+        &self,
+        holder: &str,
+        now: u64,
+    ) -> Result<usize, AppError> {
+        Ok(self
+            .connection()
+            .prepare_cached(RELEASE_HELD_BACK)?
+            .execute(params![holder, to_i64(now, CLOCK_FIELD)?])?)
     }
 
     /// Ends an occurrence `holder` leased and started no run for, as skipped or failed, saying
@@ -2132,6 +2190,7 @@ mod tests {
     const PENDING_KEY: &str = "2026-01-01T02:00:00Z";
     const WINDOW_MS: u64 = 3_600_000;
     const LIMITED_DETAIL: &str = "the trigger started its runs for the hour";
+    const HELD_BACK_DETAIL: &str = "Needs setup: mcp role issues: server linear is disabled";
     const SKIPPED_DETAIL: &str = "the trigger changed";
     const LEASE_HELD_BY_OTHER: &str =
         "a holder whose lease ran out must neither start nor settle the occurrence";
@@ -2814,7 +2873,88 @@ mod tests {
             budget: budget(now, runs),
             limited: LIMITED_DETAIL,
             paused: PAUSED_DETAIL,
+            held_back: None,
         }
+    }
+
+    fn occurrence_detail(database: &SessionDatabase, app: AppId, key: &str) -> Option<String> {
+        database
+            .app_occurrences(app, None, None, PAGE)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.key == key)
+            .unwrap()
+            .detail
+    }
+
+    #[test]
+    fn an_occurrence_held_back_to_wait_stays_leased_and_spends_no_attempt() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let held_back = |now| {
+            let claimed = claim(&database, HOLDER, now);
+            let mut start = trigger_start(claimed[0].id, HOLDER, now, 1);
+            start.held_back = Some(HeldBack {
+                detail: HELD_BACK_DETAIL,
+                wait: true,
+            });
+            database
+                .begin_app_trigger_run(self::start(app), &start)
+                .unwrap()
+        };
+
+        for attempt in 0..=MAX_ATTEMPTS {
+            let now = AT + u64::from(attempt) * (LEASE_MS + 1);
+            assert_eq!(held_back(now), Started::Waiting);
+            assert!(claim(&database, HOLDER, now).is_empty(), "{LEASE_STATE}");
+        }
+
+        assert_eq!(
+            status_of(&database, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Leased
+        );
+        assert_eq!(
+            occurrence_detail(&database, app, OCCURRENCE_KEY).as_deref(),
+            Some(HELD_BACK_DETAIL)
+        );
+        let later = AT + u64::from(MAX_ATTEMPTS) * (LEASE_MS + 1) + 1;
+        assert!(claim(&database, HOLDER, later).is_empty(), "{LEASE_STATE}");
+        assert_eq!(
+            database
+                .release_held_back_app_occurrences(HOLDER, later)
+                .unwrap(),
+            1
+        );
+        let claimed = claim(&database, HOLDER, later);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(occurrence_detail(&database, app, OCCURRENCE_KEY), None);
+    }
+
+    #[test]
+    fn an_occurrence_held_back_without_waiting_settles_as_refused() {
+        let (_temp, database, app) = installed();
+        database
+            .record_app_occurrence(occurrence(app, OCCURRENCE_KEY, AT))
+            .unwrap();
+        let claimed = claim(&database, HOLDER, AT);
+        let mut start = trigger_start(claimed[0].id, HOLDER, AT, 1);
+        start.held_back = Some(HeldBack {
+            detail: HELD_BACK_DETAIL,
+            wait: false,
+        });
+
+        let started = database
+            .begin_app_trigger_run(self::start(app), &start)
+            .unwrap();
+
+        assert_eq!(started, Started::Refused);
+        assert_eq!(
+            status_of(&database, app, OCCURRENCE_KEY),
+            OccurrenceStatus::Refused
+        );
+        assert!(claim(&database, HOLDER, AT + LEASE_MS + 1).is_empty());
     }
 
     fn claim(database: &SessionDatabase, holder: &str, now: u64) -> Vec<ClaimedOccurrence> {

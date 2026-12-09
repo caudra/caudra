@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const HOME_ASSISTANT_NAME: &str = "home-assistant";
+pub(crate) const HOME_ASSISTANT_NAME: &str = "home-assistant";
 const EXECUTOR_NAME: &str = "executor";
 const HOME_ASSISTANT_LABEL: &str = "Home Assistant";
 const EXECUTOR_LABEL: &str = "Executor";

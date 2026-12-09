@@ -108,6 +108,17 @@
 
   const notify = (text, options) => outbound("notify", { text, title: options?.title ?? null });
 
+  const decisions = freeze({
+    decide: (input, questions, options) => outbound("decide", { ...options, input, questions }),
+    rerank: (query, candidates, options) => outbound("rerank", { ...options, query, candidates }),
+  });
+
+  const server = (role) =>
+    freeze({
+      call: (tool, args, options) =>
+        outbound("mcp", role, { ...options, tool, arguments: args === undefined ? null : args }),
+    });
+
   const shown = (part) => (part !== null && typeof part === "object" ? stringify(part) : String(part));
   const log = (...parts) => {
     host("log", parts.map(shown).join(" "));
@@ -117,7 +128,8 @@
   Object.defineProperty(g, "__app_run", {
     value: async (tool) => {
       const connections = freeze(Object.fromEntries(host("roles").map((role) => [role, connection(role)])));
-      const ctx = freeze({ state, http, connections, sessions, notify, log, now });
+      const mcp = freeze(Object.fromEntries(host("mcp_roles").map((role) => [role, server(role)])));
+      const ctx = freeze({ state, http, connections, sessions, notify, decisions, mcp, log, now });
       const result = await tool(host("input"), ctx);
       return result === undefined ? null : result;
     },

@@ -12,9 +12,12 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
-use caudra_apps::bindings::{self, BindingError, Holder, Plan, SESSION_SERVICE};
-use caudra_apps::meta::is_messaging_name;
+use caudra_apps::bindings::{
+    self, BindingError, Holder, MCP_SERVICE, McpServer, Plan, SESSION_SERVICE,
+};
+use caudra_apps::meta::{McpRole, is_messaging_name};
 use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, TriggerKind, TriggerSpec, parse_app, run_tests, validate_dir,
@@ -22,6 +25,7 @@ use caudra_apps::{
 use caudra_config::{Feature, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::apps::{AppBinding, Principal, RunRecord, SourceUse};
+use caudra_storage::auth::now_millis;
 use caudra_storage::id::{AppRunId, SessionRef};
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
@@ -38,12 +42,13 @@ use super::module::{
 };
 use super::names::{APPS_MODULE, is_reserved};
 use super::output::CodeCall;
-use super::runner::{
-    ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName,
-};
+use super::runner::{ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptName};
 use super::types::{Fallback, Param, Type};
+use crate::apps::health::{Dependencies, assessments};
 use crate::apps::host::{AgentAppHost, SecretSources};
-use crate::apps::{Connections, connections, shared};
+use crate::apps::mcp::{self, DISCOVERY_TIMEOUT, McpPool};
+use crate::apps::{Connections, connections, decisions_target, shared};
+use crate::cancel::CancelToken;
 use crate::mcp::code::signature::{namespace_declaration, signature};
 use crate::mcp::code::view::ToolView;
 use crate::mcp::output::{McpBlock, McpOutput};
@@ -97,9 +102,12 @@ const SESSION_TARGET: &str = "messages to session";
 const FINISHED_HANDLER: &str =
     "handler on_commission_finished (runs when a commissioned session ends its first turn)";
 const NOTIFY: &str = "notifications to your devices";
+const DECISIONS: &str = "decisions";
 const SYSTEM_ZONE: &str = "the system time zone";
 
 const LIST: &str = "list";
+const HEALTH_FIELD: &str = "health";
+const REASONS_FIELD: &str = "reasons";
 const CHECKOUT: &str = "checkout";
 const VALIDATE: &str = "validate";
 const TEST: &str = "test";
@@ -122,10 +130,11 @@ const BEFORE_PARAM: &str = "before";
 const CONNECTIONS_PARAM: &str = "connections";
 const ROLE_PARAM: &str = "role";
 const CONNECTION_PARAM: &str = "connection";
+const MCP_PARAM: &str = MCP;
 const CHECKOUT_PARAMS: &[&str] = &[NAME_PARAM, REVISION_PARAM];
 const DIR_PARAMS: &[&str] = &[DIR_PARAM];
 const TRY_PARAMS: &[&str] = &[DIR_PARAM, TOOL_PARAM, INPUT_PARAM];
-const PUBLISH_PARAMS: &[&str] = &[DIR_PARAM, EXPECTED_PARAM, CONNECTIONS_PARAM];
+const PUBLISH_PARAMS: &[&str] = &[DIR_PARAM, EXPECTED_PARAM, CONNECTIONS_PARAM, MCP_PARAM];
 const BIND_PARAMS: &[&str] = &[NAME_PARAM, ROLE_PARAM, CONNECTION_PARAM];
 const ROLLBACK_PARAMS: &[&str] = &[NAME_PARAM, REVISION_PARAM];
 const LOGS_PARAMS: &[&str] = &[NAME_PARAM, LIMIT_PARAM, BEFORE_PARAM];
@@ -159,7 +168,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
-            page: "Lists the installed apps as `{name, description, revision, published_at, tools, uses, shadowed_by}`. Each tool has `name`, `description`, `read_only` and `destructive`, and `shadowed_by` is `\"builtin\"`, `\"mcp\"` or null.",
+            page: "Lists the installed apps as `{name, description, revision, published_at, tools, uses, shadowed_by, health, reasons}`. Each tool has `name`, `description`, `read_only` and `destructive`, and `shadowed_by` is `\"builtin\"`, `\"mcp\"` or null. `health` is `failing`, `unknown`, `needs_setup`, `limited`, `paused` or `ok`, as the Apps page shows it, and `reasons` lists what is behind it, each with its `kind`.",
         },
         MemberDoc {
             name: CHECKOUT,
@@ -225,11 +234,17 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
                     Fallback::Null,
                     "The connection for each role, by id or label: `{ tracker: \"<id or label>\" }`.",
                 ),
+                Param::optional(
+                    MCP_PARAM,
+                    Type::Dict,
+                    Fallback::Null,
+                    "The MCP server for each role in `meta.uses.mcp`, by name: `{ tracker: \"linear\" }`.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Validates the draft and makes it the app's active revision. Each role in `meta.uses.connections` keeps its connection while its service stays the same. A new role gets the only connection of its service, or the one `connections` names when there are several. With no connection of a service, the publish is refused until the user connects one on the web UI's Integrations page. The prompt shows the previous and new revisions, the capability changes, the connection each role uses and the methods it may send, and a diff of `app.ts`. Like any write, it follows the permission rules: YOLO and an allow rule naming the app skip it. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous, connections}`.",
+            page: "Validates the draft and makes it the app's active revision. Each role in `meta.uses.connections` keeps its connection while its service stays the same. A new role gets the only connection of its service, or the one `connections` names when there are several. With no connection of a service, the publish is refused until the user connects one on the web UI's Integrations page. Each role in `meta.uses.mcp` gets the MCP server `mcp` names, else the one its header names, else the one it had, else the server of its name, from the global mcp.toml or the hub; the publish starts it to list its tools, and grants each declared tool, as a write unless the server says it only reads. The prompt shows the previous and new revisions, the capability changes, the connection each role uses and the methods it may send, and a diff of `app.ts`. Like any write, it follows the permission rules: YOLO and an allow rule naming the app skip it. Refused in plan mode, and for a name a builtin module or an MCP server holds. Returns `{name, revision, previous, connections}`.",
         },
         MemberDoc {
             name: ROLLBACK,
@@ -253,18 +268,18 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
                 Param::required(
                     ROLE_PARAM,
                     Type::Str,
-                    "A role in the app's `meta.uses.connections`, or a messaging name such as `@triage` in its `meta.uses.sessions.message`.",
+                    "A role in the app's `meta.uses.connections` or `meta.uses.mcp`, or a messaging name such as `@triage` in its `meta.uses.sessions.message`.",
                 ),
                 Param::required(
                     CONNECTION_PARAM,
                     Type::Str,
-                    "The id or label of a connection of the role's service; for a messaging name, the id or title of the session that holds it now.",
+                    "The id or label of a connection of the role's service; for an MCP role, the server's name; for a messaging name, the id or title of the session that holds it now.",
                 ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Binds a role of the installed app to another connection of its service, granting the write methods the active revision declares, or binds a messaging name to the session that holds it now, so the app's messages go to that session. Asks as a publish does. Returns `{name, role, connection, label, methods}`.",
+            page: "Binds a role of the installed app to another connection of its service, granting the write methods the active revision declares, binds an MCP role to a server as it is now, granting the tools the revision declares, or binds a messaging name to the session that holds it now, so the app's messages go to that session. Asks as a publish does. Returns `{name, role, connection, label, methods}`.",
         },
         MemberDoc {
             name: LOGS,
@@ -340,8 +355,11 @@ impl AppView {
 
 /// The installed apps as one run sees them when it starts.
 pub struct AppsModule {
+    /// The state directory the service opened, which every later read of this run names.
+    state_dir: Option<StateDir>,
     service: Result<Arc<Apps>, String>,
     connections: Option<Arc<dyn Connections>>,
+    mcp: Option<Arc<McpPool>>,
     views: Vec<AppView>,
     taken: BTreeSet<String>,
 }
@@ -358,22 +376,28 @@ pub async fn module(ctx: &ToolContext, taken: Vec<String>) -> Arc<dyn HostModule
 
 impl AppsModule {
     fn open(taken: BTreeSet<String>) -> Self {
-        let state = StateDir::resolve().map_err(|_| NO_STATE.to_owned());
-        let connections = state.as_ref().ok().map(connections);
-        let service = state.and_then(|state| shared(&state).map_err(|error| error.to_string()));
+        let state_dir = StateDir::resolve().ok();
+        let connections = state_dir.as_ref().map(connections);
+        let mcp = state_dir.as_ref().map(mcp::pool);
+        let service = state_dir
+            .as_ref()
+            .ok_or_else(|| NO_STATE.to_owned())
+            .and_then(|state| shared(state).map_err(|error| error.to_string()));
         let installed = service
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|apps| apps.installed().map_err(|error| error.to_string()));
         match installed {
-            Ok(installed) => Self::over(service, connections, installed, taken),
-            Err(reason) => Self::over(Err(reason), connections, Vec::new(), taken),
+            Ok(installed) => Self::over(state_dir, service, connections, mcp, installed, taken),
+            Err(reason) => Self::over(state_dir, Err(reason), connections, mcp, Vec::new(), taken),
         }
     }
 
     fn over(
+        state_dir: Option<StateDir>,
         service: Result<Arc<Apps>, String>,
         connections: Option<Arc<dyn Connections>>,
+        mcp: Option<Arc<McpPool>>,
         installed: Vec<Installed>,
         taken: BTreeSet<String>,
     ) -> Self {
@@ -386,8 +410,10 @@ impl AppsModule {
             .collect();
         views.sort_by(|a, b| a.name().cmp(b.name()));
         Self {
+            state_dir,
             service,
             connections,
+            mcp,
             views,
             taken,
         }
@@ -429,6 +455,46 @@ impl AppsModule {
                 })
             })
             .collect()
+    }
+
+    /// `list()`, each app with its health and the reasons behind it, read when the call runs.
+    fn listing(&self) -> HostCallPlan {
+        let mut listed = self.list();
+        let apps = self.service.clone().ok();
+        let state_dir = self.state_dir.clone();
+        let installed: Vec<Installed> = self
+            .views
+            .iter()
+            .map(|view| view.installed.clone())
+            .collect();
+        let names: Vec<String> = self
+            .views
+            .iter()
+            .map(|view| view.name().to_owned())
+            .collect();
+        let run: CallRun = Box::new(move |_| {
+            Box::pin(async move {
+                let assessed = smol::unblock(move || {
+                    let (apps, state) = apps.zip(state_dir)?;
+                    let dependencies = Dependencies::read(&state);
+                    assessments(&apps, &installed, &dependencies, now_millis())
+                        .inspect_err(
+                            |error| warn!(%error, "apps.list did not read the apps' health"),
+                        )
+                        .ok()
+                })
+                .await
+                .unwrap_or_default();
+                for (app, name) in listed.as_array_mut().into_iter().flatten().zip(&names) {
+                    if let Some(assessment) = assessed.get(name) {
+                        app[HEALTH_FIELD] = json!(assessment.health);
+                        app[REASONS_FIELD] = json!(assessment.reasons);
+                    }
+                }
+                Ok(answer(listed, &[]))
+            })
+        });
+        local_plan(LIST, Map::new(), true, run)
     }
 
     fn app_help(&self, name: &str, tool: Option<&str>) -> Option<String> {
@@ -500,9 +566,10 @@ impl AppsModule {
         let (name, tool) = (name.to_owned(), tool.to_owned());
         let revision = view.installed.revision.digest.clone();
         let connections = self.connections.clone();
+        let state_dir = self.state_dir.clone();
         let run: CallRun = Box::new(move |child: ToolContext| {
             Box::pin(async move {
-                let host = host(&child, connections);
+                let host = host(&child, connections, state_dir);
                 let session = session_of(&child);
                 let invocation = smol::unblock(move || {
                     let caller = Caller {
@@ -613,6 +680,7 @@ impl AppsModule {
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let taken = self.taken.clone();
+        let state_dir = self.state_dir.clone();
         Prepared::Later(Box::pin(async move {
             let (bundle, meta, state, apps) = smol::unblock(move || {
                 let (bundle, meta) = draft(&dir)?;
@@ -649,7 +717,7 @@ impl AppsModule {
             );
             let run: CallRun = Box::new(move |child: ToolContext| {
                 Box::pin(async move {
-                    let host = host(&child, None);
+                    let host = host(&child, None, state_dir);
                     let trial =
                         smol::unblock(move || apps.try_draft(&bundle, &tool, input, state, &host))
                             .await
@@ -685,15 +753,25 @@ impl AppsModule {
                 Some(Value::Null) => Expected::Revision(None),
                 Some(_) => Expected::Revision(text(&arguments, &helper, EXPECTED_PARAM)?),
             };
-            let chosen = chosen_connections(&arguments, &helper)?;
-            Ok::<_, ScriptError>((arguments, dir, expected, chosen, self.service()?))
+            let chosen = chosen_by_role(&arguments, &helper, CONNECTIONS_PARAM)?;
+            let chosen_mcp = chosen_by_role(&arguments, &helper, MCP_PARAM)?;
+            Ok::<_, ScriptError>((
+                arguments,
+                dir,
+                expected,
+                chosen,
+                chosen_mcp,
+                self.service()?,
+            ))
         })();
-        let (arguments, dir, expected, chosen, apps) = match planned {
+        let (arguments, dir, expected, chosen, chosen_mcp, apps) = match planned {
             Ok(planned) => planned,
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let taken = self.taken.clone();
         let connections = self.connections.clone();
+        let mcp = self.mcp.clone();
+        let cancel = ctx.cancel.clone();
         let peer = peers::session(ctx).ok();
         Prepared::Later(Box::pin(async move {
             let holders = holders(peer).await;
@@ -702,6 +780,9 @@ impl AppsModule {
                     connections: connections.as_deref(),
                     holders: holders.as_deref().map_err(String::as_str),
                     chosen: &chosen,
+                    mcp: mcp.as_deref(),
+                    chosen_mcp: &chosen_mcp,
+                    cancel: &cancel,
                 };
                 stage(apps, &bindable, &dir, &taken, expected)
             })
@@ -717,6 +798,7 @@ impl AppsModule {
                         context,
                         widens,
                         bindings: bound,
+                        read,
                     },
             } = staged;
             let permission = code_permission(
@@ -731,7 +813,8 @@ impl AppsModule {
                     let session = session_of(&child);
                     let used = name.clone();
                     let (published, bound) = smol::unblock(move || {
-                        let published = apps.publish(&bundle, previous.as_deref(), &bound)?;
+                        let published =
+                            apps.publish_over(&bundle, previous.as_deref(), &bound, &read)?;
                         record_use(&apps, &used, session.as_deref(), SourceUse::Publish);
                         Ok::<_, InvokeError>((published, bound))
                     })
@@ -755,8 +838,9 @@ impl AppsModule {
         }))
     }
 
-    fn rollback(&self, call: &ScriptCall) -> Prepared {
+    fn rollback(&self, ctx: &ToolContext, call: &ScriptCall) -> Prepared {
         let connections = self.connections.clone();
+        let mcp = self.mcp.clone();
         let helper = qualified(ROLLBACK);
         let planned = (|| {
             let arguments = bind(&helper, ROLLBACK_PARAMS, call)?;
@@ -768,9 +852,17 @@ impl AppsModule {
             Ok(planned) => planned,
             Err(error) => return Prepared::Plan(Err(error)),
         };
+        let cancel = ctx.cancel.clone();
         Prepared::Later(Box::pin(async move {
             let (name, plan, apps) = smol::unblock(move || {
-                let plan = plan_rollback(&apps, connections.as_deref(), &name, &prefix)?;
+                let plan = plan_rollback(
+                    &apps,
+                    connections.as_deref(),
+                    mcp.as_deref(),
+                    &cancel,
+                    &name,
+                    &prefix,
+                )?;
                 Ok::<_, String>((name, plan, apps))
             })
             .await
@@ -781,6 +873,7 @@ impl AppsModule {
                 context,
                 widens,
                 bindings: bound,
+                read,
             } = plan;
             let permission = code_permission(
                 rollback_scope(&name),
@@ -793,7 +886,7 @@ impl AppsModule {
             let run: CallRun = Box::new(move |_| {
                 Box::pin(async move {
                     let published = smol::unblock(move || {
-                        apps.rollback(&name, &digest, &active, &bound)
+                        apps.rollback(&name, &digest, &active, &bound, &read)
                             .map(|published| (name, published))
                     })
                     .await
@@ -830,6 +923,8 @@ impl AppsModule {
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let connections = self.connections.clone();
+        let mcp = self.mcp.clone();
+        let cancel = ctx.cancel.clone();
         let peer = is_messaging_name(&role)
             .then(|| peers::session(ctx).ok())
             .flatten();
@@ -838,15 +933,24 @@ impl AppsModule {
             let (apps, name, binding) = smol::unblock(move || {
                 let binding = match is_messaging_name(&role) {
                     true => rebind_session(&apps, &holders, &name, &role, &given)?,
-                    false => rebind(&apps, connections.as_deref(), &name, &role, &given)?,
+                    false => rebind(
+                        &apps,
+                        connections.as_deref(),
+                        mcp.as_deref(),
+                        &cancel,
+                        &name,
+                        &role,
+                        &given,
+                    )?,
                 };
                 Ok::<_, String>((apps, name, binding))
             })
             .await
             .map_err(runtime)?;
-            let bound = match binding.service == SESSION_SERVICE {
-                true => format!("the {}", bindings::describe_session(&binding)),
-                false => format!(
+            let bound = match binding.service.as_str() {
+                SESSION_SERVICE => format!("the {}", bindings::describe_session(&binding)),
+                MCP_SERVICE => bindings::describe_mcp(&binding),
+                _ => format!(
                     "the {} connection {} ({})",
                     binding.service,
                     binding.label,
@@ -894,6 +998,7 @@ impl AppsModule {
         let arguments = bind(&helper, OPEN_PARAMS, call)?;
         let name = required_text(&arguments, &helper, NAME_PARAM)?;
         let apps = self.service()?;
+        let state_dir = self.state_dir.clone();
         let session = ctx.session_id.as_ref().map(SessionRef::id);
         let run: CallRun = Box::new(move |_| {
             Box::pin(async move {
@@ -905,9 +1010,7 @@ impl AppsModule {
                                 apps.has_ui(&installed.revision).map(Some)
                             })
                         });
-                        let url = StateDir::resolve()
-                            .ok()
-                            .and_then(|state| page_url(&state, &name));
+                        let url = state_dir.and_then(|state| page_url(&state, &name));
                         (has_ui, url)
                     }
                 })
@@ -975,6 +1078,8 @@ struct Change {
     widens: bool,
     /// The roles' connections once the revision is active.
     bindings: Vec<AppBinding>,
+    /// The roles' connections the change was planned from, which must hold when it commits.
+    read: Vec<AppBinding>,
 }
 
 /// What a publish or rollback may bind a revision's roles and messaging names to.
@@ -985,6 +1090,11 @@ struct Bindable<'a> {
     holders: Result<&'a [Holder], &'a str>,
     /// The connection the call names for a role, by id or label.
     chosen: &'a BTreeMap<String, String>,
+    mcp: Option<&'a McpPool>,
+    /// The MCP server the call names for a role.
+    chosen_mcp: &'a BTreeMap<String, String>,
+    /// Stops waiting for an MCP server to start.
+    cancel: &'a CancelToken,
 }
 
 /// Reads the draft once, refuses a name the session already uses, and finds the revision it
@@ -1048,6 +1158,8 @@ pub struct RollbackPlan {
     /// Whether the target reaches anything the active revision could not.
     pub widens: bool,
     pub bindings: Vec<AppBinding>,
+    /// The roles' connections the plan was read with, which must hold when it commits.
+    pub read: Vec<AppBinding>,
 }
 
 impl RollbackPlan {
@@ -1070,6 +1182,8 @@ impl RollbackPlan {
 pub fn plan_rollback(
     apps: &Apps,
     connections: Option<&dyn Connections>,
+    mcp: Option<&McpPool>,
+    cancel: &CancelToken,
     name: &str,
     revision: &str,
 ) -> Result<RollbackPlan, String> {
@@ -1087,6 +1201,9 @@ pub fn plan_rollback(
         connections,
         holders: Ok(&[]),
         chosen: &BTreeMap::new(),
+        mcp,
+        chosen_mcp: &BTreeMap::new(),
+        cancel,
     };
     let change = change(
         apps,
@@ -1102,6 +1219,7 @@ pub fn plan_rollback(
         context: change.context,
         widens: change.widens,
         bindings: change.bindings,
+        read: change.read,
     })
 }
 
@@ -1146,12 +1264,27 @@ fn change(
         .map_err(|error| error.to_string())?;
     bindings.extend(sessions.bindings);
     lines.extend(sessions.lines);
-    let binds_more = binds_connections || sessions.widens;
+    let roles = &meta.uses.mcp;
+    let named_then = mcp_headers_then(apps, &meta.name, &current);
+    let servers = mcp_servers(bindable, roles, &current, &named_then)?;
+    let servers = bindings::plan_mcp(
+        roles,
+        &current,
+        &servers,
+        &named_then,
+        bindable.chosen_mcp,
+        &digest,
+    )
+    .map_err(|error| error.to_string())?;
+    bindings.extend(servers.bindings);
+    lines.extend(servers.lines);
+    let binds_more = binds_connections || sessions.widens || servers.widens;
     let Some(active) = active else {
         return Ok(Change {
             context: publish_context(meta, &digest, None, &lines),
             widens: true,
             bindings,
+            read: current,
         });
     };
     let before = apps
@@ -1175,7 +1308,71 @@ fn change(
         ),
         widens: binds_more || widens(&active.meta, meta),
         bindings,
+        read: current,
     })
+}
+
+/// The server each MCP role of `current` named in the header of the revision its binding was
+/// made for, by role. A revision that does not read names none.
+fn mcp_headers_then(
+    apps: &Apps,
+    name: &str,
+    current: &[AppBinding],
+) -> BTreeMap<String, Option<String>> {
+    current
+        .iter()
+        .filter(|binding| binding.service == MCP_SERVICE)
+        .filter_map(|binding| {
+            let revision = apps
+                .store()
+                .revision(name, Some(&binding.revision))
+                .inspect_err(|error| warn!(app = name, revision = %binding.revision, %error, "could not read the revision an MCP binding was made for"))
+                .ok()?;
+            let meta = apps.meta(&revision).ok()?;
+            let named = meta.uses.mcp_role(&binding.role)?.server.clone();
+            Some((binding.role.clone(), named))
+        })
+        .collect()
+}
+
+/// The servers `roles` would be bound to, as [`bindings::plan_mcp`] picks them with
+/// `named_then`, read from the pool, which starts one it has no listing of. Every server lists
+/// its tools within one [`DISCOVERY_TIMEOUT`]. One the user lacks is left out, which the plan
+/// refuses.
+fn mcp_servers(
+    bindable: &Bindable,
+    roles: &[McpRole],
+    current: &[AppBinding],
+    named_then: &BTreeMap<String, Option<String>>,
+) -> Result<Vec<McpServer>, String> {
+    let Some(pool) = bindable.mcp.filter(|_| !roles.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let names: BTreeSet<String> = roles
+        .iter()
+        .map(|role| {
+            let before = current
+                .iter()
+                .find(|binding| binding.role == role.name && binding.service == MCP_SERVICE);
+            bindings::mcp_server_for(
+                role,
+                before,
+                named_then.get(&role.name).and_then(Option::as_deref),
+                bindable.chosen_mcp.get(&role.name),
+            )
+        })
+        .collect();
+    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let mut servers = Vec::with_capacity(names.len());
+    for name in names {
+        if let Some(server) = pool
+            .server(&name, deadline, bindable.cancel)
+            .map_err(|failed| failed.failure.message)?
+        {
+            servers.push(server);
+        }
+    }
+    Ok(servers)
 }
 
 /// The sessions that hold a messaging name now, which a publish or bind may bind the name to.
@@ -1199,7 +1396,8 @@ async fn holders(peer: Option<PeerSession>) -> Result<Vec<Holder>, String> {
 /// Whether `next` may reach what `before` could not: an origin, a secret, a tool or a trigger it
 /// did not have, a tool that writes or destroys where it did not, a trigger that fires
 /// differently, sessions it could not open or message, a handler for the end of a
-/// commissioned session's first turn, or notifications to the user's devices.
+/// commissioned session's first turn, notifications to the user's devices, or the user's
+/// decision engine.
 fn widens(before: &AppMeta, next: &AppMeta) -> bool {
     let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
     gains(&before.uses.http, &next.uses.http)
@@ -1217,6 +1415,7 @@ fn widens(before: &AppMeta, next: &AppMeta) -> bool {
             .any(|trigger| before.trigger(&trigger.name) != Some(trigger))
         || (next.commission_finished && !before.commission_finished)
         || (next.uses.notify && !before.uses.notify)
+        || (next.uses.decisions && !before.uses.decisions)
 }
 
 /// The directories `meta`'s trigger handlers may open sessions under.
@@ -1341,6 +1540,14 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
         (true, false) => lines.push(format!("- {NOTIFY}")),
         _ => {}
     }
+    match (
+        before.is_some_and(|meta| meta.uses.decisions),
+        next.uses.decisions,
+    ) {
+        (false, true) => lines.push(format!("+ {DECISIONS} {}", decisions_target())),
+        (true, false) => lines.push(format!("- {DECISIONS}")),
+        _ => {}
+    }
     for tool in &next.tools {
         match before.and_then(|meta| meta.tool(&tool.name)) {
             None => lines.push(format!("+ tool {} ({})", tool.name, tool_flags(tool))),
@@ -1430,10 +1637,13 @@ fn source_diff(before: &str, after: &str, label: &str) -> String {
 }
 
 /// The binding of `role` of the active revision of `name` to the connection `given` names,
-/// granting the writes the revision declares.
+/// granting the writes the revision declares, or of an MCP role to the server `given` names as
+/// it is now, granting the tools the revision declares.
 fn rebind(
     apps: &Apps,
     connections: Option<&dyn Connections>,
+    mcp: Option<&McpPool>,
+    cancel: &CancelToken,
     name: &str,
     role: &str,
     given: &str,
@@ -1442,8 +1652,24 @@ fn rebind(
         .active(name)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("app `{name}` has no active revision"))?;
+    if let Some(declared) = active.meta.uses.mcp_role(role) {
+        let server = mcp
+            .map(|pool| pool.server(given, Instant::now() + DISCOVERY_TIMEOUT, cancel))
+            .transpose()
+            .map_err(|failed| failed.failure.message)?
+            .flatten()
+            .ok_or_else(|| {
+                BindingError::NoMcpServer {
+                    role: role.to_owned(),
+                    server: given.to_owned(),
+                }
+                .to_string()
+            })?;
+        return bindings::mcp_binding(declared, &server, &active.revision.digest)
+            .map_err(|error| error.to_string());
+    }
     let declared = active.meta.uses.role(role).ok_or_else(|| {
-        format!("app `{name}` declares no role `{role}` in meta.uses.connections")
+        format!("app `{name}` declares no role `{role}` in meta.uses.connections or meta.uses.mcp")
     })?;
     let available = connections
         .map(Connections::available)
@@ -1504,12 +1730,13 @@ fn rebind_session(
     Ok(bindings::session_binding(holder, &active.revision.digest))
 }
 
-/// `connections: { role: "<id or label>" }` of a publish.
-fn chosen_connections(
+/// `{ role: "<name>" }` of a publish's option `param`, such as `connections`.
+fn chosen_by_role(
     arguments: &Map<String, Value>,
     helper: &str,
+    param: &str,
 ) -> Result<BTreeMap<String, String>, ScriptError> {
-    let Some(Value::Object(chosen)) = arguments.get(CONNECTIONS_PARAM) else {
+    let Some(Value::Object(chosen)) = arguments.get(param) else {
         return Ok(BTreeMap::new());
     };
     chosen
@@ -1518,7 +1745,7 @@ fn chosen_connections(
             Value::String(given) => Ok((role.clone(), given.clone())),
             _ => Err(ScriptError::new(
                 ScriptErrorKind::Type,
-                format!("{helper}() option '{CONNECTIONS_PARAM}.{role}' must be a string"),
+                format!("{helper}() option '{param}.{role}' must be a string"),
             )),
         })
         .collect()
@@ -1661,7 +1888,11 @@ fn record_use(apps: &Apps, name: &str, session: Option<&str>, kind: SourceUse) {
     }
 }
 
-fn host(ctx: &ToolContext, connections: Option<Arc<dyn Connections>>) -> AgentAppHost {
+fn host(
+    ctx: &ToolContext,
+    connections: Option<Arc<dyn Connections>>,
+    state_dir: Option<StateDir>,
+) -> AgentAppHost {
     AgentAppHost::new(
         SecretSources {
             session: ctx.secrets.clone(),
@@ -1670,6 +1901,7 @@ fn host(ctx: &ToolContext, connections: Option<Arc<dyn Connections>>) -> AgentAp
         connections,
         ctx.cancel.clone(),
     )
+    .serving_in(state_dir)
 }
 
 /// The draft directory a call names, refused when it lies outside what this agent may read.
@@ -2147,13 +2379,13 @@ impl HostModule for AppsModule {
             return Prepared::Plan(planned.map(Box::new));
         }
         let planned = match call.name.as_str() {
-            LIST => return Prepared::Answer(ScriptInvocation::Ready(Ok(self.list()))),
+            LIST => Ok(self.listing()),
             CHECKOUT => self.checkout(&call),
             VALIDATE => self.validate(ctx, &call),
             TEST => self.test(ctx, &call),
             TRY => return self.try_draft(ctx, &call),
             PUBLISH => return self.publish(ctx, &call),
-            ROLLBACK => return self.rollback(&call),
+            ROLLBACK => return self.rollback(ctx, &call),
             BIND => return self.bind(ctx, &call),
             LOGS => self.logs(&call),
             OPEN => self.open_ui(ctx, &call),
@@ -2229,6 +2461,7 @@ mod tests {
                 revision: DIGEST.to_owned(),
                 granted_at: 0,
             }],
+            read: Vec::new(),
         };
         assert_ne!(plan(TARGET).approval(APP), plan(OTHER_TARGET).approval(APP));
     }
@@ -2323,6 +2556,8 @@ mod tests {
                 connections: Vec::new(),
                 sessions: None,
                 notify: false,
+                decisions: false,
+                mcp: Vec::new(),
             },
             state_version: 0,
             triggers: Vec::new(),
@@ -2428,6 +2663,26 @@ mod tests {
         }
     }
 
+    #[test_case(false, true, Some('+') ; "deciding_now")]
+    #[test_case(true, true, None ; "deciding_still")]
+    #[test_case(true, false, Some('-') ; "deciding_no_more")]
+    fn decisions_widen_a_revision(before_decides: bool, next_decides: bool, shown: Option<char>) {
+        let mut before = meta(APP, &[], &[], vec![spec(TOOL, false)]);
+        before.uses.decisions = before_decides;
+        let mut next = before.clone();
+        next.uses.decisions = next_decides;
+
+        let context = publish_context(&next, NEXT_DIGEST, Some((DIGEST, &before)), &[]);
+
+        assert_eq!(widens(&before, &next), shown == Some('+'));
+        if let Some(mark) = shown {
+            assert!(
+                context.contains(&format!("{mark} {DECISIONS}")),
+                "{context}"
+            );
+        }
+    }
+
     #[test_case(vec![schedule(TRIGGER, DAILY)], &[ROOT], false ; "the_same_trigger")]
     #[test_case(vec![schedule(TRIGGER, HOURLY)], &[ROOT], true ; "a_trigger_that_fires_otherwise")]
     #[test_case(vec![schedule(TRIGGER, DAILY), schedule(NEW_TRIGGER, DAILY)], &[ROOT], true ; "a_new_trigger")]
@@ -2488,7 +2743,9 @@ mod tests {
 
     fn module(apps: &[(&str, &str)]) -> AppsModule {
         AppsModule::over(
+            None,
             Err(NO_STATE.to_owned()),
+            None,
             None,
             apps.iter()
                 .map(|(name, digest)| installed(name, digest))
@@ -2706,8 +2963,9 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::Mutex;
 
-        use caudra_apps::bindings::{Available, INTEGRATIONS_DOCS};
-        use caudra_apps::{AppLimits, ConnectionAnswer, ConnectionCall, ConnectionReply};
+        use caudra_apps::bindings::{Available, INTEGRATIONS_DOCS, mcp_binding};
+        use caudra_apps::health::Health;
+        use caudra_apps::{AppLimits, Bundle, ConnectionAnswer, ConnectionCall, ConnectionReply};
         use caudra_config::{Effect, PermissionRule, PermissionsConfig};
         use caudra_integrations::cutoff::Cutoff;
         use caudra_storage::apps::SessionUse;
@@ -2747,6 +3005,20 @@ mod tests {
         const USED_BY_SESSION: &str =
             "the session's newest publish or checkout must name it as using the app";
         const STATE_DIRECTORY: &str = "state";
+        const MCP_ROLE: &str = "tracker";
+        const LINEAR: &str = "linear";
+        const LIST_ISSUES: &str = "list_issues";
+        const READER_SOURCE: &str = r#"export const meta = {
+  name: "reader",
+  description: "Reads the issues.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  uses: { mcp: { tracker: { server: "linear", tools: ["list_issues"] } } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+"#;
         const DRAFT_DIRECTORY: &str = "draft";
         const FRESH_SCRATCH: &str = "fresh-scratch";
         const LINKED_SCRATCH: &str = "linked-scratch";
@@ -2894,6 +3166,10 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 Self::new(PermissionsConfig::default(), Some(PermissionMode::Yolo))
             }
 
+            fn state(&self) -> StateDir {
+                StateDir::from_path(self.directory.path().join(STATE_DIRECTORY))
+            }
+
             fn draft(&self) -> PathBuf {
                 self.directory.path().join(DRAFT_DIRECTORY)
             }
@@ -2924,8 +3200,10 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             /// An `apps` module over what is installed now, as a run starting now sees it.
             fn module(&self) -> AppsModule {
                 AppsModule::over(
+                    Some(self.state()),
                     Ok(Arc::clone(&self.apps)),
                     Some(Arc::clone(&self.connections) as Arc<dyn Connections>),
+                    None,
                     self.apps.installed().unwrap(),
                     BTreeSet::new(),
                 )
@@ -3020,6 +3298,45 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                     ))
                     .await;
                 assert_eq!(opened.result["opened"], OPENED_PAGES, "{opened:?}");
+            });
+        }
+
+        #[test]
+        fn apps_list_reads_health_in_the_state_directory_the_module_opened() {
+            smol::block_on(async {
+                let fixture = Fixture::yolo();
+                let pool = Arc::new(mcp::stub_pool(LINEAR, &[(LIST_ISSUES, true)], json!({})));
+                mcp::install(&fixture.state(), Arc::clone(&pool));
+                let server = pool
+                    .server(
+                        LINEAR,
+                        Instant::now() + DISCOVERY_TIMEOUT,
+                        &CancelToken::none(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                let role = McpRole {
+                    name: MCP_ROLE.to_owned(),
+                    server: Some(LINEAR.to_owned()),
+                    tools: vec![LIST_ISSUES.to_owned()],
+                };
+                let bundle = Bundle::new(vec![(
+                    APP_FILE.to_owned(),
+                    READER_SOURCE.as_bytes().to_vec(),
+                )])
+                .unwrap();
+                fixture
+                    .apps
+                    .publish(&bundle, None, &[mcp_binding(&role, &server, "").unwrap()])
+                    .unwrap();
+
+                let listed = fixture.run("return await apps.list();").await;
+
+                assert_eq!(
+                    listed.result[0][HEALTH_FIELD],
+                    json!(Health::Ok),
+                    "{listed:?}"
+                );
             });
         }
 
@@ -3424,6 +3741,9 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                 connections: Some(&*fixture.connections),
                 holders,
                 chosen: &BTreeMap::new(),
+                mcp: None,
+                chosen_mcp: &BTreeMap::new(),
+                cancel: &CancelToken::none(),
             };
             stage(
                 Arc::clone(&fixture.apps),

@@ -494,6 +494,11 @@ fn configure_native_tools(config: &Config) {
         config.apps,
         agent.shell_env.clone(),
         caudra_workcell::app_transport(),
+        config.decisions.clone(),
+        caudra_agent::apps::ToolLists {
+            disabled: agent.disabled_tools.clone(),
+            allowed: agent.allowed_tools.clone(),
+        },
     );
     switch_builtin_skill(agent.builtin_skills.docs, docs::skill());
     switch_builtin_skill(

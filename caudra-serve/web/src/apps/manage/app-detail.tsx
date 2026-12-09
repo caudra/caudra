@@ -4,11 +4,12 @@ import { ArrowLeftIcon, ExternalLinkIcon, MessageSquarePlusIcon, Trash2Icon } fr
 import { toast } from "sonner"
 
 import { RevisionChanged, type AppBinding, type AppDetail, type RunStatus } from "@/apps/api"
-import { RUN_STATUS, shortDigest } from "@/apps/text"
+import { boundText, grantText, MCP_SERVICE, RUN_STATUS, shortDigest } from "@/apps/text"
 import { byteSize } from "@/chat/tools/output"
 import { useAppDetail, useAppRuns } from "@/headless/use-apps"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
+import { MCP_SERVERS } from "@/mcp-servers/text"
 import { useApp } from "@/store"
 import { appPageHref } from "#web/apps/app-view"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
@@ -41,12 +42,15 @@ export const UNINSTALL_DETAIL =
 export const NOTHING_NEEDS_ATTENTION = "Nothing needs attention."
 export const NO_CONNECTIONS = "This app uses no connections."
 export const LOADING_APP = "Loading app…"
+export const OPEN_MCP_SERVERS = `Open ${MCP_SERVERS}`
 export const UNINSTALL_MOVED = "The app changed since this page read it. Check it again before you uninstall it."
 const BINDING_STATUS: Record<AppBinding["status"], { label: string; tone: PillTone }> = {
   connected: { label: "Connected", tone: "ok" },
   missing: { label: "Removed", tone: "error" },
   other_user: { label: "Signed in as someone else", tone: "error" },
   outdated: { label: "Bound for another revision", tone: "warn" },
+  disabled: { label: "Server disabled", tone: "error" },
+  changed: { label: "Server changed since granted", tone: "error" },
   unknown: { label: "Unknown", tone: "muted" },
 }
 const COUNTED: RunStatus[] = ["completed", "failed", "refused", "started"]
@@ -79,12 +83,17 @@ function Connections({ bindings }: { bindings: AppBinding[] }) {
           <li key={binding.role} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-sm" data-testid="app-connection" data-status={binding.status}>
             <span className="font-medium">{binding.role}</span>
             <span className="text-muted-foreground">
-              {binding.label || binding.connection} ({binding.service}){binding.identity && ` as ${binding.identity}`}
+              {boundText(binding)}
             </span>
+            {binding.service === MCP_SERVICE && <span className="text-xs text-muted-foreground">{grantText(binding)}</span>}
             <StatusPill size="sm" tone={tone} label={label} />
             {binding.status !== "connected" && binding.status !== "unknown" && (
-              <Link to="/hub/integrations" className="ml-auto text-xs underline underline-offset-2 hover:no-underline pointer-coarse:py-2">
-                {OPEN_INTEGRATIONS}
+              <Link
+                to={binding.service === MCP_SERVICE ? "/hub/mcp" : "/hub/integrations"}
+                className="ml-auto text-xs underline underline-offset-2 hover:no-underline pointer-coarse:py-2"
+                data-testid="app-connection-fix"
+              >
+                {binding.service === MCP_SERVICE ? OPEN_MCP_SERVERS : OPEN_INTEGRATIONS}
               </Link>
             )}
           </li>

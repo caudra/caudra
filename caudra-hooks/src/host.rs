@@ -4,10 +4,10 @@
 //! [`Interruption`] that ends the firing.
 
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use workcell_js_runtime::{StopHandle, canonical_json, sha256_hex};
 
 use crate::duration;
@@ -17,6 +17,8 @@ use crate::untrusted::Untrusted;
 /// The longest `expires` a `message` or `set_goal` delivery may wait.
 pub const MAX_EXPIRES: Duration = Duration::from_hours(7 * 24);
 pub const MAX_GIT_COMMITS: u32 = 10_000;
+/// What a host without a decision engine answers `decide` and `rerank`.
+pub const NO_DECISIONS: &str = "this session has no decision engine";
 const JOURNAL_JSON: &str = "a request is plain JSON data";
 /// Between a [`Failure`]'s kind and its message, in its text.
 const FAILURE_SEPARATOR: &str = ": ";
@@ -30,6 +32,21 @@ pub trait HookHost {
     fn now_ms(&self) -> i64;
     /// A read-only comparison with a local branch. Queries are not actions or journal entries.
     fn git_compare(&self, base: &str) -> Result<Option<GitCompare>, Failure>;
+    /// Asks the session's decision engine, with the arguments as one map: `input`, `questions`,
+    /// `model` and `timeout_ms` for [`DecisionKind::Decide`], and `query`, `candidates`,
+    /// `threshold`, `top_k`, `model` and `timeout_ms` for [`DecisionKind::Rerank`]. Their
+    /// untrusted text is already plain. The answer must hold none of the input, the query or
+    /// the candidates, since the script reads it as trusted, nor the engine's words, such as the
+    /// model it names. It gives up at `deadline`, the end of the firing's wall time, or once the
+    /// firing must stop. Like a git query, it is not an action or a journal entry.
+    fn decide(
+        &self,
+        _kind: DecisionKind,
+        _arguments: Map<String, Value>,
+        _deadline: Instant,
+    ) -> Result<Value, Failure> {
+        Err(Failure::new(FailureKind::Unavailable, NO_DECISIONS))
+    }
     /// Polled between host calls, so a pause, disarm or shutdown ends the firing there.
     fn interrupted(&self) -> Option<Interruption>;
     /// Takes the handle that stops the running script at its next interrupt poll, for a pause,
@@ -40,6 +57,12 @@ pub trait HookHost {
     fn admit(&self) -> Result<(), LimitRefusal>;
     /// Performs one request, journaling it as it starts and as it ends.
     fn act(&self, site: CallSite, request: ActionRequest) -> HostResult<ActionReply>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionKind {
+    Decide,
+    Rerank,
 }
 
 #[derive(Debug, Clone, PartialEq)]

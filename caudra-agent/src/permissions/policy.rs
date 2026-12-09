@@ -10,6 +10,7 @@ use super::{
     StructuredPermissionEffect, StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
     normalize_configured_selector,
 };
+use crate::decisions::{DecisionContext, Decisions};
 use crate::hooks::authorization::{
     ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, is_arming, registrations_of,
 };
@@ -960,6 +961,14 @@ impl HookRules for PermissionManager {
                 future::pending::<()>().await;
             }
         }))
+    }
+
+    fn decisions(&self) -> Option<Decisions> {
+        PermissionManager::decisions(self)
+    }
+
+    fn decision_context(&self, meta: Value) -> DecisionContext {
+        PermissionManager::decision_context(self, meta)
     }
 }
 

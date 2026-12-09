@@ -118,6 +118,8 @@ A handler acts through these functions:
 | `log(...parts)` | Adds a line to the firing's log |
 | `now()` | Returns the time in the hook's time zone |
 | `git_compare(base)` | Compares HEAD with a local branch, read-only |
+| `decide(input, questions, { model?, timeout_ms? })` | Asks the [decision engine](#ask-the-decision-engine) questions about `input` |
+| `rerank(query, candidates, { threshold?, top_k?, model?, timeout_ms? })` | Ranks up to 256 candidates against `query` with the decision engine |
 | `skip(reason)` | Ends the firing without acting and saves `state` |
 | `done(reason)` | Ends the firing, saves `state`, and disarms the hook. Its queued messages still go |
 
@@ -157,11 +159,35 @@ The result is `{ branch, head, base_head, ahead, behind, operation }`. `head` an
 
 Each query has a five-second timeout, and a firing may make four.
 
+### Ask the decision engine
+
+`decide()` and `rerank()` ask the session's [decision engine](/docs/providers/#decision-endpoints). They take the same arguments as the `code` tool's [`decisions` module](/docs/code/#decisions-and-reranking), so a handler can judge an event before it acts:
+
+```ts
+const { by_name } = await decide({ reply: event.last_response }, [
+  { type: "predicate", name: "blocked", instructions: "Does `reply` say the work is blocked?" },
+]);
+if (by_name.blocked.probability < 0.85) skip("not blocked");
+await message("The last reply says the work is blocked. Ask me how to proceed.");
+```
+
+`input`, `query`, and `candidates` may hold untrusted values, which the engine reads as their text. The answers are trusted, so a probability or an index can steer the hook. The questions and the options must be trusted text, because an answer repeats a question's name and labels, and untrusted text in them stops the firing. `decide()` answers `{ answers, by_name }` without the `model` field the `code` tool returns. `rerank()` answers `[{ index, score }]`, best first.
+
+The calls ask no permission and do not count as actions. A firing makes at most 8 of them together, and a ninth stops it. A failed call throws an error the handler can catch, with one of these kinds:
+
+| Kind | When |
+|---|---|
+| `unavailable` | The session has no decision engine, the engine failed, or the firing stopped or ran out of time while it waited |
+| `rate_limited` | The engine's rate limit or quota is spent |
+| `invalid_argument` | A question or argument is malformed |
+
+A pause, a disarm, or Caudra shutting down ends the call the firing waits on.
+
 ## Limits and safety
 
 Hooks start turns while nobody watches, so limits apply to each firing, each hook, and each session.
 
-**Each firing** runs for at most 2 minutes with 64 MiB of memory, and makes at most 32 actions, 4 of them `message` or `set_goal` calls, 64 log lines, and 4 `git_compare` queries. Reaching one stops it.
+**Each firing** runs for at most 2 minutes with 64 MiB of memory, and makes at most 32 actions, 4 of them `message` or `set_goal` calls, 64 log lines, 4 `git_compare` queries, and 8 `decide` or `rerank` calls. Reaching one stops it.
 
 **Each hook** fires at most `max_per_hour` times in a rolling hour, 12 by default, and never more than `[hooks] max_per_hour`. `cooldown`, such as `"5m"`, sets the least time between two firings. `max_turns_per_hour` caps the turns its messages and goals start. After a failed firing, the next one waits 1 minute, doubling up to 30 minutes. A handler holds at most 64 KiB, `state` at most 64 KiB, and `args` at most 16 values.
 

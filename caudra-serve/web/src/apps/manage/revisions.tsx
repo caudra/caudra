@@ -3,7 +3,7 @@ import { ChevronRightIcon, FileCodeIcon, HistoryIcon } from "lucide-react"
 import { cn } from "cn"
 
 import type { AppRevision } from "@/apps/api"
-import { shortDigest } from "@/apps/text"
+import { boundText, grantText, shortDigest } from "@/apps/text"
 import { useRollback } from "@/headless/use-apps"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -161,9 +161,9 @@ export function RevisionsSection({ app, active, revisions, done, showSource }: {
                 <ul className="flex flex-col gap-1">
                   {view.request.connections.map((connection) => (
                     <li key={connection.role} className="rounded-md border px-2 py-1">
-                      <span className="font-medium">{connection.label}</span> ({connection.service}) as {connection.identity}
+                      <span className="font-medium">{boundText(connection)}</span>
                       <span className="block text-xs text-muted-foreground">
-                        Role {connection.role}: {connection.methods.join(", ")}
+                        Role {connection.role}: {grantText(connection)}
                       </span>
                     </li>
                   ))}

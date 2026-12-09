@@ -324,7 +324,7 @@ Below the heading, Home [starts a session](#chat) in a new tab and stays open. A
 
 These lists follow, each hidden while empty:
 
-- **Needs you** lists the sessions waiting on an approval, a secret, an answer, or a finished plan, or stopped by a failure, the most pressing first. The [apps](/docs/apps/#health) whose health is **Failing**, **Outcome unknown**, **Needs a connection**, or **Limited** follow, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace.
+- **Needs you** lists the sessions waiting on an approval, a secret, an answer, or a finished plan, or stopped by a failure, the most pressing first. The [apps](/docs/apps/#health) whose health is **Failing**, **Outcome unknown**, **Needs setup**, or **Limited** follow, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace.
 - **Working** counts the sessions running a turn. Open it to list them, the latest to start first.
 - **Resume** holds the newest of the other sessions.
 - **Recent files** lists the five files this browser opened last in the picked row, newest first. A preview counts once you keep it open. A file deleted from disk leaves the list.

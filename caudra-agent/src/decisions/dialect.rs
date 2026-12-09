@@ -32,9 +32,9 @@ const VALUE_FIELD: &str = "value";
 const LABEL_FIELD: &str = "label";
 const DESCRIPTION_FIELD: &str = "description";
 const CRITERIA_FIELD: &str = "criteria";
-const ANSWERS_FIELD: &str = "answers";
+pub(super) const ANSWERS_FIELD: &str = "answers";
 const BY_NAME_FIELD: &str = "by_name";
-const MODEL_FIELD: &str = "model";
+pub(crate) const MODEL_FIELD: &str = "model";
 const PROBABILITY_FIELD: &str = "probability";
 const PROBABILITIES_FIELD: &str = "probabilities";
 const CONFIDENCE_FIELD: &str = "confidence";
@@ -181,16 +181,19 @@ impl ScriptQuestion {
                 NAME_FIELD: self.name,
                 PROBABILITY_FIELD: internal.get(NOUL)?.as_f64().filter(|value| PROBABILITY.contains(value))?,
             }),
-            ScriptKind::Choice(values) => json!({
-                TYPE_FIELD: CHOICE,
-                NAME_FIELD: self.name,
-                CHOICE: internal.get(CHOICE)?.as_str()?,
-                CONFIDENCE_FIELD: confidence()?,
-                PROBABILITIES_FIELD: values
-                    .iter()
-                    .map(|value| Some(json!({ VALUE_FIELD: value, PROBABILITY_FIELD: probability(value)? })))
-                    .collect::<Option<Vec<_>>>()?,
-            }),
+            ScriptKind::Choice(values) => {
+                let chosen = internal.get(CHOICE)?.as_str()?;
+                json!({
+                    TYPE_FIELD: CHOICE,
+                    NAME_FIELD: self.name,
+                    CHOICE: values.iter().find(|value| value.as_str() == chosen)?,
+                    CONFIDENCE_FIELD: confidence()?,
+                    PROBABILITIES_FIELD: values
+                        .iter()
+                        .map(|value| Some(json!({ VALUE_FIELD: value, PROBABILITY_FIELD: probability(value)? })))
+                        .collect::<Option<Vec<_>>>()?,
+                })
+            }
             ScriptKind::Score(labels) => json!({
                 TYPE_FIELD: SCORE,
                 NAME_FIELD: self.name,

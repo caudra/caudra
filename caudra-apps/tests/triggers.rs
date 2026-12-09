@@ -7,15 +7,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use caudra_apps::bindings::{Holder, session_binding};
+use caudra_apps::health::{McpGoneCause, NEEDS_SETUP, Reason};
 use caudra_apps::host::{NO_MESSAGES, NO_NOTIFICATIONS};
+use caudra_apps::meta::AppMeta;
 use caudra_apps::notify::MAX_NOTIFICATIONS;
 use caudra_apps::sessions::{
     COMMISSION_WHILE_FINISHING, MAX_MESSAGES, MESSAGE_UNKNOWN, TOO_MANY_MESSAGES, UNBOUND_TARGET,
 };
 use caudra_apps::testing::TEST_NOW_MS;
 use caudra_apps::triggers::{
-    BEHIND, LIMITED, MISSED_WHILE_PAUSED, NO_FINISHED_HANDLER, PAUSED, REDEFINED, SKIPPED,
-    TRIGGER_GONE, definition,
+    BEHIND, LIMITED, MAX_HOLD, MISSED_WHILE_PAUSED, NO_FINISHED_HANDLER, PAUSED, Preflight,
+    REDEFINED, SKIPPED, TRIGGER_GONE, definition,
 };
 use caudra_apps::webhook::{
     Delivery, HUB_SIGNATURE_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER, caudra_signature,
@@ -25,7 +27,7 @@ use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, COMMISSION_FINISHED, Caller, CommissionFailure,
     CommissionOutcome, CommissionRequest, ErrorKind, FailureKind, Fired, HostFailure, HttpAnswer,
     InvokeError, MAX_REPLY_BYTES, MessageRequest, NotifyRequest, OutboundRequest, Received, Reply,
-    Secret, StoreError, ToolSpec, TriggerPolicy, Unreceived,
+    Revision, Secret, StoreError, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
@@ -83,6 +85,10 @@ const NO_CATCH_UP: &str =
     "a resumed schedule must record the latest instant it missed as skipped and run none of them";
 const TRIGGER_COUNT: usize = 3;
 const MISSING_TRIGGER: &str = "missing";
+const MCP_ROLE: &str = "tracker";
+const MCP_SERVER: &str = "linear";
+const SETUP_DETAIL: &str = "mcp role tracker: server linear is disabled";
+const WAITS: &str = "a delivery whose dependency does not hold must wait, leased, without running";
 
 const SOURCE: &str = r#"export const meta = {
   name: "ticker",
@@ -328,7 +334,10 @@ impl Fixture {
             .unwrap()
             .occurrences
             .iter()
-            .map(|occurrence| self.apps.fire(occurrence, HOLDER, policy, host, &allowed))
+            .map(|occurrence| {
+                self.apps
+                    .fire(occurrence, HOLDER, policy, host, &allowed, &ready)
+            })
             .collect()
     }
 
@@ -402,6 +411,14 @@ fn ran(fired: &[Result<Fired, InvokeError>]) -> bool {
 
 fn allowed(_handler: &ToolSpec, _event: &Value) -> Option<String> {
     None
+}
+
+fn ready(
+    _meta: &AppMeta,
+    _revision: &Revision,
+    _bindings: &[AppBinding],
+) -> Result<(), Vec<Reason>> {
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -485,6 +502,140 @@ fn a_run_starts_only_while_the_rolling_hour_has_room(
     if expected == OccurrenceStatus::Limited {
         assert_eq!(occurrences[0].2.as_deref(), Some(LIMITED));
     }
+}
+
+#[test]
+fn an_occurrence_preflight_refuses_runs_nothing_and_spends_no_budget() {
+    let fixture = Fixture::new();
+    let budget = policy(CATCH_UP, 1);
+    let first = fixture.hour_after_publish(1);
+    fixture.record_due(first, &budget);
+
+    let refused: Vec<_> = fixture
+        .apps
+        .claim(HOLDER, first, &budget, PAGE)
+        .unwrap()
+        .occurrences
+        .iter()
+        .map(|occurrence| {
+            fixture.apps.fire(
+                occurrence,
+                HOLDER,
+                &budget,
+                &Host::at(first),
+                &allowed,
+                &mcp_disabled,
+            )
+        })
+        .collect();
+
+    let detail = format!("{NEEDS_SETUP}{SETUP_DETAIL}");
+    assert!(
+        matches!(&refused[..], [Ok(Fired::NeedsSetup(said))] if *said == detail),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fixture.occurrences(),
+        [(HOURLY.to_owned(), OccurrenceStatus::Refused, Some(detail))]
+    );
+    assert!(
+        fixture
+            .fire_with(first, &Host::at(first), &budget)
+            .is_empty()
+    );
+    assert_eq!(fixture.count(), json!(0));
+    let second = first + HOUR_MS;
+    fixture.record_due(second, &budget);
+    assert!(ran(&fixture.fire_with(
+        second,
+        &Host::at(first + 1),
+        &budget
+    )));
+    assert_eq!(fixture.count(), json!(1));
+}
+
+fn mcp_disabled(_: &AppMeta, _: &Revision, _: &[AppBinding]) -> Result<(), Vec<Reason>> {
+    Err(vec![Reason::McpServerGone {
+        role: MCP_ROLE.to_owned(),
+        server: MCP_SERVER.to_owned(),
+        cause: McpGoneCause::Disabled,
+    }])
+}
+
+fn fire_checked(
+    fixture: &Fixture,
+    now_ms: u64,
+    preflight: &Preflight,
+) -> Vec<Result<Fired, InvokeError>> {
+    let budget = policy(CATCH_UP, RUNS_PER_HOUR);
+    fixture
+        .apps
+        .claim(HOLDER, now_ms, &budget, PAGE)
+        .unwrap()
+        .occurrences
+        .iter()
+        .map(|occurrence| {
+            fixture.apps.fire(
+                occurrence,
+                HOLDER,
+                &budget,
+                &Host::at(now_ms),
+                &allowed,
+                preflight,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_delivery_preflight_holds_back_waits_until_what_it_depends_on_changes() {
+    let fixture = Fixture::new();
+    deliver(&fixture, APP, PUSHED, &signed(BODY), BODY, &Host::default()).unwrap();
+    let detail = format!("{NEEDS_SETUP}{SETUP_DETAIL}");
+
+    let held = fire_checked(&fixture, TEST_NOW_MS, &mcp_disabled);
+
+    assert!(
+        matches!(&held[..], [Ok(Fired::Waiting(said))] if *said == detail),
+        "{WAITS}: {held:?}"
+    );
+    assert_eq!(
+        fixture.occurrences(),
+        [(PUSHED.to_owned(), OccurrenceStatus::Leased, Some(detail))],
+        "{WAITS}"
+    );
+    assert!(
+        fire_checked(&fixture, TEST_NOW_MS, &ready).is_empty(),
+        "{WAITS}"
+    );
+    assert_eq!(
+        fixture.apps.release_held_back(HOLDER, TEST_NOW_MS).unwrap(),
+        1
+    );
+    assert!(ran(&fire_checked(&fixture, TEST_NOW_MS, &ready)), "{WAITS}");
+    assert_eq!(
+        statuses(&fixture.occurrences()),
+        [OccurrenceStatus::Completed]
+    );
+}
+
+#[test]
+fn a_delivery_held_back_past_the_longest_hold_is_refused() {
+    let fixture = Fixture::new();
+    deliver(&fixture, APP, PUSHED, &signed(BODY), BODY, &Host::default()).unwrap();
+    let now = TEST_NOW_MS + u64::try_from(MAX_HOLD.as_millis()).unwrap();
+
+    let refused = fire_checked(&fixture, now, &mcp_disabled);
+
+    let detail = format!("{NEEDS_SETUP}{SETUP_DETAIL}");
+    assert!(
+        matches!(&refused[..], [Ok(Fired::NeedsSetup(said))] if *said == detail),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fixture.occurrences(),
+        [(PUSHED.to_owned(), OccurrenceStatus::Refused, Some(detail))]
+    );
 }
 
 #[test]
@@ -592,7 +743,10 @@ fn a_schedule_rolled_back_to_never_catches_up_before_it_became_active_again() {
         .publish(&bundle(WITHOUT_TRIGGERS), Some(&first), &[])
         .unwrap()
         .digest;
-    fixture.apps.rollback(APP, &first, &second, &[]).unwrap();
+    fixture
+        .apps
+        .rollback(APP, &first, &second, &[], &[])
+        .unwrap();
     let since = fixture
         .apps
         .store()
@@ -671,6 +825,7 @@ fn an_occurrence_leased_away_runs_nothing() {
             &terms,
             &Host::default(),
             &allowed,
+            &ready,
         )
         .unwrap();
 
@@ -974,6 +1129,7 @@ fn a_denied_handler_is_refused_in_the_ledger_and_runs_nothing() {
             &terms,
             &Host::default(),
             &|_, _| Some(DENIED.to_owned()),
+            &ready,
         )
         .unwrap_err();
 
@@ -1026,7 +1182,7 @@ fn fire_pushed(
         .map(|occurrence| {
             fixture
                 .apps
-                .fire(occurrence, HOLDER, &terms, host, &allowed)
+                .fire(occurrence, HOLDER, &terms, host, &allowed, &ready)
         })
         .collect()
 }

@@ -57,7 +57,7 @@ pub(crate) use api::{
 pub(crate) use api::{PushOff, routes};
 pub(crate) use follows::Timing;
 pub(crate) use live::{Live, LiveNotifier};
-pub(crate) use notices::{AppNotice, AppNotices, NoticesBusy};
+pub(crate) use notices::{AppNotice, AppNotices, NoticeTitle, NoticesBusy};
 use triggers::Alert;
 pub(crate) use triggers::Notifier;
 

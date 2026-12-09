@@ -6,7 +6,7 @@ import { byHealth, needsAttention } from "@/apps/attention"
 test.each<[AppHealth, boolean]>([
   ["failing", true],
   ["unknown", true],
-  ["needs_connection", true],
+  ["needs_setup", true],
   ["limited", true],
   ["paused", false],
   ["ok", false],
@@ -20,7 +20,7 @@ test("apps sort the least healthy first and keep the server's order within one h
     { name: "b", health: "paused" },
     { name: "c", health: "failing" },
     { name: "d", health: "ok" },
-    { name: "e", health: "needs_connection" },
+    { name: "e", health: "needs_setup" },
   ] as const
 
   expect(byHealth(apps).map((app) => app.name)).toEqual(["c", "e", "b", "a", "d"])

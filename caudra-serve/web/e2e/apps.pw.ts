@@ -1,14 +1,16 @@
 import { expect, test, type FrameLocator, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { boundText, grantText, HEALTH, MCP_SERVICE, reasonText } from "../client/src/apps/text"
 import { FORM_BLOCKED } from "../src/app-frame/blocked"
 import { startSession } from "./actions"
+import { STUB_TOOL } from "./fixtures/mcp-stub"
 import { appAction } from "./menus"
 import { openServerPage } from "./settings"
-import { APPS_DRAFT, APPS_PROMPT, APPS_REPUBLISH_PROMPT, APPS_REPUBLISH_REPLY } from "./model"
+import { APPS_DRAFT, APPS_MCP_DRAFT, APPS_MCP_PROMPT, APPS_MCP_REPLY, APPS_PROMPT, APPS_REPUBLISH_PROMPT, APPS_REPUBLISH_REPLY } from "./model"
 
 const exec = promisify(execFile)
 const TEST_TIMEOUT_MS = 120_000
@@ -26,6 +28,11 @@ const LEFT_PAGE = "The app's UI left its page. Reload it to try again."
 const REVISED = "Revised"
 const DESCRIPTION = "Counts the presses of one button."
 const SHORT_DIGEST = 12
+/** Long enough for the server's health assessment to read the edited mcp.toml and the events stream to tell it. */
+const HEALTH_TIMEOUT_MS = 30_000
+const STUB_SERVER = "e2e-stub"
+const STUB_SCRIPT = join(import.meta.dirname, "fixtures", "mcp-stub.ts")
+const MCP_ROLE = "tracker"
 /** The frame's window, as an app's UI sees it. */
 type AppWindow = { caudra: { call: (tool: string) => Promise<unknown> } }
 const UI_SOURCE = `import { Button, Stack, Text, ToolError, useTool } from "@caudra/app-ui";
@@ -68,6 +75,27 @@ export async function bump(_input: {}, ctx: AppContext) {
   return next;
 }
 `
+}
+
+function mcpAppSource(name: string): string {
+  return `export const meta = {
+  name: ${JSON.stringify(name)},
+  description: "Echoes text through the tracker's MCP server.",
+  tools: {
+    look: { description: "Echoes the text.", input: { type: "object", properties: { text: { type: "string" } }, additionalProperties: false } },
+  },
+  uses: { mcp: { ${MCP_ROLE}: { server: ${JSON.stringify(STUB_SERVER)}, tools: [${JSON.stringify(STUB_TOOL)}] } } },
+};
+
+export async function look(input: { text?: string }, ctx: AppContext) {
+  return await ctx.mcp.${MCP_ROLE}.call(${JSON.stringify(STUB_TOOL)}, { text: input.text ?? "" });
+}
+`
+}
+
+/** The global mcp.toml with the stub server, turned on or off. */
+async function writeStubServer(file: string, enabled: boolean) {
+  await writeFile(file, `version = 2\n[mcp.${STUB_SERVER}]\nenabled = ${enabled}\ncommand = ["bun", ${JSON.stringify(STUB_SCRIPT)}]\n`)
 }
 
 async function writeDraft(root: string, name: string, ui = UI_SOURCE) {
@@ -235,4 +263,46 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
   await page.getByRole("button", { name: "Open chat", exact: true }).first().click()
   await expect.poll(() => new URL(page.url()).pathname, "the page adds to the session that published the app last").toBe(republisher)
   await expect(page.getByTestId("context-chip").filter({ visible: true }), "the selected lines join the session's message box, named by app, revision, file, and lines").toContainText(cited)
+})
+
+test("an app's MCP role shows its server, needs setup while the server is off, and recovers, all without a reload", async ({ page }, info) => {
+  test.setTimeout(TEST_TIMEOUT_MS)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const mcpFile = join(runtime.env.XDG_CONFIG_HOME, runtime.env.CAUDRA_NAMESPACE, "mcp.toml")
+  const name = `tracker_${info.project.name}`
+  const root = join(runtime.project, `apps-mcp-${info.project.name}`)
+  await mkdir(join(root, APPS_MCP_DRAFT), { recursive: true })
+  await writeFile(join(root, APPS_MCP_DRAFT, "app.ts"), mcpAppSource(name))
+  await writeStubServer(mcpFile, true)
+  try {
+    const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+    await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+    await startSession(page, root)
+    await page.getByTestId("prompt").fill(APPS_MCP_PROMPT)
+    await page.getByTestId("send").click()
+    await expect(page.getByText(APPS_MCP_REPLY, { exact: true }).filter({ visible: true }).first()).toBeVisible({ timeout: REPLY_TIMEOUT_MS })
+
+    await page.goto(`/hub/apps/${name}`)
+    const health = page.getByTestId("app-health").filter({ visible: true })
+    const role = page.getByTestId("app-connection").filter({ hasText: MCP_ROLE })
+    const reasons = page.getByTestId("app-reasons")
+    await expect(role, "the role names the server it is bound to").toContainText(boundText({ service: MCP_SERVICE, connection: STUB_SERVER, label: STUB_SERVER, identity: "", methods: [] }))
+    await expect(role, "a server Caudra does not recognise earns nothing by marking a tool read-only").toContainText(grantText({ service: MCP_SERVICE, methods: [`${STUB_TOOL}*`] }))
+    await expect(role).toHaveAttribute("data-status", "connected")
+    await expect(health).toHaveAttribute("data-health", "ok")
+
+    await writeStubServer(mcpFile, false)
+    await expect(health, "turning the server off reaches the open page").toHaveAttribute("data-health", "needs_setup", { timeout: HEALTH_TIMEOUT_MS })
+    await expect(health).toHaveText(HEALTH.needs_setup.label)
+    await expect(reasons).toContainText(reasonText({ kind: "mcp_server_gone", role: MCP_ROLE, server: STUB_SERVER, cause: "disabled" }).title)
+    await expect(role).toHaveAttribute("data-status", "disabled")
+    await expect(role.getByTestId("app-connection-fix"), "the role points to where its server is fixed").toHaveAttribute("href", "/hub/mcp")
+
+    await writeStubServer(mcpFile, true)
+    await expect(health, "turning it on again heals the app").toHaveAttribute("data-health", "ok", { timeout: HEALTH_TIMEOUT_MS })
+    await expect(reasons).toHaveCount(0)
+    await expect(role).toHaveAttribute("data-status", "connected")
+  } finally {
+    await rm(mcpFile, { force: true })
+  }
 })

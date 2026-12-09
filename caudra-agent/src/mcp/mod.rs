@@ -69,9 +69,9 @@ use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 use self::config::STDIO_TRANSPORT;
 use self::config::{
     McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus,
-    OauthClientConfig, RawServerConfig, RawTransport, ServerConfig, Transport, authority_digest,
-    complete, load_config, load_config_from, marked_authority_digest, merge_lent, parse_server,
-    requires_project_trust, resolve_http_addresses, review_summary, risky_ip, security_digest,
+    OauthClientConfig, RawServerConfig, RawTransport, ServerConfig, Transport, complete,
+    load_config, load_config_from, merge_lent, parse_server, requires_project_trust,
+    resolve_http_addresses, review_summary, risky_ip, security_digest, server_authority,
     transport_kind,
 };
 use self::elicitor::ElicitorFactory;
@@ -930,7 +930,7 @@ pub enum McpCommand {
     },
     /// Diff-apply a freshly loaded config; see `McpHandle::reload`.
     Reload {
-        config: McpConfig,
+        config: Box<McpConfig>,
     },
     /// Reads the files the servers started from again and applies them as
     /// [`Self::Reload`] does, for a writer that does not know where they came from.
@@ -1205,6 +1205,16 @@ fn mcp_entries(tools: &[String]) -> Arc<[String]> {
         .collect()
 }
 
+/// Whether config's `disabled_tools` name `qualified_name`, as a session reads them.
+pub fn config_disables(disabled_tools: &[String], qualified_name: &str) -> bool {
+    matches_any(&mcp_entries(disabled_tools), qualified_name)
+}
+
+/// Whether config's `allowed_tools` leave `qualified_name` out, as a session reads them.
+pub fn config_disallows(allowed_tools: &[String], qualified_name: &str) -> bool {
+    !allowed_tools.is_empty() && !matches_any(&mcp_entries(allowed_tools), qualified_name)
+}
+
 impl McpHandle {
     /// Whether the servers' command loop took `cmd`.
     pub fn send(&self, cmd: McpCommand) -> bool {
@@ -1243,7 +1253,9 @@ impl McpHandle {
     /// `AwaitingTrust` rather than starting. Runtime servers stay unless a file
     /// now claims the name.
     pub fn reload(&self, config: McpConfig) {
-        self.send(McpCommand::Reload { config });
+        self.send(McpCommand::Reload {
+            config: Box::new(config),
+        });
     }
 
     /// Whether both handles reach the same running servers.
@@ -1269,6 +1281,23 @@ impl McpHandle {
     /// which plan mode and read-only policies keep.
     pub fn is_read_only(&self, name: &str) -> bool {
         self.index.load().read_only(name)
+    }
+
+    /// The tools `server` lists now by their own names, in name order, each with whether a
+    /// session trusts it to only read: a recognised server annotated it `readOnlyHint`. A
+    /// stranger's annotation earns nothing here either.
+    pub fn server_tools(&self, server: &str) -> Vec<(String, bool)> {
+        let prefix = format!("{server}{SEPARATOR}");
+        let mut tools: Vec<_> = self
+            .index
+            .load()
+            .tools
+            .values()
+            .filter(|tool| tool.qualified_name.starts_with(&prefix))
+            .map(|tool| (tool.raw_name.clone(), tool.read_only()))
+            .collect();
+        tools.sort();
+        tools
     }
 
     pub fn interned_name(&self, name: &str) -> Arc<str> {
@@ -1447,6 +1476,11 @@ pub fn start_rereadable(config: McpConfig) -> McpHandle {
     start_manager(config, StateDir::resolve().ok())
 }
 
+/// [`start_rereadable`] on `state_dir` rather than the one this process resolves.
+pub fn start_in(config: McpConfig, state_dir: StateDir) -> McpHandle {
+    start_manager(config, Some(state_dir))
+}
+
 fn start_with_config_and_state(
     config: McpConfig,
     state_dir: Option<StateDir>,
@@ -1581,7 +1615,7 @@ async fn run(
                 }
             }
             Step::Command(McpCommand::Reload { config }) => {
-                handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
+                handle_reload(&mut inner, &mut connects, &connected_tx, *config).await;
             }
             Step::Command(McpCommand::Reread) => match reread(&inner).await {
                 Some(Reread::Whole(config)) => {
@@ -2131,12 +2165,13 @@ async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
             program,
             args,
             environment,
-        } => Arc::new(StdioTransport::spawn(
+        } => Arc::new(StdioTransport::spawn_in(
             &config.name,
             program,
             args,
             environment,
             config.timeout,
+            config.cwd.as_deref(),
         )?),
         Transport::Http {
             url,
@@ -2218,6 +2253,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
     let sources = config.sources;
     let project_root = config.project_root;
     let bindings = config.lent_bindings;
+    let cwd = config.cwd;
     let mut entries = Vec::with_capacity(config.mcp.len());
 
     for (name, raw) in config.mcp {
@@ -2245,10 +2281,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
                 .cloned()
                 .unwrap_or_else(|| Revocation::new("", LentMcpAuth::None, None))
         });
-        let authority_digest = match lend.as_ref().and_then(Revocation::url_mark) {
-            Some(mark) => marked_authority_digest(&raw, mark),
-            None => authority_digest(source, &raw),
-        };
+        let authority_digest = server_authority(source, &raw, lend.as_ref());
         let refused = lent
             .then(|| {
                 lent_refusal(
@@ -2273,6 +2306,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         }
         .map(|mut server| {
             server.lent = lend;
+            server.cwd.clone_from(&cwd);
             server
         })
         .map_err(|error| match &hidden_url {
@@ -2596,6 +2630,8 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Publi
 /// The authority every stub session's server runs under.
 #[cfg(debug_assertions)]
 pub const STUB_AUTHORITY: &str = "stub-authority";
+#[cfg(debug_assertions)]
+const STUB_SERVER: &str = "stub";
 
 /// Session for dispatch-level tests outside this module, built through the
 /// real `publish` path so it can't drift from production index construction.
@@ -2690,20 +2726,52 @@ pub fn recognised_stub_session(
         },
         ..Default::default()
     };
-    let tools = tools
-        .iter()
+    let tools = annotated_stub_tools(
+        tools
+            .iter()
+            .map(|(qualified, read_only)| ((*qualified).to_owned(), *read_only)),
+    );
+    stub_session_from(Some(discovery), tools, Some(result), None, Vec::new())
+}
+
+/// A running server `name` that calls itself `calls_itself`, if anything, whose tools are
+/// `(name, annotated read-only)` and whose every `tools/call` answers `result`.
+#[cfg(debug_assertions)]
+pub fn stub_server(
+    name: &str,
+    calls_itself: Option<&str>,
+    tools: &[(&str, bool)],
+    result: Value,
+) -> McpHandle {
+    let discovery = calls_itself.map(|server_name| ServerDiscovery {
+        server_info: protocol::ServerInfo {
+            name: server_name.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let tools = annotated_stub_tools(
+        tools
+            .iter()
+            .map(|(tool, read_only)| (format!("{name}{SEPARATOR}{tool}"), *read_only)),
+    );
+    stub_handle_from(name, discovery, tools, Some(result), None, Vec::new())
+}
+
+#[cfg(debug_assertions)]
+fn annotated_stub_tools(tools: impl Iterator<Item = (String, bool)>) -> Vec<McpToolDef> {
+    tools
         .map(|(qualified, read_only)| {
             let meta = McpToolMeta {
                 annotations: ToolAnnotations {
-                    read_only_hint: Some(*read_only),
+                    read_only_hint: Some(read_only),
                     ..Default::default()
                 },
                 ..Default::default()
             };
-            stub_tool(qualified, "", meta)
+            stub_tool(&qualified, "", meta)
         })
-        .collect();
-    stub_session_from(Some(discovery), tools, Some(result), None, Vec::new())
+        .collect()
 }
 
 #[cfg(debug_assertions)]
@@ -2728,9 +2796,28 @@ fn stub_session_from(
     resources: Option<(ResourceLists, Value)>,
     prompts: Vec<McpPromptDef>,
 ) -> McpSession {
+    McpSession::new(stub_handle_from(
+        STUB_SERVER,
+        discovery,
+        tools,
+        result,
+        resources,
+        prompts,
+    ))
+}
+
+#[cfg(debug_assertions)]
+fn stub_handle_from(
+    name: &str,
+    discovery: Option<ServerDiscovery>,
+    tools: Vec<McpToolDef>,
+    result: Option<Value>,
+    resources: Option<(ResourceLists, Value)>,
+    prompts: Vec<McpPromptDef>,
+) -> McpHandle {
     let (resources, read) = resources.unzip();
     let entry = ServerEntry {
-        name: "stub".into(),
+        name: name.into(),
         config: None,
         transport_kind: STDIO_TRANSPORT,
         origin: PathBuf::new(),
@@ -2748,7 +2835,7 @@ fn stub_session_from(
         trust_rejected: false,
         status: McpServerStatus::Running,
         transport: Some(Arc::new(StubTransport {
-            name: Arc::from("stub"),
+            name: Arc::from(name),
             result,
             read,
         })),
@@ -2770,12 +2857,12 @@ fn stub_session_from(
     let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
     let snapshot = Arc::<Published>::default();
     publish(&inner, &index, &snapshot);
-    McpSession::new(McpHandle {
+    McpHandle {
         cmd_tx: flume::unbounded().0,
         index,
         snapshot,
         ready_rx: flume::bounded(0).1,
-    })
+    }
 }
 
 /// One set of running servers, with how many sessions share it.
@@ -2919,7 +3006,7 @@ mod tests {
     use caudra_config::{PermissionsConfig, ToolKey};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::state::project_scope;
-    use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport};
+    use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, authority_digest};
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(unix)]
     use std::time::Instant;
@@ -3128,6 +3215,7 @@ mod tests {
                 environment: HashMap::new(),
             },
             lent: None,
+            cwd: None,
         }
     }
 

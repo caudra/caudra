@@ -147,14 +147,15 @@ export type NodePresence = z.infer<typeof nodePresenceSchema>
 
 /**
  * `state_clock` moves with every committed change to the app's state, `activity_clock` as its runs,
- * trigger occurrences, connections or pauses change. A removed app has neither, and a server older
- * than the activity clock sends no `activity_clock`.
+ * trigger occurrences, connections or pauses change, `health_clock` as its health or the reasons behind
+ * it change. A removed app has none, and an older server sends no `activity_clock` or `health_clock`.
  */
 const appChangeSchema = z.object({
   app: z.string(),
   revision: z.string().nullable(),
   state_clock: z.number().nullable(),
   activity_clock: z.number().nullish(),
+  health_clock: z.number().nullish(),
 })
 export type AppChange = z.infer<typeof appChangeSchema>
 

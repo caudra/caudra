@@ -28,6 +28,17 @@
 //! `queued` and pushes nothing; `expect.notifications` lists each as `{ text, title? }`. Each
 //! messaging name is bound to a session of that name.
 //!
+//! `ctx.decisions` asks no engine: each `decide` or `rerank` takes the next of the test's
+//! `decisions`, in order, as `{ "answer": ... }`, the value the call returns, or
+//! `{ "error": "unavailable" }`, the kind it fails with. A call past the list fails the test, and
+//! so does a scripted answer the call never asked for.
+//!
+//! `ctx.mcp` reaches no server: each call takes the next of the test's `mcp`, in order, which
+//! names its `role` and `tool`, optionally the `arguments` it must send, and answers
+//! `{ "text": ..., "structured": ..., "is_error": false }`, each optional, or fails with
+//! `{ "error": "unavailable" }`'s kind. Every tool a role declares is granted as a read. A call
+//! the next entry does not script fails the test, and so does an entry the call never made.
+//!
 //! `expect.error` matches a substring of the call's error; `expect.state` checks the listed
 //! keys, `null` meaning absent. A secret resolves to `test-secret-<NAME>`. Each role is bound to
 //! a connection named after it, with every write method it declares granted. A typed call is
@@ -43,6 +54,7 @@ use url::Url;
 
 use crate::bindings::stand_ins;
 use crate::bundle::{Bundle, BundleError};
+use crate::decisions::{DecisionCall, DecisionFailure};
 use crate::engine::{
     AppLimits, Call, EngineError, ErrorKind, Execution, Program, ToolError, execute,
 };
@@ -51,6 +63,7 @@ use crate::host::{
     ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
     Operation, OutboundRequest, Secret,
 };
+use crate::mcp::{McpAnswer, McpCall, McpFailure};
 use crate::meta::{AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, commission_tool};
 use crate::notify;
 use crate::state::Memory;
@@ -89,6 +102,12 @@ pub const UNSENT_REQUEST: &str = "the test scripts a request the call never sent
 pub const UNSCRIPTED_CONNECTION: &str =
     "the call used a connection in a way the test does not script:";
 pub const UNSENT_CONNECTION: &str = "the test scripts a connection call the call never made:";
+pub const UNSCRIPTED_DECISION: &str = "the call asked a decision the test does not script:";
+pub const UNASKED_DECISIONS: &str = "the test scripts decisions the call never asked for:";
+pub const SCRIPTED_DECISION_FAILURE: &str = "the test fails this decision";
+pub const UNSCRIPTED_MCP: &str = "the call made an MCP call the test does not script:";
+pub const UNMADE_MCP: &str = "the test scripts an MCP call the call never made:";
+pub const SCRIPTED_MCP_FAILURE: &str = "the test fails this MCP call";
 pub const UNEXPECTED_ERROR: &str = "the call failed:";
 pub const UNEXPECTED_RESULT: &str = "the call returned instead of failing:";
 pub const MISSING_ERROR: &str = "the call's error does not mention";
@@ -127,8 +146,39 @@ pub struct TestCase {
     /// How the host takes the handler's messages, in order; one past the list is queued.
     #[serde(default)]
     pub messages: Vec<ScriptedMessage>,
+    /// How the engine answers the call's `ctx.decisions` calls, in order.
+    #[serde(default)]
+    pub decisions: Vec<ScriptedDecision>,
+    /// The call's `ctx.mcp` calls, in order, with their answers.
+    #[serde(default)]
+    pub mcp: Vec<ScriptedMcp>,
     #[serde(default)]
     pub expect: Expectation,
+}
+
+/// One MCP call the test expects, and its answer or a failure of `error`'s kind.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptedMcp {
+    pub role: String,
+    pub tool: String,
+    /// What the call must send, when given.
+    pub arguments: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub text: String,
+    pub structured: Option<Value>,
+    #[serde(default)]
+    pub is_error: bool,
+    pub error: Option<FailureKind>,
+}
+
+/// One decision call's answer, or a failure of `error`'s kind.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptedDecision {
+    #[serde(default, deserialize_with = "present")]
+    pub answer: Option<Value>,
+    pub error: Option<FailureKind>,
 }
 
 /// One commission's answer: a session, or a failure of `error`'s kind.
@@ -237,6 +287,8 @@ struct ScriptedHost {
     problems: Mutex<Vec<String>>,
     commissions: Mutex<VecDeque<ScriptedCommission>>,
     messages: Mutex<VecDeque<ScriptedMessage>>,
+    decisions: Mutex<VecDeque<ScriptedDecision>>,
+    mcp: Mutex<VecDeque<ScriptedMcp>>,
     notifications: Mutex<Vec<Value>>,
     commissioned: Mutex<Vec<Value>>,
     sent: Mutex<Vec<Value>>,
@@ -366,6 +418,8 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
         problems: Mutex::default(),
         commissions: Mutex::new(case.commissions.into()),
         messages: Mutex::new(case.messages.into()),
+        decisions: Mutex::new(case.decisions.into()),
+        mcp: Mutex::new(case.mcp.into()),
         notifications: Mutex::default(),
         commissioned: Mutex::default(),
         sent: Mutex::default(),
@@ -428,6 +482,21 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
                     exchange.request.describe()
                 )
             }),
+    );
+    let unasked = host
+        .decisions
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len();
+    if unasked > 0 {
+        failures.push(format!("{UNASKED_DECISIONS} {unasked}"));
+    }
+    failures.extend(
+        host.mcp
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .into_iter()
+            .map(|scripted| format!("{UNMADE_MCP} {} {}", scripted.role, scripted.tool)),
     );
     let expect = case.expect;
     match (&execution.end, &expect.error) {
@@ -667,5 +736,47 @@ impl AppHost for ScriptedHost {
             .unwrap_or_else(PoisonError::into_inner)
             .push(pushed);
         Ok(TEST_NOTIFY_STATUS.to_owned())
+    }
+
+    fn decide(&self, call: DecisionCall) -> Result<Value, DecisionFailure> {
+        let Some(scripted) = lock(&self.decisions).pop_front() else {
+            let problem = format!("{UNSCRIPTED_DECISION} {}", call.kind.as_str());
+            lock(&self.problems).push(problem.clone());
+            return Err(HostFailure::new(FailureKind::Refused, problem).into());
+        };
+        match (scripted.error, scripted.answer) {
+            (Some(kind), _) => Err(HostFailure::new(kind, SCRIPTED_DECISION_FAILURE).into()),
+            (None, answer) => Ok(answer.unwrap_or(Value::Null)),
+        }
+    }
+
+    fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
+        let mut scripts = lock(&self.mcp);
+        let scripted = scripts.front().is_some_and(|scripted| {
+            scripted.role == call.server
+                && scripted.tool == call.tool
+                && scripted
+                    .arguments
+                    .as_ref()
+                    .is_none_or(|arguments| *arguments == call.arguments)
+        });
+        let Some(scripted) = scripted.then(|| scripts.pop_front()).flatten() else {
+            let problem = format!(
+                "{UNSCRIPTED_MCP} {} {} {}",
+                call.server,
+                call.tool,
+                Value::Object(call.arguments)
+            );
+            lock(&self.problems).push(problem.clone());
+            return Err(HostFailure::new(FailureKind::Refused, problem).into());
+        };
+        match scripted.error {
+            Some(kind) => Err(HostFailure::new(kind, SCRIPTED_MCP_FAILURE).into()),
+            None => Ok(McpAnswer {
+                text: scripted.text,
+                structured: scripted.structured,
+                is_error: scripted.is_error,
+            }),
+        }
     }
 }

@@ -84,10 +84,14 @@ These functions act:
 - `log(...parts)` writes a line to the hook's log.
 - `now()` returns the firing's clock in the hook's time zone, with `date`, `weekday`, `hour`, and `minute`.
 - `git_compare(base)` compares the current branch with the local branch `base`: `ahead`, `behind`, `head`, `base_head`, and any merge or rebase in progress. It returns `null` outside a repository.
+- `decide(input, questions, { model?, timeout_ms? })` asks the session's decision engine every question about `input` in one request, in the same shape as the `code` tool's `decisions.decide`. Read `by_name[name]`.
+- `rerank(query, candidates, { threshold?, top_k?, model?, timeout_ms? })` ranks up to 256 strings or small objects against `query` and returns `[{ index, score }]`, best first.
 - `skip(reason)` ends the firing at once and saves `state`.
 - `done(reason)` ends the firing, saves `state`, and disarms the hook. The messages it queued still go.
 
 Text from outside the hook is untrusted, such as a peer's message, the model's last response, a goal's reason, or a session title. `message()` and `set_goal()` refuse text built from it, and a firing that tries stops with an error. Test an untrusted value with its methods, such as `equals()`, `contains()`, `matches()`, and `oneOf()`. To show it to the model, pass it to `message()` as `attach`, which the model sees in a framed block.
+
+`decide()` and `rerank()` take untrusted text in `input`, `query`, and `candidates`, and their answers are trusted, so a probability or an index can steer the hook. The questions and options must be trusted, because the answer repeats their names and labels. Without a decision engine, both throw a `HookError` of kind `unavailable`, which the handler can catch. They ask no permission and cost no action.
 
 ## 4. Examples
 
@@ -133,7 +137,7 @@ await hooks.arm({
 - A hook fires at most `max_per_hour` times in a rolling hour. Without it, the hook takes `[hooks] max_per_hour` from `caudra.toml`, 12 by default, and a hook may not set more than that. `cooldown`, such as `"5m"`, sets the least time between two firings.
 - `max_turns_per_hour` caps the turns the hook's messages and goals start. It may not exceed `[hooks] turns_per_hour`, which caps the turns every hook of the session starts together, 6 by default. Both count the turn a `set_goal` starts.
 - `[hooks] max_unattended_turns`, 3 by default, caps the turns hook messages start in a row with no message from the user. Past it, the next `message` waits. A prompt hook's turns count, because it sends a message. A goal a hook sets does not count, and neither do the turns that continue it. Its `continuation_limit` and autopilot's budgets stop those. When that goal ends `met`, the count goes back to 0, so a hook that works through goals and sends one message after them keeps running.
-- A firing runs for at most 2 minutes and 64 MiB of memory. It makes at most 32 actions, 4 of them `message` or `set_goal` calls, 64 log lines, and 4 `git_compare` calls.
+- A firing runs for at most 2 minutes and 64 MiB of memory. It makes at most 32 actions, 4 of them `message` or `set_goal` calls, 64 log lines, 4 `git_compare` calls, and 8 `decide` or `rerank` calls. One call past the `git_compare` or the `decide` and `rerank` limit stops the firing, and `try` cannot catch it.
 - A handler holds at most 64 KiB, `state` at most 64 KiB, and `args` at most 16 values.
 - A failing hook backs off, from one minute doubling up to 30 minutes.
 

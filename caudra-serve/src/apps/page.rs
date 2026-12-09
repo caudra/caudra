@@ -17,11 +17,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use caudra_agent::apps::connections;
+use caudra_agent::apps::health::Dependencies;
+use caudra_agent::apps::{connections, mcp};
+use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::{RollbackPlan, plan_rollback, web_rollback_refusal};
 use caudra_agent::code::names::is_reserved;
-use caudra_apps::bindings::{Available, SESSION_SERVICE};
-use caudra_apps::health::{Assessment, Context, assess};
+use caudra_apps::bindings::{MCP_SERVICE, SESSION_SERVICE};
+use caudra_apps::health::{Assessment, Context, McpServers, assess};
 use caudra_apps::invoke::holds;
 use caudra_apps::store::StoreError;
 use caudra_apps::triggers::definition;
@@ -285,7 +287,7 @@ struct BindingView {
 }
 
 /// Whether a binding's connection can serve the app's calls.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum BindingStatus {
     Connected,
@@ -295,7 +297,11 @@ enum BindingStatus {
     OtherUser,
     /// The binding was granted for another revision, whose roles differ from the active one's.
     Outdated,
-    /// The saved connections could not be read.
+    /// The MCP server is disabled.
+    Disabled,
+    /// The MCP server's definition is not the one the role was granted.
+    Changed,
+    /// The saved connections or the MCP config could not be read.
     Unknown,
 }
 
@@ -410,21 +416,10 @@ impl IntoResponse for RollbackRefusal {
     }
 }
 
-/// The app summary `GET /api/apps` lists `app` with.
-pub(super) fn summary(
-    app: &Installed,
-    activity: &AppActivity,
-    available: Option<&[Available]>,
-    apps: &Apps,
-    now: u64,
-) -> Summary {
-    let context = Context {
-        available,
-        now_ms: now,
-        stalled_after: apps.stalled_after(),
-    };
-    let assessment = assess(&app.meta, &app.revision, activity, &context);
-    let next_fire = trigger_views(&app.meta, now)
+/// The app summary `GET /api/apps` lists `app` with, assessed in `context`.
+pub(super) fn summary(app: &Installed, activity: &AppActivity, context: &Context) -> Summary {
+    let assessment = assess(&app.meta, &app.revision, activity, context);
+    let next_fire = trigger_views(&app.meta, context.now_ms)
         .into_iter()
         .filter(|trigger| !activity.paused.contains_key(&trigger.name))
         .filter_map(|trigger| trigger.next)
@@ -445,14 +440,6 @@ pub(super) fn summary(
             .filter(|trigger| activity.paused.contains_key(&trigger.name))
             .count(),
     }
-}
-
-/// The saved connections, or `None` with the reason logged when they do not read.
-pub(super) fn saved_connections(frames: &AppFrames) -> Option<Vec<Available>> {
-    connections(&frames.state_dir)
-        .available()
-        .inspect_err(|error| tracing::warn!(%error, "the apps page did not read the connections"))
-        .ok()
 }
 
 /// Runs `work` off the runtime with the page's service, answering the refusal when there is
@@ -488,7 +475,7 @@ fn detailed(frames: &AppFrames, apps: &Apps, name: &str) -> Result<AppDetail, In
     let meta = apps.meta(&active.revision)?;
     let now = now_ms();
     let activity = apps.activity(name, now)?;
-    let available = saved_connections(frames);
+    let dependencies = Dependencies::read(&frames.state_dir);
     let installed = Installed {
         revision: active.revision.clone(),
         meta: Arc::clone(&meta),
@@ -498,7 +485,11 @@ fn detailed(frames: &AppFrames, apps: &Apps, name: &str) -> Result<AppDetail, In
         last_run,
         running,
         ..
-    } = summary(&installed, &activity, available.as_deref(), apps, now);
+    } = summary(
+        &installed,
+        &activity,
+        &dependencies.context(now, apps.stalled_after()),
+    );
     let views: BTreeMap<String, Option<u64>> = trigger_views(&meta, now)
         .into_iter()
         .map(|view| (view.name, view.next))
@@ -538,7 +529,7 @@ fn detailed(frames: &AppFrames, apps: &Apps, name: &str) -> Result<AppDetail, In
         .bindings
         .into_iter()
         .map(|binding| BindingView {
-            status: binding_status(&binding, &installed, available.as_deref()),
+            status: binding_status(&binding, &installed, &dependencies),
             granted_at: binding.granted_at,
             connection: ConnectionView::from(binding),
         })
@@ -564,23 +555,41 @@ fn detailed(frames: &AppFrames, apps: &Apps, name: &str) -> Result<AppDetail, In
     })
 }
 
+/// Whether `binding` of `app` serves its calls, by the `dependencies` its health read.
 fn binding_status(
     binding: &AppBinding,
     app: &Installed,
-    available: Option<&[Available]>,
+    dependencies: &Dependencies,
 ) -> BindingStatus {
     if !holds(binding, &app.revision, &app.meta) {
         return BindingStatus::Outdated;
     }
-    if binding.service == SESSION_SERVICE {
-        return BindingStatus::Connected;
+    match binding.service.as_str() {
+        SESSION_SERVICE => return BindingStatus::Connected,
+        MCP_SERVICE => return mcp_binding_status(binding, &dependencies.mcp),
+        _ => {}
     }
-    let Some(saved) = available else {
+    let Some(saved) = dependencies.available.as_deref() else {
         return BindingStatus::Unknown;
     };
     match saved.iter().find(|saved| saved.id == binding.connection) {
         None => BindingStatus::Missing,
         Some(saved) if saved.identity != binding.identity => BindingStatus::OtherUser,
+        Some(_) => BindingStatus::Connected,
+    }
+}
+
+/// Whether the user's MCP config still serves `binding` as it was granted.
+fn mcp_binding_status(binding: &AppBinding, servers: &McpServers) -> BindingStatus {
+    match servers
+        .servers
+        .iter()
+        .find(|server| server.name == binding.connection)
+    {
+        None if servers.complete => BindingStatus::Missing,
+        None => BindingStatus::Unknown,
+        Some(server) if server.authority != binding.identity => BindingStatus::Changed,
+        Some(server) if !server.enabled => BindingStatus::Disabled,
         Some(_) => BindingStatus::Connected,
     }
 }
@@ -772,17 +781,21 @@ async fn rollback(
         Ok(body) => body,
         Err(rejection) => return (StatusCode::BAD_REQUEST, rejection.body_text()).into_response(),
     };
+    let (_cancel_when_dropped, cancel) = CancelToken::new();
     with_page(&state, move |frames, apps| {
-        answered(rolled_back(frames, apps, &name, request))
+        answered(rolled_back(frames, apps, &name, request, &cancel))
     })
     .await
 }
 
+/// Rolls `name` back as `request` asks, the servers its roles bind to listing their tools until
+/// `cancel` fires, as when the request is dropped.
 fn rolled_back(
     frames: &AppFrames,
     apps: &Apps,
     name: &str,
     request: RollbackRequest,
+    cancel: &CancelToken,
 ) -> Result<Response, InvokeError> {
     let active = apps
         .active(name)?
@@ -804,7 +817,15 @@ fn rolled_back(
         return Ok((StatusCode::NOT_FOUND, NO_REVISION).into_response());
     }
     let reachable = connections(&frames.state_dir);
-    let plan = match plan_rollback(apps, Some(reachable.as_ref()), name, &request.revision) {
+    let servers = mcp::pool(&frames.state_dir);
+    let plan = match plan_rollback(
+        apps,
+        Some(reachable.as_ref()),
+        Some(&servers),
+        cancel,
+        name,
+        &request.revision,
+    ) {
         Ok(plan) => plan,
         Err(message) => return Ok(RollbackRefusal::Unbindable { message }.into_response()),
     };
@@ -821,7 +842,13 @@ fn rolled_back(
     if plan.widens && request.approval.as_deref() != Some(approval.as_str()) {
         return Ok(confirmation(plan, approval).into_response());
     }
-    match apps.rollback(name, &plan.target.digest, &plan.active, &plan.bindings) {
+    match apps.rollback(
+        name,
+        &plan.target.digest,
+        &plan.active,
+        &plan.bindings,
+        &plan.read,
+    ) {
         Ok(published) => Ok(Json(json!({
             "revision": published.digest,
             "previous": published.previous,
@@ -1015,14 +1042,21 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ALREADY_ACTIVE, MAX_SOURCE_BYTES, MAX_SOURCE_FILE_BYTES, NO_APP, NO_REVISION, NO_RUN,
-        NO_TRIGGER, Omitted, RUN_FINISHED, RUN_NOT_STALLED, source_text,
+        ALREADY_ACTIVE, BindingStatus, MAX_SOURCE_BYTES, MAX_SOURCE_FILE_BYTES, McpServers, NO_APP,
+        NO_REVISION, NO_RUN, NO_TRIGGER, Omitted, RUN_FINISHED, RUN_NOT_STALLED,
+        mcp_binding_status, source_text,
     };
     use crate::Access;
     use crate::app_triggers::now_ms;
     use crate::apps::shared;
     use crate::auth::{HubCaller, Principal};
     use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
+    use caudra_apps::bindings::MCP_SERVICE;
+    use caudra_apps::health::McpServerState;
+
+    const MCP_SERVER: &str = "linear";
+    const GRANTED: &str = "granted-authority";
+    const REDEFINED: &str = "redefined-authority";
 
     const STANDUP: &str = "../caudra-apps/tests/examples/standup";
     const TRIAGE: &str = "../caudra-apps/tests/examples/triage";
@@ -1398,7 +1432,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
 
         let detail = rig.get(&format!("/api/apps/{TRIAGE_APP}"));
 
-        assert_eq!(detail["health"], "needs_connection", "{detail}");
+        assert_eq!(detail["health"], "needs_setup", "{detail}");
         assert_eq!(detail["reasons"][0]["kind"], "connection_gone");
         assert_eq!(detail["bindings"][0]["connection"], CONNECTION_ID);
         assert_eq!(detail["bindings"][0]["status"], "missing");
@@ -1851,5 +1885,42 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         ]
         .into_iter()
         .fold(Router::new(), |router, path| router.route(path, any(read)))
+    }
+
+    enum Defined {
+        Not,
+        As(&'static str, bool),
+    }
+
+    #[test_case(Defined::As(GRANTED, true), true => BindingStatus::Connected ; "as_granted")]
+    #[test_case(Defined::As(GRANTED, false), true => BindingStatus::Disabled ; "disabled")]
+    #[test_case(Defined::As(REDEFINED, true), true => BindingStatus::Changed ; "redefined")]
+    #[test_case(Defined::Not, true => BindingStatus::Missing ; "removed")]
+    #[test_case(Defined::Not, false => BindingStatus::Unknown ; "in_a_config_that_did_not_read")]
+    fn an_mcp_bindings_row_says_what_the_health_read_of_its_server(
+        defined: Defined,
+        complete: bool,
+    ) -> BindingStatus {
+        let servers = match defined {
+            Defined::Not => Vec::new(),
+            Defined::As(authority, enabled) => vec![McpServerState {
+                name: MCP_SERVER.to_owned(),
+                authority: authority.to_owned(),
+                enabled,
+                observed: None,
+            }],
+        };
+        let binding = AppBinding {
+            role: MCP_SERVER.to_owned(),
+            service: MCP_SERVICE.to_owned(),
+            connection: MCP_SERVER.to_owned(),
+            label: MCP_SERVER.to_owned(),
+            identity: GRANTED.to_owned(),
+            methods: Vec::new(),
+            revision: String::new(),
+            granted_at: 0,
+        };
+
+        mcp_binding_status(&binding, &McpServers { servers, complete })
     }
 }

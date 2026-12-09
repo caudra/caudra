@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::Mutex as SyncMutex;
@@ -64,8 +65,23 @@ impl StdioTransport {
         environment: &HashMap<String, String>,
         timeout: Duration,
     ) -> Result<Self, McpError> {
+        Self::spawn_in(name, program, args, environment, timeout, None)
+    }
+
+    /// [`Self::spawn`] in `cwd`, or in the process's working directory when `None`.
+    pub fn spawn_in(
+        name: &str,
+        program: &str,
+        args: &[String],
+        environment: &HashMap<String, String>,
+        timeout: Duration,
+        cwd: Option<&Path>,
+    ) -> Result<Self, McpError> {
         let mut std_cmd = Command::new(program);
         std_cmd.args(args).envs(environment);
+        if let Some(cwd) = cwd {
+            std_cmd.current_dir(cwd);
+        }
 
         #[cfg(unix)]
         unsafe {

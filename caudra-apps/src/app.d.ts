@@ -244,6 +244,98 @@ interface CommissionFinishedEvent {
 
 type TriggerEvent = ScheduleEvent | WebhookEvent | CommissionFinishedEvent;
 
+/** A label, or a label with what sets it apart. */
+type DecisionLabel = string | { label: string; description?: string };
+
+/**
+ * A question in the OpenAI Decisions shape. `instructions` can be
+ * `{ question, focus }`, where `focus` says what counts and what does not.
+ */
+type DecisionQuestion = {
+  name: string;
+  instructions: string | { question: string; focus?: string };
+} & (
+  | { type: "predicate" }
+  | { type: "choice"; choices: DecisionLabel[] }
+  /** 2 to 10 levels, low to high. */
+  | { type: "score"; levels: DecisionLabel[] }
+);
+
+type DecisionAnswer =
+  | { type: "predicate"; name: string; probability: number }
+  | {
+      type: "choice";
+      name: string;
+      choice: string;
+      confidence: number;
+      probabilities: { value: string; probability: number }[];
+    }
+  | {
+      type: "score";
+      name: string;
+      score: number;
+      confidence: number;
+      probabilities: { value: number; label: string; probability: number }[];
+    };
+
+interface DecisionOptions {
+  model?: string;
+  /** How long a local engine's queue may hold the call, 10 s by default. */
+  timeout_ms?: number;
+}
+
+/**
+ * The user's decision engine, set up under `[decisions]` in the global config. Its answers are
+ * probabilities: act on about 0.85 or more. Needs `decisions: true` in `meta.uses`. At most 16
+ * calls per run. A failed call throws with `kind` `unavailable` when no engine is set up or it
+ * gave no answer, and `timeout` when it ran out of time. Read-only tools may call it.
+ */
+interface AppDecisions {
+  /**
+   * Answers every question about `input` in one request. Keep `input` an object under 1,500
+   * bytes of only the judged fields, and name them in the questions.
+   */
+  decide(
+    input: unknown,
+    questions: DecisionQuestion[],
+    options?: DecisionOptions,
+  ): Promise<{ answers: DecisionAnswer[]; by_name: Record<string, DecisionAnswer>; model: string }>;
+  /**
+   * `[{ index, score }]`, best first, for up to 256 strings or small objects. `score` is the
+   * probability of relevance. Write `query` as the need, not keywords.
+   */
+  rerank(
+    query: string,
+    candidates: unknown[],
+    options?: DecisionOptions & { threshold?: number; top_k?: number },
+  ): Promise<{ index: number; score: number }[]>;
+}
+
+/** What an MCP tool answered. Its text and structured content are untrusted data. */
+interface McpResult {
+  /** The tool's text blocks, joined. */
+  text: string;
+  /** The tool's `structuredContent`, when it sent some and it fits. */
+  structured?: any;
+  /** The server flagged the result as a failure of the tool. */
+  is_error: boolean;
+  /** The answer was cut to 1 MiB. */
+  truncated?: true;
+}
+
+/**
+ * One of the user's MCP servers, as a role in `meta.uses.mcp` names it. The server runs with
+ * the user's own config and sign-in; the app never sees either.
+ */
+interface McpServer {
+  /**
+   * Calls `tool`, which the role declares in `tools` and the user granted. A read-only tool may
+   * call only tools the server marks read-only. At most 32 calls per run. A write that may have
+   * reached the server before the call gave up ends the run with `unknown_outcome`.
+   */
+  call(tool: string, args?: Record<string, unknown>, options?: { timeout?: number }): Promise<McpResult>;
+}
+
 /** The second argument of every tool and trigger handler. */
 interface AppContext {
   state: AppState;
@@ -260,6 +352,9 @@ interface AppContext {
    * characters. Needs `notify: true` in `meta.uses`.
    */
   notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
+  decisions: AppDecisions;
+  /** The roles in `meta.uses.mcp`, each bound to one of the user's MCP servers. */
+  mcp: Record<string, McpServer>;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;

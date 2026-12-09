@@ -219,6 +219,20 @@ test("a run that never finished can be dismissed from the overview", async () =>
   expect(sent).toEqual([{ path: `${appPath(APP)}/runs/${RUN_ID}/dismiss`, method: "POST", body: null }])
 })
 
+test("an app page reads the app again when only its health moves", async () => {
+  let current = detail()
+  const { store } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}`, (path, method) => {
+    if (path === appPath(APP) && method === "GET") return Response.json(current)
+    return detailServer()(path, method)
+  })
+  await act(async () => store.getState().hearAppChange({ app: APP, revision: ACTIVE_REVISION, state_clock: 1, activity_clock: 1, health_clock: 1 }))
+  await settled()
+  current = detail({ health: "needs_setup", reasons: [{ kind: "decisions_unavailable", cause: "not_configured" }] })
+  await act(async () => store.getState().hearAppChange({ app: APP, revision: ACTIVE_REVISION, state_clock: 1, activity_clock: 1, health_clock: 2 }))
+  await settled()
+  expect(testId("app-reasons")?.querySelector("[data-reason]")?.getAttribute("data-reason")).toBe("decisions_unavailable")
+})
+
 test("uninstall removes the revision the dialog opened on, even after the app moved", async () => {
   let revision = ACTIVE_REVISION
   const { sent, store } = await mount(<AppDetailPage name={APP} />, `/hub/apps/${APP}`, (path, method) => {

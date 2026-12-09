@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::entry::HookEntry;
+use crate::decisions::{DecisionContext, Decisions};
 use crate::permissions::{
     DECISION_SOURCE_USER_ALWAYS, DECISION_SOURCE_USER_ONCE, DECISION_SOURCE_USER_SESSION,
     PermissionExecutorKind, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
@@ -54,6 +55,19 @@ pub trait HookRules: Send + Sync {
     /// Resolves once the permission mode, a rule or autopilot's engagement may have changed
     /// after it was called.
     fn changed(&self) -> Boxed<()>;
+
+    /// The session's decision engine, which `decide` and `rerank` ask without a prompt.
+    fn decisions(&self) -> Option<Decisions> {
+        None
+    }
+
+    /// What the decision log files a hook's call under.
+    fn decision_context(&self, meta: Value) -> DecisionContext {
+        DecisionContext {
+            project: None,
+            meta,
+        }
+    }
 }
 
 /// One registration as the gateway reviews it, before anyone approved it.

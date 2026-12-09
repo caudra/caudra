@@ -70,6 +70,7 @@ wire_unit_enum!(WireLedgerPurpose from LedgerPurpose {
     CacheWarm,
     Learning,
     Browser,
+    App,
 });
 
 wire_unit_enum!(WireGuidanceOrigin from GuidanceOrigin { User, Agent });
