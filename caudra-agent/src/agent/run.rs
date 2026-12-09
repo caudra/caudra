@@ -1129,6 +1129,12 @@ impl<'h> Agent<'h> {
         self
     }
 
+    /// What every turn's requests are for, in place of `chat`.
+    pub fn with_purpose(mut self, purpose: &'static str) -> Self {
+        self.opts.purpose = Some(purpose);
+        self
+    }
+
     /// Keeps the main conversation's prefix in `slot` as each request binds
     /// it, for a host with no prefix of its own to offer a side question.
     pub fn with_main_prefix(mut self, slot: MainPrefix) -> Self {
