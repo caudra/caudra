@@ -391,7 +391,7 @@ h3-quinn = { git = "https://github.com/hyperium/h3", rev = "43745ad87e95b0c035ac
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 webpki-roots = "1.0.12"
-uniffi = { version = "0.32.2", default-features = false }
+uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }

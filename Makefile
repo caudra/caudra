@@ -304,7 +304,7 @@ MOBILE_MIN_SDK := 24
 MOBILE_IOS_TARGETS := aarch64-apple-ios aarch64-apple-ios-sim
 HOST_DYLIB := $(if $(filter Darwin,$(shell uname -s)),dylib,so)
 MOBILE_TARGET_DIR := $(or $(CARGO_TARGET_DIR),target)
-MOBILE_BINDGEN := $(MOBILE_TARGET_DIR)/debug/uniffi-bindgen generate --library $(MOBILE_TARGET_DIR)/debug/lib$(MOBILE_TRANSPORT_LIB).$(HOST_DYLIB) --no-format
+MOBILE_BINDGEN := $(MOBILE_TARGET_DIR)/debug/uniffi-bindgen generate $(MOBILE_TARGET_DIR)/debug/lib$(MOBILE_TRANSPORT_LIB).$(HOST_DYLIB) --no-format
 comma := ,
 MOBILE_ABI_LIST = $(subst $(comma), ,$(MOBILE_ABIS))
 # The Rust target of an Android ABI.

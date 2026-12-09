@@ -15,7 +15,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 workspace = true
 
 [features]
-bindgen = ["uniffi/cli"]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [[bin]]
 name = "uniffi-bindgen"

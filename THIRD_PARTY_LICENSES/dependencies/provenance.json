@@ -238,13 +238,13 @@
       "git_blob_sha1": "3aa726b708598dbbf587e7ca2dcd0eff4987bef7"
     },
     {
-      "path": "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE",
+      "path": "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE",
       "kind": "license",
       "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/mozilla/uniffi-rs/7bc621ee9d0d15371d792612707ba5ed4111f950/LICENSE",
+      "url": "https://raw.githubusercontent.com/mozilla/uniffi-rs/98a29231317036ab3c228a8e4c05b88e40d6e439/LICENSE",
       "git_blob_sha1": "a612ad9813b006ce81d1ee438dd784da99a54007"
     },
     {
@@ -1480,24 +1480,24 @@
     },
     {
       "name": "uniffi",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "76407f5f396a2c949a069eff4a9fca9ce462410eb872bffef4c2b7b89804a77a",
+      "checksum": "555ca4a960ec148b0448352af0e06b41c11c553c544cf729d6309ce5fc31841b",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "37bafd3bfff8df37d7ac1eec089d36536d2dd527",
+      "manifest_git_blob_sha1": "12202584f84c7a3dcbf487bcb18ce32c296d6d1e",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1507,24 +1507,24 @@
     },
     {
       "name": "uniffi_core",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "f7530ae8efeaaa488622865966763fe0294832779fff80508c36d69c6a874a6a",
+      "checksum": "dcc9bbafb4b538edcfd917ad8d3cc3ad2475fe05d6da7992df17558421d9a9a3",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_core",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_core"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "8715080b0c2f3d034bba4eead6ff1f06a008df56",
+      "manifest_git_blob_sha1": "f26c6cf900fb827979a96690445d83a26807f418",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1534,24 +1534,24 @@
     },
     {
       "name": "uniffi_internal_macros",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "0f4bad017164375d99450d70495014810d15a84ba9da6ed14b9628b1424223ba",
+      "checksum": "7a13da6d52fb64a98183c1b6ce8b37ad01acda03c352236ee57955f2284009bc",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_internal_macros",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_internal_macros"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "6e4567bd7b9f8c7411c7ecc8c7b8fd2796cd3aa2",
+      "manifest_git_blob_sha1": "23a10c6212b0b208ec3bf461b5d06ad54885f43a",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1561,24 +1561,24 @@
     },
     {
       "name": "uniffi_macros",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "5b855a58da153739ce6e863f6e296edc3716a093768c4d3d957f17f5e4317c60",
+      "checksum": "892e82e7b88e0867998216064a004a1588b5faa93423f3bbfcaf51a32762614e",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_macros",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_macros"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "9ac7b15cc965f8dd8b0829c7d15c954946f406cd",
+      "manifest_git_blob_sha1": "ca98bf25faeae529a9d44b1f24497ca83b206610",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1588,24 +1588,24 @@
     },
     {
       "name": "uniffi_meta",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "af0c88664a9cb9559856f5a250283c9708923b303170e2e5c7db8f4ad65e9459",
+      "checksum": "2e8f2f688292e9fe840229d24141e0413df248a86dd6866063c8216721b37d86",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_meta",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_meta"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "6f7f0eb0ac2f915e2b39b4a0df7ee8c4304bde2b",
+      "manifest_git_blob_sha1": "bed8143edefff7675da1c38916f1812691329810",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1615,24 +1615,24 @@
     },
     {
       "name": "uniffi_pipeline",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d00f5c044b4a3dca0b1226c92ddaeea626f337470e22180dd182160c87a06b0b",
+      "checksum": "368c2ee526938c4bf06dedd486713506c5453ef9fde3b66c56d9426faa6e6886",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_pipeline",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_pipeline"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "a40c2181e2eb4dfbf394f375bea35b116db83a72",
+      "manifest_git_blob_sha1": "acf8de80b8618d826819c483a574523c21af2897",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
