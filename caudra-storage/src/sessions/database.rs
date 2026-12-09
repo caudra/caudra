@@ -182,10 +182,11 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 75.
 #[cfg(test)]
 macro_rules! speed_samples_downgrade {
     () => {
-        "DROP TABLE speed_samples; DROP TABLE speed_endpoints;\n"
+        "DROP TABLE speed_resets; DROP TABLE speed_samples; DROP TABLE speed_endpoints;\n"
     };
 }
 
@@ -385,7 +386,7 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 74 to 60.
+/// Undoes schemas 75 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
     speed_samples_downgrade!(),
