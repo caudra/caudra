@@ -110,11 +110,8 @@ pub(super) fn resolve(
             })?;
             Ok(None)
         }
-        (BindingState::Absent, Some(project), Some(decided_by)) => {
-            refresh(registry, folder, binding, project, now)?;
-            Ok(Some(
-                folder.matched(registry.canonical(project)?, Some(decided_by)),
-            ))
+        (BindingState::Absent, Some(project), Some(_)) => {
+            refresh(registry, folder, binding, project, now)
         }
         (BindingState::Suggested | BindingState::Pending, ..)
             if now.saturating_sub(binding.fingerprinted_ms) < RECHECK_AFTER_MS =>
@@ -133,33 +130,46 @@ fn serve(
     project: ProjectId,
     now: u64,
 ) -> Result<Option<ProjectMatch>, ProjectsError> {
-    let decided_by = binding.decision.decided_by;
     if now.saturating_sub(binding.fingerprinted_ms) >= RECHECK_AFTER_MS {
-        refresh(registry, folder, binding, project, now)?;
-    } else if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS {
+        return refresh(registry, folder, binding, project, now);
+    }
+    if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS {
         registry.touch(&folder.local_id, now)?;
     }
-    Ok(Some(
-        folder.matched(registry.canonical(project)?, decided_by),
-    ))
+    Ok(Some(folder.matched(
+        registry.canonical(project)?,
+        binding.decision.decided_by,
+    )))
 }
 
 /// Fingerprints a folder bound to `project` again. Roots that contradict the
 /// project's make the binding stale, else the folder's evidence is recorded
-/// for it, such as a remote renamed since. Never binds it elsewhere.
+/// for it, such as a remote renamed since. Never binds it elsewhere. A
+/// decision stored while the fingerprint was taken, such as an unbind, wins.
 fn refresh(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
     binding: Binding,
     project: ProjectId,
     now: u64,
-) -> Result<(), ProjectsError> {
+) -> Result<Option<ProjectMatch>, ProjectsError> {
     let fingerprint = fingerprint(&folder.tree);
     registry.atomically(|registry| {
+        let current = registry.binding(&folder.local_id)?;
+        if current.as_ref().map(|current| &current.decision) != Some(&binding.decision) {
+            info!(
+                local_id = folder.local_id,
+                %project,
+                "the folder's binding changed while it was fingerprinted; keeping the new one"
+            );
+            return current_match(registry, folder, current);
+        }
         let state = match contradicted(registry, project, &fingerprint)? {
             true => BindingState::Stale,
             false => {
-                registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+                if vouches(binding.decision.decided_by) {
+                    registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+                }
                 BindingState::Bound
             }
         };
@@ -173,6 +183,7 @@ fn refresh(
                 "the folder's binding changed on a new fingerprint"
             );
         }
+        let decided_by = binding.decision.decided_by;
         registry.upsert_binding(&Binding {
             decision: Decision {
                 state,
@@ -183,8 +194,34 @@ fn refresh(
             last_seen_ms: now,
             ..binding
         })?;
-        Ok(())
+        Ok(Some(
+            folder.matched(registry.canonical(project)?, decided_by),
+        ))
     })
+}
+
+/// The project `binding` holds the folder to, if it is bound.
+fn current_match(
+    registry: &ProjectRegistry<'_>,
+    folder: &Folder,
+    binding: Option<Binding>,
+) -> Result<Option<ProjectMatch>, ProjectsError> {
+    let Some(decision) = binding.map(|binding| binding.decision) else {
+        return Ok(None);
+    };
+    match (decision.state, decision.project) {
+        (BindingState::Bound | BindingState::Stale, Some(project)) => Ok(Some(
+            folder.matched(registry.canonical(project)?, decision.decided_by),
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a binding made by `decided_by` makes the folder's evidence the
+/// project's. A marker can ship with any repository, so its remotes and
+/// roots never teach the registry what the project looks like.
+fn vouches(decided_by: Option<DecidedBy>) -> bool {
+    matches!(decided_by, Some(DecidedBy::Auto | DecidedBy::Operator))
 }
 
 /// Whether the folder's root commits rule out `project`'s.
@@ -225,14 +262,14 @@ fn decide(
     let fingerprint = fingerprint(&folder.tree);
     let marked = marker::read(&folder.tree);
     registry.atomically(|registry| {
-        if let Some(binding) = registry.binding(&folder.local_id)? {
-            match (binding.decision.state, binding.decision.project) {
-                (BindingState::Bound | BindingState::Stale, Some(project)) => {
-                    return Ok(Some(folder.matched(project, binding.decision.decided_by)));
-                }
-                (BindingState::Refused, _) => return Ok(None),
-                _ => {}
-            }
+        let current = registry.binding(&folder.local_id)?;
+        if let Some(state) = current.as_ref().map(|binding| binding.decision.state)
+            && matches!(
+                state,
+                BindingState::Bound | BindingState::Stale | BindingState::Refused
+            )
+        {
+            return current_match(registry, folder, current);
         }
         let decision = match marked {
             Some(project) => by_marker(registry, project, &fingerprint, auto_bind, now)?,
@@ -241,7 +278,9 @@ fn decide(
         let project = decision
             .project
             .filter(|_| decision.state == BindingState::Bound);
-        if let Some(project) = project {
+        if let Some(project) = project
+            && vouches(decision.decided_by)
+        {
             registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
         }
         info!(
@@ -293,7 +332,9 @@ fn by_evidence(
 
 /// Adopts the id a marker names, so a clone of a marked checkout joins the
 /// project even before any registry knows it. A marker can ship with any
-/// repository, so it binds only what `auto_bind` and ownership allow.
+/// repository, so it binds only what `auto_bind` and ownership allow and
+/// never against the project's root commits, and only a checkout of this
+/// machine's user adopts an id no registry knows.
 fn by_marker(
     registry: &ProjectRegistry<'_>,
     project: ProjectId,
@@ -301,7 +342,16 @@ fn by_marker(
     auto_bind: bool,
     now: u64,
 ) -> Result<Decision, ProjectsError> {
-    if registry.get(project)?.is_none() {
+    let known = registry.get(project)?.is_some();
+    if !known {
+        if !fingerprint.trusted {
+            return Ok(Decision {
+                state: BindingState::Pending,
+                project: None,
+                decided_by: None,
+                candidates: Vec::new(),
+            });
+        }
         registry.insert(&ProjectRecord {
             id: project,
             name: fingerprint.name.clone(),
@@ -314,7 +364,8 @@ fn by_marker(
         })?;
     }
     let project = registry.canonical(project)?;
-    Ok(match auto_bind && fingerprint.trusted {
+    let binds = auto_bind && fingerprint.trusted && !contradicted(registry, project, fingerprint)?;
+    Ok(match binds {
         true => bound(project, DecidedBy::Marker),
         false => Decision {
             state: BindingState::Suggested,

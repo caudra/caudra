@@ -4,6 +4,7 @@ use std::path::Path;
 use caudra_agent::projects::{self, FolderStatus, MARKER_PATH, ProjectList, ProjectStatus};
 use caudra_lua::PluginHost;
 use caudra_storage::StateDir;
+use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_registry::{BindingState, ProjectEdit};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, ensure};
@@ -14,7 +15,6 @@ use super::{load_config, mobile::confirm};
 use crate::cli::{Cli, ProjectAction};
 
 const DATA_DIR: &str = "resolve data directory";
-const RESOLVE_DIR: &str = "cannot resolve project directory";
 const NOT_DIR: &str = "not a directory";
 const NONE: &str = "none";
 const ROOT: &str = ".";
@@ -26,9 +26,7 @@ const UNDO: &str = "Use `caudra project bind` to bind this folder again.";
 const SAME_PROJECT: &str = "both selectors name the same project";
 
 pub(super) fn run(action: Option<ProjectAction>, path: &Path, json: bool, cli: &Cli) -> Result<()> {
-    let cwd = path
-        .canonicalize()
-        .wrap_err_with(|| format!("{RESOLVE_DIR}: {}", path.display()))?;
+    let cwd = canonicalize_clean(path);
     ensure!(cwd.is_dir(), "{NOT_DIR}: {}", cwd.display());
     let state = StateDir::resolve().context(DATA_DIR)?;
     let out = &mut io::stdout().lock();

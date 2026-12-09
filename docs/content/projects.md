@@ -21,7 +21,7 @@ Then it decides:
 | Evidence | Result |
 |---|---|
 | A remote matches exactly one project, and the root commits match or are unknown | The folder binds to that project |
-| A remote matches several projects | The project of the remote the checked-out branch tracks wins, else Caudra suggests them all |
+| Remotes match several projects | Suggested only, the project of the remote the checked-out branch tracks first |
 | A remote matches but the root commits differ | Suggested only |
 | Only the root commits match | Suggested only. A fork shares the root commits of its original |
 | Nothing matches, in a git repository you own | Caudra creates a project and binds the folder to it |

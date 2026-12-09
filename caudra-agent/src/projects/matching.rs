@@ -4,8 +4,9 @@
 //!
 //! A remote names a project only when the root commits do not contradict it,
 //! since a fork shares its roots and a reused URL can hold other history.
-//! Roots alone, a contradicted remote, or several equal candidates only
-//! suggest. A plain folder is never bound by evidence alone.
+//! Roots alone, a contradicted remote, or remotes matching several projects
+//! only suggest, the project of the tracked remote and those whose roots
+//! agree first. A plain folder is never bound by evidence alone.
 
 use std::collections::BTreeMap;
 
@@ -74,30 +75,22 @@ pub fn decide(
 }
 
 fn git(fingerprint: &Fingerprint, matches: &BTreeMap<ProjectId, Matches>) -> Verdict {
-    let by_remote = matching(matches, |found| !found.remotes.is_empty());
-    let agreeing = matching(matches, |found| {
-        !found.remotes.is_empty() && roots_agree(fingerprint, found)
-    });
-    if let [project] = agreeing.as_slice() {
-        return Verdict::Bind(*project);
-    }
-    if !agreeing.is_empty() {
-        let preferred: Vec<ProjectId> = agreeing
-            .iter()
-            .copied()
-            .filter(|project| {
-                fingerprint
-                    .preferred_remote
-                    .as_ref()
-                    .is_some_and(|remote| matches[project].remotes.contains(remote))
-            })
-            .collect();
-        return match preferred.as_slice() {
-            [project] => Verdict::Bind(*project),
-            _ => Verdict::Suggest(agreeing),
+    let mut by_remote = matching(matches, |found| !found.remotes.is_empty());
+    if let [project] = by_remote.as_slice() {
+        return match roots_agree(fingerprint, &matches[project]) {
+            true => Verdict::Bind(*project),
+            false => Verdict::Suggest(by_remote),
         };
     }
     if !by_remote.is_empty() {
+        by_remote.sort_by_key(|project| {
+            let found = &matches[project];
+            let preferred = fingerprint
+                .preferred_remote
+                .as_ref()
+                .is_some_and(|remote| found.remotes.contains(remote));
+            (!preferred, !roots_agree(fingerprint, found))
+        });
         return Verdict::Suggest(by_remote);
     }
     let by_root = matching(matches, |found| !found.roots.is_empty());
@@ -218,14 +211,20 @@ mod tests {
         assert_eq!(decide(&fork, &matches, true), Verdict::Bind(original));
     }
 
-    #[test_case(Some(FORK), true ; "preferred_remote_decides")]
-    #[test_case(None, false ; "no_preference_suggests_both")]
-    fn two_remote_matches(preferred: Option<&str>, binds: bool) {
+    #[test_case(Some(FORK), &[ROOT], &[ROOT], true ; "preferred_remote_first")]
+    #[test_case(None, &[ROOT], &[ROOT], false ; "no_preference_keeps_order")]
+    #[test_case(None, &[], &[ROOT], true ; "agreeing_roots_first")]
+    fn remotes_matching_two_projects_only_suggest(
+        preferred: Option<&str>,
+        original_roots: &[&str],
+        fork_roots: &[&str],
+        fork_first: bool,
+    ) {
         let original = ProjectId::generate();
         let fork = ProjectId::generate();
         let matches = BTreeMap::from([
-            (original, found(&[UPSTREAM], &[ROOT], true)),
-            (fork, found(&[FORK], &[ROOT], true)),
+            (original, found(&[UPSTREAM], original_roots, true)),
+            (fork, found(&[FORK], fork_roots, true)),
         ]);
 
         let verdict = decide(
@@ -234,11 +233,12 @@ mod tests {
             true,
         );
 
-        let expected = match binds {
-            true => Verdict::Bind(fork),
-            false => Verdict::Suggest(vec![original, fork]),
-        };
-        assert_eq!(verdict, expected);
+        let mut expected = vec![original, fork];
+        expected.sort();
+        if fork_first {
+            expected = vec![fork, original];
+        }
+        assert_eq!(verdict, Verdict::Suggest(expected));
     }
 
     #[test_case(false, true ; "auto_bind_off")]
