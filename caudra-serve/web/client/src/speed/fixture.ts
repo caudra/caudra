@@ -1,0 +1,12 @@
+import type { SpeedEndpoint, SpeedPoint } from "@/speed/api"
+
+export const speedPoint: SpeedPoint = {
+  at_ms: 1700000000000, outcome: "completed", purpose: "chat", effort: null, buffered: false,
+  uncached: 100, cached: 250, context: 350, output: 22, ttft_s: 0.75, decode_tps: 20, total_s: 1.85, predicted_total_s: 2,
+}
+export const speedEndpoint: SpeedEndpoint = {
+  id: 12, provider: "local", origin: "http://localhost:9000", model: "test-model", fast: false, local: true,
+  last_used_ms: speedPoint.at_ms, samples: 1, status: "measured", buffered: false, confidence: 0.8, effective_samples: 1, reference_context: 350,
+  theta: { overhead: 0.2, prefill: 0.002, prefill_context: 0.001, cached: 0.0001, decode: 0.05, decode_context: 0.005 },
+  spread: { p10: 0.8, p90: 1.4 }, points: [speedPoint],
+}
