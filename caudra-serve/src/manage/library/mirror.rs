@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 
 use caudra_agent::library::notify_library_changed;
 use caudra_storage::hub_managed::{MANIFEST_FILE, lock_hub_managed};
-use caudra_storage::id::LibraryEntryId;
 use caudra_storage::{StorageError, atomic_write_permissions};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -339,7 +338,7 @@ fn checked(desired: &Manifest) -> Result<BTreeSet<(Kind, &str)>, MirrorError> {
             });
         }
         store::checked_name(entry.kind, &entry.name).map_err(invalid(entry))?;
-        let well_formed = entry.id.parse::<LibraryEntryId>().is_ok()
+        let well_formed = store::is_hub_entry_id(&entry.id)
             && is_digest(&entry.revision)
             && entry.files.iter().all(|file| is_digest(&file.digest));
         if !well_formed {

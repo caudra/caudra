@@ -5,10 +5,10 @@ import { NODES_AT_ONCE } from "@/credentials/fleet"
 import { rowsOf, withSelf } from "@/headless/use-hub-assignments"
 import { entriesByKind } from "@/headless/use-hub-library"
 import { checkTarget, copyTo, copyToEach, type CopyResult } from "@/headless/use-library-copy"
-import { sentFiles } from "@/headless/use-library-editor"
+import { hubSource, nodeSource, sentFiles } from "@/headless/use-library-editor"
 import { entryMatches, libraryRefusal } from "@/headless/use-node-library"
 import type { AssignmentsReply } from "@/hub-credentials/api"
-import { LIBRARY_WRITE_OPERATION, type LibraryClient, type LibraryReply, type SentFile } from "@/library/api"
+import { libraryClient, LIBRARY_WRITE_OPERATION, type LibraryClient, type LibraryReply, type SentFile } from "@/library/api"
 import { COPY_STOPPED, INVALID_ENTRY_NAME, INVALID_PATH, INVALID_PROFILE_NAME, nameProblem, NO_LIBRARY_WRITE, PATH_TAKEN, renamedFrontmatter, STALE_ENTRY } from "@/library/text"
 import { Refused } from "@/lib/api"
 import { SELF_NODE } from "@/lib/node"
@@ -71,6 +71,27 @@ test("a search matches every word in an entry's name or description", () => {
   expect(entryMatches({ name: "review", description: null }, "diff")).toBe(false)
 })
 
+test("a named command follows its rename, preserving CRLF, trailing whitespace and names outside the frontmatter", () => {
+  const content = "---\r\nname: 'old'  \r\n---\r\nname: old\r\n"
+  const files = [{ path: "old.md", content, binary: false, executable: false }]
+  expect(sentFiles("commands", files, "old", "new")[0]?.content).toBe(content.replace("'old'", "new"))
+  expect(sentFiles("commands", files, "old", "old")[0]?.content).toBe(content)
+  expect(sentFiles("profiles", files, "old", "new")[0]?.content).toBe(content)
+})
+
+test("a new library copy explicitly goes to all nodes, but writing the hub's personal file never sets all_nodes", async () => {
+  const bodies: unknown[] = []
+  const entry = { id: "own:skill:review", name: "review", revision: "1", source: "own", kind: "skill", all_nodes: false, holders: [] }
+  const client = libraryClient(async (_, init) => {
+    bodies.push(JSON.parse(String(init?.body)))
+    return Response.json(entry)
+  }, { getItem: () => "token", setItem: () => {}, removeItem: () => {} })
+  await hubSource(client, "skills", null).save("review", null, FILES)
+  await hubSource(client, "skills", entry).save("review", entry.revision, FILES)
+  await nodeSource(client, SELF_NODE, "skills", null).save("review", null, FILES)
+  expect(bodies).toEqual([{ name: "review", kind: "skill", files: FILES, all_nodes: true }, { files: FILES }, { files: FILES }])
+})
+
 test("a refusal reads as the stale words, plainer words for its kind, or what the node said", () => {
   expect(libraryRefusal(new Refused("stale", 412), STALE_ENTRY)).toBe(STALE_ENTRY)
   expect(libraryRefusal(new Refused("taken", 409, { error: "taken", kind: "exists" }))).toBe("An entry of this name already exists.")
@@ -78,7 +99,7 @@ test("a refusal reads as the stale words, plainer words for its kind, or what th
 })
 
 test("the hub library's entries group by kind, by name", () => {
-  const entry = (id: string, kind: "skill" | "command", name: string) => ({ id, kind, name, revision: "r", holders: [] })
+  const entry = (id: string, kind: "skill" | "command", name: string) => ({ id, kind, name, revision: "r", source: "library" as const, all_nodes: false, holders: [] })
   const groups = entriesByKind({ revision: "1", entries: [entry("b", "skill", "zeta"), entry("a", "skill", "alpha"), entry("c", "command", "deploy")] })
   expect([groups.skills.map((listed) => listed.name), groups.profiles, groups.commands.map((listed) => listed.name)]).toEqual([["alpha", "zeta"], [], ["deploy"]])
 })

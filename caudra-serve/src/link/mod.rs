@@ -25,6 +25,7 @@ mod lending_relay;
 mod lent_env;
 mod library_store;
 mod library_sync;
+mod library_unpack;
 mod limits;
 mod linked;
 mod lists;
@@ -60,6 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_agent::library::{LibraryListener, LibraryRoots, listen};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
@@ -136,10 +138,12 @@ pub(crate) use hub_credentials::HubCredentialsStore;
 #[cfg(test)]
 use hub_credentials::Pause;
 use hub_credentials::{Assignment, Lending, NodeReading, Refusals};
+use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use lent_env::install_hub_choices;
 pub(crate) use lent_env::{LentEnvStore, config_id, install_hub_side};
+use library_store::Catalog;
 pub(crate) use library_store::HubLibrary;
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
@@ -489,6 +493,9 @@ pub(crate) struct LinkHub {
     lent_env: Arc<LentEnvStore>,
     /// The skills, profiles and commands the hub keeps to assign.
     hub_library: Arc<HubLibrary>,
+    /// Tells the library's subscribers each change of the hub's own
+    /// entries this process hears of, while it lives.
+    _own_library: LibraryListener,
     /// The library channels of the nodes it manages, and what each node
     /// last said of the entries it holds.
     library_sync: library_sync::HubLibrarySync,
@@ -507,11 +514,13 @@ impl LinkHub {
     /// by that state's own key, so a process sharing the state links as
     /// itself. The root is resolved first: the key and the registry refuse
     /// a path through a link, and a home reached through one is common. It
-    /// takes back what it lent the nodes removed before it could.
+    /// takes back what it lent the nodes removed before it could. Its
+    /// library lists the hub's own entries under `own_library`.
     pub(crate) fn open(
         persistent: &Path,
         auth: Arc<Auth>,
         stop: CancellationToken,
+        own_library: LibraryRoots,
     ) -> Result<Self, LinkingUnavailable> {
         let root = persistent.canonicalize().map_err(LinkError::Io)?;
         let identity = NodeIdentity::load_or_create(&root)?;
@@ -522,7 +531,13 @@ impl LinkHub {
             StateDir::from_path(root.clone()),
         )?);
         lent_env.sweep();
-        let hub_library = Arc::new(HubLibrary::open(&root.join(SERVE_DIRECTORY))?);
+        let hub_library = Arc::new(HubLibrary::open(&root.join(SERVE_DIRECTORY), own_library)?);
+        if let Err(error) = reconciled(&hub_library, &hub_credentials, Watch::Opening) {
+            tracing::warn!(%error, "could not reconcile who holds the hub's own library entries");
+        }
+        keep_own_grants(&hub_library, &hub_credentials);
+        let announcing = Arc::clone(&hub_library);
+        let own_library = listen(move |_| announcing.own_files_changed());
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
@@ -554,6 +569,7 @@ impl LinkHub {
             hub_credentials,
             lent_env,
             hub_library,
+            _own_library: own_library,
             library_sync: library_sync::HubLibrarySync::new(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
@@ -939,8 +955,11 @@ impl LinkHub {
             .hub_library()
             .map_err(|error| error.to_string())
             .and_then(|ids| {
+                let catalog = Catalog::stored_only(
+                    self.hub_library.read().map_err(|error| error.to_string())?,
+                );
                 self.hub_library
-                    .manifest(&hub, &ids)
+                    .manifest(&hub, &catalog, &ids)
                     .map_err(|error| error.to_string())
             }) {
             Ok(desired) => desired,

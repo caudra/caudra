@@ -33,14 +33,17 @@ use super::hub_credentials::{
     unreadable,
 };
 use super::hub_endpoints::{EndpointAssignment, EndpointExports};
-use super::hub_env::{CONFLICT_KIND, INVALID_NAME_KIND, UNKNOWN_VARIABLE_KIND};
-use super::hub_library::{UNKNOWN_ENTRY_KIND, same_names};
+use super::hub_env::{
+    CONFLICT_KIND, INVALID_NAME_KIND, TOO_MANY_KIND as TOO_MANY_ENTRIES_KIND, UNKNOWN_VARIABLE_KIND,
+};
+use super::hub_library::{OWN_ENTRY_KIND, UNKNOWN_ENTRY_KIND, same_names};
 use super::hub_mcp::{McpAssignment, McpExports, McpHeld, UNKNOWN_MCP_KIND};
 use super::hub_providers::Exports;
 use super::lent_env::LentEnv;
+use super::library_store::MAX_ENTRIES;
 use super::{LinkHub, blocking};
 use crate::auth::{Auth, Principal};
-use crate::manage::library::store::Kind;
+use crate::manage::library::store::{Kind, MAX_ENTRY_ID_BYTES, OwnId};
 use crate::node::SELF_NODE;
 use crate::precondition::{if_match_counter, refused, with_etag};
 use crate::routes::AppState;
@@ -163,7 +166,7 @@ impl Resource {
             Self::Mcp(server) => server.name.len() > MAX_NAME_BYTES,
             Self::Variable(variable) => variable.id.len() > MAX_HUB_VARIABLE_ID_CHARS,
             Self::Skill(entry) | Self::Profile(entry) | Self::Command(entry) => {
-                entry.id.len() > MAX_NAME_BYTES
+                entry.id.len() > MAX_ENTRY_ID_BYTES
             }
         }
     }
@@ -439,6 +442,9 @@ struct Known<'a> {
     switches: BTreeMap<(String, String), String>,
     /// Who asked for the change.
     by: Option<Acting>,
+    /// The library entries every node the hub manages holds, read for a
+    /// change that gives an entry.
+    all_nodes: BTreeSet<String>,
 }
 
 impl Known<'_> {
@@ -518,11 +524,11 @@ fn given_library(links: &LinkHub, results: &[NodeOutcome]) -> Result<Vec<SameNam
     if given.is_empty() {
         return Ok(Vec::new());
     }
-    let library = links.hub_library.read()?;
+    let catalog = links.hub_library.catalog()?;
     Ok(given
         .into_iter()
         .filter_map(|(id, nodes)| {
-            let entry = library.entry(id)?;
+            let entry = catalog.entry(id)?.entry;
             Some(SameName {
                 id: entry.id.clone(),
                 kind: entry.kind,
@@ -632,6 +638,47 @@ pub(super) fn give_variable_in_turn(
     applied_in_turn(links, principal, None, &ChangeRequest { changes })
 }
 
+/// Gives each library entry of `entries`, by kind and id, to every holder
+/// of `holders`, or takes it off them, while the hub's assignments read at
+/// revision `expected`, as `principal` asked, in one save. Answers what it
+/// did for each entry and holder and, given, each entry with the holders
+/// it reached for [`same_names`] to narrow.
+pub(super) fn change_library(
+    links: &LinkHub,
+    principal: &Principal,
+    entries: &[(Kind, String)],
+    holders: &[String],
+    adding: bool,
+    expected: u64,
+) -> Result<(Vec<NodeOutcome>, Vec<SameName>), Failure> {
+    if entries.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let targets = || holders.iter().map(|holder| Target::Node(holder.clone()));
+    let changes = entries
+        .iter()
+        .map(|(kind, id)| {
+            let entry = LibraryAssignment { id: id.clone() };
+            let (add, remove) = match adding {
+                true => (targets().collect(), Vec::new()),
+                false => (Vec::new(), targets().collect()),
+            };
+            Change {
+                resource: match kind {
+                    Kind::Skill => Resource::Skill(entry),
+                    Kind::Profile => Resource::Profile(entry),
+                    Kind::Command => Resource::Command(entry),
+                },
+                add,
+                remove,
+            }
+        })
+        .collect();
+    let results = applied(links, principal, Some(expected), &ChangeRequest { changes })?;
+    let given = given_library(links, &results)?;
+    Ok((results, given))
+}
+
 fn variable_change(id: &str, add: &[String], remove: &[String]) -> Change {
     let target = |node: &String| Target::Node(node.clone());
     Change {
@@ -711,8 +758,11 @@ fn known<'a>(
     } else {
         Vec::new()
     };
-    let library = if request.adds() {
-        Some(links.hub_library.read()?)
+    let gives_library = changes
+        .iter()
+        .any(|change| !change.add.is_empty() && change.resource.library().is_some());
+    let catalog = if gives_library {
+        Some(links.hub_library.catalog()?)
     } else {
         None
     };
@@ -756,11 +806,14 @@ fn known<'a>(
                 },
                 Resource::Skill(_) | Resource::Profile(_) | Resource::Command(_) => {
                     let (kind, id) = change.resource.library()?;
-                    let kept = library
+                    match catalog
                         .as_ref()
-                        .and_then(|library| library.entry(id))
-                        .is_some_and(|entry| entry.kind == kind);
-                    (!kept).then(|| Refusal::of(UNKNOWN_ENTRY_KIND))
+                        .and_then(|catalog| catalog.entry(id))
+                        .filter(|listing| listing.entry.kind == kind)
+                    {
+                        None => Some(Refusal::of(UNKNOWN_ENTRY_KIND)),
+                        Some(listing) => listing.problem.map(|problem| Refusal::of(problem.kind)),
+                    }
                 }
             };
             refusal.map(|refusal| (change.resource.clone(), refusal))
@@ -825,6 +878,9 @@ fn known<'a>(
         removing,
         switches,
         by,
+        all_nodes: catalog
+            .map(|catalog| catalog.stored.all_nodes)
+            .unwrap_or_default(),
     })
 }
 
@@ -908,6 +964,13 @@ fn add(
     if !known.holds_any(resource, node) {
         return Err(Refusal::of(NO_NODE_KIND));
     }
+    if node == SELF_NODE
+        && resource
+            .library()
+            .is_some_and(|(_, id)| OwnId::parse(id).is_some())
+    {
+        return Err(Refusal::of(OWN_ENTRY_KIND));
+    }
     let holding = held.get_mut(node).ok_or(Refusal::of(NOT_MANAGING_KIND))?;
     if let Some(keyless) = resource.held_by(holding) {
         return Ok((Outcome::AlreadyAssigned, Some(keyless)));
@@ -921,6 +984,19 @@ fn add(
         .and_then(|refusals| resource.refused_in(refusals))
     {
         return Err(Refusal::because(NODE_REFUSED_KIND, code));
+    }
+    if let Some((_, id)) = resource.library()
+        && node != SELF_NODE
+        && !known.all_nodes.contains(id)
+        && known.all_nodes.len()
+            + holding
+                .library
+                .iter()
+                .filter(|held| !known.all_nodes.contains(*held))
+                .count()
+            >= MAX_ENTRIES
+    {
+        return Err(Refusal::of(TOO_MANY_ENTRIES_KIND));
     }
     if let Resource::Variable(variable) = resource
         && let Some(held) = conflicting(&variable.id, node, holding, known)

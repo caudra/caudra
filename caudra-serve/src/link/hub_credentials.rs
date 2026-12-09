@@ -600,6 +600,47 @@ impl HubCredentialsStore {
         Ok(withdrawn)
     }
 
+    /// Moves the hub library's entry `from` to the id `to` on every node
+    /// that holds it, whatever its tenure, answering those nodes.
+    pub(crate) fn move_library(&self, from: &str, to: &str) -> Result<Vec<String>, StoreError> {
+        let mut moved = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            moved.clear();
+            for (node, given) in &mut stored.nodes {
+                if given.library.iter().any(|held| held == from) {
+                    given.library.retain(|held| held != from && held != to);
+                    given.library.push(to.to_owned());
+                    moved.push(node.clone());
+                }
+            }
+            (!moved.is_empty()).then_some(())
+        })?;
+        for node in &moved {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(moved)
+    }
+
+    /// The ids of the hub library's entries any node holds, whatever its
+    /// tenure, or the hub itself.
+    pub(crate) fn library_held(&self) -> Result<BTreeSet<String>, StoreError> {
+        let stored = self.read()?;
+        Ok(stored
+            .nodes
+            .values()
+            .flat_map(|given| &given.library)
+            .chain(&stored.hub_library)
+            .cloned()
+            .collect())
+    }
+
+    /// The store's revision, which moves with each change of who holds what.
+    pub(crate) fn revision(&self) -> Result<u64, StoreError> {
+        Ok(self.read()?.revision)
+    }
+
     /// The ids of the hub library's entries the hub holds itself.
     pub(crate) fn hub_library(&self) -> Result<Vec<String>, StoreError> {
         Ok(self.read()?.hub_library)

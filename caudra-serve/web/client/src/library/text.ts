@@ -43,8 +43,6 @@ export const COPY_TO_NODES = "Copy to nodes…"
 export const ADD_TO_HUB = "Add to hub library"
 export const ADD = "Add"
 export const VIEW_ON_HUB = "View on hub"
-export const IMPORT = "Import"
-export const IMPORT_FROM_NODE = "Import from a node"
 export const actionsFor = (name: string) => `Actions for ${name}`
 export const newEntryTitle = (kind: LibraryKind) => `New ${KIND_NOUNS[kind]}`
 export const editEntryTitle = (name: string) => `Edit ${name}`
@@ -103,15 +101,24 @@ const TEMPLATES: Record<LibraryKind, (name: string) => string> = {
 export const templateText = (kind: LibraryKind) => TEMPLATES[kind](NEW_NAMES[kind])
 export const templatePath = (kind: LibraryKind) => (kind === "skills" ? SKILL_FILE : `${NEW_NAMES[kind]}.md`)
 
-const FRONTMATTER_NAME = /^(---\r?\n(?:.*\r?\n)*?)name:[ \t]*(.*?)[ \t]*(\r?\n)/
 /** `text` with its frontmatter `name` changed from `from` to `to`, which only a name still `from` follows. */
 export function renamedFrontmatter(text: string, from: string, to: string): string {
-  const match = FRONTMATTER_NAME.exec(text)
-  if (match === null || /\n---/.test(match[1]!.slice(3)) || match[2]!.replace(/^["']|["']$/g, "") !== from) return text
-  return `${match[1]}name: ${to}${match[3]}${text.slice(match[0].length)}`
+  if (from === to) return text
+  const [fence, ...lines] = text.split("\n")
+  if (fence?.trimEnd() !== "---") return text
+  let start = fence.length + 1
+  for (const line of lines) {
+    const content = line.trimEnd()
+    if (content === "---") break
+    if (content.startsWith("name:") && content.slice(5).trim().replace(/^["']+|["']+$/g, "") === from) {
+      return `${text.slice(0, start)}name: ${to}${text.slice(start + content.length)}`
+    }
+    start += line.length + 1
+  }
+  return text
 }
 
-export const HOLDER_LABELS: Record<Holder["status"], string> = { current: "Current", pending: "Pending", failed: "Failed", offline: "Offline" }
+export const HOLDER_LABELS: Record<Holder["status"], string> = { current: "Current", pending: "Pending", failed: "Failed", offline: "Offline", withheld: "Withheld" }
 export const THIS_HUB = "This hub"
 export const holderText = (label: string, holder: Holder) => `${label}: ${HOLDER_LABELS[holder.status]}${holder.error ? `. ${holder.error}` : ""}`
 export const heldBy = (count: number) => (count === 0 ? "No holder" : count === 1 ? "1 holder" : `${count} holders`)
@@ -139,12 +146,7 @@ export const firstSkillDetail = (path: string | null) =>
 
 export const ADD_TO_HUB_DETAIL = "The hub keeps a copy it can give to nodes and to itself. This node keeps its own."
 export const HUB_NAME_LABEL = "Name in the hub library"
-export const IMPORT_DETAIL = "The hub keeps a copy of one of the node's own entries. The node keeps its own."
-export const NODE_LABEL = "Node"
 export const KIND_LABEL = "Kind"
-export const ENTRY_LABEL = "Entry"
-export const NOTHING_TO_IMPORT = "This node has none of its own."
-export const CHOOSE_ENTRY = "Choose an entry."
 
 export const copyTitle = (name: string) => `Copy ${name} to nodes`
 export const COPY_DETAIL = "Each node gets a copy of its own. Where a node has its own entry of this name, the copy replaces it."
@@ -172,6 +174,116 @@ const REFUSALS: Record<string, string> = {
   not_managing: "This server does not manage this node.",
   unknown_entry: "The hub library no longer keeps this entry.",
   node_reply: "The node answered with an entry the hub could not read.",
+  own_entry: "This hub uses its own copy already.",
+  skill_command_clash: "A skill and a command in the hub library cannot share a name.",
+  stale_revision: "It changed since this page read it.",
+  too_many: "The hub library is full.",
+  too_large: "It is past the size limit.",
 }
 /** What the user reads of a refusal kind the server's own words say less plainly. */
 export const refusalWords = (kind: string | undefined) => (kind === undefined ? undefined : REFUSALS[kind])
+
+export const SOURCE_LABELS = { own: "Hub's own", library: "Library" } as const
+export const SOURCE_DETAILS = {
+  own: "One of this hub's own files. Editing it here edits the file.",
+  library: "A copy the hub library keeps.",
+} as const
+export const ALL_NODES = "All managed nodes"
+export const ALL_NODES_DETAIL = "Every node this hub manages gets it, nodes that link later too."
+export const ALL_NODES_ON = "All managed nodes is on"
+export const shareOwnTitle = (name: string) => `Send ${name} to all managed nodes?`
+export const SHARE_OWN_DETAIL = "This is one of the hub's own entries. Every managed node will get a copy, including nodes that link later."
+export const shareOwnCount = (count: number) => `This selection includes ${count} of the hub's own entries.`
+export const THROUGH_ALL_NODES = "Through All managed nodes:"
+export const allNodesSwitched = (name: string, on: boolean) => (on ? `${name} goes to every managed node.` : `${name} goes only to the nodes it was given.`)
+export const STALE_SWITCH = "The library changed since this page read it, so the switch did not change. The page shows it as it is now. Try again."
+const PROBLEMS: Record<string, string> = {
+  symlink: "It is or holds a symbolic link, so the hub sends it to no node.",
+  too_large: "It is past the size limit, so the hub sends it to no node.",
+  invalid: "It does not load, so the hub sends it to no node.",
+  name_clash: "The library keeps another entry of this name, which nodes get instead. Rename one to send this one.",
+  skill_command_clash: "A skill and a command share this name, so the hub sends neither. Rename one.",
+}
+/** What a listed entry's problem says, short. */
+export const problemWords = (problem: { kind: string; message: string }) => PROBLEMS[problem.kind] ?? problem.message
+export const SHOW_CLASH = "Show the other entry"
+export const DELETES_OWN_FILE = "Deletes its file on this hub."
+export const deleteOwnHubDetail = (holders: readonly string[]) => `${DELETES_OWN_FILE} ${deleteHubDetail(holders)}`
+
+export const selectEntry = (name: string) => `Select ${name}`
+export const selectAllOf = (title: string) => `Select all ${title.toLowerCase()}`
+export const selectedCount = (count: number) => `${count} selected`
+export const CLEAR_SELECTION = "Clear"
+export const IMPORT_FROM_NODES = "Import from nodes…"
+export const UPLOAD_ENTRIES = "Upload…"
+export const ADD_ALL_TO_HUB = "Add all to hub library…"
+
+/** What a bulk action's button, dialog title, run button and detail say. */
+export const BULK_WORDS = {
+  assign: { button: "Assign…", title: "Assign entries", run: "Assign", detail: "The nodes you choose get each entry." },
+  unassign: { button: "Unassign…", title: "Unassign entries", run: "Unassign", detail: "The nodes you choose lose each entry they were given." },
+  all_nodes_on: { button: "All nodes on", title: "All managed nodes on", run: "Turn on", detail: "Every node this hub manages gets each entry." },
+  all_nodes_off: { button: "All nodes off", title: "All managed nodes off", run: "Turn off", detail: "Each entry goes only to the nodes it was given." },
+  delete: { button: "Delete…", title: "Delete entries", run: "Delete", detail: "Each holder loses each entry now." },
+} as const
+export const CHOOSE_HOLDERS = "Choose at least one node."
+export const WORKING = "Working…"
+export const BULK_WAIT = "This stays open until the hub answers."
+export const STALE_BULK = "The library changed since this page read it, so nothing changed. The page shows it as it is now. Try again."
+export const FILE_DELETED = "Its file on this hub is deleted."
+export const BULK_OUTCOMES = { done: "Done", failed: "Failed" } as const
+export const bulkSummary = (done: number, failed: number) => [done > 0 ? `${done} done` : "", failed > 0 ? `${failed} failed` : ""].filter(Boolean).join(", ")
+export const NO_MANAGED_NODES = "This hub manages no node yet."
+export const NOT_MANAGED_NODE = "This hub does not manage this node."
+
+export const IMPORT_TITLE = "Import from nodes"
+export const IMPORT_WIZARD_DETAIL = "The hub library keeps a copy of each entry you choose. Each node keeps its own."
+export const IMPORT_STEPS = { nodes: "Nodes", entries: "Entries", clashes: "Clashes", options: "Options", results: "Results" } as const
+export const NO_LIBRARY_READ = "This node's Caudra cannot list its skills and prompts from here."
+export const READING_NODES = "Reading each node…"
+export const CHECKING = "Checking…"
+export const SEARCH_ENTRIES = "Search entries"
+export const IN_LIBRARY = "In the library"
+export const NO_OWN_ENTRIES = "None of its own."
+export const NO_CLASHES = "No clashes. Every entry keeps its name."
+export const CLASH_CHOICES = { skip: "Skip", replace: "Replace", rename: "Rename" } as const
+export const FOR_EVERY_CLASH = "For every clash"
+export const NEW_NAME = "New name"
+export const clashWithLibrary = (name: string) => `The hub library has ${name}.`
+export const clashWithOwn = (name: string) => `This hub has its own ${name}.`
+export const clashWithNode = (label: string, name: string) => `${label} also has ${name}.`
+export const NAME_IN_TARGET = "There is already an entry of this name."
+export const NAME_IN_BATCH = "Another entry here has this name."
+export const REPLACED_TWICE = "Only one entry can replace it."
+export const REPLACE_OTHER_KIND = "Only an entry of the same kind can replace it."
+export const ALSO_ASSIGN = "Also assign to"
+export const ASSIGN_TO = "Assign to"
+export const ALSO_ASSIGN_DETAIL = "Once the entries are in, these get each one."
+export const ASSIGN_AFTER_DETAIL = "Once the entries are in, the hub library gives each to these."
+export const importCount = (count: number) => (count === 1 ? "Import 1 entry" : `Import ${count} entries`)
+export const RUN_WAIT = "This stays open until every entry is done."
+export const RUN_STOPPED = "Stopped before this entry."
+export const RUN_OUTCOMES = { created: "Added", replaced: "Replaced", skipped: "Skipped", failed: "Failed" } as const
+export type RunOutcome = keyof typeof RUN_OUTCOMES
+export const runSummary = (counts: Partial<Record<RunOutcome, number>>) =>
+  Object.entries(counts).filter(([, count]) => count !== undefined && count > 0).map(([outcome, count]) => `${count} ${RUN_OUTCOMES[outcome as RunOutcome].toLowerCase()}`).join(", ")
+export const RUNNING = "Running…"
+export const ASSIGNMENTS = "Assignments"
+export const NEXT = "Next"
+
+export const UPLOAD_TITLE = "Upload skills and prompts"
+export const UPLOAD_DETAIL = "Upload files, a folder, or a .zip. Nothing is saved until you review it."
+export const UPLOAD_STEPS = { pick: "Files", review: "Review", results: "Results" } as const
+export const DROP_HERE = "Drop files, a folder or a .zip here"
+export const CHOOSE_FILES = "Choose files"
+export const CHOOSE_FOLDER = "Choose folder"
+export const UNPACKING = "Reading the upload…"
+export const NOTHING_UNPACKED = "The upload holds no skill, system prompt or command."
+export const SAVE_TO = "Save to"
+export const HUB_LIBRARY_TARGET = "Hub library"
+export const nodeTarget = (label: string) => `${label}, its own`
+export const includeEntry = (name: string) => `Include ${name}`
+export const GUESSED = "Kind guessed"
+export const skippedFiles = (count: number) => (count === 1 ? "1 file not used" : `${count} files not used`)
+export const REPLACE_IT = "Replace it"
+export const saveCount = (count: number) => (count === 1 ? "Save 1 entry" : `Save ${count} entries`)

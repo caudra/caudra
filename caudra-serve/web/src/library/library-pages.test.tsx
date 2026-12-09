@@ -8,8 +8,46 @@ import { HubLibraryPage } from "#web/library/hub-page"
 import { NodeLibraryPage } from "#web/library/node-library-page"
 import { appRouter } from "#web/router"
 import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
-import { HUB_LIBRARY_PATH, hubLibraryEntryPath, LIBRARY_READ_OPERATION, LIBRARY_WRITE_OPERATION, libraryEntryPath, libraryPath, type HubLibraryReply, type LibraryEntry, type LibraryReply } from "@/library/api"
-import { COPY_WAIT, deleteHubDetail, firstSkillDetail, HOLDER_LABELS, LIBRARY_READ_ONLY, LIBRARY_UNSUPPORTED, NO_MATCH, sameNameWarning, STALE_ENTRY, THIS_HUB } from "@/library/text"
+import {
+  HUB_LIBRARY_BULK_PATH,
+  HUB_LIBRARY_ENTRIES_PATH,
+  HUB_LIBRARY_IMPORT_PATH,
+  HUB_LIBRARY_PATH,
+  hubAllNodesPath,
+  hubLibraryEntryPath,
+  LIBRARY_READ_OPERATION,
+  LIBRARY_UNPACK_PATH,
+  LIBRARY_WRITE_OPERATION,
+  libraryEntryPath,
+  libraryPath,
+  type HubLibraryReply,
+  type LibraryEntry,
+  type LibraryReply,
+} from "@/library/api"
+import {
+  ALL_NODES_ON,
+  COPY_WAIT,
+  deleteHubDetail,
+  DELETES_OWN_FILE,
+  firstSkillDetail,
+  HOLDER_LABELS,
+  IN_LIBRARY,
+  LIBRARY_READ_ONLY,
+  LIBRARY_UNSUPPORTED,
+  NAME_IN_BATCH,
+  NAME_IN_TARGET,
+  NO_MATCH,
+  problemWords,
+  refusalWords,
+  RUN_WAIT,
+  sameNameWarning,
+  selectedCount,
+  shareOwnCount,
+  SOURCE_LABELS,
+  STALE_ENTRY,
+  STALE_SWITCH,
+  THIS_HUB,
+} from "@/library/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
@@ -41,9 +79,16 @@ const LIBRARY: LibraryReply = {
 const HUB: HubLibraryReply = {
   revision: "3",
   entries: [
-    { id: "lib_terse", kind: "profile", name: "terse", description: "Short answers", revision: "2", holders: [] },
-    { id: "lib_review", kind: "skill", name: "review", description: "The team's review", revision: "5", holders: [{ holder: SELF_NODE, status: "current" }, { holder: GPU, status: "failed", error: "disk full" }] },
-    { id: "lib_audit", kind: "skill", name: "audit", revision: "1", holders: [] },
+    { id: "lib_terse", kind: "profile", name: "terse", description: "Short answers", revision: "2", source: "library", all_nodes: false, holders: [] },
+    {
+      id: "lib_review", kind: "skill", name: "review", description: "The team's review", revision: "5", source: "library", all_nodes: true,
+      holders: [{ holder: SELF_NODE, status: "current", via: "assigned" }, { holder: GPU, status: "failed", error: "disk full", via: "all_nodes" }],
+    },
+    { id: "lib_audit", kind: "skill", name: "audit", revision: "1", source: "library", all_nodes: false, holders: [] },
+    {
+      id: "own:command:audit", kind: "command", name: "audit", revision: "own-1", source: "own", all_nodes: false,
+      problem: { kind: "skill_command_clash", message: "clash", id: "lib_audit" }, holders: [{ holder: NAS, status: "withheld", via: "assigned" }],
+    },
   ],
 }
 const ASSIGNMENTS: AssignmentsReply = {
@@ -192,6 +237,15 @@ test("deleting the node's own entry asks first, then deletes at the revision the
   expect(sent).toEqual([{ path: libraryEntryPath(SELF_NODE, "skills", "deploy"), method: "DELETE", ifMatch: '"rev-deploy"', body: null }])
 })
 
+test("adding a node entry under a new hub library name explicitly enables all nodes for the copy", async () => {
+  const sent = await mountNode({ write: () => Response.json(HUB.entries[0]) })
+  await openMenu(document.querySelector<HTMLElement>('[data-testid="library-own"][data-name="deploy"]')!)
+  await click(testId("library-add-to-hub"))
+  await type(testId("library-add-to-hub-name") as HTMLInputElement, "deploy-copy")
+  await click(testId("library-add-to-hub-save"))
+  expect(sent.map(({ body }) => body)).toEqual([{ node: SELF_NODE, kind: "skill", name: "deploy", rename: "deploy-copy", all_nodes: true }])
+})
+
 const REVIEW: LibraryEntry = own("review", "Reviews a diff", {
   files: [
     { path: "SKILL.md", size: 1, executable: false, binary: false, content: "---\nname: review\ndescription: Reviews a diff\n---\nRead the diff.\n" },
@@ -335,4 +389,243 @@ test("giving an entry to this hub and a node is one change, and a node with its 
     body: { changes: [{ resource: { kind: "skill", id: "lib_audit" }, add: [{ node: NAS }, { node: SELF_NODE }], remove: [] }] },
   }])
   expect(testId("manage-nodes-same-name", dialog)!.textContent).toBe(sameNameWarning("nas", "audit"))
+})
+
+const entryRow = (id: string) => document.querySelector<HTMLElement>(`[data-testid="hub-library-entry"][data-entry="${id}"]`)!
+
+test("a hub's own entry says so, names what keeps it from nodes with a link to the clash, and shows a withheld holder", async () => {
+  await mountHub()
+  const audit = entryRow("own:command:audit")
+  expect(testId("hub-library-source", audit)!.textContent).toBe(SOURCE_LABELS.own)
+  expect(testId("hub-library-source", entryRow("lib_audit"))!.textContent).toBe(SOURCE_LABELS.library)
+  expect(testId("hub-library-problem", audit)!.textContent).toContain(problemWords({ kind: "skill_command_clash", message: "" }))
+  expect(testId("hub-library-problem-link", audit)!.getAttribute("href")).toBe("#entry-lib_audit")
+  expect(testId("hub-library-holder", audit)!.textContent).toBe(`nas: ${HOLDER_LABELS.withheld}`)
+  expect((testId("hub-library-all-nodes", audit) as HTMLButtonElement).disabled).toBe(true)
+  const review = entryRow("lib_review")
+  expect([...review.querySelectorAll<HTMLElement>('[data-testid="hub-library-holder"]')].map((holder) => holder.dataset.via)).toEqual(["assigned", "all_nodes"])
+})
+
+test("the All managed nodes switch sends the library revision read, warns of nodes with their own of the name, and a stale one says so", async () => {
+  const answers = [
+    Response.json({ ...HUB.entries[0], all_nodes: true, library_revision: "4", same_name_on_node: [{ id: "lib_terse", kind: "profile", name: "terse", nodes: [GPU] }] }),
+    Response.json({ error: "changed", kind: "stale_revision" }, { status: STALE_STATUS }),
+  ]
+  const sent = await mountHub({ listNodes: true, write: (request) => (request.path === hubAllNodesPath("lib_terse") ? answers.shift()! : null) })
+  await click(testId("hub-library-all-nodes", entryRow("lib_terse")))
+  expect(sent).toEqual([{ path: hubAllNodesPath("lib_terse"), method: "PUT", ifMatch: `"${HUB.revision}"`, body: { on: true } }])
+  expect(testId("hub-library-same-name")!.textContent).toBe(sameNameWarning("gpu", "terse"))
+
+  await click(testId("hub-library-all-nodes", entryRow("lib_terse")))
+  expect(sent[1]).toEqual({ path: hubAllNodesPath("lib_terse"), method: "PUT", ifMatch: '"4"', body: { on: false } })
+  expect(testId("hub-library-failed")!.textContent).toBe(STALE_SWITCH)
+})
+
+test("sharing the hub's own entry waits for confirmation and locks other switches until the reply", async () => {
+  const entry = { ...HUB.entries[0]!, id: "own:profile:terse", source: "own" }
+  let answer!: (reply: Response) => void
+  const sent = await mountHub({
+    read: (path) => path === HUB_LIBRARY_PATH ? Response.json({ ...HUB, entries: [entry, ...HUB.entries.slice(1)] }) : null,
+    write: () => new Promise((resolve) => { answer = resolve }),
+  })
+  const toggle = testId("hub-library-all-nodes", entryRow(entry.id))!
+  const next = testId("hub-library-all-nodes", entryRow("lib_review")) as HTMLButtonElement
+  await click(toggle)
+  expect(sent).toEqual([])
+  await click(testId("hub-library-share-confirm"))
+  expect(next.disabled).toBe(true)
+  await act(async () => answer(Response.json({ ...entry, all_nodes: true, library_revision: "4" })))
+  expect(next.disabled).toBe(false)
+  await click(next)
+  expect(sent.map(({ ifMatch, body }) => [ifMatch, body])).toEqual([['"3"', { on: true }], ['"4"', { on: false }]])
+})
+
+test("All nodes on counts own entries in a mixed selection and waits before sending the bulk request", async () => {
+  const sent = await mountHub({ write: () => Response.json({ library_revision: "4", results: [] }) })
+  for (const id of ["lib_review", "own:command:audit"]) await click(testId("hub-library-select", entryRow(id)))
+  await click(testId("hub-library-bulk-all_nodes_on"))
+  expect(testId("hub-library-bulk")!.textContent).toContain(shareOwnCount(1))
+  expect(sent).toEqual([])
+  await click(testId("hub-library-bulk-run"))
+  expect(sent.map(({ body }) => body)).toEqual([{ action: "all_nodes_on", ids: ["lib_review", "own:command:audit"] }])
+})
+
+test("Manage nodes keeps every managed node of an All nodes entry checked, and offers no This hub row for the hub's own", async () => {
+  await mountHub()
+  await click(testId("manage-nodes", entryRow("lib_review")))
+  await shown("manage-nodes-dialog")
+  const dialog = testId("manage-nodes-dialog")!
+  for (const node of [GPU, NAS]) {
+    const row = dialog.querySelector<HTMLElement>(`[data-testid="manage-nodes-row"][data-node="${node}"]`)!
+    const box = row.querySelector<HTMLButtonElement>('[role="checkbox"]')!
+    expect([box.getAttribute("aria-checked"), box.disabled, row.textContent?.includes(ALL_NODES_ON)]).toEqual(["true", true, true])
+  }
+  await act(async () => void dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
+  await settled()
+
+  await click(testId("manage-nodes", entryRow("own:command:audit")))
+  await shown("manage-nodes-dialog")
+  expect(document.querySelector('[data-testid="manage-nodes-hub"]')).toBeNull()
+})
+
+test("choosing entries shows the action bar; a kind's box chooses them all; Delete lists each and its holders, then reads each result", async () => {
+  const sent = await mountHub({
+    write: (request) => request.path === HUB_LIBRARY_BULK_PATH
+      ? Response.json({ library_revision: "4", results: [{ id: "lib_audit", ok: true, withdrawn: [] }, { id: "lib_review", ok: false, kind: "stale_revision", error: "changed" }] })
+      : null,
+  })
+  expect(document.querySelector('[data-testid="hub-library-selection-bar"]')).toBeNull()
+  const skills = testId("hub-library-select-skills")!
+  await click(testId("hub-library-select", entryRow("lib_audit")))
+  expect(skills.getAttribute("aria-checked")).toBe("mixed")
+  await click(skills)
+  expect(skills.getAttribute("aria-checked")).toBe("true")
+  expect(testId("hub-library-selection-bar")!.textContent).toContain(selectedCount(2))
+
+  await click(testId("hub-library-bulk-delete"))
+  const dialog = testId("hub-library-bulk")!
+  expect(testId("hub-library-bulk-deleting", dialog)!.textContent).toContain(deleteHubDetail([THIS_HUB, "gpu"]))
+  expect(sent).toEqual([])
+  await click(testId("hub-library-bulk-run", dialog))
+  expect(sent).toEqual([{ path: HUB_LIBRARY_BULK_PATH, method: "POST", ifMatch: `"${HUB.revision}"`, body: { action: "delete", ids: ["lib_review", "lib_audit"], revisions: { lib_review: "5", lib_audit: "1" } } }])
+  const rows = [...dialog.querySelectorAll<HTMLElement>('[data-testid="hub-library-bulk-results-row"]')]
+  expect(rows.map((row) => [row.dataset.entry, row.dataset.ok])).toEqual([["lib_audit", "true"], ["lib_review", "false"]])
+  expect(rows[1]!.textContent).toContain(refusalWords("stale_revision")!)
+  expect(testId("hub-library-selection-bar")!.textContent).toContain(selectedCount(1))
+})
+
+test("a bulk delete of the hub's own entry says its file goes", async () => {
+  await mountHub()
+  await click(testId("hub-library-select", entryRow("own:command:audit")))
+  await click(testId("hub-library-bulk-delete"))
+  expect(testId("hub-library-bulk-own")!.textContent).toBe(DELETES_OWN_FILE)
+})
+
+const nodeLibrary = (skills: string[]): LibraryReply => ({ ...LIBRARY, skills: { ...LIBRARY.skills, own: skills.map((name) => own(name, `${name} here`)) }, commands: { ...LIBRARY.commands, own: [] } })
+const ALL_OPERATIONS = { version: 1, operations: [LIBRARY_READ_OPERATION, LIBRARY_WRITE_OPERATION] }
+
+test("Add all to hub library explicitly enables all nodes for each new entry", async () => {
+  const sent = await mount(<NodeLibraryPage node={GPU} />, {
+    listNodes: true,
+    read: (path) => {
+      if (path === capabilitiesPath(GPU)) return Response.json(ALL_OPERATIONS)
+      if (path === libraryPath(GPU)) return Response.json(nodeLibrary(["lint", "ship"]))
+      return null
+    },
+    write: () => Response.json(HUB.entries[0]),
+  })
+  await click(testId("library-add-all-to-hub"))
+  for (const step of ["nodes", "entries", "clashes"]) {
+    expect(testId("library-import")!.dataset.step).toBe(step)
+    await click(testId("library-import-next"))
+  }
+  await click(testId("library-import-run"))
+  expect(sent.filter(({ path }) => path === HUB_LIBRARY_IMPORT_PATH).map(({ body }) => body)).toEqual([
+    { node: GPU, kind: "skill", name: "lint", all_nodes: true },
+    { node: GPU, kind: "skill", name: "ship", all_nodes: true },
+  ])
+})
+
+test("the import wizard reads the chosen nodes, settles a clash by rename, imports each entry as it lands, and stays open until done", async () => {
+  const held = new Map<string, (entry: unknown) => void>()
+  const sent = await mountHub({
+    listNodes: true,
+    read: (path) => {
+      if (path === capabilitiesPath(GPU) || path === capabilitiesPath(NAS)) return Response.json(ALL_OPERATIONS)
+      if (path === libraryPath(GPU)) return Response.json(nodeLibrary(["lint", "review"]))
+      if (path === libraryPath(NAS)) return Response.json(nodeLibrary(["lint"]))
+      return null
+    },
+    write: (request) => (request.path === HUB_LIBRARY_IMPORT_PATH
+      ? new Promise((resolve) => {
+          const body = request.body as { node: string; name: string; rename?: string }
+          held.set(`${body.node}:${body.rename ?? body.name}`, (entry) => resolve(Response.json(entry, { status: 201 })))
+        })
+      : null),
+  })
+  await click(testId("hub-library-import-open"))
+  await shown("library-import")
+  const dialog = testId("library-import")!
+  for (const node of [GPU, NAS]) await click(dialog.querySelector(`[data-testid="library-import-node"][data-node="${node}"] [role="checkbox"]`))
+  await click(testId("library-import-next", dialog))
+  await shown("library-import-entry")
+  const review = dialog.querySelector<HTMLElement>(`[data-testid="library-import-entry"][data-key="${GPU}:skills:review"]`)!
+  expect(testId("library-import-in-library", review)!.textContent).toBe(IN_LIBRARY)
+  for (const group of dialog.querySelectorAll<HTMLElement>('[data-testid="library-import-all-node"]')) await click(group)
+  await click(testId("library-import-next", dialog))
+
+  const clashes = () => [...dialog.querySelectorAll<HTMLElement>('[data-testid="library-import-clash"]')].map((row) => row.dataset.key)
+  expect(clashes()).toEqual([`${GPU}:skills:review`, `${NAS}:skills:lint`])
+  await click(testId("library-import-for-all-rename", dialog))
+  const renames = [...dialog.querySelectorAll<HTMLInputElement>('[data-testid="library-import-rename"]')]
+  expect(renames.map((input) => input.value)).toEqual(["review-gpu", "lint-nas"])
+  await type(renames[1]!, "lint")
+  expect(testId("library-import-problem", dialog)!.textContent).toBe(NAME_IN_BATCH)
+  expect((testId("library-import-next", dialog) as HTMLButtonElement).disabled).toBe(true)
+  await type(renames[1]!, "lint-2")
+  await click(testId("library-import-next", dialog))
+  await click(testId("library-import-all-nodes", dialog))
+  await click(testId("library-import-run", dialog))
+
+  const imports = sent.filter((request) => request.path === HUB_LIBRARY_IMPORT_PATH).map((request) => request.body)
+  expect(imports).toEqual([
+    { node: GPU, kind: "skill", name: "lint", all_nodes: false },
+    { node: GPU, kind: "skill", name: "review", rename: "review-gpu", all_nodes: false },
+    { node: NAS, kind: "skill", name: "lint", rename: "lint-2", all_nodes: false },
+  ])
+  const outcomes = () => [...dialog.querySelectorAll<HTMLElement>('[data-testid="library-import-result"]')].map((row) => row.dataset.outcome)
+  expect(outcomes()).toEqual(["running", "running", "running"])
+  expect(testId("library-import-wait", dialog)!.textContent).toBe(RUN_WAIT)
+  await act(async () => void dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
+  expect(testId("library-import")).toBe(dialog)
+
+  for (const key of [`${NAS}:lint-2`, `${GPU}:lint`, `${GPU}:review-gpu`]) {
+    await act(async () => held.get(key)!({ ...HUB.entries[2], id: `lib_${key}` }))
+    await settled()
+  }
+  expect(outcomes()).toEqual(["created", "created", "created"])
+  expect((testId("library-import-done", dialog) as HTMLButtonElement).disabled).toBe(false)
+})
+
+test("the upload wizard sends a folder's files by path, reviews the entries found, and creates each in the hub library", async () => {
+  const sent = await mountHub({
+    write: (request) => {
+      if (request.path === LIBRARY_UNPACK_PATH) {
+        return Response.json({
+          entries: [
+            { kind: "skill", name: "review", source: "picked/review", files: [{ path: "SKILL.md", size: 1, executable: false, binary: false, content: "---\nname: review\ndescription: d\n---\nx\n" }], guess: "certain", reason: "Its folder holds a SKILL.md", problems: [] },
+            { kind: "command", name: "notes", source: "picked/notes.md", files: [{ path: "notes.md", size: 1, executable: false, binary: false, content: "Check.\n" }], guess: "guessed", reason: "Nothing says", problems: [] },
+          ],
+          skipped: [{ path: "picked/logo.png", reason: "It is not a Markdown file" }],
+        })
+      }
+      if (request.path === HUB_LIBRARY_ENTRIES_PATH) return Response.json({ ...HUB.entries[2], id: "lib_new" }, { status: 201 })
+      return null
+    },
+  })
+  await click(testId("hub-library-upload-open"))
+  await shown("library-upload")
+  const dialog = testId("library-upload")!
+  const input = testId("library-upload-folder-input", dialog) as HTMLInputElement
+  const picked = new File(["x"], "SKILL.md")
+  Object.defineProperty(picked, "webkitRelativePath", { value: "picked/review/SKILL.md" })
+  Object.defineProperty(input, "files", { value: [picked], configurable: true })
+  await act(async () => void input.dispatchEvent(new Event("change", { bubbles: true })))
+  await shown("library-upload-entry")
+  await settled()
+
+  expect(sent[0]).toEqual({ path: LIBRARY_UNPACK_PATH, method: "POST", ifMatch: null, body: { files: [{ path: "picked/review/SKILL.md", content: btoa("x") }] } })
+  const rows = () => [...dialog.querySelectorAll<HTMLElement>('[data-testid="library-upload-entry"]')]
+  expect(rows().map((row) => row.dataset.name)).toEqual(["review", "notes"])
+  expect(testId("library-upload-guess", rows()[1])).not.toBeNull()
+  expect(testId("library-upload-skipped", dialog)!.textContent).toContain("picked/logo.png")
+  expect(testId("library-upload-problem", rows()[0])!.textContent).toBe(NAME_IN_TARGET)
+  await click(testId("library-upload-include", rows()[1]))
+  await type(testId("library-upload-name", rows()[0]) as HTMLInputElement, "review-2")
+  await click(testId("library-upload-run", dialog))
+  await settled()
+
+  const created = sent.filter((request) => request.path === HUB_LIBRARY_ENTRIES_PATH).map((request) => request.body)
+  expect(created).toEqual([{ kind: "skill", name: "review-2", files: [{ path: "SKILL.md", content: "---\nname: review-2\ndescription: d\n---\nx\n" }], all_nodes: true }])
+  expect([...dialog.querySelectorAll<HTMLElement>('[data-testid="library-upload-result"]')].map((row) => row.dataset.outcome)).toEqual(["skipped", "created"])
 })

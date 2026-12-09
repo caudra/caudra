@@ -113,7 +113,7 @@ export function useNodeLibrary(node: NodeId) {
     /** Copies the node's own `name` into the hub library, as `rename` when given. */
     addToHub: async (kind: LibraryKind, name: string, rename?: string): Promise<LibraryOutcome> => {
       try {
-        const entry = await client.importEntry(node, HUB_KIND[kind], name, rename)
+        const entry = await client.importEntry(node, HUB_KIND[kind], name, { rename, allNodes: true })
         setFailure(null)
         setNotice(imported(entry.name))
         return { done: true }
