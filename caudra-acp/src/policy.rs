@@ -177,6 +177,7 @@ mod tests {
     const ROOT: &str = "root";
     const ELSEWHERE: &str = "elsewhere";
     const INSIDE: &str = "root/project";
+    #[cfg(unix)]
     const LINK: &str = "root/escape";
     const TRAVERSAL: &str = "root/project/../../elsewhere";
     const RUNS_A_HOOK: &str = "Trusting hook review";

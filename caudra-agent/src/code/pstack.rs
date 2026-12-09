@@ -458,13 +458,16 @@ mod tests {
     use crate::AgentMode;
     use crate::agent::budget::CallAllowance;
     use crate::permissions::{PermissionManager, PermissionMode};
+    #[cfg(unix)]
     use crate::secrets::redact::shown_variable;
     use crate::shell_environment::local_command_environment;
     use crate::tools::native::tests::tempdir;
     use crate::tools::test_support::stub_ctx_with_permissions;
 
     const PLAN: &str = "plan.md";
+    #[cfg(unix)]
     const SECRET_NAME: &str = "DEPLOY_TOKEN";
+    #[cfg(unix)]
     const SECRET_VALUE: &str = "pstack-secret-canary";
     const WORK: &str = "/work";
     const STORE: &str = "store";

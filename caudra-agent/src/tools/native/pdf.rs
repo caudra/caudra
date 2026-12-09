@@ -883,8 +883,10 @@ mod tests {
 
     use super::*;
     use crate::agent::tool_dispatch::{self, Emit};
+    #[cfg(unix)]
     use crate::cancel::CancelToken;
     use crate::code::hosted::HostedCall;
+    #[cfg(unix)]
     use crate::code::pdf::engine::take_every_place;
     use crate::tools::test_support::stub_ctx_in;
     use crate::types::ToolDoneEvent;
@@ -892,15 +894,20 @@ mod tests {
     const PDF: &str = "report.pdf";
     const REVISED: &str = "revised.pdf";
     const OUTSIDE: &str = "outside.pdf";
+    #[cfg(unix)]
     const LINKED: &str = "linked.pdf";
     const MAIN: &str = "main.typ";
     const CHART: &str = "chart.png";
     const FIGURES: &str = "figures";
     const FIRST_IMAGE: &str = "figures/report-p1-1.png";
     const IMAGE_NAME: &str = "report-p1-1.png";
+    #[cfg(unix)]
     const CHARTS: &str = "charts";
+    #[cfg(unix)]
     const NESTED_FIGURES: &str = "charts/figures";
+    #[cfg(unix)]
     const SOURCES: &str = "src";
+    #[cfg(unix)]
     const ELSEWHERE: &str = "elsewhere";
     const STATE: &str = "state";
     const PROJECT: &str = "project";

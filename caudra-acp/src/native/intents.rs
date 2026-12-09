@@ -459,39 +459,55 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    #[cfg(unix)]
     use caudra_agent::tools::native::plan::PlanTarget;
+    #[cfg(unix)]
     use caudra_storage::StateDir;
+    #[cfg(unix)]
     use caudra_storage::plans::new_plan_path;
 
+    #[cfg(unix)]
     use caudra_agent::{ImageSource, Message, StoredSession};
+    #[cfg(unix)]
     use caudra_providers::{ContentBlock, ImageMediaType, Role};
+    #[cfg(unix)]
     use caudra_storage::id::SessionId;
+    #[cfg(unix)]
     use caudra_storage::media::{MediaStore, StoredImage, StoredMedia};
+    #[cfg(unix)]
     use caudra_storage::sessions::SessionDatabase;
 
-    use super::{
-        DOCUMENT_NOT_HELD, IMAGE_NOT_HELD, NOT_ON_HOST, PLAN_NOT_ON_HOST, document, hold_all,
-        hosted_plan, reached,
-    };
+    use super::{DOCUMENT_NOT_HELD, NOT_ON_HOST, document, reached};
+    #[cfg(unix)]
+    use super::{IMAGE_NOT_HELD, PLAN_NOT_ON_HOST, hold_all, hosted_plan};
     use crate::native::rpc::WireDocument;
 
     const HELD: &str = "held.rs";
     const MISSING: &str = "missing.rs";
     const DOCUMENT_URL: &str = "media://brief.pdf";
     const DOCUMENT_BYTES: &str = "JVBERi0xLjQ=";
+    #[cfg(unix)]
     const PLAN_FILE: &str = "plan.md";
+    #[cfg(unix)]
     const ELSEWHERE: &str = "/elsewhere/plan.md";
+    #[cfg(unix)]
     const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+    #[cfg(unix)]
     const MODEL: &str = "test/model";
+    #[cfg(unix)]
     const PNG: &str = "image/png";
+    #[cfg(unix)]
     const IMAGE_BYTES: &[u8] = b"held image";
+    #[cfg(unix)]
     const IMAGE_BASE64: &str = "aGVsZCBpbWFnZQ==";
 
+    #[cfg(unix)]
     enum Attached {
         Inline,
         ByReference,
     }
 
+    #[cfg(unix)]
     enum Within {
         Prompt,
         Preamble,
@@ -569,6 +585,7 @@ mod tests {
     }
 
     /// Saves a session that shows `shown` as an image of its unsent draft, when it names one.
+    #[cfg(unix)]
     fn saved(database: &mut SessionDatabase, cwd: &str, shown: Option<&StoredMedia>) -> SessionId {
         let mut session = StoredSession::new(MODEL, cwd);
         session

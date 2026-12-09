@@ -51,7 +51,7 @@ impl HubHistory {
     }
 
     /// A history whose writer is gone, so it records nothing.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn stopped() -> Self {
         let (history, writer) = MessageHistory::stopped();
         Self {

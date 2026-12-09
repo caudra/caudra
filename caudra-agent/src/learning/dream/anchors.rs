@@ -539,6 +539,7 @@ mod tests {
     const CHAPTERS: &str = "chapters";
     const CHAPTER: &str = "chapters/one.md";
     const PROTECTED: &str = ".env";
+    #[cfg(unix)]
     const ESCAPE: &str = "escape.md";
     const MISSING: &str = "missing.md";
     const FOLDER_BODY: &str = "Commit 1a2b3c4 is unpushed on branch `draft-chapter`.\n`report_growth` is in `chapters/one.md`.";

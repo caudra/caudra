@@ -2432,19 +2432,21 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_config::{
-        CODE_TOOL_NAME, CacheWarmingMode, Effect, FeatureFlags, HooksConfig, MessagingConfig,
-        PermissionRule, ToolKey,
+        CODE_TOOL_NAME, CacheWarmingMode, Effect, HooksConfig, PermissionRule, ToolKey,
     };
+    #[cfg(unix)]
+    use caudra_config::{FeatureFlags, MessagingConfig};
     use caudra_hooks::event::{ArmedReason, EventDetail, StartedBy};
     use caudra_hooks::request::{HookRequest, HookResponse};
     use caudra_hooks::snapshot::{ArmOrigin, FiringStatus};
     use caudra_hooks::spec::ARM_SCOPE_PREFIX;
     use caudra_providers::model::ThinkingSupport;
     use caudra_providers::{
-        AgentError, AutopilotMessageKind, AutopilotOrigin, HistoryItemKind, ImageMediaType,
-        Message, StopReason, StreamResponse, active_history_items, resolve_history_head,
-        transcript_history_items,
+        AgentError, HistoryItemKind, ImageMediaType, Message, StopReason, StreamResponse,
+        active_history_items, resolve_history_head, transcript_history_items,
     };
+    #[cfg(unix)]
+    use caudra_providers::{AutopilotMessageKind, AutopilotOrigin};
     use caudra_providers::{ContentBlock, Role};
     use caudra_storage::goal_log::{GoalEnd, GoalEvaluationOutcome};
     use caudra_storage::sessions::{
@@ -2462,40 +2464,46 @@ mod tests {
     use crate::headless::AdoptionPolicy;
     use crate::headless::params::TabRuntime;
     use crate::headless::test_support::{
-        ANSWER, ARM_AT_SPAWN, ARMED_TRIGGER, ASIDE_QUESTION, AutomatedSession, CANCEL_PAUSES,
-        CHANGE_PROMPT, CHILD_TASK, COMPACTION_SUMMARY, CONTROL_ANSWER, CONTROL_DEADLINE,
-        CONTROL_LABEL, CONTROL_RUN_ID, CONTROL_TASK_ID, CONTROLLER_LABEL, COURIER, ControllerPick,
+        ANSWER, ARM_AT_SPAWN, ARMED_TRIGGER, ASIDE_QUESTION, AutomatedSession, CHANGE_PROMPT,
+        CHILD_TASK, COMPACTION_SUMMARY, CONTROL_ANSWER, CONTROL_DEADLINE, CONTROL_LABEL,
+        CONTROL_RUN_ID, CONTROL_TASK_ID, CONTROLLER_LABEL, COURIER, ControllerPick,
         ENGAGEMENT_LOGGED, EVENTS_CLOSED, FIRST_ENGAGEMENT, FIRST_GOAL, FIRST_RUN, GOAL,
-        GOAL_LIMIT, GOAL_REASON, GOAL_SET_LOGGED, GREETER, GROUP_WORK_TAKEN,
-        LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED, MODE_MODEL_NOT_TAKEN, MODEL_SPEC, NO_AUTOPILOT,
-        NO_CONTROL_REPLY, NO_CONTROLS, NO_HOOKS, NO_MCP, NO_RUNTIME, OTHER_CONTROL_TASK_ID,
-        OTHER_GOAL, PAUSING, PEER_DIRECTORY_MODE, PICK_NOT_STORED, PICKED_MODEL_SPEC, PICKED_SPEC,
-        PLAN_ANNOUNCED, PLAN_FILE, PLAN_FILE_NAME, PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT,
-        PRIVATE_DIRECTORY_MODE, PROMPT, RETRIED_PROMPT, SECOND_PROMPT, SESSION_NEVER_STOPPED,
+        GOAL_LIMIT, GOAL_REASON, GOAL_SET_LOGGED, GREETER, LOG_BODY, MAILED, MODEL_SPEC,
+        NO_AUTOPILOT, NO_CONTROL_REPLY, NO_CONTROLS, NO_HOOKS, NO_MCP, NO_RUNTIME,
+        OTHER_CONTROL_TASK_ID, OTHER_GOAL, PICK_NOT_STORED, PICKED_MODEL_SPEC, PICKED_SPEC,
+        PLAN_FILE_NAME, PROMPT, RETRIED_PROMPT, SECOND_PROMPT, SESSION_NEVER_STOPPED,
         STARTED_NAMES_ITS_RUN, STOP_LATCH_IGNORED, SWAPPED_ROOT, SettingsPath, TITLE_NEVER_ARRIVED,
         TURN_NEVER_ENDED, TestSession, VACATED_ROOT, admitted, assistant, autopilot_params,
         await_control, background_child, background_child_in, barrier, child, claimed_texts,
         command, commit_pick, control_handle, controller_pick, defer_goal_check_past_an_empty_pick,
-        enable, ended_events, eof, fired_on, firing, fork_now, goal_met, group_member,
-        hand_settings, hold_requests, kicks_off, last_request_texts, logged_goals, loop_rested,
-        mentions, message_body, next_selection, permission_manager, picked_selection, plan_ready,
-        prompt, queue_request, run_ended, run_turn, select_plan, server_config, server_name,
-        session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown,
-        stored_as, stored_selection, submit_interrupt, submit_plan_choice, submit_plan_stop,
-        tab_session, text_answer, told, transition, turn_events, turn_run_id, unoffered_call,
-        vacate_async, wait_for_turn, within,
+        enable, ended_events, eof, fired_on, firing, fork_now, goal_met, hand_settings,
+        hold_requests, kicks_off, last_request_texts, logged_goals, loop_rested, mentions,
+        message_body, next_selection, permission_manager, picked_selection, prompt, queue_request,
+        run_ended, run_turn, server_config, server_name, session_id, set_goal,
+        shutdown_interactive, state_changes, status_after_shutdown, stored_as, stored_selection,
+        submit_interrupt, submit_plan_choice, submit_plan_stop, tab_session, text_answer,
+        transition, turn_events, turn_run_id, unoffered_call, vacate_async, wait_for_turn, within,
+    };
+    #[cfg(unix)]
+    use crate::headless::test_support::{
+        CANCEL_PAUSES, GROUP_WORK_TAKEN, LATER_PICKED_MODEL_SPEC, MODE_MODEL_NOT_TAKEN, PAUSING,
+        PEER_DIRECTORY_MODE, PLAN_ANNOUNCED, PLAN_FILE, PLAN_TEXT, PLAN_WRITE_CALL,
+        PLANNING_PROMPT, PRIVATE_DIRECTORY_MODE, group_member, plan_ready, select_plan, told,
     };
     use crate::hooks::frontend::saved_controls;
     use crate::hooks::manager::{MODE_REFUSES, PAUSED_BY_SDK, RULE_REFUSES};
     use crate::learning::LearnerStep;
     use crate::mcp::start_with_config;
+    #[cfg(unix)]
     use crate::peers::PeerHost;
     use crate::permissions::PermissionRequest;
     use crate::session::control::{
-        AsidePrompt, AsideRequest, CancelTarget, ClientImplement, ControlReply, Controller,
-        ControllerHold, HoldChange, LiveCommand, QueueRequest, QueuedMessage, RestoreMode,
-        SessionSettings, TaskGuideState, WorkspaceRebindTarget,
+        AsidePrompt, AsideRequest, CancelTarget, ControlReply, Controller, LiveCommand,
+        QueueRequest, QueuedMessage, RestoreMode, SessionSettings, TaskGuideState,
+        WorkspaceRebindTarget,
     };
+    #[cfg(unix)]
+    use crate::session::control::{ClientImplement, ControllerHold, HoldChange};
     use crate::session::scheduler::{
         SESSION_STOP, STOP_FAILED_REFUSAL, WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression,
     };
@@ -2503,8 +2511,8 @@ mod tests {
     use crate::session::{ClientHooks, SelectedMode};
     use crate::session_fork::last_prompt;
     use crate::tools::ToolAudience;
-    use crate::tools::native::plan::{self, PlanTarget};
     #[cfg(unix)]
+    use crate::tools::native::plan::{self, PlanTarget};
     use crate::tools::test_support::NamedMock;
     use crate::types::{Answerer, AutopilotEvent, HOST_EVENT_RUN_ID, QuestionEvent, SubagentInfo};
     use crate::worktree::CLOSING_WITHIN;
@@ -5435,6 +5443,7 @@ mod tests {
 
     const PICK_DEADLINE: Duration = Duration::from_secs(5);
 
+    #[cfg(unix)]
     const RUN_SWITCHED: &str =
         "a run under way must finish on its model when the mode waits for it";
 
@@ -7530,6 +7539,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     const BUSY_TOLD: &str = "a session must tell its peers it is busy only while it runs";
 
     #[cfg(unix)]

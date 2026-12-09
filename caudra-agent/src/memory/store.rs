@@ -1342,6 +1342,7 @@ mod tests {
     const READ_ONCE: &str = "a session's rereads must count once";
     const SAME_SIZE_EDIT: &str = "# Alpha\nfirst BODY\n";
     const GROUP_BODY: &str = "# Alpha\nrevised\n";
+    #[cfg(unix)]
     const TARGET: &str = "target.md";
     /// Too few bytes for eight short notes a line each.
     const FOLDING_BUDGET: usize = 250;

@@ -5,14 +5,14 @@
 use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
 use caudra_config::MessagingConfig;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use caudra_config::PermissionsConfig;
 use caudra_storage::id::ControllerId;
 use caudra_storage::sessions::StoredPeerControls;
@@ -505,7 +505,7 @@ impl PeerSlot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl PeerSlot {
     /// A slot whose registration is `peer`, as a session that registered it holds it.
     pub(crate) fn holding(peer: PeerSession) -> Self {

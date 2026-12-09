@@ -445,6 +445,7 @@ mod tests {
     use crate::tools::registry::Tool;
     use crate::tools::test_support::stub_ctx_in;
     use crate::types::{AgentEvent, Envelope, ToolDoneEvent};
+    #[cfg(unix)]
     use caudra_files::scm::repo::NOT_UTF8_SOURCE;
 
     const FLOW: &str = "flow.excalidraw";

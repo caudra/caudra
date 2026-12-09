@@ -699,6 +699,7 @@ mod tests {
     const TEXT: &str = "one\ntwo\nthree\nfour\nfive\nsix\n";
     const OTHER_TEXT: &str = "unrelated\n";
     const EDITED: &str = "one\ntwo\nthree\nfour\nfive\nSIX\n";
+    #[cfg(unix)]
     const EXECUTABLE: u32 = 0o755;
     const ID_PREFIX: usize = 7;
     const WRONG_COMMIT: &str = "the spec resolved to another commit";
@@ -710,7 +711,9 @@ mod tests {
     const SWAP_INNER: &str = "swap/inner.txt";
     const VENDORED: &str = "vendored";
     const VENDORED_FILE: &str = "vendored/file.txt";
+    #[cfg(unix)]
     const ALIAS: &str = "alias";
+    #[cfg(unix)]
     const ALIAS_FILE: &str = "alias/inside.txt";
     const ATTRIBUTES: &str = ".gitattributes";
     const CRLF_FILTERED: &str = "*.txt text eol=crlf filter=marker\n";
@@ -718,9 +721,12 @@ mod tests {
     const FILTER_RAN: &str = "filter-ran";
     const FILTER_PROGRAM: &str = "touch filter-ran";
     const SHOW_UNTRACKED: &str = "status.showUntrackedFiles";
+    #[cfg(unix)]
     const FILE_MODE: &str = "core.fileMode";
+    #[cfg(unix)]
     const SYMLINKS: &str = "core.symlinks";
     const NO: &str = "no";
+    #[cfg(unix)]
     const FALSE: &str = "false";
     const LF: &str = "\n";
     const CRLF: &str = "\r\n";

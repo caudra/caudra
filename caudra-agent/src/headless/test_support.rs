@@ -32,9 +32,9 @@ use caudra_providers::{ContentBlock, Role};
 use caudra_storage::StateDir;
 use caudra_storage::goal_log::GoalEnd;
 use caudra_storage::id::{ControllerId, SessionId, SessionRef};
-use caudra_storage::sessions::{
-    PermissionMode, SessionDatabase, SessionLease, StoredMode, StoredPeerControls,
-};
+#[cfg(unix)]
+use caudra_storage::sessions::StoredPeerControls;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionLease, StoredMode};
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::Receiver;
@@ -62,16 +62,20 @@ use crate::hooks::handle::HookHandle;
 use crate::hooks::manager::RuntimeDeps as HookDeps;
 use crate::hooks::testing::HookFixture;
 use crate::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
-use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
+use crate::peers::PeerHost;
+#[cfg(unix)]
+use crate::peers::{PeerDescriptor, PeerSession};
 use crate::permissions::{PermissionError, PermissionManager};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use crate::session::anchor::HistoryAnchor;
 use crate::session::changes::{ChangeStores, SessionChanges};
+#[cfg(unix)]
+use crate::session::control::ModeModel;
 use crate::session::control::{
     ControlError, ControlReply, Controller, ForkedSession, GoalAdmission, GoalRequest, Leave,
-    LeaveOrder, ModeModel, PlanChoice, QueueItem, QueueOutcome, QueuePrompt, QueueRequest,
-    SessionCommand, SessionControl, SessionModel, SessionSettings, Transition, TransitionReceipt,
+    LeaveOrder, PlanChoice, QueueItem, QueueOutcome, QueuePrompt, QueueRequest, SessionCommand,
+    SessionControl, SessionModel, SessionSettings, Transition, TransitionReceipt,
 };
 use crate::session::hooks::SessionHooks;
 use crate::session::queue::QueueReceiver;
@@ -1088,6 +1092,7 @@ pub(super) async fn command<T: Send + 'static>(
 
 pub(super) const PICKED_SPEC: &str = "anthropic/claude-picked";
 
+#[cfg(unix)]
 pub(super) const MODE_MODEL_NOT_TAKEN: &str =
     "a mode switch must move to the model that mode was left on";
 
@@ -1841,11 +1846,14 @@ pub(super) async fn hand_over(handle: &InteractiveHandle, swap: Swap) {
     .await;
 }
 
+#[cfg(unix)]
 pub(super) const GROUP_WORK_TAKEN: &str = "a session in a consumer group must take its work";
 
+#[cfg(unix)]
 pub(super) const CANCEL_PAUSES: &str =
     "cancelling the run working on an item must pause it at once";
 
+#[cfg(unix)]
 pub(super) const PAUSING: &str = "pausing";
 
 /// A session that registers its own peer with `source`'s host and joins its group.
@@ -1868,6 +1876,7 @@ pub(super) fn group_member(source: &crate::peers::WorkSource, hang: bool) -> Tes
 }
 
 /// Resolves once `peer`'s descriptor says what `told` asks.
+#[cfg(unix)]
 pub(super) async fn told(peer: &PeerSession, told: impl Fn(&PeerDescriptor) -> bool) {
     loop {
         let changed = peer.notified();

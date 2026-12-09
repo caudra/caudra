@@ -3801,10 +3801,10 @@ mod tests {
     use caudra_browser::agent::AgentReply;
     use caudra_browser::hold::{HandBack, HandBackState};
     #[cfg(unix)]
-    use caudra_config::CODE_TOOL_NAME;
-    use caudra_config::ToolKey;
+    use caudra_config::MessagingConfig;
     use caudra_config::{
-        Effect, FeatureFlags, HooksConfig, MessagingConfig, PermissionRule, ResumeInterrupted,
+        CODE_TOOL_NAME, Effect, FeatureFlags, HooksConfig, PermissionRule, ResumeInterrupted,
+        ToolKey,
     };
     use caudra_hooks::event::EventDetail;
     use caudra_hooks::limits::ROLLING_WINDOW_MS;
@@ -3814,24 +3814,29 @@ mod tests {
     #[cfg(unix)]
     use caudra_providers::PeerAudience;
     use caudra_providers::model::ThinkingSupport;
+    #[cfg(unix)]
     use caudra_providers::model_registry::Binding;
     use caudra_providers::{
-        AgentError, HistoryItem, HistoryItemKind, ImageMediaType, ModelPricing, ModelPurpose,
-        ProviderEvent, RequestOptions, StandingReminderKind, StopReason, StreamResponse,
-        TaskEventOrigin, active_history_items, expand_message, model_registry,
-        resolve_history_head,
+        AgentError, HistoryItem, HistoryItemKind, ImageMediaType, ModelPricing, ProviderEvent,
+        RequestOptions, StandingReminderKind, StopReason, StreamResponse, TaskEventOrigin,
+        active_history_items, expand_message, resolve_history_head,
     };
     use caudra_providers::{ContentBlock, Role};
+    #[cfg(unix)]
+    use caudra_providers::{ModelPurpose, model_registry};
     use caudra_storage::autopilot::StoredAutopilot;
     use caudra_storage::background::{StoredTranscript, TaskRecord, TranscriptWrite};
     use caudra_storage::goal_log::GoalEnd;
     use caudra_storage::hub_managed::{
         HUB_MANAGED_DIR, SKILLS_DIR as HUB_SKILLS_DIR, SYSTEM_PROMPTS_DIR,
     };
-    use caudra_storage::id::{ControllerId, ItemId, MessageId, SessionId};
+    #[cfg(unix)]
+    use caudra_storage::id::SessionId;
+    use caudra_storage::id::{ControllerId, ItemId, MessageId};
     #[cfg(unix)]
     use caudra_storage::messages::{GroupPolicy, MessageLog};
     use caudra_storage::permission_state::PermissionRuleRecord;
+    #[cfg(unix)]
     use caudra_storage::plans::PlanFile;
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
@@ -3885,50 +3890,57 @@ mod tests {
         ANSWER, ARM_AT_SPAWN, ARMED_TRIGGER, ASIDE_QUESTION, AutomatedSession, CHANGE_PROMPT,
         CHILD_TASK, CONTROL_ANSWER, CONTROL_LABEL, CONTROL_RUN_ID, CONTROL_TASK_ID,
         CONTROLLER_LABEL, COURIER, CWD, ControllerPick, EVENT_WRITE_FAILED, EVENTS_CLOSED,
-        FIRST_GOAL, FIRST_RUN, GOAL, GOAL_LIMIT, GOAL_SET_LOGGED, GOALS, GREETER, GROUP_WORK_TAKEN,
-        HOOK_MESSAGE, IDLE_CARRIES_RUN, IDLE_TRIGGER, LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED,
-        MODE_MODEL_NOT_TAKEN, MODEL_SPEC, NO_AUTOPILOT, NO_CONTROL_REPLY, NO_CONTROLS, NO_HOOKS,
-        NO_MCP, NO_RUNTIME, OTHER_CONTROL_TASK_ID, OTHER_GOAL, PEER_DIRECTORY_MODE, PEER_REQUEST,
-        PERMISSION_COMMAND, PERMISSION_REQUEST_ID, PERMISSION_TOOL, PICK_NOT_STORED,
-        PICKED_MODEL_SPEC, PICKED_SPEC, PLAN_FILE_NAME, PLANNING_PROMPT, PRIVATE_DIRECTORY_MODE,
-        PROMPT, QUEUE_UNANSWERED, REFUSAL_NOTICED, RETRIED_PROMPT, RETRY_UNREPORTED, SECOND_PROMPT,
-        SELECTED_MODEL_ID, SESSION_NEVER_STOPPED, STARTED_NAMES_ITS_RUN, STOP_FAILURE_UNREPORTED,
-        SWAP_TAKEN, SWAPPED_ROOT, SettingsPath, TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, TestSession,
-        WATCHER, admit_background_child, assistant, autopilot_params, await_control,
-        background_child, barrier, child, claimed_texts, command, commit_pick, control_handle,
-        controller, controller_pick, defer_goal_check_past_an_empty_pick,
-        defer_goal_check_past_an_empty_pick_after, displayed, enable, ended_events,
-        enforce_test_permission, eof, finished, fired_on, firing, fork_now, goal_met, group_member,
-        hand_over, hand_settings, hold_requests, kicks_off, last_request_texts, logged_goals,
-        loop_rested, mentions, message_body, next_selection, notice, pending_permission,
-        permission_manager, picked, picked_selection, plan_ready, prompt, queue_request, run_ended,
-        run_turn, select_plan, sender, server_config, server_name, session_id, set_goal,
-        shutdown_interactive, state_changes, status_after_shutdown, store_in, stored_as,
-        stored_reopening, stored_selection, submit_interrupt, tab_session, text_answer, told,
-        tool_done, transition, turn_events, turn_run_id, unoffered_call, user_texts, vacate_async,
+        FIRST_GOAL, FIRST_RUN, GOAL, GOAL_LIMIT, GOAL_SET_LOGGED, GOALS, GREETER, HOOK_MESSAGE,
+        IDLE_CARRIES_RUN, IDLE_TRIGGER, LATER_PICKED_MODEL_SPEC, LOG_BODY, MAILED, MODEL_SPEC,
+        NO_AUTOPILOT, NO_CONTROL_REPLY, NO_CONTROLS, NO_HOOKS, NO_MCP, NO_RUNTIME,
+        OTHER_CONTROL_TASK_ID, OTHER_GOAL, PERMISSION_COMMAND, PERMISSION_REQUEST_ID,
+        PERMISSION_TOOL, PICK_NOT_STORED, PICKED_MODEL_SPEC, PICKED_SPEC, PLAN_FILE_NAME,
+        PLANNING_PROMPT, PROMPT, QUEUE_UNANSWERED, REFUSAL_NOTICED, RETRIED_PROMPT,
+        RETRY_UNREPORTED, SECOND_PROMPT, SELECTED_MODEL_ID, SESSION_NEVER_STOPPED,
+        STARTED_NAMES_ITS_RUN, STOP_FAILURE_UNREPORTED, SWAP_TAKEN, SWAPPED_ROOT, SettingsPath,
+        TITLE_NEVER_ARRIVED, TURN_NEVER_ENDED, TestSession, WATCHER, admit_background_child,
+        assistant, autopilot_params, await_control, background_child, barrier, child,
+        claimed_texts, command, commit_pick, control_handle, controller, controller_pick,
+        defer_goal_check_past_an_empty_pick, displayed, enable, ended_events,
+        enforce_test_permission, eof, finished, fired_on, firing, fork_now, goal_met, hand_over,
+        hand_settings, hold_requests, kicks_off, last_request_texts, logged_goals, loop_rested,
+        mentions, message_body, notice, pending_permission, permission_manager, picked,
+        picked_selection, prompt, queue_request, run_ended, run_turn, server_config, server_name,
+        session_id, set_goal, shutdown_interactive, state_changes, status_after_shutdown, store_in,
+        stored_as, stored_reopening, stored_selection, submit_interrupt, tab_session, text_answer,
+        transition, turn_events, turn_run_id, unoffered_call, user_texts, vacate_async,
         wait_for_turn, within,
+    };
+    #[cfg(unix)]
+    use crate::headless::test_support::{
+        GROUP_WORK_TAKEN, MODE_MODEL_NOT_TAKEN, PEER_DIRECTORY_MODE, PEER_REQUEST,
+        PRIVATE_DIRECTORY_MODE, defer_goal_check_past_an_empty_pick_after, group_member,
+        next_selection, plan_ready, select_plan, sender, told, tool_done,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
     use crate::hooks::handle::HookHandle;
     use crate::hooks::manager::GOAL_ACTIVE;
     use crate::library::{self, Library, LibraryRoots, LiveSession};
     use crate::mcp::start_with_config;
-    use crate::peers::PeerHost;
     #[cfg(unix)]
-    use crate::peers::{RequestIdentity, WorkAction, history_retention};
+    use crate::peers::{PeerHost, RequestIdentity, WorkAction, history_retention};
     use crate::permissions::{
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionRequest,
         RevokedRuleScope,
     };
     use crate::prompt::profile::{PROFILE_EXTENSION, PromptProfileCatalog, SystemPromptProfile};
     use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
-    use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL, ModelChoice};
+    #[cfg(unix)]
+    use crate::session::choice::ModelChoice;
+    use crate::session::choice::{FAST_UNSUPPORTED, INVALID_MODEL};
+    #[cfg(unix)]
+    use crate::session::control::ModeSelected;
     use crate::session::control::{
         AgentCommand, AsideAdmission, AsideAsk, AsidePrompt, AsideRefusal, AsideRequest,
         AutopilotRequest, CancelOutcome, CancelTarget, ClientState, ControlReply, Controller,
         EMPTY_PROMPT_ERR, FORK_WHILE_CANCELLING, GoalAdmission, GoalRequest, LeaveOrder,
-        LiveCommand, ModeModel, ModeSelected, PLAN_TARGET_ERR, PlanChoice, QUESTION_WAITING,
-        QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage,
+        LiveCommand, ModeModel, PLAN_TARGET_ERR, PlanChoice, QUESTION_WAITING, QueueItem,
+        QueueLane, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, QueuedMessage,
         RecoveredQueue, RestoreMode, RestoreOutcome, RestoreRefusal, RunControl, SessionCommand,
         SessionControl, SessionSettings, TaskGuideReceipt, TaskGuideState, TaskSwitched,
         UnsupportedControl,
@@ -3937,6 +3949,7 @@ mod tests {
     use crate::session::hooks::{
         RecordingHooks, SessionHooks, TOOL_DONE, TOOL_START, TURN_END, TURN_ERROR, TURN_START,
     };
+    #[cfg(unix)]
     use crate::session::peer_steward::PeerHold;
     use crate::session::persist::{SessionWriter, turn_usage};
     use crate::session::restore_guard::{RestoreGuard, SiblingHold};
@@ -8167,13 +8180,17 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     const MOVED_PEER: &str = "a local cd must register the session's peer again where it moved";
 
+    #[cfg(unix)]
     const SWAP_MESSAGE: &str =
         "a message sent across a move must be refused with its reason or reach the session";
 
+    #[cfg(unix)]
     const BEFORE_MOVE: &str = "before-move";
 
+    #[cfg(unix)]
     const AFTER_MOVE: &str = "after-move";
 
     /// A messaging host in a private directory, with the directory.
@@ -8338,6 +8355,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     const UNMESSAGED_PEER: &str = "a session that cannot message must register no peer";
 
     #[cfg(unix)]
@@ -11534,6 +11552,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     const FORK_PLAN: &str = "1. Rename foo to bar";
 
     const FORK_LIKE_THE_TUI: &str = "a runtime fork starts as a TUI fork does";
@@ -12180,12 +12199,14 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     async fn stop_tasks(handle: &InteractiveHandle) {
         let tasks = handle.background.as_ref().expect(NO_RUNTIME);
         tasks.stop().await.unwrap();
     }
 
     /// When a tab's selection reaches its session against the goal's runs.
+    #[cfg(unix)]
     #[derive(Clone, Copy, Debug)]
     enum GoalRunOwed {
         /// A check-in owed by a run that ended after the selection.
@@ -12420,9 +12441,11 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     const MODEL_NOT_REMEMBERED: &str =
         "a picked model must be remembered for the mode selected for the next run alone";
 
+    #[cfg(unix)]
     const MODE_MODEL_ASKED: &str =
         "a mode switch must leave the model alone when the plan job or the policy decides it";
 
@@ -15336,6 +15359,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     const HOLD_TOLD: &str = "a front end's hold must reach the session's peer";
 
     #[cfg(unix)]

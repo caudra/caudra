@@ -335,7 +335,7 @@ impl Assignments {
     }
 
     /// Whether claimed work waits for content screening.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn screening(&self) -> bool {
         self.owned
             .as_ref()
@@ -1048,7 +1048,7 @@ impl PeerSession {
 
     /// Asks the turn working on this session's commission to stop its step,
     /// as admitted guidance that interrupts it does.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn interrupt_turn(&self) {
         lock(&self.0.state)
             .work

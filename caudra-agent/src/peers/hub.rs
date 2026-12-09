@@ -2655,7 +2655,7 @@ pub fn attach_local<S: MailStore>(router: &MailRouter<S>, host: &PeerHost) -> Re
 
 /// Links `host` to `router` in this process as the machine `node` would
 /// over a link, telling the hub its roster itself.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn attach_remote<S: MailStore>(
     router: &MailRouter<S>,
     host: &PeerHost,
@@ -2789,6 +2789,7 @@ mod tests {
         AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
         RECIPIENT_RATE_LIMITED, Stage, WakeAdmission, usd_micros,
     };
+    #[cfg(unix)]
     use crate::peers::RequestIdentity;
     use crate::peers::commission::{CommissionTag, GuidanceFrom, GuidanceTag};
     use crate::peers::ledger::Publication;
