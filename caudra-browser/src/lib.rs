@@ -22,6 +22,7 @@ mod identity;
 mod launch;
 pub mod marks;
 pub mod names;
+pub mod network;
 pub mod observe;
 mod origin;
 pub mod perform;

@@ -20,6 +20,7 @@ use caudra_browser::agent::{
 use caudra_browser::capture::{CAPTURE_PREFIX, CapturedFile};
 use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::marks::JPEG;
+use caudra_browser::network::Filter;
 use caudra_browser::prerender::NetworkRules;
 use caudra_browser::upload::{MAX_UPLOAD_BYTES, NO_FILES};
 use caudra_browser::wire::UploadFile;
@@ -86,6 +87,9 @@ const PDF_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_ACTION: &str = "read";
 const RUN_ACTION: &str = "run";
 const STEP_ACTION: &str = "step";
+const NETWORK_ACTION: &str = "network";
+const HAR_ACTION: &str = "har";
+const BODIES_FIELD: &str = "bodies";
 const IMAGES_DIRECTORY: &str = "browser";
 const MARKS_FIELD: &str = "marks";
 const CROPS_FIELD: &str = "crops";
@@ -133,7 +137,9 @@ const ACTIONS: &[&str] = &[
     SAVE_ACTION,
     "evaluate",
     "console",
-    "network",
+    NETWORK_ACTION,
+    "request",
+    HAR_ACTION,
     "wait_for",
     "dialog",
     UPLOAD_ACTION,
@@ -166,7 +172,7 @@ static TAB_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static URL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "http, https, data: or about:blank URL, for open, navigate and the start of a run; part of the URL to wait for, for wait_for.",
+    description: "http, https, data: or about:blank URL, for open, navigate and the start of a run; part of the URL to wait for, for wait_for; part of the request URLs network and har take.",
 };
 static MARKS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -334,6 +340,49 @@ static REASON_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "What the user should do on the tab, for handoff, such as \"log in\".",
 };
+static TYPE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For network and har, the requests of one Chromium resource type, such as Fetch, XHR, Script or Document.",
+};
+static STATUS_PARAM: ParamSchema = ParamSchema::Any {
+    description: "For network and har, the requests with one status code, such as 404, or class: \"2xx\" to \"5xx\", or \"failed\".",
+};
+static METHOD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For network and har, the requests of one HTTP method, such as POST.",
+};
+static FAILED_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "For network and har, only the requests that failed, or only those that did not.",
+};
+static SINCE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For network and har, only the requests after this id, such as the next of an earlier network answer.",
+};
+static ALL_PAGES_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "For network and har, also the requests of the pages the tab showed before its current one.",
+};
+static LIMIT_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most requests network lists, 100 by default and 500 at most, or har writes.",
+};
+static REQUEST_ID_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "A request id from network, for request.",
+};
+static BODY_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether request adds the response body.",
+};
+static REVEAL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For request, why you need the request's secrets, which asks the user to approve showing them.",
+};
+static BODIES_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether har adds the response bodies the browser still holds.",
+};
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
     (TAB_FIELD, &TAB_PARAM, false, &[]),
@@ -371,6 +420,17 @@ static PROPERTIES: &[Property] = &[
     ("resume", &RESUME_PARAM, false, &[]),
     ("guidance", &GUIDANCE_PARAM, false, &[]),
     (REASON_FIELD, &REASON_PARAM, false, &[]),
+    ("type", &TYPE_PARAM, false, &[]),
+    (STATUS_FIELD, &STATUS_PARAM, false, &[]),
+    ("method", &METHOD_PARAM, false, &[]),
+    ("failed", &FAILED_PARAM, false, &[]),
+    ("since", &SINCE_PARAM, false, &[]),
+    ("all_pages", &ALL_PAGES_PARAM, false, &[]),
+    ("limit", &LIMIT_PARAM, false, &[]),
+    ("id", &REQUEST_ID_PARAM, false, &[]),
+    ("body", &BODY_PARAM, false, &[]),
+    ("reveal", &REVEAL_PARAM, false, &[]),
+    (BODIES_FIELD, &BODIES_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -470,6 +530,27 @@ impl Tool for BrowserTool {
                     return Err(ParseError::custom(NO_FILES));
                 }
                 Request::Upload(upload)
+            }
+            Some(action @ (NETWORK_ACTION | HAR_ACTION)) => {
+                fields.remove(ACTION_FIELD);
+                let tab = fields
+                    .remove(TAB_FIELD)
+                    .and_then(|tab| tab.as_str().map(str::to_owned));
+                let bodies = match action {
+                    HAR_ACTION => fields
+                        .remove(BODIES_FIELD)
+                        .and_then(|bodies| bodies.as_bool()),
+                    _ => None,
+                };
+                let filter: Filter = parsed(fields)?;
+                Request::Agent(match action {
+                    HAR_ACTION => AgentRequest::Har {
+                        tab,
+                        filter,
+                        bodies: bodies.unwrap_or_default(),
+                    },
+                    _ => AgentRequest::Network { tab, filter },
+                })
             }
             Some(action @ (RUN_ACTION | STEP_ACTION)) => {
                 let once = action == STEP_ACTION;
@@ -675,9 +756,12 @@ impl ToolInvocation for BrowserCall {
                     handoff(ctx, request).await
                 }
                 Request::Agent(
-                    request @ AgentRequest::Perform {
+                    request @ (AgentRequest::Perform {
                         approve: Some(_), ..
-                    },
+                    }
+                    | AgentRequest::Request {
+                        reveal: Some(_), ..
+                    }),
                 ) => approve(ctx, request).await,
                 Request::Agent(request) => ask(ctx, request).await,
                 Request::Screenshot { request, .. } => {
@@ -810,8 +894,9 @@ async fn handoff(ctx: &ToolContext, request: AgentRequest) -> Result<Value, Agen
     Ok(answer)
 }
 
-/// Asks the user to approve an op. When they have not answered by the time the call ends, the
-/// session waits for their answer, or withdraws the approval when it cannot wait.
+/// Asks the user to approve an op, or showing a request's secrets. When they have not answered by
+/// the time the call ends, the session waits for their answer, or withdraws the approval when it
+/// cannot wait.
 async fn approve(ctx: &ToolContext, request: AgentRequest) -> Result<Value, AgentError> {
     let mut answer = ask(ctx, request).await?;
     if answer[STATUS_FIELD] != WAITING_STATUS {
@@ -1542,6 +1627,7 @@ mod tests {
     use caudra_browser::agent::NO_DOWNLOAD;
     use caudra_browser::approval::APPROVED_NOT_RUN;
     use caudra_browser::capture::CaptureKind;
+    use caudra_browser::network::{StatusClass, StatusFilter};
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
@@ -1569,6 +1655,7 @@ mod tests {
     const PROFILE: &str = "work";
     const GUID: &str = "5d1f";
     const CAPTURE: &str = "cap_3f9a0c21b7e4";
+    const REVEAL_REASON: &str = "check the session cookie the login set";
     const PROFILE_FILE: &str = "profiles/load.cpuprofile";
     const PROFILE_JSON: &str = "{\"nodes\":[],\"samples\":[]}";
     const PAGE_TITLE: &str = "Article";
@@ -2092,6 +2179,10 @@ mod tests {
     #[test_case(json!({"action": "observe", "marks": true}), ToolEffect::ReadOnly ; "observe_reads")]
     #[test_case(json!({"action": "read", "format": "text"}), ToolEffect::ReadOnly ; "read_reads")]
     #[test_case(json!({"action": "console"}), ToolEffect::ReadOnly ; "console_reads")]
+    #[test_case(json!({"action": "network", "status": "4xx"}), ToolEffect::ReadOnly ; "network_reads")]
+    #[test_case(json!({"action": "request", "id": 3, "body": true}), ToolEffect::ReadOnly ; "request_reads")]
+    #[test_case(json!({"action": "request", "id": 3, "reveal": REVEAL_REASON}), ToolEffect::Mutating ; "reveal_asks")]
+    #[test_case(json!({"action": "har", "url": "/api", "bodies": true}), ToolEffect::ReadOnly ; "har_reads")]
     #[test_case(json!({"action": "evaluate", "expression": "1"}), ToolEffect::Mutating ; "evaluate_changes")]
     #[test_case(json!({"action": "perform", "op": "click", "element": "e1", "guard": "g"}), ToolEffect::Mutating ; "perform_changes")]
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), ToolEffect::Mutating ; "screenshot_writes")]
@@ -2333,6 +2424,26 @@ mod tests {
         let failed = read_download(downloaded(&downloads, name, bytes)).unwrap_err();
 
         assert_eq!(failed, refusal);
+    }
+
+    #[test_case(json!({"action": "network", "tab": TAB, "status": "4xx", "limit": 5}), AgentRequest::Network { tab: Some(TAB.to_owned()), filter: Filter { status: Some(StatusFilter::Class(StatusClass::ClientError)), limit: Some(5), ..Filter::default() } } ; "network")]
+    #[test_case(json!({"action": "har", "url": "/api", "bodies": true}), AgentRequest::Har { tab: None, filter: Filter { url: Some("/api".to_owned()), ..Filter::default() }, bodies: true } ; "har")]
+    #[test_case(json!({"action": "request", "id": 3, "body": true}), AgentRequest::Request { tab: None, id: 3, body: true, reveal: None } ; "request")]
+    fn network_calls_reach_the_server_as_the_agent_wrote_them(input: Value, sent: AgentRequest) {
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB })));
+        let call = BrowserTool.parse(&input).unwrap();
+
+        let result = smol::block_on(call.execute(&served_ctx(true)));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(fake.calls.lock().unwrap()[0].request, sent);
+    }
+
+    #[test]
+    fn a_filter_field_network_does_not_take_is_refused() {
+        let input = json!({"action": "network", "bodies": true});
+
+        assert!(BrowserTool.parse(&input).is_err(), "{input} parsed");
     }
 
     #[test]

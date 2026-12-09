@@ -243,7 +243,7 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
-fn is_false(flag: &bool) -> bool {
+pub(crate) fn is_false(flag: &bool) -> bool {
     !flag
 }
 

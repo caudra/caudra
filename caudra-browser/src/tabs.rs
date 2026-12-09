@@ -31,17 +31,18 @@ use crate::hold::{
 };
 use crate::launch::Launched;
 use crate::names::{self, TabNames};
+use crate::network::{self, Loaded, NetworkLog, Seen};
 use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
 use crate::shown;
 use crate::wire::{
-    BlockedRequest, ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry,
-    Owner, Picker, ServerMessage, TabSummary, UploadFile,
+    BlockedRequest, ConsoleEntry, Dialog, Download, DownloadState, FileChooser, Owner, Picker,
+    ServerMessage, TabSummary, UploadFile,
 };
 
-/// Console entries and requests kept per tab.
+/// Console entries kept per tab.
 const RING: usize = 500;
 const READY_WAIT: Duration = Duration::from_secs(10);
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -63,14 +64,15 @@ const BLOCKED_TELL_AFTER: Duration = Duration::from_millis(250);
 /// How many blocked requests a tab keeps to show, the latest.
 const MAX_BLOCKED_KEPT: usize = 100;
 const MAX_BLOCKED_URL_CHARS: usize = 2048;
-const HTTP_OK: u16 = 200;
 /// How long a capture may take. Chromium never answers one that a main-frame navigation overtakes,
 /// and a navigation that started just before it can hide that from the tab's events.
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(3);
+const NETWORK_ENABLE: &str = "Network.enable";
+const NETWORK_EVENTS: &str = "Network.";
 const TAB_DOMAINS: &[&str] = &[
     "Page.enable",
     "Runtime.enable",
-    "Network.enable",
+    NETWORK_ENABLE,
     "Log.enable",
     "DOM.enable",
 ];
@@ -186,8 +188,8 @@ pub(crate) struct Tab {
     pub favicon: Option<String>,
     pub owner: Owner,
     pub console: VecDeque<ConsoleEntry>,
-    pub network: VecDeque<Request>,
-    /// The main document's loader: requests since its last navigation carry it.
+    pub(crate) network: NetworkLog,
+    /// The main document's loader, which a takeover remembers to tell whether the page changed.
     pub loader: String,
     pub dialog: Option<Dialog>,
     pub file_chooser: Option<FileChooser>,
@@ -226,19 +228,6 @@ pub(crate) struct Tab {
     fence: Arc<AsyncMutex<()>>,
 }
 
-pub(crate) struct Request {
-    pub entry: NetworkEntry,
-    pub loader: String,
-    /// Whether the response finished loading, so Chromium may still hold its body.
-    pub loaded: bool,
-}
-
-/// A response the tab already loaded, which `Network.getResponseBody` can read again.
-pub(crate) struct Loaded {
-    pub request: String,
-    pub mime: Option<String>,
-}
-
 impl Tab {
     fn new(
         id: String,
@@ -261,7 +250,7 @@ impl Tab {
             favicon: None,
             owner,
             console: VecDeque::new(),
-            network: VecDeque::new(),
+            network: NetworkLog::default(),
             loader: String::new(),
             dialog: None,
             file_chooser: None,
@@ -1979,7 +1968,11 @@ impl Browser {
         self.identify(&session).await?;
         let session = Some(session.as_str());
         for method in TAB_DOMAINS {
-            self.cdp.call(method, json!({}), session).await?;
+            let params = match *method {
+                NETWORK_ENABLE => network::enable_params(),
+                _ => json!({}),
+            };
+            self.cdp.call(method, params, session).await?;
         }
         for (method, params) in [
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
@@ -2050,6 +2043,14 @@ impl Browser {
                 return;
             };
             tab.sources.on_event(method, params);
+            if method.starts_with(NETWORK_EVENTS) {
+                let seen = Seen {
+                    main_frame: &tab.target,
+                    user_held: tab.owner == Owner::User,
+                    intercepted: tab.intercepting,
+                };
+                tab.network.on_event(method, params, seen);
+            }
             match method {
                 "Page.frameStartedLoading" | "Page.frameStoppedLoading"
                     if params["frameId"].as_str() == Some(id) =>
@@ -2126,47 +2127,6 @@ impl Browser {
                         .sources
                         .stacks_for(params, id)
                         .map(|on| (tab.session.clone(), on));
-                    if tab.network.len() == RING {
-                        tab.network.pop_front();
-                    }
-                    tab.network.push_back(Request {
-                        entry: NetworkEntry {
-                            id: params["requestId"].as_str().unwrap_or_default().to_owned(),
-                            method: params["request"]["method"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                            url: params["request"]["url"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                            resource: params["type"].as_str().map(str::to_owned),
-                            status: None,
-                            mime: None,
-                            failed: None,
-                        },
-                        loader: params["loaderId"].as_str().unwrap_or_default().to_owned(),
-                        loaded: false,
-                    });
-                }
-                "Network.loadingFinished" => {
-                    if let Some(request) = request_mut(tab, params) {
-                        request.loaded = true;
-                    }
-                }
-                "Network.responseReceived" => {
-                    if let Some(request) = request_mut(tab, params) {
-                        request.entry.status = params["response"]["status"]
-                            .as_u64()
-                            .and_then(|status| u16::try_from(status).ok());
-                        request.entry.mime =
-                            params["response"]["mimeType"].as_str().map(str::to_owned);
-                    }
-                }
-                "Network.loadingFailed" => {
-                    if let Some(request) = request_mut(tab, params) {
-                        request.entry.failed = params["errorText"].as_str().map(str::to_owned);
-                    }
                 }
                 "Page.javascriptDialogOpening" => {
                     tab.dialog = Some(Dialog {
@@ -2293,6 +2253,9 @@ impl Browser {
         if let Some(request) = blocked
             && let Some(tab) = registry.tab_mut(id)
         {
+            if let Some(request_id) = params["networkId"].as_str() {
+                tab.network.block(request_id, &request.reason);
+            }
             tab.blocked += 1;
             if tab.blocked_requests.len() == MAX_BLOCKED_KEPT {
                 tab.blocked_requests.pop_front();
@@ -2898,18 +2861,7 @@ impl Browser {
 
     /// The newest response to `url` that tab `id` loaded with status 200.
     pub(crate) fn loaded(&self, id: &str, url: &str) -> Option<Loaded> {
-        self.with_tab(id, |tab| {
-            tab.network
-                .iter()
-                .rev()
-                .find(|request| request.entry.url == url)
-                .filter(|request| request.loaded && request.entry.status == Some(HTTP_OK))
-                .map(|request| Loaded {
-                    request: request.entry.id.clone(),
-                    mime: request.entry.mime.clone(),
-                })
-        })
-        .flatten()
+        self.with_tab(id, |tab| tab.network.loaded(url)).flatten()
     }
 
     /// Returns once tab `id` is not loading, or is gone.
@@ -3128,14 +3080,6 @@ fn console(
     }
 }
 
-fn request_mut<'a>(tab: &'a mut Tab, params: &Value) -> Option<&'a mut Request> {
-    let id = params["requestId"].as_str()?;
-    tab.network
-        .iter_mut()
-        .rev()
-        .find(|request| request.entry.id == id)
-}
-
 fn is_page(info: &Value) -> bool {
     info["type"] == PAGE_TYPE
         && !info["url"]
@@ -3212,6 +3156,7 @@ mod tests {
         TabContext, normalize_url, upload_name,
     };
     use crate::BrowserError;
+    use crate::approval::Gate;
     use crate::hold::{Held, PageMark, Resolution, USED_MEANWHILE};
     use crate::observe::Op;
     use crate::perform::Action;
@@ -3564,7 +3509,11 @@ mod tests {
             label: None,
             role: None,
         };
-        Approval::new(WAITER, REASON, action, None, 0)
+        let gate = Gate::Op {
+            action,
+            element: None,
+        };
+        Approval::new(WAITER, REASON, gate, 0)
     }
 
     #[test]

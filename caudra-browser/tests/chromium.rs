@@ -38,6 +38,7 @@ use caudra_browser::filters::{FilterEngine, FilterLists};
 use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
 use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
+use caudra_browser::network::{Filter, NO_REQUEST, StatusClass, StatusFilter};
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{
     AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
@@ -52,10 +53,10 @@ use caudra_browser::upload::{
 };
 use caudra_browser::viewer::{self, Outgoing, PAGE_CHANGED, ProjectView};
 use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
-    DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
-    ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, UploadFile, ViewerKind,
-    decode_frame,
+    ApprovalOp, BrowserOp, ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint,
+    DomainCookies, DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner,
+    RegionHeader, ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, UploadFile,
+    ViewerKind, decode_frame,
 };
 use caudra_browser::{
     Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
@@ -464,6 +465,48 @@ const FETCHED: &str = "loaded";
 /// Posts random bytes, which are not UTF-8, as a form's file the way an upload does.
 const UPLOAD_BINARY: &str = "(() => { const body = new Uint8Array(125049); for (let at = 0; at < body.length; at += 65536) crypto.getRandomValues(body.subarray(at, at + 65536)); const form = new FormData(); form.append('file', new Blob([body]), 'random.bin'); return fetch('/upload', { method: 'POST', body: form }).then(response => response.ok ? 'loaded' : 'failed', () => 'blocked'); })()";
 const CONTENT_LENGTH: &str = "content-length";
+const OK: &str = "200 OK";
+const FOUND: &str = "302 Found";
+const MISSING_STATUS: &str = "404 Not Found";
+/// A page whose script makes the requests the network tests read: one with a token in its URL,
+/// one the server does not have, a redirect, and a sign-in that sets a session cookie.
+const NET: &str = "/net";
+const NET_API: &str = "/net/api";
+const NET_MISSING: &str = "/net/missing";
+const NET_REDIRECT: &str = "/net/redirect";
+const NET_LOGIN: &str = "/net/login";
+const NET_STYLES: &str = "/net/styles.css";
+const NET_SECOND: &str = "/net/second";
+const NET_CANARY: &str = "c4n4ry-n3t-s3cret";
+const NET_DONE: &str = "Net done";
+const NET_TITLE: &str = "document.title";
+const NET_LOGIN_BODY: &str = r#"{"ok":true}"#;
+const REVEAL_REASON: &str = "Check the session cookie the login set";
+/// The page spells the canary backwards, so its own source, which a HAR keeps unmasked, never
+/// holds it.
+static NET_PAGE: LazyLock<String> = LazyLock::new(|| {
+    let reversed: String = NET_CANARY.chars().rev().collect();
+    format!(
+        r#"<!doctype html><title>Net</title><link rel="stylesheet" href="{NET_STYLES}">
+<script>
+(async () => {{
+  const secret = [...'{reversed}'].reverse().join('');
+  const read = async (...asked) => (await fetch(...asked)).text();
+  await read(`{NET_API}?token=${{secret}}`);
+  await read('{NET_MISSING}');
+  await read('{NET_REDIRECT}');
+  await read('{NET_LOGIN}', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded', 'X-Csrf-Token': secret }},
+    body: `user=ada&password=${{secret}}`,
+  }});
+  document.title = '{NET_DONE}';
+}})();
+</script>"#
+    )
+});
+static NET_API_BODY: LazyLock<String> =
+    LazyLock::new(|| format!(r#"{{"access_token":"{NET_CANARY}","user":"ada"}}"#));
 const FETCH_BLOCKED: &str = "blocked";
 const CONTEXT_POLICY: &str = "the context's own policy";
 const HEAVY: &str = "/heavy";
@@ -647,9 +690,10 @@ fn serve_site() -> String {
                 let body_length = content_length(&mut reader);
                 let _ = io::copy(&mut reader.take(body_length), &mut io::sink());
                 let (content_type, body) = page(&request);
+                let (status, headers) = exchange(&request);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -673,9 +717,27 @@ fn content_length(reader: &mut impl BufRead) -> u64 {
     length
 }
 
+/// The status and headers beyond the type the site answers a request line with.
+fn exchange(request: &str) -> (&'static str, String) {
+    match request.split_whitespace().nth(1).unwrap_or_default() {
+        NET_MISSING => (MISSING_STATUS, String::new()),
+        NET_REDIRECT => (FOUND, format!("Location: {NET_API}?page=2\r\n")),
+        NET_LOGIN => (
+            OK,
+            format!("Set-Cookie: sid={NET_CANARY}; HttpOnly; Path=/\r\n"),
+        ),
+        _ => (OK, String::new()),
+    }
+}
+
 /// The type and body the site answers a request line with.
 fn page(request: &str) -> (&'static str, &'static str) {
     match request.split_whitespace().nth(1).unwrap_or_default() {
+        NET => (HTML, NET_PAGE.as_str()),
+        NET_STYLES => (CSS, DOM_STYLES),
+        NET_LOGIN => (JSON, NET_LOGIN_BODY),
+        NET_SECOND => (HTML, SECOND_PAGE),
+        api if api.starts_with(NET_API) => (JSON, NET_API_BODY.as_str()),
         SECOND => (HTML, SECOND_PAGE),
         DOWNLOAD => (OCTET_STREAM, DOWNLOAD_BODY),
         DOM => (HTML, DOM_PAGE),
@@ -896,9 +958,15 @@ async fn the_agent_reads_and_drives_a_page() {
     })
     .await;
     assert_eq!(console["untrusted"], true);
-    let network = run(&lab, AgentRequest::Network { tab: None })
-        .await
-        .unwrap();
+    let network = run(
+        &lab,
+        AgentRequest::Network {
+            tab: None,
+            filter: Filter::default(),
+        },
+    )
+    .await
+    .unwrap();
     let document = &network["requests"][0];
     assert_eq!(
         (document["url"].as_str(), document["status"].as_u64()),
@@ -5533,4 +5601,326 @@ async fn a_print_page_that_fails_ends_the_export_with_why(drawing: &str, why: &s
         matches!(&refused, Err(BrowserError::Refused(reason)) if reason == why),
         "{refused:?}"
     );
+}
+
+/// The network answer of `tab`, as `filter` takes it.
+async fn network(lab: &Lab, tab: &str, filter: Filter) -> Value {
+    run(
+        lab,
+        AgentRequest::Network {
+            tab: Some(tab.to_owned()),
+            filter,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The row of `network` whose URL ends in `path`.
+fn row<'a>(network: &'a Value, path: &str) -> &'a Value {
+    network["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["url"].as_str().is_some_and(|url| url.ends_with(path)))
+        .unwrap_or_else(|| panic!("no request to {path} in {network}"))
+}
+
+/// What `request` answers of `id` in `tab`, with its body.
+async fn request_with_body(lab: &Lab, tab: &str, id: &Value) -> Value {
+    run(
+        lab,
+        AgentRequest::Request {
+            tab: Some(tab.to_owned()),
+            id: id.as_u64().unwrap(),
+            body: true,
+            reveal: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// What the agent sees in place of `secret`.
+fn masked(secret: &str) -> String {
+    format!("<redacted, {} chars>", secret.chars().count())
+}
+
+/// A tab on the network page once its script made every request.
+async fn net_tab(lab: &Lab) -> String {
+    let tab = open(lab, NET).await;
+    evaluates_to(lab, &tab, NET_TITLE, NET_DONE).await;
+    tab
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_log_keeps_each_hop_with_its_secrets_masked() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+
+    let all = network(&lab, &tab, Filter::default()).await;
+    let missing = network(
+        &lab,
+        &tab,
+        Filter {
+            status: Some(StatusFilter::Class(StatusClass::ClientError)),
+            ..Filter::default()
+        },
+    )
+    .await;
+
+    assert!(!all.to_string().contains(NET_CANARY), "{all}");
+    let document = row(&all, NET);
+    assert_eq!(
+        (&document["type"], &document["status"]),
+        (&json!("Document"), &json!(200))
+    );
+    let redirect = row(&all, NET_REDIRECT);
+    let followed = row(&all, "?page=2");
+    assert_eq!(redirect["status"], 302);
+    assert_eq!(followed["redirect_of"], redirect["id"]);
+    assert_eq!(row(&all, NET_LOGIN)["method"], "POST");
+    assert_eq!(missing["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(row(&missing, NET_MISSING)["status"], 404);
+    assert_eq!(all["summary"]["status"]["4xx"], 1);
+    assert_eq!(all["summary"]["failures"][0]["reason"], "HTTP 404");
+    assert_eq!(
+        all["summary"]["render_blocking"][0]["url"],
+        format!("{}{NET_STYLES}", lab.site)
+    );
+    assert_eq!(
+        (&all["hidden"], &all["dropped"], &all["untrusted"]),
+        (&json!(0), &json!(0), &json!(true))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_shows_its_headers_cookies_and_body_masked() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let all = network(&lab, &tab, Filter::default()).await;
+
+    let login = request_with_body(&lab, &tab, &row(&all, NET_LOGIN)["id"]).await;
+    let api = request_with_body(&lab, &tab, &row(&all, &masked(NET_CANARY))["id"]).await;
+
+    for answer in [&login, &api] {
+        assert!(!answer.to_string().contains(NET_CANARY), "{answer}");
+        assert_eq!(answer["redacted"], true);
+    }
+    let request = &login["request"];
+    assert_eq!(
+        request["response_headers"]["Set-Cookie"],
+        masked(&format!("sid={NET_CANARY}; HttpOnly; Path=/"))
+    );
+    assert_eq!(
+        request["request_headers"]["X-Csrf-Token"],
+        masked(NET_CANARY)
+    );
+    assert_eq!(
+        request["post_data"],
+        masked(&format!("user=ada&password={NET_CANARY}"))
+    );
+    assert_eq!(request["initiator"]["type"], "script");
+    assert_eq!(
+        request["initiator"]["frames"][0]["url"],
+        format!("{}{NET}", lab.site)
+    );
+    assert_eq!(login["body"]["text"], NET_LOGIN_BODY);
+    assert_eq!(
+        api["body"]["text"],
+        format!(
+            r#"{{"access_token":"{}","user":"ada"}}"#,
+            masked(NET_CANARY)
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_of_a_page_the_tab_left_is_evicted() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let api = row(&network(&lab, &tab, Filter::default()).await, NET_LOGIN)["id"].clone();
+    let browser = lab.supervisor.current().unwrap();
+
+    browser
+        .navigate(&tab, &format!("{}{NET_SECOND}", lab.site))
+        .await
+        .unwrap();
+    let earlier = network(
+        &lab,
+        &tab,
+        Filter {
+            all_pages: true,
+            ..Filter::default()
+        },
+    )
+    .await;
+    let current = network(&lab, &tab, Filter::default()).await;
+    let left = request_with_body(&lab, &tab, &api).await;
+
+    assert_eq!(current["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(row(&earlier, NET_LOGIN)["page"], 1);
+    assert_eq!(left["body_state"], "evicted", "{left}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revealing_a_request_waits_for_the_user_and_shows_its_secrets() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let login = row(&network(&lab, &tab, Filter::default()).await, NET_LOGIN)["id"]
+        .as_u64()
+        .unwrap();
+    let browser = lab.supervisor.current().unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let request = AgentRequest::Request {
+        tab: Some(tab.clone()),
+        id: login,
+        body: false,
+        reveal: Some(REVEAL_REASON.to_owned()),
+    };
+    let call =
+        tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
+
+    let approval = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .and_then(|summary| summary.approval)
+    })
+    .await;
+    browser.approve(&tab, &approval.id).unwrap();
+    let revealed = answer(call).await.unwrap();
+
+    assert_eq!(approval.op, ApprovalOp::Browser(BrowserOp::Reveal));
+    assert_eq!(
+        approval.label,
+        Some(format!("POST {}{NET_LOGIN}", lab.site))
+    );
+    assert_eq!(
+        (&revealed["approved"], &revealed["revealed"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(
+        revealed["request"]["post_data"],
+        format!("user=ada&password={NET_CANARY}")
+    );
+    assert!(
+        revealed["request"]["response_headers"]["Set-Cookie"]
+            .as_str()
+            .is_some_and(|cookie| cookie.contains(NET_CANARY)),
+        "{revealed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_har_capture_holds_every_hop_with_its_secrets_masked() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let written = run(
+        &lab,
+        AgentRequest::Har {
+            tab: Some(tab.clone()),
+            filter: Filter::default(),
+            bodies: true,
+        },
+    )
+    .await
+    .unwrap();
+    let file = browser
+        .captures()
+        .file(written["capture"].as_str().unwrap(), PROJECT)
+        .unwrap();
+    let text = fs::read_to_string(&file.path).unwrap();
+    let har: Value = serde_json::from_str(&text).unwrap();
+
+    assert!(!text.contains(NET_CANARY), "{text}");
+    assert_eq!(file.kind, CaptureKind::Har);
+    let entries = har["log"]["entries"].as_array().unwrap();
+    assert_eq!(json!(entries.len()), written["entries"]);
+    let login = entries
+        .iter()
+        .find(|entry| entry["request"]["url"] == format!("{}{NET_LOGIN}", lab.site))
+        .unwrap();
+    assert_eq!(login["response"]["content"]["text"], NET_LOGIN_BODY);
+    assert_eq!(login["request"]["method"], "POST");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_made_while_the_user_held_the_tab_stay_hidden() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, _held) = taken_over(&lab).await;
+
+    browser
+        .navigate(&tab, &format!("{}{NET}", lab.site))
+        .await
+        .unwrap();
+    finishes_while_held(&browser, &tab).await;
+    browser.hand_back(&tab, None).unwrap();
+    let seen = network(&lab, &tab, Filter::default()).await;
+    let before = network(
+        &lab,
+        &tab,
+        Filter {
+            all_pages: true,
+            ..Filter::default()
+        },
+    )
+    .await;
+    let last_seen = before["requests"].as_array().unwrap().last().unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let asked = run(
+        &lab,
+        AgentRequest::Request {
+            tab: Some(tab.clone()),
+            id: last_seen + 1,
+            body: false,
+            reveal: None,
+        },
+    )
+    .await;
+
+    assert_eq!(seen["requests"], json!([]));
+    assert!(seen["hidden"].as_u64().unwrap() >= 5, "{seen}");
+    assert_eq!(asked, Err(BrowserError::Refused(NO_REQUEST.to_owned())));
+}
+
+/// Waits for the network page in `tab`, which the user holds, to finish its requests.
+async fn finishes_while_held(browser: &Browser, tab: &str) {
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .any(|summary| summary.id == tab && summary.title == NET_DONE)
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_the_filters_block_shows_why_in_the_network_log() {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    let tab = open(&lab, ADS).await;
+    blocked_reaches(&lab, &tab, BLOCKED_ADS).await;
+
+    let blocked = network(
+        &lab,
+        &tab,
+        Filter {
+            failed: Some(true),
+            ..Filter::default()
+        },
+    )
+    .await;
+
+    let list = format!("{}{FILTER_LIST_PATH}", lab.site);
+    assert_eq!(
+        row(&blocked, BANNER_PATH)["blocked"],
+        format!("{list}: {BANNER_PATH}")
+    );
+    assert_eq!(blocked["summary"]["blocked"], BLOCKED_ADS);
 }

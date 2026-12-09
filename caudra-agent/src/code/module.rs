@@ -535,6 +535,8 @@ mod tests {
         "browser.screenshot",
         "browser.save",
         "browser.evaluate",
+        "browser.request",
+        "browser.har",
         "browser.dialog",
         "browser.upload",
         "browser.run",

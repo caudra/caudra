@@ -24,6 +24,7 @@ use self::html::Signature;
 use self::map::{MAX_MAP_BYTES, SourceMap, data_url, mapping_url, snippet};
 use self::path::{dev_host, display, is_library};
 use self::sources::{MapRef, Sheet};
+use crate::network::StackFrame;
 use crate::tabs::Browser;
 
 /// How long reading where one grab's elements come from may take.
@@ -177,6 +178,33 @@ pub(crate) async fn describe_shot(
             framework.retain(|key, _| ELEMENT_FRAMEWORK_KEYS.contains(&key.as_str()));
         }
     }
+}
+
+/// Where each of `frames`, the stack that started a request of tab `tab`, comes from through the
+/// page's source maps: `None` for a frame no map covers.
+pub(crate) async fn original_frames(
+    browser: &Browser,
+    tab: &str,
+    frames: &[StackFrame],
+) -> Vec<Option<Location>> {
+    let deadline = Instant::now() + ORIGINS_DEADLINE;
+    let Some(origins) = Origins::open(browser, tab, deadline).await else {
+        return vec![None; frames.len()];
+    };
+    let mut found = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let script = Some(frame.script.as_str()).filter(|script| !script.is_empty());
+        let function = Some(frame.function.as_str()).filter(|name| !name.is_empty());
+        let located = origins
+            .locate(script, &frame.url, frame.line, frame.column, function)
+            .await;
+        found.push(
+            located
+                .filter(|located| matches!(located.text, Text::Mapped { .. }))
+                .map(|located| located.at),
+        );
+    }
+    found
 }
 
 /// Takes out what [`describe_shot`] added, for a context too large to send with it.

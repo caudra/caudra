@@ -39,14 +39,14 @@ use caudra_browser::render::{Frame, Theme};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
-    AssignProfile, BlockedRequest, BrowserStatus, ClientMessage, ConsoleEntry, CookieFormat,
-    CookieImport, CookieReport, CreateProfile, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
-    DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
-    DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState, FRAME_FORMAT_VERSION,
-    FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton,
-    MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader, STREAM_PROTOCOL_VERSION,
-    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabApproval, TabHold, TabSummary,
-    TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
+    ApprovalOp, AssignProfile, BlockedRequest, BrowserOp, BrowserStatus, ClientMessage,
+    ConsoleEntry, CookieFormat, CookieImport, CookieReport, CreateProfile, DevtoolsTicketReply,
+    DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest,
+    DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState,
+    FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
+    KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader,
+    STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea,
+    TabApproval, TabHold, TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
@@ -2745,7 +2745,7 @@ fn approval_tab_summary() -> TabSummary {
             session: "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55".to_owned(),
             title: Some("Order the parts".to_owned()),
             reason: "places the order for 3 parts".to_owned(),
-            op: Op::Click,
+            op: ApprovalOp::Page(Op::Click),
             label: Some("Place order".to_owned()),
             role: Some("button".to_owned()),
             value: None,
@@ -2755,6 +2755,22 @@ fn approval_tab_summary() -> TabSummary {
         }),
         ..tab_summary()
     }
+}
+
+/// An agent tab where the agent asks the user to show it one request's secrets.
+fn reveal_tab_summary() -> TabSummary {
+    let mut summary = approval_tab_summary();
+    summary.id = "9B31".to_owned();
+    summary.approval = summary.approval.map(|approval| TabApproval {
+        id: "apr_check-session-cookie-2".to_owned(),
+        reason: "check the session cookie the login set".to_owned(),
+        op: ApprovalOp::Browser(BrowserOp::Reveal),
+        label: Some("POST https://shop.example/login?next=%2Fcart".to_owned()),
+        role: None,
+        rect: None,
+        ..approval
+    });
+    summary
 }
 
 fn server_messages() -> Vec<ServerMessage> {
@@ -2772,6 +2788,7 @@ fn server_messages() -> Vec<ServerMessage> {
                 driven_tab_summary(),
                 held_tab_summary(),
                 approval_tab_summary(),
+                reveal_tab_summary(),
             ],
             active: Some(tab()),
         },

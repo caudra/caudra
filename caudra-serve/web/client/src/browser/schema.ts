@@ -2,7 +2,7 @@ import { z } from "zod"
 import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 9
+export const STREAM_PROTOCOL_VERSION = 10
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -19,6 +19,9 @@ export const ownerSchema = z.enum(["unclaimed", "user", "agent"])
 export const flavorSchema = z.enum(["headlessShell", "full"])
 /** What the agent does on a page: `Op` in `caudra-browser/src/observe.rs`. */
 export const opSchema = z.enum(["click", "type", "select", "press", "scroll_up", "scroll_down", "wait"])
+/** What an approval does: an op on the page, or `reveal`, which shows the agent one request's
+ * secrets: `ApprovalOp` in `caudra-browser/src/wire.rs`. */
+export const approvalOpSchema = z.union([opSchema, z.literal("reveal")])
 
 export const tabSchema = z.strictObject({
   id: z.string(),
@@ -47,13 +50,13 @@ export const tabSchema = z.strictObject({
   /** An op the agent asked the user to approve, which runs only once they do: `TabApproval` in
    * `caudra-browser/src/wire.rs`. `rect` is where the element was, `[x, y, width, height]` in CSS
    * pixels of the viewport, `value` is `null` for a sensitive field, and `clipped` says it stops
-   * short of what the op types. */
+   * short of what the op types. For a `reveal`, `label` is the request's method and URL. */
   approval: z.strictObject({
     id: z.string(),
     session: z.string(),
     title: z.string().nullable(),
     reason: z.string(),
-    op: opSchema,
+    op: approvalOpSchema,
     label: z.string().nullable(),
     role: z.string().nullable(),
     value: z.string().nullable(),

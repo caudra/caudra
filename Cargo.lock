@@ -1309,6 +1309,7 @@ dependencies = [
  "getrandom 0.4.4",
  "http",
  "image",
+ "jiff 1.1.1",
  "libc",
  "lru 0.19.2",
  "reqwest",

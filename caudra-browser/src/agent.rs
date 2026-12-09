@@ -12,12 +12,13 @@ use serde_json::{Value, json};
 use tokio::time;
 use url::Url;
 
-use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval};
+use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval, Gate};
 use crate::capture::CaptureError;
 use crate::codrive::{CoDrive, RunEvent};
 use crate::deck_export::{EXPORT_NEEDS_SERVER, ExportOptions};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::names;
+use crate::network::{Filter, Secrets};
 use crate::observe::{self, Op};
 use crate::perform::{self, Action};
 use crate::prerender::{self, NetworkRules};
@@ -37,7 +38,7 @@ pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 14;
+pub const AGENT_PROTOCOL_VERSION: u32 = 15;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -247,9 +248,34 @@ pub enum AgentRequest {
         #[serde(default)]
         tab: Option<String>,
     },
+    /// The tab's requests that `filter` takes, a page of rows at a time, and a summary of them.
     Network {
         #[serde(default)]
         tab: Option<String>,
+        #[serde(default)]
+        filter: Filter,
+    },
+    /// Everything the tab knows of request `id` from `network`, with its response body when
+    /// `body`. With `reveal`, why the agent needs the request's secrets, which asks the user to
+    /// approve showing them; the call then waits for the answer as an approved op does.
+    Request {
+        #[serde(default)]
+        tab: Option<String>,
+        id: u64,
+        #[serde(default)]
+        body: bool,
+        #[serde(default)]
+        reveal: Option<String>,
+    },
+    /// Writes a HAR file of the requests `filter` takes into a capture, with their response
+    /// bodies when `bodies`.
+    Har {
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        filter: Filter,
+        #[serde(default)]
+        bodies: bool,
     },
     WaitFor {
         #[serde(default)]
@@ -438,6 +464,8 @@ impl AgentRequest {
                 | Self::Screenshot { .. }
                 | Self::Console { .. }
                 | Self::Network { .. }
+                | Self::Request { reveal: None, .. }
+                | Self::Har { .. }
                 | Self::WaitFor { .. }
                 | Self::Render { .. }
                 | Self::DrawingExport { .. }
@@ -460,7 +488,9 @@ impl AgentRequest {
             | Self::Drive { tab, .. }
             | Self::Evaluate { tab, .. }
             | Self::Console { tab }
-            | Self::Network { tab }
+            | Self::Network { tab, .. }
+            | Self::Request { tab, .. }
+            | Self::Har { tab, .. }
             | Self::WaitFor { tab, .. }
             | Self::Dialog { tab, .. }
             | Self::Handoff { tab, .. } => tab.as_deref(),
@@ -679,20 +709,35 @@ pub async fn run(
                 json!({ "tab": admitted.tab, "entries": entries, "untrusted": true }),
             ))
         }
-        AgentRequest::Network { tab } => {
+        AgentRequest::Network { tab, filter } => {
             let admitted = readable(&browser, project, session, tab.as_deref())?;
-            let requests = browser.with_tab(&admitted.tab, |tab| {
-                let current: Vec<_> = tab
-                    .network
-                    .iter()
-                    .filter(|request| request.loader == tab.loader)
-                    .map(|request| &request.entry)
-                    .collect();
-                json!(current)
-            });
-            admitted.kept(Ok(
-                json!({ "tab": admitted.tab, "requests": requests, "untrusted": true }),
-            ))
+            admitted.kept(browser.network_answer(&admitted.tab, &filter))
+        }
+        AgentRequest::Request {
+            tab,
+            id,
+            body,
+            reveal,
+        } => {
+            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            if let Some(reason) = reveal {
+                return admitted.revealed(id, body, &reason).await;
+            }
+            let answer = browser
+                .request_answer(&admitted.tab, session, id, body, Secrets::Masked)
+                .await;
+            admitted.kept(answer)
+        }
+        AgentRequest::Har {
+            tab,
+            filter,
+            bodies,
+        } => {
+            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let answer = browser
+                .har_answer(&admitted.tab, session, &filter, bodies)
+                .await;
+            admitted.kept(answer)
         }
         AgentRequest::WaitFor {
             tab,
@@ -848,30 +893,65 @@ impl Admitted<'_> {
     /// [`AWAIT_SLICE`] for: else `waiting`, with the approval to await. The page is checked as
     /// for any op first, so the user never answers one it would refuse.
     async fn approved(&self, action: Action, reason: &str) -> Result<Value, BrowserError> {
-        let waiter = self
-            .session
-            .ok_or_else(|| BrowserError::Refused(APPROVAL_NEEDS_SESSION.to_owned()))?;
+        let waiter = self.waiter()?;
         let id = self
             .acting(async {
                 self.browser.admit_action(&self.tab)?;
                 let (action, element) = perform::prepare(self.browser, &self.tab, action).await?;
                 self.kept(Ok(()))?;
-                let approval = Approval::new(waiter, reason, action, element, self.takeovers);
+                let gate = Gate::Op {
+                    action,
+                    element: element.map(Box::new),
+                };
+                let approval = Approval::new(waiter, reason, gate, self.takeovers);
                 self.browser.ask_approval(&self.tab, approval)
             })
             .await?;
+        self.answered(waiter, &id).await
+    }
+
+    /// Request `request` of the tab with its secrets, and its body when `body`, once the user
+    /// approved showing them for `reason`, which the call waits up to [`AWAIT_SLICE`] for: else
+    /// `waiting`, with the approval to await.
+    async fn revealed(
+        &self,
+        request: u64,
+        body: bool,
+        reason: &str,
+    ) -> Result<Value, BrowserError> {
+        let waiter = self.waiter()?;
+        let shown = self.kept(self.browser.shown_request(&self.tab, request))?;
+        let gate = Gate::Reveal {
+            request,
+            body,
+            shown,
+        };
+        let approval = Approval::new(waiter, reason, gate, self.takeovers);
+        let id = self.browser.ask_approval(&self.tab, approval)?;
+        self.answered(waiter, &id).await
+    }
+
+    /// The session that waits for an approval's answer.
+    fn waiter(&self) -> Result<&str, BrowserError> {
+        self.session
+            .ok_or_else(|| BrowserError::Refused(APPROVAL_NEEDS_SESSION.to_owned()))
+    }
+
+    /// What approval `id`, which `waiter` asked for, came to within [`AWAIT_SLICE`]: else
+    /// `waiting`, with the approval to await. The approval is withdrawn if the call goes first.
+    async fn answered(&self, waiter: &str, id: &str) -> Result<Value, BrowserError> {
         let withdraw = Withdraw {
             browser: self.browser,
             tab: &self.tab,
-            approval: &id,
+            approval: id,
             waiter,
         };
         let answer = self
             .browser
-            .await_hand_back(&self.tab, &id, self.session, AWAIT_SLICE)
+            .await_hand_back(&self.tab, id, self.session, AWAIT_SLICE)
             .await;
         mem::forget(withdraw);
-        approval::answered(&self.tab, &id, answer?)
+        approval::answered(&self.tab, id, answer?)
     }
 
     /// Where the tab ended up once its page loaded, or as far as it got within

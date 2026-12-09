@@ -54,6 +54,16 @@ const ACCEPT_PARAM: &str = "accept";
 const PROFILE_PARAM: &str = "profile";
 const INCOGNITO_PARAM: &str = "incognito";
 const REASON_PARAM: &str = "reason";
+const TYPE_PARAM: &str = "type";
+const STATUS_PARAM: &str = "status";
+const METHOD_PARAM: &str = "method";
+const FAILED_PARAM: &str = "failed";
+const SINCE_PARAM: &str = "since";
+const ALL_PAGES_PARAM: &str = "all_pages";
+const REQUEST_ID_PARAM: &str = "id";
+const BODY_PARAM: &str = "body";
+const REVEAL_PARAM: &str = "reveal";
+const BODIES_PARAM: &str = "bodies";
 const OPS: &[&str] = &[
     "click",
     "type",
@@ -137,6 +147,48 @@ const CAPTURE: Param = Param::required(
     CAPTURE_PARAM,
     Type::Str,
     "A capture id from `status`, such as `cap_3f9a0c21b7e4`.",
+);
+const URL_FILTER: Param = Param::optional(
+    URL_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "Part of the URL, as `network` shows it with its secrets masked. Case does not matter.",
+);
+const TYPE_FILTER: Param = Param::optional(
+    TYPE_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "Chromium's resource type, such as `Fetch`, `XHR`, `Script` or `Document`. Case does not matter.",
+);
+const STATUS_FILTER: Param = Param::optional(
+    STATUS_PARAM,
+    Type::Any,
+    Fallback::Null,
+    "A status code such as `404`, a class from `\"1xx\"` to `\"5xx\"`, or `\"failed\"`.",
+);
+const METHOD_FILTER: Param = Param::optional(
+    METHOD_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "An HTTP method, such as `POST`.",
+);
+const FAILED_FILTER: Param = Param::optional(
+    FAILED_PARAM,
+    Type::Bool,
+    Fallback::Null,
+    "`true` for the requests that failed, `false` for the others.",
+);
+const SINCE_FILTER: Param = Param::optional(
+    SINCE_PARAM,
+    Type::Int,
+    Fallback::Null,
+    "Only requests after this id, such as the `next` of an earlier answer.",
+);
+const ALL_PAGES_FILTER: Param = Param::optional(
+    ALL_PAGES_PARAM,
+    Type::Bool,
+    Fallback::Null,
+    "Also the requests of the pages the tab showed before its current one.",
 );
 const GOAL_PARAM: &str = "goal";
 const INPUTS_PARAM: &str = "inputs";
@@ -1998,6 +2050,8 @@ static BROWSER: ToolBacking = ToolBacking {
         action("evaluate"),
         action("console"),
         action("network"),
+        action("request"),
+        action("har"),
         action("wait_for"),
         action("dialog"),
         action("upload"),
@@ -2230,11 +2284,82 @@ With `approve`, the browser panel shows the user the op and waits for their answ
         },
         MemberDoc {
             name: "network",
-            params: &[TAB],
+            params: &[
+                URL_FILTER,
+                TYPE_FILTER,
+                STATUS_FILTER,
+                METHOD_FILTER,
+                FAILED_FILTER,
+                SINCE_FILTER,
+                ALL_PAGES_FILTER,
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Int(100),
+                    "Most rows to return, at most 500.",
+                ),
+                TAB,
+            ],
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "The requests of the tab's current page, each with method, url, status and type. Returns `{ tab, requests }`.",
+            page: "The requests of the tab's current page that the filter takes, oldest first, one row per redirect hop. Returns `{ tab, requests, next, summary, hidden, dropped, coverage }`. Each row is `{ id, method, url, type, status, mime, ms, bytes, protocol, cached, sw, intercepted, blocked, failed, redirect_of, page }`, without the fields a request lacks: `bytes` came over the network, `cached` is `memory`, `disk` or `prefetch`, `sw` means a service worker answered, `blocked` gives the filter list or policy that stopped it, and `redirect_of` the id of the hop it followed. `summary` covers every request the filter takes, not only this page of rows: counts by status class, the first `failures`, the five `slowest`, `bytes_by_type`, `cached`, `blocked`, repeated requests as `duplicates`, and `render_blocking` ones. When more rows match, pass `next` as `since` for the following ones. `hidden` counts the requests made while the user held the tab, which you never see, and `dropped` the oldest the tab forgot to stay within its budget. Secrets in URLs, such as tokens, codes, signatures and passwords, show as `<redacted, N chars>`. `coverage` says what is recorded: the tab's page, not its workers or frames from other sites. Example: `await browser.network({ status: \"4xx\" })`.",
+        },
+        MemberDoc {
+            name: "request",
+            params: &[
+                Param::required(
+                    REQUEST_ID_PARAM,
+                    Type::Int,
+                    "A request `id` from `network`.",
+                ),
+                Param::optional(
+                    BODY_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Also return the response body.",
+                ),
+                Param::optional(
+                    REVEAL_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Why you need the request's secrets, such as `Check the session cookie the login set`. The user sees it and approves showing them.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Everything the tab knows of one request. Returns `{ tab, request, body, body_state, redacted, coverage }`. `request` adds to the row `status_text`, the `remote` address, the `started` time, `timing` in ms (`blocked`, `dns`, `connect`, `ssl`, `send`, `wait`, `receive`), the `decoded` body size, `render_blocking`, the `initiator` with up to 5 stack `frames` (each with its `source` in the original file when a source map covers it), `request_headers` and `response_headers` as they went over the network, cookies included, and `post_data`. With `body`, `body` is `{ text, bytes }` up to 256 KiB, or `{ capture, bytes, binary }` for a larger or binary one, which `save` copies into the project. Otherwise `body_state` says why there is none: `pending`, `unavailable` for a redirect or failed request, `evicted` once the browser dropped it, as it does for older pages, or `too_large`. Secret headers, query parameters and form or JSON fields show as `<redacted, N chars>`, a body sent to a sign-in endpoint is masked whole, and `redacted: true` says something was. Pass `reveal` only when the task needs a secret itself: the browser panel asks the user, and the call answers as `perform` with `approve` does, with the request unmasked and `revealed: true` once they approve.",
+        },
+        MemberDoc {
+            name: "har",
+            params: &[
+                URL_FILTER,
+                TYPE_FILTER,
+                STATUS_FILTER,
+                METHOD_FILTER,
+                FAILED_FILTER,
+                SINCE_FILTER,
+                ALL_PAGES_FILTER,
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "Most requests to write: every one the filter takes when left out.",
+                ),
+                Param::optional(
+                    BODIES_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Also write each response body the browser still holds.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Writes the requests the filter takes as a HAR 1.2 file into a capture, with secrets masked as `request` masks them. Returns `{ tab, capture, entries, bodies, hidden, dropped, coverage }`, where `bodies` counts the entries with a body. Copy the file into the project with `save(capture, path)`; Chrome's DevTools and other HAR tools import it.",
         },
         MemberDoc {
             name: "wait_for",

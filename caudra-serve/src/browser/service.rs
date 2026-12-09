@@ -1595,7 +1595,7 @@ async fn tell_progress(mut progress: watch::Receiver<InstallProgress>, changes: 
 #[cfg(test)]
 mod tests {
     use caudra_browser::observe::Op;
-    use caudra_browser::wire::{Owner, TabApproval, TabHold};
+    use caudra_browser::wire::{ApprovalOp, Owner, TabApproval, TabHold};
     use caudra_storage::sessions::Session;
     use tempfile::TempDir;
 
@@ -1675,7 +1675,7 @@ mod tests {
                 session: titled.id.to_string(),
                 title: None,
                 reason: TITLE.to_owned(),
-                op: Op::Click,
+                op: ApprovalOp::Page(Op::Click),
                 label: None,
                 role: None,
                 value: None,

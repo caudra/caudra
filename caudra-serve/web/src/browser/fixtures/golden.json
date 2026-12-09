@@ -1,10 +1,10 @@
 {
-  "protocol": 9,
+  "protocol": 10,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 9,
+      "protocol": 10,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -115,6 +115,36 @@
               180,
               40
             ],
+            "since": 1764400000000
+          }
+        },
+        {
+          "id": "9B31",
+          "url": "http://localhost:5173/",
+          "title": "Dev server",
+          "loading": false,
+          "favicon": "data:image/png;base64,iVBORw0KGgo=",
+          "owner": "agent",
+          "incognito": false,
+          "active": false,
+          "canBack": true,
+          "canForward": false,
+          "dialog": null,
+          "fileChooser": null,
+          "driving": null,
+          "blocked": 3,
+          "hold": null,
+          "approval": {
+            "id": "apr_check-session-cookie-2",
+            "session": "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55",
+            "title": "Order the parts",
+            "reason": "check the session cookie the login set",
+            "op": "reveal",
+            "label": "POST https://shop.example/login?next=%2Fcart",
+            "role": null,
+            "value": null,
+            "clipped": false,
+            "rect": null,
             "since": 1764400000000
           }
         }
@@ -310,7 +340,7 @@
     },
     {
       "type": "hello",
-      "protocol": 9,
+      "protocol": 10,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false

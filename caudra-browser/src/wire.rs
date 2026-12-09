@@ -14,7 +14,7 @@ use crate::extensions::Extension;
 use crate::observe::Op;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 9;
+pub const STREAM_PROTOCOL_VERSION: u32 = 10;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -64,8 +64,9 @@ pub struct TabApproval {
     /// The session's title, when the server knows the session.
     pub title: Option<String>,
     pub reason: String,
-    pub op: Op,
-    /// The label of the element the op works on, `None` for an op on the page.
+    pub op: ApprovalOp,
+    /// The label of the element the op works on, `None` for an op on the page; for a `reveal`,
+    /// the request's method and URL, its secrets masked.
     pub label: Option<String>,
     pub role: Option<String>,
     /// What the op types, chooses or presses, as typed but clipped, and `None` for a sensitive
@@ -78,6 +79,23 @@ pub struct TabApproval {
     pub rect: Option<[i64; 4]>,
     /// When the agent asked, in milliseconds since the Unix epoch.
     pub since: u64,
+}
+
+/// What an approval does once the user approves it: an op on the page, or one of the browser's
+/// own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApprovalOp {
+    Page(Op),
+    Browser(BrowserOp),
+}
+
+/// What an approval does in the browser rather than on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserOp {
+    /// Shows the agent one request with the secrets it otherwise sees masked.
+    Reveal,
 }
 
 /// The user's hold of a tab, while the session that used it waits for the hand-back.
@@ -122,18 +140,6 @@ pub struct ConsoleEntry {
     pub text: String,
     pub url: Option<String>,
     pub ts: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkEntry {
-    pub id: String,
-    pub method: String,
-    pub url: String,
-    pub resource: Option<String>,
-    pub status: Option<u16>,
-    pub mime: Option<String>,
-    pub failed: Option<String>,
 }
 
 /// A request a tab's policies blocked: what it asked for, as what, and why.
