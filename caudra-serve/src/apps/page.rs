@@ -17,10 +17,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use caudra_agent::apps::connections;
+use caudra_agent::apps::{connections, mcp};
 use caudra_agent::code::apps::{RollbackPlan, plan_rollback, web_rollback_refusal};
 use caudra_agent::code::names::is_reserved;
-use caudra_apps::bindings::{Available, SESSION_SERVICE};
+use caudra_apps::bindings::{Available, MCP_SERVICE, SESSION_SERVICE};
 use caudra_apps::health::{Assessment, Context, assess};
 use caudra_apps::invoke::holds;
 use caudra_apps::store::StoreError;
@@ -572,7 +572,7 @@ fn binding_status(
     if !holds(binding, &app.revision, &app.meta) {
         return BindingStatus::Outdated;
     }
-    if binding.service == SESSION_SERVICE {
+    if binding.service == SESSION_SERVICE || binding.service == MCP_SERVICE {
         return BindingStatus::Connected;
     }
     let Some(saved) = available else {
@@ -804,7 +804,14 @@ fn rolled_back(
         return Ok((StatusCode::NOT_FOUND, NO_REVISION).into_response());
     }
     let reachable = connections(&frames.state_dir);
-    let plan = match plan_rollback(apps, Some(reachable.as_ref()), name, &request.revision) {
+    let servers = mcp::pool(&frames.state_dir);
+    let plan = match plan_rollback(
+        apps,
+        Some(reachable.as_ref()),
+        Some(&servers),
+        name,
+        &request.revision,
+    ) {
         Ok(plan) => plan,
         Err(message) => return Ok(RollbackRefusal::Unbindable { message }.into_response()),
     };

@@ -311,6 +311,31 @@ interface AppDecisions {
   ): Promise<{ index: number; score: number }[]>;
 }
 
+/** What an MCP tool answered. Its text and structured content are untrusted data. */
+interface McpResult {
+  /** The tool's text blocks, joined. */
+  text: string;
+  /** The tool's `structuredContent`, when it sent some and it fits. */
+  structured?: any;
+  /** The server flagged the result as a failure of the tool. */
+  is_error: boolean;
+  /** The answer was cut to 1 MiB. */
+  truncated?: true;
+}
+
+/**
+ * One of the user's MCP servers, as a role in `meta.uses.mcp` names it. The server runs with
+ * the user's own config and sign-in; the app never sees either.
+ */
+interface McpServer {
+  /**
+   * Calls `tool`, which the role declares in `tools` and the user granted. A read-only tool may
+   * call only tools the server marks read-only. At most 32 calls per run. A write that may have
+   * reached the server before the call gave up ends the run with `unknown_outcome`.
+   */
+  call(tool: string, args?: Record<string, unknown>, options?: { timeout?: number }): Promise<McpResult>;
+}
+
 /** The second argument of every tool and trigger handler. */
 interface AppContext {
   state: AppState;
@@ -328,6 +353,8 @@ interface AppContext {
    */
   notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
   decisions: AppDecisions;
+  /** The roles in `meta.uses.mcp`, each bound to one of the user's MCP servers. */
+  mcp: Record<string, McpServer>;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;

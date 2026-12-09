@@ -14,6 +14,7 @@
 
 pub mod decisions;
 pub mod host;
+pub mod mcp;
 pub mod skill;
 
 use std::collections::HashMap;

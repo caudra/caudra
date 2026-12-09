@@ -1,7 +1,20 @@
 import { expect, test } from "bun:test"
 
 import type { RunSummary } from "@/apps/api"
-import { durationText, lastRunText, needsIntegrations, nextTriggerText, NO_RUNS, reasonText, relativeTime, scheduleText, SESSION_SERVICE } from "@/apps/text"
+import {
+  boundText,
+  durationText,
+  grantText,
+  lastRunText,
+  MCP_SERVICE,
+  needsIntegrations,
+  nextTriggerText,
+  NO_RUNS,
+  reasonText,
+  relativeTime,
+  scheduleText,
+  SESSION_SERVICE,
+} from "@/apps/text"
 
 const NOW = 1_700_000_000_000
 const MINUTE_MS = 60_000
@@ -60,4 +73,20 @@ test("a removed connection says what to connect and sends the user to Integratio
 
 test("a message target without a session is fixed by the agent, not on Integrations", () => {
   expect(needsIntegrations({ kind: "unbound", role: "standup", service: SESSION_SERVICE })).toBe(false)
+})
+
+test("an MCP role without a server is fixed by the agent, not on Integrations", () => {
+  expect(needsIntegrations({ kind: "unbound", role: "tracker", service: MCP_SERVICE })).toBe(false)
+})
+
+test("an MCP binding names its server and says which tools may write", () => {
+  const binding = { service: MCP_SERVICE, connection: "linear", label: "linear", identity: "digest", methods: ["list_issues", "create_issue*"] }
+  expect(boundText(binding)).toBe("MCP linear")
+  expect(grantText(binding)).toBe("list_issues, create_issue (writes)")
+})
+
+test("a connection binding names its service and user, and lists its write methods", () => {
+  const binding = { service: "jira", connection: "jira-1", label: "acme", identity: "alice", methods: ["POST"] }
+  expect(boundText(binding)).toBe("acme (jira) as alice")
+  expect(grantText(binding)).toBe("POST")
 })

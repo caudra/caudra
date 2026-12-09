@@ -1,14 +1,15 @@
 //! What an app's tool reaches from an agent session: the system clock, the secrets the session's
 //! shell commands receive, requests through the installed transport under `[apps]`'s network
-//! policy, the user's connections and decision engine. A session's cancellation stops the call.
+//! policy, the user's connections, decision engine and MCP servers. A session's cancellation
+//! stops the call.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use caudra_apps::host::{NO_CONNECTIONS, Operation};
+use caudra_apps::host::{NO_CONNECTIONS, NO_MCP, Operation};
 use caudra_apps::{
     AppHost, ConnectionAnswer, ConnectionCall, DecisionCall, DecisionFailure, FailureKind,
-    HostFailure, HttpAnswer, OutboundRequest, Secret,
+    HostFailure, HttpAnswer, McpAnswer, McpCall, McpFailure, OutboundRequest, Secret,
 };
 use caudra_config::global_env_value;
 use caudra_config::shell_env::ShellEnvConfig;
@@ -20,6 +21,7 @@ use serde_json::Value;
 use smol::{Task, Timer};
 use workcell_js_runtime::StopHandle;
 
+use super::mcp::{self, McpPool};
 use super::{AppTransport, Connections, decisions, settings};
 use crate::cancel::CancelToken;
 use crate::secrets::SessionSecrets;
@@ -46,6 +48,7 @@ pub struct AgentAppHost {
     connections: Option<Arc<dyn Connections>>,
     /// Where the decision engine's service, log and spend live.
     state: Option<StateDir>,
+    mcp: Option<Arc<McpPool>>,
     cancel: CancelToken,
     watcher: Mutex<Option<Task<()>>>,
 }
@@ -63,14 +66,20 @@ impl AgentAppHost {
             allow_private_network: settings.config.allow_private_network,
             connections,
             state: None,
+            mcp: None,
             cancel,
             watcher: Mutex::default(),
         }
     }
 
-    /// Answers `ctx.decisions` from the engine active for `state`; without it, every call fails.
-    pub fn deciding_in(self, state: Option<StateDir>) -> Self {
-        Self { state, ..self }
+    /// Answers `ctx.decisions` from the engine active for `state` and `ctx.mcp` from its pool of
+    /// the user's MCP servers; without it, every such call fails.
+    pub fn serving_in(self, state: Option<StateDir>) -> Self {
+        Self {
+            mcp: state.as_ref().map(mcp::pool),
+            state,
+            ..self
+        }
     }
 
     fn lookup(&self, name: &str) -> Option<String> {
@@ -156,6 +165,15 @@ impl AppHost for AgentAppHost {
     fn decide(&self, call: DecisionCall) -> Result<Value, DecisionFailure> {
         let state = self.state.as_ref().ok_or_else(decisions::stateless)?;
         decisions::ask(&decisions::service(state)?, call, &self.cancel)
+    }
+
+    /// Asks no permission: the user granted the tools at publish or bind.
+    fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
+        let pool = self
+            .mcp
+            .as_ref()
+            .ok_or_else(|| HostFailure::new(FailureKind::Unavailable, NO_MCP))?;
+        pool.call(call, &self.cancel)
     }
 
     fn watch(&self, stop: StopHandle) {

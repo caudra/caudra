@@ -76,6 +76,7 @@ export const meta = {
 - `uses.sessions` (optional): `{ cwd: ["/home/alice"], message: ["@ci-watch"] }`, with at least one of the two. `cwd` lists the absolute directories a trigger's handler may open agent sessions in with `ctx.sessions.commission`. `message` lists the messaging names, each with its `@`, of the sessions `ctx.sessions.message` may write to. Publishing binds each name to the session that holds it then, and fails for a name no open session holds. The publish prompt shows the directories and each bound session, and marks a new or wider directory, a new name, or a binding that moves to another session. `true` is refused.
 - `uses.notify` (optional, default `false`): `true` lets trigger handlers call `ctx.notify`. The publish prompt marks it when you add it.
 - `uses.decisions` (optional, default `false`): `true` lets tools and handlers call `ctx.decisions`. The publish prompt marks it with the engine's host, or `(not configured)`.
+- `uses.mcp` (optional): roles, each one of the user's MCP servers: `{ tracker: { server: "linear", tools: ["list_issues", "create_issue"] } }`. The key is the role's name. `server` is the server's name in the user's global mcp.toml or hub, and defaults to the role's name. `tools` lists the tools the role may call, at least one. A project's `.caudra/mcp.toml` never counts.
 - `state_version` (optional, default `0`): see section 6.
 
 `uses.apps` is reserved for a later release and is refused for now.
@@ -96,6 +97,8 @@ interface AppContext {
   notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
   /** Needs `uses.decisions`: the user's decision engine. */
   decisions: AppDecisions;
+  /** The roles in `meta.uses.mcp`. */
+  mcp: Record<string, McpServer>;
   log(...parts: unknown[]): void;
   /** Unix milliseconds. */
   now(): number;
@@ -185,6 +188,28 @@ Every role may send GET and HEAD. Caudra treats them as reads, so a service whos
 A call through a connection that was removed, or that now signs in as another user than the one the role was bound to, throws a `"refused"` error before anything is sent: ask the user to bind the role again with `apps.bind`, or publish again. `apps.bind` binds for the revision its prompt shows and fails once the app was published again since.
 
 A connection call that runs out of time or is cancelled before it was sent throws a catchable `"timeout"`. A method other than GET or HEAD that may already have reached the service ends the call with the error kind `unknown_outcome`, which no `catch` hides, and its effect records `"outcome": "unknown"`. Never retry it blindly: read the service first.
+
+### MCP servers
+
+```ts
+interface McpServer {
+  /** Arguments must be an object. `timeout` is in seconds, at most 30. */
+  call(tool: string, args?: Record<string, unknown>, options?: { timeout?: number }): Promise<McpResult>;
+}
+
+interface McpResult {
+  text: string;
+  structured?: unknown;
+  /** The server says the tool failed. */
+  is_error: boolean;
+  /** The answer was over 1 MiB and was cut. */
+  truncated?: boolean;
+}
+```
+
+Publishing binds each role to its server, starts it to list its tools, and fails while the server is missing or disabled, or does not list a declared tool. Name another server with `apps.publish(dir, { mcp: { tracker: "<server>" } })`. Each tool the server does not mark `readOnlyHint` is granted as a write, and the prompt shows it with a `*`: `+ mcp tracker -> linear (list_issues, create_issue*)`. A read-only tool calls only tools granted as reads. A run makes at most 32 calls.
+
+A call through a server whose definition changed since the grant, or a tool granted as a read that the server now marks as a write, throws a `"refused"` error before anything is sent: publish again, or rebind with `apps.bind(name, role, "<server>")`. A server that was removed, is disabled, needs a sign-in on the MCP page, or did not start throws `"unavailable"` or `"refused"`. A write that times out or loses its server after it was sent ends the call with `unknown_outcome`, as a connection write does. The run log records the role, server, tool and any error, never the arguments or the answer. `apps.try` refuses every call. In a test, script each call in order: `"mcp": [{ "role": "tracker", "tool": "list_issues", "arguments": { … }, "text": "…", "structured": { … } }]`, or `{ "role", "tool", "error": "unavailable" }`. A call the list does not script, or an entry no call made, fails the case.
 
 ### Triggers
 

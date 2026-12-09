@@ -7,12 +7,15 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use caudra_apps::testing::{TEST_NOW_MS, UNASKED_DECISIONS, UNKNOWN_OUTCOME, UNSCRIPTED_DECISION};
+use caudra_apps::testing::{
+    TEST_NOW_MS, UNASKED_DECISIONS, UNKNOWN_OUTCOME, UNMADE_MCP, UNSCRIPTED_DECISION,
+    UNSCRIPTED_MCP,
+};
 use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
     AppHost, AppLimits, Apps, Bundle, Caller, ConnectionAnswer, ConnectionCall, ConnectionReply,
     ErrorKind, HostFailure, HttpAnswer, InvokeError, OutboundRequest, Secret, StoreError,
-    TRIAL_CONNECTION, TRIAL_SECRET, TrialState, TriggerPolicy, run_tests, validate,
+    TRIAL_CONNECTION, TRIAL_MCP, TRIAL_SECRET, TrialState, TriggerPolicy, run_tests, validate,
 };
 use caudra_storage::StateDir;
 use caudra_storage::apps::{
@@ -996,6 +999,83 @@ fn a_fixture_test_fails_on_decisions_it_does_not_script(decisions: Value, wanted
     assert!(
         failures.iter().any(|failure| failure.starts_with(wanted)),
         "{failures:?}"
+    );
+}
+
+const ISSUES_SOURCE: &str = r#"export const meta = {
+  name: "issues",
+  description: "Lists open issues.",
+  tools: { open: { description: "Lists open issues.", input: { type: "object" }, read_only: true } },
+  uses: { mcp: { tracker: { server: "linear", tools: ["list_issues"] } } },
+};
+
+export async function open(_input: {}, ctx: AppContext) {
+  const listed = await ctx.mcp.tracker.call("list_issues", { state: "open" });
+  return { text: listed.text, count: listed.structured?.count ?? null };
+}
+"#;
+
+fn issues_bundle(test: Option<Value>) -> Bundle {
+    let mut files = vec![(APP_SOURCE.to_owned(), ISSUES_SOURCE.as_bytes().to_vec())];
+    files.extend(test.map(|test| ("tests/case.json".to_owned(), test.to_string().into_bytes())));
+    Bundle::new(files).unwrap()
+}
+
+fn listed_issues(arguments: Value) -> Value {
+    json!({ "role": "tracker", "tool": "list_issues", "arguments": arguments, "text": "PROJ-1", "structured": { "count": 1 } })
+}
+
+#[test]
+fn a_fixture_test_scripts_the_mcp_answers() {
+    let bundle = issues_bundle(Some(json!({
+        "tool": "open",
+        "mcp": [listed_issues(json!({ "state": "open" }))],
+        "expect": {
+            "result": { "text": "PROJ-1", "count": 1 },
+            "effects": [{ "kind": "mcp", "role": "tracker", "server": "linear", "tool": "list_issues" }],
+        },
+    })));
+
+    let failures = run_tests(&bundle).unwrap().remove(0).failures;
+
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test_case(json!([]), UNSCRIPTED_MCP ; "a_call_past_the_script")]
+#[test_case(json!([listed_issues(json!({ "state": "closed" }))]), UNSCRIPTED_MCP ; "other_arguments")]
+#[test_case(json!([listed_issues(json!({ "state": "open" })), listed_issues(json!({}))]), UNMADE_MCP ; "a_call_never_made")]
+fn a_fixture_test_fails_on_mcp_calls_it_does_not_script(mcp: Value, wanted: &str) {
+    let bundle = issues_bundle(Some(json!({ "tool": "open", "mcp": mcp })));
+
+    let failures = run_tests(&bundle).unwrap().remove(0).failures;
+
+    assert!(
+        failures.iter().any(|failure| failure.starts_with(wanted)),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn a_trial_reaches_no_mcp_server() {
+    let root = private_dir();
+    let state_dir = StateDir::from_path(root.path().to_path_buf());
+    let database = Arc::new(Mutex::new(SessionDatabase::open(&state_dir).unwrap()));
+    let apps = Apps::new(&state_dir, database, AppLimits::default()).unwrap();
+
+    let tried = apps
+        .try_draft(
+            &issues_bundle(None),
+            "open",
+            json!({}),
+            TrialState::Empty,
+            &Host::default(),
+        )
+        .unwrap();
+
+    assert!(
+        matches!(&tried.result, Err(error) if error.message.contains(TRIAL_MCP)),
+        "{:?}",
+        tried.result
     );
 }
 

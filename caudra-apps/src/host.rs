@@ -15,6 +15,7 @@ use url::Url;
 pub use workcell_js_runtime::StopHandle;
 
 use crate::decisions::{DecisionCall, DecisionFailure};
+use crate::mcp::{McpAnswer, McpCall, McpFailure};
 
 /// The longest a request may take, and the default.
 pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,6 +72,14 @@ pub trait AppHost: Send + Sync {
     /// timeout, and answers what the engine judged in the `code` tool's `decisions` shape.
     fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
         Err(HostFailure::new(FailureKind::Unavailable, NO_DECISIONS).into())
+    }
+
+    /// Calls `call.tool` on the user's MCP server `call.server` within `call.timeout`, once the
+    /// server's definition still has the digest `call.authority` and still lists the tool as
+    /// the grant allows. A write that may have reached the server before the call gave up fails
+    /// as [`FailureKind::UnknownOutcome`].
+    fn mcp(&self, _call: McpCall) -> Result<McpAnswer, McpFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_MCP).into())
     }
 
     /// Receives the running call's stop handle; stopping it ends the call as cancelled.
@@ -309,6 +318,11 @@ pub const NO_DECISIONS: &str = "decisions are unavailable in this process";
 /// What a draft's host answers for any decision call: a trial spends nothing on the user's engine.
 pub const TRIAL_DECISIONS: &str = "decisions are not available to apps.try; test with scripted decisions in tests/*.json or publish the app";
 
+/// What a host without MCP servers answers an MCP call.
+pub const NO_MCP: &str = "MCP servers are unavailable in this process";
+/// What a draft's host answers for any MCP call: no one granted unpublished code a server.
+pub const TRIAL_MCP: &str = "MCP servers are not available to apps.try; test with scripted mcp answers in tests/*.json or publish the app";
+
 /// What a host without connections answers a connection call.
 pub const NO_CONNECTIONS: &str = "connections are unavailable in this process";
 /// What a draft's host answers for any connection call: no one granted unpublished code one.
@@ -337,6 +351,10 @@ impl AppHost for WithoutSecrets<'_> {
 
     fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
         Err(HostFailure::new(FailureKind::Refused, TRIAL_DECISIONS).into())
+    }
+
+    fn mcp(&self, _call: McpCall) -> Result<McpAnswer, McpFailure> {
+        Err(HostFailure::new(FailureKind::Refused, TRIAL_MCP).into())
     }
 
     fn watch(&self, stop: StopHandle) {

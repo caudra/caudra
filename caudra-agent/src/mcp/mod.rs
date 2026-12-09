@@ -69,9 +69,9 @@ use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 use self::config::STDIO_TRANSPORT;
 use self::config::{
     McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary, McpServerInfo, McpServerStatus,
-    OauthClientConfig, RawServerConfig, RawTransport, ServerConfig, Transport, authority_digest,
-    complete, load_config, load_config_from, marked_authority_digest, merge_lent, parse_server,
-    requires_project_trust, resolve_http_addresses, review_summary, risky_ip, security_digest,
+    OauthClientConfig, RawServerConfig, RawTransport, ServerConfig, Transport, complete,
+    load_config, load_config_from, merge_lent, parse_server, requires_project_trust,
+    resolve_http_addresses, review_summary, risky_ip, security_digest, server_authority,
     transport_kind,
 };
 use self::elicitor::ElicitorFactory;
@@ -1271,6 +1271,22 @@ impl McpHandle {
         self.index.load().read_only(name)
     }
 
+    /// The tools `server` lists now by their own names, in name order, each with whether it
+    /// says it only reads (`readOnlyHint`), whoever runs it.
+    pub fn server_tools(&self, server: &str) -> Vec<(String, bool)> {
+        let prefix = format!("{server}{SEPARATOR}");
+        let mut tools: Vec<_> = self
+            .index
+            .load()
+            .tools
+            .values()
+            .filter(|tool| tool.qualified_name.starts_with(&prefix))
+            .map(|tool| (tool.raw_name.clone(), tool.meta.annotations.read_only()))
+            .collect();
+        tools.sort();
+        tools
+    }
+
     pub fn interned_name(&self, name: &str) -> Arc<str> {
         self.index
             .load()
@@ -1445,6 +1461,11 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
 /// [`start_with_config`] that starts the manager even with no servers.
 pub fn start_rereadable(config: McpConfig) -> McpHandle {
     start_manager(config, StateDir::resolve().ok())
+}
+
+/// [`start_rereadable`] on `state_dir` rather than the one this process resolves.
+pub fn start_in(config: McpConfig, state_dir: StateDir) -> McpHandle {
+    start_manager(config, Some(state_dir))
 }
 
 fn start_with_config_and_state(
@@ -2245,10 +2266,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
                 .cloned()
                 .unwrap_or_else(|| Revocation::new("", LentMcpAuth::None, None))
         });
-        let authority_digest = match lend.as_ref().and_then(Revocation::url_mark) {
-            Some(mark) => marked_authority_digest(&raw, mark),
-            None => authority_digest(source, &raw),
-        };
+        let authority_digest = server_authority(source, &raw, lend.as_ref());
         let refused = lent
             .then(|| {
                 lent_refusal(
@@ -2596,6 +2614,8 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Publi
 /// The authority every stub session's server runs under.
 #[cfg(debug_assertions)]
 pub const STUB_AUTHORITY: &str = "stub-authority";
+#[cfg(debug_assertions)]
+const STUB_SERVER: &str = "stub";
 
 /// Session for dispatch-level tests outside this module, built through the
 /// real `publish` path so it can't drift from production index construction.
@@ -2690,20 +2710,40 @@ pub fn recognised_stub_session(
         },
         ..Default::default()
     };
-    let tools = tools
-        .iter()
+    let tools = annotated_stub_tools(
+        tools
+            .iter()
+            .map(|(qualified, read_only)| ((*qualified).to_owned(), *read_only)),
+    );
+    stub_session_from(Some(discovery), tools, Some(result), None, Vec::new())
+}
+
+/// A running server `name` whose tools are `(name, annotated read-only)` and whose every
+/// `tools/call` answers `result`.
+#[cfg(debug_assertions)]
+pub fn stub_server(name: &str, tools: &[(&str, bool)], result: Value) -> McpHandle {
+    let tools = annotated_stub_tools(
+        tools
+            .iter()
+            .map(|(tool, read_only)| (format!("{name}{SEPARATOR}{tool}"), *read_only)),
+    );
+    stub_handle_from(name, None, tools, Some(result), None, Vec::new())
+}
+
+#[cfg(debug_assertions)]
+fn annotated_stub_tools(tools: impl Iterator<Item = (String, bool)>) -> Vec<McpToolDef> {
+    tools
         .map(|(qualified, read_only)| {
             let meta = McpToolMeta {
                 annotations: ToolAnnotations {
-                    read_only_hint: Some(*read_only),
+                    read_only_hint: Some(read_only),
                     ..Default::default()
                 },
                 ..Default::default()
             };
-            stub_tool(qualified, "", meta)
+            stub_tool(&qualified, "", meta)
         })
-        .collect();
-    stub_session_from(Some(discovery), tools, Some(result), None, Vec::new())
+        .collect()
 }
 
 #[cfg(debug_assertions)]
@@ -2728,9 +2768,28 @@ fn stub_session_from(
     resources: Option<(ResourceLists, Value)>,
     prompts: Vec<McpPromptDef>,
 ) -> McpSession {
+    McpSession::new(stub_handle_from(
+        STUB_SERVER,
+        discovery,
+        tools,
+        result,
+        resources,
+        prompts,
+    ))
+}
+
+#[cfg(debug_assertions)]
+fn stub_handle_from(
+    name: &str,
+    discovery: Option<ServerDiscovery>,
+    tools: Vec<McpToolDef>,
+    result: Option<Value>,
+    resources: Option<(ResourceLists, Value)>,
+    prompts: Vec<McpPromptDef>,
+) -> McpHandle {
     let (resources, read) = resources.unzip();
     let entry = ServerEntry {
-        name: "stub".into(),
+        name: name.into(),
         config: None,
         transport_kind: STDIO_TRANSPORT,
         origin: PathBuf::new(),
@@ -2748,7 +2807,7 @@ fn stub_session_from(
         trust_rejected: false,
         status: McpServerStatus::Running,
         transport: Some(Arc::new(StubTransport {
-            name: Arc::from("stub"),
+            name: Arc::from(name),
             result,
             read,
         })),
@@ -2770,12 +2829,12 @@ fn stub_session_from(
     let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
     let snapshot = Arc::<Published>::default();
     publish(&inner, &index, &snapshot);
-    McpSession::new(McpHandle {
+    McpHandle {
         cmd_tx: flume::unbounded().0,
         index,
         snapshot,
         ready_rx: flume::bounded(0).1,
-    })
+    }
 }
 
 /// One set of running servers, with how many sessions share it.
@@ -2919,7 +2978,7 @@ mod tests {
     use caudra_config::{PermissionsConfig, ToolKey};
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::state::project_scope;
-    use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport};
+    use config::{RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, authority_digest};
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(unix)]
     use std::time::Instant;

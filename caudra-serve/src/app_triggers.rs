@@ -57,8 +57,8 @@ use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
     ConnectionCall, DecisionCall, DecisionFailure, FailureKind, Fired, HostFailure, HttpAnswer,
-    MessageRequest, NotifyRequest, OutboundRequest, Received, Reply, Secret, ToolSpec,
-    TriggerPolicy, Unreceived,
+    McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest, Received,
+    Reply, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
@@ -682,6 +682,10 @@ impl AppHost for TriggerHost<'_> {
         self.host.decide(call)
     }
 
+    fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
+        self.host.mcp(call)
+    }
+
     fn watch(&self, stop: StopHandle) {
         self.host.watch(stop);
     }
@@ -858,7 +862,7 @@ impl Triggers {
                     Some(connections(&self.state_dir)),
                     cancel.clone(),
                 )
-                .deciding_in(Some(self.state_dir.clone())),
+                .serving_in(Some(self.state_dir.clone())),
                 apps: &apps,
                 commissioner: &self.commissioner,
                 mail: self.mail.as_deref(),
@@ -1107,11 +1111,13 @@ mod tests {
 
     use axum::response::IntoResponse;
     use caudra_agent::AgentMode;
+    use caudra_agent::apps::mcp::{install, stub_pool};
     use caudra_agent::apps::shared;
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::apps::TRIGGER_ASKED;
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
-    use caudra_apps::bindings::{Holder, session_binding};
+    use caudra_apps::bindings::{Holder, mcp_binding, session_binding};
+    use caudra_apps::meta::McpRole;
     use caudra_apps::sessions::framed_prompt;
     use caudra_apps::testing::TEST_MESSAGE_STATUS;
     use caudra_apps::webhook::{
@@ -1211,6 +1217,28 @@ mod tests {
     const BELL: &str = "bell";
     const TEXT_MARK: &str = "TEXT";
     const BELL_TEXT: &str = "It is on the hour.";
+    const READER: &str = "reader";
+    const TRACKER: &str = "tracker";
+    const LINEAR: &str = "linear";
+    const LIST_ISSUES: &str = "list_issues";
+    const ISSUE: &str = "PROJ-1 Fix reconnect";
+    const READER_SOURCE: &str = r#"export const meta = {
+  name: "reader",
+  description: "Reads the issues every hour.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
+  uses: { mcp: { tracker: { server: "linear", tools: ["list_issues"] } } },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  const answer = await ctx.mcp.tracker.call("list_issues", { team: "core" });
+  await ctx.state.put("issues", answer.text);
+}
+"#;
 
     const TELLER_SOURCE: &str = r#"export const meta = {
   name: "teller",
@@ -1922,6 +1950,60 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             let outcome = runs[0].outcome.as_deref().unwrap_or_default();
             assert!(outcome.contains(reason), "{outcome}");
         }
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_handler_calls_the_mcp_tool_its_role_was_granted() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
+        let runtime = Runtime::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_path_buf());
+        let pool = Arc::new(stub_pool(
+            LINEAR,
+            &[(LIST_ISSUES, true)],
+            json!({ "content": [{ "type": "text", "text": ISSUE }] }),
+        ));
+        install(&state_dir, Arc::clone(&pool));
+        let server = pool.server(LINEAR, &CancelToken::none()).unwrap().unwrap();
+        let role = McpRole {
+            name: TRACKER.to_owned(),
+            server: Some(LINEAR.to_owned()),
+            tools: vec![LIST_ISSUES.to_owned()],
+        };
+        let apps = shared(&state_dir).unwrap();
+        apps.publish(
+            &bundle(READER_SOURCE),
+            None,
+            &[mcp_binding(&role, &server, "").unwrap()],
+        )
+        .unwrap();
+        let triggers = Triggers::new(
+            state_dir,
+            Commissioner::new(
+                |_, _, _| false,
+                runtime.handle().clone(),
+                StatusFeed::default(),
+            ),
+            None,
+            None,
+        );
+
+        triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
+
+        let runs = trigger_runs(&apps, READER);
+        let [run] = &runs[..] else {
+            panic!("{RUN_AS_TRIGGER}: {runs:?}");
+        };
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.outcome);
+        let effects: Value = serde_json::from_str(run.effects.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            effects,
+            json!([{ "kind": "mcp", "role": TRACKER, "server": LINEAR, "tool": LIST_ISSUES }])
+        );
+        assert_eq!(pool.observed(LINEAR).unwrap().calls, 0);
         println!("{OWN_CONFIG_DONE}");
     }
 

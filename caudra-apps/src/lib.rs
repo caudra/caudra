@@ -11,6 +11,7 @@ pub mod health;
 pub mod host;
 mod http;
 pub mod invoke;
+pub mod mcp;
 pub mod meta;
 pub mod notify;
 pub mod schedule;
@@ -30,12 +31,13 @@ pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Progra
 pub use host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
     ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
-    Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS, TRIAL_SECRET,
+    Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS, TRIAL_MCP, TRIAL_SECRET,
 };
 pub use invoke::{
     AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,
     UiAuthority,
 };
+pub use mcp::{McpAnswer, McpCall, McpCause, McpFailure};
 pub use meta::{
     AppMeta, COMMISSION_FINISHED, MetaError, Sessions, ToolSpec, TriggerKind, TriggerSpec, Uses,
     WebhookScheme, parse_app,

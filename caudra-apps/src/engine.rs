@@ -27,6 +27,7 @@ use crate::host::{
     AppHost, CommissionRequest, FailureKind, MessageRequest, Method, NotifyRequest, Redactor,
 };
 use crate::http::{self, Refusal as HttpRefusal};
+use crate::mcp::{self, McpCause};
 use crate::meta::{
     AppMeta, MetaError, ToolSpec, Uses, commission_handler, compile_schema, parse_app,
 };
@@ -67,6 +68,8 @@ const SYNC_MESSAGE: &str = "message";
 const SYNC_NOTIFY: &str = "notify";
 const SYNC_DECIDE: &str = "decide";
 const SYNC_RERANK: &str = "rerank";
+const SYNC_MCP_ROLES: &str = "mcp_roles";
+const SYNC_MCP: &str = "mcp";
 
 pub const POLLS_EXCEEDED: &str = "the call used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the call ran past its wall-time limit";
@@ -177,6 +180,20 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<DecisionCause>,
     },
+    /// A tool called on an MCP server a role is bound to. Never holds the arguments or the
+    /// result.
+    Mcp {
+        role: String,
+        server: String,
+        tool: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
+        /// `unknown` when a write may have reached the server before the call gave up on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<Outcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<McpCause>,
+    },
 }
 
 /// What is known of whether a connection call took effect, when that is in doubt.
@@ -272,6 +289,7 @@ enum Outbound {
     Message(MessageRequest),
     Notify(NotifyRequest),
     Decision(decisions::Pending),
+    Mcp(mcp::Pending),
 }
 
 /// What a `ctx` call came to: its reply, a failure the tool may catch, or the end of the call.
@@ -294,6 +312,7 @@ struct Shared {
     messages: u32,
     notifications: u32,
     decisions: u32,
+    mcp_calls: u32,
     limits: AppLimits,
     calls: u32,
     logs: Vec<String>,
@@ -534,6 +553,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         messages: 0,
         notifications: 0,
         decisions: 0,
+        mcp_calls: 0,
         limits: limits.clone(),
         calls: 0,
         logs: Vec::new(),
@@ -633,7 +653,8 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                 },
                 unredacted @ (Effect::Message { .. }
                 | Effect::Notify { .. }
-                | Effect::Decision { .. }) => unredacted,
+                | Effect::Decision { .. }
+                | Effect::Mcp { .. }) => unredacted,
             })
             .collect(),
         logs: shared.logs.iter().map(|line| redactor.text(line)).collect(),
@@ -699,6 +720,7 @@ fn drive(
                 };
                 decisions::perform(pending, host, origin, time_left, redactor)
             }
+            Outbound::Mcp(pending) => mcp::perform(pending, host, time_left, redactor),
         };
         effects.push(performed.effect);
         if let Some(halt) = performed.halt {
@@ -905,6 +927,27 @@ impl Shared {
                     .map_err(refused)?;
                 self.decisions += 1;
                 self.pending.push_back(Outbound::Decision(pending));
+                Ok(Value::Null)
+            }
+            SYNC_MCP_ROLES => Ok(self
+                .uses
+                .mcp
+                .iter()
+                .map(|role| Value::String(role.name.clone()))
+                .collect()),
+            SYNC_MCP => {
+                let role = string(take(0), SYNC_MCP)?;
+                let pending = mcp::check(
+                    &role,
+                    take(1),
+                    &self.uses,
+                    &self.bindings,
+                    self.read_only,
+                    self.mcp_calls,
+                )
+                .map_err(refused)?;
+                self.mcp_calls += 1;
+                self.pending.push_back(Outbound::Mcp(pending));
                 Ok(Value::Null)
             }
             other => Err(Refusal::Stop(

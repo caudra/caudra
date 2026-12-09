@@ -9,7 +9,7 @@ use caudra_storage::id::AppRunId;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::bindings::{Available, SESSION_SERVICE};
+use crate::bindings::{Available, MCP_SERVICE, SESSION_SERVICE};
 use crate::engine::{ErrorKind, ToolError};
 use crate::invoke::{Apps, InvokeError, holds};
 use crate::meta::AppMeta;
@@ -303,6 +303,7 @@ pub fn assess(
                 .iter()
                 .filter(|binding| {
                     binding.service != SESSION_SERVICE
+                        && binding.service != MCP_SERVICE
                         && holds(binding, revision, meta)
                         && !available.iter().any(|saved| {
                             saved.id == binding.connection && saved.identity == binding.identity
@@ -389,8 +390,14 @@ fn unbound<'a>(
         .message_targets()
         .iter()
         .map(|target| (target.as_str(), SESSION_SERVICE));
+    let servers = meta
+        .uses
+        .mcp
+        .iter()
+        .map(|role| (role.name.as_str(), MCP_SERVICE));
     roles
         .chain(targets)
+        .chain(servers)
         .filter(move |(role, service)| !bound(role, service))
         .map(|(role, service)| Reason::Unbound {
             role: role.to_owned(),

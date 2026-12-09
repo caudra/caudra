@@ -3,6 +3,9 @@ import type { PillTone } from "@/lib/state-tone"
 
 /** The service a message target's binding names: a session, never a saved connection. */
 export const SESSION_SERVICE = "session"
+/** The service of a binding that grants an MCP server's tools, each one that may write marked with WRITE_MARK. */
+export const MCP_SERVICE = "mcp"
+const WRITE_MARK = "*"
 export const NO_RUNS = "No runs yet"
 const SECOND_MS = 1000
 const MINUTE_MS = 60 * SECOND_MS
@@ -101,8 +104,9 @@ export function reasonText(reason: HealthReason): { title: string; advice: strin
     case "run_stalled":
       return { title: `${reason.tool} started ${relativeTime(reason.started_at)} and never finished`, advice: STALLED_ADVICE }
     case "unbound":
-      return reason.service === SESSION_SERVICE
-        ? { title: `${reason.role} has no session to send messages to`, advice: `Ask the agent to bind ${reason.role} with apps.bind.` }
+      if (reason.service === SESSION_SERVICE) return { title: `${reason.role} has no session to send messages to`, advice: `Ask the agent to bind ${reason.role} with apps.bind.` }
+      return reason.service === MCP_SERVICE
+        ? { title: `Role ${reason.role} has no MCP server`, advice: `Ask the agent to publish the app again or bind ${reason.role} with apps.bind.` }
         : {
             title: `Role ${reason.role} has no ${reason.service} connection`,
             advice: `Connect ${reason.service} on the Integrations page, then ask the agent to bind ${reason.role} with apps.bind.`,
@@ -122,9 +126,24 @@ export function reasonText(reason: HealthReason): { title: string; advice: strin
   }
 }
 
+type Bound = { service: string; connection: string; label: string; identity: string; methods: string[] }
+
+/** What a role is bound to, such as "MCP linear" or "acme (jira) as alice". */
+export function boundText(binding: Bound): string {
+  const name = binding.label || binding.connection
+  if (binding.service === MCP_SERVICE) return `MCP ${name}`
+  return `${name} (${binding.service})${binding.identity ? ` as ${binding.identity}` : ""}`
+}
+
+/** What a binding lets the role send: its write methods, or an MCP server's tools, each that may write said so. */
+export function grantText(binding: Pick<Bound, "service" | "methods">): string {
+  if (binding.service !== MCP_SERVICE) return binding.methods.join(", ")
+  return binding.methods.map((tool) => (tool.endsWith(WRITE_MARK) ? `${tool.slice(0, -WRITE_MARK.length)} (writes)` : tool)).join(", ")
+}
+
 /** Whether fixing `reason` starts on the Integrations page. */
 export function needsIntegrations(reason: HealthReason): boolean {
-  return reason.kind === "connection_gone" || (reason.kind === "unbound" && reason.service !== SESSION_SERVICE)
+  return reason.kind === "connection_gone" || (reason.kind === "unbound" && reason.service !== SESSION_SERVICE && reason.service !== MCP_SERVICE)
 }
 
 /** How far `at` is from `now`, such as "3 hours ago" or "in 5 minutes". */

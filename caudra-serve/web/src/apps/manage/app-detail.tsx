@@ -4,7 +4,7 @@ import { ArrowLeftIcon, ExternalLinkIcon, MessageSquarePlusIcon, Trash2Icon } fr
 import { toast } from "sonner"
 
 import { RevisionChanged, type AppBinding, type AppDetail, type RunStatus } from "@/apps/api"
-import { RUN_STATUS, shortDigest } from "@/apps/text"
+import { boundText, grantText, MCP_SERVICE, RUN_STATUS, shortDigest } from "@/apps/text"
 import { byteSize } from "@/chat/tools/output"
 import { useAppDetail, useAppRuns } from "@/headless/use-apps"
 import { errorMessage } from "@/lib/error-message"
@@ -79,8 +79,9 @@ function Connections({ bindings }: { bindings: AppBinding[] }) {
           <li key={binding.role} className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-sm" data-testid="app-connection" data-status={binding.status}>
             <span className="font-medium">{binding.role}</span>
             <span className="text-muted-foreground">
-              {binding.label || binding.connection} ({binding.service}){binding.identity && ` as ${binding.identity}`}
+              {boundText(binding)}
             </span>
+            {binding.service === MCP_SERVICE && <span className="text-xs text-muted-foreground">{grantText(binding)}</span>}
             <StatusPill size="sm" tone={tone} label={label} />
             {binding.status !== "connected" && binding.status !== "unknown" && (
               <Link to="/hub/integrations" className="ml-auto text-xs underline underline-offset-2 hover:no-underline pointer-coarse:py-2">

@@ -871,6 +871,64 @@ pub(super) fn merge_lent(merged: &mut McpConfig, errors: &mut McpConfigErrors, l
     }
 }
 
+/// The user's own servers: the global mcp.toml's and the ones the managing hub lends, never a
+/// project's.
+pub fn load_user_config() -> (McpConfig, McpConfigErrors) {
+    let mut merged = McpConfig::default();
+    let global_dir = global_config_dir();
+    let mut errors = McpConfigErrors::new(global_dir.clone().unwrap_or_default());
+    if let Some(global_dir) = global_dir {
+        merge_config(
+            &mut merged,
+            &mut errors,
+            &global_dir.join(MCP_FILE),
+            McpConfigSource::Global,
+        );
+    }
+    merge_lent(&mut merged, &mut errors, lent_mcp());
+    (merged, errors)
+}
+
+impl McpConfig {
+    /// A config of `name` alone, as this one defines it.
+    pub fn only(&self, name: &str) -> Option<Self> {
+        self.mcp.contains_key(name).then(|| Self {
+            mcp: entry_of(&self.mcp, name),
+            origins: entry_of(&self.origins, name),
+            sources: entry_of(&self.sources, name),
+            project_root: None,
+            lent_bindings: entry_of(&self.lent_bindings, name),
+        })
+    }
+
+    /// The authority `name` runs under, as the manager that starts it computes it.
+    pub fn authority(&self, name: &str) -> Option<String> {
+        let raw = self.mcp.get(name)?;
+        let source = self.sources.get(name).copied().unwrap_or_default();
+        Some(server_authority(source, raw, self.lent_bindings.get(name)))
+    }
+}
+
+fn entry_of<T: Clone>(map: &HashMap<String, T>, name: &str) -> HashMap<String, T> {
+    map.get_key_value(name)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .into_iter()
+        .collect()
+}
+
+/// What a server answers for: [`marked_authority_digest`] for one the hub lends at a URL it
+/// hides, else [`authority_digest`].
+pub fn server_authority(
+    source: McpConfigSource,
+    server: &RawServerConfig,
+    lend: Option<&Revocation>,
+) -> String {
+    match lend.and_then(Revocation::url_mark) {
+        Some(mark) => marked_authority_digest(server, mark),
+        None => authority_digest(source, server),
+    }
+}
+
 /// `load_config` for a reload. One unreadable or invalid file fails the whole
 /// load, so the caller keeps the servers it runs instead of dropping that file's.
 pub fn try_load_config(cwd: &Path) -> Result<McpConfig, McpConfigErrors> {

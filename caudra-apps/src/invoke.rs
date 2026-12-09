@@ -24,7 +24,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
-use crate::bindings::{SESSION_SERVICE, stand_ins};
+use crate::bindings::{MCP_SERVICE, SESSION_SERVICE, granted_tool, stand_ins};
 use crate::bundle::{Bundle, BundleError};
 use crate::engine::{
     AppLimits, Call, Effect, EngineError, ErrorKind, Execution, Program, ToolError, execute,
@@ -905,6 +905,15 @@ pub fn holds(binding: &AppBinding, revision: &Revision, meta: &AppMeta) -> bool 
     binding.revision == revision.digest
         || (binding.service == SESSION_SERVICE
             && meta.uses.message_targets().contains(&binding.role))
+        || (binding.service == MCP_SERVICE
+            && meta.uses.mcp_role(&binding.role).is_some_and(|declared| {
+                declared.tools.iter().all(|tool| {
+                    binding
+                        .methods
+                        .iter()
+                        .any(|granted| granted_tool(granted).0 == tool)
+                })
+            }))
         || meta.uses.role(&binding.role).is_some_and(|declared| {
             declared.service == binding.service
                 && declared
@@ -932,4 +941,52 @@ fn render(diagnostics: &[Diagnostic]) -> String {
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+    use crate::meta::parse_app;
+
+    const ROLE: &str = "tracker";
+    const LIST: &str = "list_issues";
+    const CREATE_WRITE: &str = "create_issue*";
+
+    #[test_case(&[LIST], &[LIST] => true ; "same_tools")]
+    #[test_case(&[LIST], &[LIST, CREATE_WRITE] => true ; "fewer_tools")]
+    #[test_case(&[LIST, "create_issue"], &[LIST, CREATE_WRITE] => true ; "write_mark_ignored")]
+    #[test_case(&[LIST, "create_issue"], &[LIST] => false ; "an_ungranted_tool")]
+    fn an_mcp_binding_holds_for_another_revision_that_reaches_no_further(
+        declared: &[&str],
+        granted: &[&str],
+    ) -> bool {
+        let tools = declared
+            .iter()
+            .map(|tool| format!("\"{tool}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!(
+            "export const meta = {{ name: \"issues\", description: \"Issues\", tools: {{ run: {{ description: \"Run\", input: {{ type: \"object\" }} }} }}, uses: {{ mcp: {{ {ROLE}: {{ tools: [{tools}] }} }} }} }};\nexport async function run() {{}}\n"
+        );
+        let meta = parse_app(&source).unwrap().meta;
+        let binding = AppBinding {
+            role: ROLE.to_owned(),
+            service: MCP_SERVICE.to_owned(),
+            connection: ROLE.to_owned(),
+            label: ROLE.to_owned(),
+            identity: String::new(),
+            methods: granted.iter().map(|tool| (*tool).to_owned()).collect(),
+            revision: "earlier".to_owned(),
+            granted_at: 0,
+        };
+        let revision = Revision {
+            digest: "later".to_owned(),
+            tree: String::new(),
+            published_at: 0,
+            state_version: 0,
+        };
+        holds(&binding, &revision, &meta)
+    }
 }
