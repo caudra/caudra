@@ -78,7 +78,7 @@ test("a refusal reads as the stale words, plainer words for its kind, or what th
 })
 
 test("the hub library's entries group by kind, by name", () => {
-  const entry = (id: string, kind: "skill" | "command", name: string) => ({ id, kind, name, revision: "r", holders: [] })
+  const entry = (id: string, kind: "skill" | "command", name: string) => ({ id, kind, name, revision: "r", source: "library" as const, all_nodes: false, holders: [] })
   const groups = entriesByKind({ revision: "1", entries: [entry("b", "skill", "zeta"), entry("a", "skill", "alpha"), entry("c", "command", "deploy")] })
   expect([groups.skills.map((listed) => listed.name), groups.profiles, groups.commands.map((listed) => listed.name)]).toEqual([["alpha", "zeta"], [], ["deploy"]])
 })

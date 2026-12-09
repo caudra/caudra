@@ -55,6 +55,8 @@ const SEGMENT_REFUSED: [char; 3] = [PATH_SEPARATOR, '\\', ':'];
 pub(crate) const STAGING_PREFIX: &str = ".caudra-library-";
 const DESCRIPTION_FIELD: &str = "description";
 const NAME_FIELD: &str = "name";
+const FRONTMATTER_FENCE: &str = "---";
+const NAME_QUOTES: [char; 2] = ['"', '\''];
 /// What a new file is made with: only its owner reads it. A replaced file
 /// keeps the mode it had.
 pub(crate) const FILE_MODE: u32 = 0o600;
@@ -627,6 +629,61 @@ fn same_name(frontmatter_name: Option<&str>, name: &str) -> Result<(), LibraryEr
     }
 }
 
+/// `files` of the entry `from` of `kind` saved as `to`: a frontmatter `name`
+/// still `from`, in a skill's SKILL.md or a command's file, names `to`.
+pub(crate) fn renamed_files(
+    kind: Kind,
+    from: &str,
+    to: &str,
+    mut files: Vec<EntryFile>,
+) -> Vec<EntryFile> {
+    if from == to {
+        return files;
+    }
+    for file in &mut files {
+        let named = match kind {
+            Kind::Skill => file.path == SKILL_FILE,
+            Kind::Command => true,
+            Kind::Profile => false,
+        };
+        let renamed = named
+            .then(|| str::from_utf8(&file.bytes).ok())
+            .flatten()
+            .and_then(|text| renamed_frontmatter(text, from, to));
+        if let Some(text) = renamed {
+            file.bytes = text.into_bytes();
+        }
+    }
+    files
+}
+
+/// `text` with the `name` line of its frontmatter naming `to`, or `None`
+/// when it has no frontmatter `name` that is `from`.
+fn renamed_frontmatter(text: &str, from: &str, to: &str) -> Option<String> {
+    let mut lines = text.split_inclusive('\n');
+    let fence = lines.next()?;
+    if fence.trim_end() != FRONTMATTER_FENCE {
+        return None;
+    }
+    let mut start = fence.len();
+    for line in lines {
+        let content = line.trim_end();
+        if content == FRONTMATTER_FENCE {
+            return None;
+        }
+        let named = content
+            .strip_prefix(NAME_FIELD)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .map(|value| value.trim().trim_matches(NAME_QUOTES));
+        if named == Some(from) {
+            let (before, after) = (&text[..start], &text[start + content.len()..]);
+            return Some(format!("{before}{NAME_FIELD}: {to}{after}"));
+        }
+        start += line.len();
+    }
+    None
+}
+
 /// The description of the entry `files` make, or why the session's loader
 /// would skip or refuse it.
 pub(crate) fn describe(
@@ -1102,7 +1159,7 @@ mod tests {
     use super::file_mode;
     use super::{
         EntryFile, Kind, LibraryError, MAX_ENTRY_ID_BYTES, MAX_NAME_BYTES, MAX_SKILL_BYTES, OwnId,
-        checked_files, checked_layout, is_entry_name, is_hub_entry_id, revision_of,
+        checked_files, checked_layout, is_entry_name, is_hub_entry_id, renamed_files, revision_of,
     };
 
     const NAME: &str = "review";
@@ -1225,6 +1282,19 @@ mod tests {
             !valid,
             "{checked:?}"
         );
+    }
+
+    #[test_case(Kind::Skill, SKILL_FILE_NAME, NAMED_SKILL_TEXT, "---\nname: audit\ndescription: d\n---\nbody\n" ; "skill_named_alike")]
+    #[test_case(Kind::Skill, SKILL_FILE_NAME, "---\nname: \"review\"\r\n---\nbody\n", "---\nname: audit\r\n---\nbody\n" ; "skill_quoted_with_crlf")]
+    #[test_case(Kind::Skill, SKILL_FILE_NAME, OTHER_NAMED_SKILL_TEXT, OTHER_NAMED_SKILL_TEXT ; "skill_named_otherwise")]
+    #[test_case(Kind::Skill, SKILL_FILE_NAME, "---\ndescription: d\n---\nname: review\n", "---\ndescription: d\n---\nname: review\n" ; "name_after_the_frontmatter")]
+    #[test_case(Kind::Skill, SCRIPT, NAMED_SKILL_TEXT, NAMED_SKILL_TEXT ; "skill_file_other_than_skill_md")]
+    #[test_case(Kind::Command, COMMAND_FILE_NAME, NAMED_COMMAND_TEXT, "---\nname: audit\n---\nReview $ARGUMENTS\n" ; "command_named_alike")]
+    #[test_case(Kind::Profile, COMMAND_FILE_NAME, NAMED_COMMAND_TEXT, NAMED_COMMAND_TEXT ; "profile")]
+    fn a_rename_renames_the_frontmatter_name(kind: Kind, path: &str, text: &str, expected: &str) {
+        let renamed = renamed_files(kind, NAME, RENAMED, vec![file(path, text.as_bytes())]);
+
+        assert_eq!(renamed, [file(path, expected.as_bytes())]);
     }
 
     #[test]

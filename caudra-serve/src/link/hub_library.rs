@@ -737,6 +737,7 @@ async fn import(
         }
         let all_nodes = all_nodes.unwrap_or(true);
         let name = rename.unwrap_or_else(|| from.clone());
+        let files = store::renamed_files(kind, &from, &name, files);
         let entry = add(links, kind, name, files, all_nodes)?;
         tracing::info!(acting = ?principal.acting(), id = %entry.id, %node, kind = kind.manifest_kind(), %from, name = %entry.name, all_nodes, "imported a node's entry into the hub library");
         created_reply(links, &entry)

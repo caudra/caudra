@@ -99,8 +99,10 @@ export function rowsOf(reply: AssignmentsReply, resource: HubResource, online: (
 }
 
 /** Whether the user may change `row`: a node that holds the resource can always lose it, and one the hub manages can
- * gain it while the hub may lend it and the node never refused it. */
-export const changeable = (row: NodeRow, lendable: boolean) => row.holds || (row.managed && lendable && row.refused === undefined)
+ * gain it while the hub may lend it and the node never refused it. While `allNodes`, a library entry goes to every
+ * node the hub manages, so none of those changes. */
+export const changeable = (row: NodeRow, lendable: boolean, allNodes = false) =>
+  !(allNodes && row.managed) && (row.holds || (row.managed && lendable && row.refused === undefined))
 
 /** The rows whose label or id holds every word of `query`. */
 export function matching(rows: readonly NodeRow[], query: string): NodeRow[] {
@@ -229,8 +231,8 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const chooseHub = (on: boolean) => setHubEdit(hub === undefined || on === hubOn ? null : on)
 
   /** Chooses every changeable row matching the search, and this hub's, or none of them once all are chosen. */
-  const chooseMatching = (lendable: boolean) => {
-    const shown = matching(rows, query).filter((row) => changeable(row, lendable))
+  const chooseMatching = (lendable: boolean, allNodes = false) => {
+    const shown = matching(rows, query).filter((row) => changeable(row, lendable, allNodes))
     const withHub = hub?.changeable === true
     const on = !(shown.every(chosen) && (!withHub || hubChosen))
     setEdits(shown.reduce((next, row) => edited(next, row, on), new Map(edits)))

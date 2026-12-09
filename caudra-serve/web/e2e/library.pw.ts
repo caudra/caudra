@@ -5,7 +5,7 @@ import { appendFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/pr
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { sameNameWarning, THIS_HUB } from "../client/src/library/text"
+import { SOURCE_LABELS } from "../client/src/library/text"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
@@ -18,6 +18,18 @@ const SYNC_TIMEOUT = 30_000
 const STOP_TIMEOUT = 5_000
 const FIRST_DESCRIPTION = "Reviews a diff before it lands."
 const EDITED_DESCRIPTION = "Reviews a diff the way the team agreed."
+const ZIPPED_DESCRIPTION = "Writes release notes from the log."
+const CRC_POLYNOMIAL = 0xedb88320
+const ZIP_DOS_DATE = 0x21
+const ZIP_VERSION = 20
+const LOCAL_HEADER = 0x04034b50
+const CENTRAL_HEADER = 0x02014b50
+const END_OF_CENTRAL = 0x06054b50
+const CRC_TABLE = Array.from({ length: 256 }, (_, byte) => {
+  let crc = byte
+  for (let bit = 0; bit < 8; bit++) crc = crc & 1 ? (crc >>> 1) ^ CRC_POLYNOMIAL : crc >>> 1
+  return crc >>> 0
+})
 
 interface Runtime { binary: string; env: NodeJS.ProcessEnv; project: string }
 interface NodeMachine { dir: string; root: string; env: NodeJS.ProcessEnv }
@@ -129,11 +141,71 @@ function holder(entry: Locator, node: string) {
   return entry.locator(`[data-testid="hub-library-holder"][data-holder="${node}"]`)
 }
 
-test("a skill written on the hub goes into the hub library, back to the hub as hub:<name>, follows an edit, and copies to a node", async ({ page }, info) => {
-  test.setTimeout(300_000)
+function crc32(bytes: Buffer): number {
+  let crc = 0xffffffff
+  for (const byte of bytes) crc = CRC_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8)
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+/** A zip that stores each of `files`, by path, uncompressed. */
+function zipped(files: Record<string, string>): Buffer {
+  const parts: Buffer[] = []
+  const directory: Buffer[] = []
+  let offset = 0
+  for (const [path, text] of Object.entries(files)) {
+    const name = Buffer.from(path)
+    const data = Buffer.from(text)
+    const crc = crc32(data)
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(LOCAL_HEADER, 0)
+    local.writeUInt16LE(ZIP_VERSION, 4)
+    local.writeUInt16LE(ZIP_DOS_DATE, 12)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(data.length, 18)
+    local.writeUInt32LE(data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    const central = Buffer.alloc(46)
+    central.writeUInt32LE(CENTRAL_HEADER, 0)
+    central.writeUInt16LE(ZIP_VERSION, 4)
+    central.writeUInt16LE(ZIP_VERSION, 6)
+    central.writeUInt16LE(ZIP_DOS_DATE, 14)
+    central.writeUInt32LE(crc, 16)
+    central.writeUInt32LE(data.length, 20)
+    central.writeUInt32LE(data.length, 24)
+    central.writeUInt16LE(name.length, 28)
+    central.writeUInt32LE(offset, 42)
+    parts.push(local, name, data)
+    directory.push(central, name)
+    offset += local.length + name.length + data.length
+  }
+  const listing = Buffer.concat(directory)
+  const count = Object.keys(files).length
+  const end = Buffer.alloc(22)
+  end.writeUInt32LE(END_OF_CENTRAL, 0)
+  end.writeUInt16LE(count, 8)
+  end.writeUInt16LE(count, 10)
+  end.writeUInt32LE(listing.length, 12)
+  end.writeUInt32LE(offset, 16)
+  return Buffer.concat([...parts, listing, end])
+}
+
+const skillText = (name: string, description: string) => `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the diff and say what breaks.\n`
+
+/** Reloads the hub library until `check` passes, as holders settle only once the nodes answer. */
+async function settled(page: Page, check: () => Promise<void>) {
+  await expect(async () => {
+    await page.getByTestId("hub-library-refresh").click()
+    await check()
+  }).toPass({ timeout: SYNC_TIMEOUT })
+}
+
+test("the hub's own skill shows as its own, reaches every managed node, and the library imports, uploads and deletes in bulk", async ({ page }, info) => {
+  test.setTimeout(420_000)
   const hub = await runtime()
   const name = `e2e-review-${info.project.name}`
+  const zippedName = `e2e-notes-${info.project.name}`
   const boxLabel = `library box ${info.project.name}`
+  const renamed = `${name}-library-box-${info.project.name}`
   const machine = await nodeMachine(hub, info.project.name)
   let box: ChildProcess | undefined
   try {
@@ -142,7 +214,7 @@ test("a skill written on the hub goes into the hub library, back to the hub as h
     const linked = await linkNode(page, hub, machine, boxLabel)
     box = linked.node
 
-    await test.step("write a skill on the hub's own node page", async () => {
+    await test.step("a skill written on the hub's own node page is the hub library's own", async () => {
       await openLibrary(page, "self")
       await page.getByTestId("library-new-skills").click()
       const confirm = page.getByTestId("library-first-skill-confirm")
@@ -150,54 +222,40 @@ test("a skill written on the hub goes into the hub library, back to the hub as h
       await expect(confirm.or(editor)).toBeVisible()
       if (await confirm.isVisible()) await confirm.click()
       await editor.getByTestId("library-editor-name").fill(name)
-      await replaceText(page, `---\nname: ${name}\ndescription: ${FIRST_DESCRIPTION}\n---\n\nRead the diff and say what breaks.\n`)
+      await replaceText(page, skillText(name, FIRST_DESCRIPTION))
       await editor.getByTestId("library-editor-save").click()
       await expect(editor).toHaveCount(0)
       await expect(ownRow(page, name).getByTestId("library-entry-description")).toHaveText(FIRST_DESCRIPTION)
-    })
 
-    await test.step("import it into the hub library", async () => {
       await page.goto("/hub/library")
-      await page.getByTestId("hub-library-import-open").click()
-      const dialog = page.getByTestId("hub-library-import")
-      await dialog.getByTestId("hub-library-import-entry").click()
-      await page.getByRole("option", { name, exact: true }).click()
-      await expect(dialog.getByTestId("hub-library-import-name")).toHaveValue(name)
-      await dialog.getByTestId("hub-library-import-save").click()
-      await expect(dialog).toHaveCount(0)
-      await expect(hubEntry(page, name).getByTestId("hub-library-entry-description")).toHaveText(FIRST_DESCRIPTION)
+      await expect(hubEntry(page, name)).toHaveAttribute("data-source", "own")
+      await expect(hubEntry(page, name).getByTestId("hub-library-source")).toHaveText(SOURCE_LABELS.own)
     })
 
-    await test.step("give it to this hub, which keeps its own of the name beside the hub copy", async () => {
-      await hubEntry(page, name).getByTestId("manage-nodes").click()
-      const dialog = page.getByTestId("manage-nodes-dialog")
-      await dialog.getByTestId("manage-nodes-hub").getByRole("checkbox").check()
-      await dialog.getByTestId("manage-nodes-review").click()
-      await dialog.getByTestId("manage-nodes-save").click()
-      await expect(dialog.getByTestId("manage-nodes-same-name")).toHaveText(sameNameWarning(THIS_HUB, name))
-      await dialog.getByTestId("manage-nodes-done").click()
-      await expect(async () => {
-        await page.getByTestId("hub-library-refresh").click()
-        await expect(holder(hubEntry(page, name), "self")).toHaveAttribute("data-status", "current", { timeout: 1_000 })
-      }).toPass({ timeout: SYNC_TIMEOUT })
-
-      await openLibrary(page, "self")
-      const copy = page.locator(`[data-testid="library-hub"][data-name="hub:${name}"]`)
-      await expect(copy.getByTestId("library-entry-description")).toHaveText(FIRST_DESCRIPTION)
-      await expect(ownRow(page, name)).toBeVisible()
-    })
-
-    await test.step("an edit of the hub entry reaches the hub's copy", async () => {
-      await page.goto("/hub/library")
+    await test.step("an edit in the hub library edits the hub's own file", async () => {
       await hubEntry(page, name).getByTestId("hub-library-edit").click()
       const editor = page.getByTestId("library-editor")
       await expect(editor.getByTestId("library-editor-text")).toBeVisible()
-      await replaceText(page, `---\nname: ${name}\ndescription: ${EDITED_DESCRIPTION}\n---\n\nRead the diff and say what breaks.\n`)
+      await replaceText(page, skillText(name, EDITED_DESCRIPTION))
       await editor.getByTestId("library-editor-save").click()
       await expect(editor).toHaveCount(0)
       await expect(hubEntry(page, name).getByTestId("hub-library-entry-description")).toHaveText(EDITED_DESCRIPTION)
+      await openLibrary(page, "self")
+      await expect(ownRow(page, name).getByTestId("library-entry-description")).toHaveText(EDITED_DESCRIPTION)
+    })
+
+    await test.step("All managed nodes puts it in the node's From the hub list", async () => {
+      await page.goto("/hub/library")
+      const toggle = hubEntry(page, name).getByTestId("hub-library-all-nodes")
+      await toggle.click()
+      await expect(toggle).toHaveAttribute("data-state", "checked")
+      await settled(page, async () => {
+        const reached = holder(hubEntry(page, name), linked.id)
+        await expect(reached).toHaveAttribute("data-via", "all_nodes", { timeout: 1_000 })
+        await expect(reached).toHaveAttribute("data-status", "current", { timeout: 1_000 })
+      })
       await expect(async () => {
-        await openLibrary(page, "self")
+        await openLibrary(page, linked.id)
         await expect(page.locator(`[data-testid="library-hub"][data-name="hub:${name}"]`).getByTestId("library-entry-description")).toHaveText(EDITED_DESCRIPTION, { timeout: 1_000 })
       }).toPass({ timeout: SYNC_TIMEOUT })
     })
@@ -207,7 +265,59 @@ test("a skill written on the hub goes into the hub library, back to the hub as h
       await copyTo(page, name, linked.id, boxLabel, "create")
       await copyTo(page, name, linked.id, boxLabel, "replace")
       await openLibrary(page, linked.id)
-      await expect(ownRow(page, name).getByTestId("library-entry-description")).toHaveText(FIRST_DESCRIPTION)
+      await expect(ownRow(page, name).getByTestId("library-entry-description")).toHaveText(EDITED_DESCRIPTION)
+    })
+
+    await test.step("import the node's skill, renamed past the hub's own of the name", async () => {
+      await page.goto("/hub/library")
+      await page.getByTestId("hub-library-import-open").click()
+      const wizard = page.getByTestId("library-import")
+      await wizard.locator(`[data-testid="library-import-node"][data-node="${linked.id}"]`).getByRole("checkbox").check()
+      await wizard.getByTestId("library-import-next").click()
+      await wizard.locator(`[data-testid="library-import-entry"][data-key="${linked.id}:skills:${name}"]`).getByRole("checkbox").check()
+      await wizard.getByTestId("library-import-next").click()
+      await expect(wizard).toHaveAttribute("data-step", "clashes")
+      const clash = wizard.locator(`[data-testid="library-import-clash"][data-key="${linked.id}:skills:${name}"]`)
+      await clash.getByTestId("library-import-choice-rename").click()
+      await expect(clash.getByTestId("library-import-rename")).toHaveValue(renamed)
+      await wizard.getByTestId("library-import-next").click()
+      await wizard.getByTestId("library-import-run").click()
+      await expect(wizard.getByTestId("library-import-result")).toHaveAttribute("data-outcome", "created")
+      await wizard.getByTestId("library-import-done").click()
+      await expect(wizard).toHaveCount(0)
+      await expect(hubEntry(page, renamed)).toHaveAttribute("data-source", "library")
+      await expect(hubEntry(page, renamed).getByTestId("hub-library-entry-description")).toHaveText(EDITED_DESCRIPTION)
+    })
+
+    await test.step("upload a zip into the hub library", async () => {
+      await page.getByTestId("hub-library-upload-open").click()
+      const wizard = page.getByTestId("library-upload")
+      await wizard.getByTestId("library-upload-files-input").setInputFiles({
+        name: "pack.zip",
+        mimeType: "application/zip",
+        buffer: zipped({ [`pack/skills/${zippedName}/SKILL.md`]: skillText(zippedName, ZIPPED_DESCRIPTION) }),
+      })
+      await expect(wizard).toHaveAttribute("data-step", "review")
+      await expect(wizard.getByTestId("library-upload-entry")).toHaveAttribute("data-name", zippedName)
+      await wizard.getByTestId("library-upload-run").click()
+      await expect(wizard.getByTestId("library-upload-result")).toHaveAttribute("data-outcome", "created")
+      await wizard.getByTestId("library-upload-done").click()
+      await expect(wizard).toHaveCount(0)
+      await expect(hubEntry(page, zippedName).getByTestId("hub-library-entry-description")).toHaveText(ZIPPED_DESCRIPTION)
+    })
+
+    await test.step("delete both from the action bar", async () => {
+      for (const entry of [renamed, zippedName]) await hubEntry(page, entry).getByTestId("hub-library-select").check()
+      await page.getByTestId("hub-library-selection-bar").getByTestId("hub-library-bulk-delete").click()
+      const dialog = page.getByTestId("hub-library-bulk")
+      await expect(dialog.getByTestId("hub-library-bulk-deleting").locator("li")).toHaveCount(2)
+      await dialog.getByTestId("hub-library-bulk-run").click()
+      await expect(dialog.locator('[data-testid="hub-library-bulk-results-row"][data-ok="true"]')).toHaveCount(2)
+      await dialog.getByTestId("hub-library-bulk-done").click()
+      await expect(dialog).toHaveCount(0)
+      await expect(hubEntry(page, renamed)).toHaveCount(0)
+      await expect(hubEntry(page, zippedName)).toHaveCount(0)
+      await expect(hubEntry(page, name)).toBeVisible()
     })
   } finally {
     await stop(box)

@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from "react"
 
-import { HUB_KIND, KIND_OF_HUB, LIBRARY_KINDS, type HubLibraryEntry, type HubLibraryReply, type LibraryKind } from "@/library/api"
-import { deleted, imported, STALE_LIBRARY } from "@/library/text"
-import { libraryRefusal, type LibraryOutcome } from "@/headless/use-node-library"
-import type { NodeId } from "@/lib/node"
+import { KIND_OF_HUB, LIBRARY_KINDS, type HubLibraryEntry, type HubLibraryReply, type LibraryKind, type SameNameOnNode } from "@/library/api"
+import { allNodesSwitched, deleted, STALE_LIBRARY, STALE_SWITCH } from "@/library/text"
+import { libraryRefusal, refusedStale } from "@/headless/use-node-library"
 import { useApp } from "@/store"
 
 /** The hub library's entries by kind, each kind's by name. */
@@ -12,12 +11,15 @@ export function entriesByKind(reply: HubLibraryReply | null): Record<LibraryKind
   return Object.fromEntries(LIBRARY_KINDS.map((kind) => [kind, entries.filter((entry) => KIND_OF_HUB[entry.kind] === kind)])) as Record<LibraryKind, HubLibraryEntry[]>
 }
 
-/** The skills, system prompts and commands the hub keeps, with who holds each, read again after each change. */
+/** The skills, system prompts and commands the hub keeps, its own files among them, with who holds each, read again
+ * after each change. */
 export function useHubLibrary() {
   const client = useApp((state) => state.libraryClient)
   const [reply, setReply] = useState<HubLibraryReply | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [sameNames, setSameNames] = useState<SameNameOnNode[]>([])
+  const [switching, setSwitching] = useState<ReadonlySet<string>>(new Set())
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -40,15 +42,21 @@ export function useHubLibrary() {
   /** Says `message` on the page and reads the library again, after a dialog changed it. */
   const changed = (message: string) => {
     setFailure(null)
+    setSameNames([])
     setNotice(message)
     void reload()
   }
 
   return {
+    client,
     reply,
     groups: entriesByKind(reply),
     failure,
     notice,
+    /** The entries a change gave to holders that keep their own of the same kind and name. */
+    sameNames,
+    sawSameNames: setSameNames,
+    switching,
     reload,
     changed,
     remove: async (entry: HubLibraryEntry) => {
@@ -63,13 +71,22 @@ export function useHubLibrary() {
         await reload()
       }
     },
-    importEntry: async (node: NodeId, kind: LibraryKind, name: string, rename?: string): Promise<LibraryOutcome> => {
+    /** Switches whether every node the hub manages holds `entry`, against the library revision the page read. */
+    setAllNodes: async (entry: HubLibraryEntry, on: boolean) => {
+      if (reply === null) return
+      setNotice(null)
+      setFailure(null)
+      setSameNames([])
+      setSwitching((current) => new Set([...current, entry.id]))
       try {
-        const entry = await client.importEntry(node, HUB_KIND[kind], name, rename)
-        changed(imported(entry.name))
-        return { done: true }
+        const switched = await client.hubAllNodes(entry.id, on, reply.revision)
+        setNotice(allNodesSwitched(entry.name, on))
+        setSameNames(switched.same_name_on_node ?? [])
       } catch (error) {
-        return { done: false, message: libraryRefusal(error) }
+        setFailure(refusedStale(error) ? STALE_SWITCH : libraryRefusal(error))
+      } finally {
+        setSwitching((current) => new Set([...current].filter((id) => id !== entry.id)))
+        await reload()
       }
     },
   }

@@ -124,12 +124,15 @@ export interface ManagedResource {
   hub?: HubRow
   /** The resources a node holds at most one of alongside this one, which giving it this one switches from. */
   siblings?: Sibling[]
+  /** Why every node this hub manages holds it whatever is chosen here, said on each of their rows: a library entry
+   * that goes to all of them. */
+  allNodes?: string
   onChanged: () => void
 }
 
 /** Which nodes may use one of the hub's credentials or models, changed for many nodes at once: choose the nodes, check
  * the plan, then read what the hub did for each. `onChanged` hears each save. */
-export function ManageNodesDialog({ resource, name, lendable, unlendable, sharingWarning, hub, siblings, onChanged, open, onOpenChange, opener }: ManagedResource & { open: boolean; onOpenChange: (open: boolean) => void; opener: RefObject<HTMLButtonElement | null> }) {
+export function ManageNodesDialog({ resource, name, lendable, unlendable, sharingWarning, hub, siblings, allNodes, onChanged, open, onOpenChange, opener }: ManagedResource & { open: boolean; onOpenChange: (open: boolean) => void; opener: RefObject<HTMLButtonElement | null> }) {
   const flow = useManageNodes(resource, open, onChanged, hub, siblings)
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -152,7 +155,7 @@ export function ManageNodesDialog({ resource, name, lendable, unlendable, sharin
           {flow.step !== "targets" && <h3 ref={heading} tabIndex={-1} className="sr-only">{STEP_LABELS[flow.step]}</h3>}
           {flow.failure && <Notice tone="danger" role="alert" data-testid="manage-nodes-failed">{flow.failure}</Notice>}
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}
-          {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} name={name} lendable={lendable} unlendable={unlendable} hub={hub} />}
+          {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} name={name} lendable={lendable} unlendable={unlendable} hub={hub} allNodes={allNodes} />}
           {flow.step === "review" && <Review flow={flow} hub={hub} name={name} warning={sharingWarning !== undefined && sharersAfter > 1 ? sharingWarning : undefined} />}
           {flow.step === "results" && <Results results={flow.results} switched={flow.switched} siblings={siblings ?? []} hubResult={flow.hubResult} hub={hub} label={flow.label} />}
           {flow.step === "results" && flow.sameNames.length > 0 && (
@@ -211,11 +214,13 @@ function HubTarget({ flow, hub, id }: { flow: Flow; hub: HubRow; id: string }) {
 /** This hub's row, when it has one, then the searchable list of paired nodes, each a box that gives or takes the
  * resource. Select all reaches this hub's row too. While no node may gain the resource, only the nodes that still
  * hold it are listed, so each can lose it. */
-function Targets({ flow, resource, name, lendable, unlendable, hub }: { flow: Flow; resource: HubResource; name: string; lendable: boolean; unlendable?: string; hub?: HubRow }) {
+function Targets({ flow, resource, name, lendable, unlendable, hub, allNodes }: { flow: Flow; resource: HubResource; name: string; lendable: boolean; unlendable?: string; hub?: HubRow; allNodes?: string }) {
   const id = useId()
   const listed = lendable ? flow.rows : flow.rows.filter((row) => row.holds)
   const shown = matching(listed, flow.query)
-  const open = shown.filter((row) => changeable(row, lendable))
+  const toAll = allNodes !== undefined
+  const fixed = (row: NodeRow) => toAll && row.managed
+  const open = shown.filter((row) => changeable(row, lendable, toAll))
   const withHub = hub?.changeable === true
   const choices = open.length + (withHub ? 1 : 0)
   const chosen = open.filter(flow.chosen).length + (withHub && flow.hubChosen ? 1 : 0)
@@ -240,7 +245,7 @@ function Targets({ flow, resource, name, lendable, unlendable, hub }: { flow: Fl
           </div>
           {open.length > 0 && (
             <div className="flex items-center gap-3">
-              <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => flow.chooseMatching(lendable)} data-testid="manage-nodes-all" />
+              <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => flow.chooseMatching(lendable, toAll)} data-testid="manage-nodes-all" />
               <Label htmlFor={`${id}-all`}>{flow.query.trim() === "" ? SELECT_ALL : SELECT_MATCHING}</Label>
             </div>
           )}
@@ -251,11 +256,11 @@ function Targets({ flow, resource, name, lendable, unlendable, hub }: { flow: Fl
       {shown.length === 0 && <p className="text-muted-foreground">{NO_MATCH}</p>}
       <ul className="flex flex-col divide-y">
         {shown.map((row) => {
-          const chosen = flow.chosen(row)
-          const detail = rowDetail(row, resource, name, lendable, unlendable, chosen)
+          const chosen = fixed(row) || flow.chosen(row)
+          const detail = allNodes !== undefined && row.managed ? allNodes : rowDetail(row, resource, name, lendable, unlendable, chosen)
           return (
             <li key={row.id} className="flex items-start gap-3 py-2.5" data-testid="manage-nodes-row" data-node={row.id}>
-              <Checkbox id={`${id}-${row.id}`} checked={chosen} disabled={!changeable(row, lendable)} onCheckedChange={(checked) => flow.choose(row, checked === true)} aria-describedby={detail ? `${id}-${row.id}-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
+              <Checkbox id={`${id}-${row.id}`} checked={chosen} disabled={!changeable(row, lendable, toAll)} onCheckedChange={(checked) => flow.choose(row, checked === true)} aria-describedby={detail ? `${id}-${row.id}-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
               <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words">{row.label}</Label>

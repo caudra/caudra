@@ -1,6 +1,6 @@
 import { lazy, Suspense, useId, useMemo, useState, type FormEvent, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
-import { PlusIcon, SearchIcon } from "lucide-react"
+import { DownloadIcon, PlusIcon, SearchIcon, UploadIcon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
@@ -12,12 +12,15 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { Field, Section } from "#web/env/env-sections"
 import { CopyDialog } from "#web/library/copy-dialog"
+import { ImportWizard } from "#web/library/import-wizard"
+import { UploadWizard } from "#web/library/upload-wizard"
 import { nodeSource, type EditorSource } from "@/headless/use-library-editor"
 import { entryMatches, useNodeLibrary, type NodeLibrary } from "@/headless/use-node-library"
 import { LIBRARY_KINDS, type LibraryEntry, type LibraryKind, type LibraryListing } from "@/library/api"
 import {
   actionsFor,
   ADD,
+  ADD_ALL_TO_HUB,
   ADD_TO_HUB,
   ADD_TO_HUB_DETAIL,
   BUILTIN_SECTION,
@@ -52,10 +55,11 @@ import {
   SEARCH_LIBRARY,
   SYMLINK,
   SYMLINK_DETAIL,
+  UPLOAD_ENTRIES,
   VIEW,
   VIEW_ON_HUB,
 } from "@/library/text"
-import type { NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 
 /** The editor, loaded the first time one opens, as it brings CodeMirror. */
@@ -204,6 +208,9 @@ export function NodeLibraryPage({ node }: { node: NodeId }) {
   const [copying, setCopying] = useState<{ kind: LibraryKind; name: string } | null>(null)
   const [adding, setAdding] = useState<{ kind: LibraryKind; name: string } | null>(null)
   const [deleting, setDeleting] = useState<{ kind: LibraryKind; entry: LibraryEntry } | null>(null)
+  const [importing, setImporting] = useState(false)
+  const [uploading, setUploading] = useState(false)
+  const importPreset = useMemo(() => ({ node, all: true }), [node])
   const source = useMemo<EditorSource | null>(() => (editing === null ? null : nodeSource(client, node, editing.kind, editing.name)), [client, node, editing])
   const actions: KindActions = {
     edit: (kind, name, readOnly = false) => setEditing({ kind, name, readOnly }),
@@ -217,7 +224,19 @@ export function NodeLibraryPage({ node }: { node: NodeId }) {
   }
   return (
     <div className="flex flex-col gap-3" data-testid="node-library">
-      <p className="text-sm text-muted-foreground">{NODE_LIBRARY_DETAIL}</p>
+      <div className="flex flex-wrap items-start gap-2">
+        <p className="flex-1 text-sm text-muted-foreground">{NODE_LIBRARY_DETAIL}</p>
+        {view.state === "ready" && view.canWrite && (
+          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setUploading(true)} data-testid="library-upload-open">
+            <UploadIcon />{UPLOAD_ENTRIES}
+          </Button>
+        )}
+        {view.state === "ready" && node !== SELF_NODE && (
+          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setImporting(true)} data-testid="library-add-all-to-hub">
+            <DownloadIcon />{ADD_ALL_TO_HUB}
+          </Button>
+        )}
+      </div>
       {library.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="library-notice">{library.notice}</p>}
       {library.failure && <Notice tone="danger" role="alert" data-testid="library-failed">{library.failure}</Notice>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_LIBRARY}</p>}
@@ -263,6 +282,8 @@ export function NodeLibraryPage({ node }: { node: NodeId }) {
         testId="library-first-skill-confirm"
       />
       {copying && <CopyDialog source={node} kind={copying.kind} name={copying.name} open onOpenChange={(open) => { if (!open) setCopying(null) }} />}
+      {importing && <ImportWizard open preset={importPreset} onOpenChange={(open) => setImporting(open)} />}
+      {uploading && <UploadWizard open node={node} onOpenChange={(open) => { setUploading(open); if (!open) library.reread() }} />}
       {adding && <AddToHubDialog library={library} kind={adding.kind} name={adding.name} onClose={() => setAdding(null)} />}
       <ConfirmAction
         open={deleting !== null}
