@@ -1298,8 +1298,15 @@ fn a_write_no_grant_allows_is_refused_whoever_calls(principal: Principal, id: Op
                 .unwrap()
                 .occurrences;
             assert_eq!(claimed.len(), 1);
-            apps.fire(&claimed[0], TIMER_HOLDER, &policy, &host, &|_, _| None)
-                .unwrap_err()
+            apps.fire(
+                &claimed[0],
+                TIMER_HOLDER,
+                &policy,
+                &host,
+                &|_, _| None,
+                &|_, _, _| Ok(()),
+            )
+            .unwrap_err()
         }
         _ => apps
             .invoke(

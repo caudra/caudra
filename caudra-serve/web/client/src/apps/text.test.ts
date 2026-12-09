@@ -79,6 +79,15 @@ test("an MCP role without a server is fixed by the agent, not on Integrations", 
   expect(needsIntegrations({ kind: "unbound", role: "tracker", service: MCP_SERVICE })).toBe(false)
 })
 
+test.each([
+  [{ kind: "mcp_server_gone", role: "tracker", server: "linear", cause: "disabled" }, "Role tracker uses MCP server linear, which is disabled"],
+  [{ kind: "mcp_unusable", role: "tracker", server: "linear", cause: "sign_in" }, "Role tracker cannot use MCP server linear: it needs you to sign in"],
+  [{ kind: "decisions_unavailable", cause: "credential" }, "The app cannot ask the decision engine: its key is missing"],
+] as const)("%o reads %p and is not fixed on Integrations", (reason, title) => {
+  expect(reasonText(reason).title).toBe(title)
+  expect(needsIntegrations(reason)).toBe(false)
+})
+
 test("an MCP binding names its server and says which tools may write", () => {
   const binding = { service: MCP_SERVICE, connection: "linear", label: "linear", identity: "digest", methods: ["list_issues", "create_issue*"] }
   expect(boundText(binding)).toBe("MCP linear")

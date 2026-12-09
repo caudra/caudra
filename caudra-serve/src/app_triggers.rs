@@ -46,11 +46,14 @@ use axum::extract::{Path as RoutePath, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use caudra_agent::apps::health::Dependencies;
 use caudra_agent::apps::host::AgentAppHost;
 use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
+use caudra_apps::health::preflight;
 use caudra_apps::host::StopHandle;
+use caudra_apps::meta::AppMeta;
 use caudra_apps::notify::{PUSH_OFF, QUEUED as NOTICE_QUEUED};
 use caudra_apps::sessions::framed_prompt;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
@@ -58,10 +61,11 @@ use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
     ConnectionCall, DecisionCall, DecisionFailure, FailureKind, Fired, HostFailure, HttpAnswer,
     McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest, Received,
-    Reply, Secret, ToolSpec, TriggerPolicy, Unreceived,
+    Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
+use caudra_storage::apps::AppBinding;
 use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -76,7 +80,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::{AcpInput, AcpOutput, SOCKET_LIMITS};
 use crate::events::StatusFeed;
 use crate::mail_ingress::MailIngress;
-use crate::push::{AppNotice, AppNotices, NoticesBusy};
+use crate::push::{AppNotice, AppNotices, NoticeTitle, NoticesBusy};
 use crate::routes::AppState;
 
 pub(crate) const WEBHOOK_PATH: &str = "/apps/webhooks/{app}/{trigger}";
@@ -664,7 +668,7 @@ impl AppHost for TriggerHost<'_> {
         };
         let notice = AppNotice {
             app: self.app.to_owned(),
-            title: request.title,
+            title: NoticeTitle::Handler(request.title),
             text: request.text,
         };
         notices
@@ -874,8 +878,13 @@ impl Triggers {
             let denied = |spec: &ToolSpec, event: &Value| {
                 trigger_refusal(load_global_permissions(), &occurrence.app, spec, event)
             };
+            let ready = |meta: &AppMeta, revision: &Revision, bindings: &[AppBinding]| {
+                let dependencies = Dependencies::read(&self.state_dir);
+                let context = dependencies.context(clock(), apps.stalled_after());
+                preflight(meta, revision, bindings, &context)
+            };
             let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
-            match apps.fire(occurrence, &self.holder, &policy, &host, &denied) {
+            match apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready) {
                 Ok(Fired::Ran(invocation)) => {
                     tracing::info!(%app, %trigger, occurrence = %key, run = %invocation.run, "an app's trigger ran");
                 }
@@ -884,6 +893,9 @@ impl Triggers {
                 }
                 Ok(Fired::Failed(reason)) => {
                     tracing::warn!(%app, %trigger, occurrence = %key, %reason, "an app's trigger occurrence failed before its run started");
+                }
+                Ok(Fired::NeedsSetup(detail)) => {
+                    tracing::info!(%app, %trigger, occurrence = %key, %detail, "refused an app's trigger occurrence: the app needs setup");
                 }
                 Ok(Fired::LeaseLost) => {
                     tracing::warn!(%app, %trigger, occurrence = %key, "another server leased an app's trigger occurrence first; nothing ran");
@@ -1151,7 +1163,7 @@ mod tests {
         now_ms,
     };
     use crate::events::{Activity, StatusFeed};
-    use crate::push::{AppNotice, AppNotices};
+    use crate::push::{AppNotice, AppNotices, NoticeTitle};
     use crate::test_server::{
         OWN_CONFIG_DONE, OWN_CONFIG_ENV, TestServer, in_own_config, private_dir,
     };
@@ -2046,7 +2058,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         assert_eq!(effects, json!([effect]));
         let expected = heard.then(|| AppNotice {
             app: BELL.to_owned(),
-            title: Some(HOURLY.to_owned()),
+            title: NoticeTitle::Handler(Some(HOURLY.to_owned())),
             text: text.to_owned(),
         });
         assert_eq!(waiting.try_recv().ok(), expected);

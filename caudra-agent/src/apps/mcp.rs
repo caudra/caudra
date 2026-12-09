@@ -173,6 +173,11 @@ impl McpPool {
         }
     }
 
+    /// The servers it runs by, read again.
+    pub fn config(&self) -> McpConfig {
+        self.servers.config()
+    }
+
     /// Changes whenever a server starts or stops.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)

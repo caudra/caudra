@@ -17,6 +17,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use caudra_agent::apps::health::Dependencies;
 use caudra_agent::apps::{connections, mcp};
 use caudra_agent::code::apps::{RollbackPlan, plan_rollback, web_rollback_refusal};
 use caudra_agent::code::names::is_reserved;
@@ -410,21 +411,10 @@ impl IntoResponse for RollbackRefusal {
     }
 }
 
-/// The app summary `GET /api/apps` lists `app` with.
-pub(super) fn summary(
-    app: &Installed,
-    activity: &AppActivity,
-    available: Option<&[Available]>,
-    apps: &Apps,
-    now: u64,
-) -> Summary {
-    let context = Context {
-        available,
-        now_ms: now,
-        stalled_after: apps.stalled_after(),
-    };
-    let assessment = assess(&app.meta, &app.revision, activity, &context);
-    let next_fire = trigger_views(&app.meta, now)
+/// The app summary `GET /api/apps` lists `app` with, assessed in `context`.
+pub(super) fn summary(app: &Installed, activity: &AppActivity, context: &Context) -> Summary {
+    let assessment = assess(&app.meta, &app.revision, activity, context);
+    let next_fire = trigger_views(&app.meta, context.now_ms)
         .into_iter()
         .filter(|trigger| !activity.paused.contains_key(&trigger.name))
         .filter_map(|trigger| trigger.next)
@@ -445,14 +435,6 @@ pub(super) fn summary(
             .filter(|trigger| activity.paused.contains_key(&trigger.name))
             .count(),
     }
-}
-
-/// The saved connections, or `None` with the reason logged when they do not read.
-pub(super) fn saved_connections(frames: &AppFrames) -> Option<Vec<Available>> {
-    connections(&frames.state_dir)
-        .available()
-        .inspect_err(|error| tracing::warn!(%error, "the apps page did not read the connections"))
-        .ok()
 }
 
 /// Runs `work` off the runtime with the page's service, answering the refusal when there is
@@ -488,7 +470,7 @@ fn detailed(frames: &AppFrames, apps: &Apps, name: &str) -> Result<AppDetail, In
     let meta = apps.meta(&active.revision)?;
     let now = now_ms();
     let activity = apps.activity(name, now)?;
-    let available = saved_connections(frames);
+    let dependencies = Dependencies::read(&frames.state_dir);
     let installed = Installed {
         revision: active.revision.clone(),
         meta: Arc::clone(&meta),
@@ -498,7 +480,11 @@ fn detailed(frames: &AppFrames, apps: &Apps, name: &str) -> Result<AppDetail, In
         last_run,
         running,
         ..
-    } = summary(&installed, &activity, available.as_deref(), apps, now);
+    } = summary(
+        &installed,
+        &activity,
+        &dependencies.context(now, apps.stalled_after()),
+    );
     let views: BTreeMap<String, Option<u64>> = trigger_views(&meta, now)
         .into_iter()
         .map(|view| (view.name, view.next))
@@ -538,7 +524,7 @@ fn detailed(frames: &AppFrames, apps: &Apps, name: &str) -> Result<AppDetail, In
         .bindings
         .into_iter()
         .map(|binding| BindingView {
-            status: binding_status(&binding, &installed, available.as_deref()),
+            status: binding_status(&binding, &installed, dependencies.available.as_deref()),
             granted_at: binding.granted_at,
             connection: ConnectionView::from(binding),
         })
@@ -1405,7 +1391,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
 
         let detail = rig.get(&format!("/api/apps/{TRIAGE_APP}"));
 
-        assert_eq!(detail["health"], "needs_connection", "{detail}");
+        assert_eq!(detail["health"], "needs_setup", "{detail}");
         assert_eq!(detail["reasons"][0]["kind"], "connection_gone");
         assert_eq!(detail["bindings"][0]["connection"], CONNECTION_ID);
         assert_eq!(detail["bindings"][0]["status"], "missing");

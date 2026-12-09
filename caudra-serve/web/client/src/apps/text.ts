@@ -34,7 +34,7 @@ export function shortDigest(digest: string): string {
 export const HEALTH: Record<AppHealth, { label: string; tone: PillTone }> = {
   failing: { label: "Failing", tone: "error" },
   unknown: { label: "Outcome unknown", tone: "warn" },
-  needs_connection: { label: "Needs a connection", tone: "warn" },
+  needs_setup: { label: "Needs setup", tone: "warn" },
   limited: { label: "Limited", tone: "warn" },
   paused: { label: "Paused", tone: "muted" },
   ok: { label: "OK", tone: "ok" },
@@ -123,7 +123,41 @@ export function reasonText(reason: HealthReason): { title: string; advice: strin
       }
     case "trigger_paused":
       return { title: `Trigger ${reason.trigger} is paused`, advice: "It runs nothing until you resume it." }
+    case "mcp_server_gone":
+      return {
+        title: `Role ${reason.role} uses MCP server ${reason.server}, which ${MCP_GONE[reason.cause]}`,
+        advice: `Fix ${reason.server} in mcp.toml or on the MCP page, then ask the agent to bind ${reason.role} with apps.bind.`,
+      }
+    case "mcp_unusable":
+      return { title: `Role ${reason.role} cannot use MCP server ${reason.server}: ${MCP_UNUSABLE[reason.cause].title}`, advice: MCP_UNUSABLE[reason.cause].advice }
+    case "decisions_unavailable":
+      return { title: `The app cannot ask the decision engine: ${DECISIONS[reason.cause].title}`, advice: DECISIONS[reason.cause].advice }
   }
+}
+
+type McpGoneCause = Extract<HealthReason, { kind: "mcp_server_gone" }>["cause"]
+type McpUnusableCause = Extract<HealthReason, { kind: "mcp_unusable" }>["cause"]
+type DecisionsCause = Extract<HealthReason, { kind: "decisions_unavailable" }>["cause"]
+type Explained = { title: string; advice: string }
+
+const MCP_GONE: Record<McpGoneCause, string> = {
+  removed: "was removed",
+  disabled: "is disabled",
+  changed: "changed since the role was granted it",
+}
+
+const MCP_UNUSABLE: Record<McpUnusableCause, Explained> = {
+  sign_in: { title: "it needs you to sign in", advice: "Sign in to the server on the MCP page." },
+  refused: { title: "it refuses the account you signed in with", advice: "Sign in with another account on the MCP page." },
+  start_failed: { title: "it did not start", advice: "Check the server on the MCP page; its status says why." },
+  tool_gone: { title: "a tool the role was granted is gone", advice: "Ask the agent to publish the app again or to bind the role with apps.bind." },
+  grant_changed: { title: "a tool granted as read-only may now write", advice: "Ask the agent to bind the role again with apps.bind so you can approve the tool as one that writes." },
+}
+
+const DECISIONS: Record<DecisionsCause, Explained> = {
+  not_configured: { title: "none is configured", advice: "Set up a decision engine on the Models page." },
+  credential: { title: "its key is missing", advice: "Save the decision engine's key on the Models page." },
+  refused: { title: "it refused its key", advice: "Replace the decision engine's key on the Models page." },
 }
 
 type Bound = { service: string; connection: string; label: string; identity: string; methods: string[] }

@@ -41,6 +41,7 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use caudra_agent::apps::health::Dependencies;
 use caudra_agent::apps::host::AgentAppHost;
 use caudra_agent::apps::{connections, shared, web_secrets};
 use caudra_agent::cancel::CancelToken;
@@ -64,6 +65,7 @@ use tokio::task;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use self::watch::HealthWatch;
 use crate::Ingress;
 use crate::app_triggers::now_ms;
 #[cfg(feature = "web-ui")]
@@ -73,9 +75,11 @@ use crate::connect::HTTPS_SCHEME;
 use crate::instance::HTTP_SCHEME;
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::web_ui_file;
+use crate::push::AppNotices;
 use crate::routes::{AppState, INTERFACE_SANDBOX, NO_REFERRER, NO_SNIFF, NO_STORE};
 
 mod page;
+mod watch;
 
 pub(crate) const APPS_PATH: &str = "/api/apps";
 const FRAME_TICKET_PATH: &str = "/api/apps/{name}/versions/{revision}/frame-ticket";
@@ -104,6 +108,9 @@ const ENTRY_SPECIFIER: &str = "@caudra/app-entry";
 /// The marks a runtime file name holds beside ASCII letters and digits.
 const FILE_NAME_MARKS: [char; 4] = ['.', '_', '-', '/'];
 const TICKET_LIFETIME: Duration = Duration::from_secs(60);
+/// How often the server reads where the apps stand while no page asks, so a change of health is
+/// pushed.
+const HEALTH_EVERY: Duration = Duration::from_secs(5);
 /// How long a capability lives unused.
 const CAP_IDLE: Duration = Duration::from_secs(60 * 60);
 /// How long a capability lives however often it is used.
@@ -241,28 +248,58 @@ pub(crate) struct AppFrames {
     manifest: OnceLock<Result<Arc<Manifest>, &'static str>>,
     tickets: Mutex<HashMap<String, Grant>>,
     caps: Mutex<HashMap<String, Grant>>,
-    clocks: Mutex<Arc<BTreeMap<String, AppClock>>>,
+    clocks: Mutex<Arc<BTreeMap<String, AppStand>>>,
+    health: HealthWatch,
+}
+
+/// Where an installed app stands: its clocks, and its health clock, which moves as its health
+/// or the reasons behind it change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppStand {
+    pub clock: AppClock,
+    pub health_clock: u64,
 }
 
 impl AppFrames {
-    pub(crate) fn new(state_dir: StateDir) -> Self {
-        Self::serving(state_dir, Runtime::Embedded)
+    /// Frames of the apps of `state_dir`, whose changes of health go out through `notices`.
+    pub(crate) fn new(state_dir: StateDir, notices: Option<AppNotices>) -> Self {
+        Self::serving(state_dir, Runtime::Embedded, notices)
     }
 
     /// Frames whose runtime is read from `dir` in place of the embedded build.
     #[cfg(test)]
-    pub(crate) fn with_runtime(state_dir: StateDir, dir: PathBuf) -> Self {
-        Self::serving(state_dir, Runtime::Dir(dir))
+    pub(crate) fn with_runtime(
+        state_dir: StateDir,
+        dir: PathBuf,
+        notices: Option<AppNotices>,
+    ) -> Self {
+        Self::serving(state_dir, Runtime::Dir(dir), notices)
     }
 
-    fn serving(state_dir: StateDir, runtime: Runtime) -> Self {
+    fn serving(state_dir: StateDir, runtime: Runtime, notices: Option<AppNotices>) -> Self {
         Self {
+            health: HealthWatch::new(state_dir.clone(), notices),
             state_dir,
             runtime,
             manifest: OnceLock::new(),
             tickets: Mutex::default(),
             caps: Mutex::default(),
             clocks: Mutex::default(),
+        }
+    }
+
+    /// Reads where the apps stand every [`HEALTH_EVERY`] until `stop`, so an app that starts to
+    /// fail or to need setup is pushed while no page is open.
+    pub(crate) async fn watch_health(self: Arc<Self>, stop: CancellationToken) {
+        loop {
+            let frames = Arc::clone(&self);
+            if let Err(error) = task::spawn_blocking(move || frames.clocks()).await {
+                tracing::error!(%error, "reading where the apps stand did not finish");
+            }
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(HEALTH_EVERY) => {}
+            }
         }
     }
 
@@ -282,19 +319,33 @@ impl AppFrames {
         })
     }
 
-    /// Each installed app's active revision and state clock, read again. A read that fails
-    /// keeps what the last one read, so a stream hears no change it did not see.
-    pub(crate) fn clocks(&self) -> Arc<BTreeMap<String, AppClock>> {
+    /// Where each installed app stands, read again, its health assessed again as
+    /// [`HealthWatch::check`] does. A read that fails keeps what the last one read, so a stream
+    /// hears no change it did not see. Blocks.
+    pub(crate) fn clocks(&self) -> Arc<BTreeMap<String, AppStand>> {
         let read = shared(&self.state_dir)
             .map_err(|error| error.to_string())
-            .and_then(|apps| apps.clocks().map_err(|error| error.to_string()));
+            .and_then(|apps| {
+                let clocks = apps.clocks().map_err(|error| error.to_string())?;
+                let health = self.health.check(&apps, &clocks);
+                Ok((clocks, health))
+            });
         let mut kept = lock(&self.clocks);
         match read {
-            Ok(clocks) => {
+            Ok((clocks, health)) => {
                 *kept = Arc::new(
                     clocks
                         .into_iter()
-                        .map(|clock| (clock.name.clone(), clock))
+                        .map(|clock| {
+                            let health_clock = health.get(&clock.name).copied().unwrap_or_default();
+                            (
+                                clock.name.clone(),
+                                AppStand {
+                                    clock,
+                                    health_clock,
+                                },
+                            )
+                        })
                         .collect(),
                 );
             }
@@ -549,7 +600,8 @@ async fn list(
     };
     blocking(move || {
         let now = now_ms();
-        let available = page::saved_connections(&frames);
+        let dependencies = Dependencies::read(&frames.state_dir);
+        let context = dependencies.context(now, apps.stalled_after());
         let views = apps.installed().and_then(|installed| {
             let mut activities = apps.activities(now)?;
             installed
@@ -557,7 +609,7 @@ async fn list(
                 .map(|app| {
                     let activity = activities.remove(&app.meta.name).unwrap_or_default();
                     Ok(AppView {
-                        summary: page::summary(&app, &activity, available.as_deref(), &apps, now),
+                        summary: page::summary(&app, &activity, &context),
                         name: app.meta.name.clone(),
                         description: app.meta.description.clone(),
                         ui: apps.has_ui(&app.revision)?,
@@ -1433,6 +1485,7 @@ mod tests {
         let frames = AppFrames::with_runtime(
             StateDir::from_path(state.path().to_owned()),
             state.path().to_owned(),
+            None,
         );
         (state, frames)
     }

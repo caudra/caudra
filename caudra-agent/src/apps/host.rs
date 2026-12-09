@@ -164,7 +164,7 @@ impl AppHost for AgentAppHost {
     /// Asks no permission: the app declared `decisions`, and the user approved that at publish.
     fn decide(&self, call: DecisionCall) -> Result<Value, DecisionFailure> {
         let state = self.state.as_ref().ok_or_else(decisions::stateless)?;
-        decisions::ask(&decisions::service(state)?, call, &self.cancel)
+        decisions::decide(state, call, &self.cancel)
     }
 
     /// Asks no permission: the user granted the tools at publish or bind.

@@ -13,9 +13,9 @@ const readers = new WeakMap<AppsApi, (app: string, revision: string) => Promise<
 const NO_REVISION: SourceView = { state: "ready", source: { revision: "", files: [] } }
 const LOADING_SOURCE: SourceView = { state: "loading" }
 
-/** What moves an app's runs, occurrences, connections and pauses, as the events stream tells it. */
+/** What moves an app's runs, occurrences, connections, pauses and health, as the events stream tells it. */
 function activityKey(change: AppChange | undefined): string {
-  return change === undefined ? "" : `${change.revision} ${change.activity_clock ?? ""}`
+  return change === undefined ? "" : `${change.revision} ${change.activity_clock ?? ""} ${change.health_clock ?? ""}`
 }
 
 /** Calls `refresh` once at `at`, unix milliseconds, while `at` is set. */

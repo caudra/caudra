@@ -43,13 +43,14 @@ use serde_json::{Value, json};
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
 use crate::engine::{Call, ErrorKind, Program, ToolError, execute};
+use crate::health::{NEEDS_SETUP, Reason};
 use crate::host::AppHost;
 use crate::invoke::{Apps, Invocation, InvokeError, trigger_names};
 use crate::meta::{
     AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, TriggerSpec, commission_tool, is_app_name,
 };
 use crate::schedule::{Cron, MS_PER_SECOND, resolve_timezone};
-use crate::store::{Active, StoreError};
+use crate::store::{Active, Revision, StoreError};
 use crate::webhook::{self, Delivery, Unverified};
 
 /// How long a holder keeps an occurrence it leased before another may lease it.
@@ -73,6 +74,11 @@ pub const MISSED_WHILE_PAUSED: &str =
     "the trigger was paused when this and any earlier occurrence since its last were due";
 /// The most bytes of a commissioned session's last reply its finished event carries.
 pub const MAX_REPLY_BYTES: usize = 16 * 1024;
+
+/// Checks the dependencies of the app whose active revision is the one given, declaring the
+/// meta given, with its bindings, before a trigger occurrence runs it: [`crate::health::preflight`]
+/// with what the caller read of them.
+pub type Preflight<'a> = dyn Fn(&AppMeta, &Revision, &[AppBinding]) -> Result<(), Vec<Reason>> + 'a;
 
 /// How a commissioned session's first turn ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +231,9 @@ pub enum Fired {
     },
     /// The occurrence settled as failed before its run started, for `reason`.
     Failed(String),
+    /// The occurrence settled as refused before its run started, as a dependency of the app does
+    /// not hold: the detail recorded, starting with [`NEEDS_SETUP`].
+    NeedsSetup(String),
     /// Another holder leased the occurrence since: nothing ran, and nothing was recorded.
     LeaseLost,
 }
@@ -622,7 +631,10 @@ impl Apps {
     /// is gone, or whose trigger is defined otherwise now, settles as skipped instead, and one
     /// past the trigger's budget as limited. The run starts while no publish can change the
     /// active revision. When `denied` names a reason to refuse the handler with its event, the
-    /// run is recorded as refused with that reason and nothing runs. Blocks for the whole call.
+    /// run is recorded as refused with that reason and nothing runs. Before the run starts,
+    /// `preflight` checks the app's dependencies with its bindings: when one does not hold, the
+    /// occurrence settles as refused, naming the first, and no run starts or counts against the
+    /// budget. Blocks for the whole call.
     pub fn fire(
         &self,
         occurrence: &ClaimedOccurrence,
@@ -630,12 +642,13 @@ impl Apps {
         policy: &TriggerPolicy,
         host: &dyn AppHost,
         denied: &dyn Fn(&ToolSpec, &Value) -> Option<String>,
+        preflight: &Preflight,
     ) -> Result<Fired, InvokeError> {
         if let Some(revision) = self.store().active(&occurrence.app)? {
             self.program(&revision)?;
         }
         let begun = self.store().while_active(&occurrence.app, |active| {
-            self.begin(occurrence, holder, policy, host, active)
+            self.begin(occurrence, holder, policy, host, preflight, active)
         })?;
         let begun = match begun {
             Opening::Begun(begun) => begun,
@@ -762,6 +775,7 @@ impl Apps {
         holder: &str,
         policy: &TriggerPolicy,
         host: &dyn AppHost,
+        preflight: &Preflight,
         active: Option<Active>,
     ) -> Result<Opening, InvokeError> {
         let settle = |status, detail: &str| -> Result<bool, InvokeError> {
@@ -801,6 +815,18 @@ impl Apps {
             }
         };
         let installation = self.installation(&occurrence.app)?;
+        let bindings = self.bindings_for(&active.revision, program.meta(), installation.id)?;
+        if let Err(reasons) = preflight(program.meta(), &active.revision, &bindings)
+            && let Some(first) = reasons.first()
+        {
+            let detail = format!("{NEEDS_SETUP}{first}");
+            return Ok(Opening::Settled(
+                match settle(OccurrenceStatus::Refused, &detail)? {
+                    true => Fired::NeedsSetup(detail),
+                    false => Fired::LeaseLost,
+                },
+            ));
+        }
         let state_version = match self.settle_state_version(&installation, &active.revision) {
             Ok(version) => version,
             Err(error) => {
@@ -822,7 +848,6 @@ impl Apps {
         if schedule {
             event[FIRED_AT] = json!(now);
         }
-        let bindings = self.bindings_for(&active.revision, program.meta(), installation.id)?;
         let input_digest = sha256_hex(&[canonical_json(&event).as_bytes()]);
         let started = self.database().begin_app_trigger_run(
             RunStart {

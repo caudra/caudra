@@ -2,25 +2,36 @@
 //! call, built from the global `[decisions]` settings and the endpoint active now. No session runs
 //! an app call, so the service books its spend as apps' and logs each call with the app and the
 //! tool or trigger that asked.
+//!
+//! The process remembers, per state directory, the endpoint and key the engine last refused, and
+//! forgets it once a call through them answers or either changes; [`readiness`] reads it for
+//! apps' health, and [`generation`] moves whenever it changes.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use caudra_apps::health::{DecisionsCause, DecisionsReadiness};
 use caudra_apps::{
     DecisionCall, DecisionCause, DecisionFailure, DecisionKind, FailureKind, HostFailure, Origin,
 };
+use caudra_config::decisions::{DecisionEndpoint, DecisionsConfig};
+use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::ProvidersConfig;
 use caudra_decision::DecisionError;
 use caudra_storage::StateDir;
 use futures_lite::future;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use smol::Timer;
 
 use super::settings;
 use crate::cancel::CancelToken;
 use crate::decisions::script::{self, CallError};
-use crate::decisions::{DecisionContext, Decisions, DecisionsError, resolve_active_decisions};
+use crate::decisions::{
+    DecisionContext, Decisions, DecisionsError, endpoint_api_key, resolve_active_decisions,
+};
 
 pub const NOT_CONFIGURED: &str = "no decision engine is set up: choose one with `caudra auth login --decision`; [decisions] in the global config sets how it is used";
 pub const NO_STATE: &str = "decisions need the state directory, which this process has none of";
@@ -40,7 +51,26 @@ const FORBIDDEN: u16 = 403;
 const PAYMENT_REQUIRED: u16 = 402;
 const TOO_MANY_REQUESTS: u16 = 429;
 
-static SERVICES: LazyLock<Mutex<HashMap<PathBuf, Decisions>>> = LazyLock::new(Mutex::default);
+static SERVICES: LazyLock<Mutex<HashMap<PathBuf, Built>>> = LazyLock::new(Mutex::default);
+/// What the engine of each state directory last refused: the [`KeyPrint`] it was asked with.
+static REFUSED: LazyLock<Mutex<HashMap<PathBuf, KeyPrint>>> = LazyLock::new(Mutex::default);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// An endpoint and the key it is asked with, digested so no key stays in memory twice.
+type KeyPrint = [u8; 32];
+
+/// A state directory's service, and the key it was built with.
+#[derive(Clone)]
+struct Built {
+    decisions: Decisions,
+    key: KeyPrint,
+}
+
+/// The active endpoint's config, and the key it is asked with now.
+struct Resolved {
+    config: DecisionsConfig,
+    key: KeyPrint,
+}
 
 /// Where a publish says an app's decisions go: `-> <engine host>`, or `(not configured)`.
 pub fn decisions_target() -> String {
@@ -61,44 +91,115 @@ pub fn decisions_target() -> String {
         )
 }
 
-/// The apps' service of `state` on the endpoint active now, built again when that changes.
-pub(crate) fn service(state: &StateDir) -> Result<Decisions, DecisionFailure> {
+/// Whether `ctx.decisions` of an app of `state` could answer now, as far as this process knows
+/// without asking the engine. Blocks.
+pub fn readiness(state: &StateDir) -> DecisionsReadiness {
+    match resolve(state) {
+        Ok(resolved) if lock(&REFUSED).get(state.path()) == Some(&resolved.key) => {
+            DecisionsReadiness::Unavailable(DecisionsCause::Refused)
+        }
+        Ok(_) => DecisionsReadiness::Ready,
+        Err(failure) => DecisionsReadiness::Unavailable(match failure.cause {
+            Some(DecisionCause::Credential) => DecisionsCause::Credential,
+            _ => DecisionsCause::NotConfigured,
+        }),
+    }
+}
+
+/// Moves whenever the process learns the engine refused a key, or that it takes one again.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+/// Asks `call` of the apps' service of `state`, remembering whether the engine refused its key.
+/// Blocks.
+pub(crate) fn decide(
+    state: &StateDir,
+    call: DecisionCall,
+    cancel: &CancelToken,
+) -> Result<Value, DecisionFailure> {
+    let built = service(state)?;
+    let answer = ask(&built.decisions, call, cancel);
+    let refused = match &answer {
+        Ok(_) => false,
+        Err(failure) if failure.cause == Some(DecisionCause::Refused) => true,
+        Err(_) => return answer,
+    };
+    let mut remembered = lock(&REFUSED);
+    let changed = match refused {
+        true => remembered.insert(state.path().to_path_buf(), built.key) != Some(built.key),
+        false => remembered.remove(state.path()).is_some(),
+    };
+    if changed {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+    answer
+}
+
+/// The active endpoint of `state` and the key it is asked with now, or why there is none.
+fn resolve(state: &StateDir) -> Result<Resolved, DecisionFailure> {
     let config = resolve_active_decisions(&settings().decisions, state, ProvidersConfig::load)
         .map_err(unavailable)?;
-    let Some(endpoint) = config.endpoint.clone() else {
+    let Some(endpoint) = config.endpoint.as_ref() else {
         return Err(failure(
             FailureKind::Unavailable,
             NOT_CONFIGURED,
             DecisionCause::NotConfigured,
         ));
     };
-    let mut services = SERVICES.lock().unwrap_or_else(PoisonError::into_inner);
-    let key = state.path().to_path_buf();
-    let decisions = match services
-        .get(&key)
-        .filter(|running| *running.config() == config)
-    {
-        Some(running) => running.clone(),
-        None => {
-            let built = Decisions::new(config, state)
-                .map_err(unavailable)?
-                .for_apps();
-            services.insert(key, built.clone());
-            built
-        }
-    };
-    if endpoint.api_key_env.is_some() && decisions.key_source().is_none() {
+    let key = endpoint_api_key(endpoint, state).map_err(unavailable)?;
+    if endpoint.api_key_env.is_some() && key.is_none() {
         return Err(failure(
             FailureKind::Unavailable,
             NO_CREDENTIAL,
             DecisionCause::Credential,
         ));
     }
-    Ok(decisions)
+    let key = key_print(endpoint, key.as_ref());
+    Ok(Resolved { config, key })
+}
+
+fn key_print(endpoint: &DecisionEndpoint, key: Option<&ApiKey>) -> KeyPrint {
+    let mut digest = Sha256::new();
+    for part in [
+        endpoint.name.as_str(),
+        endpoint.base_url.as_str(),
+        key.map_or("", |key| key.value.as_str()),
+    ] {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    digest.finalize().into()
+}
+
+/// The apps' service of `state` on the endpoint active now, built again when it or its key
+/// changes.
+fn service(state: &StateDir) -> Result<Built, DecisionFailure> {
+    let Resolved { config, key } = resolve(state)?;
+    let mut services = lock(&SERVICES);
+    let path = state.path().to_path_buf();
+    if let Some(running) = services
+        .get(&path)
+        .filter(|running| running.key == key && *running.decisions.config() == config)
+    {
+        return Ok(running.clone());
+    }
+    let built = Built {
+        decisions: Decisions::new(config, state)
+            .map_err(unavailable)?
+            .for_apps(),
+        key,
+    };
+    services.insert(path, built.clone());
+    Ok(built)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Asks `call` of `decisions`, giving up when its time runs out or `cancel` fires. Blocks.
-pub(crate) fn ask(
+fn ask(
     decisions: &Decisions,
     call: DecisionCall,
     cancel: &CancelToken,

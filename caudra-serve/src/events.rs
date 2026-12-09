@@ -26,7 +26,6 @@ use axum::extract::State;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::{bound_label, listed_shells};
-use caudra_apps::AppClock;
 use caudra_link::Management;
 use caudra_link::control::ProcessKind;
 use caudra_link::todos::TodoSummary;
@@ -46,7 +45,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::AcpConnector;
-use crate::apps::AppFrames;
+use crate::apps::{AppFrames, AppStand};
 use crate::auth::{Principal, unauthorized};
 use crate::browser::BrowserState;
 use crate::device_routes::OpenRoute;
@@ -428,7 +427,7 @@ struct Told {
     boards: Arc<BTreeMap<String, u64>>,
     devices: u64,
     /// `None` while `[experimental] apps` is off.
-    apps: Option<Arc<BTreeMap<String, AppClock>>>,
+    apps: Option<Arc<BTreeMap<String, AppStand>>>,
 }
 
 /// An `apps_changed` event, and one app of an `apps` event. A removed app has neither revision
@@ -439,15 +438,18 @@ struct AppsTold<'a> {
     revision: Option<&'a str>,
     state_clock: Option<u64>,
     activity_clock: Option<u64>,
+    /// Moves as the app's health or the reasons behind it change.
+    health_clock: Option<u64>,
 }
 
-impl<'a> From<&'a AppClock> for AppsTold<'a> {
-    fn from(clock: &'a AppClock) -> Self {
+impl<'a> From<&'a AppStand> for AppsTold<'a> {
+    fn from(stand: &'a AppStand) -> Self {
         Self {
-            app: &clock.name,
-            revision: Some(&clock.revision),
-            state_clock: Some(clock.state_clock),
-            activity_clock: Some(clock.activity_clock),
+            app: &stand.clock.name,
+            revision: Some(&stand.clock.revision),
+            state_clock: Some(stand.clock.state_clock),
+            activity_clock: Some(stand.clock.activity_clock),
+            health_clock: Some(stand.health_clock),
         }
     }
 }
@@ -740,7 +742,7 @@ struct Seen {
     /// The session list clock.
     clock: u64,
     boards: Arc<BTreeMap<String, u64>>,
-    apps: Option<Arc<BTreeMap<String, AppClock>>>,
+    apps: Option<Arc<BTreeMap<String, AppStand>>>,
 }
 
 impl EventHub {
@@ -1240,9 +1242,9 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
         current.apps.as_deref().unwrap_or(&unheard),
     );
     let apps = current_apps
-        .values()
-        .filter(|clock| sent_apps.get(&clock.name) != Some(*clock))
-        .map(AppsTold::from);
+        .iter()
+        .filter(|(name, stand)| sent_apps.get(*name) != Some(*stand))
+        .map(|(_, stand)| AppsTold::from(stand));
     let removed = sent_apps
         .keys()
         .filter(|name| !current_apps.contains_key(*name))
@@ -1251,6 +1253,7 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
             revision: None,
             state_clock: None,
             activity_clock: None,
+            health_clock: None,
         });
     let apps = apps.chain(removed).map(|told| (APPS_EVENT, json(&told)));
     sessions
@@ -1341,7 +1344,7 @@ fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-fn told_apps(clocks: &BTreeMap<String, AppClock>) -> (&'static str, String) {
+fn told_apps(clocks: &BTreeMap<String, AppStand>) -> (&'static str, String) {
     let apps: Vec<AppsTold> = clocks.values().map(AppsTold::from).collect();
     (APPS_SNAPSHOT_EVENT, json(&apps))
 }
@@ -1450,7 +1453,7 @@ mod tests {
     use caudra_agent::apps::host::{AgentAppHost, SecretSources};
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::peers::MAX_LABEL_BYTES;
-    use caudra_apps::{Bundle, Caller};
+    use caudra_apps::{AppClock, Bundle, Caller};
     use caudra_browser::wire::InstallProgress;
     use caudra_link::todos::{MAX_LIVE_TODOS, TodoState};
     use caudra_storage::StateClass;
@@ -2705,14 +2708,40 @@ mod tests {
         );
     }
 
-    fn app_clocks(state_clock: u64) -> Option<Arc<BTreeMap<String, AppClock>>> {
+    fn app_clocks(state_clock: u64) -> Option<Arc<BTreeMap<String, AppStand>>> {
+        app_stands(state_clock, 0)
+    }
+
+    fn app_stands(state_clock: u64, health_clock: u64) -> Option<Arc<BTreeMap<String, AppStand>>> {
         let clock = AppClock {
             name: APP_NAME.to_owned(),
             revision: APP_REVISION.to_owned(),
             state_clock,
             activity_clock: state_clock,
         };
-        Some(Arc::new(BTreeMap::from([(APP_NAME.to_owned(), clock)])))
+        let stand = AppStand {
+            clock,
+            health_clock,
+        };
+        Some(Arc::new(BTreeMap::from([(APP_NAME.to_owned(), stand)])))
+    }
+
+    #[test]
+    fn an_app_whose_health_alone_changed_is_told() {
+        let sent = Told {
+            apps: app_stands(1, 0),
+            ..Told::default()
+        };
+        let current = Told {
+            apps: app_stands(1, 1),
+            ..Told::default()
+        };
+
+        let told = changes(&sent, &current);
+
+        assert_eq!(names(&told), [APPS_EVENT]);
+        let changed: Value = serde_json::from_str(&told[0].1).unwrap();
+        assert_eq!(changed["health_clock"], 1);
     }
 
     #[test]
@@ -2742,14 +2771,14 @@ mod tests {
         let removed: Value = serde_json::from_str(&told[0].1).unwrap();
         assert_eq!(
             removed,
-            json!({ "app": APP_NAME, "revision": null, "state_clock": null, "activity_clock": null })
+            json!({ "app": APP_NAME, "revision": null, "state_clock": null, "activity_clock": null, "health_clock": null })
         );
     }
 
     #[test_case(None, None ; "apps_off")]
-    #[test_case(app_clocks(1), Some(json!([{ "app": APP_NAME, "revision": APP_REVISION, "state_clock": 1, "activity_clock": 1 }])) ; "apps_on")]
+    #[test_case(app_clocks(1), Some(json!([{ "app": APP_NAME, "revision": APP_REVISION, "state_clock": 1, "activity_clock": 1, "health_clock": 0 }])) ; "apps_on")]
     fn a_stream_opens_with_where_each_app_stands_while_apps_are_on(
-        apps: Option<Arc<BTreeMap<String, AppClock>>>,
+        apps: Option<Arc<BTreeMap<String, AppStand>>>,
         snapshot: Option<Value>,
     ) {
         let opened = opening(
@@ -2782,7 +2811,7 @@ mod tests {
 
         assert_eq!(
             events.next_named(&server, APPS_EVENT),
-            json!({ "app": APP_NAME, "revision": revision, "state_clock": 0, "activity_clock": 0 })
+            json!({ "app": APP_NAME, "revision": revision, "state_clock": 0, "activity_clock": 0, "health_clock": 0 })
         );
         let host = AgentAppHost::new(SecretSources::default(), None, CancelToken::none());
         let caller = Caller {
@@ -2806,7 +2835,7 @@ mod tests {
         };
         assert_eq!(
             finished,
-            json!({ "app": APP_NAME, "revision": revision, "state_clock": 1, "activity_clock": RUN_BEGUN_AND_ENDED })
+            json!({ "app": APP_NAME, "revision": revision, "state_clock": 1, "activity_clock": RUN_BEGUN_AND_ENDED, "health_clock": 0 })
         );
     }
 

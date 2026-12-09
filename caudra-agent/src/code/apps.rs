@@ -24,6 +24,7 @@ use caudra_apps::{
 use caudra_config::{Feature, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::apps::{AppBinding, Principal, RunRecord, SourceUse};
+use caudra_storage::auth::now_millis;
 use caudra_storage::id::{AppRunId, SessionRef};
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
@@ -40,10 +41,9 @@ use super::module::{
 };
 use super::names::{APPS_MODULE, is_reserved};
 use super::output::CodeCall;
-use super::runner::{
-    ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName,
-};
+use super::runner::{ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptName};
 use super::types::{Fallback, Param, Type};
+use crate::apps::health::{Dependencies, assessments};
 use crate::apps::host::{AgentAppHost, SecretSources};
 use crate::apps::mcp::{self, McpPool};
 use crate::apps::{Connections, connections, decisions_target, shared};
@@ -105,6 +105,8 @@ const DECISIONS: &str = "decisions";
 const SYSTEM_ZONE: &str = "the system time zone";
 
 const LIST: &str = "list";
+const HEALTH_FIELD: &str = "health";
+const REASONS_FIELD: &str = "reasons";
 const CHECKOUT: &str = "checkout";
 const VALIDATE: &str = "validate";
 const TEST: &str = "test";
@@ -165,7 +167,7 @@ An app whose name a builtin module or an MCP server holds is shadowed: `list()` 
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
-            page: "Lists the installed apps as `{name, description, revision, published_at, tools, uses, shadowed_by}`. Each tool has `name`, `description`, `read_only` and `destructive`, and `shadowed_by` is `\"builtin\"`, `\"mcp\"` or null.",
+            page: "Lists the installed apps as `{name, description, revision, published_at, tools, uses, shadowed_by, health, reasons}`. Each tool has `name`, `description`, `read_only` and `destructive`, and `shadowed_by` is `\"builtin\"`, `\"mcp\"` or null. `health` is `failing`, `unknown`, `needs_setup`, `limited`, `paused` or `ok`, as the Apps page shows it, and `reasons` lists what is behind it, each with its `kind`.",
         },
         MemberDoc {
             name: CHECKOUT,
@@ -445,6 +447,45 @@ impl AppsModule {
                 })
             })
             .collect()
+    }
+
+    /// `list()`, each app with its health and the reasons behind it, read when the call runs.
+    fn listing(&self) -> HostCallPlan {
+        let mut listed = self.list();
+        let apps = self.service.clone().ok();
+        let installed: Vec<Installed> = self
+            .views
+            .iter()
+            .map(|view| view.installed.clone())
+            .collect();
+        let names: Vec<String> = self
+            .views
+            .iter()
+            .map(|view| view.name().to_owned())
+            .collect();
+        let run: CallRun = Box::new(move |_| {
+            Box::pin(async move {
+                let assessed = smol::unblock(move || {
+                    let (apps, state) = apps.zip(StateDir::resolve().ok())?;
+                    let dependencies = Dependencies::read(&state);
+                    assessments(&apps, &installed, &dependencies, now_millis())
+                        .inspect_err(
+                            |error| warn!(%error, "apps.list did not read the apps' health"),
+                        )
+                        .ok()
+                })
+                .await
+                .unwrap_or_default();
+                for (app, name) in listed.as_array_mut().into_iter().flatten().zip(&names) {
+                    if let Some(assessment) = assessed.get(name) {
+                        app[HEALTH_FIELD] = json!(assessment.health);
+                        app[REASONS_FIELD] = json!(assessment.reasons);
+                    }
+                }
+                Ok(answer(listed, &[]))
+            })
+        });
+        local_plan(LIST, Map::new(), true, run)
     }
 
     fn app_help(&self, name: &str, tool: Option<&str>) -> Option<String> {
@@ -2271,7 +2312,7 @@ impl HostModule for AppsModule {
             return Prepared::Plan(planned.map(Box::new));
         }
         let planned = match call.name.as_str() {
-            LIST => return Prepared::Answer(ScriptInvocation::Ready(Ok(self.list()))),
+            LIST => Ok(self.listing()),
             CHECKOUT => self.checkout(&call),
             VALIDATE => self.validate(ctx, &call),
             TEST => self.test(ctx, &call),

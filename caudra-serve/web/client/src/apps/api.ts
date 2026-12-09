@@ -19,7 +19,7 @@ const toolSchema = z.object({ name: z.string(), description: z.string(), read_on
 const runStatusSchema = z.enum(["started", "completed", "failed", "refused"])
 const principalSchema = z.enum(["session", "device", "command_line", "trigger"])
 const occurrenceStatusSchema = z.enum(["pending", "leased", "started", "completed", "failed", "refused", "skipped", "limited"])
-const healthSchema = z.enum(["failing", "unknown", "needs_connection", "limited", "paused", "ok"])
+const healthSchema = z.enum(["failing", "unknown", "needs_setup", "limited", "paused", "ok"])
 /** Everything behind an app's health, the weightiest first. Unix milliseconds throughout. */
 const reasonSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("run_failed"), run: z.string(), tool: z.string(), status: runStatusSchema, error: z.string().nullable(), finished_at: z.number().nullable() }),
@@ -30,6 +30,14 @@ const reasonSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("connection_gone"), role: z.string(), service: z.string(), connection: z.string(), label: z.string() }),
   z.object({ kind: z.literal("trigger_limited"), trigger: z.string(), at: z.number() }),
   z.object({ kind: z.literal("trigger_paused"), trigger: z.string(), since: z.number() }),
+  z.object({ kind: z.literal("mcp_server_gone"), role: z.string(), server: z.string(), cause: z.enum(["removed", "disabled", "changed"]) }),
+  z.object({
+    kind: z.literal("mcp_unusable"),
+    role: z.string(),
+    server: z.string(),
+    cause: z.enum(["sign_in", "refused", "start_failed", "tool_gone", "grant_changed"]),
+  }),
+  z.object({ kind: z.literal("decisions_unavailable"), cause: z.enum(["not_configured", "credential", "refused"]) }),
 ])
 const runSummarySchema = z.object({
   run: z.string(),

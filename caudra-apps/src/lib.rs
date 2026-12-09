@@ -45,8 +45,8 @@ pub use meta::{
 pub use store::{Activation, Active, Published, Revision, RevisionStore, StoreError};
 pub use testing::{TestResult, run_tests};
 pub use triggers::{
-    CommissionOutcome, Due, Fired, MAX_REPLY_BYTES, Received, Reply, TriggerFailure, TriggerPolicy,
-    TriggerView, Unreceived, trigger_views,
+    CommissionOutcome, Due, Fired, MAX_REPLY_BYTES, Preflight, Received, Reply, TriggerFailure,
+    TriggerPolicy, TriggerView, Unreceived, trigger_views,
 };
 pub use validate::{Diagnostic, Report, validate, validate_dir};
 

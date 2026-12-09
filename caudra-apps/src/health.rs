@@ -1,15 +1,20 @@
-//! How an installed app is doing, read from its ledger, its bindings and the connections saved
-//! now: one [`Health`] for the apps page's badge, and every [`Reason`] behind it.
+//! How an installed app is doing, read from its ledger, its bindings and what it depends on now:
+//! the connections saved, the user's MCP servers and the decision engine. One [`Health`] for the
+//! apps page's badge, and every [`Reason`] behind it. [`preflight`] checks the same dependencies
+//! before a trigger occurrence runs.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
-use caudra_storage::apps::{AppActivity, AppError, OccurrenceStatus, RunRecord, RunStatus};
+use caudra_storage::apps::{
+    AppActivity, AppBinding, AppError, OccurrenceStatus, RunRecord, RunStatus,
+};
 use caudra_storage::id::AppRunId;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::bindings::{Available, MCP_SERVICE, SESSION_SERVICE};
+use crate::bindings::{Available, MCP_SERVICE, McpTool, SESSION_SERVICE, granted_tool};
 use crate::engine::{ErrorKind, ToolError};
 use crate::invoke::{Apps, InvokeError, holds};
 use crate::meta::AppMeta;
@@ -30,9 +35,12 @@ const OUTCOME_ERROR: &str = "error";
 const ERROR_KIND: &str = "kind";
 const EFFECT_OUTCOME: &str = "outcome";
 const UNKNOWN: &str = "unknown";
+/// What the detail of an occurrence [`preflight`] refused starts with. Health skips such an
+/// occurrence: the dependency reason that refused it stands on its own.
+pub const NEEDS_SETUP: &str = "Needs setup: ";
 
 /// How an app is doing. The variants are in precedence order: an app is as the first of them
-/// any of its [`Reason`]s gives it, so `Failing` > `Unknown` > `NeedsConnection` > `Limited` >
+/// any of its [`Reason`]s gives it, so `Failing` > `Unknown` > `NeedsSetup` > `Limited` >
 /// `Paused` > `Ok`. A paused trigger gives `Paused` only while every trigger the app declares is
 /// paused; with others running it is a note an `Ok` app may carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -43,8 +51,9 @@ pub enum Health {
     /// Whether something it did took effect is unknown: a write through a connection that may
     /// have reached the service, or a run that never finished.
     Unknown,
-    /// A role or messaging name it declares has no usable binding.
-    NeedsConnection,
+    /// Something it declares is not usable: a role or messaging name without a binding that
+    /// holds, an MCP server gone or failing, or the decision engine.
+    NeedsSetup,
     /// A trigger spent its runs within [`LIMITED_WINDOW`].
     Limited,
     /// Every trigger it declares is paused.
@@ -106,6 +115,85 @@ pub enum Reason {
         trigger: String,
         since: u64,
     },
+    /// An MCP role is bound to a server the user's MCP config no longer serves as granted.
+    McpServerGone {
+        role: String,
+        server: String,
+        cause: McpGoneCause,
+    },
+    /// An MCP role's server is defined as granted, and this process saw it fail.
+    McpUnusable {
+        role: String,
+        server: String,
+        cause: McpUnusableCause,
+    },
+    /// The app asks the decision engine, which cannot answer.
+    DecisionsUnavailable {
+        cause: DecisionsCause,
+    },
+}
+
+/// Why a bound MCP server is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpGoneCause {
+    /// Neither the global mcp.toml nor the hub defines it now.
+    Removed,
+    Disabled,
+    /// Its definition is not the one the role was granted.
+    Changed,
+}
+
+/// What this process saw go wrong with a bound MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpUnusableCause {
+    /// It needs a sign-in on the MCP page.
+    SignIn,
+    Refused,
+    StartFailed,
+    /// It no longer lists a tool the role was granted.
+    ToolGone,
+    /// It lists a tool the role was granted as a read as one that may write.
+    GrantChanged,
+}
+
+/// Why the decision engine cannot answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionsCause {
+    NotConfigured,
+    /// It needs a key and none is saved.
+    Credential,
+    /// It refused the key it was last asked with.
+    Refused,
+}
+
+/// Whether the decision engine can answer, as far as the process knows without asking it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionsReadiness {
+    Ready,
+    Unavailable(DecisionsCause),
+}
+
+/// One of the user's MCP servers, global or lent by the hub, as health reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerState {
+    pub name: String,
+    /// What it answers for now, which a binding names as its identity.
+    pub authority: String,
+    pub enabled: bool,
+    /// What this process saw of it, running under `authority`; `None` while it does not run it
+    /// or it has not settled.
+    pub observed: Option<McpObserved>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpObserved {
+    /// It runs and lists these tools.
+    Listing(Vec<McpTool>),
+    /// It did not get as far as listing tools.
+    Failed(McpUnusableCause),
 }
 
 impl Reason {
@@ -113,9 +201,84 @@ impl Reason {
         match self {
             Self::RunFailed { .. } | Self::TriggerFailed { .. } => Health::Failing,
             Self::OutcomeUnknown { .. } | Self::RunStalled { .. } => Health::Unknown,
-            Self::Unbound { .. } | Self::ConnectionGone { .. } => Health::NeedsConnection,
+            Self::Unbound { .. }
+            | Self::ConnectionGone { .. }
+            | Self::McpServerGone { .. }
+            | Self::McpUnusable { .. }
+            | Self::DecisionsUnavailable { .. } => Health::NeedsSetup,
             Self::TriggerLimited { .. } => Health::Limited,
             Self::TriggerPaused { .. } => Health::Paused,
+        }
+    }
+}
+
+/// The reason in plain words, such as `mcp role tracker: server linear is disabled`.
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RunFailed { tool, status, .. } => match status {
+                RunStatus::Refused => write!(f, "a run of {tool} was refused"),
+                _ => write!(f, "a run of {tool} failed"),
+            },
+            Self::TriggerFailed {
+                trigger, detail, ..
+            } => match detail {
+                Some(detail) => write!(f, "trigger {trigger} failed: {detail}"),
+                None => write!(f, "trigger {trigger} failed"),
+            },
+            Self::OutcomeUnknown { tool, .. } => {
+                write!(f, "whether a run of {tool} took effect is unknown")
+            }
+            Self::RunStalled { tool, .. } => write!(f, "a run of {tool} never finished"),
+            Self::Unbound { role, service } => match service.as_str() {
+                SESSION_SERVICE => write!(f, "messaging name {role}: no session bound"),
+                MCP_SERVICE => write!(f, "mcp role {role}: no server bound"),
+                service => write!(f, "connection role {role}: no {service} connection bound"),
+            },
+            Self::ConnectionGone { role, label, .. } => write!(
+                f,
+                "connection role {role}: connection {label} removed or signed in as another user"
+            ),
+            Self::TriggerLimited { trigger, .. } => {
+                write!(f, "trigger {trigger} used up its runs for the hour")
+            }
+            Self::TriggerPaused { trigger, .. } => write!(f, "trigger {trigger} is paused"),
+            Self::McpServerGone {
+                role,
+                server,
+                cause,
+            } => {
+                let gone = match cause {
+                    McpGoneCause::Removed => "was removed",
+                    McpGoneCause::Disabled => "is disabled",
+                    McpGoneCause::Changed => "changed since it was granted",
+                };
+                write!(f, "mcp role {role}: server {server} {gone}")
+            }
+            Self::McpUnusable {
+                role,
+                server,
+                cause,
+            } => {
+                let unusable = match cause {
+                    McpUnusableCause::SignIn => "needs a sign-in",
+                    McpUnusableCause::Refused => "refused the connection",
+                    McpUnusableCause::StartFailed => "did not start",
+                    McpUnusableCause::ToolGone => "no longer lists a granted tool",
+                    McpUnusableCause::GrantChanged => {
+                        "now lists a tool granted as a read as a write"
+                    }
+                };
+                write!(f, "mcp role {role}: server {server} {unusable}")
+            }
+            Self::DecisionsUnavailable { cause } => {
+                let unavailable = match cause {
+                    DecisionsCause::NotConfigured => "not configured",
+                    DecisionsCause::Credential => "no key saved",
+                    DecisionsCause::Refused => "the engine refused its key",
+                };
+                write!(f, "decisions: {unavailable}")
+            }
         }
     }
 }
@@ -130,11 +293,14 @@ pub struct Assessment {
     pub changes_at: Option<u64>,
 }
 
-/// What `assess` reads besides the ledger.
+/// What `assess` and [`preflight`] read besides the ledger. A dependency that is `None` could
+/// not be read, and is not checked.
 pub struct Context<'a> {
-    /// The connections saved now; `None` when they could not be read, which checks no binding's
-    /// connection.
+    /// The connections saved now.
     pub available: Option<&'a [Available]>,
+    /// The user's MCP servers now.
+    pub mcp: Option<&'a [McpServerState]>,
+    pub decisions: Option<DecisionsReadiness>,
     pub now_ms: u64,
     /// How long a run may stay started: the wall-time limit and [`STALL_GRACE`].
     pub stalled_after: Duration,
@@ -201,6 +367,8 @@ impl Apps {
             .ok_or(AppError::RunNotFound(run))?;
         let context = Context {
             available: None,
+            mcp: None,
+            decisions: None,
             now_ms,
             stalled_after: self.stalled_after(),
         };
@@ -275,7 +443,9 @@ pub fn assess(
                         occurrence.status,
                         OccurrenceStatus::Failed | OccurrenceStatus::Refused
                     )
-                    && occurrence.detail.as_deref() != Some(DISMISSED)
+                    && occurrence.detail.as_deref().is_none_or(|detail| {
+                        detail != DISMISSED && !detail.starts_with(NEEDS_SETUP)
+                    })
             })
             .map(|occurrence| Reason::TriggerFailed {
                 trigger: occurrence.trigger.clone(),
@@ -295,28 +465,7 @@ pub fn assess(
             false => changes_at = Some(after(run.started_at, context.stall_ms())),
         }
     }
-    reasons.extend(unbound(meta, revision, activity));
-    if let Some(available) = context.available {
-        reasons.extend(
-            activity
-                .bindings
-                .iter()
-                .filter(|binding| {
-                    binding.service != SESSION_SERVICE
-                        && binding.service != MCP_SERVICE
-                        && holds(binding, revision, meta)
-                        && !available.iter().any(|saved| {
-                            saved.id == binding.connection && saved.identity == binding.identity
-                        })
-                })
-                .map(|binding| Reason::ConnectionGone {
-                    role: binding.role.clone(),
-                    service: binding.service.clone(),
-                    connection: binding.connection.clone(),
-                    label: binding.label.clone(),
-                }),
-        );
-    }
+    reasons.extend(dependencies(meta, revision, &activity.bindings, context));
     let limited = activity
         .limited
         .iter()
@@ -369,14 +518,132 @@ fn dismissed(run: &RunRecord) -> bool {
         .is_some_and(|outcome| outcome.get(DISMISSED_AT).is_some())
 }
 
+/// Whether the app whose active revision is `revision`, declaring `meta` and bound by
+/// `bindings`, may run a trigger occurrence: every dependency [`assess`] checks holds. Otherwise
+/// what does not, each a [`Health::NeedsSetup`] reason.
+pub fn preflight(
+    meta: &AppMeta,
+    revision: &Revision,
+    bindings: &[AppBinding],
+    context: &Context,
+) -> Result<(), Vec<Reason>> {
+    let reasons = dependencies(meta, revision, bindings, context);
+    match reasons.is_empty() {
+        true => Ok(()),
+        false => Err(reasons),
+    }
+}
+
+/// What the app lacks of what it declares: roles and messaging names without a binding that
+/// holds, connections, MCP servers and the decision engine as `context` reads them.
+fn dependencies(
+    meta: &AppMeta,
+    revision: &Revision,
+    bindings: &[AppBinding],
+    context: &Context,
+) -> Vec<Reason> {
+    let mut reasons: Vec<Reason> = unbound(meta, revision, bindings).collect();
+    let held = || {
+        bindings
+            .iter()
+            .filter(|binding| holds(binding, revision, meta))
+    };
+    if let Some(available) = context.available {
+        reasons.extend(
+            held()
+                .filter(|binding| {
+                    binding.service != SESSION_SERVICE
+                        && binding.service != MCP_SERVICE
+                        && !available.iter().any(|saved| {
+                            saved.id == binding.connection && saved.identity == binding.identity
+                        })
+                })
+                .map(|binding| Reason::ConnectionGone {
+                    role: binding.role.clone(),
+                    service: binding.service.clone(),
+                    connection: binding.connection.clone(),
+                    label: binding.label.clone(),
+                }),
+        );
+    }
+    if let Some(servers) = context.mcp {
+        reasons.extend(
+            held()
+                .filter(|binding| binding.service == MCP_SERVICE)
+                .filter_map(|binding| mcp_reason(meta, binding, servers)),
+        );
+    }
+    if meta.uses.decisions
+        && let Some(DecisionsReadiness::Unavailable(cause)) = context.decisions
+    {
+        reasons.push(Reason::DecisionsUnavailable { cause });
+    }
+    reasons
+}
+
+/// Why the MCP role `binding` grants cannot be served by `servers`, if it cannot.
+fn mcp_reason(meta: &AppMeta, binding: &AppBinding, servers: &[McpServerState]) -> Option<Reason> {
+    let gone = |cause| {
+        Some(Reason::McpServerGone {
+            role: binding.role.clone(),
+            server: binding.connection.clone(),
+            cause,
+        })
+    };
+    let Some(server) = servers
+        .iter()
+        .find(|server| server.name == binding.connection)
+    else {
+        return gone(McpGoneCause::Removed);
+    };
+    if !server.enabled {
+        return gone(McpGoneCause::Disabled);
+    }
+    if server.authority != binding.identity {
+        return gone(McpGoneCause::Changed);
+    }
+    let cause = match server.observed.as_ref()? {
+        McpObserved::Failed(cause) => *cause,
+        McpObserved::Listing(tools) => {
+            let declared = &meta.uses.mcp_role(&binding.role)?.tools;
+            listing_cause(&binding.methods, declared, tools)?
+        }
+    };
+    Some(Reason::McpUnusable {
+        role: binding.role.clone(),
+        server: binding.connection.clone(),
+        cause,
+    })
+}
+
+/// Why a server listing `tools` no longer serves the `declared` tools as `granted`, if it does
+/// not.
+fn listing_cause(
+    granted: &[String],
+    declared: &[String],
+    tools: &[McpTool],
+) -> Option<McpUnusableCause> {
+    granted.iter().find_map(|granted| {
+        let (name, write) = granted_tool(granted);
+        if !declared.iter().any(|tool| tool == name) {
+            return None;
+        }
+        match tools.iter().find(|tool| tool.name == name) {
+            None => Some(McpUnusableCause::ToolGone),
+            Some(tool) if !write && !tool.read_only => Some(McpUnusableCause::GrantChanged),
+            Some(_) => None,
+        }
+    })
+}
+
 /// The roles and messaging names of `meta` with no binding that holds for `revision`.
 fn unbound<'a>(
     meta: &'a AppMeta,
     revision: &'a Revision,
-    activity: &'a AppActivity,
+    bindings: &'a [AppBinding],
 ) -> impl Iterator<Item = Reason> + 'a {
     let bound = move |role: &str, service: &str| {
-        activity.bindings.iter().any(|binding| {
+        bindings.iter().any(|binding| {
             binding.role == role && binding.service == service && holds(binding, revision, meta)
         })
     };
@@ -570,6 +837,8 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
             activity,
             &Context {
                 available,
+                mcp: None,
+                decisions: None,
                 now_ms: NOW,
                 stalled_after: STALLED_AFTER,
             },
@@ -579,7 +848,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     #[test_case(&[], Health::Ok ; "nothing_wrong")]
     #[test_case(&[Fact::Paused, Fact::Limited, Fact::Unbound, Fact::RunUnknown, Fact::TriggerFailed], Health::Failing ; "failing_over_everything")]
     #[test_case(&[Fact::Paused, Fact::Limited, Fact::Unbound, Fact::RunUnknown], Health::Unknown ; "unknown_over_a_connection")]
-    #[test_case(&[Fact::Paused, Fact::Limited, Fact::Unbound], Health::NeedsConnection ; "a_connection_over_limits")]
+    #[test_case(&[Fact::Paused, Fact::Limited, Fact::Unbound], Health::NeedsSetup ; "a_connection_over_limits")]
     #[test_case(&[Fact::Paused, Fact::Limited], Health::Limited ; "limited_over_paused")]
     #[test_case(&[Fact::Paused], Health::Paused ; "paused")]
     fn the_weightiest_reason_sets_the_health(facts: &[Fact], expected: Health) {
@@ -620,7 +889,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         assert_eq!(assessed(&activity, Some(&saved)).health, expected);
     }
 
-    #[test_case(Some(&[]), Health::NeedsConnection ; "deleted")]
+    #[test_case(Some(&[]), Health::NeedsSetup ; "deleted")]
     #[test_case(None, Health::Ok ; "unreadable")]
     fn a_binding_to_a_connection_no_longer_saved_needs_one(
         available: Option<&[Available]>,
@@ -664,6 +933,8 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         meta.triggers.push(other);
         let context = Context {
             available: Some(&saved),
+            mcp: None,
+            decisions: None,
             now_ms: NOW,
             stalled_after: STALLED_AFTER,
         };
@@ -700,7 +971,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
 
         assert_eq!(
             assessed(&activity(&[]), Some(&saved)).health,
-            Health::NeedsConnection
+            Health::NeedsSetup
         );
     }
 
@@ -725,5 +996,291 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
             Some(AT + millis(LIMITED_WINDOW) + 1)
         );
         assert_eq!(assessed(&activity(&[]), Some(&saved)).changes_at, None);
+    }
+
+    const DEPENDENT: &str = r#"export const meta = {
+  name: "triage",
+  description: "Triages issues.",
+  tools: { poll: { description: "Polls.", input: { type: "object" } } },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
+  uses: { mcp: { issues: { server: "linear", tools: ["list_issues", "create_issue"] } }, decisions: true },
+};
+export async function poll(_input: {}, _ctx: AppContext) {}
+export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
+"#;
+    const MCP_ROLE: &str = "issues";
+    const SERVER: &str = "linear";
+    const AUTHORITY: &str = "authority-1";
+    const OTHER_AUTHORITY: &str = "authority-2";
+    const LIST: &str = "list_issues";
+    const CREATE: &str = "create_issue";
+    const CREATE_WRITE: &str = "create_issue*";
+    const UNDECLARED: &str = "delete_issue";
+    const SETUP_DETAIL: &str = "mcp role issues: server linear is disabled";
+    const NO_ENGINE_DETAIL: &str = "decisions: not configured";
+
+    enum Server {
+        Missing,
+        Disabled,
+        Changed,
+        Unobserved,
+        Failed(McpUnusableCause),
+        Lists(&'static [(&'static str, bool)]),
+    }
+
+    fn dependent() -> AppMeta {
+        parse_app(DEPENDENT).unwrap().meta
+    }
+
+    fn mcp_bound(methods: &[&str]) -> AppBinding {
+        AppBinding {
+            role: MCP_ROLE.to_owned(),
+            service: MCP_SERVICE.to_owned(),
+            connection: SERVER.to_owned(),
+            label: SERVER.to_owned(),
+            identity: AUTHORITY.to_owned(),
+            methods: methods.iter().map(|method| (*method).to_owned()).collect(),
+            revision: DIGEST.to_owned(),
+            granted_at: 0,
+        }
+    }
+
+    fn servers(server: Server) -> Vec<McpServerState> {
+        let state = |enabled, authority: &str, observed| McpServerState {
+            name: SERVER.to_owned(),
+            authority: authority.to_owned(),
+            enabled,
+            observed,
+        };
+        match server {
+            Server::Missing => Vec::new(),
+            Server::Disabled => vec![state(false, AUTHORITY, None)],
+            Server::Changed => vec![state(true, OTHER_AUTHORITY, None)],
+            Server::Unobserved => vec![state(true, AUTHORITY, None)],
+            Server::Failed(cause) => vec![state(true, AUTHORITY, Some(McpObserved::Failed(cause)))],
+            Server::Lists(tools) => {
+                let tools = tools
+                    .iter()
+                    .map(|(name, read_only)| McpTool {
+                        name: (*name).to_owned(),
+                        read_only: *read_only,
+                    })
+                    .collect();
+                vec![state(true, AUTHORITY, Some(McpObserved::Listing(tools)))]
+            }
+        }
+    }
+
+    fn gone(cause: McpGoneCause) -> Option<Reason> {
+        Some(Reason::McpServerGone {
+            role: MCP_ROLE.to_owned(),
+            server: SERVER.to_owned(),
+            cause,
+        })
+    }
+
+    fn unusable(cause: McpUnusableCause) -> Option<Reason> {
+        Some(Reason::McpUnusable {
+            role: MCP_ROLE.to_owned(),
+            server: SERVER.to_owned(),
+            cause,
+        })
+    }
+
+    fn dependent_activity(methods: &[&str]) -> AppActivity {
+        AppActivity {
+            bindings: vec![mcp_bound(methods)],
+            ..AppActivity::default()
+        }
+    }
+
+    fn dependent_context<'a>(
+        mcp: Option<&'a [McpServerState]>,
+        decisions: Option<DecisionsReadiness>,
+    ) -> Context<'a> {
+        Context {
+            available: Some(&[]),
+            mcp,
+            decisions,
+            now_ms: NOW,
+            stalled_after: STALLED_AFTER,
+        }
+    }
+
+    #[test_case(Server::Missing, &[LIST, CREATE_WRITE], gone(McpGoneCause::Removed) ; "removed")]
+    #[test_case(Server::Disabled, &[LIST, CREATE_WRITE], gone(McpGoneCause::Disabled) ; "disabled")]
+    #[test_case(Server::Changed, &[LIST, CREATE_WRITE], gone(McpGoneCause::Changed) ; "changed")]
+    #[test_case(Server::Unobserved, &[LIST, CREATE_WRITE], None ; "not_running")]
+    #[test_case(Server::Failed(McpUnusableCause::SignIn), &[LIST, CREATE_WRITE], unusable(McpUnusableCause::SignIn) ; "sign_in")]
+    #[test_case(Server::Failed(McpUnusableCause::Refused), &[LIST, CREATE_WRITE], unusable(McpUnusableCause::Refused) ; "refused")]
+    #[test_case(Server::Failed(McpUnusableCause::StartFailed), &[LIST, CREATE_WRITE], unusable(McpUnusableCause::StartFailed) ; "start_failed")]
+    #[test_case(Server::Lists(&[(LIST, true), (CREATE, false)]), &[LIST, CREATE_WRITE], None ; "lists_as_granted")]
+    #[test_case(Server::Lists(&[(LIST, true), (CREATE, true)]), &[LIST, CREATE_WRITE], None ; "a_write_now_reads")]
+    #[test_case(Server::Lists(&[(CREATE, false)]), &[LIST, CREATE_WRITE], unusable(McpUnusableCause::ToolGone) ; "tool_gone")]
+    #[test_case(Server::Lists(&[(LIST, false), (CREATE, false)]), &[LIST, CREATE_WRITE], unusable(McpUnusableCause::GrantChanged) ; "grant_changed")]
+    #[test_case(Server::Lists(&[(LIST, true), (CREATE, false)]), &[LIST, CREATE_WRITE, UNDECLARED], None ; "an_undeclared_grant_unlisted")]
+    fn an_mcp_server_that_cannot_serve_its_role_needs_setup(
+        server: Server,
+        methods: &[&str],
+        expected: Option<Reason>,
+    ) {
+        let servers = servers(server);
+        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+
+        let assessment = assess(
+            &dependent(),
+            &revision(),
+            &dependent_activity(methods),
+            &context,
+        );
+
+        assert_eq!(assessment.reasons, Vec::from_iter(expected.clone()));
+        let health = match expected {
+            Some(_) => Health::NeedsSetup,
+            None => Health::Ok,
+        };
+        assert_eq!(assessment.health, health);
+    }
+
+    #[test_case(DecisionsReadiness::Ready, None ; "ready")]
+    #[test_case(DecisionsReadiness::Unavailable(DecisionsCause::NotConfigured), Some(DecisionsCause::NotConfigured) ; "not_configured")]
+    #[test_case(DecisionsReadiness::Unavailable(DecisionsCause::Credential), Some(DecisionsCause::Credential) ; "credential")]
+    #[test_case(DecisionsReadiness::Unavailable(DecisionsCause::Refused), Some(DecisionsCause::Refused) ; "refused")]
+    fn an_unavailable_decision_engine_needs_setup(
+        readiness: DecisionsReadiness,
+        expected: Option<DecisionsCause>,
+    ) {
+        let servers = servers(Server::Unobserved);
+        let context = dependent_context(Some(&servers), Some(readiness));
+
+        let assessment = assess(
+            &dependent(),
+            &revision(),
+            &dependent_activity(&[LIST, CREATE_WRITE]),
+            &context,
+        );
+
+        let expected: Vec<Reason> = expected
+            .map(|cause| Reason::DecisionsUnavailable { cause })
+            .into_iter()
+            .collect();
+        assert_eq!(assessment.reasons, expected);
+    }
+
+    #[test]
+    fn an_app_that_declares_no_dependency_is_not_checked_for_it() {
+        let saved = saved();
+        let context = Context {
+            available: Some(&saved),
+            mcp: Some(&[]),
+            decisions: Some(DecisionsReadiness::Unavailable(
+                DecisionsCause::NotConfigured,
+            )),
+            now_ms: NOW,
+            stalled_after: STALLED_AFTER,
+        };
+
+        let assessment = assess(&meta(), &revision(), &activity(&[]), &context);
+
+        assert_eq!(assessment.health, Health::Ok);
+    }
+
+    #[test]
+    fn a_dependency_that_could_not_be_read_is_not_checked() {
+        let context = dependent_context(None, None);
+
+        let assessment = assess(
+            &dependent(),
+            &revision(),
+            &dependent_activity(&[LIST, CREATE_WRITE]),
+            &context,
+        );
+
+        assert_eq!(assessment.health, Health::Ok);
+    }
+
+    #[test]
+    fn failing_outweighs_a_dependency() {
+        let servers = servers(Server::Disabled);
+        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+        let activity = AppActivity {
+            latest: BTreeMap::from([(TRIGGER.to_owned(), occurrence(OccurrenceStatus::Failed))]),
+            ..dependent_activity(&[LIST, CREATE_WRITE])
+        };
+
+        let assessment = assess(&dependent(), &revision(), &activity, &context);
+
+        assert_eq!(assessment.health, Health::Failing);
+        assert_eq!(assessment.reasons.len(), 2);
+        assert_eq!(assessment.reasons[1].health(), Health::NeedsSetup);
+    }
+
+    #[test_case(Server::Disabled, Health::NeedsSetup ; "while_it_lasts")]
+    #[test_case(Server::Unobserved, Health::Ok ; "once_restored")]
+    fn an_occurrence_preflight_refused_is_not_a_failure(server: Server, expected: Health) {
+        let servers = servers(server);
+        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+        let mut refused = occurrence(OccurrenceStatus::Refused);
+        refused.detail = Some(format!("{NEEDS_SETUP}{SETUP_DETAIL}"));
+        let activity = AppActivity {
+            latest: BTreeMap::from([(TRIGGER.to_owned(), refused)]),
+            ..dependent_activity(&[LIST, CREATE_WRITE])
+        };
+
+        let assessment = assess(&dependent(), &revision(), &activity, &context);
+
+        assert_eq!(assessment.health, expected);
+    }
+
+    #[test_case(Server::Disabled, DecisionsReadiness::Ready, &[SETUP_DETAIL] ; "a_disabled_server")]
+    #[test_case(Server::Unobserved, DecisionsReadiness::Unavailable(DecisionsCause::NotConfigured), &[NO_ENGINE_DETAIL] ; "no_decision_engine")]
+    #[test_case(Server::Unobserved, DecisionsReadiness::Ready, &[] ; "ready")]
+    fn preflight_names_each_dependency_that_does_not_hold(
+        server: Server,
+        decisions: DecisionsReadiness,
+        expected: &[&str],
+    ) {
+        let servers = servers(server);
+        let context = dependent_context(Some(&servers), Some(decisions));
+
+        let checked = preflight(
+            &dependent(),
+            &revision(),
+            &[mcp_bound(&[LIST, CREATE_WRITE])],
+            &context,
+        );
+
+        let named: Vec<String> = checked
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(Reason::to_string)
+            .collect();
+        assert_eq!(named, expected);
+    }
+
+    #[test]
+    fn preflight_names_a_removed_connection() {
+        let unread = Context {
+            available: None,
+            ..dependent_context(None, None)
+        };
+
+        assert_eq!(preflight(&meta(), &revision(), &[bound()], &unread), Ok(()));
+        assert_eq!(
+            preflight(
+                &meta(),
+                &revision(),
+                &[bound()],
+                &dependent_context(None, None)
+            )
+            .unwrap_err()
+            .iter()
+            .map(Reason::to_string)
+            .collect::<Vec<_>>(),
+            [format!(
+                "connection role {ROLE}: connection {CONNECTION} removed or signed in as another user"
+            )]
+        );
     }
 }

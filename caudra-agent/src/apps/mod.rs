@@ -13,6 +13,7 @@
 //! session together may send up to twice a service's in-flight cap.
 
 pub mod decisions;
+pub mod health;
 pub mod host;
 pub mod mcp;
 pub mod skill;
