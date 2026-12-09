@@ -13,6 +13,7 @@ use tokio::time;
 use url::Url;
 
 use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval};
+use crate::capture::CaptureError;
 use crate::codrive::{CoDrive, RunEvent};
 use crate::deck_export::{EXPORT_NEEDS_SERVER, ExportOptions};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
@@ -36,7 +37,7 @@ pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 13;
+pub const AGENT_PROTOCOL_VERSION: u32 = 14;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -309,6 +310,22 @@ pub enum AgentRequest {
         tab: String,
         hold: String,
     },
+    /// How capture `capture` of the project stands, answered with
+    /// [`crate::capture::CaptureInfo`]'s shape and its summary once ready. One that is finishing
+    /// is waited for up to [`AWAIT_SLICE`], then answered with `status: "waiting"` beside it.
+    CaptureStatus {
+        capture: String,
+    },
+    /// Cancels capture `capture` of the project and deletes its file, answered with
+    /// [`crate::capture::CaptureInfo`]'s shape.
+    CaptureCancel {
+        capture: String,
+    },
+    /// The file of ready capture `capture` of the project, answered with
+    /// [`crate::capture::CapturedFile`]'s shape. Never the agent's to ask.
+    CaptureFile {
+        capture: String,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -426,6 +443,8 @@ impl AgentRequest {
                 | Self::DrawingExport { .. }
                 | Self::Prerender { .. }
                 | Self::AwaitHandBack { .. }
+                | Self::CaptureStatus { .. }
+                | Self::CaptureFile { .. }
         )
     }
 
@@ -451,7 +470,20 @@ impl AgentRequest {
             | Self::Render { .. }
             | Self::DrawingExport { .. }
             | Self::Prerender { .. }
-            | Self::Download { .. } => None,
+            | Self::Download { .. }
+            | Self::CaptureStatus { .. }
+            | Self::CaptureCancel { .. }
+            | Self::CaptureFile { .. } => None,
+        }
+    }
+
+    /// The capture the call names, when it names one.
+    pub fn capture(&self) -> Option<&str> {
+        match self {
+            Self::CaptureStatus { capture }
+            | Self::CaptureCancel { capture }
+            | Self::CaptureFile { capture } => Some(capture),
+            _ => None,
         }
     }
 }
@@ -484,6 +516,13 @@ pub async fn run(
                 browser.forget_wait(tab, hold, session);
             }
             return Ok(json!({ "tab": tab }));
+        }
+        AgentRequest::CaptureStatus { capture }
+        | AgentRequest::CaptureCancel { capture }
+        | AgentRequest::CaptureFile { capture }
+            if supervisor.current().is_none() =>
+        {
+            return Err(CaptureError::Missing(capture.clone()).into());
         }
         _ => {}
     }
@@ -700,6 +739,16 @@ pub async fn run(
                 prerender::prerender(&browser, &url, rules, within).await?
             ))
         }
+        AgentRequest::CaptureStatus { capture } => Ok(browser
+            .captures()
+            .settled(&capture, project, AWAIT_SLICE)
+            .await?),
+        AgentRequest::CaptureCancel { capture } => {
+            Ok(json!(browser.captures().cancel(&capture, project)?))
+        }
+        AgentRequest::CaptureFile { capture } => {
+            Ok(json!(browser.captures().file(&capture, project)?))
+        }
     }
 }
 
@@ -712,7 +761,8 @@ fn status(supervisor: &Supervisor, project: &str) -> Value {
         "profile": supervisor.profile().name,
         "tabs": browser.as_ref().map(|browser| listed(&browser.summaries(project))).unwrap_or_default(),
         "active": browser.as_ref().and_then(|browser| browser.active(project)),
-        "downloads": browser.map(|browser| browser.downloads(project)).unwrap_or_default(),
+        "downloads": browser.as_ref().map(|browser| browser.downloads(project)).unwrap_or_default(),
+        "captures": browser.map(|browser| browser.captures().listed(project)).unwrap_or_default(),
         "untrusted": true,
     })
 }
@@ -1088,6 +1138,8 @@ mod tests {
 
     use super::*;
 
+    const CAPTURE: &str = "cap_0123456789ab";
+
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
     #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None, approve: None } ; "perform")]
     #[test_case(json!({"action": "perform", "op": "click", "label": "Save", "role": "button"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Save".to_owned()), role: Some("button".to_owned()), approve: None } ; "perform_by_label")]
@@ -1101,6 +1153,9 @@ mod tests {
     #[test_case(json!({"action": "open", "url": "a", "name": "docs login"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: Some("docs login".to_owned()), wait_for: None } ; "open_named")]
     #[test_case(json!({"action": "navigate", "url": "a", "wait_for": {"text": "Feed", "timeout_ms": 5000}}), AgentRequest::Navigate { tab: None, url: "a".to_owned(), wait_for: Some(Until { text: Some("Feed".to_owned()), timeout_ms: Some(5000), ..Until::default() }) } ; "navigate_waiting_for_text")]
     #[test_case(json!({"action": "html", "selector": "main"}), AgentRequest::Html { tab: None, selector: Some("main".to_owned()) } ; "html_of_an_element")]
+    #[test_case(json!({"action": "capture_status", "capture": CAPTURE}), AgentRequest::CaptureStatus { capture: CAPTURE.to_owned() } ; "capture_status")]
+    #[test_case(json!({"action": "capture_cancel", "capture": CAPTURE}), AgentRequest::CaptureCancel { capture: CAPTURE.to_owned() } ; "capture_cancel")]
+    #[test_case(json!({"action": "capture_file", "capture": CAPTURE}), AgentRequest::CaptureFile { capture: CAPTURE.to_owned() } ; "capture_file")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -1115,6 +1170,9 @@ mod tests {
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
     #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: None } }, false ; "drive_changes")]
     #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None, wait_for: None }, false ; "open_changes")]
+    #[test_case(AgentRequest::CaptureStatus { capture: CAPTURE.to_owned() }, true ; "capture_status_reads")]
+    #[test_case(AgentRequest::CaptureFile { capture: CAPTURE.to_owned() }, true ; "capture_file_reads")]
+    #[test_case(AgentRequest::CaptureCancel { capture: CAPTURE.to_owned() }, false ; "capture_cancel_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
     }

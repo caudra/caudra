@@ -21,6 +21,7 @@ use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AWAITING_APPROVAL, AgentCall, AgentReply, AgentRequest,
     NO_DOWNLOAD,
 };
+use caudra_browser::capture::NO_CAPTURE;
 use caudra_browser::codrive::{BLANK_STEERS, Driving, Likely, StepStatus};
 use caudra_browser::cookies::NO_DOMAINS;
 use caudra_browser::deck_export::{ExportOptions, MAX_DECK_BYTES};
@@ -172,6 +173,7 @@ const STOPPED_UNDER_A_VIEWER: &str =
     "a switch must not stop a browser another project's viewer holds";
 const LEFT_BEHIND: &str = "left-behind";
 const GUID_FIELD: &str = "{guid}";
+const MISSING_CAPTURE: &str = "cap_000000000000";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
 const SVG: &str = "image/svg+xml";
 const HTML: &str = "text/html";
@@ -645,6 +647,20 @@ fn an_agent_download_names_only_the_projects_finished_ones() {
     assert_eq!(
         answered,
         AgentReply::Error(format!("{NO_DOWNLOAD}: {guid}"))
+    );
+}
+
+#[test_case(AgentRequest::CaptureStatus { capture: MISSING_CAPTURE.to_owned() } ; "status")]
+#[test_case(AgentRequest::CaptureCancel { capture: MISSING_CAPTURE.to_owned() } ; "cancel")]
+#[test_case(AgentRequest::CaptureFile { capture: MISSING_CAPTURE.to_owned() } ; "file")]
+fn an_agent_capture_call_names_only_the_projects_captures(request: AgentRequest) {
+    let fixture = Fixture::without_browser();
+
+    let answered = fixture.agent(&fixture.call(request));
+
+    assert_eq!(
+        answered,
+        AgentReply::Error(format!("{NO_CAPTURE}: {MISSING_CAPTURE}"))
     );
 }
 

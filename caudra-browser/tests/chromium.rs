@@ -23,6 +23,9 @@ use caudra_browser::agent::{
     SCHEME_REFUSED, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
+use caudra_browser::capture::{
+    CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE, TAKEN_OVER,
+};
 use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::deck_export::{
     self, Asset, ENTRY, ExportFormat, ExportOptions, Exported, MISSING_ASSET, PAGE_FAILED,
@@ -170,6 +173,8 @@ const FILES: &str = "files";
 const LOCKS: &str = "locks";
 const DOWNLOADS: &str = "downloads";
 const INCOGNITO: &str = "incognito";
+const CAPTURES: &str = "captures";
+const MISSING_CAPTURE: &str = "cap_000000000000";
 const SHOWN: &str = "project-downloads";
 const FILTERS: &str = "filters";
 const STALE_CONTEXT: &str = "stale";
@@ -590,6 +595,7 @@ fn supervisor_loading(
             uploads: files.join("uploads"),
             incognito: files.join(INCOGNITO),
             shown: state.join(SHOWN),
+            captures: files.join(CAPTURES),
         },
         log: state.join(format!("{name}.log")),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
@@ -1989,6 +1995,114 @@ async fn a_download_the_user_started_stays_from_the_agent() {
         Err(BrowserError::Refused(format!(
             "{NO_DOWNLOAD}: {}",
             download.guid
+        )))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_session_of_its_own_spools_a_stream_into_a_capture_the_project_lists() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let mut spool = browser
+        .begin_capture(&tab, Some(SESSION), CaptureKind::Body)
+        .unwrap();
+    let capture = spool.id().to_owned();
+    let session = CaptureSession::attach(&browser, &tab).await.unwrap();
+
+    let evaluated = session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "6 * 7", "returnByValue": true }),
+        )
+        .await
+        .unwrap();
+    let tree = session.call("Page.getFrameTree", json!({})).await.unwrap();
+    let loaded = session
+        .call(
+            "Network.loadNetworkResource",
+            json!({ "frameId": tree["frameTree"]["frame"]["id"], "url": format!("{}{SECOND}", lab.site),
+                "options": { "disableCache": true, "includeCredentials": false } }),
+        )
+        .await
+        .unwrap();
+    let stream = loaded["resource"]["stream"].as_str().unwrap();
+    session.stream_to(stream, &mut spool).await.unwrap();
+    spool.publish(None).unwrap();
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let saved = run(
+        &lab,
+        AgentRequest::CaptureFile {
+            capture: capture.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(evaluated["result"]["value"], json!(42));
+    let listed: Vec<CaptureInfo> = serde_json::from_value(status["captures"].clone()).unwrap();
+    let listed: Vec<_> = listed
+        .into_iter()
+        .map(|info| (info.capture, info.tab, info.state, info.bytes))
+        .collect();
+    assert_eq!(
+        listed,
+        [(
+            capture,
+            tab.clone(),
+            CaptureState::Ready,
+            SECOND_PAGE.len() as u64
+        )]
+    );
+    let file: CapturedFile = serde_json::from_value(saved).unwrap();
+    assert_eq!(fs::read_to_string(&file.path).unwrap(), SECOND_PAGE);
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_takeover_cancels_the_agents_capture_of_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let spool = browser
+        .begin_capture(&tab, Some(SESSION), CaptureKind::Cpu)
+        .unwrap();
+    let capture = spool.id().to_owned();
+
+    let held = take_over(&browser, &tab).await;
+    let status = run(
+        &lab,
+        AgentRequest::CaptureStatus {
+            capture: capture.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let info: CaptureInfo = serde_json::from_value(status).unwrap();
+    assert_eq!(
+        info.state,
+        CaptureState::Cancelled {
+            reason: TAKEN_OVER.to_owned()
+        }
+    );
+    assert!(spool.ended().is_cancelled());
+    assert_eq!(
+        browser
+            .begin_capture(&tab, Some(SESSION), CaptureKind::Cpu)
+            .map(drop),
+        Err(BrowserError::UserHolds(held))
+    );
+    assert_eq!(
+        run(
+            &lab,
+            AgentRequest::CaptureStatus {
+                capture: MISSING_CAPTURE.to_owned()
+            }
+        )
+        .await,
+        Err(BrowserError::Refused(format!(
+            "{NO_CAPTURE}: {MISSING_CAPTURE}"
         )))
     );
 }

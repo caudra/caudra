@@ -20,6 +20,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::approval::{APPROVAL_ASKED, Approval, Decision, MAX_ENDED_APPROVALS, NOT_ASKING};
+use crate::capture::{CaptureKind, Captures, DEFAULT_QUOTA, Spool, Subject};
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
@@ -747,6 +748,8 @@ pub struct Files {
     /// One folder per project, which every profile shares, where each finished download also
     /// appears for Caudra's viewers.
     pub shown: PathBuf,
+    /// The agent's captures, which only their owner may read, removed as the browser starts.
+    pub captures: PathBuf,
 }
 
 /// Chromium's process and the profile lock it runs under, which goes once the process is reaped.
@@ -773,6 +776,7 @@ pub struct Browser {
     names: TabNames,
     /// What every page is told the browser is, as `Emulation.setUserAgentOverride` takes it.
     user_agent: Value,
+    captures: Arc<Captures>,
 }
 
 fn refused(refusal: &'static str) -> BrowserError {
@@ -785,7 +789,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Browser {
     /// Takes over Chromium as `launched` under the profile's `lock`, which goes once the process
-    /// is reaped. What incognito tabs of an earlier run downloaded goes first.
+    /// is reaped. What incognito tabs of an earlier run downloaded, and what its agent captured,
+    /// goes first.
     pub(crate) async fn start(
         launched: Launched,
         lock: ProfileLock,
@@ -800,6 +805,7 @@ impl Browser {
             cdp,
             user_agent,
         } = launched;
+        let captures = Arc::new(Captures::new(files.captures.clone(), DEFAULT_QUOTA));
         let browser = Arc::new(Self {
             cdp: Arc::clone(&cdp),
             registry: Mutex::default(),
@@ -813,6 +819,7 @@ impl Browser {
             holds: watch::Sender::new(0),
             names,
             user_agent,
+            captures,
         });
         if let Err(error) = browser.prepare().await {
             browser.reap().await;
@@ -842,6 +849,7 @@ impl Browser {
         for directory in [&self.files.downloads, &self.files.uploads] {
             fs::create_dir_all(directory).map_err(failed)?;
         }
+        self.captures.reset().map_err(failed)?;
         let cdp = &self.cdp;
         let mut root = cdp.subscribe(BROWSER_SESSION);
         let watcher = Arc::clone(self);
@@ -1082,10 +1090,46 @@ impl Browser {
             })
             .flatten()?;
         if changed {
+            self.taken_over(&taken.tab);
             self.holds_changed(true);
             self.publish_tabs();
         }
         Some(taken)
+    }
+
+    /// Ends what the agent had under way on tab `id`, which the user just took over: the
+    /// captures it recorded before.
+    pub(crate) fn taken_over(&self, id: &str) {
+        if let Some((tab, takeovers)) = self.with_tab(id, |tab| (tab.id.clone(), tab.takeovers)) {
+            self.captures.overtaken(&tab, takeovers);
+        }
+    }
+
+    pub fn captures(&self) -> &Arc<Captures> {
+        &self.captures
+    }
+
+    /// Starts capture of kind `kind` of tab `id` for the agent of `session`, which may read the
+    /// tab. The user's next takeover of the tab cancels it: it starts under the tab list's lock,
+    /// so no takeover slips between reading the tab and starting.
+    pub fn begin_capture(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        kind: CaptureKind,
+    ) -> Result<Spool, BrowserError> {
+        let registry = locked(&self.registry);
+        let tab = registry
+            .tab(id)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        tab.usable()?;
+        let subject = Subject {
+            project: tab.project.clone(),
+            tab: tab.id.clone(),
+            takeovers: tab.readable(session)?,
+            session: session.map(str::to_owned),
+        };
+        Ok(self.captures.start(subject, kind)?)
     }
 
     /// Whether the tab `taken` names still shows the document it showed when the user took it.
@@ -1188,6 +1232,7 @@ impl Browser {
             tab.take(Some(codrive::clip(reason, MAX_REASON_CHARS)));
             tab.pending_hold().map(|hold| hold.waiting(id))
         };
+        self.taken_over(id);
         self.publish_tabs();
         answer.ok_or_else(|| BrowserError::NoTab(id.to_owned()))
     }
@@ -1663,21 +1708,23 @@ impl Browser {
     }
 
     /// Takes page `id` out of the tab list, and out of the list for good when `hide`. Its
-    /// incognito context goes once no page is left in it.
+    /// incognito context goes once no page is left in it, and the captures still recording it
+    /// are cancelled.
     fn forget(&self, id: &str, hide: bool) {
         let (removed, emptied) = {
             let mut registry = locked(&self.registry);
             if hide {
                 registry.hidden.insert(id.to_owned());
             }
-            let removed = registry.remove(id).is_some();
+            let removed = registry.remove(id).map(|tab| tab.id);
             (removed, registry.leave_context(id))
         };
         if let Some(context) = emptied {
             self.dispose_context(&context);
         }
-        self.holds_changed(removed);
-        if removed {
+        self.holds_changed(removed.is_some());
+        if let Some(tab) = removed {
+            self.captures.closed(&tab);
             self.publish_tabs();
         }
     }
@@ -3101,7 +3148,7 @@ fn target_id(info: &Value) -> &str {
 }
 
 /// Removes `directory` and everything in it. Nothing there is nothing to do.
-fn remove_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn remove_directory(directory: &Path) -> io::Result<()> {
     match fs::remove_dir_all(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         removed => removed,

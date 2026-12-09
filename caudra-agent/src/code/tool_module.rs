@@ -44,6 +44,7 @@ const ROLE_PARAM: &str = "role";
 const APPROVE_PARAM: &str = "approve";
 const FORMAT_PARAM: &str = "format";
 const DOWNLOAD_PARAM: &str = "download";
+const CAPTURE_PARAM: &str = "capture";
 const EXPRESSION_PARAM: &str = "expression";
 const SELECTOR_PARAM: &str = "selector";
 const FILES_PARAM: &str = "files";
@@ -131,6 +132,11 @@ const TAB: Param = Param::optional(
     Type::Str,
     Fallback::Null,
     "A tab id from `status` or `open`, or the active tab when left out.",
+);
+const CAPTURE: Param = Param::required(
+    CAPTURE_PARAM,
+    Type::Str,
+    "A capture id from `status`, such as `cap_3f9a0c21b7e4`.",
 );
 const GOAL_PARAM: &str = "goal";
 const INPUTS_PARAM: &str = "inputs";
@@ -1998,6 +2004,8 @@ static BROWSER: ToolBacking = ToolBacking {
         action("run"),
         action("step"),
         action("handoff"),
+        action("capture_status"),
+        action("capture_cancel"),
     ],
 };
 
@@ -2022,7 +2030,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ running, executable, devtools, profile, profiles, tabs, active, downloads }`: `profile` is the one the project uses, `profiles` the named ones, and `downloads` the project's downloads with their `guid`. A tab the user holds is marked `held_by_user`, and one waiting for their approval `awaiting_approval`, without its URL, title or approval. Starts nothing.",
+            page: "Returns `{ running, executable, devtools, profile, profiles, tabs, active, downloads, captures }`: `profile` is the one the project uses, `profiles` the named ones, `downloads` the project's downloads with their `guid`, and `captures` the project's captures, each with its `capture` id, `kind`, `tab`, `state`, `bytes` and `created` time. A tab the user holds is marked `held_by_user`, and one waiting for their approval `awaiting_approval`, without its URL, title or approval. Starts nothing.",
         },
         MemberDoc {
             name: "open",
@@ -2184,7 +2192,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
                 Param::required(
                     DOWNLOAD_PARAM,
                     Type::Str,
-                    "The guid of a finished download from `status`.",
+                    "The guid of a finished download from `status`, or the id of a ready capture, which starts with `cap_`.",
                 ),
                 Param::required(
                     PATH_FIELD,
@@ -2195,7 +2203,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Copies a finished download to `path`, creating the folder when needed and replacing a file of that name, and asks to write it as the file tools would. The browser keeps downloads outside the project, so save one before you work on it with other tools. Returns `{ download, name, url, path, bytes }`: `name` is the file name the page gave.",
+            page: "Copies a finished download or a ready capture to `path`, creating the folder when needed and replacing a file of that name, and asks to write it as the file tools would. The browser keeps both outside the project, so save one before you work on it with other tools. Returns `{ download, name, url, path, bytes }` for a download, where `name` is the file name the page gave, and `{ capture, kind, path, bytes }` for a capture.",
         },
         MemberDoc {
             name: "evaluate",
@@ -2358,6 +2366,22 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: false,
             read_first: false,
             page: "Hands the tab to the user for a step only they can do, such as a login, 2FA or a captcha, and shows them `reason`. Returns `{ tab, hold, state: \"waiting\", task, untrusted }`, where `task` is the wait for them. Then end your turn. Caudra wakes you once they hand the tab back, tell you to stop, or close it. If the user ended an earlier hold of the tab that you have not heard about, it returns how that hold ended instead, with no `task`: `state` is `handed_back`, `stopped` or `closed`, and a hand-back adds `note`, `changed`, `origin`, `title` (page text) and `run`, each when known.",
+        },
+        MemberDoc {
+            name: "capture_status",
+            params: &[CAPTURE],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "How a capture stands. Returns `{ capture, kind, tab, session, state, bytes, created, summary }`: `state` is `recording`, `finishing`, `ready`, `failed` or `cancelled`, the last two with a `reason`, and a ready capture adds the `summary` of what it found. While the capture is finishing, the call waits up to 90 s, then returns with `status: \"waiting\"`, so call it again. The user taking the tab over, or the tab closing, cancels the capture of it. Every capture is deleted a day after it started. Copy a ready one into the project with `save`.",
+        },
+        MemberDoc {
+            name: "capture_cancel",
+            params: &[CAPTURE],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Stops a capture and deletes its file, a ready one's too, which frees its space. Returns the capture as `capture_status` does, with `state: \"cancelled\"`. A capture that had already failed stays failed.",
         },
     ],
 };

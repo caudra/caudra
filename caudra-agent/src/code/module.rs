@@ -540,6 +540,7 @@ mod tests {
         "browser.run",
         "browser.step",
         "browser.handoff",
+        "browser.capture_cancel",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod approval;
+pub mod capture;
 mod cdp;
 pub mod codrive;
 pub mod cookies;

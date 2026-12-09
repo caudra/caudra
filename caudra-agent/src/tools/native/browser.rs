@@ -17,6 +17,7 @@ use caudra_browser::agent::{
     AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentReply, AgentRequest, DownloadedFile,
     MAX_HTML_BYTES, PageHtml,
 };
+use caudra_browser::capture::{CAPTURE_PREFIX, CapturedFile};
 use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::marks::JPEG;
 use caudra_browser::prerender::NetworkRules;
@@ -57,6 +58,7 @@ const PATH_FIELD: &str = "path";
 const PNG_FIELD: &str = "png";
 const BYTES_FIELD: &str = "bytes";
 const TAB_FIELD: &str = "tab";
+const CAPTURE_FIELD: &str = "capture";
 const HOLD_FIELD: &str = "hold";
 const SCREENSHOT_ACTION: &str = "screenshot";
 const SAVE_ACTION: &str = "save";
@@ -64,7 +66,8 @@ const UPLOAD_ACTION: &str = "upload";
 const FILES_FIELD: &str = "files";
 const TOO_LARGE_TO_UPLOAD: &str = "the files are larger than one upload takes, 16 MiB together";
 const PATH_REQUIRED: &str = "screenshot needs `path`, where to save the PNG";
-const SAVE_PATH_REQUIRED: &str = "save needs `path`, where in the project to copy the download";
+const SAVE_PATH_REQUIRED: &str =
+    "save needs `path`, where in the project to copy the download or capture";
 const PATH_ONLY_FOR_FILES: &str = "`path` is for screenshot and save only";
 const NO_IMAGE: &str = "the browser answered a screenshot without an image";
 const NO_LOCAL_SCRATCH: &str = "observe saves marks and crops to this machine's scratch directory, and this session's tools run on another machine";
@@ -137,6 +140,8 @@ const ACTIONS: &[&str] = &[
     RUN_ACTION,
     STEP_ACTION,
     "handoff",
+    "capture_status",
+    "capture_cancel",
 ];
 const OPS: &[&str] = &[
     "click",
@@ -209,7 +214,11 @@ static FORMAT_PARAM: ParamSchema = ParamSchema::Enum {
 };
 static DOWNLOAD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Guid of a finished download from status: for read in place of a tab, and the one save copies.",
+    description: "Guid of a finished download from status: for read in place of a tab, and the one save copies. Save also takes the id of a ready capture, which starts with cap_.",
+};
+static CAPTURE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Capture id from status, such as cap_3f9a0c21b7e4, for capture_status and capture_cancel.",
 };
 static EXPRESSION_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -299,7 +308,7 @@ static ACCEPT_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static PATH_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Where screenshot saves the PNG, or save copies the download, relative to the project unless absolute.",
+    description: "Where screenshot saves the PNG, or save copies the download or capture, relative to the project unless absolute.",
 };
 static FILE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -340,6 +349,7 @@ static PROPERTIES: &[Property] = &[
     ("approve", &APPROVE_PARAM, false, &[]),
     ("format", &FORMAT_PARAM, false, &[]),
     ("download", &DOWNLOAD_PARAM, false, &[]),
+    (CAPTURE_FIELD, &CAPTURE_PARAM, false, &[]),
     ("expression", &EXPRESSION_PARAM, false, &[]),
     ("text", &TEXT_PARAM, false, &[]),
     ("selector", &SELECTOR_PARAM, false, &[]),
@@ -487,7 +497,8 @@ enum Request {
         request: AgentRequest,
         path: String,
     },
-    /// Copies finished download `download` to `path`.
+    /// Copies finished download `download`, or ready capture `download` when it names one, to
+    /// `path`.
     Save {
         download: String,
         path: String,
@@ -679,7 +690,11 @@ impl ToolInvocation for BrowserCall {
                     }
                 }
                 Request::Save { download, .. } => {
-                    save_download(ctx, download, written.clone().unwrap_or_default()).await
+                    let path = written.clone().unwrap_or_default();
+                    match download.starts_with(CAPTURE_PREFIX) {
+                        true => save_capture(ctx, download, path).await,
+                        false => save_download(ctx, download, path).await,
+                    }
                 }
                 Request::Read(read) => self::read(ctx, read).await,
                 Request::Upload(upload) => attach(ctx, upload).await,
@@ -1161,11 +1176,7 @@ async fn save_download(
 }
 
 fn copy_download(file: DownloadedFile, path: &Path) -> Result<Value, String> {
-    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(failed)?;
-    }
-    let bytes = fs::copy(&file.path, path).map_err(failed)?;
+    let bytes = copy_file(&file.path, path)?;
     Ok(json!({
         "download": file.guid,
         "name": file.name,
@@ -1173,6 +1184,38 @@ fn copy_download(file: DownloadedFile, path: &Path) -> Result<Value, String> {
         PATH_FIELD: path,
         BYTES_FIELD: bytes,
     }))
+}
+
+/// Copies ready capture `capture` to `path`, answering with where it went, never where the
+/// browser keeps it.
+async fn save_capture(
+    ctx: &ToolContext,
+    capture: String,
+    path: PathBuf,
+) -> Result<Value, AgentError> {
+    let file: CapturedFile =
+        serde_json::from_value(ask(ctx, AgentRequest::CaptureFile { capture }).await?)
+            .map_err(|error| error.to_string())?;
+    Ok(smol::unblock(move || copy_capture(file, &path)).await?)
+}
+
+fn copy_capture(file: CapturedFile, path: &Path) -> Result<Value, String> {
+    let bytes = copy_file(&file.path, path)?;
+    Ok(json!({
+        CAPTURE_FIELD: file.capture,
+        "kind": file.kind,
+        PATH_FIELD: path,
+        BYTES_FIELD: bytes,
+    }))
+}
+
+/// Copies the file at `from` to `path`, making its folder first: the bytes it copied.
+fn copy_file(from: &Path, path: &Path) -> Result<u64, String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    fs::copy(from, path).map_err(failed)
 }
 
 /// Tells the agent what it can do with the downloads an answer lists.
@@ -1385,6 +1428,7 @@ fn header(request: &Request) -> String {
         "label",
         "expression",
         "download",
+        CAPTURE_FIELD,
         TAB_FIELD,
         PATH_FIELD,
     ]
@@ -1497,6 +1541,7 @@ mod tests {
     use caudra_browser::BrowserError;
     use caudra_browser::agent::NO_DOWNLOAD;
     use caudra_browser::approval::APPROVED_NOT_RUN;
+    use caudra_browser::capture::CaptureKind;
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
@@ -1523,6 +1568,9 @@ mod tests {
     const URL: &str = "https://example.com/";
     const PROFILE: &str = "work";
     const GUID: &str = "5d1f";
+    const CAPTURE: &str = "cap_3f9a0c21b7e4";
+    const PROFILE_FILE: &str = "profiles/load.cpuprofile";
+    const PROFILE_JSON: &str = "{\"nodes\":[],\"samples\":[]}";
     const PAGE_TITLE: &str = "Article";
     /// An article as Chromium hands it over once the page's script wrote it.
     const RENDERED_ARTICLE: &str = "<html><head><title>Article</title></head><body><nav><a href=\"/\">Home</a></nav><main><article><h1>Rendered story</h1><p>The script wrote this story once the page loaded, long after the server sent an empty main element.</p><p>Readers who fetch the raw page see nothing, while the browser sees every paragraph the script added to the article.</p><p>That is why read asks the browser for its HTML rather than fetching the address again.</p></article></main></body></html>";
@@ -2012,6 +2060,7 @@ mod tests {
     #[test_case(json!({"action": "download", "guid": GUID}) ; "download_path")]
     #[test_case(json!({"action": "read", "op": "click"}) ; "read_with_a_perform_field")]
     #[test_case(json!({"action": "prerender", "url": URL}) ; "prerender")]
+    #[test_case(json!({"action": "capture_file", "capture": CAPTURE}) ; "capture_file")]
     fn the_agent_cannot_ask_for_a_download(input: Value) {
         assert!(BrowserTool.parse(&input).is_err());
     }
@@ -2047,6 +2096,9 @@ mod tests {
     #[test_case(json!({"action": "perform", "op": "click", "element": "e1", "guard": "g"}), ToolEffect::Mutating ; "perform_changes")]
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), ToolEffect::Mutating ; "screenshot_writes")]
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), ToolEffect::Mutating ; "save_writes")]
+    #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), ToolEffect::Mutating ; "save_of_a_capture_writes")]
+    #[test_case(json!({"action": "capture_status", "capture": CAPTURE}), ToolEffect::ReadOnly ; "capture_status_reads")]
+    #[test_case(json!({"action": "capture_cancel", "capture": CAPTURE}), ToolEffect::Mutating ; "capture_cancel_changes")]
     #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
@@ -2056,6 +2108,7 @@ mod tests {
 
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), Some(SHOT_FILE) ; "screenshot")]
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), Some(SAVED_FILE) ; "save")]
+    #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), Some(PROFILE_FILE) ; "save_of_a_capture")]
     #[test_case(json!({"action": "read", "download": GUID}), None ; "read")]
     fn a_call_asks_for_the_path_it_writes(input: Value, scope: Option<&str>) {
         let ctx = served_ctx(true);
@@ -2186,6 +2239,41 @@ mod tests {
             fake.calls.lock().unwrap()[0].request,
             AgentRequest::Download {
                 guid: GUID.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_save_of_a_capture_copies_its_file_into_the_project_and_keeps_its_place_hidden() {
+        let captures = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let saved = project.path().join(PROFILE_FILE);
+        let file = CapturedFile {
+            capture: CAPTURE.to_owned(),
+            kind: CaptureKind::Cpu,
+            path: captures.path().join(CAPTURE),
+        };
+        fs::write(&file.path, PROFILE_JSON).unwrap();
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!(file)));
+        let mut ctx = served_ctx(true);
+        let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
+        ctx.hosted = Some(hosted.clone());
+        let call = BrowserTool
+            .parse(&json!({"action": "save", "download": CAPTURE, "path": saved}))
+            .unwrap();
+
+        let result = smol::block_on(call.execute(&ctx));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), PROFILE_JSON);
+        assert_eq!(
+            hosted.take().unwrap(),
+            json!({CAPTURE_FIELD: CAPTURE, "kind": CaptureKind::Cpu, PATH_FIELD: saved, BYTES_FIELD: PROFILE_JSON.len()})
+        );
+        assert_eq!(
+            fake.calls.lock().unwrap()[0].request,
+            AgentRequest::CaptureFile {
+                capture: CAPTURE.to_owned()
             }
         );
     }

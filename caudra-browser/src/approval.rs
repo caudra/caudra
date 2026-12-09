@@ -249,6 +249,7 @@ impl Browser {
     pub fn take_over_approval(&self, id: &str, approval: &str) -> Result<(), BrowserError> {
         self.with_tab(id, |tab| tab.take_for_approval(approval))
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))??;
+        self.taken_over(id);
         self.holds_changed(true);
         self.publish_tabs();
         Ok(())
