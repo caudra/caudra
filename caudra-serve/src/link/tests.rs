@@ -2789,6 +2789,7 @@ mod native;
 mod node_relay;
 #[cfg(unix)]
 mod node_tuis;
+mod projects;
 mod quic;
 mod relay;
 mod stalled_disk;

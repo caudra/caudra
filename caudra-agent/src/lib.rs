@@ -74,6 +74,7 @@ pub mod library;
 pub mod named_endpoints;
 pub mod patch;
 pub mod permissions;
+pub mod projects;
 pub mod prompt;
 pub mod pstack;
 pub mod restart;

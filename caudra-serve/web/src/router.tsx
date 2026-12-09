@@ -63,6 +63,7 @@ const hubCredentialsRoute = createRoute({ getParentRoute: () => fleetRoute, path
 const hubMcpRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/mcp", component: HubMcpPage })
 const hubEnvRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/env", component: HubEnvPage })
 const hubLibraryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/library", component: lazyRouteComponent(() => import("#web/library/hub-page"), "HubLibraryPage") })
+const hubProjectsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/projects", component: lazyRouteComponent(() => import("#web/hub-projects/projects-page"), "HubProjectsPage") })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
@@ -82,6 +83,7 @@ const routeTree = rootRoute.addChildren([
     hubMcpRoute,
     hubEnvRoute,
     hubLibraryRoute,
+    hubProjectsRoute,
     devicesRoute,
     integrationsRoute,
     connectRoute,

@@ -50,6 +50,7 @@
   "node-library": "serve#node-skills-and-prompts",
   "library-import": "serve#import-and-upload",
   "library-bulk": "serve#bulk-actions",
+  "projects": "projects#hubs-and-nodes",
   "mcp-sign-in": "mcp#sign-in-from-the-web",
   "mcp-project-trust": "mcp#project-server-trust",
   "apps": "apps#how-an-app-is-made",

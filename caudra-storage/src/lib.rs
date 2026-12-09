@@ -71,6 +71,8 @@ pub mod permission_state;
 pub mod plans;
 pub mod prefs;
 pub mod private_file;
+pub mod project_identity;
+pub mod project_registry;
 pub mod projects;
 pub mod prompt_stash;
 pub mod remote_content;

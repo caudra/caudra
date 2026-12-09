@@ -1041,6 +1041,19 @@ name = "work"
 projects = ["~/work/**"]
 ```
 
+### `[projects]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `auto_bind` | bool | `true` | Binds a folder to a project on its own when its remotes and root commits match exactly one project you know. When off, such a match is only suggested, and you bind the folder yourself |
+
+Caudra ties each folder to a project that holds across checkouts and machines, from the folder's remotes and root commits. A second clone of a repository joins the project of the first. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one.
+
+```toml
+[projects]
+auto_bind = false
+```
+
 ## Plugins
 
 The `plugins` table turns bundled features and plugins on or off and passes options to them. All bundled features are on by default. Set `enabled = false` to turn one off.

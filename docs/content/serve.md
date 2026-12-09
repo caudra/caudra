@@ -251,6 +251,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/hub/credentials` | The server's [hub credentials](#hub-credentials) and **Sign in** |
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](#hub-mcp-servers), and the nodes each one is assigned to |
 | `/hub/env` | The server's own variables and secrets, and the [entries it lends](#hub-env-and-secrets) to nodes |
+| `/hub/projects` | The [projects](/docs/projects/#hubs-and-nodes) of the server and the nodes it manages, each machine's folders, and the folders and merges that wait for a decision |
 | `/hub/devices` | The signed-in [devices](#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
 | `/hub/apps` | The server's [apps](/docs/apps/#the-apps-page) (experimental), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
