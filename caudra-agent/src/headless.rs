@@ -3071,6 +3071,14 @@ impl Selected {
             fast: self.reasoning.fast,
         }
     }
+
+    fn request_options(&self) -> RequestOptions {
+        RequestOptions {
+            thinking: self.reasoning.thinking.clone(),
+            fast: self.reasoning.fast,
+            ..RequestOptions::default()
+        }
+    }
 }
 
 impl SessionChoices {
@@ -3658,16 +3666,16 @@ struct TaskRestarter {
     host: TaskHostContext,
     events: EventSender,
     state_dir: StateDir,
-    /// What a tab's resume restarts under, as the host's tab restarts its own. A restart the
-    /// session starts as it opens has none and runs in the host's context alone.
+    /// The session's reasoning, which each restart reads as it runs.
+    selected: Arc<StdMutex<Selected>>,
+    /// The plan a tab's resume restarts under, as the host's tab restarts its own. A restart the
+    /// session starts as it opens has none and plans in the host's context alone.
     selection: Option<RestartSelection>,
 }
 
-/// The session's own selection a tab's resume restarts work under: the plan its tab named and
-/// its reasoning.
+/// The plan a tab's resume restarts work under: the one its tab named.
 #[derive(Clone)]
 struct RestartSelection {
-    opts: RequestOptions,
     route: Arc<InteractiveModeRoute>,
     store: Weak<Mutex<Option<SessionStore>>>,
 }
@@ -3692,28 +3700,33 @@ impl RestartSelection {
     }
 }
 
-/// The context `selection` restarts work in, else `host`'s own, stopped by `cancel`.
+/// The context `selection` restarts work in, else `host`'s own, at the reasoning `selected`
+/// holds now, stopped by `cancel`.
 async fn restart_context(
     host: &TaskHostContext,
+    selected: &StdMutex<Selected>,
     selection: Option<&RestartSelection>,
     cancel: CancelToken,
     events: EventSender,
     call_id: &str,
 ) -> Result<ToolContext, String> {
-    match selection {
-        Some(selection) => selection.context(host, cancel, events, call_id).await,
-        None => host.tool_context(cancel, events, call_id).await,
-    }
+    let mut ctx = match selection {
+        Some(selection) => selection.context(host, cancel, events, call_id).await?,
+        None => host.tool_context(cancel, events, call_id).await?,
+    };
+    ctx.opts = lock_selected(selected).request_options();
+    Ok(ctx)
 }
 
 impl Resumer for TaskRestarter {
     /// Admits the restart as a task of its own: awaited inside the session's
     /// start, the admission future overflows the executor thread's stack.
     fn resume_task(&mut self, job: &InterruptedJob, prompt: String) {
-        let (background, host, events, selection, job) = (
+        let (background, host, events, selected, selection, job) = (
             self.background.clone(),
             self.host.clone(),
             self.events.clone(),
+            Arc::clone(&self.selected),
             self.selection.clone(),
             job.clone(),
         );
@@ -3724,15 +3737,13 @@ impl Resumer for TaskRestarter {
             let resumed = async {
                 let mut ctx = restart_context(
                     &host,
+                    &selected,
                     selection.as_ref(),
                     CancelToken::none(),
                     events,
                     &call_id,
                 )
                 .await?;
-                if let Some(selection) = &selection {
-                    ctx.opts = selection.opts.clone();
-                }
                 ctx.jobs = Some(background.main_scope());
                 background
                     .resume_interrupted(&ctx, &job, call_id.clone(), prompt)
@@ -3754,11 +3765,12 @@ impl Resumer for TaskRestarter {
     /// chat as a report. The run counts as the session's work until it reports, and the
     /// session's next stop ends it.
     fn resume_code(&mut self, code_resume: CodeResume) {
-        let (host, events, state_dir, session, selection) = (
+        let (host, events, state_dir, session, selected, selection) = (
             self.host.clone(),
             self.events.clone(),
             self.state_dir.clone(),
             self.background.session_id(),
+            Arc::clone(&self.selected),
             self.selection.clone(),
         );
         let (held, cancel) = self
@@ -3768,6 +3780,7 @@ impl Resumer for TaskRestarter {
             let _held = held;
             let ctx = restart_context(
                 &host,
+                &selected,
                 selection.as_ref(),
                 cancel,
                 events,

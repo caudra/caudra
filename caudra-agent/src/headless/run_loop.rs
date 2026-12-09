@@ -314,6 +314,7 @@ fn task_restarter(
     host: TaskHostContext,
     agent_tx: &Sender<Envelope>,
     state_dir: &StateDir,
+    selected: Arc<StdMutex<Selected>>,
     selection: Option<RestartSelection>,
 ) -> TaskRestarter {
     TaskRestarter {
@@ -321,6 +322,7 @@ fn task_restarter(
         host,
         events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
         state_dir: state_dir.clone(),
+        selected,
         selection,
     }
 }
@@ -811,7 +813,14 @@ pub(super) async fn spawn_prepared_session(
                     live_resolver(assembler.effective_model_slot()),
                     &answer_rx,
                 );
-                task_restarter(background, host, &agent_tx, &state_dir, None)
+                task_restarter(
+                    background,
+                    host,
+                    &agent_tx,
+                    &state_dir,
+                    Arc::clone(&choices.selected),
+                    None,
+                )
             });
             let (held, notice) = start_interrupted(
                 &interruption,
@@ -2141,16 +2150,7 @@ impl RunLoop {
                             answer_rx,
                         ),
                     };
-                    let opts = {
-                        let selected = lock_selected(selected);
-                        RequestOptions {
-                            thinking: selected.reasoning.thinking.clone(),
-                            fast: selected.reasoning.fast,
-                            ..RequestOptions::default()
-                        }
-                    };
                     let selection = RestartSelection {
-                        opts,
                         route: Arc::clone(mode_route),
                         store: Arc::downgrade(store),
                     };
@@ -2159,6 +2159,7 @@ impl RunLoop {
                         host,
                         agent_tx,
                         &owed.state_dir,
+                        Arc::clone(selected),
                         Some(selection),
                     ))
                 })
@@ -6664,6 +6665,36 @@ mod tests {
                     &Some(BUILD_FROM_READ_ONLY.to_owned()),
                 ),
                 "{FALLBACK_REFUSED}"
+            );
+        });
+    }
+
+    const RESTART_REASONING_LOST: &str = "a restarted task must run at the session's reasoning, whether the session restarts it as it opens or a tab resumes it";
+
+    #[test_case(ResumeInterrupted::Auto; "as_the_session_opens")]
+    #[test_case(ResumeInterrupted::Ask; "as_a_tab_resumes_it")]
+    fn an_interrupted_task_restarts_at_the_sessions_reasoning(resume: ResumeInterrupted) {
+        smol::block_on(async {
+            let mut session = TestSession {
+                resume_interrupted: resume,
+                seed_store: Some(cut_off_task),
+                thinking: ThinkingConfig::Adaptive,
+                ..TestSession::new(false)
+            };
+            session.model.thinking_override = Some(ThinkingSupport::Yes);
+            let handle = session.spawn_session(true).await;
+            let background = handle.background.clone().expect(RESTART_REASONING_LOST);
+            if resume == ResumeInterrupted::Ask {
+                handle.restored.resume().unwrap();
+            }
+            let restarts = within(RESTART_REASONING_LOST, restarted(&background)).await;
+            shutdown_interactive(handle).await;
+
+            let thinking: Vec<_> = restarts.iter().map(|restart| &restart.thinking).collect();
+            assert_eq!(
+                thinking,
+                [&ThinkingConfig::Adaptive],
+                "{RESTART_REASONING_LOST}"
             );
         });
     }
