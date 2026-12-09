@@ -697,7 +697,7 @@ pub enum Command {
         #[command(subcommand)]
         action: CommissionAction,
     },
-    /// Share global memory collections between this machine and its hub or nodes (experimental)
+    /// List the global memory collections this machine syncs with its hub or nodes (experimental)
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
@@ -1621,42 +1621,9 @@ pub enum ConnectAction {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum MemoryAction {
-    /// List the collections this machine shares with nodes, accepted from
-    /// hubs, or is offered, or change which of them sync
-    Collections {
-        #[command(subcommand)]
-        action: Option<CollectionsAction>,
-    },
-}
-
-#[derive(Subcommand, Debug, PartialEq, Eq)]
-pub enum CollectionsAction {
-    /// On a node: sync a collection the hub shares into this machine's
-    /// collection of the same name. Notes already in that collection go to
-    /// the hub and its other nodes
-    Accept {
-        collection: String,
-        /// The hub's id or label, as caudra link list prints it. Needed
-        /// only when more than one hub could offer the collection
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// On a node: stop syncing a collection. Its notes stay
-    Leave { collection: String },
-    /// On a hub: share a collection with a paired node, which syncs it once
-    /// it accepts it
-    Share {
-        collection: String,
-        /// The node's id, as caudra serve nodes list prints it
-        node: String,
-    },
-    /// On a hub: stop sharing a collection with a node. The node keeps its
-    /// copy
-    Unshare {
-        collection: String,
-        /// The node's id, as caudra serve nodes list prints it
-        node: String,
-    },
+    /// List the collections this machine shares with nodes, with each
+    /// node, and the collections it mirrors from hubs, with each hub
+    Collections,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -2252,7 +2219,6 @@ mod tests {
     const LEGACY_NODE_ID: &str = "-AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
-    const COLLECTION: &str = "team";
     const PROFILE: &str = "work";
     const PROJECT_DIR: &str = "/work/app";
     const EXTENSION_DIR: &str = "/work/extension";
@@ -2367,32 +2333,14 @@ mod tests {
         ));
     }
 
-    #[test_case(&["caudra", "memory", "collections"], None ; "list_collections")]
-    #[test_case(
-        &["caudra", "memory", "collections", "accept", COLLECTION, "--hub", HUB],
-        Some(CollectionsAction::Accept { collection: COLLECTION.to_owned(), hub: Some(HUB.to_owned()) }) ;
-        "accept_from_a_named_hub"
-    )]
-    #[test_case(
-        &["caudra", "memory", "collections", "leave", COLLECTION],
-        Some(CollectionsAction::Leave { collection: COLLECTION.to_owned() }) ;
-        "leave"
-    )]
-    #[test_case(
-        &["caudra", "memory", "collections", "share", COLLECTION, NODE_ID],
-        Some(CollectionsAction::Share { collection: COLLECTION.to_owned(), node: NODE_ID.to_owned() }) ;
-        "share_with_a_node"
-    )]
-    #[test_case(
-        &["caudra", "memory", "collections", "unshare", COLLECTION, NODE_ID],
-        Some(CollectionsAction::Unshare { collection: COLLECTION.to_owned(), node: NODE_ID.to_owned() }) ;
-        "unshare_with_a_node"
-    )]
-    fn memory_collection_actions_parse(args: &[&str], expected: Option<CollectionsAction>) {
-        let cli = Cli::try_parse_from(args).unwrap();
+    #[test]
+    fn memory_collections_parses_as_a_list() {
+        let cli = Cli::try_parse_from(["caudra", "memory", "collections"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Memory { action: MemoryAction::Collections { action } }) if action == expected
+            Some(Command::Memory {
+                action: MemoryAction::Collections
+            })
         ));
     }
 

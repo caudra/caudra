@@ -107,9 +107,9 @@ use crate::components::changelog_modal::{
     self, ChangelogAction, ChangelogModal, View as ChangelogView,
 };
 use crate::components::command::words::{
-    ACCEPT_ARG, ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES,
-    IMAGES_ARG, LEAVE_ARG, LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, NOW_ARG,
-    POP_ARG, PROJECT_ARG, REFRESH_ARG, SUGGESTED_ARG,
+    ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, IMAGES_ARG,
+    LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, NOW_ARG, POP_ARG, PROJECT_ARG,
+    REFRESH_ARG, SUGGESTED_ARG,
 };
 use crate::components::command::{
     CommandAction, CommandPalette, ParsedCommand, SEARCH_COMMAND, disabled_feature,
@@ -321,7 +321,6 @@ const CHANGELOG_USAGE: &str = "Usage: /changelog [all]";
 const STORAGE_USAGE: &str = "Usage: /storage [all]";
 const TOOLS_USAGE: &str = "Usage: /tools";
 const SKILLS_USAGE: &str = "Usage: /skills";
-const MEMORY_USAGE: &str = "Usage: /memory [accept|leave <collection>]";
 const DECISIONS_USAGE: &str = "Usage: /decisions [model|next]";
 const STASH_USAGE: &str = "Usage: /stash [pop|list]";
 const UPDATE_USAGE: &str = "Usage: /update [dismiss]";
@@ -6655,16 +6654,7 @@ impl App {
                 }
                 _ => self.flash_usage(UPDATE_USAGE),
             },
-            "/memory" => match subcommand(&cmd.args) {
-                (word, _) if word.is_empty() => self.open_memory_inspector(),
-                (word, collection) if word == ACCEPT_ARG && !collection.is_empty() => {
-                    self.change_memory_membership(collection, true)
-                }
-                (word, collection) if word == LEAVE_ARG && !collection.is_empty() => {
-                    self.change_memory_membership(collection, false)
-                }
-                _ => self.flash_usage(MEMORY_USAGE),
-            },
+            "/memory" => self.open_memory_inspector(),
             "/learn" => self.open_learn_inspector(),
             "/tasks" => self.execute_task_control(&cmd.args),
             "/shells" => self.shells_browse(),

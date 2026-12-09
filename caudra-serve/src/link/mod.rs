@@ -157,9 +157,7 @@ pub use mail_client::{
     change_mail_token, create_mail_subscription, create_mail_token, hub_reach, mail_command,
     mail_subscriptions, mail_tokens, pause_mail, remove_mail_subscription, revoke_mail_token,
 };
-pub use memory_command::{
-    CollectionsError, accept_collection, collection_lines, leave_collection, share_collection,
-};
+pub use memory_command::{CollectionsError, collection_lines};
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;

@@ -14,7 +14,6 @@ use caudra_agent::memory::global;
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::MemorySnapshot;
 use caudra_agent::memory::store::{MemoryStore, collection_dir, note_name};
-use caudra_agent::memory::sync;
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::EntryOrigin;
@@ -36,14 +35,6 @@ const FORGOT: &str = "Forgot ";
 const FORGET_FAILED: &str = "Forget failed: ";
 const MOVED: &str = "Moved ";
 const MOVE_FAILED: &str = "Move failed: ";
-const ACCEPTED_FROM_HUB: &str = "Accepted ";
-const SYNCS_FROM_HUB: &str = ". It syncs from the hub";
-const NOT_OFFERED: &str = "No hub shares ";
-const OFFERED_BY_MANY: &str = " is shared by more than one hub: caudra memory collections accept ";
-const LEFT: &str = "Left ";
-const NOTES_STAY: &str = ". Its notes stay";
-const NOT_ACCEPTED: &str = " was not accepted from a hub";
-const MEMBERSHIP_FAILED: &str = "Collection not changed: ";
 const SURFACE_KEY: &str = "surface";
 const SURFACE: &str = "memory_inspector";
 #[cfg(test)]
@@ -152,25 +143,6 @@ impl App {
         self.memory_inspector
             .offer_collections(collections.collect());
         self.read_memory();
-        Vec::new()
-    }
-
-    /// `/memory accept` or `/memory leave`: syncs `collection` from the hub
-    /// that shares it, or stops, off the loop, and flashes the outcome.
-    pub(super) fn change_memory_membership(
-        &mut self,
-        collection: &str,
-        accept: bool,
-    ) -> Vec<Action> {
-        let state = self.storage.clone();
-        let collection = collection.to_owned();
-        let replies = self.memory_reads.tx.clone();
-        let scope = self.memory_reads.scope;
-        smol::spawn(async move {
-            let report = smol::unblock(move || membership(&state, &collection, accept)).await;
-            let _ = replies.send((scope, MemoryReply::Changed(report)));
-        })
-        .detach();
         Vec::new()
     }
 
@@ -456,25 +428,6 @@ fn forget_note(store: &MemoryStore, name: &str) -> String {
     }
 }
 
-fn membership(state: &StateDir, collection: &str, accept: bool) -> String {
-    let collection = match Collection::new(collection) {
-        Ok(collection) => collection,
-        Err(error) => return format!("{MEMBERSHIP_FAILED}{error}"),
-    };
-    let changed = match accept {
-        true => sync::accept_offered(state, &collection).map(|hubs| match hubs.len() {
-            0 => format!("{NOT_OFFERED}{collection}"),
-            1 => format!("{ACCEPTED_FROM_HUB}{collection}{SYNCS_FROM_HUB}"),
-            _ => format!("{collection}{OFFERED_BY_MANY}{collection} --hub <hub>"),
-        }),
-        false => sync::leave(state, &collection).map(|left| match left {
-            true => format!("{LEFT}{collection}{NOTES_STAY}"),
-            false => format!("{collection}{NOT_ACCEPTED}"),
-        }),
-    };
-    changed.unwrap_or_else(|error| format!("{MEMBERSHIP_FAILED}{error}"))
-}
-
 fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
     match count {
         1 => one,
@@ -484,16 +437,12 @@ fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::fs;
 
     use caudra_storage::StateDir;
-    use caudra_storage::memory_journal::MemoryJournal;
-    use test_case::test_case;
 
     use super::{
-        ACCEPTED_FROM_HUB, Collection, EntryOrigin, LEFT, MOVED, MemoryAction, MemoryStore,
-        NOT_OFFERED, NOTE_GONE, OFFERED_BY_MANY, collection_dir, membership,
+        Collection, EntryOrigin, MOVED, MemoryAction, MemoryStore, NOTE_GONE, collection_dir,
     };
     use crate::app::tests::test_app;
 
@@ -501,32 +450,6 @@ mod tests {
     /// The fallback collection every project sees without a rule.
     const COLLECTION_SCOPE: usize = 1;
     const MOVED_CONTENT: &str = "moved note";
-    const SHARED: &str = "team";
-    const HUBS: [&str; 2] = ["hub-one", "hub-two"];
-
-    #[test_case(0, NOT_OFFERED, false ; "a_collection_no_hub_shares")]
-    #[test_case(1, ACCEPTED_FROM_HUB, true ; "a_collection_one_hub_shares")]
-    #[test_case(2, OFFERED_BY_MANY, false ; "a_collection_two_hubs_share")]
-    fn accepting_takes_a_collection_only_from_the_one_hub_sharing_it(
-        offering: usize,
-        flashed: &str,
-        accepted: bool,
-    ) {
-        let root = tempfile::tempdir().expect("tempdir");
-        let state = StateDir::from_path(root.path().join("state"));
-        let journal = MemoryJournal::open(&state).expect("journal");
-        for hub in &HUBS[..offering] {
-            journal
-                .set_offers(hub, &BTreeSet::from([SHARED.to_owned()]))
-                .expect("offer");
-        }
-
-        let report = membership(&state, SHARED, true);
-        let left = membership(&state, SHARED, false);
-
-        assert!(report.contains(flashed), "{report}");
-        assert_eq!(left.starts_with(LEFT), accepted, "{left}");
-    }
 
     #[test]
     fn a_moved_note_leaves_the_project_and_opens_from_the_collection() {

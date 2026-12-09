@@ -200,12 +200,12 @@ pub use link::{
     LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
     NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
     NOT_ON_HUB, NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot,
-    ProcessLinkStatus, SHELL_HISTORY_LINE, accept_collection, change_limits, change_mail_token,
-    collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
-    hub_reach, hub_status, install_hub_choices, invite_node, leave_collection, limit_lines,
-    mail_command, mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
-    pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
-    reset_key_preview, revoke_mail_token, revoke_node, services_in_force, share_collection,
+    ProcessLinkStatus, SHELL_HISTORY_LINE, change_limits, change_mail_token, collection_lines,
+    create_mail_subscription, create_mail_token, grant_node, hub_lines, hub_reach, hub_status,
+    install_hub_choices, invite_node, limit_lines, mail_command, mail_subscriptions, mail_tokens,
+    manage_hub, node_lines, own_node_id, pair_hub, pair_unless_paired, pause_mail, remove_hub,
+    remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
+    revoke_node, services_in_force,
 };
 pub use node_instance::NodeClaim;
 #[cfg(unix)]

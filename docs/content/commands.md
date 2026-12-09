@@ -47,7 +47,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/queue` |  | Inspect and edit queued prompts |  |  |
 | `/stash` | `[pop\|list]` | Park the current prompt draft for later, or restore or browse stashed ones |  |  |
 | `/update` | `[dismiss]` | Install the release the update banner names, then restart |  |  |
-| `/memory` | `[accept\|leave]` | Inspect project memory: the view, its summary tree, and the notes |  |  |
+| `/memory` |  | Inspect project memory: the view, its summary tree, and the notes |  |  |
 | `/learn` |  | Review what continual learning changed, revert it, or pause it |  |  |
 | `/tasks` | `[list\|status\|background\|cancel]` | Browse tasks and steer running subagents |  |  |
 | `/shells` |  | Browse shell commands and stop running ones |  |  |

@@ -185,7 +185,13 @@ macro_rules! hooks_downgrade {
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
-        "DROP TABLE memory_transfers; DROP TABLE memory_collections;\n"
+        "DROP TABLE memory_sync_creates; DROP TABLE memory_transfers; \
+         DROP TABLE memory_collections;\n\
+         CREATE TABLE memory_sync_offers (\n    \
+             hub        TEXT NOT NULL,\n    \
+             collection TEXT NOT NULL,\n    \
+             PRIMARY KEY(hub, collection)\n\
+         ) STRICT, WITHOUT ROWID;\n"
     };
 }
 

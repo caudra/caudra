@@ -1047,6 +1047,15 @@ impl MemoryStore {
         }
     }
 
+    /// Forgets what the store saw of its folder and purges its whole
+    /// journal, once the folder went on purpose, as when a hub stops
+    /// sharing a collection with this machine. Answers how many entries
+    /// went.
+    pub fn purge_all(&self) -> Result<u64, MemoryError> {
+        lock(&self.seen).clear();
+        Ok(self.journal().purge(&self.scope)?)
+    }
+
     fn purge(&self) -> Result<(), MemoryError> {
         let journal = self.journal();
         if journal.len(&self.scope)? > 0 {

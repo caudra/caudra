@@ -14,6 +14,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -59,9 +60,12 @@ const INSERT_SHARED: &str = "INSERT INTO memory_collections \
      (scope, kind, description, everywhere, created_by, origin_node, created_ms, updated_ms) \
      VALUES (?1, 'shared', ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT(scope) DO NOTHING";
 
-/// Schema 75: each collection's metadata, and where each moved note came
-/// from. `from_seq` is the delete that ended the note's life in
-/// `from_scope`, `to_seq` the entry that began it in `to_scope`.
+/// Schema 75: each collection's metadata, where each moved note came from,
+/// and the collections a node asked a hub to create. `from_seq` is the
+/// delete that ended the note's life in `from_scope`, `to_seq` the entry
+/// that began it in `to_scope`. A create names its hub once a hub's channel
+/// sends it, and its refusal once the hub refused it. A hub's membership
+/// alone shares a collection now, so the offers a node recorded go.
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE memory_collections (
     scope              TEXT PRIMARY KEY,
@@ -94,7 +98,17 @@ CREATE TABLE memory_transfers (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX memory_transfers_to ON memory_transfers(to_scope, name);
 CREATE INDEX memory_transfers_from ON memory_transfers(from_scope, name);
+CREATE TABLE memory_sync_creates (
+    collection   TEXT PRIMARY KEY,
+    hub          TEXT,
+    requested_ms INTEGER NOT NULL,
+    refused      TEXT CHECK(refused IN ('name_taken', 'cap_reached', 'invalid'))
+) STRICT, WITHOUT ROWID;
+DROP TABLE memory_sync_offers;
 "#;
+
+/// Runs after each change to a shared collection's row in this process.
+static CHANGED: OnceLock<fn()> = OnceLock::new();
 
 text_enum! {
     CollectionKind as "memory collection kind" {
@@ -110,6 +124,27 @@ text_enum! {
         Operator = "operator",
         Agent = "agent",
         System = "system",
+    }
+}
+
+text_enum! {
+    CreateRefusal as "memory collection create refusal" {
+        NameTaken = "name_taken",
+        CapReached = "cap_reached",
+        Invalid = "invalid",
+    }
+}
+
+/// Has `hook` run after each change to a shared collection's row made in
+/// this process, as a hub's sync needs to tell its nodes. Only the first
+/// hook set runs.
+pub fn on_change(hook: fn()) {
+    let _ = CHANGED.set(hook);
+}
+
+fn changed() {
+    if let Some(hook) = CHANGED.get() {
+        hook();
     }
 }
 
@@ -404,41 +439,63 @@ impl CollectionStore<'_> {
         created_by: CreatedBy,
         origin_node: Option<&str>,
     ) -> Result<CollectionMeta, CollectionStoreError> {
-        check(CollectionKind::Shared, draft)?;
-        let scope = collection.scope();
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
-        if read_row(&transaction, &scope)?.is_some() {
-            return Err(CollectionStoreError::NameTaken(collection.to_string()));
+        let created = insert_created(&transaction, collection, draft, created_by, origin_node)?;
+        transaction.commit()?;
+        changed();
+        Ok(created)
+    }
+
+    /// Creates `collection` for node `node`, which asked for it, and shares
+    /// it with that node alone, in one step. A node asking again for a
+    /// collection it created and still shares gets the row as it stands.
+    pub fn create_for(
+        &self,
+        collection: &Collection,
+        draft: &CollectionDraft,
+        created_by: CreatedBy,
+        node: &str,
+    ) -> Result<CollectionMeta, CollectionStoreError> {
+        let transaction = self.journal.begin_write(CREATE_OPERATION)?;
+        if let Some(row) = read_row(&transaction, &collection.scope())?
+            && row.origin_node.as_deref() == Some(node)
+            && transaction
+                .query_row(
+                    "SELECT 1 FROM memory_sync_members WHERE collection = ?1 AND node = ?2",
+                    params![collection.as_str(), node],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some()
+        {
+            return Ok(row);
         }
-        let shared = transaction.query_row_and_then(
-            "SELECT count(*) FROM memory_collections WHERE kind = 'shared'",
-            [],
-            |row| from_i64_usize(row.get(0)?, COUNT_FIELD),
+        let created = insert_created(&transaction, collection, draft, created_by, Some(node))?;
+        transaction.execute(
+            "INSERT INTO memory_sync_members (collection, node) VALUES (?1, ?2) \
+             ON CONFLICT(collection, node) DO NOTHING",
+            params![collection.as_str(), node],
         )?;
-        if shared >= MAX_SHARED_COLLECTIONS {
-            return Err(CollectionStoreError::CapReached);
-        }
-        let now = now_ms();
-        let created = transaction.query_row_and_then(
-            &format!(
-                "INSERT INTO memory_collections (scope, kind, description, belongs, excludes, \
-                 sensitive, everywhere, targets, created_by, origin_node, created_ms, updated_ms) \
-                 VALUES (?1, 'shared', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
-                 RETURNING {META_COLUMNS}"
-            ),
-            params![
-                scope,
-                draft.description,
-                draft.belongs,
-                draft.excludes,
-                draft.sensitive,
-                draft.everywhere,
-                targets_json(&draft.targets)?,
-                created_by.as_str(),
-                origin_node,
-                now
-            ],
-            meta,
+        transaction.commit()?;
+        changed();
+        Ok(created)
+    }
+
+    /// Creates `collection` on this node and queues the ask that a hub
+    /// create it too, which the first hub to sync takes on.
+    pub fn request(
+        &self,
+        collection: &Collection,
+        draft: &CollectionDraft,
+        created_by: CreatedBy,
+    ) -> Result<CollectionMeta, CollectionStoreError> {
+        let transaction = self.journal.begin_write(CREATE_OPERATION)?;
+        let created = insert_created(&transaction, collection, draft, created_by, None)?;
+        transaction.execute(
+            "INSERT INTO memory_sync_creates (collection, requested_ms) VALUES (?1, ?2) \
+             ON CONFLICT(collection) DO UPDATE SET hub = NULL, \
+             requested_ms = excluded.requested_ms, refused = NULL",
+            params![collection.as_str(), created.created_ms],
         )?;
         transaction.commit()?;
         Ok(created)
@@ -483,6 +540,7 @@ impl CollectionStore<'_> {
             meta,
         )?;
         transaction.commit()?;
+        changed();
         Ok(updated.presented())
     }
 
@@ -494,7 +552,14 @@ impl CollectionStore<'_> {
             return Err(CollectionStoreError::LocalKind);
         }
         transaction.execute("DELETE FROM memory_collections WHERE scope = ?1", [scope])?;
+        if let Some(collection) = Collection::from_scope(scope) {
+            transaction.execute(
+                "DELETE FROM memory_sync_creates WHERE collection = ?1",
+                [collection.as_str()],
+            )?;
+        }
         transaction.commit()?;
+        changed();
         Ok(())
     }
 
@@ -547,6 +612,85 @@ pub(crate) fn insert_shared(
             now_ms()
         ],
     )? > 0)
+}
+
+/// Adds the row of shared `collection` as `draft` describes it, refused
+/// when the name is taken or [`MAX_SHARED_COLLECTIONS`] exist.
+fn insert_created(
+    connection: &Connection,
+    collection: &Collection,
+    draft: &CollectionDraft,
+    created_by: CreatedBy,
+    origin_node: Option<&str>,
+) -> Result<CollectionMeta, CollectionStoreError> {
+    check(CollectionKind::Shared, draft)?;
+    let scope = collection.scope();
+    if read_row(connection, &scope)?.is_some() {
+        return Err(CollectionStoreError::NameTaken(collection.to_string()));
+    }
+    let shared = connection.query_row_and_then(
+        "SELECT count(*) FROM memory_collections WHERE kind = 'shared'",
+        [],
+        |row| from_i64_usize(row.get(0)?, COUNT_FIELD),
+    )?;
+    if shared >= MAX_SHARED_COLLECTIONS {
+        return Err(CollectionStoreError::CapReached);
+    }
+    connection.query_row_and_then(
+        &format!(
+            "INSERT INTO memory_collections (scope, kind, description, belongs, excludes, \
+             sensitive, everywhere, targets, created_by, origin_node, created_ms, updated_ms) \
+             VALUES (?1, 'shared', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
+             RETURNING {META_COLUMNS}"
+        ),
+        params![
+            scope,
+            draft.description,
+            draft.belongs,
+            draft.excludes,
+            draft.sensitive,
+            draft.everywhere,
+            targets_json(&draft.targets)?,
+            created_by.as_str(),
+            origin_node,
+            now_ms()
+        ],
+        meta,
+    )
+}
+
+/// Writes `row`, a shared collection's row as its hub holds it, over this
+/// machine's.
+pub(crate) fn upsert_row(
+    connection: &Connection,
+    row: &CollectionMeta,
+) -> Result<(), CollectionStoreError> {
+    connection.execute(
+        "INSERT INTO memory_collections (scope, kind, description, belongs, excludes, sensitive, \
+         everywhere, targets, created_by, origin_node, created_ms, updated_ms, revision) \
+         VALUES (?1, 'shared', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         ON CONFLICT(scope) DO UPDATE SET kind = 'shared', description = excluded.description, \
+         belongs = excluded.belongs, excludes = excluded.excludes, \
+         sensitive = excluded.sensitive, everywhere = excluded.everywhere, \
+         targets = excluded.targets, created_by = excluded.created_by, \
+         origin_node = excluded.origin_node, created_ms = excluded.created_ms, \
+         updated_ms = excluded.updated_ms, revision = excluded.revision",
+        params![
+            row.scope,
+            row.description,
+            row.belongs,
+            row.excludes,
+            row.sensitive,
+            row.everywhere,
+            targets_json(&row.targets)?,
+            row.created_by.as_str(),
+            row.origin_node,
+            row.created_ms,
+            row.updated_ms,
+            i64::try_from(row.revision).unwrap_or(i64::MAX)
+        ],
+    )?;
+    Ok(())
 }
 
 /// Part of schema 75: a row, seen everywhere, for each collection the
@@ -1086,5 +1230,36 @@ mod tests {
             (CollectionKind::Shared, true, None)
         );
         assert_eq!(work.origin_node.as_deref(), Some(NODE));
+    }
+
+    #[test]
+    fn a_collection_created_for_a_node_is_shared_with_it_alone_and_asking_again_keeps_it() {
+        let (_root, journal) = fixture();
+        let store = journal.collections();
+        let draft = CollectionDraft {
+            description: DESCRIPTION.to_owned(),
+            ..CollectionDraft::default()
+        };
+
+        let created = store
+            .create_for(&collection(WORK), &draft, CreatedBy::Learner, NODE)
+            .unwrap();
+        let again = store
+            .create_for(&collection(WORK), &draft, CreatedBy::Learner, NODE)
+            .unwrap();
+        let other = store.create_for(&collection(WORK), &draft, CreatedBy::Learner, TEAM);
+
+        assert_eq!(created.origin_node.as_deref(), Some(NODE));
+        assert_eq!(created.created_by, CreatedBy::Learner);
+        assert_eq!(again, created);
+        assert!(matches!(other, Err(CollectionStoreError::NameTaken(name)) if name == WORK));
+        assert_eq!(
+            journal
+                .sync_members(WORK)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [NODE]
+        );
     }
 }

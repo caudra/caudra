@@ -183,17 +183,21 @@ When you start a move, the `memory_scope` decision feature suggests where the no
 
 ### Sync through a hub (experimental)
 
-A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental, runs on Linux and macOS, and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). On Windows, `share` and `accept` refuse to run. A collection syncs to a node only once both sides agree. On the hub, share it with the node. On the node, accept it.
+A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental, runs on Linux and macOS, and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/#api) or the web UI, the node mirrors it the next time it links, without asking first. To list what syncs, run:
 
 ```bash
-caudra memory collections share work <node>    # on the hub
-caudra memory collections accept work          # on the node
-caudra memory collections                      # on either, lists what is shared, accepted, or offered
+caudra memory collections
 ```
 
-Accepting a collection that already holds notes on the node sends those notes to the hub, which passes them to its other nodes. Caudra does not ask first, so leave a collection's name unused on the node, or move its notes away, when they should stay local.
+On the hub, it lists each shared collection with the nodes it is shared with. On a node, it lists each mirrored collection with its hub.
 
-`unshare` on the hub and `leave` on the node stop the sync, and the node keeps its copy. Accepting the collection again from the same hub resumes from the versions the node held and the changes it still queues. Accepting it from another hub starts afresh and drops the changes still queued for the old one. `accept` takes the collection from the one hub that offers it, and `--hub <hub>` names a hub by id or label when several do. In the TUI, `/memory accept <collection>` and `/memory leave <collection>` do the same on a node. The node keeps what it accepted in its state directory. A machine cannot share a collection it accepted from a hub, or accept one it shares.
+The hub sends each node the description, rules and targets of every collection it shares with that node, and sends them again whenever they change on the hub. A node takes them as they are and never sends changes to them back.
+
+When the hub shares a collection that already holds notes on the node, such as `default`, the node sends those notes to the hub, which passes them to its other nodes. Leave a collection's name unused on the node, or move its notes away, when they should stay local.
+
+When the hub stops sharing a collection with a node, the node deletes its copy: the notes, the folder, the journal, and the changes it still queues for the hub. A node that was offline at the time deletes its copy when it next links. A machine cannot share a collection it mirrors from a hub.
+
+A collection a node creates goes to its hub. The node writes the collection's notes at once and asks the hub to create it, on the next link when it is offline. The hub creates it with the node's description and rules, and shares it with that node only. The hub refuses when it already has a collection of that name or holds its limit of 32 collections. The node then keeps the collection and its notes on that machine only, and never asks again. `caudra memory collections` lists such a collection with the reason.
 
 The node's [link limits](/docs/serve/#link-limits) also need to serve `memory`, which they do by default, and the hub's [`memory` scope](/docs/serve/#node-scopes). A `services` list without `memory` syncs nothing.
 
@@ -205,9 +209,9 @@ A change made through the Caudra process that links to the hub, or through the h
 
 Only a delete made through Caudra, by the `memory` tool, the inspector, a dream, or a revert, travels to the other machines. A note file that goes missing in another way comes back from the hub. While the folder of a collection is missing, for example while its drive is unmounted, the node deletes nothing and sends nothing for it. A collection whose folder is reached through a symbolic link does not sync, and the sync never reads or writes through a symbolic link inside it. A note larger than 1 MiB stays on its machine. A note file the sync cannot read, such as one that is too large or not text, a symbolic link or a folder in its place, or one that a change is still writing, counts neither as there nor as deleted, so the sync leaves it alone.
 
-[Forget](#forget) on any machine forgets the note on every machine that syncs the collection, journal entries included. A node that was offline or unshared at the time applies the Forget when it next syncs the collection, and drops its queued edits of the forgotten note. A note written again under the same name after a Forget is a new note and syncs as one. So is a note of that name that a node wrote itself and never had from the hub: the node keeps it and sends it to the hub. A Forget that a crash cut short finishes before the sync reads the collection again, as long as the machine that asked for it still syncs the collection. When the hub refuses a node's Forget, for example because it no longer shares the collection with the node, the node keeps the Forget and sends it again later, until the hub takes it.
+[Forget](#forget) on any machine forgets the note on every machine that syncs the collection, journal entries included. A node that was offline at the time applies the Forget when it next syncs the collection, and drops its queued edits of the forgotten note. A note moved between collections on the hub reaches each node as a delete in the source and a new note in the target, and a node that syncs only the source sees the delete. A Forget of a moved note also forgets its history in each collection it was moved from, on every node that syncs one of them. A note written again under the same name after a Forget is a new note and syncs as one. So is a note of that name that a node wrote itself and never had from the hub: the node keeps it and sends it to the hub. A Forget that a crash cut short finishes before the sync reads the collection again, as long as the machine that asked for it still syncs the collection. When the hub refuses a node's Forget, for example because the collection's folder is missing on the hub, the node keeps the Forget and sends it again later, until the hub takes it.
 
-A node that the hub revokes or stops sharing with gets no more changes, and the hub refuses its writes. The node keeps its copy.
+A node that the hub revokes gets no more changes, and the hub refuses its writes. The node keeps its copy.
 
 Browsers and phones read the hub's collections through its [API](/docs/serve/#api) and keep no copy. Project memory, journals, summary trees, transcripts, and access counts never sync. Only the hub [dreams](/docs/learning/#dreams) over a synced collection.
 
