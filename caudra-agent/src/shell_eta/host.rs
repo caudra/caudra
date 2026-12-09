@@ -25,6 +25,7 @@ const PRESSURE_PATH: &str = "/proc/pressure/cpu";
 #[cfg(any(target_os = "linux", test))]
 const MAX_PRESSURE_BYTES: usize = 4096;
 static SAMPLER: Sampler = Sampler::new();
+static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 struct Sampler {
     state: Mutex<State>,
@@ -70,7 +71,7 @@ struct CpuHistory {
 }
 
 pub(super) fn snapshot() -> Option<HostSnapshot> {
-    if !sysinfo::IS_SUPPORTED_SYSTEM {
+    if UNAVAILABLE.load(Ordering::Relaxed) {
         return None;
     }
     let (sample, worker) = SAMPLER.request(Instant::now());
@@ -177,7 +178,14 @@ impl Drop for WorkerLease<'_> {
 }
 
 fn run(mut worker: WorkerLease<'static>) {
-    let mut system = System::new();
+    let mut system = match System::new() {
+        Ok(system) => system,
+        Err(error) => {
+            tracing::debug!(%error, "host sampling is unavailable");
+            UNAVAILABLE.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
     let mut history = CpuHistory::default();
     loop {
         if worker.stop_if_idle(Instant::now()) {
@@ -197,7 +205,7 @@ fn run(mut worker: WorkerLease<'static>) {
 fn measure(system: &mut System, history: &mut CpuHistory) -> CachedSnapshot {
     let started = Instant::now();
     if online_cpu_count().is_some_and(|count| Some(count) != cpu_count(system.cpus().len())) {
-        system.refresh_cpu_list(CpuRefreshKind::nothing().with_cpu_usage());
+        system.refresh_cpu_list(CpuRefreshKind::nothing().with_usage());
         history.clear();
     } else {
         system.refresh_cpu_usage();
@@ -861,7 +869,7 @@ mod tests {
     #[ignore = "manual CPU-only sampler timing and host smoke test"]
     fn real_sampler_cpu_only_benchmark() {
         let initialized = Instant::now();
-        let mut system = System::new();
+        let mut system = System::new().unwrap();
         eprintln!("host sampler initialization: {:?}", initialized.elapsed());
         let mut history = CpuHistory::default();
         for index in 0..BENCHMARK_REFRESHES {
