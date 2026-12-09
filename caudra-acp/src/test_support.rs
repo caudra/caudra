@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
+use arc_swap::ArcSwap;
 use caudra_agent::answers::PendingAnswer;
 use caudra_agent::command::{CommandScope, CommandSource, CustomCommand};
 use caudra_agent::headless::{HeldRewinds, InteractiveHandle, Live};
@@ -21,7 +22,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::session::queue::{QueueReceiver, queue};
 use caudra_agent::session::session_queue::SessionQueue;
-use caudra_agent::session::{EnvelopeSender, SessionEvents};
+use caudra_agent::session::{EnvelopeSender, ModelSlot, SessionEvents};
 use caudra_agent::task_guidance::TaskGuidance;
 use caudra_agent::types::HOST_EVENT_RUN_ID;
 use caudra_agent::{
@@ -1202,4 +1203,13 @@ impl Provider for Shown {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+}
+
+/// The model a remote tab shows, which never runs: the host runs the session.
+pub(crate) fn shown() -> Arc<ArcSwap<ModelSlot>> {
+    Arc::new(ArcSwap::from_pointee(ModelSlot {
+        model: Model::from_spec(SELECTED_SPEC).unwrap(),
+        provider: Arc::new(Shown),
+        home: None,
+    }))
 }

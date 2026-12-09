@@ -1443,7 +1443,9 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use crate::app::tests::{PendingProvider, test_app};
+    #[cfg(unix)]
+    use crate::app::tests::PendingProvider;
+    use crate::app::tests::test_app;
     use crate::app::{Mode, PlanState};
     use crate::components::Action;
     use crate::test_host::{
@@ -1496,7 +1498,9 @@ mod tests {
     /// The run a fresh session's first prompt queues under.
     const FIRST_RUN: u64 = 0;
     const PROFILE_NAME: &str = "review";
+    #[cfg(unix)]
     const SYSTEM_PROMPT_COMMAND: &str = "/system-prompt";
+    #[cfg(unix)]
     const EDIT_DIVERGED: &str =
         "a remote tab must note an edit to its host's profile as the host's own tab does";
     const LOADED_PROFILE: &str = "Review carefully.";
@@ -2382,6 +2386,7 @@ mod tests {
     /// already, else on a session the tab opens for it.
     /// Whether `/system-prompt` notes an edit to the profile the bound prompt was built from,
     /// once the reads it asked for landed.
+    #[cfg(unix)]
     fn notes_an_edit(app: &mut App) -> bool {
         app.run_cmdline(SYSTEM_PROMPT_COMMAND, 0).unwrap();
         for landing in app.take_pending_answers() {
@@ -2441,6 +2446,7 @@ mod tests {
 
     /// A remote tab's copy reloads from its host's snapshot when its events pass their ceiling,
     /// and a tab in process keeps every event until it replays more than one run.
+    #[cfg(unix)]
     #[test]
     fn only_a_remote_tab_cuts_its_events_at_their_ceiling() {
         let (app, mut tab) = tab_on(Arc::new(PendingProvider));
@@ -3093,7 +3099,11 @@ mod tests {
         let fire_id = state.recent[0].fire_id.clone();
         let hooks = runtime_hooks(handles).expect(HOOKS_STARTED);
         let Ok(HookResponse::Firing(detail)) =
-            smol::block_on(hooks.handle().request(HookRequest::History { name: None, fire_id: Some(fire_id), limit: None }))
+            smol::block_on(hooks.handle().request(HookRequest::History {
+                name: None,
+                fire_id: Some(fire_id),
+                limit: None,
+            }))
         else {
             panic!("{ONE_ACTION}");
         };

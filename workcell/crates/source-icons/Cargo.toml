@@ -11,6 +11,7 @@ version.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+filtra.workspace = true
 futures-util.workspace = true
 http.workspace = true
 image = { workspace = true, features = ["gif", "ico", "jpeg", "png", "webp"] }

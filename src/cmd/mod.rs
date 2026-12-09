@@ -19,6 +19,7 @@ mod mobile;
 mod node;
 mod open;
 mod permissions;
+mod project;
 mod prompt;
 mod restart;
 mod serve;
@@ -687,6 +688,7 @@ pub fn dispatch(
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
         Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
+        Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;

@@ -3,17 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hayro_interpret::font::Glyph;
+use hayro_font::FontCache;
+use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_syntax::object::{
     Array, DateTime, Dict, FromBytes, Name, ObjRef, Object, ObjectIdentifier, String as PdfString,
 };
 use hayro_interpret::hayro_syntax::page::Rotation;
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, PdfVersion};
 use hayro_interpret::{
-    BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, Paint,
-    PathDrawMode, SoftMask, interpret_page,
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    InterpreterCache, SoftMask, interpret_page,
 };
-use kurbo::{Affine, BezPath, Rect};
+use kurbo::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use workcell_pdf_text::{CROSS_REFERENCE_TABLE, decode_text, displayed, last_cross_reference};
 
@@ -101,6 +102,7 @@ pub struct PageInfo {
 pub fn info(bytes: Vec<u8>) -> Result<Info, PdfError> {
     let pdf = open(bytes)?;
     let cache = InterpreterCache::new();
+    let fonts = FontCache::new();
     let settings = workcell_pdf_text::settings();
     let pages = pdf
         .pages()
@@ -126,7 +128,7 @@ pub fn info(bytes: Vec<u8>) -> Result<Info, PdfError> {
                 width: round(bounds.width()),
                 height: round(bounds.height()),
                 rotation: degrees(page.rotation()),
-                fonts: listed(&page_fonts(page)),
+                fonts: listed(&page_fonts(page, &fonts, &settings)),
                 chars: survey.chars,
                 image_coverage: round(image_coverage),
                 scanned: survey.chars < SCANNED_MAX_CHARS
@@ -154,35 +156,37 @@ struct Survey {
 }
 
 impl<'a> Device<'a> for Survey {
-    fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
-    fn set_blend_mode(&mut self, _: BlendMode) {}
-    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
-    fn pop_clip_path(&mut self) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+    fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
 
-    fn draw_glyph(
-        &mut self,
-        _: &Glyph<'a>,
-        _: Affine,
-        _: Affine,
-        _: &Paint<'a>,
-        mode: &GlyphDrawMode,
-    ) {
-        if !matches!(mode, GlyphDrawMode::Invisible) {
-            self.chars += 1;
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, _: DrawProps<'a>, mode: &DrawMode) {
+        if !matches!(mode, DrawMode::Invisible) {
+            self.chars += run.glyphs().len();
         }
     }
 
-    fn draw_image(&mut self, image: Image<'a, '_>, transform: Affine) {
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
         let size = Rect::new(
             0.0,
             0.0,
             f64::from(image.width()),
             f64::from(image.height()),
         );
-        let placed = transform.transform_rect_bbox(size).intersect(self.bounds);
+        let placed = props
+            .transform
+            .transform_rect_bbox(size)
+            .intersect(self.bounds);
         self.largest_image = self.largest_image.max(placed.area().max(0.0));
     }
 }
@@ -212,7 +216,7 @@ fn version(version: PdfVersion) -> &'static str {
 
 fn metadata(pdf: &Pdf) -> Metadata {
     let metadata = pdf.metadata();
-    let text = |value: &Option<Vec<u8>>| value.as_deref().and_then(decode_text);
+    let text = |value: &Option<Box<[u8]>>| value.as_deref().and_then(decode_text);
     Metadata {
         title: text(&metadata.title),
         author: text(&metadata.author),

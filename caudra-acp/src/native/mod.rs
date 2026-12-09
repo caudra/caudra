@@ -15,9 +15,9 @@ mod proxy;
 mod rpc;
 mod tasks;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use backlog::LinkLimits;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use channel::COPY_NOT_SERVED;
 pub use channel::{LinkControllers, NativeLink, WireChannelFrame};
 pub use client::{OperationIds, attach};

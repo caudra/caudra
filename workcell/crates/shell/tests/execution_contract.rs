@@ -13,12 +13,15 @@ use workcell_shell::{
 /// The command bound the tool description states.
 const DOCUMENTED_COMMAND_BYTES: usize = 65_536;
 /// The combined raw output after which a command is terminated.
+#[cfg(unix)]
 const DOCUMENTED_COMBINED_OUTPUT_BYTES: usize = 100 * 1024 * 1024;
+#[cfg(unix)]
 const OUTPUT_PAST_THE_LIMIT_BYTES: usize = 1024 * 1024;
 const RAW_RESULT_CEILING_BYTES: usize = 64_000;
 const MUST_NOT_RUN: &str = "must-not-run";
 const UNKNOWN_TIMEOUT_FIELD: &str = "unknown field `timeout`";
 const TIMEOUT_FIELD: &str = "timeoutSec";
+#[cfg(unix)]
 const AUTHORIZATION_REFUSAL: &str = "tool arguments cannot give";
 const COMMAND_TOO_LONG_ADVICE: &str = "Split the operation";
 

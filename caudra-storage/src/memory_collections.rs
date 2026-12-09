@@ -60,7 +60,7 @@ const INSERT_SHARED: &str = "INSERT INTO memory_collections \
      (scope, kind, description, everywhere, created_by, origin_node, created_ms, updated_ms) \
      VALUES (?1, 'shared', ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT(scope) DO NOTHING";
 
-/// Schema 75: each collection's metadata, where each moved note came from,
+/// Schema 76: each collection's metadata, where each moved note came from,
 /// and the collections a node asked a hub to create. `from_seq` is the
 /// delete that ended the note's life in `from_scope`, `to_seq` the entry
 /// that began it in `to_scope`. A create names its hub once a hub's channel
@@ -693,7 +693,7 @@ pub(crate) fn upsert_row(
     Ok(())
 }
 
-/// Part of schema 75: a row, seen everywhere, for each collection the
+/// Part of schema 76: a row, seen everywhere, for each collection the
 /// journal or the sync already knows, naming the hub it was accepted from.
 pub(crate) fn backfill(connection: &Connection) -> rusqlite::Result<()> {
     let prefix = format!("{GLOBAL_DIR}{SCOPE_SEPARATOR}");

@@ -38,7 +38,7 @@ impl Instant {
         if is_date(text) {
             let date: Date = text.parse().ok()?;
             return date
-                .to_zoned(TimeZone::UTC)
+                .to_zoned_datetime(TimeZone::UTC)
                 .ok()
                 .map(|zoned| Self(zoned.timestamp()));
         }

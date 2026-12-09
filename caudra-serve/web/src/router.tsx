@@ -8,7 +8,7 @@ import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet
 import { HubCredentialsPage } from "#web/hub-credentials/credentials-page"
 import { HubEnvPage } from "#web/env/hub-page"
 import { HubMcpPage } from "#web/mcp-servers/hub-page"
-import { NodeCredentialsPage, NodeEnvPage, NodeLibraryPage, NodeMcpPage, NodeModelsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
+import { NodeCredentialsPage, NodeEnvPage, NodeLibraryPage, NodeMcpPage, NodeModelsPage, NodeProvidersPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { randomId } from "@/lib/random-id"
@@ -53,6 +53,7 @@ const nodeUsageRoute = createRoute({
 })
 const nodeCredentialsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "credentials", component: NodeCredentialsPage })
 const nodeModelsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "models", component: NodeModelsPage })
+const nodeProvidersRoute = createRoute({ getParentRoute: () => nodeRoute, path: "providers", component: NodeProvidersPage })
 const nodeMcpRoute = createRoute({ getParentRoute: () => nodeRoute, path: "mcp", component: NodeMcpPage })
 const nodeEnvRoute = createRoute({ getParentRoute: () => nodeRoute, path: "env", component: NodeEnvPage })
 const nodeLibraryRoute = createRoute({ getParentRoute: () => nodeRoute, path: "library", component: NodeLibraryPage })
@@ -62,6 +63,7 @@ const hubCredentialsRoute = createRoute({ getParentRoute: () => fleetRoute, path
 const hubMcpRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/mcp", component: HubMcpPage })
 const hubEnvRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/env", component: HubEnvPage })
 const hubLibraryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/library", component: lazyRouteComponent(() => import("#web/library/hub-page"), "HubLibraryPage") })
+const hubProjectsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/projects", component: lazyRouteComponent(() => import("#web/hub-projects/projects-page"), "HubProjectsPage") })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
@@ -76,11 +78,12 @@ const routeTree = rootRoute.addChildren([
   fleetRoute.addChildren([
     nodesRoute,
     usageRoute,
-    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeUsageRoute, nodeCredentialsRoute, nodeModelsRoute, nodeMcpRoute, nodeEnvRoute, nodeLibraryRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
+    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeUsageRoute, nodeCredentialsRoute, nodeModelsRoute, nodeProvidersRoute, nodeMcpRoute, nodeEnvRoute, nodeLibraryRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
     hubCredentialsRoute,
     hubMcpRoute,
     hubEnvRoute,
     hubLibraryRoute,
+    hubProjectsRoute,
     devicesRoute,
     integrationsRoute,
     connectRoute,

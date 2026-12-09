@@ -20,7 +20,9 @@ import { NodeHubCredentials } from "#web/hub-credentials/node-assignment"
 import type { Credentials } from "@/credentials/api"
 import { APPLY_SETTING, APPLY_STRATEGY } from "@/bulk/words"
 import { useFleetCredentials } from "@/headless/use-credentials"
-import { useLibraryReadable } from "@/headless/use-node-library"
+import { useNodeOperations } from "@/headless/use-node-library"
+import { LIBRARY_READ_OPERATION } from "@/library/api"
+import { READ_PROVIDERS } from "@/providers/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { CREDENTIALS_NOT_READ, LOADING_CREDENTIALS, LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_CREDENTIALS, selectAll, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
@@ -42,7 +44,8 @@ const EnvPage = lazy(() => import("#web/env/node-env-page").then((module) => ({ 
 const SettingsPage = lazy(() => import("#web/settings/settings-page").then((module) => ({ default: module.SettingsPage })))
 const CredentialPools = lazy(() => import("#web/credentials/pools").then((module) => ({ default: module.CredentialPools })))
 const LibraryPage = lazy(() => import("#web/library/node-library-page").then((module) => ({ default: module.NodeLibraryPage })))
-const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", usage: "node-usage", credentials: "node-credentials", models: "node-models", mcp: "node-mcp", env: "node-env", library: "node-library", settings: "node-settings" }
+const ProvidersPage = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.ProvidersPage })))
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", usage: "node-usage", credentials: "node-credentials", models: "node-models", providers: "node-providers", mcp: "node-mcp", env: "node-env", library: "node-library", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {
@@ -173,8 +176,8 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   const listed = useApp((state) => state.nodeListing?.kind === "listed")
   const section = useNodeSection()
   useListedNodes()
-  const libraryReadable = useLibraryReadable(id)
-  const shownSections = NODE_SECTIONS.filter((shown) => shown !== "library" || libraryReadable || section === "library")
+  const operations = useNodeOperations(id)
+  const shownSections = NODE_SECTIONS.filter((shown) => shown === section || (shown === "library" ? operations.includes(LIBRARY_READ_OPERATION) : shown === "providers" ? operations.includes(READ_PROVIDERS) : true))
   const known = id === SELF_NODE || node !== undefined
   if (id === null || (listed && !known)) {
     return <EmptyState icon={NetworkIcon} data-testid="no-such-node">{NO_SUCH_NODE}</EmptyState>
@@ -271,10 +274,15 @@ export function NodeSettingsPage() {
 
 export function NodeModelsPage() {
   const { id } = useRoutedNode()
+  return id === null ? null : <Suspense fallback={null}><ModelsPage key={id} node={id} /></Suspense>
+}
+
+export function NodeProvidersPage() {
+  const { id } = useRoutedNode()
   if (id === null) return null
   return (
     <Suspense fallback={null}>
-      <ModelsPage key={id} node={id} />
+      <ProvidersPage key={id} node={id} />
     </Suspense>
   )
 }

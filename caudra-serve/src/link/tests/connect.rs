@@ -17,7 +17,9 @@ use caudra_link::testing::resolve;
 use caudra_link::{AddressKind, HubPin, Invitation, LinkError};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::PermissionMode;
-use http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL};
+use http::header::AUTHORIZATION;
+#[cfg(unix)]
+use http::header::SEC_WEBSOCKET_PROTOCOL;
 use http::{HeaderValue, Method, StatusCode};
 use hyper::ext::Protocol;
 #[cfg(unix)]

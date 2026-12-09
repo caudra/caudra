@@ -37,7 +37,7 @@ function Field({ id, label, hint, problem, children }: { id: string; label: stri
 }
 
 /** Adds a custom provider to the hub's providers.toml, with its key saved as an ordinary credential when one is given. */
-export function AddProviderDialog({ onAdded }: { onAdded: () => void }) {
+export function AddProviderDialog({ onAdded }: { onAdded: (slug: string) => void }) {
   const id = useId()
   const [open, setOpen] = useState(false)
   const [name, setName] = useState("")
@@ -72,7 +72,7 @@ export function AddProviderDialog({ onAdded }: { onAdded: () => void }) {
     if (Object.values(problems).some((problem) => problem !== null)) return
     const added = await add({ name: name.trim(), protocol, base_url: baseUrl.trim(), models: declared }, key.trim())
     if (added === null) return
-    onAdded()
+    onAdded(added)
     openChange(false)
   }
   const invalid = (problem: string | null) => ({ "aria-invalid": shown(problem) !== null })

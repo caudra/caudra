@@ -88,16 +88,21 @@ pub(crate) fn prune(_root: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
     use std::path::Path;
 
+    #[cfg(unix)]
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{link, link_path, prune};
+    use super::link_path;
+    #[cfg(unix)]
+    use super::{link, prune};
 
     const PROJECT: &str = "app-1f2e";
     const GUID: &str = "5c1d";
+    #[cfg(unix)]
     const BODY: &str = "downloaded";
 
     #[test_case("report.CSV", Some("5c1d.csv") ; "keeps_the_extension_lowercased")]

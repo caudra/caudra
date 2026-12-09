@@ -59,7 +59,7 @@ pub(crate) use files::play_scope;
 pub(crate) use files::{BINARY_HEADER, HASH_HEADER};
 pub(crate) use git::RemoteRef;
 pub(crate) use merges::Merges;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use streams::PROTOCOL;
 pub(crate) use typst::TYPST_HEAD_HEADER;
 

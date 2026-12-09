@@ -3270,6 +3270,7 @@ state.seen = ["late"];"#;
     const CLAIM_WAITS: &str = "a claim must wait for the actor to answer it";
     const ABANDONED_REFUSES: &str = "an abandoned runtime must answer its waiting claims";
 
+    #[cfg(unix)]
     const TAKER: &str = "taker";
     const ONLOOKER: &str = "onlooker";
     const RECEIVED: &str = r#"{ kind: "message_received" }"#;

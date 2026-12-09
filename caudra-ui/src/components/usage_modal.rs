@@ -1983,7 +1983,7 @@ fn limit_lines(usage: &ProviderUsage, theme: &crate::theme::Theme, clock: ClockF
 fn fetched_clock(fetched: &FetchedUsage, clock: ClockFormat) -> String {
     fetched
         .fetched_at
-        .to_zoned(TimeZone::system())
+        .to_zoned_datetime(TimeZone::system())
         .strftime(crate::clock::hm(clock))
         .to_string()
 }
@@ -2005,7 +2005,7 @@ pub(crate) fn format_reset(epoch_ms: u64, tz: &TimeZone, clock: ClockFormat) -> 
     if (1..DAY).contains(&delta) {
         return relative(delta);
     }
-    let zoned = ts.to_zoned(tz.clone());
+    let zoned = ts.to_zoned_datetime(tz.clone());
     let clock = crate::clock::hm(clock);
     let fmt = if delta < WEEK {
         format!("%a {clock}")

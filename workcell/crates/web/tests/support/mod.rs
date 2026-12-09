@@ -170,7 +170,8 @@ pub(crate) fn dependencies(
     pdf: Arc<dyn PdfExtractor>,
 ) -> WebToolDependencies {
     let now: Timestamp = "2026-07-02T00:00:00.000Z".parse().expect("date");
-    WebToolDependencies::new(http, icons, Arc::new(FixedClock(now.into())), pdf)
+    let now = now.try_into().expect("system time");
+    WebToolDependencies::new(http, icons, Arc::new(FixedClock(now)), pdf)
         .with_fixture_hostnames()
         .with_user_agent(SharedWebToolUserAgent::new(
             WebToolUserAgent::fixed(FIXTURE_USER_AGENT).expect("fixture user agent"),

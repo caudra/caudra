@@ -558,7 +558,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
+    #[cfg(unix)]
     use base64::Engine;
+    #[cfg(unix)]
     use base64::engine::general_purpose::STANDARD;
     use caudra_agent::library::listen;
     use caudra_agent::prompt::profile::MAX_PROFILE_BYTES;
@@ -573,12 +575,14 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
+    #[cfg(unix)]
+    use super::SYMLINK_KIND;
     use super::mirror::{Manifest, ManifestEntry};
     use super::store::{Kind, MAX_COMMAND_BYTES, MAX_SKILL_BYTES, MAX_SKILL_FILES};
     use super::{
         ANY_REVISION, EXISTS_KIND, HUB_ENTRY_KIND, INVALID_ENTRY_KIND, INVALID_NAME_KIND,
-        INVALID_PATH_KIND, INVALID_PROFILE_KIND, LIBRARY_PATH, OWN_SCOPE, SYMLINK_KIND,
-        TEST_CONFIG_DIR, TEST_HOME_DIR, TOO_LARGE_KIND,
+        INVALID_PATH_KIND, INVALID_PROFILE_KIND, LIBRARY_PATH, OWN_SCOPE, TEST_CONFIG_DIR,
+        TEST_HOME_DIR, TOO_LARGE_KIND,
     };
     use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
     use crate::test_server::{Reply, TestServer, self_path};
@@ -590,9 +594,12 @@ mod tests {
     const PROFILE_TEXT: &str = "---\ndescription: Terse\n---\nAnswer in one line.\n";
     const BROKEN_PROFILE: &str = "---\nlayout: sideways\n---\nAnswer in one line.\n";
     const COMMAND_TEXT: &str = "---\ndescription: Ship it\n---\nShip $ARGUMENTS\n";
+    #[cfg(unix)]
     const SCRIPT_PATH: &str = "scripts/run.sh";
     const SCRIPT_TEXT: &str = "#!/bin/sh\necho run\n";
+    #[cfg(unix)]
     const IMAGE_PATH: &str = "assets/logo.png";
+    #[cfg(unix)]
     const IMAGE: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 0xff];
     const HUB_ID: &str = "lib_0123";
     const HUB_NODE: &str = "node_hub";

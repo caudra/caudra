@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request};
@@ -439,6 +439,9 @@ pub(crate) struct NodeState {
     /// What the hub lends its nodes, told each time its own global
     /// `mcp.toml` changes here. `None` on a node that lends nothing.
     pub hub_lending: Option<Arc<HubCredentialsStore>>,
+    /// The links of the hub this node is, which an edit of a provider it
+    /// lends checks with. Weak, as the links hold the hub's own node.
+    pub hub_links: Option<Weak<LinkHub>>,
     /// The sessions the TUIs linked to a `caudra node` run, `None` on any
     /// other process.
     pub tuis: Option<Arc<dyn TuiSessions>>,

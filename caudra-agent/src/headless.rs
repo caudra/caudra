@@ -5290,18 +5290,19 @@ mod tests {
     use crate::autopilot::{ActionName, AutopilotDecision, DecisionKind, StoodDown};
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use crate::headless::test_support::{
-        ANSWER, ARMED_TRIGGER, CANCEL_PAUSES, CHANGE_PROMPT, CHILD_TASK, COMPACTION_SUMMARY,
-        CONTROLLER_LABEL, COURIER, CWD, ENGAGEMENT_LOGGED, EVENT_WRITE_FAILED, FIRST_ENGAGEMENT,
-        FIRST_RUN, GOAL, GOAL_FINISHED_TRIGGER, GOAL_REASON, GOALS, GREETER, IDLE_CARRIES_RUN,
-        IDLE_TRIGGER, LOG_BODY, MODEL_SPEC, NO_HOOKS, OTHER_GOAL, PAUSING, PERMISSION_COMMAND,
-        PERMISSION_REQUEST_ID, PERMISSION_TOOL, PLAN_ANNOUNCED, PLAN_FILE, PLAN_TEXT,
-        PLAN_WRITE_CALL, PLANNING_PROMPT, PROMPT, REFUSAL_NOTICED, RETRY_UNREPORTED,
-        STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED, TestSession, WATCHER, answered,
-        background_child, barrier, child, displayed, ended, fired_on, firing, load, message_body,
-        notice, pending_permission, permission_manager, prompt, register, run_turn, served,
-        served_beside, session_id, shutdown_interactive, store_in, stored, text_answer,
-        unoffered_call, within,
+        ANSWER, ARMED_TRIGGER, CHANGE_PROMPT, CHILD_TASK, COMPACTION_SUMMARY, CONTROLLER_LABEL,
+        COURIER, CWD, ENGAGEMENT_LOGGED, EVENT_WRITE_FAILED, FIRST_ENGAGEMENT, FIRST_RUN, GOAL,
+        GOAL_FINISHED_TRIGGER, GOAL_REASON, GOALS, GREETER, IDLE_CARRIES_RUN, IDLE_TRIGGER,
+        LOG_BODY, MODEL_SPEC, NO_HOOKS, OTHER_GOAL, PERMISSION_COMMAND, PERMISSION_REQUEST_ID,
+        PERMISSION_TOOL, PLAN_ANNOUNCED, PLAN_FILE, PLAN_TEXT, PLAN_WRITE_CALL, PLANNING_PROMPT,
+        PROMPT, REFUSAL_NOTICED, RETRY_UNREPORTED, STOP_FAILURE_UNREPORTED, STOP_LATCH_IGNORED,
+        TestSession, WATCHER, answered, background_child, barrier, child, displayed, ended,
+        fired_on, firing, load, message_body, notice, pending_permission, permission_manager,
+        prompt, register, run_turn, served, served_beside, session_id, shutdown_interactive,
+        store_in, stored, text_answer, unoffered_call, within,
     };
+    #[cfg(unix)]
+    use crate::headless::test_support::{CANCEL_PAUSES, PAUSING};
     use crate::hooks::clock::FakeClock;
     use crate::hooks::frontend::stop_runtime;
     use crate::hooks::manager::{GOAL_OWNED_BY_AUTOPILOT, HookRuntime};
@@ -5314,7 +5315,9 @@ mod tests {
         CodeCall, CodeCallStatus, CodeOutput, CodeProgressEvent, HostedResult,
     };
     use crate::session::changes::ChangeServiceFactory;
-    use crate::session::control::{CancelTarget, Controller};
+    #[cfg(unix)]
+    use crate::session::control::CancelTarget;
+    use crate::session::control::Controller;
     use crate::session::live_media::{Served, publishers};
     use crate::session::scheduler::{DELIVERY_NOTICE_AFTER, Recovered, STOP_FAILED_REFUSAL};
     use crate::session::shown_media::saved_session_shows;
@@ -7826,6 +7829,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     const LEASED: &str = "leased";
 
     #[cfg(unix)]

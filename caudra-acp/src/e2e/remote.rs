@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use caudra_agent::context::ContextKey;
 use caudra_agent::native::{Project, TRANSCRIPT_CHUNK_ITEMS};
 use caudra_agent::peers::PeerCommand;
@@ -19,7 +18,7 @@ use caudra_agent::session::control::{
 use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::snapshot::SessionStateChange;
-use caudra_agent::session::{ModelSlot, NativeSubscription, SequencedEnvelope, SessionEvents};
+use caudra_agent::session::{NativeSubscription, SequencedEnvelope, SessionEvents};
 use caudra_agent::tools::PathLocks;
 use caudra_agent::types::{AgentEvent, Answerer, HOST_EVENT_RUN_ID};
 use caudra_agent::{
@@ -50,8 +49,8 @@ use crate::server::{Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
 use crate::test_support::{
-    FRAME_TIMEOUT, SELECTED_SPEC, Shown, guidance_input, history_items, hold_task,
-    permission_manager,
+    FRAME_TIMEOUT, SELECTED_SPEC, guidance_input, history_items, hold_task, permission_manager,
+    shown,
 };
 
 const CONTROLLER: &str = "remote-tab";
@@ -77,15 +76,6 @@ const GUIDED_TASK: &str = "guided-task";
 const GUIDANCE_UNLISTED: &str =
     "a remote tab must list the guidance its host's task waits on once it joined";
 const PREVIEW_CWD: &str = ".";
-
-/// The model a remote tab shows, which never runs: the host runs the session.
-pub(crate) fn shown() -> Arc<ArcSwap<ModelSlot>> {
-    Arc::new(ArcSwap::from_pointee(ModelSlot {
-        model: Model::from_spec(SELECTED_SPEC).unwrap(),
-        provider: Arc::new(Shown),
-        home: None,
-    }))
-}
 
 /// The host's own tab of a stored session whose transcript takes several chunks, published
 /// for a link to join.

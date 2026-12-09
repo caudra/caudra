@@ -231,7 +231,7 @@ fn file_options(options: SimpleFileOptions, metadata: &Metadata) -> SimpleFileOp
 fn modified(metadata: &Metadata) -> Option<DateTime> {
     let local = Timestamp::try_from(metadata.modified().ok()?)
         .ok()?
-        .to_zoned(TimeZone::system());
+        .to_zoned_datetime(TimeZone::system());
     DateTime::from_date_and_time(
         u16::try_from(local.year()).ok()?,
         u8::try_from(local.month()).ok()?,

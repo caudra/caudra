@@ -3438,7 +3438,7 @@ mod tests {
         let month_start = MONTH_START
             .parse::<DateTime>()
             .unwrap()
-            .to_zoned(TimeZone::system())
+            .to_zoned_datetime(TimeZone::system())
             .unwrap()
             .timestamp()
             .as_second() as u64;

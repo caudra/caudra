@@ -375,7 +375,7 @@ pub(super) struct OwnedCommission {
     pub(super) idle: bool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl OwnedCommission {
     /// A lease on `id` that never lapses.
     pub(super) fn held(id: CommissionId) -> Self {

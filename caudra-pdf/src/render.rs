@@ -2,7 +2,7 @@
 
 use hayro::vello_cpu::Pixmap;
 use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{RenderCache, RenderSettings};
+use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use hayro_interpret::InterpreterSettings;
 use hayro_interpret::hayro_syntax::page::Page;
 use serde::{Deserialize, Serialize};
@@ -110,11 +110,16 @@ pub(crate) fn pixmap<'a>(
             limit: MAX_RENDER_PIXELS,
         });
     }
-    let render_settings = RenderSettings {
+    let pixmap_settings = PixmapSettings {
         x_scale: factor * unit,
         y_scale: factor * unit,
         bg_color: WHITE,
-        ..RenderSettings::default()
     };
-    Ok(hayro::render(page, cache, settings, &render_settings))
+    Ok(hayro::render(
+        page,
+        cache,
+        settings,
+        &RenderSettings::default(),
+        &pixmap_settings,
+    ))
 }

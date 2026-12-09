@@ -992,7 +992,7 @@ pub(in crate::cmd) fn local_time(ms: u64) -> String {
             || UNKNOWN_TIME.to_owned(),
             |timestamp| {
                 timestamp
-                    .to_zoned(TimeZone::system())
+                    .to_zoned_datetime(TimeZone::system())
                     .strftime(TIME_FORMAT)
                     .to_string()
             },
@@ -1030,11 +1030,13 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
+    #[cfg(unix)]
+    use super::on_machine;
     use super::{
         ATTEMPT_LABEL, DELETED_GROUP, INDENT, LogEntry, NO_GROUPS, NO_WORK, NO_WORK_YET, NOT_UTF8,
         PATTERN_SEPARATOR, PAUSED, PAUSED_GROUP, QUEUED_WORK, REASON_LABEL, RESUMED_GROUP,
-        RETRY_REPEATS, SEPARATOR, SKIPPED, TEXT_TOO_LONG, execute, on_machine, read_text,
-        render_entry, render_receipt, succeeded, write_check,
+        RETRY_REPEATS, SEPARATOR, SKIPPED, TEXT_TOO_LONG, execute, read_text, render_entry,
+        render_receipt, succeeded, write_check,
     };
     use crate::cli::{Cli, Command};
 

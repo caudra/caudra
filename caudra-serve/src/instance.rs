@@ -695,7 +695,9 @@ mod tests {
     #[cfg(unix)]
     use crate::Limits;
     use crate::acp_socket::SocketLimits;
-    use crate::take_over::{NOT_SERVING, TakeOverRefusal, move_to_server};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use crate::take_over::TakeOverRefusal;
+    use crate::take_over::{NOT_SERVING, move_to_server};
     use crate::test_server::{
         answer_always, answer_once, closed, docs, echo, no_status, offline, projects_of, raw_reply,
     };

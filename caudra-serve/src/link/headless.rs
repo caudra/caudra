@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use caudra_agent::mcp::McpCommand;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_config::LinkService;
 use caudra_config::link_limits::LimitsError;
@@ -794,6 +794,7 @@ impl LinkedProcess {
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: None,
+            hub_links: None,
             tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
             library: library::own_roots(&state_dir),
         });
@@ -848,7 +849,7 @@ impl LinkedProcess {
 
     /// The reach a TUI's sessions have to a browser, as [`browser::serve_linked_sessions`]
     /// installs it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn tui_browser_reach(&self) -> Arc<dyn BrowserReach> {
         browser::linked_reach(
             Arc::clone(&self.browsers),
@@ -1060,17 +1061,14 @@ pub(super) fn chosen(
             })
             .collect::<Result<_, _>>()?
     };
-    let mut hubs: Vec<Hub> = paired
+    let hubs = paired
         .into_iter()
-        .map(|(id, label)| Hub::Paired { id, label })
-        .collect();
+        .map(|(id, label)| Hub::Paired { id, label });
     #[cfg(unix)]
-    if auto_local {
-        hubs.push(Hub::Local(local_socket(state_dir)));
-    }
+    let hubs = hubs.chain(auto_local.then(|| Hub::Local(local_socket(state_dir))));
     #[cfg(not(unix))]
     let _ = (auto_local, state_dir);
-    Ok(hubs)
+    Ok(hubs.collect())
 }
 
 /// The hubs a TUI links to: with `auto_local` the server of `state_dir` on

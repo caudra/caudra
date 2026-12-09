@@ -73,7 +73,7 @@ pub use release::{
     deadline_at,
 };
 pub(crate) use screening::ScreenerSource;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use screening::testing as screening_testing;
 use screening::{Judgement, MailVerdict, ScreenKey, Screener, Submitted, judge, screening_mode};
 use settlement::{AdmittedMail, JOURNAL_UNAVAILABLE, Journal, Settlements, settle_through};
@@ -1237,7 +1237,7 @@ impl RequestIdentity {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn call(id: &str) -> Self {
         Self::Call(id.to_owned())
     }
@@ -2276,7 +2276,7 @@ impl PeerHost {
     }
 
     /// A build-mode session in `cwd` the hub granted `handle`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn named(&self, cwd: &Path, handle: &str) -> PeerSession {
         let session_id = SessionId::generate();
         self.reserve_handle(session_id, handle).await.unwrap();
@@ -2573,7 +2573,7 @@ impl PeerHost {
     }
 
     /// The link this host sends through, for a test that takes it away and gives it back.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn mail_link(&self) -> Option<Arc<dyn MailLink>> {
         lock(&self.0.mail)
             .as_ref()
@@ -4167,7 +4167,7 @@ impl PeerSession {
     }
 
     /// Waits until no message or work here waits for content screening.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn screened(&self) {
         loop {
             let changed = self.0.host.changed.listen();

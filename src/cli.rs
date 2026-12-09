@@ -702,6 +702,17 @@ pub enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Show which project a folder belongs to, or manage this machine's project registry
+    Project {
+        /// Use this directory instead of the working directory
+        #[arg(long, global = true, value_name = "DIR", default_value = ".")]
+        path: PathBuf,
+        /// Print the result as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<ProjectAction>,
+    },
     /// Manage the built-in browser of caudra serve
     Browser {
         #[command(subcommand)]
@@ -1614,6 +1625,41 @@ pub enum ConnectAction {
     /// once the relay accepts the new one
     Rotate {
         /// Confirm the address change without prompting
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ProjectAction {
+    /// Resolve the folder and show its project or suggested matches
+    Show,
+    /// List projects, their local folders, and folders still waiting for a match
+    List,
+    /// Confirm the folder belongs to a project, by id or unique name
+    Bind {
+        project: String,
+        /// Write .caudra/project.toml in the checkout so other clones can identify the project
+        #[arg(long)]
+        marker: bool,
+        /// Replace a conflicting project marker
+        #[arg(long, requires = "marker")]
+        force: bool,
+    },
+    /// Refuse all project matches for this folder until an explicit bind
+    Unbind,
+    /// Edit the bound project's name, description, or both
+    Rename {
+        #[arg(required_unless_present = "description")]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Merge one project into another, keeping the old id as an alias
+    Merge {
+        from: String,
+        into: String,
+        /// Confirm the merge without prompting
         #[arg(long)]
         yes: bool,
     },

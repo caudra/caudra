@@ -696,6 +696,19 @@ caudra node --invitation-file /run/invitation --name build-box --root ~/projects
 
 Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its [link limits](/docs/serve/#link-limits), and prints `Caudra node ready`. Each `--root` replaces the roots of the machine's own link limits for this process, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. `--name` gives the name a hub lists this machine under, from its first link until someone renames the node on the hub. It defaults to the host name. A name has 1 to 64 characters, not all spaces, and no control characters, and any other name fails with code 2. `--invitation-file` names a file that holds a pairing URL. The node pairs with that hub first, unless it already paired with it, and exits with code 1 when pairing fails. It runs without a terminal. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
 
+### `caudra project`
+
+```bash
+caudra project [show]
+caudra project list
+caudra project bind <project> [--marker [--force]]
+caudra project unbind
+caudra project rename [<name>] [--description <text>]
+caudra project merge <from> <into> [--yes]
+```
+
+Works on the [project](/docs/projects/) of the working directory, or of `--path <dir>`. `--json` prints JSON. `caudra project`, or `show`, prints the folder's project, how it was bound, and whether that is confirmed, or the projects Caudra suggests. `list` prints every project with its local folders, then the folders that wait for a project. `bind` binds the folder to a project named by id or by a name only one project has, and that binding is confirmed. `--marker` also writes [`.caudra/project.toml`](/docs/projects/#the-project-marker), and `--force` replaces a marker that names another project. `unbind` refuses every project for the folder until the next `bind`. `rename` changes the name or description of the folder's project. `merge` folds `<from>` into `<into>`, and the old id keeps working as another name for `<into>`. It asks first unless you add `--yes`.
+
 ### `caudra index`
 
 ```bash

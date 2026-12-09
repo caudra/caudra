@@ -374,11 +374,13 @@ fn check_duration(evaluation: &StoredGoalEvaluation) -> Duration {
 
 /// The time a check was filed, its date first when it was not today.
 fn entry_time(at_ms: u64, clock: ClockFormat) -> String {
-    let today = Timestamp::now().to_zoned(TimeZone::system()).date();
+    let today = Timestamp::now()
+        .to_zoned_datetime(TimeZone::system())
+        .date();
     let same_day = i64::try_from(at_ms)
         .ok()
         .and_then(|millis| Timestamp::from_millisecond(millis).ok())
-        .is_some_and(|at| at.to_zoned(TimeZone::system()).date() == today);
+        .is_some_and(|at| at.to_zoned_datetime(TimeZone::system()).date() == today);
     match same_day {
         true => local_time(at_ms, hms(clock)),
         false => local_time(at_ms, &format!("{DATE_FORMAT}{}", hms(clock))),

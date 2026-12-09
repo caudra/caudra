@@ -9,6 +9,7 @@ use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::fs::Permissions;
 use std::io;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::num::NonZeroU32;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -17,6 +18,7 @@ use std::path::{Path, PathBuf};
 use aes::Aes128;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use ring::pbkdf2;
 use rusqlite::config::DbConfig;
 use rusqlite::types::Value as Sql;
@@ -211,7 +213,7 @@ pub(super) fn read(
 /// keeps it to the user. The copy is another program's file, so its schema is never trusted: views
 /// and triggers cannot call functions with side effects, and nothing can write through it.
 fn open_copy(store: &Path) -> Result<(TempDir, Connection), CookieError> {
-    let mut builder = Builder::new();
+    let builder = &mut Builder::new();
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(PRIVATE_DIRECTORY_MODE));
     let directory = builder.tempdir().map_err(|error| CookieError::Read {
@@ -511,11 +513,15 @@ mod tests {
     use test_case::test_case;
     use zeroize::Zeroizing;
 
+    #[cfg(unix)]
+    use super::open_copy;
     use super::{
         COOKIES_FILE, HASH_BYTES, Key, LINUX_ITERATIONS, MAC_ITERATIONS, Vendor, decrypt, derive,
-        open_copy, read, store_in,
+        read, store_in,
     };
-    use crate::cookies::{Cookie, CookieError, Partition, SameSite, Skip};
+    #[cfg(unix)]
+    use crate::cookies::CookieError;
+    use crate::cookies::{Cookie, Partition, SameSite, Skip};
 
     const SCHEMA: &str = "CREATE TABLE meta (key LONGVARCHAR NOT NULL UNIQUE PRIMARY KEY, value LONGVARCHAR);
         CREATE TABLE cookies (creation_utc INTEGER NOT NULL, host_key TEXT NOT NULL, top_frame_site_key TEXT NOT NULL DEFAULT '',
@@ -546,6 +552,7 @@ mod tests {
     const EXPIRES_UTC: i64 = 13_537_929_600_000_000;
     const EXPIRES_UNIX: f64 = 1_893_456_000.0;
     /// Opens under neither of Chrome's Linux keys.
+    #[cfg(target_os = "linux")]
     const UNREADABLE: &str = "42424242424242424242424242424242";
 
     struct Row {

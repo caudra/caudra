@@ -3,7 +3,9 @@ use std::fs;
 use std::process::Command;
 use std::time::Instant;
 
-use caudra_typst::{Format, Severity, embedded_font_file, packages};
+#[cfg(target_os = "linux")]
+use caudra_typst::embedded_font_file;
+use caudra_typst::{Format, Severity, packages};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -34,11 +36,16 @@ const CETZ: &str = "@preview/cetz:0.5.3";
 const OXIFMT: &str = "@preview/oxifmt:1.0.0";
 /// A built-in family, and a name of the same length no system has, which a copy of its font
 /// takes.
+#[cfg(target_os = "linux")]
 const BUILT_IN_FAMILY: &str = "DejaVu Sans Mono";
+#[cfg(target_os = "linux")]
 const USER_FAMILY: &str = "Caudra Sans Mono";
+#[cfg(target_os = "linux")]
 const USER_FONT: &str = "#set text(font: \"Caudra Sans Mono\")\nHi\n";
 /// Where fontconfig and fontdb look for a user's fonts below their home folder.
+#[cfg(target_os = "linux")]
 const USER_FONTS: &str = ".local/share/fonts";
+#[cfg(target_os = "linux")]
 const HOME: &str = "HOME";
 const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
@@ -315,6 +322,7 @@ fn every_cetz_block_of_the_skill_pages_compiles_once_downloaded() {
 
 /// `font` with every [`BUILT_IN_FAMILY`] in its names, in ASCII and in UTF-16, made
 /// [`USER_FAMILY`].
+#[cfg(target_os = "linux")]
 fn renamed(font: &[u8]) -> Vec<u8> {
     let utf16 =
         |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };

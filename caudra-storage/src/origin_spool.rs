@@ -455,7 +455,9 @@ fn restrict(_path: &Path, _mode: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::process::Command;
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use tempfile::TempDir;
@@ -470,11 +472,15 @@ mod tests {
     const CREATED: u64 = 1_795_188_198;
     const ADDED_IN: &str = "/project/app";
     const ROUND_TRIP: &str = "events must read back as they were written";
+    #[cfg(unix)]
     const PRIVATE: &str = "the spool must be private to its user";
+    #[cfg(unix)]
     const RECORDED_WORKTREE: &str = "a new linked worktree must be spooled with its root";
+    #[cfg(unix)]
     const NOT_A_NEW_WORKTREE: &str = "a checkout that adds no linked worktree must spool nothing";
     const ONE_ARRIVAL: &str =
         "only the complete file that credits a worktree must tell a watch to relist";
+    #[cfg(unix)]
     const ZERO_ID: &str = "0000000000000000000000000000000000000000";
 
     fn spool() -> (TempDir, OriginSpool) {
@@ -545,6 +551,7 @@ mod tests {
         assert_eq!(SpoolEvent::parse(&line), None);
     }
 
+    #[cfg(unix)]
     fn git(workdir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
@@ -570,6 +577,7 @@ mod tests {
 
     /// Runs the recorder as git runs a `post-checkout` hook in `workdir`, for a session working
     /// in `added_in` when the environment names it.
+    #[cfg(unix)]
     fn checkout_hook(
         spool: &OriginSpool,
         session: SessionId,

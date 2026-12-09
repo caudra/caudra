@@ -97,6 +97,7 @@ mod tests {
     const INSIDE: &str = "root/project";
     const ELSEWHERE: &str = "elsewhere";
     const TRAVERSAL: &str = "root/project/../../elsewhere";
+    #[cfg(unix)]
     const LINK: &str = "root/escape";
     const WEB_PAGE: &str = "https://example.com/";
 

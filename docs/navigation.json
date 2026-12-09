@@ -41,6 +41,7 @@
         "token-economy",
         "context",
         "memory",
+        "projects",
         "learning",
         "queue"
       ]

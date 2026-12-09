@@ -15,6 +15,7 @@ pub(crate) mod logins;
 pub(crate) mod mcp;
 pub(crate) mod memory;
 pub(crate) mod models;
+pub(crate) mod providers;
 pub(crate) mod settings;
 pub(crate) mod usage;
 
@@ -40,7 +41,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 26] = [
+const OPERATIONS: [&str; 28] = [
     credentials::READ_OPERATION,
     credentials::REFRESH_OPERATION,
     credentials::WRITE_OPERATION,
@@ -67,12 +68,14 @@ const OPERATIONS: [&str; 26] = [
     library::WRITE_OPERATION,
     memory::READ_OPERATION,
     memory::WRITE_OPERATION,
+    providers::READ_OPERATION,
+    providers::WRITE_OPERATION,
 ];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 49] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 54] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
@@ -170,6 +173,31 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 49] = [
     (Method::PUT, memory::NOTE_PATH, memory::WRITE_OPERATION),
     (Method::DELETE, memory::NOTE_PATH, memory::WRITE_OPERATION),
     (Method::POST, memory::BULK_PATH, memory::WRITE_OPERATION),
+    (
+        Method::GET,
+        providers::PROVIDERS_PATH,
+        providers::READ_OPERATION,
+    ),
+    (
+        Method::GET,
+        providers::SCHEMA_PATH,
+        providers::READ_OPERATION,
+    ),
+    (
+        Method::PUT,
+        providers::PROVIDER_PATH,
+        providers::WRITE_OPERATION,
+    ),
+    (
+        Method::DELETE,
+        providers::PROVIDER_PATH,
+        providers::WRITE_OPERATION,
+    ),
+    (
+        Method::PUT,
+        providers::TEXT_PATH,
+        providers::WRITE_OPERATION,
+    ),
 ];
 const NOT_MANAGING: &str =
     "This node does not let the hub manage it. On the node, caudra link manage hands it management";
@@ -321,6 +349,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(env::routes())
         .merge(library::routes())
         .merge(memory::routes())
+        .merge(providers::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
                 managed_only(managers.clone(), principal.0, request, next)
@@ -430,7 +459,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 26] = [
+    const OPERATIONS: [&str; 28] = [
         "credentials.read",
         "credentials.refresh",
         "credentials.write",
@@ -457,6 +486,8 @@ mod tests {
         "library.write",
         "memory.read",
         "memory.write",
+        "providers.read",
+        "providers.write",
     ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
@@ -554,6 +585,14 @@ mod tests {
     #[test_case(Method::DELETE, "manage/memory/collections/team/notes/release.md", "memory.write" ; "memory_note_delete")]
     #[test_case(Method::POST, "manage/memory/bulk", "memory.write" ; "memory_bulk")]
     #[test_case(Method::DELETE, "manage/memory/collections/team", UNKNOWN ; "memory_collection_delete_is_the_hubs")]
+    #[test_case(Method::GET, "manage/providers", "providers.read" ; "providers_list")]
+    #[test_case(Method::GET, "manage/provider-schema", "providers.read" ; "providers_schema")]
+    #[test_case(Method::PUT, "manage/providers/schema", "providers.write" ; "a_provider_named_schema")]
+    #[test_case(Method::GET, "manage/providers/schema", UNKNOWN ; "a_provider_read_alone")]
+    #[test_case(Method::PUT, "manage/providers/ninfer", "providers.write" ; "providers_save")]
+    #[test_case(Method::PUT, "manage/providers/ninfer/toml", "providers.write" ; "providers_save_text")]
+    #[test_case(Method::DELETE, "manage/providers/ninfer", "providers.write" ; "providers_delete")]
+    #[test_case(Method::DELETE, "manage/providers/ninfer/toml", UNKNOWN ; "providers_text_by_the_wrong_method")]
     #[test_case(Method::PUT, "manage/library/skills", UNKNOWN ; "library_save_without_a_name")]
     #[test_case(Method::GET, "manage/env/reveal", UNKNOWN ; "env_reveal_by_the_wrong_method")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]

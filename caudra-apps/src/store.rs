@@ -733,7 +733,7 @@ mod tests {
     }
 
     fn store() -> (TempDir, RevisionStore) {
-        let mut builder = tempfile::Builder::new();
+        let builder = &mut tempfile::Builder::new();
         #[cfg(unix)]
         builder.permissions(Permissions::from_mode(OWNER_ONLY));
         let root = builder.tempdir().unwrap();

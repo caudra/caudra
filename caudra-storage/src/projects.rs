@@ -143,7 +143,7 @@ pub fn state_root(cwd: &Path) -> PathBuf {
 
 /// The state-directory-relative home for everything scoped to `cwd`'s project.
 pub fn project_subdir(cwd: &Path) -> PathBuf {
-    Path::new(PROJECTS_DIR).join(state_id(cwd))
+    Path::new(PROJECTS_DIR).join(local_project_id(cwd))
 }
 
 /// The directories holding `cwd`'s plans and notes, where the plan file and
@@ -161,7 +161,9 @@ pub fn project_graphs_dir(state_dir: &StateDir, cwd: &Path) -> Result<PathBuf, S
         .ensure_subdir(project_subdir(cwd).join(GRAPHS_DIR))
 }
 
-fn state_id(cwd: &Path) -> String {
+/// This machine's path-keyed id for `cwd`'s checkout, which names its state
+/// directory: a verified linked worktree shares its main checkout's.
+pub fn local_project_id(cwd: &Path) -> String {
     linked_checkout(cwd).map_or_else(
         || project_id(&project_root(cwd)),
         |checkout| shared_id(&checkout),

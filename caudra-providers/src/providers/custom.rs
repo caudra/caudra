@@ -49,6 +49,15 @@ fn is_builtin_slug(slug: &str) -> bool {
     ManifestRegistry::get(slug).is_some()
 }
 
+/// Whether a built-in or dynamic provider answers to `slug`, so a
+/// `providers.toml` table of that slug changes it rather than defining a
+/// custom one.
+pub(crate) fn answers_itself(slug: &str) -> bool {
+    is_builtin_slug(slug)
+        || ProviderKind::from_str(slug).is_ok()
+        || super::dynamic::display_name(slug).is_some()
+}
+
 /// `slug`'s entry in `config` when it is a custom provider of this
 /// machine's own: one no built-in, dynamic, or hub-defined provider answers
 /// to, with a protocol and a base URL.
@@ -56,11 +65,7 @@ pub(crate) fn own_definition<'a>(
     slug: &str,
     config: &'a ProvidersConfig,
 ) -> Option<&'a ProviderDef> {
-    if is_builtin_slug(slug)
-        || ProviderKind::from_str(slug).is_ok()
-        || super::dynamic::display_name(slug).is_some()
-        || config.is_hub_defined(slug)
-    {
+    if answers_itself(slug) || config.is_hub_defined(slug) {
         return None;
     }
     config

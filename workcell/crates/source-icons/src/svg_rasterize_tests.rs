@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::svg_rasterize::{SafeSvg, SvgRasterizeError, isolated_options};
+use crate::svg_rasterize::{SafeSvg, SvgRasterizeError, isolated_options, isolated_resolvers};
 
 const DROP_SHADOW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">
     <defs><filter id="f" filterUnits="userSpaceOnUse" x="-800" y="-800" width="2000" height="2000">
@@ -52,18 +52,21 @@ fn linked_resources(kind: &str, count: usize, last_content: &str) -> String {
 #[test]
 fn resource_resolvers_deny_data_and_string_hrefs() {
     let options = isolated_options();
+    let resolvers = isolated_resolvers();
     assert!(
-        (options.image_href_resolver.resolve_string)(
+        (resolvers.image_href.resolve_string)(
             "file:///tmp/should-not-be-read.png",
             &options,
+            &resolvers,
         )
         .is_none()
     );
     assert!(
-        (options.image_href_resolver.resolve_data)(
+        (resolvers.image_href.resolve_data)(
             "image/png",
             Arc::new(vec![0x89, b'P', b'N', b'G']),
             &options,
+            &resolvers,
         )
         .is_none()
     );
@@ -108,7 +111,7 @@ fn large_isolated_render_is_rejected_by_the_pixmap_budget() {
 }
 
 #[test]
-fn drop_shadow_iir_scratch_is_included_in_the_budget() {
+fn drop_shadow_filter_buffers_are_included_in_the_budget() {
     let svg = SafeSvg::parse(DROP_SHADOW).unwrap();
     assert!(matches!(
         svg.rasterize(400),
@@ -119,9 +122,9 @@ fn drop_shadow_iir_scratch_is_included_in_the_budget() {
 #[test]
 fn drop_shadow_budget_accepts_the_last_bounded_size_only() {
     let svg = SafeSvg::parse(DROP_SHADOW).unwrap();
-    assert_eq!(svg.rasterize(308).unwrap().width(), 308);
+    assert_eq!(svg.rasterize(364).unwrap().width(), 364);
     assert!(matches!(
-        svg.rasterize(309),
+        svg.rasterize(365),
         Err(SvgRasterizeError::Allocation)
     ));
 }
@@ -206,15 +209,17 @@ fn filters_in_the_third_mask_link_are_budgeted() {
 }
 
 #[test]
-fn earlier_filter_results_remain_budgeted_during_drop_shadow() {
+fn earlier_filter_results_remain_budgeted_while_later_primitives_read_them() {
     let xml = String::from_utf8(DROP_SHADOW.to_vec()).unwrap().replace(
-        "<feDropShadow",
-        r#"<feFlood/><feFlood/><feFlood/><feFlood/><feDropShadow"#,
+        r#"<feDropShadow stdDeviation="1"/>"#,
+        r#"<feFlood result="a"/><feFlood flood-color="blue" result="b"/>
+        <feDropShadow in="SourceGraphic" stdDeviation="1"/>
+        <feMerge><feMergeNode in="a"/><feMergeNode in="b"/><feMergeNode/></feMerge>"#,
     );
     let svg = SafeSvg::parse(xml.as_bytes()).unwrap();
-    assert_eq!(svg.rasterize(246).unwrap().width(), 246);
+    assert_eq!(svg.rasterize(308).unwrap().width(), 308);
     assert!(matches!(
-        svg.rasterize(247),
+        svg.rasterize(309),
         Err(SvgRasterizeError::Allocation)
     ));
 }
@@ -231,9 +236,9 @@ fn local_filter_images_retain_outer_results_and_nested_layers() {
         </defs><rect width="400" height="400" filter="url(#outer)"/>
     </svg>"##;
     let svg = SafeSvg::parse(xml).unwrap();
-    assert_eq!(svg.rasterize(246).unwrap().width(), 246);
+    assert_eq!(svg.rasterize(395).unwrap().width(), 395);
     assert!(matches!(
-        svg.rasterize(247),
+        svg.rasterize(396),
         Err(SvgRasterizeError::Allocation)
     ));
     assert!(
@@ -284,7 +289,7 @@ fn nested_filter_rotations_accumulate_context_expansion() {
     );
     let svg = SafeSvg::parse(xml.as_bytes()).unwrap();
     assert!(matches!(
-        svg.rasterize(160),
+        svg.rasterize(219),
         Err(SvgRasterizeError::Allocation)
     ));
     assert_eq!(
@@ -311,7 +316,7 @@ fn rotated_filters_on_thin_canvases_are_budgeted_by_bounding_area() {
 }
 
 #[test]
-fn differently_sized_filters_retain_a_cropped_source_buffer() {
+fn chained_filters_release_their_buffers_between_filters() {
     let xml = String::from_utf8(DROP_SHADOW.to_vec()).unwrap()
         .replace(
             "</defs>",
@@ -321,9 +326,9 @@ fn differently_sized_filters_retain_a_cropped_source_buffer() {
         )
         .replace(r##"filter="url(#f)""##, r##"filter="url(#f) url(#smaller)""##);
     let svg = SafeSvg::parse(xml.as_bytes()).unwrap();
-    assert_eq!(svg.rasterize(308).unwrap().width(), 308);
+    assert_eq!(svg.rasterize(364).unwrap().width(), 364);
     assert!(matches!(
-        svg.rasterize(309),
+        svg.rasterize(365),
         Err(SvgRasterizeError::Allocation)
     ));
 }
@@ -423,7 +428,7 @@ fn unfiltered_ill_conditioned_transforms_do_not_expand_the_budget() {
 }
 
 #[test]
-fn oversized_filter_primitive_regions_are_rejected_before_rendering() {
+fn oversized_filter_primitive_regions_are_clipped_to_the_filter_region() {
     for attributes in [
         r#"width="1e20" height="16""#,
         r#"width="16" height="1e20""#,
@@ -438,15 +443,12 @@ fn oversized_filter_primitive_regions_are_rejected_before_rendering() {
             </svg>"##,
         );
         let svg = SafeSvg::parse(xml.as_bytes()).unwrap();
-        assert!(
-            matches!(svg.rasterize(16), Err(SvgRasterizeError::Allocation)),
-            "{attributes}"
-        );
+        assert_eq!(svg.rasterize(16).unwrap().width(), 16, "{attributes}");
     }
 }
 
 #[test]
-fn primitive_integer_regions_include_inherited_translations() {
+fn primitive_regions_near_the_integer_limit_draw_nothing() {
     let xml = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
         <filter id="f" filterUnits="userSpaceOnUse" x="-1024" y="0" width="1040" height="16">
             <feFlood x="2147483008" y="0" width="256" height="16"/>
@@ -456,14 +458,14 @@ fn primitive_integer_regions_include_inherited_translations() {
         </g>
     </svg>"##;
     let svg = SafeSvg::parse(xml).unwrap();
-    assert!(matches!(
-        svg.rasterize(16),
-        Err(SvgRasterizeError::Allocation)
-    ));
+    assert_eq!(
+        svg.rasterize(16).unwrap().to_rgba8().get_pixel(8, 8).0,
+        [0, 0, 0, 0]
+    );
 }
 
 #[test]
-fn oversized_primitive_regions_in_local_filter_images_are_rejected() {
+fn oversized_primitive_regions_in_local_filter_images_are_clipped() {
     let xml = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
         <defs>
             <filter id="inner" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
@@ -474,10 +476,7 @@ fn oversized_primitive_regions_in_local_filter_images_are_rejected() {
         </defs><rect width="16" height="16" filter="url(#outer)"/>
     </svg>"##;
     let svg = SafeSvg::parse(xml).unwrap();
-    assert!(matches!(
-        svg.rasterize(16),
-        Err(SvgRasterizeError::Allocation)
-    ));
+    assert_eq!(svg.rasterize(16).unwrap().width(), 16);
 }
 
 #[test]

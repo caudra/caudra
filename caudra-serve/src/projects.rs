@@ -3181,7 +3181,9 @@ mod tests {
     const HOME_FOLDER: &str = "machine/home";
     const WORK_FOLDER: &str = "machine/work";
     const DOT_FOLDER: &str = ".config";
+    #[cfg(unix)]
     const INNER_REPOSITORY: &str = "machine/library";
+    #[cfg(unix)]
     const GONE_FOLDER: &str = "gone";
     /// A checkout whose `.git` is a file.
     const CHECKOUT: &str = "Delta";
@@ -3281,6 +3283,7 @@ mod tests {
     const STILL_LISTED: &str = "a removed project must leave the listing until it is used again";
     const NOT_ARCHIVED: &str = "removing a project must archive its sessions";
     const ARCHIVED_ON_REFUSAL: &str = "a refused project removal must archive nothing";
+    #[cfg(unix)]
     const NESTED_ARCHIVED: &str =
         "removing a project must leave the sessions of the projects inside it alone";
     const ARCHIVED_SESSIONS: usize = 3;

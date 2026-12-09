@@ -7,7 +7,7 @@
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
 # [experimental], [hooks], [agent.shell_env], [images], [web], [websearch],
-# [browser], [link], [memory], and the ones marked global-only.
+# [browser], [link], [memory], [projects], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -1591,6 +1591,16 @@ version = 12
 # the index.
 # Type: bool.
 # index = false
+
+[projects]
+# How this machine ties its folders to projects that hold across checkouts and
+# machines. Only the global caudra.toml may hold this table.
+
+# Binds a folder to a project on its own when its remotes and root commits
+# match exactly one project you know. When off, such a match is only suggested,
+# and you bind the folder yourself.
+# Type: bool.
+# auto_bind = true
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml

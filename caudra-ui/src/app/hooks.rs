@@ -36,7 +36,7 @@ use caudra_hooks::snapshot::{
     ArmOrigin, Availability, FiringStatus, FiringSummary, HookEvent, HookState, PauseSource,
     SettleBlocker,
 };
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use caudra_hooks::spec::HookSpec;
 use caudra_hooks::untrusted::Untrusted;
 use caudra_providers::{HookEventOrigin, Message, PeerMessageOrigin};
@@ -471,7 +471,7 @@ impl App {
     }
 
     /// Arms `spec` under `name` as the hooks tool does; the answer flashes as `/hooks arm`'s.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn arm_hook(&mut self, name: &str, spec: HookSpec) {
         self.request_hooks(
             ReplyTo::Command,

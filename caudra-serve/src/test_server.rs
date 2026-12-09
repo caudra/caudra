@@ -106,6 +106,7 @@ const MASK_BYTES: usize = 4;
 const PINGS_NEVER_READ: &str = "the server never read the last of the pings";
 /// What a terminal's page asks its socket to send in its hello.
 pub(crate) const RAW_MODE: &str = "raw";
+#[cfg(unix)]
 pub(crate) const SYNC_MODE: &str = "sync";
 pub(crate) const DOCS_GUIDE_SLUG: &str = "guide";
 const DOCS_GUIDE_FILE: &str = "guide.md";
@@ -1238,6 +1239,7 @@ pub(crate) fn terminal_hello(client: &str, seq: u64, cursor: i64, mode: &str) ->
 
 /// The bytes a page's frame of `payload` bytes, shorter than 126, takes on
 /// the wire.
+#[cfg(unix)]
 pub(crate) fn short_page_frame_bytes(payload: usize) -> usize {
     SHORT_FRAME_HEAD_BYTES + MASK_BYTES + payload
 }

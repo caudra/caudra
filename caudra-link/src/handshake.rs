@@ -598,9 +598,9 @@ pub(crate) async fn deadline<T>(future: impl Future<Output = Result<T>>) -> Resu
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
     use std::{
-        fs::Permissions,
-        os::unix::fs::PermissionsExt,
         pin::Pin,
         sync::Mutex,
         task::{Context, Poll},
@@ -617,6 +617,7 @@ mod tests {
 
     const NOW_MS: u64 = 1;
     const HUB_ADDRESS: &str = "ws://hub.caudra.test/link";
+    #[cfg(unix)]
     const DIRECTORY_MODE: u32 = 0o700;
     const NODE_EPHEMERAL: [u8; 32] = [7; 32];
     const HUB_EPHEMERAL: [u8; 32] = [9; 32];
@@ -699,10 +700,10 @@ mod tests {
                 node: node.public().clone(),
                 calls: calls.clone(),
             };
-            let directory = tempfile::Builder::new()
-                .permissions(Permissions::from_mode(DIRECTORY_MODE))
-                .tempdir()
-                .unwrap();
+            let builder = &mut tempfile::Builder::new();
+            #[cfg(unix)]
+            builder.permissions(Permissions::from_mode(DIRECTORY_MODE));
+            let directory = builder.tempdir().unwrap();
             Self {
                 node,
                 hub: Acceptor::new(hub, authority),

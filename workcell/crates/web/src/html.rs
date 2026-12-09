@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use dom_query::Document;
 use dom_smoothie::{Config, Readability, TextMode};
 use htmd::HtmlToMarkdown;
+use htmd::element_handler::{Context, ContextKind, Element, HandlerResult, Handlers};
 use htmd::options::{BulletListMarker, CodeBlockStyle, HeadingStyle, Options};
 use regex::Regex;
 use url::Url;
@@ -176,8 +177,87 @@ fn convert_to_markdown(html: &str) -> Result<String, std::io::Error> {
             ..Options::default()
         })
         .skip_tags(SKIP_TAGS.to_vec())
+        .add_handler(vec!["a"], link_with_plain_destination)
+        .add_handler(vec!["img"], image_with_plain_destination)
         .build();
     converter.convert(html)
+}
+
+/// htmd escapes every `&` in a destination. A model copies a URL it reads, so
+/// destinations stay as written wherever CommonMark allows a bare one.
+fn link_with_plain_destination(
+    handlers: &dyn Handlers,
+    element: &Element,
+) -> Option<HandlerResult> {
+    let Some(href) = element.node.attr("href") else {
+        return handlers.fallback(element);
+    };
+    if !is_plain_destination(&href) {
+        return handlers.fallback(element);
+    }
+    let text = handlers.walk_children_content(
+        element.node,
+        Context {
+            kind: ContextKind::Inline,
+            ..element.context
+        },
+    );
+    let title = element.node.attr("title");
+    Some(inline_link("[", &text, &href, title.as_deref()).into())
+}
+
+fn image_with_plain_destination(
+    handlers: &dyn Handlers,
+    element: &Element,
+) -> Option<HandlerResult> {
+    let source = element.node.attr("src")?;
+    if !is_plain_destination(&source) {
+        return handlers.fallback(element);
+    }
+    let alt = element
+        .node
+        .attr("alt")
+        .map(|alt| escape_link_text(&alt))
+        .unwrap_or_default();
+    let title = element.node.attr("title");
+    Some(inline_link("![", &alt, &source, title.as_deref()).into())
+}
+
+fn is_plain_destination(destination: &str) -> bool {
+    let mut open_parentheses = 0_usize;
+    for character in destination.chars() {
+        match character {
+            '(' => open_parentheses += 1,
+            ')' => match open_parentheses.checked_sub(1) {
+                Some(open) => open_parentheses = open,
+                None => return false,
+            },
+            '<' | '>' | '\\' => return false,
+            _ if character.is_whitespace() || character.is_control() => return false,
+            _ => {}
+        }
+    }
+    !destination.is_empty() && open_parentheses == 0
+}
+
+fn inline_link(opening: &str, text: &str, destination: &str, title: Option<&str>) -> String {
+    let mut link = format!("{opening}{text}]({destination}");
+    if let Some(title) = title {
+        let title = title
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], " ");
+        link.push_str(&format!(" \"{title}\""));
+    }
+    link.push(')');
+    link
+}
+
+fn escape_link_text(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(['\r', '\n'], " ")
 }
 
 fn clean_markdown(input: &str) -> String {
@@ -449,6 +529,15 @@ mod tests {
         );
         assert!(!extracted.output.contains("discard me"));
         assert!(!extracted.output.contains("discard frame"));
+    }
+
+    #[test_case("<a href='/wiki/Rust_(language)'>Rust</a>", "[Rust](https://example.test/wiki/Rust_(language))"; "balanced_parentheses_stay_bare")]
+    #[test_case("<a href='/search?q=1&amp;page=2' title='Say \"hi\"'>results</a>", r#"[results](https://example.test/search?q=1&page=2 "Say \"hi\"")"#; "title_is_quoted")]
+    #[test_case("<img alt='Chart [2025]' src='/chart.png?w=800&amp;h=600'>", r"![Chart \[2025\]](/chart.png?w=800&h=600)"; "image_source_stays_bare")]
+    #[test_case("<a href='/wiki/Rust_)'>Rust</a>", r"[Rust](https://example.test/wiki/Rust_\))"; "unbalanced_parenthesis_is_escaped")]
+    fn link_destinations_stay_copyable(html: &str, expected: &str) {
+        let markdown = html_fragment(html, true, "https://example.test/base/page");
+        assert_eq!(markdown, expected);
     }
 
     #[test]

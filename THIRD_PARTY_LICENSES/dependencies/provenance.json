@@ -228,6 +228,16 @@
       "git_blob_sha1": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465"
     },
     {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE",
+      "kind": "license",
+      "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/bytecodealliance/wasmtime/af889753ac9218cb98eb0ed3ffd5e26ee8650c3e/LICENSE",
+      "git_blob_sha1": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465"
+    },
+    {
       "path": "THIRD_PARTY_LICENSES/dependencies/rquickjs-0.14.0/LICENSE",
       "kind": "license",
       "sha256": "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70",
@@ -238,13 +248,13 @@
       "git_blob_sha1": "3aa726b708598dbbf587e7ca2dcd0eff4987bef7"
     },
     {
-      "path": "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE",
+      "path": "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE",
       "kind": "license",
       "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/mozilla/uniffi-rs/7bc621ee9d0d15371d792612707ba5ed4111f950/LICENSE",
+      "url": "https://raw.githubusercontent.com/mozilla/uniffi-rs/98a29231317036ab3c228a8e4c05b88e40d6e439/LICENSE",
       "git_blob_sha1": "a612ad9813b006ce81d1ee438dd784da99a54007"
     },
     {
@@ -900,6 +910,48 @@
       ]
     },
     {
+      "name": "mlua-sys",
+      "version": "0.14.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8db86de232224cf3909104dd1a2b46eaf94f0f31e137dd15f1ff185a1e54a31f",
+      "declared_license": "MIT",
+      "repository": "https://github.com/mlua-rs/mlua",
+      "revision": "cbd45a79ffdcf424314eaf43b51dcb6807ef5297",
+      "path_in_vcs": "mlua-sys",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "cbd45a79ffdcf424314eaf43b51dcb6807ef5297"
+        },
+        "path_in_vcs": "mlua-sys"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "3f3db11cfef9f36e56e45afdaa123d3131a7d126",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/mlua-sys-0.12.0/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "66f2fa32dff88afeceb8d5f9e3093f6b9b604f98"
+      },
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. Cargo.toml.orig matches the recorded upstream Git blob at the exact revision. Existing license evidence is reused only after byte-identical verification at that exact revision."
+      ],
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "66f2fa32dff88afeceb8d5f9e3093f6b9b604f98",
+          "sha256": "63b61a30d3e3abcfcb1bda4b99f4eea9fdb7d6ab05fbc513461fef6cf89baf29",
+          "preserved_path": "THIRD_PARTY_LICENSES/dependencies/mlua-sys-0.12.0/LICENSE"
+        }
+      ]
+    },
+    {
       "name": "mlua_derive",
       "version": "0.12.2",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1111,6 +1163,48 @@
       ]
     },
     {
+      "name": "agent-client-protocol-schema",
+      "version": "1.19.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "5d27fec60e79b5682eae06f9c94e028eb7043dfc972a4a38e7008701b4408d21",
+      "declared_license": "Apache-2.0",
+      "repository": "https://github.com/agentclientprotocol/agent-client-protocol",
+      "revision": "50672b4ce6563a90dd0e4a82a2d3a398dc1181ee",
+      "path_in_vcs": "agent-client-protocol-schema",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "50672b4ce6563a90dd0e4a82a2d3a398dc1181ee"
+        },
+        "path_in_vcs": "agent-client-protocol-schema"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "24e9881b6849093559241eb7345ca1dec915cba3",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/agent-client-protocol-schema-1.7.0/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1de02305f81f6dc087b6229a1d86a31774d2fa31"
+      },
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. Cargo.toml.orig matches the recorded upstream Git blob at the exact revision. Existing license evidence is reused only after byte-identical verification at that exact revision."
+      ],
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "1de02305f81f6dc087b6229a1d86a31774d2fa31",
+          "sha256": "f250d08cee4549b22b3b4aaaf3a743473336fd280316df5d0340717e5127a221",
+          "preserved_path": "THIRD_PARTY_LICENSES/dependencies/agent-client-protocol-schema-1.7.0/LICENSE"
+        }
+      ]
+    },
+    {
       "name": "selectors",
       "version": "0.41.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1181,6 +1275,33 @@
       ]
     },
     {
+      "name": "cranelift-assembler-x64-meta",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "fb3c47010315916ed3cb3ad200a2f6762e653c9efb295e756732890ee5c3a772",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/assembler-x64/meta",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/assembler-x64/meta"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "4aa3af78787a302923d4970ff526ac9bd192c2ec",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "cranelift-assembler-x64",
       "version": "0.137.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1200,6 +1321,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-assembler-x64",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1e3f0670397b48cb1ac491069afd5229a7bac64eb6102c285f1185d56a2d1982",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/assembler-x64",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/assembler-x64"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "c3ccf07b914e517fdbb3efa0be5e33224f497a6b",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1235,6 +1383,33 @@
       ]
     },
     {
+      "name": "cranelift-bitset",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "f7fb2cb0d1e8551fa2cc98dd1b4c34c33f0a9c62170fcf2321a81d4b3ce1122f",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/bitset",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/bitset"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "770b034c5b8b768d70079421b027e8f31e3c8bd6",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "cranelift-isle",
       "version": "0.137.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1254,6 +1429,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-isle",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "def117e190cbbfcdc21b6f6bf16a9e72e1c4161d3e24bf0325162e005342e6ef",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/isle/isle",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/isle/isle"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "01a396d354db0b706b8460f171cecc547c4e7eb2",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1289,6 +1491,33 @@
       ]
     },
     {
+      "name": "cranelift-srcgen",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "edc821d1689091a9277e0638a6463d8a013cb1f5cae5d5e68b8582feef7b2e3a",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/srcgen",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/srcgen"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "ee712849198b10ea52d23e401959e4aadf7e8d81",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "pulley-interpreter",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1308,6 +1537,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "pulley-interpreter",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8345a00a393704a3195710f11800eb86a35ddee962cc2051eb20a0bb40da594d",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "pulley",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "pulley"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "58ed092fa4e201552e7ac2a9397525348c4f3b12",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1343,6 +1599,33 @@
       ]
     },
     {
+      "name": "pulley-macros",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "7856bc0bfba6621c0419f482e87be915201b8d14cedd5d5ec8c793c266c43251",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "pulley/macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "pulley/macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "78c8f9f8eb4f55efcc2bc84d55a492f1a18b6d96",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "wasmtime-internal-component-util",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1362,6 +1645,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-component-util",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "56db007f81976ef523c554928318e1ec5cb1e65247f9c964a9f223cab063d99e",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/component-util",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/component-util"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "7c7a4f1537940c432561dbf2d6fca97b2c58581e",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1397,6 +1707,33 @@
       ]
     },
     {
+      "name": "wasmtime-internal-core",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "07cb09d8608a4343c2f039f4ed8ef734c08733887e5e50a19711668c324a1efd",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/core",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/core"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "b8573e2b3a1d645f3ee88f71820f19eda2def5f8",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "wasmtime-internal-jit-icache-coherence",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1424,6 +1761,33 @@
       ]
     },
     {
+      "name": "wasmtime-internal-jit-icache-coherence",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "25b5537454e038b22b38404f9efacb376fa65957064e5b39dff6b044ed46e007",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/jit-icache-coherence",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/jit-icache-coherence"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "81f2068e37870c984506495ad529fa5ad8e17d99",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "wasmtime-internal-versioned-export-macros",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1443,6 +1807,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-versioned-export-macros",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1af2217d501904ce9f9e1771bde6633ddb3c717d5dbef57c994f96acadb7a030",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/versioned-export-macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/versioned-export-macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "0cd6dc8eb617c750f3e6e3a8c289db9f03322671",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1480,24 +1871,24 @@
     },
     {
       "name": "uniffi",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "76407f5f396a2c949a069eff4a9fca9ce462410eb872bffef4c2b7b89804a77a",
+      "checksum": "555ca4a960ec148b0448352af0e06b41c11c553c544cf729d6309ce5fc31841b",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "37bafd3bfff8df37d7ac1eec089d36536d2dd527",
+      "manifest_git_blob_sha1": "12202584f84c7a3dcbf487bcb18ce32c296d6d1e",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1507,24 +1898,24 @@
     },
     {
       "name": "uniffi_core",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "f7530ae8efeaaa488622865966763fe0294832779fff80508c36d69c6a874a6a",
+      "checksum": "dcc9bbafb4b538edcfd917ad8d3cc3ad2475fe05d6da7992df17558421d9a9a3",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_core",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_core"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "8715080b0c2f3d034bba4eead6ff1f06a008df56",
+      "manifest_git_blob_sha1": "f26c6cf900fb827979a96690445d83a26807f418",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1534,24 +1925,24 @@
     },
     {
       "name": "uniffi_internal_macros",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "0f4bad017164375d99450d70495014810d15a84ba9da6ed14b9628b1424223ba",
+      "checksum": "7a13da6d52fb64a98183c1b6ce8b37ad01acda03c352236ee57955f2284009bc",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_internal_macros",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_internal_macros"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "6e4567bd7b9f8c7411c7ecc8c7b8fd2796cd3aa2",
+      "manifest_git_blob_sha1": "23a10c6212b0b208ec3bf461b5d06ad54885f43a",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1561,24 +1952,24 @@
     },
     {
       "name": "uniffi_macros",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "5b855a58da153739ce6e863f6e296edc3716a093768c4d3d957f17f5e4317c60",
+      "checksum": "892e82e7b88e0867998216064a004a1588b5faa93423f3bbfcaf51a32762614e",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_macros",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_macros"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "9ac7b15cc965f8dd8b0829c7d15c954946f406cd",
+      "manifest_git_blob_sha1": "ca98bf25faeae529a9d44b1f24497ca83b206610",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1588,24 +1979,24 @@
     },
     {
       "name": "uniffi_meta",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "af0c88664a9cb9559856f5a250283c9708923b303170e2e5c7db8f4ad65e9459",
+      "checksum": "2e8f2f688292e9fe840229d24141e0413df248a86dd6866063c8216721b37d86",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_meta",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_meta"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "6f7f0eb0ac2f915e2b39b4a0df7ee8c4304bde2b",
+      "manifest_git_blob_sha1": "bed8143edefff7675da1c38916f1812691329810",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1615,24 +2006,24 @@
     },
     {
       "name": "uniffi_pipeline",
-      "version": "0.32.2",
+      "version": "0.33.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "d00f5c044b4a3dca0b1226c92ddaeea626f337470e22180dd182160c87a06b0b",
+      "checksum": "368c2ee526938c4bf06dedd486713506c5453ef9fde3b66c56d9426faa6e6886",
       "declared_license": "MPL-2.0",
       "repository": "https://github.com/mozilla/uniffi-rs",
-      "revision": "7bc621ee9d0d15371d792612707ba5ed4111f950",
+      "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439",
       "path_in_vcs": "uniffi_pipeline",
       "cargo_vcs_info": {
         "git": {
-          "sha1": "7bc621ee9d0d15371d792612707ba5ed4111f950"
+          "sha1": "98a29231317036ab3c228a8e4c05b88e40d6e439"
         },
         "path_in_vcs": "uniffi_pipeline"
       },
       "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "a40c2181e2eb4dfbf394f375bea35b116db83a72",
+      "manifest_git_blob_sha1": "acf8de80b8618d826819c483a574523c21af2897",
       "manifest_match": "exact",
       "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.32.2/LICENSE"
+        "THIRD_PARTY_LICENSES/dependencies/uniffi-0.33.0/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",

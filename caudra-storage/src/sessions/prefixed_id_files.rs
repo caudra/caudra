@@ -364,7 +364,9 @@ mod tests {
     use crate::sessions::{SessionDatabase, WORKFLOWS_DOWNGRADE};
 
     use super::super::{pending, rewrite_stored};
-    use super::{COLLISION, PENDING_KEY, digest, finish, rename};
+    #[cfg(unix)]
+    use super::rename;
+    use super::{COLLISION, PENDING_KEY, digest, finish};
 
     const SECRET: &str = "private canary";
     const CONTENT: &str = "plan contents";

@@ -1469,7 +1469,7 @@ fn same_syntax_output(left: &ToolOutput, right: &ToolOutput) -> bool {
 }
 
 pub fn format_timestamp_now(format: ClockFormat) -> String {
-    let zoned = Timestamp::now().to_zoned(TimeZone::system());
+    let zoned = Timestamp::now().to_zoned_datetime(TimeZone::system());
     zoned.strftime(crate::clock::hms(format)).to_string()
 }
 

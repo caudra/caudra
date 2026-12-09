@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,11 +34,15 @@ use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
 use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
+#[cfg(target_os = "linux")]
+use caudra_files::scm::engine::MAX_ENGINES;
 use caudra_files::scm::engine::{
     Checked, Class, ConflictRead, Engine, EntryAt, GRAPH_PAGE_LIMIT, INTERACTIVE_LIMITS, Limits,
-    MAX_ENGINES, MAX_ENTRY_ASKS, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED,
-    SidesOf, WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
+    MAX_ENTRY_ASKS, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf,
+    WALK_LIMITS, start_from,
 };
+#[cfg(target_os = "linux")]
+use caudra_files::scm::engine::{statuses_begun, statuses_waiting};
 #[cfg(target_os = "linux")]
 use caudra_files::scm::ops::{
     self, BranchRequest, DeleteBranchRequest, DeleteRemoteBranchRequest, DeleteTagRequest,
@@ -110,10 +115,13 @@ const HOLDING: Limits = Limits {
 /// How long past its time limit a job may take to be refused, its start included.
 const TIME_LIMIT_GRACE: Duration = Duration::from_secs(1);
 /// How long a stopped job may take to end its engine: far less than its time limit.
+#[cfg(target_os = "linux")]
 const PROMPTLY: Duration = Duration::from_secs(5);
 /// Jobs started at once: twice the engines that may run.
+#[cfg(target_os = "linux")]
 const FLOOD: usize = 2 * MAX_ENGINES;
 /// Requests for a status made at once.
+#[cfg(target_os = "linux")]
 const STATUS_FLOOD: usize = 20;
 /// The places a status or a walk may take: every one but the one kept for reads a person waits
 /// on.
@@ -138,6 +146,7 @@ const GIT_VARIABLES: [(&str, &str); 4] = [
 ];
 const KEPT_GIT_VARIABLES: [&str; 2] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"];
 const GIT_PREFIX: &str = "GIT_";
+#[cfg(target_os = "linux")]
 const STANDARD_STREAMS: [&str; 3] = ["0", "1", "2"];
 #[cfg(target_os = "linux")]
 const PEAK_FIELD: &str = "VmHWM:";

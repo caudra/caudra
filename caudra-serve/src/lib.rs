@@ -902,6 +902,7 @@ impl Server {
                 .as_ref()
                 .ok()
                 .map(|links| Arc::clone(links.hub_credentials())),
+            hub_links: links.as_ref().ok().map(Arc::downgrade),
             tuis: None,
             library,
         })));

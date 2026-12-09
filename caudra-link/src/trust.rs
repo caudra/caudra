@@ -517,6 +517,7 @@ mod tests {
     const SECOND: &str = "second";
     const UNKNOWN: &str = "unknown";
     const ADDRESS: &str = "https://localhost/link";
+    #[cfg(unix)]
     const DIRECTORY_MODE: u32 = 0o700;
     const NOW_MS: u64 = 1_000;
     const COMMITTED: &str = "committed";
@@ -528,7 +529,7 @@ mod tests {
     const NEWER_VERSION: u32 = HUBS_VERSION + 1;
 
     fn private_directory() -> TempDir {
-        let mut builder = Builder::new();
+        let builder = &mut Builder::new();
         #[cfg(unix)]
         builder.permissions(Permissions::from_mode(DIRECTORY_MODE));
         builder.tempdir().unwrap()

@@ -7,6 +7,7 @@ import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
 import { envClient, type EnvClient } from "@/env/api"
 import { libraryClient, type LibraryClient } from "@/library/api"
+import { providersClient } from "@/providers/api"
 import { credentialsWriter, fetchCredentials, refreshCredentials, type CredentialsWriter } from "@/credentials/api"
 import type { CredentialsClient } from "@/credentials/fleet"
 import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
@@ -31,6 +32,7 @@ import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createConnectSlice, type ConnectState, type PageLocation } from "@/store/connect"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
+import { createHubProjectsSlice, type HubProjectsState } from "@/store/hub-projects"
 import { createInboxSlice, type InboxState } from "@/store/inbox"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
@@ -65,6 +67,7 @@ export * from "@/store/composer"
 export * from "@/store/controls"
 export * from "@/store/devices"
 export * from "@/store/docs"
+export * from "@/store/hub-projects"
 export * from "@/store/inbox"
 export * from "@/store/nodes"
 export * from "@/store/notifications"
@@ -110,6 +113,7 @@ export type AppState = ShellState &
   IntegrationsState &
   IntelState &
   DocsState &
+  HubProjectsState &
   NodesState &
   NotificationsState &
   OfflineState &
@@ -125,6 +129,7 @@ export type AppState = ShellState &
     mcpClient: McpClient
     envClient: EnvClient
     libraryClient: LibraryClient
+    providersClient: ReturnType<typeof providersClient>
     usageClient: UsageClient
   }
 export type AppStore = StoreApi<AppState>
@@ -166,6 +171,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     mcpClient: mcpClient(deps.fetch, deps.storage),
     envClient: envClient(deps.fetch, deps.storage),
     libraryClient: libraryClient(deps.fetch, deps.storage),
+    providersClient: providersClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
@@ -190,6 +196,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage, deps.beforeSignOut)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),
+    ...createHubProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntegrationsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntelSlice(deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
@@ -231,7 +238,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
-      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
+      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
     }
   })
   return store

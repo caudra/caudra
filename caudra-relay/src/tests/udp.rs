@@ -429,7 +429,7 @@ async fn client_quic_reaches_a_device_on_either_tunnel(kind: TunnelKind) {
 /// post-quantum hello spans two Initials, and an end of an older build still connects.
 #[test_case(crypto_provider(), crypto_provider(), NamedGroup::X25519MLKEM768 ; "both_upgraded")]
 #[test_case(classical(), crypto_provider(), NamedGroup::X25519 ; "classical_client")]
-#[test_case(crypto_provider(), classical(), NamedGroup::X25519 ; "classical_device")]
+#[test_case(crypto_provider(), classical(), NamedGroup::secp384r1 ; "classical_device")]
 #[tokio::test]
 async fn client_quic_through_the_relay_agrees_on(
     client: Arc<CryptoProvider>,

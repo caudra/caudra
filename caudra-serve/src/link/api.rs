@@ -26,7 +26,7 @@ use url::{Url, form_urlencoded};
 use super::registry::Grant;
 use super::{
     LinkHub, NodeKind, Removal, hub_assignments, hub_credentials, hub_endpoints, hub_env,
-    hub_library, hub_mcp, memory_api,
+    hub_library, hub_mcp, hub_projects, memory_api,
 };
 use crate::Peer;
 use crate::access::Scope;
@@ -50,6 +50,7 @@ pub(crate) const REVOKE_OPERATION: &str = "node.revoke";
 const REMOVE_SEGMENT: &str = "remove";
 /// What a process on this machine asks the server's socket to switch to
 /// before it sends link records.
+#[cfg(unix)]
 pub(crate) const LINK_PROTOCOL: &str = "caudra-link/1";
 const NO_NODE: &str = "No node with this id is paired with this server\n";
 const NO_LINK_UPGRADE: &str =
@@ -234,6 +235,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .merge(hub_mcp::routes())
         .merge(hub_env::routes())
         .merge(hub_library::routes())
+        .merge(hub_projects::routes())
 }
 
 pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {

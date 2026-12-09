@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use caudra_config::providers::{CredentialDef, PROVIDERS_FILE, ProvidersFile};
+use caudra_config::providers::{CredentialDef, PROVIDERS_FILE, ProviderDef, ProvidersFile};
 use caudra_link::control::{
     HubCredential, HubCredentialKind as WireKind, LeaseGrant, LeaseOutcome,
     Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
@@ -49,12 +49,16 @@ use crate::link::hub_credentials::{
     NodeReading, ask_each, fits, lend, lent_to, lessees, managed_in,
 };
 use crate::link::hub_leases::HubLeases;
+use crate::link::hub_providers::tests::{NINFER, NINFER_WINDOW, ninfer, told};
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
 use crate::manage::credentials::{CREDENTIALS_REFRESH_PATH, Editable, PoolSource, ProviderPool};
+use crate::manage::providers::{PROVIDER_PATH, PROVIDERS_PATH};
 use crate::test_logs::{LogCapture, capture_logs};
-use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
+use crate::test_server::{
+    OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config, self_path,
+};
 
 pub(super) const SUBSCRIPTION_PROVIDER: &str = "anthropic";
 pub(super) const KEY_PROVIDER: &str = "openrouter";
@@ -141,15 +145,36 @@ const CANARY: &str = "sk-canary-gateway";
 const USER_CANARY: &str = "sk-canary-user";
 const QUERY_CANARY: &str = "sk-canary-query";
 const REFERENCED_URL: &str = "https://gw.example.com/{env:CAUDRA_TEST_GATEWAY_CANARY}/v1";
-const SECRET_DEFINITIONS: [(&str, &str); 3] = [
-    ("refgw", REFERENCED_URL),
-    ("usergw", "https://ada:sk-canary-user@gw.example.com/v1"),
-    ("querygw", "https://gw.example.com/v1?key=sk-canary-query"),
+/// Each provider's table past its protocol, as written into the hub's
+/// `providers.toml` by hand.
+const SECRET_DEFINITIONS: [(&str, &str); 5] = [
+    (
+        "refgw",
+        "base_url = \"https://gw.example.com/{env:CAUDRA_TEST_GATEWAY_CANARY}/v1\"",
+    ),
+    (
+        "usergw",
+        "base_url = \"https://ada:sk-canary-user@gw.example.com/v1\"",
+    ),
+    (
+        "querygw",
+        "base_url = \"https://gw.example.com/v1?key=sk-canary-query\"",
+    ),
+    (
+        "defaultgw",
+        "base_url = \"https://ninfer.example.com/v1\"\ndefault_model = \"defaultgw/{env:CAUDRA_TEST_GATEWAY_CANARY}\"",
+    ),
+    (
+        "purposegw",
+        "base_url = \"https://ninfer.example.com/v1\"\npurposes = { fast = \"{env:CAUDRA_TEST_GATEWAY_CANARY}\" }",
+    ),
 ];
-const SECRET_REASONS: [(&str, &str); 3] = [
+const SECRET_REASONS: [(&str, &str); 5] = [
     ("refgw", REFERENCE_KIND),
     ("usergw", REFUSED_BASE_URL),
     ("querygw", REFUSED_BASE_URL),
+    ("defaultgw", REFERENCE_KIND),
+    ("purposegw", REFERENCE_KIND),
 ];
 const UNLENDABLE_FIELD: &str = "unlendable";
 const KEYLESS_TEST: &str =
@@ -161,6 +186,17 @@ const FIRST_GATEWAY: &str = "first-gateway";
 const SECOND_GATEWAY: &str = "second-gateway";
 /// A credential name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
+const FACTS_TEST: &str =
+    "link::tests::hub_credentials::a_hub_lends_its_providers_whole_definition_again_once_edited";
+/// What the node logs each time it refuses a definition it is told.
+const NODE_REFUSED_LINE: &str = "refused a provider the hub defined";
+const NEVER_RETOLD: &str = "the node never heard the edited definition";
+const CHANGED_OUTPUT: u32 = 16_384;
+const PROVIDERS_FIELD: &str = "providers";
+const DEFINITION_FIELD: &str = "definition";
+const MODEL_DEFAULTS_FIELD: &str = "model_defaults";
+const MAX_OUTPUT_FIELD: &str = "max_output_tokens";
+const SLUG_PLACEHOLDER: &str = "{slug}";
 
 fn path(id: &str) -> String {
     format!("/api/nodes/{id}/hub-credentials")
@@ -218,6 +254,20 @@ pub(super) fn manage(rig: &Rig, node: &TestNode, open: &OpenLink) {
 }
 
 pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Management) {
+    tell_hub_management(rig, node, open, management);
+    if let Some(store) = &node.store {
+        store.management_changed();
+    }
+}
+
+/// Saves `management` on the node and tells the hub, until the hub heard
+/// it, without waking the node's own channels.
+pub(super) fn tell_hub_management(
+    rig: &Rig,
+    node: &TestNode,
+    open: &OpenLink,
+    management: Management,
+) {
     let pin = node.trust.list().unwrap().pop().unwrap();
     eventually(NEVER_SET, || {
         node.trust.set_management(&pin.id, management).is_ok()
@@ -236,9 +286,6 @@ pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, manag
         rig.node(&node.id())
             .is_some_and(|listed| listed[MANAGED_FIELD] == managed)
     });
-    if let Some(store) = &node.store {
-        store.management_changed();
-    }
 }
 
 /// A hub that manages a node it linked with.
@@ -1619,10 +1666,11 @@ fn credential_in<'a>(listed: &'a Value, provider: &str) -> &'a Value {
 }
 
 /// A custom provider written into the hub's `providers.toml` by hand,
-/// whose definition reads a variable or carries a secret in its base URL,
-/// is listed as not lendable with why, and its definition reaches no
-/// answer, log line, or message to a node, even once assigned behind the
-/// list's back. The form refuses a reference before it saves anything.
+/// whose definition reads a variable in its base URL, default model, or
+/// purposes, or carries a secret in its base URL, is listed as not lendable
+/// with why, and its definition reaches no answer, log line, or message to
+/// a node, even once assigned behind the list's back. The form refuses a
+/// reference before it saves anything.
 #[test]
 fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
@@ -1639,9 +1687,9 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
     assert_eq!(body[KIND_FIELD], REFERENCE_KIND);
     let file = config_dir_path().unwrap().join(PROVIDERS_FILE);
     let mut written = fs::read_to_string(&file).unwrap();
-    for (slug, base_url) in SECRET_DEFINITIONS {
+    for (slug, table) in SECRET_DEFINITIONS {
         written.push_str(&format!(
-            "\n[{slug}]\nprotocol = \"{DEFINED_PROTOCOL}\"\nbase_url = \"{base_url}\"\n"
+            "\n[{slug}]\nprotocol = \"{DEFINED_PROTOCOL}\"\n{table}\n"
         ));
         store(&linked.rig, slug, WORK, key(KEY));
     }
@@ -1712,6 +1760,87 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
         }
     }
     println!("{OWN_CONFIG_DONE}");
+}
+
+/// The hub lends its custom provider's whole definition, model facts
+/// included, and tells the node again once the provider's form changes one.
+/// This node shares the hub's `providers.toml`, so its own table takes the
+/// slug: it refuses each definition it is told, and logs that it did.
+#[test]
+fn a_hub_lends_its_providers_whole_definition_again_once_edited() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(FACTS_TEST, &[]);
+        return;
+    }
+    let logs = capture_logs();
+    let mut file = ProvidersFile::load().unwrap();
+    let written = ProviderDef {
+        api_key: None,
+        ..ninfer()
+    };
+    file.upsert(NINFER.to_owned(), written).unwrap();
+    file.save().unwrap();
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    store(&linked.rig, NINFER, WORK, key(KEY));
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let lent = || match lent_to(&links, &linked.id) {
+        Ok(lending) => lending.providers,
+        Err(_) => panic!("the hub could not say what it lends"),
+    };
+    let told_times = || logs.text().matches(NODE_REFUSED_LINE).count();
+    let before = read(&linked.rig, &linked.id);
+    let given = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&before)),
+        json!([{ "provider": NINFER, "credential": WORK }]),
+    );
+    eventually(NEVER_TOLD, || told_times() > 0);
+    let first = lent();
+    let listed: Value = serde_json::from_str(
+        &linked
+            .rig
+            .send(Method::GET, &self_path(PROVIDERS_PATH), None)
+            .body,
+    )
+    .unwrap();
+    let mut form = provider_entry(&listed, NINFER)[DEFINITION_FIELD].clone();
+    form[MODEL_DEFAULTS_FIELD][MAX_OUTPUT_FIELD] = json!(CHANGED_OUTPUT);
+    let told_before = told_times();
+
+    let edited = linked.rig.hub.send(
+        Method::PUT,
+        &self_path(&PROVIDER_PATH.replace(SLUG_PLACEHOLDER, NINFER)),
+        |request| {
+            request
+                .bearer_auth(&linked.rig.token)
+                .header(
+                    IF_MATCH,
+                    format!("\"{}\"", listed[REVISION_FIELD].as_str().unwrap()),
+                )
+                .json(&form)
+        },
+    );
+
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    assert_eq!(first, [told(&ninfer()).unwrap()]);
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+    eventually(NEVER_RETOLD, || told_times() > told_before);
+    let again = lent();
+    let defaults = again[0].model_defaults.as_ref().unwrap();
+    assert_eq!(defaults.max_output_tokens, Some(CHANGED_OUTPUT));
+    assert_eq!(defaults.context_window, Some(NINFER_WINDOW));
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// The entry `slug` of a `GET /manage/providers` answer.
+fn provider_entry<'a>(listed: &'a Value, slug: &str) -> &'a Value {
+    listed[PROVIDERS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["slug"] == slug)
+        .unwrap()
 }
 
 /// A credential the hub keeps out of its own sessions is still lent: the

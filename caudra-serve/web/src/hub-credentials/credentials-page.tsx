@@ -35,6 +35,7 @@ const LOADING_HUB_MODELS = "Loading models…"
 const REFRESH = "Refresh"
 export const MANAGE_NODES = "Manage nodes…"
 const ManageNodesDialog = lazy(() => import("#web/hub-credentials/manage-nodes").then((module) => ({ default: module.ManageNodesDialog })))
+const ProvidersPage = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.ProvidersPage })))
 const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
@@ -212,6 +213,7 @@ function FleetModels({ label }: { label: (node: string) => string }) {
 
 /** The hub's vault: every credential it stores, which nodes borrow each, and what the hub and each node read of its quota. */
 export function HubCredentialsPage() {
+  const [added, setAdded] = useState<string | null>(null)
   const { credentials, failure, refreshFailure, refresh, reload, busy } = useFleetHubCredentials()
   const own = useHubOwnCredentials(reload)
   const { reload: reloadOwn } = own
@@ -233,7 +235,7 @@ export function HubCredentialsPage() {
               <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
               <span className="max-sm:sr-only">{REFRESH}</span>
             </Button>
-            <AddProviderDialog onAdded={reloadBoth} />
+            <AddProviderDialog onAdded={(slug) => { setAdded(slug); reloadBoth() }} />
             <HubLoginDialog onSigned={reloadBoth} />
           </>
         }
@@ -251,6 +253,12 @@ export function HubCredentialsPage() {
           </ul>
         </section>
       ))}
+      <Suspense fallback={null}>
+        <ProvidersPage key={added} node={SELF_NODE} hub={{
+          added, changed: () => { setAdded(null); reloadBoth() },
+          holders: (slug) => [...new Set(credentials?.filter((c) => c.provider === slug).flatMap((c) => c.nodes))].map(label),
+        }} />
+      </Suspense>
       <FleetModels label={label} />
     </>
   )

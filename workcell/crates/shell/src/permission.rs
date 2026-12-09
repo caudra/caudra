@@ -512,7 +512,7 @@ fn option_letters(word: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use test_case::test_case;
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, unix))]
     use workcell_syntax_runtime::fault::{Fault, inject};
 
     use crate::bash::parse_bash;

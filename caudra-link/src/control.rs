@@ -2,6 +2,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use caudra_storage::auth::{McpServerName, validate_name};
 use caudra_storage::log::HIDDEN_URL;
+use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
 use caudra_terminal_host::status::PaneMode;
 use futures::{
     future::poll_fn,
@@ -49,6 +50,9 @@ pub const MEMORY_FEATURE: &str = "memory";
 /// Offered by a process that opens or takes a `library` channel, which a
 /// process that predates it would close the link over.
 pub const LIBRARY_FEATURE: &str = "library";
+/// Offered by a process that opens or takes a `projects` channel, which a
+/// process that predates it would close the link over.
+pub const PROJECTS_FEATURE: &str = "projects";
 /// The most [`Message::PunchRequest`]s a hub answers over one link.
 pub const MAX_PUNCH_ROUNDS: u32 = 3;
 /// The bytes of a [`PunchKey`].
@@ -64,7 +68,7 @@ pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MAX_LABEL_CHARS: usize = 64;
 const DEFAULT_PERMISSION_MODE: &str = "ask";
 /// The shape of [`HubProvider`] this build reads.
-pub const HUB_PROVIDER_VERSION: u32 = 1;
+pub const HUB_PROVIDER_VERSION: u32 = 2;
 /// The most providers one [`Message::HubLending`] defines.
 pub const MAX_HUB_PROVIDERS: usize = 8;
 /// The most models one [`HubProvider`] declares.
@@ -83,6 +87,28 @@ pub const REFUSED_BASE_URL: &str = "invalid_base_url";
 pub const REFUSED_MODELS: &str = "invalid_models";
 pub const REFUSED_TOO_MANY: &str = "too_many_providers";
 pub const REFUSED_TAKEN: &str = "slug_taken";
+pub const REFUSED_DEFAULT_MODEL: &str = "invalid_default_model";
+pub const REFUSED_PURPOSES: &str = "invalid_purposes";
+pub const REFUSED_MODEL_FIELDS: &str = "invalid_model_fields";
+/// The model purposes a [`HubProvider`] names models for, as
+/// `providers.toml` spells them.
+pub const HUB_PROVIDER_PURPOSES: [&str; 2] = ["fast", "best"];
+/// The most model ids one purpose of a [`HubProvider`] names.
+pub const MAX_HUB_PURPOSE_MODELS: usize = 32;
+/// The longest `default_model`, which names a slug and a model id.
+pub const MAX_HUB_DEFAULT_MODEL_CHARS: usize =
+    MAX_HUB_PROVIDER_SLUG_CHARS + MODEL_SEPARATOR_CHARS + MAX_HUB_MODEL_ID_CHARS;
+/// What parts the slug from the model id in a model spec.
+const MODEL_SEPARATOR: char = '/';
+const MODEL_SEPARATOR_CHARS: usize = MODEL_SEPARATOR.len_utf8();
+/// The most reasoning options one [`HubModelFields`] declares.
+pub const MAX_HUB_REASONING_OPTIONS: usize = 8;
+/// The most levels one effort option declares.
+pub const MAX_HUB_EFFORT_VALUES: usize = 16;
+pub const MAX_HUB_EFFORT_VALUE_CHARS: usize = 32;
+/// The largest context window, output limit, or thinking budget a
+/// [`HubModelFields`] declares.
+pub const MAX_HUB_MODEL_TOKENS: u32 = 16_777_216;
 /// The shape of [`HubEndpoint`] this build reads.
 pub const HUB_ENDPOINT_VERSION: u32 = 1;
 /// The most model endpoints one [`Message::HubLending`] defines.
@@ -582,10 +608,12 @@ pub struct HubCredential {
 }
 
 /// A custom provider the hub defines, which a node it lends the provider's
-/// credentials to builds them with, in memory only. It holds no secret and no
-/// reference to a file, a variable, or a script, and `version` says which
-/// shape of definition it is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// credentials to builds them with, in memory only: its `providers.toml`
+/// table but for how it signs in. It holds no secret and no reference to a
+/// file, a variable, or a script, and `version` says which shape of
+/// definition it is. `unknown` holds each field this build does not read,
+/// which refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HubProvider {
     pub version: u32,
     pub slug: String,
@@ -593,24 +621,90 @@ pub struct HubProvider {
     /// `openai`, `openai-responses`, `anthropic`, or `google`.
     pub protocol: String,
     pub base_url: String,
-    /// The model ids it declares. With none, the node asks the endpoint.
+    /// Whether the node asks the endpoint which models it serves.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discover_models: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Model id prefixes by [`HUB_PROVIDER_PURPOSES`], the one that wins
+    /// the slot first.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub purposes: BTreeMap<String, Vec<String>>,
+    /// What every model declares unless its own entry says otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_defaults: Option<HubModelFields>,
+    /// Under a key of its own rather than v1's `models`, a list of ids, so
+    /// a node of any version decodes the definition and refuses another
+    /// version by `version` alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub models: Vec<String>,
+    pub model_list: Vec<HubModel>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+/// One model a [`HubProvider`] declares, with what it declares of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubModel {
+    pub id: String,
+    #[serde(flatten)]
+    pub fields: HubModelFields,
+}
+
+/// What a [`HubProvider`] declares of a model, each as `providers.toml`
+/// names it, and `unknown`, each field this build does not read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HubModelFields {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_examples: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_pdf: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_cache_breakpoints: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_options: Option<ReasoningOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_output: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_cache_write: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_cache_read: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_fast_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing_fast_output: Option<f64>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown: BTreeMap<String, Value>,
 }
 
 impl HubProvider {
     /// The code a node refuses this definition with, `None` when it is one
-    /// this build takes: its own shape, a lowercase slug, a known protocol,
-    /// and an `http` or `https` base URL with no credentials, query, or
-    /// fragment, all within bounds.
+    /// this build takes: its own shape with no other field, a lowercase
+    /// slug, a known protocol, an `http` or `https` base URL with no
+    /// credentials, query, or fragment, facts a model may have, a default
+    /// model of its own slug, and purposes that name each model for one of
+    /// them only, all within bounds.
     pub fn problem(&self) -> Option<&'static str> {
         let slug_chars = |character: char| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
         };
-        let model_takes =
-            |model: &String| !model.is_empty() && model.chars().count() <= MAX_HUB_MODEL_ID_CHARS;
         if self.version != HUB_PROVIDER_VERSION {
             Some(REFUSED_VERSION)
+        } else if !self.unknown.is_empty()
+            || self.model_fields().any(|fields| !fields.unknown.is_empty())
+        {
+            Some(REFUSED_DEFINITION)
         } else if self.slug.is_empty()
             || self.slug.len() > MAX_HUB_PROVIDER_SLUG_CHARS
             || !self.slug.chars().all(slug_chars)
@@ -624,14 +718,106 @@ impl HubProvider {
             || !base_url_takes(&self.base_url)
         {
             Some(REFUSED_BASE_URL)
-        } else if self.models.len() > MAX_HUB_PROVIDER_MODELS
-            || !self.models.iter().all(model_takes)
+        } else if self.model_list.len() > MAX_HUB_PROVIDER_MODELS
+            || !self
+                .model_list
+                .iter()
+                .all(|model| text_takes(&model.id, MAX_HUB_MODEL_ID_CHARS))
         {
             Some(REFUSED_MODELS)
+        } else if !self.model_fields().all(HubModelFields::takes) {
+            Some(REFUSED_MODEL_FIELDS)
+        } else if !self.default_model.as_ref().is_none_or(|model| {
+            text_takes(model, MAX_HUB_DEFAULT_MODEL_CHARS)
+                && model
+                    .strip_prefix(self.slug.as_str())
+                    .and_then(|id| id.strip_prefix(MODEL_SEPARATOR))
+                    .is_some_and(|id| !id.trim().is_empty())
+        }) {
+            Some(REFUSED_DEFAULT_MODEL)
+        } else if !self.purposes_take() {
+            Some(REFUSED_PURPOSES)
         } else {
             None
         }
     }
+
+    /// `model_defaults` and what each model declares.
+    fn model_fields(&self) -> impl Iterator<Item = &HubModelFields> {
+        self.model_defaults
+            .iter()
+            .chain(self.model_list.iter().map(|model| &model.fields))
+    }
+
+    /// Whether `purposes` names only purposes this build reads, each with
+    /// at least one model and no more than the bound, and no model for both.
+    fn purposes_take(&self) -> bool {
+        let [fast, best] = HUB_PROVIDER_PURPOSES;
+        let named = |purpose| self.purposes.get(purpose).map_or(&[][..], Vec::as_slice);
+        self.purposes
+            .keys()
+            .all(|purpose| HUB_PROVIDER_PURPOSES.contains(&purpose.as_str()))
+            && self.purposes.values().all(|models| {
+                !models.is_empty()
+                    && models.len() <= MAX_HUB_PURPOSE_MODELS
+                    && models
+                        .iter()
+                        .all(|model| text_takes(model, MAX_HUB_MODEL_ID_CHARS))
+            })
+            && !named(fast).iter().any(|model| named(best).contains(model))
+    }
+}
+
+impl HubModelFields {
+    /// Whether these are facts a model may have: token counts and budgets
+    /// within [`MAX_HUB_MODEL_TOKENS`], prices that are finite and not
+    /// negative, and reasoning options within bounds.
+    fn takes(&self) -> bool {
+        let tokens_take = |tokens: Option<u32>| {
+            tokens.is_none_or(|tokens| (1..=MAX_HUB_MODEL_TOKENS).contains(&tokens))
+        };
+        tokens_take(self.context_window)
+            && tokens_take(self.max_output_tokens)
+            && [
+                self.pricing_input,
+                self.pricing_output,
+                self.pricing_cache_write,
+                self.pricing_cache_read,
+                self.pricing_fast_input,
+                self.pricing_fast_output,
+            ]
+            .into_iter()
+            .all(|price| price.is_none_or(|price| price.is_finite() && price >= 0.0))
+            && self
+                .reasoning_options
+                .as_ref()
+                .is_none_or(reasoning_options_take)
+    }
+}
+
+fn reasoning_options_take(options: &ReasoningOptions) -> bool {
+    let budget_takes =
+        |budget: &Option<u32>| budget.is_none_or(|budget| budget <= MAX_HUB_MODEL_TOKENS);
+    options.options().len() <= MAX_HUB_REASONING_OPTIONS
+        && options.options().iter().all(|option| match option {
+            ReasoningOption::Toggle => true,
+            ReasoningOption::Effort { values } => {
+                values.len() <= MAX_HUB_EFFORT_VALUES
+                    && values
+                        .iter()
+                        .all(|value| text_takes(value, MAX_HUB_EFFORT_VALUE_CHARS))
+            }
+            ReasoningOption::BudgetTokens { min, max } => {
+                budget_takes(min)
+                    && budget_takes(max)
+                    && min.zip(*max).is_none_or(|(min, max)| min <= max)
+            }
+        })
+}
+
+/// Whether `text` holds more than blanks, in no more than `max` characters.
+fn text_takes(text: &str, max: usize) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= max
 }
 
 /// A hub-defined provider a node refused, and the code that says why.
@@ -993,7 +1179,7 @@ pub fn header_value_takes(value: &str) -> bool {
 
 /// Whether `base_url` is an `http` or `https` URL with a host and no
 /// credentials, query, or fragment.
-fn base_url_takes(base_url: &str) -> bool {
+pub fn base_url_takes(base_url: &str) -> bool {
     Url::parse(base_url).is_ok_and(|url| {
         HUB_PROVIDER_SCHEMES.contains(&url.scheme())
             && url.has_host()

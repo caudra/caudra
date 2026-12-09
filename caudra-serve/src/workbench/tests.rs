@@ -101,6 +101,7 @@ const HOOK_MESSAGE: &str = "hook rejected this commit";
 const GIT_FAILED: &str = "fixture git command failed";
 const SOCKET_DEADLINE: Duration = Duration::from_secs(10);
 const NO_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+#[cfg(unix)]
 const EXECUTABLE: u32 = 0o755;
 const FIXTURE_PATH: &str = "web/src/workbench/fixtures/golden.json";
 /// When set, a fixture test writes its fixture rather than checking it.
@@ -3246,6 +3247,7 @@ fn a_folder_downloads_as_a_zip_of_its_files_but_never_git(
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, contents).unwrap();
     }
+    #[cfg(unix)]
     symlink(FILE, fixture.root.path().join(LINK)).unwrap();
     let url = ticket_url(&fixture, DOWNLOAD_TICKET, json!({"path": path}));
     let reply = fixture

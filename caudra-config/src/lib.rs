@@ -151,6 +151,7 @@ pub mod named_endpoint;
 mod network;
 pub mod own_writes;
 pub mod profile_tools;
+pub mod projects;
 pub mod providers;
 pub mod push;
 pub mod serve;
@@ -175,6 +176,7 @@ pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
 };
+pub use projects::{ProjectsConfig, ProjectsFileConfig};
 pub use push::{PushConfig, PushFileConfig};
 pub use serve::{ServeConfig, ServeFileConfig};
 pub use steering::SteeringConfig;
@@ -878,6 +880,8 @@ pub enum ConfigError {
     ProjectPush,
     #[error("invalid project config: [memory] is global-only; move it to the global caudra.toml")]
     ProjectMemory,
+    #[error("invalid project config: [projects] is global-only; move it to the global caudra.toml")]
+    ProjectProjects,
     #[error(
         "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
     )]
@@ -1073,6 +1077,9 @@ pub struct RawConfig {
     pub project_memory_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_projects_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_images_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -1129,6 +1136,9 @@ pub struct RawConfig {
     /// `Some` for any `[memory]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub memory: Option<MemoryFileConfig>,
+    /// `Some` for any `[projects]` table, even an empty one, so a project
+    /// layer that holds one is refused.
+    pub projects: Option<ProjectsFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -1155,6 +1165,8 @@ impl RawConfig {
             overlay.project_connect_override || overlay.connect.is_some();
         self.project_push_override |= overlay.project_push_override || overlay.push.is_some();
         self.project_memory_override |= overlay.project_memory_override || overlay.memory.is_some();
+        self.project_projects_override |=
+            overlay.project_projects_override || overlay.projects.is_some();
         self.project_images_override |=
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
@@ -1228,6 +1240,7 @@ impl RawConfig {
         self.project_connect_override |= overlay.project_connect_override;
         self.project_push_override |= overlay.project_push_override;
         self.project_memory_override |= overlay.project_memory_override;
+        self.project_projects_override |= overlay.project_projects_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
@@ -1263,6 +1276,9 @@ impl RawConfig {
         }
         if let Some(memory) = overlay.memory.take() {
             self.memory.get_or_insert_default().merge(memory);
+        }
+        if let Some(projects) = overlay.projects.take() {
+            self.projects.get_or_insert_default().merge(projects);
         }
         if let Some(images) = overlay.images.take() {
             self.images.get_or_insert_default().merge(images);
@@ -1337,6 +1353,9 @@ impl RawConfig {
         if self.project_memory_override {
             return Err(ConfigError::ProjectMemory);
         }
+        if self.project_projects_override {
+            return Err(ConfigError::ProjectProjects);
+        }
         if self.project_images_override {
             return Err(ConfigError::ProjectImages);
         }
@@ -1374,6 +1393,7 @@ impl RawConfig {
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
                 memory: MemoryConfig::from_file(self.memory.take().unwrap_or_default()),
+                projects: ProjectsConfig::from_file(self.projects.take().unwrap_or_default()),
                 browser: self
                     .browser
                     .take()
@@ -3533,6 +3553,10 @@ pub struct AgentConfig {
     #[config(skip, default = "MemoryConfig::default()")]
     pub memory: MemoryConfig,
 
+    /// `[projects]`, which the project resolver reads through the agent config.
+    #[config(skip, default = "ProjectsConfig::default()")]
+    pub projects: ProjectsConfig,
+
     #[config(
         default = CacheWarmingMode::Running,
         ty = "string",
@@ -3697,6 +3721,7 @@ impl AgentConfig {
             browser: BrowserConfig::default(),
             code_intel: CodeIntelConfig::default(),
             memory: MemoryConfig::default(),
+            projects: ProjectsConfig::default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
             resume_interrupted: file.resume_interrupted.unwrap_or_default(),
             resume_max_age_hours: file
@@ -5985,6 +6010,18 @@ mod tests {
             .err()
             .expect("project [memory] refused");
         assert!(matches!(error, ConfigError::ProjectMemory), "{error}");
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case("auto_bind = false"; "auto_bind")]
+    fn project_layers_cannot_hold_projects(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[projects]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [projects] refused");
+        assert!(matches!(error, ConfigError::ProjectProjects), "{error}");
     }
 
     #[test]

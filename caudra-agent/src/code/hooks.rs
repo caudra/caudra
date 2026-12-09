@@ -824,12 +824,15 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
+    #[cfg(unix)]
+    use caudra_config::ToolKey;
     use caudra_config::{
         DEFAULT_HOOK_MAX_PER_HOUR, DEFAULT_HOOK_TURNS_PER_HOUR, Effect, FeatureFlags,
-        PermissionRule, PermissionsConfig, ToolKey,
+        PermissionRule, PermissionsConfig,
     };
     use caudra_hooks::HOOKS_SKILL;
     use caudra_hooks::host::DeliveryMode;
+    #[cfg(unix)]
     use caudra_hooks::meta::MAX_SOURCE_BYTES;
     use caudra_hooks::snapshot::{ArmOrigin, FiringStatus, HookState};
     use caudra_storage::sessions::SessionDatabase;
@@ -840,10 +843,14 @@ mod tests {
     use super::project_hooks::{documented_spec, project_hook};
     use super::{
         ACTION_SHAPE, ARG_BOOL, ARG_FLOAT, ARG_INT, ARG_LIST, ARG_SHAPE, ARG_STRING, ARGS_FIELD,
-        ARM, Action, DELIVERY_KEY, DISARM, EXPERIMENT_OFF, FILE_EXTENSION, FILE_KEY, FILE_OUTSIDE,
-        FILE_READ_REFUSED, FILE_READ_TOOL, FILE_TOO_LARGE, HISTORY, ID, KIND, LIMITS_FIELD, LIST,
-        NAME_FIELD, NOT_A_REGULAR_FILE, PROMPT_KEY, SOURCE_KEY, TRIGGERS_FIELD, TYPE_FIELD,
+        ARM, Action, DELIVERY_KEY, DISARM, EXPERIMENT_OFF, FILE_KEY, HISTORY, ID, KIND,
+        LIMITS_FIELD, LIST, NAME_FIELD, PROMPT_KEY, SOURCE_KEY, TRIGGERS_FIELD, TYPE_FIELD,
         declared, module, parse_action,
+    };
+    #[cfg(unix)]
+    use super::{
+        FILE_EXTENSION, FILE_OUTSIDE, FILE_READ_REFUSED, FILE_READ_TOOL, FILE_TOO_LARGE,
+        NOT_A_REGULAR_FILE,
     };
     use crate::code::gateway::{BLOCKED_IN_PLAN, Gateway};
     use crate::code::names::HOOK_MODULE;
@@ -884,17 +891,28 @@ mod tests {
     const MAX_PER_HOUR_LIMIT: &str = "max_per_hour";
     const MAX_TURNS_LIMIT: &str = "max_turns_per_hour";
     const ARGS_IN_DIGEST: &str = "the digest must change with the args and match the listing";
+    #[cfg(unix)]
     const OUTSIDE_NAME: &str = "outside.ts";
+    #[cfg(unix)]
     const OUTSIDE_FILE: &str = "../outside.ts";
+    #[cfg(unix)]
     const ABSOLUTE_FILE: &str = "/tmp/outside.ts";
+    #[cfg(unix)]
     const TEXT_FILE: &str = "notes.txt";
+    #[cfg(unix)]
     const BIG_FILE: &str = "big.ts";
+    #[cfg(unix)]
     const LINKED_FILE: &str = "linked.ts";
+    #[cfg(unix)]
     const LINKED_FOLDER: &str = "linked";
+    #[cfg(unix)]
     const LINKED_HANDLER: &str = "linked/check.ts";
+    #[cfg(unix)]
     const FIFO_FILE: &str = "fifo.ts";
     const MISSING_FILE: &str = "missing.ts";
+    #[cfg(unix)]
     const MKFIFO: &str = "mkfifo";
+    #[cfg(unix)]
     const HOOKS_FOLDER: &str = "hooks/**";
     const UNKNOWN_HOOK: &str = "never-registered";
     const ARMED_FIELDS: &str = r#"triggers: [{ kind: "armed" }]"#;

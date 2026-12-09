@@ -656,10 +656,14 @@ mod tests {
     const MARKDOWN: &str = "contract.md";
     const PDF: &str = "contract.pdf";
     const ELSEWHERE: &str = "notes/contract.md";
+    #[cfg(unix)]
     const NOTES: &str = "notes";
+    #[cfg(unix)]
     const SOURCES: &str = "src";
+    #[cfg(unix)]
     const BACKSLASHED: &str = "notes\\contract.md";
     const OUTSIDE: &str = "outside.docx";
+    #[cfg(unix)]
     const LINKED: &str = "linked.docx";
     const PROJECT: &str = "project";
     const PLAN: &str = "plan.md";

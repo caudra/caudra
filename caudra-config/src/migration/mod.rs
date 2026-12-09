@@ -152,7 +152,7 @@ impl Stamp {
     pub fn now() -> Self {
         Self {
             by: format!("{PRODUCT} {}", env!("CARGO_PKG_VERSION")),
-            on: Timestamp::now().to_zoned(TimeZone::UTC).date(),
+            on: Timestamp::now().to_zoned_datetime(TimeZone::UTC).date(),
         }
     }
 }

@@ -1,5 +1,6 @@
 use bytes::{Bytes, BytesMut};
 use caudra_storage::private_file::PrivateFileError;
+use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
 use caudra_terminal_host::status::PaneMode;
 use futures::{
     Future, FutureExt, Sink, SinkExt, Stream, StreamExt,
@@ -40,15 +41,18 @@ use crate::{
     control::{
         Counter, HUB_ENDPOINT_VERSION, HUB_MCP_URL_MARK_CHARS, HUB_MCP_VERSION,
         HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubCredential, HubCredentialKind,
-        HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider, HubVariable, HubVariableKind,
-        Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant,
-        LeaseOutcome, LeaseResource, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_MCP_HEADERS,
-        MAX_HUB_MCP_SIGN_IN_CHARS, MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS,
-        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
-        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
-        MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
-        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_DUPLICATE_NAME, REFUSED_ENDPOINT_NAME,
-        REFUSED_MCP_NAME, REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG,
+        HubEndpoint, HubMcpAuth, HubMcpServer, HubModel, HubModelFields, HubProvider, HubVariable,
+        HubVariableKind, Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE,
+        LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret, MAX_CONTROL_MESSAGE,
+        MAX_HUB_DEFAULT_MODEL_CHARS, MAX_HUB_EFFORT_VALUE_CHARS, MAX_HUB_EFFORT_VALUES,
+        MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS, MAX_HUB_MCP_TIMEOUT_MS,
+        MAX_HUB_MODEL_ID_CHARS, MAX_HUB_MODEL_TOKENS, MAX_HUB_PROVIDER_MODELS,
+        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_HUB_PURPOSE_MODELS,
+        MAX_HUB_REASONING_OPTIONS, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue,
+        ModelClass, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind,
+        QuotaWindowReading, REFUSED_BASE_URL, REFUSED_DEFAULT_MODEL, REFUSED_DEFINITION,
+        REFUSED_DUPLICATE_NAME, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME, REFUSED_MODEL_FIELDS,
+        REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_PURPOSES, REFUSED_SLUG,
         REFUSED_TAKEN, REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
         RefusedVariable, StatusActivity, StatusShell, StatusSubagent, header_value_takes,
         read_json, write_json,
@@ -75,6 +79,7 @@ const TAMPER: u8 = 1;
 const REPLAY: u8 = 2;
 const OVERSIZED: u8 = 3;
 const EMPTY: u8 = 4;
+#[cfg(unix)]
 const DIRECTORY_MODE: u32 = 0o700;
 const KEPT_HUB: &str = "kept-hub";
 const REMOVED_HUB: &str = "removed-hub";
@@ -123,6 +128,17 @@ const DEFINED_PROVIDER: &str = "ninfer";
 const DEFINED_PROTOCOL: &str = "openai";
 const DEFINED_BASE_URL: &str = "https://ninfer.example.com/v1";
 const DEFINED_MODEL: &str = "ninfer-large";
+const DEFINED_DEFAULT_MODEL: &str = "ninfer/ninfer-large";
+const DEFINED_EFFORTS: [&str; 4] = ["none", "low", "medium", "xhigh"];
+const DEFINED_WINDOW: u32 = 262_144;
+const DEFINED_OUTPUT: u32 = 32_768;
+const DEFINED_PRICE: f64 = 0.25;
+const FAST_PURPOSE: &str = "fast";
+const BEST_PURPOSE: &str = "best";
+const CHAT_PURPOSE: &str = "chat";
+const UNKNOWN_PROVIDER_FIELD: &str = "api_key_env";
+/// The shape of a hub provider before it carried model facts.
+const FIRST_PROVIDER_SHAPE: u32 = 1;
 const LENT_ENDPOINT: &str = "tunnel";
 const LENT_MCP: &str = "issues";
 const LENT_MCP_URL: &str = "https://mcp.example.com/mcp";
@@ -158,7 +174,7 @@ struct LegacyHubRegistry {
 }
 
 fn private_tempdir() -> io::Result<TempDir> {
-    let mut builder = Builder::new();
+    let builder = &mut Builder::new();
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(DIRECTORY_MODE));
     builder.tempdir()
@@ -1563,6 +1579,29 @@ fn hub_lending_messages_round_trip_and_never_print_a_secret() {
     }
 }
 
+fn defined_fields() -> HubModelFields {
+    HubModelFields {
+        context_window: Some(DEFINED_WINDOW),
+        max_output_tokens: Some(DEFINED_OUTPUT),
+        supports_thinking: Some(true),
+        supports_cache_breakpoints: Some(true),
+        reasoning_options: Some(ReasoningOptions::new(vec![ReasoningOption::Effort {
+            values: DEFINED_EFFORTS.map(String::from).to_vec(),
+        }])),
+        ..HubModelFields::default()
+    }
+}
+
+fn defined_model(id: &str) -> HubModel {
+    HubModel {
+        id: id.into(),
+        fields: HubModelFields {
+            pricing_input: Some(DEFINED_PRICE),
+            ..HubModelFields::default()
+        },
+    }
+}
+
 fn defined_provider() -> HubProvider {
     HubProvider {
         version: HUB_PROVIDER_VERSION,
@@ -1570,12 +1609,29 @@ fn defined_provider() -> HubProvider {
         name: DEFINED_PROVIDER.into(),
         protocol: DEFINED_PROTOCOL.into(),
         base_url: DEFINED_BASE_URL.into(),
-        models: vec![DEFINED_MODEL.into()],
+        discover_models: true,
+        default_model: Some(DEFINED_DEFAULT_MODEL.into()),
+        purposes: BTreeMap::from([(BEST_PURPOSE.into(), vec![DEFINED_MODEL.into()])]),
+        model_defaults: Some(defined_fields()),
+        model_list: vec![defined_model(DEFINED_MODEL)],
+        unknown: BTreeMap::new(),
     }
+}
+
+fn defaults(defined: &mut HubProvider) -> &mut HubModelFields {
+    defined.model_defaults.get_or_insert_default()
+}
+
+fn effort_option(values: Vec<String>) -> Option<ReasoningOptions> {
+    Some(ReasoningOptions::new(vec![ReasoningOption::Effort {
+        values,
+    }]))
 }
 
 #[test_case(|_| {}, None ; "within_bounds")]
 #[test_case(|defined| defined.version += 1, Some(REFUSED_VERSION) ; "newer_shape")]
+#[test_case(|defined| { defined.unknown.insert(UNKNOWN_PROVIDER_FIELD.into(), json!(UNKNOWN_PROVIDER_FIELD)); }, Some(REFUSED_DEFINITION) ; "unknown_field")]
+#[test_case(|defined| { defined.model_list[0].fields.unknown.insert(UNKNOWN_PROVIDER_FIELD.into(), json!(true)); }, Some(REFUSED_DEFINITION) ; "unknown_model_field")]
 #[test_case(|defined| defined.slug = "Ninfer".into(), Some(REFUSED_SLUG) ; "uppercase_slug")]
 #[test_case(|defined| defined.slug = "n".repeat(MAX_HUB_PROVIDER_SLUG_CHARS + 1), Some(REFUSED_SLUG) ; "long_slug")]
 #[test_case(|defined| defined.protocol = "bedrock".into(), Some(REFUSED_PROTOCOL) ; "unknown_protocol")]
@@ -1583,8 +1639,28 @@ fn defined_provider() -> HubProvider {
 #[test_case(|defined| defined.base_url = "https://user:sk@ninfer.example.com/v1".into(), Some(REFUSED_BASE_URL) ; "credentials_in_url")]
 #[test_case(|defined| defined.base_url = format!("{DEFINED_BASE_URL}?key=sk"), Some(REFUSED_BASE_URL) ; "query_in_url")]
 #[test_case(|defined| defined.base_url = format!("{DEFINED_BASE_URL}/{}", "v".repeat(MAX_HUB_PROVIDER_URL_CHARS)), Some(REFUSED_BASE_URL) ; "long_url")]
-#[test_case(|defined| defined.models = vec![DEFINED_MODEL.into(); MAX_HUB_PROVIDER_MODELS + 1], Some(REFUSED_MODELS) ; "too_many_models")]
-#[test_case(|defined| defined.models = vec!["m".repeat(MAX_HUB_MODEL_ID_CHARS + 1)], Some(REFUSED_MODELS) ; "long_model")]
+#[test_case(|defined| defined.model_list = vec![defined_model(DEFINED_MODEL); MAX_HUB_PROVIDER_MODELS + 1], Some(REFUSED_MODELS) ; "too_many_models")]
+#[test_case(|defined| defined.model_list = vec![defined_model(&"m".repeat(MAX_HUB_MODEL_ID_CHARS + 1))], Some(REFUSED_MODELS) ; "long_model")]
+#[test_case(|defined| defined.model_list = vec![defined_model(" ")], Some(REFUSED_MODELS) ; "blank_model")]
+#[test_case(|defined| defaults(defined).context_window = Some(0), Some(REFUSED_MODEL_FIELDS) ; "no_context_window")]
+#[test_case(|defined| defaults(defined).max_output_tokens = Some(MAX_HUB_MODEL_TOKENS + 1), Some(REFUSED_MODEL_FIELDS) ; "huge_output")]
+#[test_case(|defined| defined.model_list[0].fields.pricing_output = Some(-DEFINED_PRICE), Some(REFUSED_MODEL_FIELDS) ; "negative_price")]
+#[test_case(|defined| defaults(defined).pricing_cache_read = Some(f64::NAN), Some(REFUSED_MODEL_FIELDS) ; "nan_price")]
+#[test_case(|defined| defaults(defined).pricing_fast_input = Some(f64::INFINITY), Some(REFUSED_MODEL_FIELDS) ; "infinite_price")]
+#[test_case(|defined| defaults(defined).reasoning_options = Some(ReasoningOptions::new(vec![ReasoningOption::Toggle; MAX_HUB_REASONING_OPTIONS + 1])), Some(REFUSED_MODEL_FIELDS) ; "too_many_reasoning_options")]
+#[test_case(|defined| defaults(defined).reasoning_options = effort_option(vec![DEFINED_EFFORTS[0].into(); MAX_HUB_EFFORT_VALUES + 1]), Some(REFUSED_MODEL_FIELDS) ; "too_many_efforts")]
+#[test_case(|defined| defaults(defined).reasoning_options = effort_option(vec!["e".repeat(MAX_HUB_EFFORT_VALUE_CHARS + 1)]), Some(REFUSED_MODEL_FIELDS) ; "long_effort")]
+#[test_case(|defined| defaults(defined).reasoning_options = Some(ReasoningOptions::new(vec![ReasoningOption::BudgetTokens { min: Some(DEFINED_OUTPUT), max: Some(DEFINED_OUTPUT - 1) }])), Some(REFUSED_MODEL_FIELDS) ; "budget_below_its_floor")]
+#[test_case(|defined| defined.default_model = Some("m".repeat(MAX_HUB_DEFAULT_MODEL_CHARS + 1)), Some(REFUSED_DEFAULT_MODEL) ; "long_default_model")]
+#[test_case(|defined| defined.default_model = Some(" ".into()), Some(REFUSED_DEFAULT_MODEL) ; "blank_default_model")]
+#[test_case(|defined| defined.default_model = Some(format!("other/{DEFINED_MODEL}")), Some(REFUSED_DEFAULT_MODEL) ; "default_model_of_another_provider")]
+#[test_case(|defined| defined.default_model = Some(DEFINED_MODEL.into()), Some(REFUSED_DEFAULT_MODEL) ; "default_model_without_a_slug")]
+#[test_case(|defined| defined.default_model = Some(format!("{DEFINED_PROVIDER}/ ")), Some(REFUSED_DEFAULT_MODEL) ; "default_model_without_a_model")]
+#[test_case(|defined| { defined.purposes.insert(CHAT_PURPOSE.into(), vec![DEFINED_MODEL.into()]); }, Some(REFUSED_PURPOSES) ; "unknown_purpose")]
+#[test_case(|defined| { defined.purposes.insert(FAST_PURPOSE.into(), Vec::new()); }, Some(REFUSED_PURPOSES) ; "empty_purpose")]
+#[test_case(|defined| { defined.purposes.insert(FAST_PURPOSE.into(), vec![DEFINED_PROVIDER.into(); MAX_HUB_PURPOSE_MODELS + 1]); }, Some(REFUSED_PURPOSES) ; "too_many_purpose_models")]
+#[test_case(|defined| { defined.purposes.insert(FAST_PURPOSE.into(), vec!["m".repeat(MAX_HUB_MODEL_ID_CHARS + 1)]); }, Some(REFUSED_PURPOSES) ; "long_purpose_model")]
+#[test_case(|defined| { defined.purposes.insert(FAST_PURPOSE.into(), vec![DEFINED_MODEL.into()]); }, Some(REFUSED_PURPOSES) ; "one_model_fast_and_best")]
 fn a_node_takes_a_hub_provider_only_within_bounds(
     change: fn(&mut HubProvider),
     expected: Option<&str>,
@@ -1593,6 +1669,39 @@ fn a_node_takes_a_hub_provider_only_within_bounds(
     change(&mut defined);
 
     assert_eq!(defined.problem(), expected);
+}
+
+/// The shape a node read before hub providers carried model facts.
+#[derive(Deserialize)]
+struct FirstProvider {
+    version: u32,
+    slug: String,
+    #[serde(default)]
+    models: Vec<String>,
+}
+
+/// A node of either shape decodes the other's definition, so it refuses it
+/// by its version rather than failing the whole message.
+#[test]
+fn a_hub_provider_of_another_shape_is_refused_by_its_version() {
+    let first = json!({
+        "version": FIRST_PROVIDER_SHAPE,
+        "slug": DEFINED_PROVIDER,
+        "name": DEFINED_PROVIDER,
+        "protocol": DEFINED_PROTOCOL,
+        "base_url": DEFINED_BASE_URL,
+        "models": [DEFINED_MODEL],
+    });
+
+    let read: HubProvider = serde_json::from_value(first).unwrap();
+    let older: FirstProvider =
+        serde_json::from_value(serde_json::to_value(defined_provider()).unwrap()).unwrap();
+
+    assert_eq!(read.problem(), Some(REFUSED_VERSION));
+    assert_eq!(
+        (older.version, older.slug.as_str(), older.models.len()),
+        (HUB_PROVIDER_VERSION, DEFINED_PROVIDER, 0)
+    );
 }
 
 fn lent_endpoint() -> HubEndpoint {
@@ -2777,6 +2886,7 @@ fn memory_link_runs_without_a_tokio_runtime() {
 #[test_case(ChannelKind::Mail; "mail")]
 #[test_case(ChannelKind::Memory; "memory")]
 #[test_case(ChannelKind::Library; "library")]
+#[test_case(ChannelKind::Projects; "projects")]
 #[test_case(ChannelKind::Agent; "agent")]
 #[tokio::test]
 async fn stream_limit_keeps_control_available_and_revocation_wakes_readers(kind: ChannelKind) {

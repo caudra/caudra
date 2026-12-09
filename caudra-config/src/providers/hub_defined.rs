@@ -24,6 +24,14 @@ pub fn replace_hub_defined(
     )
 }
 
+/// The hub-defined providers by slug, those `providers.toml` shadows too.
+pub fn hub_defined() -> BTreeMap<String, ProviderDef> {
+    HUB_DEFINED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// Adds each hub-defined provider whose slug `config` leaves free, and
 /// marks each other refused.
 pub(super) fn merge_into(config: &mut ProvidersConfig) {

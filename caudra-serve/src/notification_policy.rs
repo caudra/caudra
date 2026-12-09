@@ -85,7 +85,7 @@ impl QuietHours {
         let zone = TimeZone::get(&self.time_zone)
             .inspect_err(|error| tracing::warn!(time_zone = %self.time_zone, %error, "quiet hours name a time zone the server no longer knows"))
             .ok()?;
-        let local = now.to_zoned(zone.clone());
+        let local = now.to_zoned_datetime(zone.clone());
         let minute = u16::try_from(local.hour()).ok()? * MINUTES_PER_HOUR
             + u16::try_from(local.minute()).ok()?;
         let within = if self.start < self.end {

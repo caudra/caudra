@@ -8,16 +8,23 @@ extern crate dev_dylib;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
-use caudra_agent::code::graph::engine::{LIMITS, memory_for};
-use caudra_agent::code::graph::protocol::{
-    Answer, Find, Patch, PatchOp, Probe, Read, Stats, Window,
-};
+#[cfg(target_os = "linux")]
+use caudra_agent::code::graph::engine::LIMITS;
+use caudra_agent::code::graph::engine::memory_for;
+use caudra_agent::code::graph::protocol::{Answer, Find, Probe, Read, Window};
+#[cfg(target_os = "linux")]
+use caudra_agent::code::graph::protocol::{Patch, PatchOp, Stats};
 use caudra_agent::code::graph::{BUDGET, Graph, GraphError, Graphs, Options, Stop};
+#[cfg(target_os = "linux")]
 use caudra_agent::engine::MEBIBYTE;
 use caudra_agent::engine::session::Launch;
-use serde_json::{Map, json};
+use serde_json::Map;
+#[cfg(target_os = "linux")]
+use serde_json::json;
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
@@ -33,20 +40,34 @@ const RUNAWAY: &str = "MATCH (a:Object), (b:Object), (c:Object), (d:Object) RETU
 const FIRST_FILE: &str = "first.cgraph";
 const SECOND_FILE: &str = "second.cgraph";
 /// A real research graph whose schema and sources the measured graphs grow from.
+#[cfg(target_os = "linux")]
 const SEED: &str = include_str!("../caudra-graph/tests/fixtures/research-eu-ai-act.cgraph");
+#[cfg(target_os = "linux")]
 const MEASURED_MEGABYTES: [usize; 4] = [1, 5, 10, 20];
+#[cfg(target_os = "linux")]
 const MEGABYTE: usize = 1_000_000;
+#[cfg(target_os = "linux")]
 const MEASURED_FILE: &str = "measured.cgraph";
 /// How many generated provisions are part of each one, which keeps `part_of` shallow.
+#[cfg(target_os = "linux")]
 const FANOUT: usize = 8;
+#[cfg(target_os = "linux")]
 const ROOT: &str = "o_cpt_I";
+#[cfg(target_os = "linux")]
 const LABEL: &str = "label";
+#[cfg(target_os = "linux")]
 const PATCHED_LABEL: &str = "CHAPTER I General provisions";
+#[cfg(target_os = "linux")]
 const WRITER: &str = "import:measure";
+#[cfg(target_os = "linux")]
 const RECORDED_AT: &str = "2026-12-02T10:24:34.476227Z";
+#[cfg(target_os = "linux")]
 const PEAK_RESIDENT: &str = "VmHWM:";
+#[cfg(target_os = "linux")]
 const DATA: &str = "VmData:";
+#[cfg(target_os = "linux")]
 const PEAK_VIRTUAL: &str = "VmPeak:";
+#[cfg(target_os = "linux")]
 const VIRTUAL: &str = "VmSize:";
 
 /// A graph of `objects` objects, each linked to the next, its first line naming it `name`.
@@ -202,6 +223,7 @@ fn a_small_budget_evicts_the_least_recently_used_engine() {
 }
 
 /// One generated provision as an object, its `part_of` link with evidence, and a dated claim.
+#[cfg(target_os = "linux")]
 fn provision(index: usize) -> String {
     let id = format!("o_g{index}");
     let parent = match index {
@@ -221,6 +243,7 @@ fn provision(index: usize) -> String {
 }
 
 /// The seed graph grown with generated provisions to at most `bytes` bytes.
+#[cfg(target_os = "linux")]
 fn graph_of_size(bytes: usize) -> String {
     let mut text = SEED.to_owned();
     for index in 0.. {
@@ -234,6 +257,7 @@ fn graph_of_size(bytes: usize) -> String {
 }
 
 /// A field of `/proc/<pid>/status`, in MiB.
+#[cfg(target_os = "linux")]
 fn status_mebibytes(status: &str, field: &str) -> u64 {
     let kibibytes = status
         .lines()
@@ -253,6 +277,7 @@ fn status_mebibytes(status: &str, field: &str) -> u64 {
 /// The engine's peak resident memory and peak data segment so far, in MiB. Linux keeps no peak of
 /// the data segment, which `RLIMIT_DATA` caps, so it is the peak address space less what is not
 /// data now.
+#[cfg(target_os = "linux")]
 fn peaks(pid: u32) -> (u64, u64) {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let field = |name| status_mebibytes(&status, name);
@@ -262,6 +287,7 @@ fn peaks(pid: u32) -> (u64, u64) {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn stats(graph: &Graph) -> Stats {
     match read(graph, Read::Stats) {
         Ok(Answer::Stats(stats)) => stats,

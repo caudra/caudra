@@ -19,6 +19,7 @@ mod hub_env;
 mod hub_leases;
 mod hub_library;
 mod hub_mcp;
+mod hub_projects;
 mod hub_providers;
 mod lease_work;
 mod lending_relay;
@@ -37,6 +38,7 @@ mod memory_command;
 mod moves;
 mod policy;
 mod probe;
+mod projects;
 mod quic;
 mod registry;
 mod relay;
@@ -66,13 +68,16 @@ use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
     Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome, LeaseResource,
-    MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy,
-    ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
+    MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PROJECTS_FEATURE,
+    PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell,
+    StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
 use caudra_link::todos::TodoSummary;
-use caudra_link::transport::{Frames, VerifiedLocalFrames};
+use caudra_link::transport::Frames;
+#[cfg(any(unix, test))]
+use caudra_link::transport::VerifiedLocalFrames;
 use caudra_link::{
     Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator, HubTrust,
     Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
@@ -134,10 +139,10 @@ pub use headless::{
     NodePolicy, hub_lines, hub_status, manage_hub, own_node_id, pair_hub, pair_unless_paired,
     remove_hub, reset_key, reset_key_preview,
 };
-pub(crate) use hub_credentials::HubCredentialsStore;
 #[cfg(test)]
 use hub_credentials::Pause;
-use hub_credentials::{Assignment, Lending, NodeReading, Refusals};
+pub(crate) use hub_credentials::{Assignment, HubCredentialsStore, LendingBreak, lending_break};
+use hub_credentials::{Lending, NodeReading, Refusals};
 use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
@@ -497,6 +502,9 @@ pub(crate) struct LinkHub {
     /// The library channels of the nodes it manages, and what each node
     /// last said of the entries it holds.
     library_sync: library_sync::HubLibrarySync,
+    /// The hub's project registry, and the projects channel of each node it
+    /// manages that syncs now.
+    project_sync: projects::HubProjectSync,
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
@@ -569,6 +577,7 @@ impl LinkHub {
             hub_library,
             _own_library: own_library,
             library_sync: library_sync::HubLibrarySync::new(),
+            project_sync: projects::HubProjectSync::default(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
@@ -702,6 +711,7 @@ impl LinkHub {
         self.acceptor.accept(frames).await
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn accept_local(
         &self,
         frames: VerifiedLocalFrames,
@@ -1326,22 +1336,25 @@ impl LinkHub {
         }
     }
 
-    /// Takes node `id`'s memory memberships and every hub credential, custom
-    /// provider, model endpoint, and MCP server it was given off it, which
-    /// withdraws each lease, once the node was revoked or removed. Tries
-    /// both, and fails when either did.
+    /// Takes node `id`'s memory memberships, the folders it reported, and
+    /// every hub credential, custom provider, model endpoint, and MCP server
+    /// it was given off it, which withdraws each lease, once the node was
+    /// revoked or removed. Tries each, and fails when any did.
     fn take_back(&self, id: &str) -> Result<(), LinkError> {
         let memory = self.drop_memory_node(id);
+        let projects = self.drop_projects_node(id);
         let credentials = self.hub_credentials.forget(id);
         self.changed.notify_one();
         memory.map_err(io::Error::other)?;
+        projects.map_err(io::Error::other)?;
         credentials.map_err(io::Error::other)?;
         Ok(())
     }
 
     /// Held while one change of a node's grants, or a revocation or removal
-    /// that takes them back, checks the node and saves.
-    pub(super) fn granting(&self) -> MutexGuard<'_, ()> {
+    /// that takes them back, checks the node and saves, and while an edit
+    /// or removal of a provider the hub lends checks who holds it and saves.
+    pub(crate) fn granting(&self) -> MutexGuard<'_, ()> {
         self.granting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -2098,6 +2111,9 @@ impl LinkHub {
         };
         node.management = management;
         self.note_presence(id, Some(node), false);
+        if management != Management::Managing {
+            self.close_projects(id);
+        }
         drop(linked);
         tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
         self.changed.notify_one();
@@ -2317,6 +2333,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             PUNCH_FEATURE.to_owned(),
             MEMORY_FEATURE.to_owned(),
             LIBRARY_FEATURE.to_owned(),
+            PROJECTS_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),
@@ -2398,14 +2415,7 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
                 || before.endpoints != after.endpoints
                 || before.mcp != after.mcp
                 || before.variables != after.variables)
-                .then(|| Message::HubLending {
-                    tenure: after.tenure.clone(),
-                    credentials: after.credentials.clone(),
-                    providers: after.providers.clone(),
-                    endpoints: after.endpoints.clone(),
-                    mcp: after.mcp.clone(),
-                    variables: after.variables.clone(),
-                }),
+                .then(|| after.told()),
         )
         .collect()
 }
