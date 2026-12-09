@@ -289,10 +289,10 @@ Each row shows:
 - **Prefill** and **Decode:** tokens per second for an endpoint's typical prompt length, without cached input. A longer conversation slows both, and the estimate accounts for that.
 - **Overhead:** the time before the model starts on the prompt, such as connecting and queueing.
 - **First token:** the expected wait for the first token of a typical prompt.
-- **Spread:** how far actual times fall from the estimate. `0.8x–1.4x` means 8 in 10 responses took between 0.8 and 1.4 times the predicted time.
+- **Spread:** how far actual times fall from the estimate. `0.8x–1.4x` means that, by Caudra's estimate, 8 in 10 responses take between 0.8 and 1.4 times the predicted time. It describes recent responses and is no promise about the next one.
 - **Status:** **Measured** from recent responses, **Stale** when few responses are recent enough to count, **Prior** when the endpoint has no responses of its own and borrows the estimate of the same model elsewhere or of the provider's other models, and **Unknown**. **Buffered** marks an endpoint that sends each answer at once instead of streaming it.
 
-Older responses count less. Every [`speed_half_life_days`](/docs/configuration/#models) (3 by default) halves a response's weight. Failed, cancelled, and very short responses do not change the rates. A row opens charts of decode speed against context length, time to first token against prompt size, daily medians, and predicted against actual times, each with a table view. **Reset endpoint** deletes one row's measurements, and **Reset all** those of the whole machine. [`caudra models speed`](/docs/cli/#caudra-models-speed) shows and resets the same estimates in a terminal.
+Older responses count less. Every [`speed_half_life_days`](/docs/configuration/#models) (3 by default) halves a response's weight. A failed or cancelled response counts only toward the overhead, and only when the server started to answer. A response that had to be sent again, or that shared its endpoint with other open requests, does not change the rates. A response of fewer than 16 tokens does not change the decode rate. Opening a row loads charts of decode speed against context length, time to first token against prompt size, daily medians, and predicted against actual times, each with a table view. **Reset endpoint** deletes one row's measurements, and **Reset all** those of the whole machine. Caudra sessions running on that machine stop using the deleted measurements within about 10 seconds. [`caudra models speed`](/docs/cli/#caudra-models-speed) shows and resets the same estimates in a terminal.
 
 ### Built-in docs
 
@@ -1841,7 +1841,8 @@ A TUI host exposes only its open, non-private tabs through both ACP and HTTP. St
 | `GET /api/n/<node>/manage/usage` | Reports billed and subscription-covered usage, with breakdowns, a time series and cache warming |
 | `GET /api/n/<node>/manage/usage/sessions` | Ranks sessions by recorded spend. The time range applies to their last update |
 | `GET /api/n/<node>/manage/usage/sessions/<id>` | Shows one session’s recorded usage by model and purpose, with its cache warming |
-| `GET /api/n/<node>/manage/speed` | Lists the node's [speed](#speed) estimates per endpoint, each with its newest 500 responses for the charts |
+| `GET /api/n/<node>/manage/speed` | Lists the node's [speed](#speed) estimates per endpoint |
+| `GET /api/n/<node>/manage/speed/endpoints/<id>` | Shows one endpoint's estimate with its newest 500 responses for the charts, newest first. An unknown ID answers 404 |
 | `DELETE /api/n/<node>/manage/speed/endpoints/<id>` | Deletes one endpoint's speed measurements, answering `{"removed": 0}` or `1` |
 | `DELETE /api/n/<node>/manage/speed` | Deletes every speed measurement on the node |
 | `GET /api/n/<node>/manage/logins/choices` | Lists every provider a login on the node can sign in to |

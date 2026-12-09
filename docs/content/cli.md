@@ -591,11 +591,13 @@ caudra models speed reset <ENDPOINT_ID>
 caudra models speed reset --all
 ```
 
-Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size. Spread gives the 10th and 90th percentiles of actual total time as multiples of the prediction.
+Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size. Spread estimates the 10th and 90th percentiles of actual total time as multiples of the prediction, from recent responses. It is no promise about the next one.
+
+A failed or cancelled response counts only toward the overhead. A response that was sent again, or that waited behind other open requests to the same endpoint, does not change the rates.
 
 `prior` means the estimate comes from comparable endpoints. `buffered` means recent responses arrived in batches instead of streaming. To delete measurements, pass the ID from the table or use `--all`.
 
-A model marked `(decision)` is a [decision endpoint](/docs/providers/#decision-endpoints). Its replies arrive whole, so its decode rate shows `-` and its TTFT is the time to the whole reply. A decision request sent while others to the same endpoint were still open may have waited behind them, so the estimate leaves it out. `--json` names each row's `kind` and whether it `decodes`.
+A model marked `(decision)` is a [decision endpoint](/docs/providers/#decision-endpoints). Its replies arrive whole, so its decode rate shows `-` and its TTFT is the time to the whole reply. `--json` names each row's `kind` and whether it `decodes`.
 
 ### `caudra mcp`
 
