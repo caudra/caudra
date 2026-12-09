@@ -799,6 +799,7 @@ impl LinkedProcess {
             model_tests: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: None,
+            hub_links: None,
             tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
             library: library::own_roots(&state_dir),
         });

@@ -3,8 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
-import { READ_PROVIDERS, WRITE_PROVIDERS, refusal, type FormBody, type Providers, type ProviderSchema } from "@/providers/api"
-import { P } from "@/providers/text"
+import { KEY_FOR_OLD_ORIGIN, READ_PROVIDERS, WRITE_PROVIDERS, refusal, type FormBody, type Providers, type ProviderSchema } from "@/providers/api"
+import { P, providerRefusal } from "@/providers/text"
 import { listedNodes, useApp } from "@/store"
 
 export function useProviders(node: NodeId) {
@@ -16,6 +16,7 @@ export function useProviders(node: NodeId) {
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [stale, setStale] = useState(false)
+  const [keysElsewhere, setKeysElsewhere] = useState(false)
   const revision = useRef<string | null>(null)
   const pending = useRef(false)
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -50,6 +51,7 @@ export function useProviders(node: NodeId) {
     pending.current = true
     setBusy(true)
     setError(null)
+    setKeysElsewhere(false)
     try {
       const reply = await send(revision.current)
       revision.current = reply.revision
@@ -59,14 +61,16 @@ export function useProviders(node: NodeId) {
       const details = refusal.safeParse(e instanceof Refused ? e.details : null)
       const stale = e instanceof Refused && e.status === 412
       setStale(stale)
+      setKeysElsewhere(details.data?.kind === KEY_FOR_OLD_ORIGIN && details.data.keys_elsewhere === true)
       const holders = details.data?.nodes?.map((id) => nodes.find((n) => n.id === id)?.label ?? id)
-      setError(stale ? P.stale : [errorMessage(e), holders?.join(", ")].filter(Boolean).join(" "))
+      const message = details.data && providerRefusal(details.data.kind, details.data.code)
+      setError(stale ? P.stale : [message ?? errorMessage(e), holders?.join(", ")].filter(Boolean).join(" "))
       return false
     } finally { pending.current = false; setBusy(false) }
   }
-  return { data, busy, unsupported, stale, error, clearError: () => { if (!stale) setError(null) }, reload: load,
+  return { data, busy, unsupported, stale, error, keysElsewhere, clearError: () => { if (!stale) { setError(null); setKeysElsewhere(false) } }, reload: load,
     save: (slug: string, body: FormBody) => change((rev) => client.save(node, slug, rev, body)),
-    saveToml: (slug: string, toml: string) => change((rev) => client.toml(node, slug, rev, toml)),
+    saveToml: (slug: string, toml: string, keepCredentials: boolean) => change((rev) => client.toml(node, slug, rev, toml, keepCredentials)),
     remove: (slug: string, credentials: boolean) => change((rev) => client.remove(node, slug, rev, credentials)),
   }
 }

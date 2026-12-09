@@ -167,11 +167,12 @@ const KEPT_BECAUSE: Record<string, string> = {
   reference: "its name, base URL, or models read a variable or a file",
   invalid_base_url: "its base URL holds a user name, password, query, or fragment, or does not start with http or https",
 }
+export const lendingReason = (code: string) => KEPT_BECAUSE[code] ?? REFUSALS[code] ?? code
 /** Why the hub cannot lend this credential. */
 export const unlendableDetail = (reason: string | undefined) =>
   reason === undefined || reason === UNLENDABLE_TOKEN
     ? NEVER_LENT_DETAIL
-    : `This server keeps this provider's definition to itself, as ${KEPT_BECAUSE[reason] ?? REFUSALS[reason] ?? reason}. Change it in providers.toml to lend its credentials.`
+    : `This server keeps this provider's definition to itself, as ${lendingReason(reason)}. Change it in providers.toml to lend its credentials.`
 
 export const BASE_URL_EMPTY = "Enter the address the provider's API answers at."
 export const BASE_URL_SCHEME = "Use an http:// or https:// address."

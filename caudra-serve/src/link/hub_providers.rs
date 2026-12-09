@@ -147,16 +147,20 @@ pub(super) struct Exports(BTreeMap<String, Result<HubProvider, &'static str>>);
 
 impl Exports {
     pub(super) fn read() -> Result<Self, ProvidersFileError> {
-        let file = ProvidersFile::load()?;
+        Ok(Self::of(&ProvidersFile::load()?))
+    }
+
+    /// What `file` lends, as edited before it is saved.
+    pub(super) fn of(file: &ProvidersFile) -> Self {
         let written = file.written();
-        Ok(Self(
+        Self(
             written
                 .providers
                 .keys()
                 .filter_map(|slug| custom_provider(written, slug))
                 .map(|defined| (defined.slug.clone(), exported(defined)))
                 .collect(),
-        ))
+        )
     }
 
     /// The definition a node gets for `slug`, `None` for a provider that
@@ -336,9 +340,10 @@ fn model_fields(fields: HubModelFields) -> ModelFields {
     }
 }
 
-/// Whether any text a node would get reads a variable or a file, as a
-/// definition that does not serialize is taken to.
-fn references(provider: &HubProvider) -> bool {
+/// Whether any text of `provider` reads a variable or a file, as a
+/// definition that does not serialize is taken to: the hub never sends
+/// one, and a node never takes one.
+pub(super) fn references(provider: &HubProvider) -> bool {
     serde_json::to_value(provider).map_or(true, |value| reads_reference(&value))
 }
 

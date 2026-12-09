@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::mcp::file::McpFileError;
-use caudra_config::providers::{ProvidersConfig, ProvidersFileError};
+use caudra_config::providers::{ProvidersConfig, ProvidersFile, ProvidersFileError};
 use caudra_link::LinkError;
 use caudra_link::control::{
     HubCredential, HubCredentialKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
@@ -1213,6 +1213,104 @@ pub(super) struct Lending {
     pub variables: Vec<HubVariable>,
 }
 
+impl Lending {
+    /// The list as the node hears it.
+    pub(super) fn told(&self) -> Message {
+        Message::HubLending {
+            tenure: self.tenure.clone(),
+            credentials: self.credentials.clone(),
+            providers: self.providers.clone(),
+            endpoints: self.endpoints.clone(),
+            mcp: self.mcp.clone(),
+            variables: self.variables.clone(),
+        }
+    }
+
+    /// This list with the custom providers that make it too large for one
+    /// control message withheld, the largest first, each with its
+    /// credentials, so a definition edited on disk past the bound never
+    /// ends node `id`'s link. The providers routes refuse such an edit
+    /// before they save it.
+    fn within_one_message(mut self, id: &str) -> Self {
+        while self.told().encode().is_err() {
+            let Some(largest) = self
+                .providers
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, provider)| {
+                    serde_json::to_vec(provider).map_or(usize::MAX, |encoded| encoded.len())
+                })
+                .map(|(index, _)| index)
+            else {
+                break;
+            };
+            let withheld = self.providers.remove(largest);
+            self.credentials
+                .retain(|held| held.provider != withheld.slug);
+            self.keys
+                .retain(|(provider, _), _| *provider != withheld.slug);
+            tracing::warn!(
+                node = %id,
+                provider = %withheld.slug,
+                "withheld a provider whose definition makes what the hub lends too large for one link message"
+            );
+        }
+        self
+    }
+}
+
+/// Why an edit would stop the hub lending one of its custom providers to
+/// the nodes that hold it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LendingBreak {
+    /// Nodes would refuse the definition, for this code.
+    Refused(&'static str),
+    /// What these nodes are lent would no longer fit in one link message.
+    TooLarge(Vec<String>),
+}
+
+/// Why the hub could no longer lend `slug` as `file` defines it to each node
+/// given one of its credentials or its definition, whatever its tenure:
+/// a definition nodes refuse, or one that pushes what a holder is lent
+/// past one control message. `None` while no node holds it, or for a
+/// provider that is not one of the hub's own custom ones.
+pub(crate) fn lending_break(
+    links: &LinkHub,
+    slug: &str,
+    file: &ProvidersFile,
+) -> Result<Option<LendingBreak>, String> {
+    let holders: Vec<(String, Given)> = links
+        .hub_credentials
+        .read()
+        .map_err(|error| error.to_string())?
+        .nodes
+        .into_iter()
+        .filter(|(_, given)| given.assigned.iter().any(|held| held.provider == slug))
+        .collect();
+    if holders.is_empty() {
+        return Ok(None);
+    }
+    let exports = Exports::of(file);
+    if let Some(code) = exports.refusal(slug) {
+        return Ok(Some(LendingBreak::Refused(code)));
+    }
+    let endpoints = EndpointExports::read(&links.store).map_err(|error| error.redacted())?;
+    let too_large: Vec<String> = holders
+        .into_iter()
+        .filter(|(id, given)| {
+            !fits(
+                &given.assigned,
+                &exports,
+                endpoints.lendable_all(&given.endpoints),
+                lendable_mcp(links, id, &given.mcp),
+                lendable_variables(links, id, &given.variables),
+            )
+        })
+        .map(|(id, _)| id)
+        .collect();
+    Ok((!too_large.is_empty()).then_some(LendingBreak::TooLarge(too_large)))
+}
+
 /// What node `id` may use now, as its links tell it: nothing while this
 /// hub does not manage it.
 pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
@@ -1262,7 +1360,7 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
             lending.endpoints.push(endpoint.clone());
         }
     }
-    Ok(lending)
+    Ok(lending.within_one_message(id))
 }
 
 /// What node `id` may use of the hub's MCP servers in `tenure`, read apart
@@ -2151,17 +2249,77 @@ fn base_url(exports: &Exports, provider: &str) -> Option<String> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use caudra_link::control::HUB_PROVIDER_VERSION;
     use test_case::test_case;
 
     use super::{
-        Given, HUB_CREDENTIALS_VERSION, MEASURED_TENURE, PRE_LIBRARY_HUB_CREDENTIALS_VERSION,
-        PRE_NODE_ID_HUB_CREDENTIALS_VERSION, PRE_VARIABLES_HUB_CREDENTIALS_VERSION, Stored, decode,
-        encode,
+        Given, HUB_CREDENTIALS_VERSION, HubCredential, HubProvider, Lending, MAX_CONTROL_MESSAGE,
+        MEASURED_TENURE, PRE_LIBRARY_HUB_CREDENTIALS_VERSION, PRE_NODE_ID_HUB_CREDENTIALS_VERSION,
+        PRE_VARIABLES_HUB_CREDENTIALS_VERSION, Stored, WireKind, decode, encode,
     };
 
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
     const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
     const ENTRY: &str = "lib_38phrs88j1p40fz73ewyzqpehv";
+    const SMALL: &str = "small";
+    const LARGE: &str = "large";
+    const CREDENTIAL: &str = "work";
+    const DIGEST: &str = "digest";
+    const PROTOCOL: &str = "openai";
+    const BASE_URL: &str = "http://127.0.0.1:8080/v1";
+
+    fn provider(slug: &str, name: String) -> HubProvider {
+        HubProvider {
+            version: HUB_PROVIDER_VERSION,
+            slug: slug.to_owned(),
+            name,
+            protocol: PROTOCOL.to_owned(),
+            base_url: BASE_URL.to_owned(),
+            discover_models: true,
+            default_model: None,
+            purposes: BTreeMap::new(),
+            model_defaults: None,
+            model_list: Vec::new(),
+            unknown: BTreeMap::new(),
+        }
+    }
+
+    fn credential(provider: &str) -> HubCredential {
+        HubCredential {
+            provider: provider.to_owned(),
+            credential: CREDENTIAL.to_owned(),
+            kind: WireKind::ApiKey,
+        }
+    }
+
+    /// A definition edited on disk past one control message is withheld
+    /// with its credentials, so the node still hears the rest and its link
+    /// stays up.
+    #[test]
+    fn a_lending_too_large_for_one_message_withholds_its_largest_provider() {
+        let lending = Lending {
+            credentials: vec![credential(SMALL), credential(LARGE)],
+            keys: [SMALL, LARGE]
+                .map(|slug| ((slug.to_owned(), CREDENTIAL.to_owned()), DIGEST.to_owned()))
+                .into(),
+            providers: vec![
+                provider(SMALL, SMALL.to_owned()),
+                provider(LARGE, LARGE.repeat(MAX_CONTROL_MESSAGE)),
+            ],
+            ..Lending::default()
+        };
+        assert!(lending.told().encode().is_err());
+
+        let sent = lending.within_one_message(NODE);
+
+        assert!(sent.told().encode().is_ok());
+        assert_eq!(sent.providers, [provider(SMALL, SMALL.to_owned())]);
+        assert_eq!(sent.credentials, [credential(SMALL)]);
+        assert_eq!(
+            sent.keys.into_keys().collect::<Vec<_>>(),
+            [(SMALL.to_owned(), CREDENTIAL.to_owned())]
+        );
+    }
 
     #[test_case(PRE_VARIABLES_HUB_CREDENTIALS_VERSION ; "pre_variables")]
     #[test_case(PRE_NODE_ID_HUB_CREDENTIALS_VERSION ; "pre_node_id")]

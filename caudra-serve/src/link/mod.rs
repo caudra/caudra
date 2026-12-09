@@ -136,7 +136,7 @@ pub use headless::{
 };
 #[cfg(test)]
 use hub_credentials::Pause;
-pub(crate) use hub_credentials::{Assignment, HubCredentialsStore};
+pub(crate) use hub_credentials::{Assignment, HubCredentialsStore, LendingBreak, lending_break};
 use hub_credentials::{Lending, NodeReading, Refusals};
 use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;
@@ -1342,8 +1342,9 @@ impl LinkHub {
     }
 
     /// Held while one change of a node's grants, or a revocation or removal
-    /// that takes them back, checks the node and saves.
-    pub(super) fn granting(&self) -> MutexGuard<'_, ()> {
+    /// that takes them back, checks the node and saves, and while an edit
+    /// or removal of a provider the hub lends checks who holds it and saves.
+    pub(crate) fn granting(&self) -> MutexGuard<'_, ()> {
         self.granting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -2400,14 +2401,7 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
                 || before.endpoints != after.endpoints
                 || before.mcp != after.mcp
                 || before.variables != after.variables)
-                .then(|| Message::HubLending {
-                    tenure: after.tenure.clone(),
-                    credentials: after.credentials.clone(),
-                    providers: after.providers.clone(),
-                    endpoints: after.endpoints.clone(),
-                    mcp: after.mcp.clone(),
-                    variables: after.variables.clone(),
-                }),
+                .then(|| after.told()),
         )
         .collect()
 }

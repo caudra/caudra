@@ -3,13 +3,14 @@ import { lazy, Suspense, useState } from "react"
 import { Notice } from "#web/components/surfaces/notice"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { Button } from "#web/components/ui/button"
+import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader } from "#web/components/ui/dialog"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { ProviderForm } from "#web/providers/provider-form"
 import type { ProviderManager } from "@/headless/use-providers"
 import type { Provider } from "@/providers/api"
-import { fromDefinition, rebaseDraft, toBody } from "@/providers/form"
+import { fromDefinition, originReview, rebaseDraft, toBody } from "@/providers/form"
 import { definedBy, P } from "@/providers/text"
 
 const Toml = lazy(() => import("#web/composer/paste-editor-body").then((m) => ({ default: m.PasteEditorBody })))
@@ -24,10 +25,12 @@ export function ProviderEditor({ manager, entry, close, saved }: { manager: Prov
   const [generation, resetEditor] = useState(0)
   const [reviewToml, setReviewToml] = useState(false)
   const [confirm, setConfirm] = useState<Tab | "close" | null>(null)
+  const [keepCredentials, setKeepCredentials] = useState(false)
   const base = fromDefinition(entry.definition)
   const dirty = tab === "toml" ? toml !== textOf(entry) : JSON.stringify(draft) !== JSON.stringify(base)
   const readOnly = !manager.data?.writable || entry.kind === "hub_defined"
-  const reset = () => { setDraft(base); setToml(textOf(entry)); setReviewToml(false); resetEditor((n) => n + 1); manager.clearError() }
+  const originBlocked = tab === "form" && originReview(entry, draft).blocked
+  const reset = () => { setDraft(base); setToml(textOf(entry)); setReviewToml(false); setKeepCredentials(false); resetEditor((n) => n + 1); manager.clearError() }
   const go = (to: Tab | "close") => {
     reset(); setConfirm(null)
     if (to === "close") close()
@@ -35,8 +38,8 @@ export function ProviderEditor({ manager, entry, close, saved }: { manager: Prov
   }
   const request = (to: Tab | "close") => { if (!manager.busy) { if (dirty) setConfirm(to); else go(to) } }
   const save = async () => {
-    if (!manager.data || readOnly) return
-    const done = tab === "toml" ? await manager.saveToml(entry.slug, toml) : await manager.save(entry.slug, toBody(draft, manager.data.schema, entry.kind))
+    if (!manager.data || readOnly || originBlocked) return
+    const done = tab === "toml" ? await manager.saveToml(entry.slug, toml, keepCredentials) : await manager.save(entry.slug, toBody(draft, manager.data.schema, entry))
     if (done) saved()
   }
   const reload = async () => {
@@ -67,7 +70,8 @@ export function ProviderEditor({ manager, entry, close, saved }: { manager: Prov
             </TabsContent>
             <TabsContent value="toml" className="flex min-h-64 flex-col">
               {reviewToml && <Notice tone="warning">{P.reviewToml}</Notice>}
-              <Suspense fallback={null}><Toml key={generation} label={P.toml} path="providers.toml" value={toml} onChange={readOnly ? undefined : setToml} /></Suspense>
+              <Suspense fallback={null}><Toml key={generation} label={P.toml} path="providers.toml" value={toml} onChange={readOnly ? undefined : (text) => { setToml(text); setKeepCredentials(false) }} /></Suspense>
+              {(manager.keysElsewhere || keepCredentials) && !readOnly && <label className="mt-2 flex items-center gap-2 text-sm"><Checkbox checked={keepCredentials} onCheckedChange={(on) => setKeepCredentials(on === true)} />{P.keepCredentials}</label>}
             </TabsContent>
           </Tabs>
         </DialogBody>
@@ -75,7 +79,7 @@ export function ProviderEditor({ manager, entry, close, saved }: { manager: Prov
         <DialogFooter>
           {readOnly ? <Button variant="outline" onClick={close}>{P.close}</Button> : <>
             <Button disabled={!dirty || manager.busy} variant="outline" onClick={reset}>{P.revert}</Button>
-            <Button disabled={!dirty || manager.stale || manager.busy} onClick={() => void save()}>{P.save}</Button>
+            <Button disabled={!dirty || originBlocked || manager.stale || manager.busy} onClick={() => void save()}>{P.save}</Button>
           </>}
         </DialogFooter>
         <ConfirmAction open={confirm !== null} onOpenChange={(open) => { if (!open) setConfirm(null) }} title={P.discard} detail={P.discardDetail} confirm={P.confirmDiscard} onConfirm={() => confirm && go(confirm)} />

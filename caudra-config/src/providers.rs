@@ -35,8 +35,9 @@ mod editor;
 mod hub_defined;
 
 pub use editor::{
-    API_KEY_FIELD, ApiKeyState, AppliesTo, FieldSchema, HIDDEN_API_KEY, ProviderForm,
-    ProviderSchema, ProviderTextError, ProvidersCheckError, SetAside, provider_schema,
+    API_KEY_FIELD, ApiKeyState, AppliesTo, FieldSchema, HIDDEN_API_KEY, KeyEdit, ProviderForm,
+    ProviderSchema, ProviderTextError, ProvidersCheckError, SentKey, SetAside, moves_origin,
+    provider_schema,
 };
 pub use hub_defined::{hub_defined, replace_hub_defined};
 

@@ -46,7 +46,7 @@ use tokio::sync::watch;
 use self::mcp::{McpFrom, McpScreen};
 use self::variables::VariablesFrom;
 use super::hub_credentials::{LEASE_BUSY, LEASE_NOT_LEASABLE, adopt_retired};
-use super::hub_providers::received;
+use super::hub_providers::{received, references};
 use crate::manage::Managers;
 
 mod mcp;
@@ -1222,8 +1222,9 @@ fn refresh_pools(mut providers: HashSet<String>) {
 }
 
 /// The providers among `defined` this node takes from its managing hub,
-/// and why it refuses each other: over the bounds, out of shape, or under a
-/// slug a provider of its own already answers to.
+/// and why it refuses each other: over the bounds, out of shape, reading a
+/// variable or a file anywhere, or under a slug a provider of its own
+/// already answers to.
 fn screen(defined: Vec<HubProvider>) -> (Vec<CustomProvider>, Vec<RefusedProvider>) {
     let mut taken: Vec<CustomProvider> = Vec::new();
     let mut refused = Vec::new();
@@ -1233,6 +1234,8 @@ fn screen(defined: Vec<HubProvider>) -> (Vec<CustomProvider>, Vec<RefusedProvide
             Err(REFUSED_TOO_MANY)
         } else if let Some(code) = provider.problem() {
             Err(code)
+        } else if references(&provider) {
+            Err(REFUSED_DEFINITION)
         } else if names_own_provider(&slug) || taken.iter().any(|kept| kept.slug == slug) {
             Err(REFUSED_TAKEN)
         } else {
@@ -1602,8 +1605,8 @@ mod tests {
     use caudra_link::control::{
         HUB_ENDPOINT_VERSION, HUB_PROVIDER_VERSION, HubCredential, HubCredentialKind as WireKind,
         HubEndpoint, HubProvider, LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_ENDPOINTS,
-        MAX_HUB_PROVIDERS, ModelClass, REFUSED_BASE_URL, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL,
-        REFUSED_STALE_DEFINITION, REFUSED_TAKEN, REFUSED_TOO_MANY,
+        MAX_HUB_PROVIDERS, ModelClass, REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_NAME_TAKEN,
+        REFUSED_PROTOCOL, REFUSED_STALE_DEFINITION, REFUSED_TAKEN, REFUSED_TOO_MANY,
     };
     use caudra_link::identity::{Locator, random_id};
     use caudra_link::{
@@ -1613,7 +1616,9 @@ mod tests {
     use caudra_providers::credentials::hub::HubLeases as _;
     use caudra_storage::credentials::CredentialName;
     use caudra_storage::paths::config_dir_path;
+    use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::{
         Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HUB_LEASES_FILE, HUB_LEASES_VERSION, HubLeases,
@@ -1646,6 +1651,7 @@ mod tests {
     const DEFINED_PROTOCOL: &str = "openai";
     const OWN_PROVIDER: &str = "anthropic";
     const UNSAFE_URL: &str = "https://ninfer.example.com/v1?key=sk";
+    const REFERENCE: &str = "{env:NINFER_4090_API_KEY}";
     const LENT: &str = "tunnel";
     const LENT_URL: &str = "https://models.example.com/v1";
     const MOVED_URL: &str = "https://moved.example.com/v1";
@@ -2188,6 +2194,18 @@ mod tests {
         );
         let (_, refused) = screen(vec![defined(OWN_PROVIDER)]);
         assert_eq!(refused[0].code, REFUSED_TAKEN);
+    }
+
+    #[test_case(|provider| provider.model_list[0].id = REFERENCE.to_owned() ; "a_model_id")]
+    #[test_case(|provider| provider.model_defaults.as_mut().unwrap().reasoning_options = Some(ReasoningOptions::new(vec![ReasoningOption::Effort { values: vec![REFERENCE.to_owned()] }])) ; "an_effort_level")]
+    fn a_node_refuses_a_definition_that_reads_a_variable_anywhere(change: fn(&mut HubProvider)) {
+        let mut provider = told(&ninfer()).unwrap();
+        change(&mut provider);
+
+        let (taken, refused) = screen(vec![provider]);
+
+        assert!(taken.is_empty());
+        assert_eq!(refused[0].code, REFUSED_DEFINITION);
     }
 
     #[test]

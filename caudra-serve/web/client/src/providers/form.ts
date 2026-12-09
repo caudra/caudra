@@ -1,37 +1,66 @@
-import type { FormBody, Provider, ProviderField, ProviderSchema, Reasoning } from "@/providers/api"
+import { HIDDEN_API_KEY, type FormBody, type Provider, type ProviderField, type ProviderSchema, type Reasoning } from "@/providers/api"
 
 export type Value = string | boolean | number | Reasoning[]
-export type Values = Record<string, Value | undefined>
+export type Values = Record<string, unknown> & { reasoning_options?: Reasoning[] }
 export interface ProviderDraft {
   fields: Values
   purposes: Record<string, string[]>
   defaults: Values
   models: (Values & { id: string })[]
   key: string | null | undefined
+  credentialsOrigin?: string
 }
 
 export function fromDefinition(def: Provider["definition"]): ProviderDraft {
-  const { purposes, model_defaults, models, ...fields } = def ?? {}
+  if (!def) return { fields: {}, purposes: {}, defaults: {}, models: [], key: undefined }
+  const { purposes, model_defaults, models, api_key: _key, keep_credentials_for_new_origin: _ack, ...fields } = def
   return {
-    fields: Object.fromEntries(Object.entries(fields).flatMap(([name, value]) => value == null ? [] : [[name, value]])),
-    purposes: Object.fromEntries(Object.entries(purposes ?? {}).map(([key, prefixes]) => [key, typeof prefixes === "string" ? [prefixes] : prefixes])),
-    defaults: model_defaults ?? {}, models: models ?? [], key: undefined,
+    fields,
+    purposes: Object.fromEntries(Object.entries(purposes).map(([key, prefixes]) => [key, typeof prefixes === "string" ? [prefixes] : prefixes])),
+    defaults: model_defaults ?? {}, models, key: undefined,
   }
 }
 
-export const applicable = (fields: ProviderField[], kind: Provider["kind"]) => fields.filter((field) => field.applies_to === "both" || field.applies_to === (kind === "builtin" ? "builtin" : "custom"))
-export const effective = (model: Values, defaults: Values, name: string) => model[name] ?? defaults[name]
-export const keyChange = (text: string) => text === "" || text === "<hidden>" ? undefined : text
+const applies = (field: ProviderField, kind: Provider["kind"]) => field.applies_to === "both" || field.applies_to === (kind === "builtin" ? "builtin" : "custom")
+export const applicable = (fields: ProviderField[], kind: Provider["kind"]) => fields.filter((field) => applies(field, kind))
+export function fieldValue(values: Values, name: string): Value | undefined {
+  if (name === "reasoning_options") return values.reasoning_options
+  const value = values[name]
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? value : undefined
+}
+export const effective = (model: Values, defaults: Values, name: string) => fieldValue(model, name) ?? fieldValue(defaults, name)
+export const keyChange = (text: string) => !text.trim() || text.trim() === HIDDEN_API_KEY ? undefined : text
 
-export function toBody(draft: ProviderDraft, schema: ProviderSchema, kind: Provider["kind"]): FormBody {
-  const select = (values: Values, fields: ProviderField[]) => Object.fromEntries(applicable(fields, kind).flatMap(({ name }) => values[name] === undefined || values[name] === "" ? [] : [[name, values[name]]]))
+function origin(url: unknown) {
+  if (typeof url !== "string") return null
+  try { return new URL(url).origin } catch { return null }
+}
+
+export function originReview(entry: Provider, draft: ProviderDraft) {
+  const address = origin(draft.fields.base_url)
+  const changed = address !== null && address !== origin(entry.definition?.base_url)
+  const key = changed && entry.api_key === "set"
+  const keyVariable = draft.fields.api_key_env
+  const readsVariable = entry.kind === "builtin" || (typeof keyVariable === "string" && keyVariable === entry.definition?.api_key_env)
+  const credentials = changed && (entry.saved_credentials || readsVariable)
+  const confirmed = credentials && address === draft.credentialsOrigin
+  return { address, key, credentials, confirmed, blocked: (key && draft.key === undefined) || (credentials && !confirmed) }
+}
+
+export function toBody(draft: ProviderDraft, schema: ProviderSchema, entry: Provider): FormBody {
+  const { kind } = entry
+  const select = (values: Values, fields: ProviderField[]) => {
+    const excluded = new Set(fields.filter((f) => !applies(f, kind)).map((f) => f.name))
+    return Object.fromEntries(Object.entries(values).filter(([name, value]) => value !== undefined && !excluded.has(name)))
+  }
   const defaults = select(draft.defaults, schema.model)
   return {
     ...select(draft.fields, schema.provider),
     ...(draft.key !== undefined && applicable(schema.provider, kind).some(({ name }) => name === "api_key") ? { api_key: draft.key } : {}),
+    ...(originReview(entry, draft).confirmed ? { keep_credentials_for_new_origin: true } : {}),
     purposes: Object.fromEntries(Object.entries(draft.purposes).filter(([, prefixes]) => prefixes.length)),
     model_defaults: Object.keys(defaults).length ? defaults : null,
-    models: draft.models.map((row) => ({ ...select(row, schema.model), id: row.id })),
+    models: draft.models.map((row) => ({ ...select(row, [...schema.model, ...schema.model_entry]), id: row.id })),
   }
 }
 

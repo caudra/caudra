@@ -95,7 +95,9 @@ pub const MAX_HUB_PURPOSE_MODELS: usize = 32;
 /// The longest `default_model`, which names a slug and a model id.
 pub const MAX_HUB_DEFAULT_MODEL_CHARS: usize =
     MAX_HUB_PROVIDER_SLUG_CHARS + MODEL_SEPARATOR_CHARS + MAX_HUB_MODEL_ID_CHARS;
-const MODEL_SEPARATOR_CHARS: usize = 1;
+/// What parts the slug from the model id in a model spec.
+const MODEL_SEPARATOR: char = '/';
+const MODEL_SEPARATOR_CHARS: usize = MODEL_SEPARATOR.len_utf8();
 /// The most reasoning options one [`HubModelFields`] declares.
 pub const MAX_HUB_REASONING_OPTIONS: usize = 8;
 /// The most levels one effort option declares.
@@ -687,9 +689,9 @@ impl HubProvider {
     /// The code a node refuses this definition with, `None` when it is one
     /// this build takes: its own shape with no other field, a lowercase
     /// slug, a known protocol, an `http` or `https` base URL with no
-    /// credentials, query, or fragment, facts a model may have, and
-    /// purposes that name each model for one of them only, all within
-    /// bounds.
+    /// credentials, query, or fragment, facts a model may have, a default
+    /// model of its own slug, and purposes that name each model for one of
+    /// them only, all within bounds.
     pub fn problem(&self) -> Option<&'static str> {
         let slug_chars = |character: char| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
@@ -722,11 +724,13 @@ impl HubProvider {
             Some(REFUSED_MODELS)
         } else if !self.model_fields().all(HubModelFields::takes) {
             Some(REFUSED_MODEL_FIELDS)
-        } else if !self
-            .default_model
-            .as_ref()
-            .is_none_or(|model| text_takes(model, MAX_HUB_DEFAULT_MODEL_CHARS))
-        {
+        } else if !self.default_model.as_ref().is_none_or(|model| {
+            text_takes(model, MAX_HUB_DEFAULT_MODEL_CHARS)
+                && model
+                    .strip_prefix(self.slug.as_str())
+                    .and_then(|id| id.strip_prefix(MODEL_SEPARATOR))
+                    .is_some_and(|id| !id.trim().is_empty())
+        }) {
             Some(REFUSED_DEFAULT_MODEL)
         } else if !self.purposes_take() {
             Some(REFUSED_PURPOSES)
