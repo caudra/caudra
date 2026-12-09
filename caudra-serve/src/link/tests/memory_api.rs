@@ -360,6 +360,20 @@ fn a_collection_with_notes_goes_only_with_them_and_leaves_every_node() {
 }
 
 #[test]
+fn the_catalog_lists_the_default_collection_before_any_session_wrote_to_it() {
+    let rig = sharing_hub();
+    assert!(hub_row(&rig, DEFAULT_COLLECTION).is_none());
+
+    let fallback = listed(&rig, ID_FIELD, DEFAULT_COLLECTION);
+
+    assert_eq!(
+        (fallback.meta.created_by, fallback.note_count),
+        (CreatedBy::System, 0)
+    );
+    assert!(fallback.meta.everywhere);
+}
+
+#[test]
 fn the_default_collection_is_never_deleted() {
     let rig = sharing_hub();
     rig.hub_store(DEFAULT_COLLECTION);

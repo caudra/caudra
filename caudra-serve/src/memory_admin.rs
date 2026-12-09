@@ -523,10 +523,12 @@ impl MemoryAdmin {
         Ok(MemoryJournal::open(&self.state)?)
     }
 
-    /// Gives each project memory found on disk its row, then answers the
+    /// Gives the collection every project falls back to and each project
+    /// memory found on disk its row, as a session would, then answers the
     /// catalog's revision.
     fn settled(&self, journal: &MemoryJournal) -> Result<String, AdminError> {
         let rows = journal.collections();
+        rows.ensure_shared(&Collection::fallback(), CreatedBy::System, None)?;
         for project in project_ids(&self.state).map_err(MemoryError::from)? {
             rows.ensure_local(&project_scope(&project))?;
         }

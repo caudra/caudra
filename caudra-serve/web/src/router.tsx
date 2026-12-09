@@ -8,7 +8,7 @@ import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet
 import { HubCredentialsPage } from "#web/hub-credentials/credentials-page"
 import { HubEnvPage } from "#web/env/hub-page"
 import { HubMcpPage } from "#web/mcp-servers/hub-page"
-import { NodeCredentialsPage, NodeEnvPage, NodeLibraryPage, NodeMcpPage, NodeModelsPage, NodeProvidersPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
+import { NodeCredentialsPage, NodeEnvPage, NodeLibraryPage, NodeMcpPage, NodeMemoryCollectionPage, NodeMemoryNotePage, NodeMemoryPage, NodeModelsPage, NodeProvidersPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { randomId } from "@/lib/random-id"
@@ -57,12 +57,18 @@ const nodeProvidersRoute = createRoute({ getParentRoute: () => nodeRoute, path: 
 const nodeMcpRoute = createRoute({ getParentRoute: () => nodeRoute, path: "mcp", component: NodeMcpPage })
 const nodeEnvRoute = createRoute({ getParentRoute: () => nodeRoute, path: "env", component: NodeEnvPage })
 const nodeLibraryRoute = createRoute({ getParentRoute: () => nodeRoute, path: "library", component: NodeLibraryPage })
+const nodeMemoryRoute = createRoute({ getParentRoute: () => nodeRoute, path: "memory", component: NodeMemoryPage })
+const nodeMemoryCollectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "memory/$collection", component: NodeMemoryCollectionPage })
+const nodeMemoryNoteRoute = createRoute({ getParentRoute: () => nodeRoute, path: "memory/$collection/notes/$name", component: NodeMemoryNotePage })
 const nodeSettingsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings", component: NodeSettingsPage })
 const nodeSettingsSectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings/$section", component: NodeSettingsPage })
 const hubCredentialsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/credentials", component: HubCredentialsPage })
 const hubMcpRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/mcp", component: HubMcpPage })
 const hubEnvRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/env", component: HubEnvPage })
 const hubLibraryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/library", component: lazyRouteComponent(() => import("#web/library/hub-page"), "HubLibraryPage") })
+const hubMemoryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory", component: lazyRouteComponent(() => import("#web/memory/collections-page"), "HubMemoryPage") })
+const hubMemoryCollectionRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection", component: lazyRouteComponent(() => import("#web/memory/collection-page"), "HubCollectionPage") })
+const hubMemoryNoteRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection/notes/$name", component: lazyRouteComponent(() => import("#web/memory/note-page"), "HubNotePage") })
 const hubProjectsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/projects", component: lazyRouteComponent(() => import("#web/hub-projects/projects-page"), "HubProjectsPage") })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
@@ -78,11 +84,14 @@ const routeTree = rootRoute.addChildren([
   fleetRoute.addChildren([
     nodesRoute,
     usageRoute,
-    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeUsageRoute, nodeCredentialsRoute, nodeModelsRoute, nodeProvidersRoute, nodeMcpRoute, nodeEnvRoute, nodeLibraryRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
+    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeUsageRoute, nodeCredentialsRoute, nodeModelsRoute, nodeProvidersRoute, nodeMcpRoute, nodeEnvRoute, nodeLibraryRoute, nodeMemoryRoute, nodeMemoryCollectionRoute, nodeMemoryNoteRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
     hubCredentialsRoute,
     hubMcpRoute,
     hubEnvRoute,
     hubLibraryRoute,
+    hubMemoryRoute,
+    hubMemoryCollectionRoute,
+    hubMemoryNoteRoute,
     hubProjectsRoute,
     devicesRoute,
     integrationsRoute,

@@ -1,0 +1,152 @@
+import { useCallback, useState } from "react"
+
+import { refusedOutcome, useMemoryRead } from "@/headless/use-memory-collections"
+import type { CollectionFields, CollectionPatch, MemoryCollection, MemoryNote, MemoryOwner, MemoryTarget } from "@/memory/api"
+import { projectProblem, saved, STALE_COLLECTION, subpathProblem } from "@/memory/text"
+import { useApp } from "@/store"
+
+/** One target row while it is edited, its folder empty for the whole project. */
+export interface TargetDraft {
+  project: string
+  subpath: string
+}
+
+export type FieldsDraft = Omit<CollectionFields, "targets"> & { targets: TargetDraft[] }
+
+/** Why a field cannot save, by the field the server names it with. */
+export type FieldProblems = Partial<Record<"name" | "description" | "belongs" | "excludes" | "sensitive" | "everywhere" | "targets" | "body", string>>
+
+export const EMPTY_FIELDS: FieldsDraft = { description: "", belongs: "", excludes: "", sensitive: false, everywhere: false, targets: [] }
+
+export const draftOf = (collection: MemoryCollection): FieldsDraft => ({
+  description: collection.description,
+  belongs: collection.belongs,
+  excludes: collection.excludes,
+  sensitive: collection.sensitive,
+  everywhere: collection.everywhere,
+  targets: collection.targets.map((target) => ({ project: target.project, subpath: target.subpath ?? "" })),
+})
+
+/** The targets `draft` names, none while it shows everywhere. */
+export function targetsOf(draft: FieldsDraft): MemoryTarget[] {
+  if (draft.everywhere) return []
+  return draft.targets.map((target) => {
+    const subpath = target.subpath.trim()
+    return { project: target.project.trim(), ...(subpath === "" ? {} : { subpath }) }
+  })
+}
+
+/** Why each target row of `draft` cannot save, or null for a row that may. */
+export const targetProblems = (draft: FieldsDraft): (string | null)[] =>
+  draft.everywhere ? [] : draft.targets.map((target) => projectProblem(target.project.trim()) ?? subpathProblem(target.subpath.trim()))
+
+export const fieldsOf = (draft: FieldsDraft): CollectionFields => ({ ...draft, targets: targetsOf(draft) })
+
+/** What saving `draft` over `collection` changes: each field that differs, only text for a project's own memory. */
+export function patchOf(collection: MemoryCollection, draft: FieldsDraft): CollectionPatch {
+  const next = fieldsOf(draft)
+  const patch: CollectionPatch = {}
+  for (const field of ["description", "belongs", "excludes"] as const) if (next[field] !== collection[field]) patch[field] = next[field]
+  if (collection.kind === "local") return patch
+  if (next.sensitive !== collection.sensitive) patch.sensitive = next.sensitive
+  if (next.everywhere !== collection.everywhere) patch.everywhere = next.everywhere
+  if (JSON.stringify(next.targets) !== JSON.stringify(collection.targets)) patch.targets = next.targets
+  return patch
+}
+
+/** The notes whose name holds every word of `query`, by name. */
+export function matchingNotes(notes: readonly MemoryNote[], query: string): MemoryNote[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return notes.filter((note) => words.every((word) => note.name.toLowerCase().includes(word))).sort((left, right) => left.name.localeCompare(right.name))
+}
+
+/** A form over what a collection says, starting from `initial`. */
+export function useFieldsForm(initial: FieldsDraft) {
+  const [draft, setDraft] = useState(initial)
+  const [problems, setProblems] = useState<FieldProblems>({})
+  const set = <K extends keyof FieldsDraft>(field: K, value: FieldsDraft[K]) => {
+    setDraft((current) => ({ ...current, [field]: value }))
+    setProblems(({ [field]: _, ...rest }) => rest)
+  }
+  const setTarget = (index: number, target: TargetDraft) => set("targets", draft.targets.map((old, at) => (at === index ? target : old)))
+  return {
+    draft,
+    reset: (next: FieldsDraft) => {
+      setDraft(next)
+      setProblems({})
+    },
+    set,
+    setTarget,
+    addTarget: () => set("targets", [...draft.targets, { project: "", subpath: "" }]),
+    removeTarget: (index: number) => set("targets", draft.targets.filter((_, at) => at !== index)),
+    rowProblems: targetProblems(draft),
+    problems,
+    setProblems,
+  }
+}
+
+export type FieldsForm = ReturnType<typeof useFieldsForm>
+
+/** One collection with its notes and the catalog it was read beside, whose revision a bulk action names, and a form
+ * over what it says. A save goes against the revision read; a stale one says so and offers to read it again, which
+ * drops the edits. */
+export function useMemoryCollection(owner: MemoryOwner, id: string) {
+  const client = useApp((state) => state.memoryClient)
+  const read = useCallback(async (signal?: AbortSignal) => {
+    const [detail, catalog] = await Promise.all([client.collection(owner, id, signal), client.collections(owner, signal)])
+    return { detail, catalog }
+  }, [client, owner, id])
+  const { view, reload } = useMemoryRead(owner, read)
+  const form = useFieldsForm(EMPTY_FIELDS)
+  const [base, setBase] = useState<MemoryCollection | null>(null)
+  const [problem, setProblem] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [stale, setStale] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const detail = view.state === "ready" ? view.read.detail : null
+  if (detail !== null && (base === null || base.id !== detail.id || base.revision !== detail.revision)) {
+    setBase(detail)
+    form.reset(draftOf(detail))
+    setStale(false)
+    setProblem(null)
+  }
+  const patch = base === null ? {} : patchOf(base, form.draft)
+
+  return {
+    client,
+    view,
+    detail,
+    catalog: view.state === "ready" ? view.read.catalog : null,
+    canWrite: view.state === "ready" && view.canWrite,
+    form,
+    changed: Object.keys(patch).length > 0,
+    problem,
+    notice,
+    setNotice,
+    stale,
+    saving,
+    reload,
+    save: async () => {
+      if (base === null) return
+      if (form.rowProblems.some((row) => row !== null)) return
+      setSaving(true)
+      setProblem(null)
+      setNotice(null)
+      try {
+        await client.change(owner, id, base.revision, patch)
+        setNotice(saved(id))
+        reload()
+      } catch (error) {
+        const outcome = refusedOutcome(error, STALE_COLLECTION)
+        if (outcome.done) return
+        setStale(outcome.stale)
+        if (outcome.field !== undefined) form.setProblems({ [outcome.field]: outcome.message })
+        else setProblem(outcome.message)
+      } finally {
+        setSaving(false)
+      }
+    },
+  }
+}
+
+export type MemoryCollectionPage = ReturnType<typeof useMemoryCollection>

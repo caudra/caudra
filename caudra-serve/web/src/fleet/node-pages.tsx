@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
-import { Link, Outlet, useNavigate } from "@tanstack/react-router"
+import { Link, Outlet, useNavigate, useParams } from "@tanstack/react-router"
 import { NetworkIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
 import { cn } from "cn"
 
@@ -22,6 +22,7 @@ import { APPLY_SETTING, APPLY_STRATEGY } from "@/bulk/words"
 import { useFleetCredentials } from "@/headless/use-credentials"
 import { useNodeOperations } from "@/headless/use-node-library"
 import { LIBRARY_READ_OPERATION } from "@/library/api"
+import { MEMORY_READ_OPERATION } from "@/memory/api"
 import { READ_PROVIDERS } from "@/providers/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { CREDENTIALS_NOT_READ, LOADING_CREDENTIALS, LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_CREDENTIALS, selectAll, type NodeSection } from "@/nodes/fleet"
@@ -44,8 +45,14 @@ const EnvPage = lazy(() => import("#web/env/node-env-page").then((module) => ({ 
 const SettingsPage = lazy(() => import("#web/settings/settings-page").then((module) => ({ default: module.SettingsPage })))
 const CredentialPools = lazy(() => import("#web/credentials/pools").then((module) => ({ default: module.CredentialPools })))
 const LibraryPage = lazy(() => import("#web/library/node-library-page").then((module) => ({ default: module.NodeLibraryPage })))
+const MemoryPage = lazy(() => import("#web/memory/collections-page").then((module) => ({ default: module.NodeMemoryPage })))
+const MemoryCollection = lazy(() => import("#web/memory/collection-page").then((module) => ({ default: module.CollectionView })))
+const MemoryNote = lazy(() => import("#web/memory/note-page").then((module) => ({ default: module.NoteView })))
 const ProvidersPage = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.ProvidersPage })))
-const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", usage: "node-usage", credentials: "node-credentials", models: "node-models", providers: "node-providers", mcp: "node-mcp", env: "node-env", library: "node-library", settings: "node-settings" }
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", usage: "node-usage", credentials: "node-credentials", models: "node-models", providers: "node-providers", mcp: "node-mcp", env: "node-env", library: "node-library", memory: "node-memory", settings: "node-settings" }
+
+/** The operation a node lists for each section that only some nodes answer. */
+const SECTION_OPERATIONS: Partial<Record<NodeSection, string>> = { library: LIBRARY_READ_OPERATION, memory: MEMORY_READ_OPERATION, providers: READ_PROVIDERS }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {
@@ -177,7 +184,10 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   const section = useNodeSection()
   useListedNodes()
   const operations = useNodeOperations(id)
-  const shownSections = NODE_SECTIONS.filter((shown) => shown === section || (shown === "library" ? operations.includes(LIBRARY_READ_OPERATION) : shown === "providers" ? operations.includes(READ_PROVIDERS) : true))
+  const shownSections = NODE_SECTIONS.filter((shown) => {
+    const needed = SECTION_OPERATIONS[shown]
+    return shown === section || needed === undefined || operations.includes(needed)
+  })
   const known = id === SELF_NODE || node !== undefined
   if (id === null || (listed && !known)) {
     return <EmptyState icon={NetworkIcon} data-testid="no-such-node">{NO_SUCH_NODE}</EmptyState>
@@ -313,6 +323,38 @@ export function NodeMcpPage() {
   return (
     <Suspense fallback={null}>
       <McpServersPage key={id} node={id} />
+    </Suspense>
+  )
+}
+
+export function NodeMemoryPage() {
+  const { id } = useRoutedNode()
+  if (id === null) return null
+  return (
+    <Suspense fallback={null}>
+      <MemoryPage key={id} node={id} />
+    </Suspense>
+  )
+}
+
+export function NodeMemoryCollectionPage() {
+  const { id } = useRoutedNode()
+  const { collection } = useParams({ strict: false })
+  if (id === null || collection === undefined) return null
+  return (
+    <Suspense fallback={null}>
+      <MemoryCollection key={`${id}/${collection}`} owner={id} id={collection} />
+    </Suspense>
+  )
+}
+
+export function NodeMemoryNotePage() {
+  const { id } = useRoutedNode()
+  const { collection, name } = useParams({ strict: false })
+  if (id === null || collection === undefined || name === undefined) return null
+  return (
+    <Suspense fallback={null}>
+      <MemoryNote key={`${id}/${collection}/${name}`} owner={id} collection={collection} name={name} />
     </Suspense>
   )
 }

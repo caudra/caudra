@@ -1,0 +1,172 @@
+import { z } from "zod"
+
+import { signedIn } from "@/lib/api"
+import { nodePrefix, type NodeId } from "@/lib/node"
+import type { Fetch, TokenStorage } from "@/store/shell"
+
+const JSON_TYPE = "application/json"
+export const HUB_MEMORY_PATH = "/api/memory"
+const NODE_MEMORY_PATH = "/manage/memory"
+export const HUB_MEMORY_ASSIGNMENTS_PATH = `${HUB_MEMORY_PATH}/assignments`
+/** The operations a node lists for what its Memory page may do. */
+export const MEMORY_READ_OPERATION = "memory.read"
+export const MEMORY_WRITE_OPERATION = "memory.write"
+/** What a project's own memory's id starts with. */
+export const LOCAL_PREFIX = "local:"
+/** The collection every project falls back to, which stays. */
+export const DEFAULT_COLLECTION = "default"
+/** The most notes one bulk action names. */
+export const MAX_BULK_ITEMS = 1024
+
+/** Whose memory a request reaches: a node's through the hub's `/manage` forwarding, or with `HUB_MEMORY` the hub's own
+ * device API, which alone shares collections with nodes. */
+export const HUB_MEMORY = null
+export type MemoryOwner = NodeId | typeof HUB_MEMORY
+
+export const memoryRoot = (owner: MemoryOwner) => (owner === HUB_MEMORY ? HUB_MEMORY_PATH : `${nodePrefix(owner)}${NODE_MEMORY_PATH}`)
+export const collectionsPath = (owner: MemoryOwner) => `${memoryRoot(owner)}/collections`
+export const collectionPath = (owner: MemoryOwner, id: string) => `${collectionsPath(owner)}/${encodeURIComponent(id)}`
+export const notePath = (owner: MemoryOwner, id: string, name: string) => `${collectionPath(owner, id)}/notes/${encodeURIComponent(name)}`
+export const bulkPath = (owner: MemoryOwner) => `${memoryRoot(owner)}/bulk`
+
+const memberSchema = z.object({ id: z.string(), label: z.string(), online: z.boolean(), memory_allowed: z.boolean() })
+export type MemoryNode = z.infer<typeof memberSchema>
+
+const targetSchema = z.object({ project: z.string(), subpath: z.string().optional() })
+export type MemoryTarget = z.infer<typeof targetSchema>
+
+const collectionSchema = z.object({
+  id: z.string(),
+  /** The state directory name of the project a local collection is. */
+  project: z.string().optional(),
+  kind: z.enum(["local", "shared"]),
+  description: z.string(),
+  belongs: z.string(),
+  excludes: z.string(),
+  sensitive: z.boolean(),
+  everywhere: z.boolean(),
+  targets: z.array(targetSchema),
+  created_by: z.string(),
+  origin_node: z.string().nullish(),
+  created_ms: z.number(),
+  updated_ms: z.number(),
+  revision: z.number(),
+  note_count: z.number(),
+  bytes: z.number(),
+  members: z.array(memberSchema),
+  /** The hub the machine mirrors it from, whose row it is. */
+  mirrored_from: z.string().optional(),
+})
+export type MemoryCollection = z.infer<typeof collectionSchema>
+
+const catalogSchema = z.object({ revision: z.string(), collections: z.array(collectionSchema) })
+export type MemoryCatalog = z.infer<typeof catalogSchema>
+
+const originSchema = z.object({
+  kind: z.enum(["session", "external", "import", "learner", "dream", "revert", "synced"]),
+  session: z.string().optional(),
+  run: z.number().optional(),
+})
+export type NoteOrigin = z.infer<typeof originSchema>
+
+const noteSchema = z.object({ name: z.string(), bytes: z.number(), revision: z.number(), updated_ms: z.number(), origin: originSchema, model: z.string().optional() })
+export type MemoryNote = z.infer<typeof noteSchema>
+
+const detailSchema = collectionSchema.extend({ notes: z.array(noteSchema) })
+export type MemoryCollectionDetail = z.infer<typeof detailSchema>
+
+const noteTextSchema = noteSchema.extend({ body: z.string() })
+export type MemoryNoteText = z.infer<typeof noteTextSchema>
+
+const bulkOutcomeSchema = z.enum(["moved", "deleted", "stale", "taken", "missing", "refused"])
+export type BulkOutcome = z.infer<typeof bulkOutcomeSchema>
+const bulkReplySchema = z.object({
+  results: z.array(z.object({ collection: z.string(), name: z.string(), outcome: bulkOutcomeSchema, detail: z.string().optional() })),
+})
+export type MemoryBulkResult = z.infer<typeof bulkReplySchema>["results"][number]
+
+const assignmentsSchema = z.object({
+  revision: z.string(),
+  assignments: z.array(z.object({ collection: z.string(), nodes: z.array(z.string()) })),
+  nodes: z.array(memberSchema),
+})
+export type MemoryAssignments = z.infer<typeof assignmentsSchema>
+
+const memberOutcomeSchema = z.enum(["added", "removed", "unchanged", "refused"])
+export type MemberOutcome = z.infer<typeof memberOutcomeSchema>
+const assignedSchema = z.object({
+  revision: z.string(),
+  results: z.array(z.object({ collection: z.string(), node: z.string(), outcome: memberOutcomeSchema, reason: z.string().optional() })),
+})
+export type MemberResult = z.infer<typeof assignedSchema>["results"][number]
+
+/** What a collection says that an operator may change: text, and for a shared one where it shows. */
+export interface CollectionFields {
+  description: string
+  belongs: string
+  excludes: string
+  sensitive: boolean
+  everywhere: boolean
+  targets: MemoryTarget[]
+}
+
+export type CollectionDraft = CollectionFields & { name: string }
+export type CollectionPatch = Partial<CollectionFields>
+
+export interface BulkItem {
+  collection: string
+  name: string
+  revision: number
+}
+
+export type BulkRequest = { action: "move"; to: string; items: BulkItem[] } | { action: "delete"; items: BulkItem[] }
+
+export interface AssignmentChange {
+  collection: string
+  add: string[]
+  remove: string[]
+}
+
+export interface MemoryClient {
+  collections: (owner: MemoryOwner, signal?: AbortSignal) => Promise<MemoryCatalog>
+  collection: (owner: MemoryOwner, id: string, signal?: AbortSignal) => Promise<MemoryCollectionDetail>
+  /** Creates a shared collection on the hub, refused when one of its name exists. */
+  create: (draft: CollectionDraft) => Promise<MemoryCollection>
+  /** Changes what collection `id` says while its row is at `revision`. */
+  change: (owner: MemoryOwner, id: string, revision: number, patch: CollectionPatch) => Promise<MemoryCollection>
+  /** Deletes shared collection `id` on the hub at `revision`, its notes too when `withNotes`. */
+  remove: (id: string, revision: number, withNotes: boolean) => Promise<void>
+  note: (owner: MemoryOwner, id: string, name: string, signal?: AbortSignal) => Promise<MemoryNoteText>
+  /** Writes note `name` at `revision`, or creates it when `revision` is null. */
+  writeNote: (owner: MemoryOwner, id: string, name: string, revision: number | null, body: string) => Promise<MemoryNoteText>
+  deleteNote: (owner: MemoryOwner, id: string, name: string, revision: number) => Promise<void>
+  /** Moves or deletes many notes while the catalog reads at `catalogRevision`. */
+  bulk: (owner: MemoryOwner, catalogRevision: string, request: BulkRequest) => Promise<MemoryBulkResult[]>
+  assignments: (signal?: AbortSignal) => Promise<MemoryAssignments>
+  /** Adds and removes nodes of shared collections while the catalog reads at `catalogRevision`. */
+  assign: (catalogRevision: string, changes: AssignmentChange[]) => Promise<{ revision: string; results: MemberResult[] }>
+}
+
+export function memoryClient(fetch: Fetch, storage: TokenStorage): MemoryClient {
+  const send = signedIn(fetch, storage)
+  const read = async (path: string, signal?: AbortSignal) => (await send(path, { signal })).json()
+  const json = async (path: string, method: string, body: unknown, precondition: Record<string, string>) =>
+    (await send(path, { method, headers: { "Content-Type": JSON_TYPE, ...precondition }, body: JSON.stringify(body) })).json()
+  const absent = { "If-None-Match": "*" }
+  const at = (revision: number | string) => ({ "If-Match": `"${revision}"` })
+  return {
+    collections: async (owner, signal) => catalogSchema.parse(await read(collectionsPath(owner), signal)),
+    collection: async (owner, id, signal) => detailSchema.parse(await read(collectionPath(owner, id), signal)),
+    create: async (draft) => collectionSchema.parse(await json(collectionsPath(HUB_MEMORY), "POST", draft, absent)),
+    change: async (owner, id, revision, patch) => collectionSchema.parse(await json(collectionPath(owner, id), "PATCH", patch, at(revision))),
+    remove: async (id, revision, withNotes) => {
+      await send(`${collectionPath(HUB_MEMORY, id)}${withNotes ? "?with_notes=true" : ""}`, { method: "DELETE", headers: at(revision) })
+    },
+    note: async (owner, id, name, signal) => noteTextSchema.parse(await read(notePath(owner, id, name), signal)),
+    writeNote: async (owner, id, name, revision, body) => noteTextSchema.parse(await json(notePath(owner, id, name), "PUT", { body }, revision === null ? absent : at(revision))),
+    deleteNote: async (owner, id, name, revision) => { await send(notePath(owner, id, name), { method: "DELETE", headers: at(revision) }) },
+    bulk: async (owner, catalogRevision, request) => bulkReplySchema.parse(await json(bulkPath(owner), "POST", request, at(catalogRevision))).results,
+    assignments: async (signal) => assignmentsSchema.parse(await read(HUB_MEMORY_ASSIGNMENTS_PATH, signal)),
+    assign: async (catalogRevision, changes) => assignedSchema.parse(await json(HUB_MEMORY_ASSIGNMENTS_PATH, "POST", { changes }, at(catalogRevision))),
+  }
+}

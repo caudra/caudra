@@ -48,6 +48,8 @@
   "hub-env": "serve#hub-env-and-secrets",
   "library": "serve#hub-library",
   "node-library": "serve#node-skills-and-prompts",
+  "memory": "memory#sync-through-a-hub-experimental",
+  "node-memory": "memory#global-memory",
   "library-import": "serve#import-and-upload",
   "library-bulk": "serve#bulk-actions",
   "projects": "projects#hubs-and-nodes",
