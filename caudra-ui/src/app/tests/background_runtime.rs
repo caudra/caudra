@@ -1,9 +1,14 @@
 use super::hook_runtime::LinkedHooks;
+#[cfg(unix)]
 use super::remote_tasks::Following;
 use super::{AUTH_REQUEST, pending_answer};
+#[cfg(unix)]
 use std::cell::RefCell;
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,7 +18,9 @@ use std::time::{Duration, Instant};
 use caudra_agent::background::{BackgroundTasks, ShellJobMetadata};
 use caudra_agent::context::{ContextKey, ContextSnapshot};
 use caudra_agent::headless::PickHold;
-use caudra_agent::native::{QueueAsk, RemoteTasks, WireTaskSections};
+use caudra_agent::native::QueueAsk;
+#[cfg(unix)]
+use caudra_agent::native::{RemoteTasks, WireTaskSections};
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
 use caudra_agent::restart::NUDGE_OPEN;
 use caudra_agent::session::control::{
@@ -23,7 +30,9 @@ use caudra_agent::session::control::{
     SessionControl, SessionRequest, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
     TaskOperation, TaskTarget, Transition, TransitionReceipt,
 };
-use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery};
+use caudra_agent::session::query::SessionQuery;
+#[cfg(unix)]
+use caudra_agent::session::query::{QueryAnswer, Revisioned};
 use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::transition::Swap;
 use caudra_agent::session::{BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange};
@@ -87,9 +96,11 @@ use crate::repaint::{
     Dirty,
     expect::{OWED, QUIET},
 };
+#[cfg(unix)]
+use crate::test_host::opener_hosted;
 use crate::test_host::{
-    Tab, app_session, attaching, lease, opener_hosted, runtime_answers, runtime_btw_prompt,
-    runtime_cancels, runtime_queue,
+    Tab, app_session, attaching, lease, runtime_answers, runtime_btw_prompt, runtime_cancels,
+    runtime_queue,
 };
 
 const NO_HISTORY_HERE: &str = "a test reaches the subagent history of whoever runs its session";
@@ -116,6 +127,7 @@ const COMPACT_COMMAND: &str = "/compact";
 const TIMEOUT: Duration = Duration::from_secs(30);
 const COPIED_WITHIN: Duration = Duration::from_secs(5);
 const STOP_UNSETTLED: &str = "a tab sees its session's stopped tasks settle";
+#[cfg(unix)]
 const FIRST_RUN_UNFOLLOWED: &str = "a joined tab follows the first run it prompts to its end";
 const FAILED: &str = "failed";
 const RETRY_TASK: &str = "Retry the audit using its existing context.";
@@ -123,9 +135,12 @@ const NEXT_TASK_DRAFT: &str = "Keep this newer guidance.";
 const ADMISSION_FAILED: &str = "The continued task could not start.";
 const HELD_CALL: &str = "held-continuation";
 const ONE_CONTINUATION: &str = "the test admits one continuation";
+#[cfg(unix)]
 const NOT_CONTINUED: &str = "guidance to a failed task continues it";
+#[cfg(unix)]
 const UNFOLLOWED: &str =
     "a remote tab must follow the continuation its host started with the tab's guidance";
+#[cfg(unix)]
 const DRAFT_KEPT: &str = "a continued run the tab lists late still drops the draft that started it";
 const RESUME_MAX_AGE_HOURS: u64 = 24;
 const RESUMED_HEADING: &str = "# Resumed after interruption: main turn";
@@ -687,6 +702,7 @@ async fn comes_to_hold(reached: impl Fn() -> bool) -> bool {
 /// A tab joined to a session its host owns, with no tab of the host's running it, shows the
 /// first run it prompts as its own: the host numbers the run past the one the tab is on, as a
 /// tab's own runtime does.
+#[cfg(unix)]
 #[test]
 fn a_tab_joined_to_a_session_its_host_owns_follows_the_first_run_it_prompts() {
     smol::block_on(bounded(async {
@@ -2092,6 +2108,7 @@ fn a_plan_prompt_asks_how_it_runs_once_the_session_left_plan_for_a_build_run() {
     }));
 }
 
+#[cfg(unix)]
 const STATE_DIR_MODE: u32 = 0o700;
 const ENTERED_PLAN_UNRUN: &str =
     "a tab entering Plan must prompt in no plan its session cannot read";
@@ -2105,6 +2122,7 @@ fn a_tab_entering_plan_prompts_in_no_plan_its_session_cannot_read() {
         let (mut app, handles, _history, requests, _tab) = live_app(false);
         let tab_machine = TempDir::new().unwrap();
         if !app.runtime_in_process {
+            #[cfg(unix)]
             fs::set_permissions(tab_machine.path(), Permissions::from_mode(STATE_DIR_MODE))
                 .unwrap();
             app.storage = StateDir::from_path(tab_machine.path().into());
@@ -2487,6 +2505,7 @@ const REVISED_PLAN_TEXT: &str = "Ship the parser once the flag has soaked a week
 const PLAN_READ_CALL: &str = "read-the-plan";
 const PLAN_FILE: &str = "plan.md";
 /// The plan tool reads only an owner-only plan file.
+#[cfg(unix)]
 const PLAN_FILE_MODE: u32 = 0o600;
 const SELECTED_THINKING: ThinkingConfig = ThinkingConfig::Budget(4_096);
 const PROMPTED_RUN_BEGUN: &str =
@@ -3037,6 +3056,7 @@ const AUTOPILOT_CHECKIN_MISCOUNTED: &str =
 fn draft_plan(app: &mut App) {
     let path = Path::new(&app.state.session.cwd).join(PLAN_FILE);
     fs::write(&path, PLAN_TEXT).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&path, Permissions::from_mode(PLAN_FILE_MODE)).unwrap();
     app.state.plan = PlanState::Drafting(path);
 }
@@ -4461,6 +4481,7 @@ impl CommandHook {
 
     /// Guides the task through `runtime`, and hands the test the tab's reply with the
     /// runtime's answer, for the test to deliver.
+    #[cfg(unix)]
     fn relayed(
         runtime: Arc<dyn SessionControl>,
         relay: flume::Sender<Relayed<TaskGuideReceipt>>,
@@ -4495,6 +4516,7 @@ impl CommandHook {
 
     /// Asks `runtime` each read of the session, and hands the test the tab's reply with the
     /// runtime's answer, for the test to deliver.
+    #[cfg(unix)]
     pub(super) fn queries_relayed(
         runtime: Arc<dyn SessionControl>,
         relay: flume::Sender<Relayed<Revisioned<QueryAnswer>>>,
@@ -4522,10 +4544,12 @@ impl CommandHook {
 }
 
 /// The tab's reply to a command, and the runtime's answer to it.
+#[cfg(unix)]
 pub(super) type Relayed<T> = (ControlReply<T>, flume::Receiver<Result<T, ControlError>>);
 
 /// Hands `runtime` the command `command` builds, and `relay` the tab's `reply` with the
 /// runtime's answer.
+#[cfg(unix)]
 fn relay_through<T>(
     runtime: &dyn SessionControl,
     command: impl FnOnce(ControlReply<T>) -> SessionCommand,
@@ -4610,6 +4634,7 @@ fn a_continuation_that_never_starts_flashes_and_frees_the_composer(
 
 /// A remote tab sent guidance to a task its host listed as running, which settled before the
 /// guidance reached it, so the host continues it.
+#[cfg(unix)]
 #[test]
 fn a_remote_guide_the_host_continues_is_followed_as_the_tabs_continuation() {
     smol::block_on(bounded(async {
@@ -4645,6 +4670,7 @@ fn a_remote_guide_the_host_continues_is_followed_as_the_tabs_continuation() {
 /// A joined tab's host answers a continuation over the link ahead of the task frames that list
 /// the continued run. The test lists the session's tasks for the tab itself, and delivers the
 /// answer first.
+#[cfg(unix)]
 #[test]
 fn a_continuation_answered_before_its_run_is_listed_settles_once_it_is() {
     smol::block_on(bounded(async {

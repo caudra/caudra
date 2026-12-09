@@ -99,7 +99,7 @@ impl SystemPromptModal {
         self.open
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn edited(&self) -> bool {
         self.edited
     }

@@ -40,6 +40,8 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
+#[cfg(target_os = "linux")]
+use super::DIRECT_GATHER_PATH;
 use super::api::{CONNECT_DISABLE_PATH, CONNECT_PATH};
 use super::direct::REQUEST_REJECTED;
 use super::limits::PER_NETWORK;
@@ -50,9 +52,8 @@ use super::relay_tests::{
     WORKBENCH_SOCKET, WRONG_TICKET, https_url, polled,
 };
 use super::{
-    ConnectState, ConnectStatus, DIRECT_GATHER_PATH, DIRECT_PUNCH_PATH, HTTPS_PORT,
-    LINK_GATHER_PATH, PUNCH_IN, PUNCH_ROUND_HEADER, PeerPaths, PunchOffer, TOO_MANY_PUNCHES,
-    offered_candidates,
+    ConnectState, ConnectStatus, DIRECT_PUNCH_PATH, HTTPS_PORT, LINK_GATHER_PATH, PUNCH_IN,
+    PUNCH_ROUND_HEADER, PeerPaths, PunchOffer, TOO_MANY_PUNCHES, offered_candidates,
 };
 use crate::acp_socket::{ACP_PROTOCOL, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
 use crate::addresses::{ADDRESSES_PATH, Addresses};

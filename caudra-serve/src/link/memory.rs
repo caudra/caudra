@@ -107,7 +107,7 @@ impl LinkHub {
     }
 
     /// Whether node `id` has its memory channel open.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn syncs_memory(&self, id: &str) -> bool {
         self.memory.get().is_some_and(|memory| {
             memory
@@ -645,8 +645,10 @@ impl NodeMemory {
         controller: String,
         policy: &LiveNodePolicy,
     ) -> Option<JoinHandle<()>> {
-        let Hub::Paired { id, .. } = hub else {
-            return None;
+        let id = match hub {
+            Hub::Paired { id, .. } => id,
+            #[cfg(unix)]
+            Hub::Local(_) | Hub::Node(_) => return None,
         };
         Some(tokio::spawn(keep_in_step(
             self.state.clone(),

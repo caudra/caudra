@@ -1758,6 +1758,8 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::peers::{ReleaseRequest, ReleaseWhen};
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
+    #[cfg(unix)]
+    use caudra_agent::session::SessionSnapshot;
     use caudra_agent::session::anchor::HistoryAnchor;
     use caudra_agent::session::changes::{ChangeStores, REPEAT_TO_CONFIRM, REVERT_ADOPTED};
     use caudra_agent::session::control::{
@@ -1773,9 +1775,7 @@ mod tests {
     #[cfg(unix)]
     use caudra_agent::session::control::{Departed, LeaveOrder};
     use caudra_agent::session::persist::SessionWriter;
-    use caudra_agent::session::{
-        SessionEvent, SessionReadResources, SessionSnapshot, SessionStateChange,
-    };
+    use caudra_agent::session::{SessionEvent, SessionReadResources, SessionStateChange};
     #[cfg(unix)]
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::worktree::{

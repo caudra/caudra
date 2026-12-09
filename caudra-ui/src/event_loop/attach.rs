@@ -882,44 +882,65 @@ fn compose(app: &mut App, ForkDraft { text, images }: ForkDraft) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     mod remote_peers;
+    #[cfg(unix)]
     mod running;
 
+    #[cfg(unix)]
     use std::collections::HashMap;
+    #[cfg(unix)]
     use std::fs;
     use std::path::PathBuf;
+    #[cfg(unix)]
     use std::slice;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::sync::{OnceLock, Weak};
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     use caudra_acp::native::{
         FORK_ADOPTION_INTENT, HostPlanHandoff, IMPLEMENT_INTENT, NO_HOST_LUA, Resolving,
     };
+    #[cfg(unix)]
     use caudra_acp::{AcpHost, HostLua, NativeAttachment, Open, Publication, TabParams};
+    use caudra_agent::McpSnapshotReader;
+    #[cfg(unix)]
     use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawTransport};
+    #[cfg(unix)]
     use caudra_agent::mcp::resources::ResourceLists;
+    #[cfg(unix)]
     use caudra_agent::mcp::{completing_stub_session, start_with_config};
     use caudra_agent::native::{
         WireDirectory, WireDirectoryNode, WireDirectorySession, WirePaneState,
     };
     use caudra_agent::peers::ReleaseWhen;
+    #[cfg(unix)]
     use caudra_agent::session::control::{
         ForkDraft, ForkedSession, HostFork, HostImplemented, QueuedMessage,
     };
+    #[cfg(unix)]
     use caudra_agent::tools::native::plan::PlanTarget;
-    use caudra_agent::{
-        AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, McpSnapshotReader, SubagentInfo,
-    };
+    #[cfg(unix)]
+    use caudra_agent::{AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, SubagentInfo};
+    #[cfg(unix)]
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
     use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::LuaCommandReader;
+    #[cfg(unix)]
     use caudra_providers::provider::Provider;
+    #[cfg(unix)]
     use caudra_providers::{HistoryItemKind, Message};
+    #[cfg(unix)]
     use caudra_storage::StateDir;
     use caudra_storage::id::{AgentId, CommissionId, SessionId};
     use caudra_storage::messages::{Approval, Commission, CommissionLive, CommissionState};
+    #[cfg(unix)]
     use caudra_storage::sessions::{SessionLease, StoredMode};
+    #[cfg(unix)]
     use caudra_storage::version::UpdateChannel;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
@@ -928,40 +949,60 @@ mod tests {
     use test_case::test_case;
 
     use super::super::watch::{CommissionDesk, DeskError, OwnerCommission};
+    #[cfg(unix)]
     use super::{
-        ATTACH_FAILED, ATTACH_USAGE, Access, AttachLister, Attachments, DETACHED, DETAIL_SEPARATOR,
-        FORK_FAILED, ForkedOnHost, IMPLEMENT_FAILED, LINK_LOST, MOVE_FAILED, NO_ATTACHER, NO_MOVER,
-        NOT_LISTED, NOT_REMOTE, REOPENED, RUNS_ELSEWHERE, ServerMover, SessionAddress, TabAttacher,
-        completions,
+        ATTACH_FAILED, DETACHED, FORK_FAILED, ForkedOnHost, IMPLEMENT_FAILED, LINK_LOST,
+        NOT_REMOTE, REOPENED, RUNS_ELSEWHERE,
     };
+    use super::{
+        ATTACH_USAGE, Access, AttachLister, Attachments, DETAIL_SEPARATOR, MOVE_FAILED,
+        NO_ATTACHER, NO_MOVER, NOT_LISTED, ServerMover, SessionAddress, TabAttacher, completions,
+    };
+    #[cfg(unix)]
     use crate::agent::AgentHandles;
+    #[cfg(unix)]
+    use crate::app::App;
+    use crate::app::Msg;
+    #[cfg(unix)]
     use crate::app::tests::{PendingProvider, plan_app, test_app};
-    use crate::app::{App, Msg};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
     use crate::components::commission_watch::{
         CommissionWatch, GUIDED, LIVE_VIEW_READ_ONLY_UNSUPPORTED, NO_STEERING, NOT_WATCHING, Steer,
-        UNAVAILABLE, UNKNOWN_MACHINE, UNTRUSTED, Unavailable, WHOLE_SESSION, WatchRequest,
+        UNAVAILABLE, Unavailable, WatchRequest,
     };
-    use crate::components::{Action, ExitRequest, PlanHandoff, Status, key, test_model};
+    #[cfg(unix)]
+    use crate::components::commission_watch::{UNKNOWN_MACHINE, UNTRUSTED, WHOLE_SESSION};
+    use crate::components::{Action, key};
+    #[cfg(unix)]
+    use crate::components::{ExitRequest, PlanHandoff, Status, test_model};
     use crate::event_loop::config_reload::tests::tab_roots_only;
+    #[cfg(unix)]
+    use crate::event_loop::tests::{captured_plan_action, plan_spawn_context};
     use crate::event_loop::tests::{
-        captured_plan_action, drive_while, idle_runtime_with_context, plan_spawn_context,
-        quiet_event_loop, undrawn_terminal,
+        drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
     use crate::event_loop::{EventLoop, SpawnCtx};
+    #[cfg(unix)]
     use crate::test_host::{
         RemoteLinks, Tab, host_tab_on, remote_opener, remote_opener_cut, serving_host,
     };
+    #[cfg(unix)]
     use crate::{AppSession, RunOutcome, TabOpener, finish_run};
 
     const NODE: &str = "node-key";
+    #[cfg(unix)]
     const HOSTED_PROMPT: &str = "what the host's session holds";
+    #[cfg(unix)]
     const NEVER_LANDED: &str = "the remote tab never opened";
+    #[cfg(unix)]
     const ELSEWHERE: &str = "/elsewhere";
     const SERVER_REFUSAL: &str = "The terminal holding this session kept it";
+    #[cfg(unix)]
     const FORK_DRAFT: &str = "the prompt the fork left out";
+    #[cfg(unix)]
     const FORK_WARNING: &str = "The plan was not copied";
+    #[cfg(unix)]
     const COMPOSED: &str = "what the tab was writing when its link dropped";
     const NODE_LABEL: &str = "laptop";
     const LISTED_TITLE: &str = "Fix the parser";
@@ -969,21 +1010,33 @@ mod tests {
     const LIST_REFUSAL: &str = "no hub answered";
     const PREFIX_CHARS: usize = 3;
     const PASS_DEADLINE: Duration = Duration::from_secs(5);
+    #[cfg(unix)]
     const IDLE_PASSES: usize = 8;
+    #[cfg(unix)]
     const HOSTED_MCP_PROMPT: &str = "review";
+    #[cfg(unix)]
     const HOSTED_MCP_SERVER: &str = "docs";
+    #[cfg(unix)]
     const MCP_CHANGE_UNSEEN: &str =
         "a remote tab must show its host's MCP servers and follow them when they change";
+    #[cfg(unix)]
     const GUIDED_TASK: &str = "guided-task";
+    #[cfg(unix)]
     const GUIDANCE: &str = "check the parser too";
+    #[cfg(unix)]
     const GUIDANCE_UNLISTED: &str = "a remote tab must list its host's task guidance once it opens";
+    #[cfg(unix)]
     const RESTART_LOST_ATTACHMENTS: &str =
         "an update must retain the current remote session addresses";
+    #[cfg(unix)]
     const NODE_UNREACHABLE: &str = "node is unreachable";
+    #[cfg(unix)]
     const IMPLEMENT_NEVER_LANDED: &str = "the host's implementation never reached the remote tab";
+    #[cfg(unix)]
     const IMPLEMENT_PLAN_FILE: &str = "implementation-plan.md";
 
     /// A session another process runs and shows its hubs, with what it holds so far.
+    #[cfg(unix)]
     struct Hosted {
         host: Arc<AcpHost>,
         handles: AgentHandles,
@@ -991,6 +1044,7 @@ mod tests {
         _publication: Publication,
     }
 
+    #[cfg(unix)]
     impl Hosted {
         fn start() -> Self {
             Self::serving(None)
@@ -1075,6 +1129,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn attacher_over(opener: TabOpener) -> TabAttacher {
         Arc::new(move |address: SessionAddress, tab, _| {
             opener(
@@ -1110,6 +1165,7 @@ mod tests {
         run(&mut event_loop);
     }
 
+    #[cfg(unix)]
     fn attach(event_loop: &mut EventLoop<'_>, address: &SessionAddress) {
         event_loop.dispatch(0, vec![Action::Attach(address.clone())]);
         let tabs = event_loop.sessions.len();
@@ -1124,6 +1180,7 @@ mod tests {
             .map(str::to_owned)
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_attached_session_opens_in_a_focused_tab_showing_what_its_host_holds() {
         let hosted = Hosted::start();
@@ -1152,6 +1209,7 @@ mod tests {
         hosted.stop();
     }
 
+    #[cfg(unix)]
     #[test]
     fn detaching_closes_only_a_remote_tab_and_its_session_runs_on() {
         let hosted = Hosted::start();
@@ -1183,6 +1241,7 @@ mod tests {
         hosted.stop();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_remote_tab_refuses_what_only_its_host_may_change() {
         let hosted = Hosted::start();
@@ -1203,10 +1262,12 @@ mod tests {
         hosted.stop();
     }
 
+    #[cfg(unix)]
     fn new_session(_: &mut App) -> Action {
         Action::RequestNewSession
     }
 
+    #[cfg(unix)]
     fn hosted_handoff(planner: &mut App, hosted: &Hosted) -> PlanHandoff {
         plan_spawn_context(planner);
         let mut handoff = captured_plan_action(planner);
@@ -1216,6 +1277,7 @@ mod tests {
         handoff
     }
 
+    #[cfg(unix)]
     #[test_case(new_session; "new_session")]
     fn a_remote_tab_refuses_a_fresh_session_and_keeps_its_hosts(asked: fn(&mut App) -> Action) {
         let hosted = Hosted::start();
@@ -1243,6 +1305,7 @@ mod tests {
         hosted.stop();
     }
 
+    #[cfg(unix)]
     struct PlanHost {
         params: TabParams,
         warning: bool,
@@ -1251,6 +1314,7 @@ mod tests {
         publications: Arc<Mutex<Vec<(NativeAttachment, Publication)>>>,
     }
 
+    #[cfg(unix)]
     impl HostLua for PlanHost {
         fn click(&self, _: u64, _: usize) -> Resolving<bool> {
             Box::pin(async { Ok(false) })
@@ -1312,6 +1376,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test_case(false, false; "idle_tab_switches_session")]
     #[test_case(true, false; "busy_tab_opens_another_tab")]
     #[test_case(false, true; "host_warning_is_shown")]
@@ -1419,6 +1484,7 @@ mod tests {
         hosted.stop();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_remote_clear_and_implement_refusal_keeps_the_source_tab() {
         let hosted = Hosted::start();
@@ -1447,6 +1513,7 @@ mod tests {
         hosted.stop();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_remote_tabs_plain_implement_runs_on_its_host() {
         let hosted = Hosted::start();
@@ -1475,6 +1542,7 @@ mod tests {
 
     /// R-CMCP: a remote tab offers the prompts of the MCP servers its host runs, never those of
     /// its own process.
+    #[cfg(unix)]
     #[test]
     fn a_remote_tab_offers_its_hosts_mcp_prompts() {
         let servers =
@@ -1512,6 +1580,7 @@ mod tests {
 
     /// R-CMCP: a remote tab follows its host's MCP servers as they change, with nothing else on
     /// the link to carry the change.
+    #[cfg(unix)]
     #[test]
     fn a_remote_tab_follows_its_hosts_mcp_servers_as_they_change() {
         let idle = RawServerConfig {
@@ -1553,6 +1622,7 @@ mod tests {
         assert_eq!(followed, (1, 0), "{MCP_CHANGE_UNSEEN}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_shutdown_names_the_remote_tabs_and_keeps_only_its_own() {
         let hosted = Hosted::start();
@@ -1579,6 +1649,7 @@ mod tests {
         hosted.stop();
     }
 
+    #[cfg(unix)]
     #[test_case(false; "reattaches_to_host")]
     #[test_case(true; "unreachable_node_never_becomes_local")]
     fn update_restart_restores_attached_tabs(unreachable: bool) {
@@ -1710,6 +1781,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn attach_alone_opens_the_picker_and_its_choice_opens_in_a_remote_tab() {
         let hosted = Hosted::start();
@@ -1803,6 +1875,7 @@ mod tests {
         })
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_session_moved_to_the_server_opens_again_in_a_remote_tab() {
         let hosted = Hosted::start();
@@ -1862,6 +1935,7 @@ mod tests {
 
     /// A fork the host made opens in a remote tab of its own at the same node, with the draft
     /// the fork handed back in its composer and the host's warning said on it.
+    #[cfg(unix)]
     #[test]
     fn a_fork_the_host_made_opens_in_a_remote_tab_with_its_draft_and_warning() {
         let hosted = Hosted::start();
@@ -1896,6 +1970,7 @@ mod tests {
 
     /// A remote tab forks on its host, never in this process, and a fork the host refuses
     /// leaves the tab saying why.
+    #[cfg(unix)]
     #[test]
     fn a_remote_tab_forks_on_its_host_and_says_why_the_host_refused() {
         let hosted = Hosted::start();
@@ -1918,6 +1993,7 @@ mod tests {
     /// A remote tab whose link dropped opens its session again in its own place: the tab shows
     /// the transcript its host holds, keeps what its composer held and where focus was, and
     /// says what happened.
+    #[cfg(unix)]
     #[test]
     fn a_remote_tab_whose_link_dropped_opens_its_session_again_in_place() {
         let hosted = Hosted::start();
@@ -1954,6 +2030,7 @@ mod tests {
     }
 
     /// Whether `app` lists [`GUIDANCE`] waiting for [`GUIDED_TASK`], which its host runs.
+    #[cfg(unix)]
     fn lists_guidance(app: &App) -> bool {
         app.queue
             .remote
@@ -1970,6 +2047,7 @@ mod tests {
 
     /// A remote tab opened again lists its host's task guidance from the listing that follows
     /// the snapshot, as the tab did when it first opened.
+    #[cfg(unix)]
     #[test]
     fn a_reopened_remote_tab_lists_task_guidance_again() {
         let hosted = Hosted::start();
@@ -2030,6 +2108,7 @@ mod tests {
 
     /// A dropped tab whose host no longer serves its session stays, saying why it could not
     /// open the session again, and asks the host again only when told to attach.
+    #[cfg(unix)]
     #[test]
     fn a_dropped_tab_the_host_refuses_says_why_and_asks_again_only_when_told() {
         let mut hosted = Hosted::start();
@@ -2061,6 +2140,7 @@ mod tests {
     }
 
     /// A dropped tab detached while its session opens again stays closed when the opening lands.
+    #[cfg(unix)]
     #[test]
     fn a_dropped_tab_detached_before_it_opens_again_stays_closed() {
         let hosted = Hosted::start();
@@ -2117,6 +2197,7 @@ mod tests {
 
     const ASSIGNEE: &str = "builder";
     const GUIDANCE_TEXT: &str = "use the release branch";
+    #[cfg(unix)]
     const WATCH_NEVER_OPENED: &str = "the commission's live view never opened";
     const NOTHING_SAID: &str = "the tab never said why the live view did not open";
 
@@ -2180,6 +2261,7 @@ mod tests {
             .join("\n")
     }
 
+    #[cfg(unix)]
     #[test]
     fn watching_a_claimed_commission_opens_its_session_read_only_under_the_header() {
         let hosted = Hosted::start();

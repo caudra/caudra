@@ -1298,7 +1298,7 @@ pub(crate) fn write_tree(
     files: &[EntryFile],
     previous: Option<&Path>,
 ) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
+    let builder = &mut DirBuilder::new();
     #[cfg(unix)]
     builder.mode(DIRECTORY_MODE);
     builder.create(root)?;

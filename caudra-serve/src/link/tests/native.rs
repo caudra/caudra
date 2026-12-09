@@ -12,7 +12,9 @@ use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{Control, Counter, Hello, Holder, Message, ProcessKind};
-use caudra_link::identity::{Locator, random_id};
+#[cfg(unix)]
+use caudra_link::identity::Locator;
+use caudra_link::identity::random_id;
 use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
@@ -139,6 +141,7 @@ pub(super) struct NativeLink {
     pub(super) hub: Link,
     pub(super) node_key: String,
     /// The node's process, as its inventory names it.
+    #[cfg(unix)]
     pub(super) instance: Locator,
     pub(super) host: Arc<Echo>,
     _state: [TempDir; 2],
@@ -151,12 +154,14 @@ impl NativeLink {
 
     /// [`Self::start`] for a node that shows its hub the sessions of its
     /// TUIs `relayed` as its own too.
+    #[cfg(unix)]
     pub(super) async fn relaying(sessions: Arc<dyn SessionSource>, relayed: Relayed) -> Self {
         Self::start_in(private_dir(), sessions, true, Some(relayed), None).await
     }
 
     /// [`Self::relaying`] for a node whose hubs reach it as `policy` lets
     /// them.
+    #[cfg(unix)]
     pub(super) async fn relaying_under(
         sessions: Arc<dyn SessionSource>,
         relayed: Relayed,
@@ -247,6 +252,7 @@ impl NativeLink {
         Self {
             hub: hub_link,
             node_key,
+            #[cfg(unix)]
             instance,
             host,
             _state: [hub_state, node_state],

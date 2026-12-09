@@ -846,12 +846,13 @@ mod tests {
     use std::time::Instant;
 
     #[cfg(unix)]
+    use super::NEXT_LABEL_FILE;
+    #[cfg(unix)]
     use super::PRIVATE_MODE;
     use super::{
         CONNECT_DIRECTORY, CORRUPT_EXTENSION, DEVICE_FILE, FILE_LIMIT, FORGOTTEN_DIRECTORY,
-        KEPT_DIRECTORY, KEY_FILE, KEYS_FILE, LABEL_FILE, NEXT_LABEL_FILE, PendingRegistration,
-        RETIRING_EXTENSION, RetiringDevice, Store, StoredDevice, WARNING_INTERVAL, private_state,
-        warning_due,
+        KEPT_DIRECTORY, KEY_FILE, KEYS_FILE, LABEL_FILE, PendingRegistration, RETIRING_EXTENSION,
+        RetiringDevice, Store, StoredDevice, WARNING_INTERVAL, private_state, warning_due,
     };
     use crate::connect::ConnectFailure;
     use caudra_connect::label::Label;

@@ -634,6 +634,7 @@ pub(super) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    #[cfg(unix)]
     use caudra_acp::native::CHANGE_PRIVACY;
     use caudra_acp::{AcpHost, NewSession, PublishError, TabChannel, TabOpen};
     use caudra_agent::AgentMode;

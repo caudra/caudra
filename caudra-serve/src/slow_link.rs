@@ -7,14 +7,18 @@
 //! directions for a while, and a cut closes every connection.
 
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::io;
 use std::mem;
+#[cfg(unix)]
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
+#[cfg(unix)]
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
+#[cfg(unix)]
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
@@ -31,10 +35,14 @@ const QUEUE_BYTES: usize = 64 * 1024;
 const WINDOW_PACKETS: usize = 64;
 /// Socket buffers this small keep the kernel from hiding the bottleneck
 /// behind megabytes of loopback buffer.
+#[cfg(unix)]
 const SOCKET_BUFFER_BYTES: u32 = 16 * 1024;
+#[cfg(unix)]
 const LISTEN_BACKLOG: u32 = 64;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
+#[cfg(unix)]
 const BITS_PER_BYTE: u64 = 8;
+#[cfg(unix)]
 const BITS_PER_KILOBIT: u64 = 1000;
 
 /// One direction of a link.
@@ -46,6 +54,7 @@ pub(crate) struct LinkSpec {
     pub queue_bytes: usize,
 }
 
+#[cfg(unix)]
 impl LinkSpec {
     /// Half of `rtt` each way at `kbps` kilobits per second.
     pub(crate) fn of(rtt: Duration, kbps: u64) -> Self {
@@ -216,6 +225,7 @@ async fn one_way(
     tokio::join!(send, deliver);
 }
 
+#[cfg(unix)]
 fn small_buffered() -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.set_send_buffer_size(SOCKET_BUFFER_BYTES)?;
@@ -223,6 +233,7 @@ fn small_buffered() -> io::Result<TcpSocket> {
     Ok(socket)
 }
 
+#[cfg(unix)]
 async fn dial(server: SocketAddr) -> io::Result<TcpStream> {
     let stream = small_buffered()?.connect(server).await?;
     stream.set_nodelay(true)?;
@@ -231,12 +242,14 @@ async fn dial(server: SocketAddr) -> io::Result<TcpStream> {
 
 /// A loopback port whose connections reach `server` over a slow link, on a
 /// runtime of its own, so the link keeps time while the test blocks.
+#[cfg(unix)]
 pub(crate) struct SlowLink {
     link: Arc<Link>,
     addr: SocketAddr,
     _runtime: Runtime,
 }
 
+#[cfg(unix)]
 impl SlowLink {
     pub(crate) fn start(server: SocketAddr, spec: LinkSpec) -> io::Result<Self> {
         let runtime = Builder::new_multi_thread()

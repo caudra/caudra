@@ -23,10 +23,12 @@ use caudra_acp::{
 };
 #[cfg(unix)]
 use caudra_acp::{ConnectionPolicy, PolicySource, RemotePolicy};
+#[cfg(unix)]
 use caudra_agent::AgentMode;
+#[cfg(unix)]
+use caudra_agent::CancelMap;
 use caudra_agent::agent::aside::{AsideThread, SessionAsides};
 use caudra_agent::agent::task_runner::TaskHostContext;
-#[cfg(unix)]
 use caudra_agent::autopilot::AutopilotHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::context::{ContextStore, RequestPrefix};
@@ -37,21 +39,24 @@ use caudra_agent::memory::compactor::Ledger;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+#[cfg(unix)]
+use caudra_agent::session::control::ControlReply;
 use caudra_agent::session::control::{
-    AgentCommand, ControlCapabilities, ControlError, ControlReply, HookControl, HookFuture,
-    RunControl, SessionCommand, SessionControl, SessionController, SessionRequest, TaskControl,
-    TaskFuture, TaskOperation, TaskTarget, UnsupportedControl,
+    AgentCommand, ControlCapabilities, ControlError, HookControl, HookFuture, RunControl,
+    SessionCommand, SessionControl, SessionController, SessionRequest, TaskControl, TaskFuture,
+    TaskOperation, TaskTarget, UnsupportedControl,
 };
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::session::{
     PlanEntry, RunCancels, RunningHooks, SessionEvents, SessionResourceSlot, SessionRuntimes,
 };
+#[cfg(unix)]
 use caudra_agent::task_guidance::GuidanceEnd;
 use caudra_agent::tools::{PathLocks, ToolRegistry};
 use caudra_agent::{
-    AgentConfig, AgentEvent, AnswerBroker, CancelMap, Envelope, GoalHandle, McpConfigErrors,
-    McpHandle, SharedHistory, SubagentHistoryStore,
+    AgentConfig, AgentEvent, AnswerBroker, Envelope, GoalHandle, McpConfigErrors, McpHandle,
+    SharedHistory, SubagentHistoryStore,
 };
 use caudra_hooks::request::{HookRequest, SessionSignal};
 use caudra_providers::provider::Provider;
@@ -675,6 +680,7 @@ pub(crate) fn opener_on(host: &Arc<AcpHost>) -> TabOpener {
 
 /// [`opener_on`], handing each tab its slot in place whatever [`HOST_ENV`] says, as the host's
 /// own tab runs the session the remote tabs a test joins to it compare with.
+#[cfg(unix)]
 pub(crate) fn host_tab_on(host: &Arc<AcpHost>) -> TabOpener {
     let host = Arc::downgrade(host);
     in_place_slots(move || host.upgrade().ok_or(HOST_STOPPED))
@@ -736,7 +742,9 @@ struct HostedReads {
     learner: Arc<ArcSwapOption<LearnerHandle>>,
     cancels: Arc<RunCancels>,
     answers: Arc<AnswerBroker>,
+    #[cfg(unix)]
     permissions: Arc<PermissionManager>,
+    #[cfg(unix)]
     subagent_cancels: Arc<CancelMap<String>>,
     stored_history: SharedHistory,
 }
@@ -865,6 +873,7 @@ pub(crate) fn runtime_answers(handles: &AgentHandles) -> Arc<AnswerBroker> {
 
 /// The permissions whoever runs the session `app` shows asks under, which a joined tab's own
 /// only show.
+#[cfg(unix)]
 pub(crate) fn runtime_permissions(app: &App) -> Arc<PermissionManager> {
     HostedReads::of(app.state.session.id)
         .map_or_else(|| Arc::clone(&app.permissions), |hosted| hosted.permissions)
@@ -872,6 +881,7 @@ pub(crate) fn runtime_permissions(app: &App) -> Arc<PermissionManager> {
 
 /// The subagents whoever runs the session `handles` reads stops by task id, which a joined
 /// tab's copy never holds.
+#[cfg(unix)]
 pub(crate) fn runtime_subagent_cancels(handles: &AgentHandles) -> Option<Arc<CancelMap<String>>> {
     HostedReads::of(handles.session_id()).map_or_else(
         || {

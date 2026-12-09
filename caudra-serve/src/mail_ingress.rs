@@ -503,14 +503,19 @@ mod tests {
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::Mutex;
+    #[cfg(unix)]
     use std::time::Duration;
 
     use caudra_agent::AgentMode;
+    #[cfg(unix)]
     use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailCommand};
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
     use caudra_config::InboundPolicy;
     use caudra_storage::id::SessionId;
-    use caudra_storage::mail_ingress::{IngressTokens, TIMESTAMP_WINDOW_MS};
+    #[cfg(unix)]
+    use caudra_storage::mail_ingress::IngressTokens;
+    use caudra_storage::mail_ingress::TIMESTAMP_WINDOW_MS;
+    #[cfg(unix)]
     use caudra_storage::messages::{GroupPolicy, WorkFilter};
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
     #[cfg(unix)]
@@ -532,14 +537,17 @@ mod tests {
     };
     #[cfg(unix)]
     use super::{KEY_DIRECTORY, SIGNATURE_HEADER, SIGNATURE_PREFIX};
+    #[cfg(unix)]
+    use crate::ServeClient;
+    #[cfg(unix)]
     use crate::instance::{read_record, record_path};
     use crate::mail_stream::{ACK_PATH, STREAM_PATH};
-    use crate::mail_tokens::{
-        COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenPolicy,
-    };
+    use crate::mail_tokens::{COMMAND_PATH, CreatedToken, TOKEN_PATH, TOKENS_PATH};
+    #[cfg(unix)]
+    use crate::mail_tokens::{ChangeToken, CreateToken, TokenPolicy};
     use crate::sessions::SEARCH_PATH;
     use crate::test_server::{Reply, TestServer, private_dir, self_path};
-    use crate::{Access, Messaging, ServeClient};
+    use crate::{Access, Messaging};
 
     const LABEL: &str = "build-bot";
     const ALIAS: &str = "builder";
@@ -549,6 +557,7 @@ mod tests {
     const TEXT: &str = "build completed";
     const REQUEST: &str = "build-1";
     const SECOND: &str = "build-2";
+    #[cfg(unix)]
     const TIMEOUT: Duration = Duration::from_secs(30);
     const FOREIGN: &str = "https://elsewhere.example";
     const API_PREFIX: &str = "/api";
@@ -562,9 +571,13 @@ mod tests {
     const MODE_MASK: u32 = 0o777;
     #[cfg(unix)]
     const MOVED_KEY: &str = "moved-key";
+    #[cfg(unix)]
     const GROUP: &str = "ci-triage";
+    #[cfg(unix)]
     const DEAD_RUN: &str = "a-run-that-died";
+    #[cfg(unix)]
     const ROWS: u32 = 10;
+    #[cfg(unix)]
     const BOTH_KEYS: &str = "the charge and the hub's key both stay unsettled";
 
     fn access(host: Option<PeerHost>) -> Access {
@@ -946,6 +959,7 @@ mod tests {
     /// The hub sent a request and recorded it, then its run died before
     /// either key settled. A retry takes both over, charges nothing, and
     /// sends nothing again: one message in the history and one work item.
+    #[cfg(unix)]
     #[test]
     fn a_request_a_crash_left_unsettled_is_taken_over_once() {
         let server = TestServer::start_claimed_with_access(access(None));
@@ -1036,6 +1050,7 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
     #[test_case(false; "unsigned")]
     #[cfg_attr(unix, test_case(true; "signed"))]
     fn owner_crud_never_redisplays_secrets(signed: bool) {

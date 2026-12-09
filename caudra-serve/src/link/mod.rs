@@ -72,7 +72,9 @@ use caudra_link::control::{
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
 use caudra_link::todos::TodoSummary;
-use caudra_link::transport::{Frames, VerifiedLocalFrames};
+use caudra_link::transport::Frames;
+#[cfg(any(unix, test))]
+use caudra_link::transport::VerifiedLocalFrames;
 use caudra_link::{
     Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator, HubTrust,
     Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
@@ -704,6 +706,7 @@ impl LinkHub {
         self.acceptor.accept(frames).await
     }
 
+    #[cfg(any(unix, test))]
     pub(crate) async fn accept_local(
         &self,
         frames: VerifiedLocalFrames,

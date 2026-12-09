@@ -104,12 +104,12 @@ use crate::route::tests::loopback;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::sessions::tests::Message as StoredMessage;
 use crate::take_over::TakeOvers;
-use crate::terminal::{
-    OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
-};
-use crate::test_server::{
-    RAW_MODE, Reply, TestServer, no_status, private_dir, projects_of, self_path, terminal_hello,
-};
+use crate::terminal::TERMINALS_PATH;
+#[cfg(unix)]
+use crate::terminal::{OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH};
+#[cfg(unix)]
+use crate::test_server::{RAW_MODE, terminal_hello};
+use crate::test_server::{Reply, TestServer, no_status, private_dir, projects_of, self_path};
 use crate::workbench::OVERVIEW_PATH;
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
@@ -178,6 +178,7 @@ const ROUTE_FIELD: &str = "route";
 const PATH_FIELD: &str = "path";
 const INSTANCE_FIELD: &str = "instance";
 const SECOND_NEVER_ALONE: &str = "the process that linked last never served the node alone";
+#[cfg(unix)]
 const LINKED_AT_FIELD: &str = "linked_at";
 const REVISION_FIELD: &str = "revision";
 const PAUSED_FIELD: &str = "paused";
@@ -203,6 +204,7 @@ const MANAGE_FIELD: &str = "manage";
 const GRANTED_LABEL: &str = "vm-0042";
 const UNKNOWN_SCOPE: &str = "everything";
 const CURRENT_FIELD: &str = "current";
+#[cfg(unix)]
 const LOCAL_KIND: &str = "local";
 const HEADLESS_KIND: &str = "headless";
 const NEVER_ONLINE: &str = "the node never showed as linked";
@@ -488,6 +490,7 @@ impl TestNode {
 
     /// A process that shares the state at `shared`, and so its key, and only notes the requests
     /// the hub sends it.
+    #[cfg(unix)]
     fn probing_sharing(shared: &StateDir, probe: Arc<Probe>) -> Self {
         let root = shared.persistent_path().canonicalize().unwrap();
         Self::new(

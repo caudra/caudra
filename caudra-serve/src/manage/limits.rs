@@ -354,6 +354,7 @@ fn refusal(error: &LimitsError) -> Response {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
     use std::io::ErrorKind;
     #[cfg(unix)]
@@ -371,7 +372,9 @@ mod tests {
 
     use super::{LIMITS_PATH, LimitsReply, WRITE_OPERATION, refusal};
     use crate::test_logs::capture_logs;
-    use crate::test_server::{Reply, TestServer, private_dir, self_path};
+    #[cfg(unix)]
+    use crate::test_server::private_dir;
+    use crate::test_server::{Reply, TestServer, self_path};
 
     const KIND_FIELD: &str = "kind";
     const LOCK_UNAVAILABLE_KIND: &str = "config_lock_unavailable";
@@ -383,7 +386,9 @@ mod tests {
     const MISSING_ROOT: &str = "/caudra-test-missing-root";
     const CLEARED_KEYS: &str = "max_permission_mode,services";
     const MANAGED_A_NODE: &str = "a request managed a node";
+    #[cfg(unix)]
     const TARGET: &str = "target";
+    #[cfg(unix)]
     const LINK: &str = "link";
     const HUB: &str = "elsewhere";
     const HUB_ADDRESS: &str = "https://localhost/link";

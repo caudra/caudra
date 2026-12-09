@@ -81,6 +81,7 @@ const PINS_READ_EVERY: Duration = Duration::from_secs(1);
 /// up is tried again this often, this long apart, before it fails.
 const BUSY_TRIES: u32 = 20;
 const BUSY_WAIT: Duration = Duration::from_millis(50);
+#[cfg(unix)]
 const LOCAL_HUB: &str = "the Caudra server of this machine";
 #[cfg(unix)]
 const NODE_HUB: &str = "the caudra node of this state";
@@ -850,8 +851,10 @@ impl Dialer {
     /// pins say now, and when its pin was paired. A hub of the node's own
     /// state has no pin, and the hub never asks it.
     async fn standing(&self, hub: &Hub) -> (Standing, Option<u64>) {
-        let Hub::Paired { id, .. } = hub else {
-            return (Standing::default(), None);
+        let id = match hub {
+            Hub::Paired { id, .. } => id,
+            #[cfg(unix)]
+            Hub::Local(_) | Hub::Node(_) => return (Standing::default(), None),
         };
         match self.store.standing(id).await {
             Ok(Some((pin, standing))) => (standing, Some(pin.created_at)),
@@ -1149,8 +1152,10 @@ impl Dialer {
         link: &Link,
         mut told: Standing,
     ) -> Result<HubEnd, LinkError> {
-        let Hub::Paired { id, .. } = hub else {
-            return std::future::pending().await;
+        let id = match hub {
+            Hub::Paired { id, .. } => id,
+            #[cfg(unix)]
+            Hub::Local(_) | Hub::Node(_) => return std::future::pending().await,
         };
         let mut reads = time::interval(PINS_READ_EVERY);
         loop {
