@@ -10,6 +10,7 @@ import { dailyMedians, decodeTps, median, ttft } from "@/speed/model"
 const CHART = { observed: { color: "var(--usage-1)" }, estimate: { color: "var(--usage-2)" } }
 const DECODE = "Decode (tok/s)"
 const FIRST = "First token (s)"
+const LATENCY = "Latency (s)"
 const CURVE_STEPS = 32
 const compact = new Intl.NumberFormat(undefined, { notation: "compact" }).format
 const display = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 }).format
@@ -71,6 +72,7 @@ export function SpeedDetail({ endpoint: e, node, close, reset }: { endpoint: Spe
   const maxTime = Math.max(0, ...total.flatMap((p) => [p.x, p.y]))
   const cached = median(e.points.map((p) => p.cached)) ?? 0
   const trend = dailyMedians(e.points).filter((d) => d.ttft !== null || d.decode !== null)
+  const time = e.decodes ? FIRST : LATENCY
   return <Sheet open onOpenChange={(open) => { if (!open) close() }}>
     <SheetContent className="sm:max-w-xl">
       <SheetHeader>
@@ -79,19 +81,19 @@ export function SpeedDetail({ endpoint: e, node, close, reset }: { endpoint: Spe
       </SheetHeader>
       <SheetBody className="flex min-h-0 flex-1 flex-col gap-6 overflow-y-auto">
         <Button size="sm" variant="outline" className="self-start" onClick={() => setTable(!table)}>{table ? "View charts" : "View as tables"}</Button>
-        <ScatterPlot title="Decode speed by context" x="Context (tokens)" y={DECODE} points={decode} table={table}
-          note="Tokens per second by context length. The line shows the estimate." line={curve(Math.max(e.reference_context, ...decode.map((p) => p.x)), (x) => decodeTps(e.theta, x))} />
-        <ScatterPlot title="Time to first token" x="Uncached input (tokens)" y={FIRST} points={first} table={table}
+        {e.decodes && <ScatterPlot title="Decode speed by context" x="Context (tokens)" y={DECODE} points={decode} table={table}
+          note="Tokens per second by context length. The line shows the estimate." line={curve(Math.max(e.reference_context, ...decode.map((p) => p.x)), (x) => decodeTps(e.theta, x))} />}
+        <ScatterPlot title={e.decodes ? "Time to first token" : "Latency vs prompt tokens"} x="Uncached input (tokens)" y={time} points={first} table={table}
           note={`Seconds by uncached input length. The line assumes ${cached.toLocaleString()} cached tokens.`} line={curve(Math.max(e.reference_context, ...first.map((p) => p.x)), (x) => ttft(e.theta, x, cached))} />
-        <Plot title="Daily medians" note="Decode speed (tok/s, left) and time to first token (seconds, right), by local day." table={table}
-          columns={["Day", DECODE, FIRST]} rows={trend.map((d) => [date(d.day), d.decode, d.ttft])}>
+        <Plot title="Daily medians" note={e.decodes ? "Decode speed (tok/s, left) and time to first token (seconds, right), by local day." : "Latency in seconds, by local day."} table={table}
+          columns={e.decodes ? ["Day", DECODE, FIRST] : ["Day", LATENCY]} rows={trend.map((d) => e.decodes ? [date(d.day), d.decode, d.ttft] : [date(d.day), d.ttft])}>
           <LineChart data={trend}>
             <CartesianGrid vertical={false} />
             <XAxis type="number" domain={["dataMin", "dataMax"]} dataKey="day" ticks={trend.map((d) => d.day)} tickFormatter={date} minTickGap={24} />
-            <YAxis yAxisId="decode" width={36} tickFormatter={compact} /><YAxis yAxisId="ttft" orientation="right" width={36} tickFormatter={compact} />
+            <YAxis yAxisId="decode" hide={!e.decodes} width={36} tickFormatter={compact} /><YAxis yAxisId="ttft" orientation="right" width={36} tickFormatter={compact} />
             <ChartTooltip labelFormatter={(day) => date(Number(day))} content={<ChartTooltipContent />} />
-            <Line yAxisId="decode" name={DECODE} dataKey="decode" stroke="var(--color-observed)" isAnimationActive={false} />
-            <Line yAxisId="ttft" name={FIRST} dataKey="ttft" stroke="var(--color-estimate)" isAnimationActive={false} />
+            {e.decodes && <Line yAxisId="decode" name={DECODE} dataKey="decode" stroke="var(--color-observed)" isAnimationActive={false} />}
+            <Line yAxisId="ttft" name={time} dataKey="ttft" stroke="var(--color-estimate)" isAnimationActive={false} />
           </LineChart>
         </Plot>
         <ScatterPlot title="Predicted vs. actual time" x="Predicted (s)" y="Actual (s)" points={total} table={table} note="Actual seconds by predicted seconds. On the line, the times match."

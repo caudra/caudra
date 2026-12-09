@@ -37,10 +37,11 @@ function EndpointRow({ endpoint: e, open }: { endpoint: SpeedEndpoint; open: () 
       <Td lead label="Model" className="max-w-72 break-words">
         <button type="button" className="text-left font-medium hover:underline" onClick={(event) => { event.stopPropagation(); open() }}>{e.provider}/{e.model}</button>
         {e.local && <Badge variant="outline">Local</Badge>} {e.fast && <Badge variant="outline">Fast</Badge>}
+        {e.kind === "decision" && <Badge variant="outline" title="Decision replies arrive whole, so Caudra times only their latency.">Decisions</Badge>}
         {e.origin && <div className="break-all text-xs text-muted-foreground">{e.origin}</div>}
       </Td>
       <Td label={PREFILL}>{rate(prefillTps(e.theta, e.reference_context, 0))}</Td>
-      <Td label={DECODE}>{rate(decodeTps(e.theta, e.reference_context))}</Td>
+      <Td label={DECODE}>{rate(e.decodes ? decodeTps(e.theta, e.reference_context) : null)}</Td>
       <Td label="Overhead">{duration(e.theta?.overhead ?? null)}</Td>
       <Td label="First token">{duration(ttft(e.theta, e.reference_context, 0))}</Td>
       <Td label="Spread">{e.spread ? `${number.format(e.spread.p10)}×–${number.format(e.spread.p90)}×` : "—"}</Td>

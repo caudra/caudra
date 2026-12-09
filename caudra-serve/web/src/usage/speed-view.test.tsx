@@ -10,7 +10,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
 import { speedPath } from "@/speed/api"
-import { speedEndpoint } from "@/speed/fixture"
+import { decisionEndpoint, speedEndpoint } from "@/speed/fixture"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
 
@@ -25,7 +25,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let root: Root
 afterEach(() => { act(() => root.unmount()); document.body.replaceChildren() })
 
-async function mount(at: string, empty = false) {
+async function mount(at: string, empty = false, decisions = false) {
   const reads: string[] = []
   const deleted: string[] = []
   const store = createAppStore({
@@ -41,7 +41,8 @@ async function mount(at: string, empty = false) {
         if (path === speedPath(id)) {
           reads.push(path)
           const endpoint = { ...speedEndpoint, provider: id === GPU ? "local" : "cloud" }
-          return Response.json({ version: 1, half_life_days: 14, endpoints: empty || (id === GPU && deleted.length) ? [] : [endpoint] })
+          const endpoints = empty || (id === GPU && deleted.length) ? [] : decisions && id === GPU ? [endpoint, decisionEndpoint] : [endpoint]
+          return Response.json({ version: 1, half_life_days: 14, endpoints })
         }
       }
       return new Response("Not found", { status: 404 })
@@ -108,4 +109,19 @@ test("Reset all names its node, allows cancellation, and never resets another no
   await settle()
   expect(deleted).toEqual([speedPath(GPU)])
   expect(buttons("cloud/test-model")).toHaveLength(1)
+})
+
+test("a decision endpoint shows latency alone, apart from the chat endpoint of its model", async () => {
+  await mount(`/nodes/${GPU}/usage?view=speed`, false, true)
+  const rows = [...document.querySelectorAll("tbody tr")]
+  expect(rows).toHaveLength(2)
+  const decision = rows.find((row) => row.textContent?.includes("Decisions"))!
+  const chat = rows.find((row) => row !== decision)!
+  const decode = (row: Element) => row.querySelector('[data-label="Decode (tok/s)"]')?.textContent
+  expect(decode(decision)).toBe("—")
+  expect(decode(chat)).not.toBe("—")
+  await act(async () => decision.querySelector("button")!.click())
+  const sheet = document.querySelector('[role="dialog"]')!.textContent
+  expect(sheet).toContain("Latency vs prompt tokens")
+  expect(sheet).not.toContain("Decode speed by context")
 })

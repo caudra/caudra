@@ -12,13 +12,13 @@ export const speedThetaSchema = z.object({
   overhead: seconds, prefill: seconds, prefill_context: seconds, cached: seconds, decode: seconds, decode_context: seconds,
 })
 export const speedPointSchema = z.object({
-  at_ms: count, outcome: z.enum(["completed", "errored", "cancelled"]), purpose: nullableText, effort: nullableText, buffered: z.boolean(),
+  at_ms: count, outcome: z.enum(["completed", "errored", "cancelled"]), purpose: nullableText, effort: nullableText, buffered: z.boolean(), in_flight: z.int().min(1),
   uncached: count, cached: count, output: count, context: count,
   ttft_s: seconds.nullable(), decode_tps: z.number().nonnegative().nullable(), total_s: seconds, predicted_total_s: seconds.nullable(),
 })
 export const speedEndpointSchema = z.object({
-  id: count, provider: z.string(), origin: nullableText, model: z.string(), fast: z.boolean(), local: z.boolean(),
-  last_used_ms: count, samples: count, status: z.enum(["measured", "stale", "prior", "unknown"]), buffered: z.boolean(),
+  id: count, kind: z.enum(["chat", "decision"]), provider: z.string(), origin: nullableText, model: z.string(), fast: z.boolean(), local: z.boolean(),
+  last_used_ms: count, samples: count, status: z.enum(["measured", "stale", "prior", "unknown"]), buffered: z.boolean(), decodes: z.boolean(),
   confidence: z.number().min(0).max(1), effective_samples: z.number().nonnegative(), reference_context: z.number().nonnegative(),
   theta: speedThetaSchema.nullable(), spread: z.object({ p10: z.number(), p90: z.number() }).nullable(), points: z.array(speedPointSchema).max(500),
 })

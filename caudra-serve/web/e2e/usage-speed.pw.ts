@@ -7,7 +7,7 @@ import { runtime, signIn } from "./linked-machine"
 const exec = promisify(execFile)
 const BUN = process.versions.bun === undefined ? "bun" : process.execPath
 
-test("resetting one endpoint keeps measurements for the other provider", async ({ page }) => {
+test("resetting one endpoint keeps measurements for the other provider and the decision endpoint", async ({ page }) => {
   const hub = await runtime()
   await signIn(page, hub)
   const model = `speed-${test.info().project.name}-${crypto.randomUUID()}`
@@ -17,14 +17,16 @@ test("resetting one endpoint keeps measurements for the other provider", async (
     const path = [...new Bun.Glob('**/caudra.db').scanSync({cwd: root, absolute: true})][0]
     const db = new Database(path, {create: false})
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON')
-    const endpoint = db.prepare("INSERT INTO speed_endpoints (provider, origin, tier, model, fast, last_used) VALUES (?, '', '', ?, 0, ?)")
-    const sample = db.prepare("INSERT INTO speed_samples (endpoint, recorded_at, purpose, effort, outcome, flags, head_us, first_event_us, first_content_us, last_content_us, done_us, content_events, thinking_bytes, input, cache_read, cache_write, output, reasoning, predicted_ttft_us, predicted_total_us) VALUES (?, ?, 'chat', NULL, 0, 0, 100000, 110000, 120000, 900000, 950000, 10, 0, 120, 0, 0, 20, 0, 150000, 1000000)")
+    const endpoint = db.prepare("INSERT INTO speed_endpoints (kind, provider, origin, tier, model, fast, last_used) VALUES (?, ?, '', '', ?, 0, ?)")
+    const sample = db.prepare("INSERT INTO speed_samples (endpoint, recorded_at, purpose, effort, outcome, flags, in_flight, head_us, first_event_us, first_content_us, last_content_us, done_us, content_events, thinking_bytes, input, cache_read, cache_write, output, reasoning, predicted_ttft_us, predicted_total_us) VALUES (?, ?, ?, NULL, 0, ?, 1, 100000, ?, 120000, ?, ?, ?, 0, 120, 0, 0, ?, 0, 150000, ?)")
     db.transaction(() => {
+      const now = Date.now()
       for (const provider of ['anthropic', 'openai']) {
-        const now = Date.now()
-        const id = endpoint.run(provider, model, now).lastInsertRowid
-        sample.run(id, now)
+        const id = endpoint.run('chat', provider, model, now).lastInsertRowid
+        sample.run(id, now, 'chat', 0, 110000, 900000, 950000, 10, 20, 1000000)
       }
+      const id = endpoint.run('decision', 'typesafe', model, now).lastInsertRowid
+      sample.run(id, now, 'decision', 4, null, 120000, 120000, 1, 3, 150000)
     })()
     db.close()
   `
@@ -32,12 +34,16 @@ test("resetting one endpoint keeps measurements for the other provider", async (
   await page.goto("/nodes/self/usage?view=speed")
   const target = page.getByRole("button", { name: `anthropic/${model}`, exact: true })
   const other = page.getByRole("button", { name: `openai/${model}`, exact: true })
+  const decision = page.getByRole("row").filter({ has: page.getByRole("button", { name: `typesafe/${model}`, exact: true }) })
   await expect(other).toBeVisible()
+  await expect(decision).toContainText("Decisions")
+  await expect(decision.locator('[data-label="Decode (tok/s)"]')).toHaveText("—")
   await target.click()
   await page.getByRole("button", { name: "Reset endpoint" }).click()
   await page.getByRole("alertdialog").getByRole("button", { name: "Reset", exact: true }).click()
   await expect(target).toHaveCount(0)
   await page.reload()
   await expect(other).toBeVisible()
+  await expect(decision).toBeVisible()
   await expect(target).toHaveCount(0)
 })
