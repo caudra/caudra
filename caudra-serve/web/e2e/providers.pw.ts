@@ -43,6 +43,7 @@ test("the hub edits provider defaults and TOML, and cannot delete a provider len
     expect(written).toContain("context_window = 65536")
     await writeFile(file, written.replace(`[${slug}]`, `[${slug}]\n${COMMENT}`))
 
+    await page.goto("about:blank")
     const listing = page.waitForResponse((response) => response.url().endsWith("/api/n/self/manage/providers") && response.request().method() === "GET")
     await page.goto("/nodes/self/providers")
     const { providers }: Providers = await (await listing).json()
