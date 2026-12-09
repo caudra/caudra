@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_agent::library::LibraryRoots;
 use caudra_link::LinkError;
@@ -30,7 +31,8 @@ use super::hub_credentials::StoreError;
 use super::hub_library::{SKILL_COMMAND_CLASH, SKILL_COMMAND_CLASH_KIND};
 use crate::manage::library::mirror::{Manifest, ManifestEntry, ManifestFile};
 use crate::manage::library::store::{
-    self, EntryFile, Kind, LibraryError, OwnId, is_digest, private_dir, remove_quietly, revision_of,
+    self, EntryFile, Kind, LibraryError, OwnId, Stamp, is_digest, private_dir, remove_quietly,
+    revision_of,
 };
 
 /// 2 adds the ids of the entries every node the hub manages holds.
@@ -56,6 +58,10 @@ const SYMLINK: &str = "This entry is or holds a symbolic link, which the hub nev
 const UNREADABLE: &str = "This entry does not read";
 const NAME_CLASH: &str = "The hub library keeps another entry of this kind and name, which nodes get instead. Rename one of them to send this one";
 const OWN_ENTRY_CHANGED: &str = "the hub's own entry changed since its manifest was sent";
+/// How long after its last change an own entry is read again each time,
+/// so a change in the same tick of the file system's clock never hides
+/// behind its stamp.
+const SETTLED_AFTER: Duration = Duration::from_secs(1);
 
 /// One entry as the file keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +87,11 @@ pub(crate) struct Stored {
     /// hub manages holds, those that link later too.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub all_nodes: BTreeSet<String>,
+    /// The generation of each of the hub's own entries that a holder or
+    /// every node holds, by id: the file or directory it was given as. One
+    /// read as another generation once the hub starts is another entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub own_generations: BTreeMap<String, String>,
 }
 
 /// Why the hub sends an entry to no node.
@@ -119,12 +130,14 @@ pub(crate) enum Source {
     Library,
 }
 
-/// One of the hub's own entries, as it reads now.
+/// One of the hub's own entries, as it reads now, without its files, which
+/// [`HubLibrary::own_files`] reads.
 #[derive(Debug, Clone)]
 pub(crate) struct OwnEntry {
     pub entry: LibraryEntry,
-    pub files: Vec<EntryFile>,
     pub problem: Option<Problem>,
+    /// Which file or directory it is, `None` when that did not read.
+    pub generation: Option<String>,
 }
 
 /// One entry of the library, as [`Catalog`] lists it.
@@ -140,6 +153,9 @@ pub(crate) struct Listing<'a> {
 pub(crate) struct Catalog {
     pub stored: Stored,
     pub own: Vec<OwnEntry>,
+    /// Every directory of the hub's own entries listed whole, so an own
+    /// entry it does not list is gone.
+    pub complete: bool,
 }
 
 impl Catalog {
@@ -149,6 +165,7 @@ impl Catalog {
         Self {
             stored,
             own: Vec::new(),
+            complete: false,
         }
     }
 
@@ -268,16 +285,9 @@ fn resolve_clashes(stored: &Stored, own: &mut [OwnEntry]) {
 }
 
 /// The hub's own entry `name` of `kind` in `dir`, as it reads now, `None`
-/// once there is none or its name is one no id carries.
-fn own_entry(kind: Kind, dir: &Path, name: String) -> Option<OwnEntry> {
-    if !store::is_entry_name(&name) {
-        tracing::debug!(
-            kind = kind.segment(),
-            name,
-            "left out an own library entry whose name is no single file name"
-        );
-        return None;
-    }
+/// once there is none, with the generation it was stamped at. A layout an
+/// entry of its kind cannot take is its problem alone.
+fn own_entry(kind: Kind, dir: &Path, name: String, generation: Option<String>) -> Option<OwnEntry> {
     let (files, problem, description) = match store::read(kind, dir, &name) {
         Ok(None) => return None,
         Err(error) => (
@@ -301,16 +311,24 @@ fn own_entry(kind: Kind, dir: &Path, name: String) -> Option<OwnEntry> {
             )),
             None,
         ),
-        Ok(Some(read)) => match store::checked_name(kind, &name)
-            .and_then(|()| store::describe(kind, &name, &read.files))
-        {
-            Ok(description) => (read.files, None, description),
-            Err(error) => (
-                read.files,
-                Some(Problem::new(INVALID_PROBLEM, error.to_string())),
-                None,
-            ),
-        },
+        Ok(Some(read)) => {
+            let layout: Vec<(&str, u64)> = read
+                .files
+                .iter()
+                .map(|file| (file.path.as_str(), file.bytes.len() as u64))
+                .collect();
+            match store::checked_name(kind, &name)
+                .and_then(|()| store::checked_layout(kind, &layout))
+                .and_then(|()| store::describe(kind, &name, &read.files))
+            {
+                Ok(description) => (read.files, None, description),
+                Err(error) => (
+                    read.files,
+                    Some(Problem::new(INVALID_PROBLEM, error.to_string())),
+                    None,
+                ),
+            }
+        }
     };
     Some(OwnEntry {
         entry: LibraryEntry {
@@ -324,8 +342,8 @@ fn own_entry(kind: Kind, dir: &Path, name: String) -> Option<OwnEntry> {
             revision: revision_of(kind, &name, &files),
             name,
         },
-        files,
         problem,
+        generation,
     })
 }
 
@@ -369,6 +387,14 @@ pub(crate) enum LibraryStoreError {
     Version(u32),
     #[error("the files of the hub library's entry {0} could not be read or written: {1}")]
     Content(String, io::Error),
+    #[error("the hub's own {0} did not list: {1}")]
+    OwnUnlisted(&'static str, io::Error),
+}
+
+/// One of the hub's own entries as last read, while it stays stamped alike.
+struct Cached {
+    stamp: Stamp,
+    own: OwnEntry,
 }
 
 pub(crate) struct HubLibrary {
@@ -379,6 +405,9 @@ pub(crate) struct HubLibrary {
     /// Held while an own entry moves, or its assignments go, so no read
     /// drops the assignments of an id a rename is moving.
     own_edits: Mutex<()>,
+    /// Held by each change through the library's routes from its checks to
+    /// its last save, so none lands between another's checks and saves.
+    mutations: Mutex<()>,
     writing: Mutex<()>,
     /// Held by each edit from writing its files to deleting the revisions
     /// it left, so none deletes a revision another is about to name.
@@ -386,8 +415,12 @@ pub(crate) struct HubLibrary {
     /// The files of each entry at each revision, which never change, as a
     /// manifest lists them.
     listed: Mutex<HashMap<(String, String), Vec<ManifestFile>>>,
+    /// Each of the hub's own entries as last read, by its path.
+    own_read: Mutex<HashMap<PathBuf, Cached>>,
     /// Moves with each change of the library or of who holds its entries.
     changed: watch::Sender<u64>,
+    /// Moves with each change of the hub's own entries' files.
+    own_changed: watch::Sender<u64>,
 }
 
 impl HubLibrary {
@@ -399,13 +432,23 @@ impl HubLibrary {
             content: serve_directory.join(CONTENT_DIRECTORY),
             own_roots,
             own_edits: Mutex::default(),
+            mutations: Mutex::default(),
             writing: Mutex::default(),
             editing: Mutex::default(),
             listed: Mutex::default(),
+            own_read: Mutex::default(),
             changed: watch::Sender::new(0),
+            own_changed: watch::Sender::new(0),
         };
         library.sweep();
         Ok(library)
+    }
+
+    /// Held by a change through the library's routes, until dropped.
+    pub(crate) fn mutating(&self) -> MutexGuard<'_, ()> {
+        self.mutations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn writing(&self) -> MutexGuard<'_, ()> {
@@ -427,40 +470,120 @@ impl HubLibrary {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The ids of the hub's own entries, without reading them.
-    pub(crate) fn own_ids(&self) -> Vec<OwnId> {
-        Kind::ALL
-            .into_iter()
-            .flat_map(|kind| {
-                store::own_dir(kind, &self.own_roots)
-                    .map(|dir| store::names(kind, &dir))
-                    .unwrap_or_default()
+    /// The directory of the hub's own entries of `kind` and the name of
+    /// each that an id carries, refused unless the directory listed whole.
+    fn own_names(&self, kind: Kind) -> io::Result<Option<(PathBuf, Vec<String>)>> {
+        let Some(dir) = store::listed_own_dir(kind, &self.own_roots)? else {
+            return Ok(None);
+        };
+        let mut names = store::names(kind, &dir)?;
+        names.retain(|name| {
+            let carried = store::is_entry_name(name);
+            if !carried {
+                tracing::debug!(
+                    kind = kind.segment(),
+                    name,
+                    "left out an own library entry whose name is no single file name"
+                );
+            }
+            carried
+        });
+        Ok(Some((dir, names)))
+    }
+
+    /// The ids of the hub's own entries, without reading them, refused
+    /// unless each directory listed whole.
+    pub(crate) fn own_ids(&self) -> Result<Vec<OwnId>, LibraryStoreError> {
+        let mut ids = Vec::new();
+        for kind in Kind::ALL {
+            let listed = self
+                .own_names(kind)
+                .map_err(|error| LibraryStoreError::OwnUnlisted(kind.segment(), error))?;
+            ids.extend(
+                listed
                     .into_iter()
-                    .filter(|name| store::is_entry_name(name))
-                    .map(move |name| OwnId { kind, name })
-            })
-            .collect()
+                    .flat_map(|(_, names)| names)
+                    .map(|name| OwnId { kind, name }),
+            );
+        }
+        Ok(ids)
     }
 
     /// The library as it reads now: the entries the hub keeps, then its
-    /// own, each with its problem.
+    /// own, each with its problem. An own entry is read again only once its
+    /// stamp moved, and a directory that does not list whole leaves the
+    /// catalog incomplete.
     pub(crate) fn catalog(&self) -> Result<Catalog, LibraryStoreError> {
         let stored = self.read()?;
-        let mut own: Vec<OwnEntry> = Kind::ALL
-            .into_iter()
-            .flat_map(|kind| {
-                let dir = store::own_dir(kind, &self.own_roots);
-                let names = dir
-                    .as_deref()
-                    .map(|dir| store::names(kind, dir))
-                    .unwrap_or_default();
-                names
-                    .into_iter()
-                    .filter_map(move |name| own_entry(kind, dir.as_deref()?, name))
-            })
-            .collect();
+        let mut own = Vec::new();
+        let mut complete = true;
+        let mut seen = BTreeSet::new();
+        for kind in Kind::ALL {
+            let (dir, names) = match self.own_names(kind) {
+                Ok(Some(listed)) => listed,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, kind = kind.segment(), "the hub's own library entries of a kind did not list");
+                    complete = false;
+                    continue;
+                }
+            };
+            for name in names {
+                let path = store::entry_path(kind, &dir, &name);
+                if let Some(read) = self.own_read_now(kind, &dir, name) {
+                    seen.insert(path);
+                    own.push(read);
+                }
+            }
+        }
+        self.own_cache().retain(|path, _| seen.contains(path));
         resolve_clashes(&stored, &mut own);
-        Ok(Catalog { stored, own })
+        Ok(Catalog {
+            stored,
+            own,
+            complete,
+        })
+    }
+
+    fn own_cache(&self) -> MutexGuard<'_, HashMap<PathBuf, Cached>> {
+        self.own_read.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The hub's own entry `name` of `kind` in `dir`, as last read while its
+    /// stamp has not moved, else read now. A stamp that does not read
+    /// leaves it unkept.
+    fn own_read_now(&self, kind: Kind, dir: &Path, name: String) -> Option<OwnEntry> {
+        let path = store::entry_path(kind, dir, &name);
+        let settled = SystemTime::now()
+            .checked_sub(SETTLED_AFTER)
+            .unwrap_or(UNIX_EPOCH);
+        let stamped = match store::stamp(kind, dir, &name) {
+            Ok(None) => return None,
+            Ok(Some(stamped)) => Some(stamped),
+            Err(error) => {
+                tracing::debug!(%error, path = %path.display(), "an own library entry's metadata did not read");
+                None
+            }
+        };
+        if let Some((_, stamp)) = &stamped
+            && let Some(cached) = self.own_cache().get(&path)
+            && cached.stamp == *stamp
+        {
+            return Some(cached.own.clone());
+        }
+        let generation = stamped.as_ref().map(|(generation, _)| generation.clone());
+        let own = own_entry(kind, dir, name, generation);
+        let mut cache = self.own_cache();
+        match (stamped, &own) {
+            (Some((_, stamp)), Some(own)) if stamp.settled_before(settled) => {
+                let own = own.clone();
+                cache.insert(path, Cached { stamp, own });
+            }
+            _ => {
+                cache.remove(&path);
+            }
+        }
+        own
     }
 
     /// Writes `files`, when given, as entry `id`'s at their revision, saves
@@ -611,6 +734,32 @@ impl HubLibrary {
         self.changed.send_modify(|generation| *generation += 1);
     }
 
+    /// Tells each subscriber the files of the hub's own entries changed,
+    /// and so the library.
+    pub(crate) fn own_files_changed(&self) {
+        self.own_changed.send_modify(|generation| *generation += 1);
+        self.announce();
+    }
+
+    /// Moves with each change of the files of the hub's own entries.
+    pub(crate) fn own_changes(&self) -> watch::Receiver<u64> {
+        self.own_changed.subscribe()
+    }
+
+    /// The generation of the hub's own entry `own` now, `None` while there
+    /// is none.
+    pub(crate) fn own_generation(&self, own: &OwnId) -> Result<Option<String>, LibraryStoreError> {
+        let unlisted = |error| LibraryStoreError::OwnUnlisted(own.kind.segment(), error);
+        let Some(dir) = store::listed_own_dir(own.kind, &self.own_roots).map_err(unlisted)? else {
+            return Ok(None);
+        };
+        match fs::symlink_metadata(store::entry_path(own.kind, &dir, &own.name)) {
+            Ok(metadata) => Ok(Some(store::generation(&metadata))),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(unlisted(error)),
+        }
+    }
+
     /// Moves with each change of the library or of who holds its entries,
     /// carrying nothing a subscriber reads: it reads what it needs again
     /// for each holder it serves.
@@ -637,8 +786,20 @@ impl HubLibrary {
                 continue;
             }
             let entry = listing.entry;
-            let files = match catalog.own_entry(&entry.id) {
-                Some(own) => self.listed_files(entry, || Ok(own.files.clone()))?,
+            let files = match OwnId::parse(&entry.id) {
+                Some(own) => {
+                    let read = || {
+                        self.own_files(&own, &entry.revision)
+                            .map_err(|error| LibraryStoreError::Content(entry.id.clone(), error))
+                    };
+                    match self.listed_files(entry, read) {
+                        Ok(files) => files,
+                        Err(error) => {
+                            tracing::debug!(%error, entry = %entry.id, "left out of a manifest an own entry that changed since the library read it");
+                            continue;
+                        }
+                    }
+                }
                 None => self.listed_files(entry, || self.files(entry))?,
             };
             entries.push(ManifestEntry {
@@ -684,7 +845,7 @@ impl HubLibrary {
     /// The files of the hub's own entry `own` while it reads at
     /// `revision`. Once it reads otherwise, or not at all, every subscriber
     /// hears the library changed, so each node gets what it holds now.
-    fn own_files(&self, own: &OwnId, revision: &str) -> io::Result<Vec<EntryFile>> {
+    pub(crate) fn own_files(&self, own: &OwnId, revision: &str) -> io::Result<Vec<EntryFile>> {
         let read = store::own_dir(own.kind, &self.own_roots)
             .map(|dir| store::read(own.kind, &dir, &own.name))
             .transpose()?
@@ -869,8 +1030,8 @@ mod tests {
                 .to_string(),
                 ..kept(kind, name)
             },
-            files: Vec::new(),
             problem: broken.then(|| Problem::new(INVALID_PROBLEM, String::new())),
+            generation: None,
         }
     }
 

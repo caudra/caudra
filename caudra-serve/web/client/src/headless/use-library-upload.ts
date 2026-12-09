@@ -13,8 +13,8 @@ const ZIP_NAME = /\.zip$/i
 const ZIP_TYPES: readonly string[] = ["application/zip", "application/x-zip-compressed"]
 /** Problems the page checks again itself as the name changes. */
 const RECHECKED: ReadonlySet<string> = new Set(["duplicate", "invalid_name"])
-/** Problems that hold only for the kind and name the upload proposed, such as a skill whose SKILL.md names another. */
-const NAME_BOUND: ReadonlySet<string> = new Set(["invalid_entry", "invalid_profile"])
+/** Loader errors for the proposed kind. A rename is not a new loader check. */
+const KIND_BOUND: ReadonlySet<string> = new Set(["invalid_entry", "invalid_profile"])
 
 /** Where the upload stands: choosing what to upload, reviewing what it holds, or reading what each entry did. */
 export type UploadStep = "pick" | "review" | "results"
@@ -30,7 +30,7 @@ export interface Draft {
   kind: LibraryKind
   name: string
   skip: boolean
-  replace: boolean
+  replace: { node: NodeId | null; id: string; revision: string } | null
 }
 
 /** A picked or dropped file, by the path it has under what was picked. */
@@ -50,28 +50,26 @@ export async function uploadBody(files: readonly Picked[]): Promise<UnpackBody> 
 
 /** Each entry `reply` proposes, as the review starts it. */
 export const draftsOf = (reply: UnpackReply): Draft[] =>
-  reply.entries.map((proposal, index) => ({ key: String(index), proposal, kind: KIND_OF_HUB[proposal.kind], name: proposal.name, skip: false, replace: false }))
+  reply.entries.map((proposal, index) => ({ key: String(index), proposal, kind: KIND_OF_HUB[proposal.kind], name: proposal.name, skip: false, replace: null }))
 
 /** What the unpack found that still keeps `draft` from saving: what the page cannot check itself, and what holds only
- * while its kind and name are as proposed. */
+ * while its kind is as proposed. */
 export function blockingProblems(draft: Draft): string[] {
-  const asProposed = draft.kind === KIND_OF_HUB[draft.proposal.kind] && draft.name.trim() === draft.proposal.name
-  return draft.proposal.problems.filter((problem) => !RECHECKED.has(problem.kind) && (asProposed || !NAME_BOUND.has(problem.kind))).map((problem) => problem.message)
+  const sameKind = draft.kind === KIND_OF_HUB[draft.proposal.kind]
+  return draft.proposal.problems.filter((problem) => !RECHECKED.has(problem.kind) && (sameKind || !KIND_BOUND.has(problem.kind))).map((problem) => problem.message)
 }
 
 /** Each of `drafts` as the upload saves it, over the entry of `existing` it clashes with while it replaces. */
-export const draftPlanned = (drafts: readonly Draft[], existing: readonly Existing[], acrossKinds: boolean): Planned[] =>
-  drafts.map((draft) => ({
-    key: draft.key,
-    kind: draft.kind,
-    name: draft.name.trim(),
-    skip: draft.skip,
-    replace: draft.replace ? clashOf(draft.kind, draft.name.trim(), existing, acrossKinds) ?? null : null,
-  }))
+export const draftPlanned = (drafts: readonly Draft[], existing: readonly Existing[], node: NodeId | null): Planned[] =>
+  drafts.map(({ key, kind, name, skip, replace }) => {
+    const clash = clashOf(kind, name.trim(), existing, node === null)
+    const confirmed = replace !== null && replace.node === node && clash?.kind === kind && replace.id === clash.id && replace.revision === clash.revision
+    return { key, kind, name: name.trim(), skip, replace: confirmed ? clash : null }
+  })
 
 /** Why each draft not left out cannot save, by key. */
-export function uploadProblems(drafts: readonly Draft[], existing: readonly Existing[], acrossKinds: boolean): Map<string, string> {
-  const problems = planProblems(draftPlanned(drafts, existing, acrossKinds), existing, acrossKinds)
+export function uploadProblems(drafts: readonly Draft[], existing: readonly Existing[], node: NodeId | null): Map<string, string> {
+  const problems = planProblems(draftPlanned(drafts, existing, node), existing, node === null)
   for (const draft of drafts) {
     const [blocking] = blockingProblems(draft)
     if (!draft.skip && blocking !== undefined) problems.set(draft.key, blocking)
@@ -79,7 +77,7 @@ export function uploadProblems(drafts: readonly Draft[], existing: readonly Exis
   return problems
 }
 
-/** The files `draft` saves, a skill's SKILL.md naming it as renamed. */
+/** The files `draft` saves under its reviewed kind and name. */
 export const draftFiles = (draft: Draft): SentFile[] =>
   sentFiles(draft.kind, draft.proposal.files.map((file) => ({ path: file.path, content: file.content ?? "", binary: file.binary, executable: file.executable })), draft.proposal.name, draft.name.trim())
 
@@ -108,7 +106,7 @@ export async function saveOne(client: LibraryClient, target: UploadTarget, draft
 export function useLibraryUpload(open: boolean, node?: NodeId) {
   const client = useApp((state) => state.libraryClient)
   const [step, setStep] = useState<UploadStep>("pick")
-  const [target, setTarget] = useState<UploadTarget>(node === undefined ? { kind: "hub" } : { kind: "node", node })
+  const [target, changeTarget] = useState<UploadTarget>(node === undefined ? { kind: "hub" } : { kind: "node", node })
   const [unpacking, setUnpacking] = useState(false)
   const [skipped, setSkipped] = useState<UnpackReply["skipped"]>([])
   const [drafts, setDrafts] = useState<Draft[]>([])
@@ -124,7 +122,7 @@ export function useLibraryUpload(open: boolean, node?: NodeId) {
   useEffect(() => {
     if (!open) return
     setStep("pick")
-    setTarget(node === undefined ? { kind: "hub" } : { kind: "node", node })
+    changeTarget(node === undefined ? { kind: "hub" } : { kind: "node", node })
     setUnpacking(false)
     setSkipped([])
     setDrafts([])
@@ -153,8 +151,8 @@ export function useLibraryUpload(open: boolean, node?: NodeId) {
 
   const acrossKinds = target.kind === "hub"
   const known = existing ?? []
-  const problems = uploadProblems(drafts, known, acrossKinds)
-  const planned = draftPlanned(drafts, known, acrossKinds)
+  const problems = uploadProblems(drafts, known, targetNode)
+  const planned = draftPlanned(drafts, known, targetNode)
   const saving = planned.filter((plan) => !plan.skip).length
 
   /** Unpacks `files` and starts the review of what they hold. */
@@ -175,9 +173,17 @@ export function useLibraryUpload(open: boolean, node?: NodeId) {
   }
 
   const update = (key: string, change: Partial<Omit<Draft, "key" | "proposal">>) =>
-    setDrafts((current) => current.map((draft) => (draft.key === key ? { ...draft, ...change } : draft)))
+    setDrafts((current) => current.map((draft) => (draft.key === key ? { ...draft, replace: null, ...change } : draft)))
+
+  const setTarget = (next: UploadTarget) => {
+    if ((next.kind === "hub" ? null : next.node) === targetNode) return
+    setDrafts((current) => current.map((draft) => ({ ...draft, replace: null })))
+    setExisting(null)
+    changeTarget(next)
+  }
 
   const run = async () => {
+    if (existing === null || problems.size > 0 || saving === 0) return
     const signal = (cancel.current = new AbortController()).signal
     const plans = new Map(planned.map((plan) => [plan.key, plan]))
     setResults([])
@@ -204,6 +210,7 @@ export function useLibraryUpload(open: boolean, node?: NodeId) {
   return {
     step, setStep, target, setTarget, unpacking, pick, skipped, drafts, update, existing, problems, planned, saving,
     clashOf: (draft: Draft) => (existing === null ? undefined : clashOf(draft.kind, draft.name.trim(), existing, acrossKinds)),
+    confirmReplace: (draft: Draft, clash: Existing | null) => update(draft.key, { replace: clash && { node: targetNode, id: clash.id, revision: clash.revision } }),
     allNodes, setAllNodes, assignTo, setAssignTo, run, running, results, assigned, failure,
   }
 }

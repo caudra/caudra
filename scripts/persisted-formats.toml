@@ -57,8 +57,10 @@ const = "LIBRARY_VERSION"
 # assign, by id, kind, name, description and the revision of their files,
 # which owner-only directories beside it hold under each entry's id and
 # revision. v2 adds the ids of the entries every managed node holds, stored
-# entries and the hub's own alike. Loading a v1 file gives every node none.
-# An older build refuses a v2 file.
+# entries and the hub's own alike, and the file or directory each of the
+# hub's own entries a holder holds was given as, by device, inode and birth
+# time. Loading a v1 file gives every node none. An older build refuses a v2
+# file.
 kind = "record"
 
 [[tracked]]
@@ -220,7 +222,9 @@ path = "caudra-serve/src/link/library_sync.rs"
 const = "LIBRARY_SYNC_VERSION"
 # The `library` channel's frames, negotiated through the `library` hello
 # feature rather than WIRE_VERSION; another version closes the channel, not
-# the link.
+# the link. v2 manifests also name the hub's own entries, by
+# `own:<kind>:<name>` ids, which a v1 node refuses as malformed, so the hub
+# closes a v1 node's channel rather than send it a manifest it cannot read.
 kind = "protocol"
 
 [[tracked]]

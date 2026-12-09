@@ -180,8 +180,8 @@ export interface LibraryClient {
   remove: (node: NodeId, kind: LibraryKind, name: string, revision: string) => Promise<void>
   hub: (signal?: AbortSignal) => Promise<HubLibraryReply>
   hubEntry: (id: string, signal?: AbortSignal) => Promise<HubLibraryEntryFiles>
-  /** Adds an entry, which goes to every node the hub manages unless `allNodes` is false. */
-  hubCreate: (kind: HubKind, name: string, files: SentFile[], allNodes?: boolean) => Promise<HubLibraryEntry>
+  /** Adds a library copy, explicitly choosing whether it goes to every managed node. */
+  hubCreate: (kind: HubKind, name: string, files: SentFile[], allNodes: boolean) => Promise<HubLibraryEntry>
   hubReplace: (id: string, revision: string, files: SentFile[], rename?: string) => Promise<HubLibraryEntry>
   /** Deletes the entry, answering the holders it was taken off. */
   hubRemove: (id: string, revision: string) => Promise<string[]>
@@ -215,7 +215,7 @@ export function libraryClient(fetch: Fetch, storage: TokenStorage): LibraryClien
     remove: async (node, kind, name, revision) => { await send(libraryEntryPath(node, kind, name), { method: "DELETE", headers: at(revision) }) },
     hub: async (signal) => hubLibraryReplySchema.parse(await (await send(HUB_LIBRARY_PATH, { signal })).json()),
     hubEntry: async (id, signal) => hubEntryReplySchema.parse(await (await send(hubLibraryEntryPath(id), { signal })).json()),
-    hubCreate: async (kind, name, files, allNodes) => listedEntrySchema.parse(await json(HUB_LIBRARY_ENTRIES_PATH, "POST", { kind, name, files, ...(allNodes === undefined ? {} : { all_nodes: allNodes }) }, absent)),
+    hubCreate: async (kind, name, files, allNodes) => listedEntrySchema.parse(await json(HUB_LIBRARY_ENTRIES_PATH, "POST", { kind, name, files, all_nodes: allNodes }, absent)),
     hubReplace: async (id, revision, files, rename) => listedEntrySchema.parse(await json(hubLibraryEntryPath(id), "PUT", save(files, rename), at(revision))),
     hubRemove: async (id, revision) => z.object({ withdrawn: z.array(z.string()) }).parse(await (await send(hubLibraryEntryPath(id), { method: "DELETE", headers: at(revision) })).json()).withdrawn,
     importEntry: async (node, kind, name, options) => listedEntrySchema.parse(await json(HUB_LIBRARY_IMPORT_PATH, "POST", importBody(node, kind, name, options), {})),

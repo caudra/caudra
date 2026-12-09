@@ -46,7 +46,7 @@ use crate::manage::library::store::file_digest;
 
 /// What a `library` channel's frames speak, which the node's hello names.
 /// The hub closes a channel whose hello names another.
-pub(crate) const LIBRARY_SYNC_VERSION: u64 = 1;
+pub(crate) const LIBRARY_SYNC_VERSION: u64 = 2;
 /// The most bytes one frame carries.
 pub(super) const MAX_LIBRARY_FRAME: usize = 4 * 1024 * 1024;
 /// About how many bytes of entries one manifest page, or of names one want

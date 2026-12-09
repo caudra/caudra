@@ -101,12 +101,21 @@ const TEMPLATES: Record<LibraryKind, (name: string) => string> = {
 export const templateText = (kind: LibraryKind) => TEMPLATES[kind](NEW_NAMES[kind])
 export const templatePath = (kind: LibraryKind) => (kind === "skills" ? SKILL_FILE : `${NEW_NAMES[kind]}.md`)
 
-const FRONTMATTER_NAME = /^(---\r?\n(?:.*\r?\n)*?)name:[ \t]*(.*?)[ \t]*(\r?\n)/
 /** `text` with its frontmatter `name` changed from `from` to `to`, which only a name still `from` follows. */
 export function renamedFrontmatter(text: string, from: string, to: string): string {
-  const match = FRONTMATTER_NAME.exec(text)
-  if (match === null || /\n---/.test(match[1]!.slice(3)) || match[2]!.replace(/^["']|["']$/g, "") !== from) return text
-  return `${match[1]}name: ${to}${match[3]}${text.slice(match[0].length)}`
+  if (from === to) return text
+  const [fence, ...lines] = text.split("\n")
+  if (fence?.trimEnd() !== "---") return text
+  let start = fence.length + 1
+  for (const line of lines) {
+    const content = line.trimEnd()
+    if (content === "---") break
+    if (content.startsWith("name:") && content.slice(5).trim().replace(/^["']+|["']+$/g, "") === from) {
+      return `${text.slice(0, start)}name: ${to}${text.slice(start + content.length)}`
+    }
+    start += line.length + 1
+  }
+  return text
 }
 
 export const HOLDER_LABELS: Record<Holder["status"], string> = { current: "Current", pending: "Pending", failed: "Failed", offline: "Offline", withheld: "Withheld" }
@@ -182,6 +191,9 @@ export const SOURCE_DETAILS = {
 export const ALL_NODES = "All managed nodes"
 export const ALL_NODES_DETAIL = "Every node this hub manages gets it, nodes that link later too."
 export const ALL_NODES_ON = "All managed nodes is on"
+export const shareOwnTitle = (name: string) => `Send ${name} to all managed nodes?`
+export const SHARE_OWN_DETAIL = "This is one of the hub's own entries. Every managed node will get a copy, including nodes that link later."
+export const shareOwnCount = (count: number) => `This selection includes ${count} of the hub's own entries.`
 export const THROUGH_ALL_NODES = "Through All managed nodes:"
 export const allNodesSwitched = (name: string, on: boolean) => (on ? `${name} goes to every managed node.` : `${name} goes only to the nodes it was given.`)
 export const STALE_SWITCH = "The library changed since this page read it, so the switch did not change. The page shows it as it is now. Try again."

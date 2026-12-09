@@ -636,6 +636,11 @@ impl HubCredentialsStore {
             .collect())
     }
 
+    /// The store's revision, which moves with each change of who holds what.
+    pub(crate) fn revision(&self) -> Result<u64, StoreError> {
+        Ok(self.read()?.revision)
+    }
+
     /// The ids of the hub library's entries the hub holds itself.
     pub(crate) fn hub_library(&self) -> Result<Vec<String>, StoreError> {
         Ok(self.read()?.hub_library)

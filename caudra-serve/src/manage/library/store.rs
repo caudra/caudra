@@ -2,19 +2,22 @@
 //! copies its hub assigned it. A write lands whole or not at all: a skill is
 //! staged beside its directory and renamed into place, a profile or command
 //! is written to a temporary file and renamed over its own. Nothing here
-//! follows a symlink inside an entry or writes one. The directory the
-//! loaders select for the user's own entries is followed once, as they
-//! follow it, so a `~/.claude/skills` linked elsewhere is written where it
-//! leads.
+//! follows a symlink inside an entry or writes one. Reads follow the
+//! directory the loaders select for the user's own entries, as they do, but
+//! a write refuses it while it, or a directory between it and the user's
+//! config or home directory, is a symbolic link.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::str;
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use caudra_agent::command::command_summary;
 use caudra_agent::library::LibraryRoots;
@@ -79,6 +82,8 @@ const COMMAND_KIND: &str = "command";
 /// before `<kind>:<name>`.
 const OWN_ID_PREFIX: &str = "own:";
 const OWN_ID_SEPARATOR: char = ':';
+#[cfg(unix)]
+const GENERATION_SEPARATOR: char = ':';
 /// The longest id the hub library gives an entry: one of the hub's own with
 /// a name of [`MAX_NAME_BYTES`] and the longest kind.
 pub(crate) const MAX_ENTRY_ID_BYTES: usize = OWN_ID_PREFIX.len()
@@ -380,6 +385,22 @@ pub(crate) fn own_dir(kind: Kind, roots: &LibraryRoots) -> Option<PathBuf> {
     selection(kind, roots).existing()
 }
 
+/// [`own_dir`], refused while a directory the loaders try first does not
+/// read, so a caller that drops what is gone never takes a passing error
+/// for a deletion.
+pub(crate) fn listed_own_dir(kind: Kind, roots: &LibraryRoots) -> io::Result<Option<PathBuf>> {
+    for dir in kind.candidates(roots) {
+        match fs::metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => return Ok(Some(dir)),
+            Ok(_) => {}
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn hub_dir(kind: Kind, roots: &LibraryRoots) -> Option<PathBuf> {
     roots.hub.as_ref().map(|hub| hub.join(kind.hub_dir()))
 }
@@ -421,9 +442,13 @@ pub(crate) fn entry_path(kind: Kind, dir: &Path, name: &str) -> PathBuf {
     }
 }
 
-/// Every entry of `kind` in `dir`, by name.
+/// Every entry of `kind` in `dir`, by name, none when `dir` does not list.
 pub(super) fn list(kind: Kind, dir: &Path) -> Vec<Entry> {
     names(kind, dir)
+        .inspect_err(|error| {
+            tracing::warn!(%error, kind = kind.segment(), dir = %dir.display(), "a library directory did not list");
+        })
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|name| {
             read(kind, dir, &name)
@@ -436,30 +461,35 @@ pub(super) fn list(kind: Kind, dir: &Path) -> Vec<Entry> {
         .collect()
 }
 
-/// The name of every entry of `kind` in `dir`, in order, read or not.
-pub(crate) fn names(kind: Kind, dir: &Path) -> Vec<String> {
-    let Ok(children) = fs::read_dir(dir) else {
-        return Vec::new();
+/// The name of every entry of `kind` in `dir`, in order, read or not: none
+/// for a missing `dir`, and an error for one that did not list whole.
+pub(crate) fn names(kind: Kind, dir: &Path) -> io::Result<Vec<String>> {
+    let children = match fs::read_dir(dir) {
+        Ok(children) => children,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
     };
-    let mut names: Vec<String> = children
-        .flatten()
-        .filter_map(|child| {
-            let file_name = child
-                .file_name()
-                .into_string()
-                .ok()
-                .filter(|file_name| !file_name.starts_with(HIDDEN_PREFIX))?;
-            Some(match kind.is_single_file() {
-                true => file_name
-                    .strip_suffix(PROFILE_EXTENSION)?
-                    .strip_suffix(EXTENSION_SEPARATOR)?
-                    .to_owned(),
-                false => file_name,
-            })
-        })
-        .collect();
+    let mut names = Vec::new();
+    for child in children {
+        let Some(file_name) = child?
+            .file_name()
+            .into_string()
+            .ok()
+            .filter(|file_name| !file_name.starts_with(HIDDEN_PREFIX))
+        else {
+            continue;
+        };
+        let name = match kind.is_single_file() {
+            true => file_name
+                .strip_suffix(PROFILE_EXTENSION)
+                .and_then(|stem| stem.strip_suffix(EXTENSION_SEPARATOR))
+                .map(str::to_owned),
+            false => Some(file_name),
+        };
+        names.extend(name);
+    }
     names.sort();
-    names
+    Ok(names)
 }
 
 /// The entry `name` of `kind` in `dir`, `None` when there is none.
@@ -502,6 +532,129 @@ pub(crate) fn read(kind: Kind, dir: &Path, name: &str) -> io::Result<Option<Entr
         }
         _ => Ok(None),
     }
+}
+
+/// What the metadata of an entry says, each part by its path in the entry,
+/// the entry itself first: what moves whenever one of its files does, as
+/// far as the file system tells, read without a byte of the files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp(Vec<(String, PartStamp)>);
+
+/// One part's identity, mode, size, and modification and change times.
+#[cfg(unix)]
+type PartStamp = (u64, u64, u32, u64, i64, i64, i64, i64);
+
+#[cfg(not(unix))]
+type PartStamp = (u64, Option<SystemTime>);
+
+#[cfg(unix)]
+fn part_stamp(metadata: &Metadata) -> PartStamp {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.mode(),
+        metadata.size(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+#[cfg(not(unix))]
+fn part_stamp(metadata: &Metadata) -> PartStamp {
+    (metadata.len(), metadata.modified().ok())
+}
+
+#[cfg(unix)]
+fn changed_at(part: &PartStamp) -> Option<SystemTime> {
+    let (.., seconds, nanoseconds) = *part;
+    let since_epoch = Duration::new(
+        u64::try_from(seconds).ok()?,
+        u32::try_from(nanoseconds).ok()?,
+    );
+    UNIX_EPOCH.checked_add(since_epoch)
+}
+
+#[cfg(not(unix))]
+fn changed_at(part: &PartStamp) -> Option<SystemTime> {
+    part.1
+}
+
+impl Stamp {
+    /// Whether every part last changed before `at`, so no change in the
+    /// same tick of the file system's clock as the stamp can hide behind it.
+    pub(crate) fn settled_before(&self, at: SystemTime) -> bool {
+        self.0
+            .iter()
+            .all(|(_, part)| changed_at(part).is_some_and(|changed| changed < at))
+    }
+}
+
+/// Which file or directory `metadata` describes: one deleted and made again
+/// under its name, or put in its place, reads as another.
+#[cfg(unix)]
+pub(crate) fn generation(metadata: &Metadata) -> String {
+    format!(
+        "{}{GENERATION_SEPARATOR}{}{GENERATION_SEPARATOR}{}",
+        metadata.dev(),
+        metadata.ino(),
+        born(metadata)
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn generation(metadata: &Metadata) -> String {
+    born(metadata).to_string()
+}
+
+/// When the file system says `metadata`'s file was made, in nanoseconds
+/// since the epoch, 0 when it does not say.
+fn born(metadata: &Metadata) -> u128 {
+    metadata
+        .created()
+        .ok()
+        .and_then(|born| born.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |born| born.as_nanos())
+}
+
+/// The generation and stamp of the entry `name` of `kind` in `dir`, `None`
+/// when there is none, walked as [`read`] reads it and as far.
+pub(crate) fn stamp(kind: Kind, dir: &Path, name: &str) -> io::Result<Option<(String, Stamp)>> {
+    let path = entry_path(kind, dir, name);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut parts = vec![(String::new(), part_stamp(&metadata))];
+    if !kind.is_single_file() && metadata.is_dir() {
+        let mut pending = vec![String::new()];
+        let mut files = 0;
+        while let Some(relative) = pending.pop() {
+            let mut children =
+                fs::read_dir(path.join(&relative))?.collect::<io::Result<Vec<_>>>()?;
+            children.sort_by_key(fs::DirEntry::file_name);
+            for child in children {
+                let file_name = child.file_name().to_string_lossy().into_owned();
+                let part = match relative.is_empty() {
+                    true => file_name,
+                    false => format!("{relative}{PATH_SEPARATOR}{file_name}"),
+                };
+                let child_metadata = child.metadata()?;
+                if child_metadata.is_dir() {
+                    pending.push(part.clone());
+                } else if child_metadata.is_file() {
+                    files += 1;
+                }
+                parts.push((part, part_stamp(&child_metadata)));
+                if files > MAX_SKILL_FILES {
+                    return Ok(Some((generation(&metadata), Stamp(parts))));
+                }
+            }
+        }
+    }
+    Ok(Some((generation(&metadata), Stamp(parts))))
 }
 
 /// Reads the files of the skill at `root` into `entry`, in path order, up
@@ -829,13 +982,17 @@ pub(crate) fn save(roots: &LibraryRoots, request: SaveRequest) -> Result<Saved, 
     let final_name = rename.unwrap_or_else(|| name.clone());
     checked_name(kind, &name)?;
     checked_name(kind, &final_name)?;
-    let files = checked_files(kind, &final_name, files)?;
+    let files = checked_files(
+        kind,
+        &final_name,
+        renamed_files(kind, &name, &final_name, files),
+    )?;
     let _writing = hold_writes(roots)?;
     let dir = match precondition {
         Precondition::Absent => writable_dir(kind, roots)?,
         Precondition::Revision(_) => own_dir(kind, roots).ok_or(LibraryError::NotFound)?,
     };
-    let dir = resolved_dir(&dir)?;
+    unlinked_dir(&dir, roots)?;
     let target = entry_path(kind, &dir, &name);
     match &precondition {
         Precondition::Absent if exists(&target)? => return Err(LibraryError::Exists),
@@ -881,15 +1038,55 @@ fn hold_writes(roots: &LibraryRoots) -> Result<File, LibraryError> {
     Ok(lock_library_writes(hub)?)
 }
 
-/// `dir` resolved the way the loaders follow it, as a directory, after
-/// deleting what a write that never finished staged beside it.
-fn resolved_dir(dir: &Path) -> Result<PathBuf, LibraryError> {
-    let dir = fs::canonicalize(dir)?;
-    if !fs::symlink_metadata(&dir)?.is_dir() {
-        return Err(LibraryError::LinkedDirectory);
+/// Refuses `dir` as [`unlinked`] does with nothing missing, then deletes
+/// what a write that never finished staged beside it.
+fn unlinked_dir(dir: &Path, roots: &LibraryRoots) -> Result<(), LibraryError> {
+    unlinked(dir, roots, false)?;
+    clear_staged(dir.parent().unwrap_or(dir))?;
+    Ok(())
+}
+
+/// Refuses `dir` while it, or a directory between it and the user's config
+/// or home directory it lies in, is a symbolic link or no directory, each
+/// looked at without following it. The first missing one passes when
+/// `missing`, for a directory a write creates.
+fn unlinked(dir: &Path, roots: &LibraryRoots, missing: bool) -> Result<(), LibraryError> {
+    let root = [roots.config.as_deref(), roots.home.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|root| dir.starts_with(root))
+        .max_by_key(|root| root.components().count());
+    let parts: Vec<PathBuf> = match root.and_then(|root| Some((root, dir.strip_prefix(root).ok()?)))
+    {
+        Some((root, below)) => {
+            if below
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return Err(LibraryError::LinkedDirectory);
+            }
+            below
+                .components()
+                .scan(root.to_path_buf(), |path, part| {
+                    path.push(part);
+                    Some(path.clone())
+                })
+                .collect()
+        }
+        None => vec![dir.to_path_buf()],
+    };
+    for part in parts {
+        match fs::symlink_metadata(&part) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                tracing::warn!(dir = %part.display(), "refused to write a library entry through a symbolic link");
+                return Err(LibraryError::LinkedDirectory);
+            }
+            Err(error) if missing && error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
     }
-    clear_staged(dir.parent().unwrap_or(&dir))?;
-    Ok(dir)
+    Ok(())
 }
 
 /// Deletes each directory a write staged in `parent` and never placed. Only
@@ -966,7 +1163,8 @@ pub(crate) fn delete(
 ) -> Result<(), LibraryError> {
     checked_name(kind, name)?;
     let _writing = hold_writes(roots)?;
-    let dir = resolved_dir(&own_dir(kind, roots).ok_or(LibraryError::NotFound)?)?;
+    let dir = own_dir(kind, roots).ok_or(LibraryError::NotFound)?;
+    unlinked_dir(&dir, roots)?;
     current(kind, &dir, name, expected)?;
     let target = entry_path(kind, &dir, name);
     match kind {
@@ -1004,6 +1202,7 @@ fn writable_dir(kind: Kind, roots: &LibraryRoots) -> Result<PathBuf, LibraryErro
     let selection = selection(kind, roots);
     let path = selection.path.ok_or(LibraryError::NoDirectory)?;
     if !selection.exists {
+        unlinked(&path, roots, true)?;
         private_dir(&path)?;
         tracing::info!(kind = kind.segment(), dir = %path.display(), "created a library directory");
     }
@@ -1149,18 +1348,20 @@ mod tests {
     #[cfg(unix)]
     use std::fs::{self, Permissions};
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
+    #[cfg(unix)]
+    use caudra_agent::library::LibraryRoots;
     #[cfg(unix)]
     use tempfile::TempDir;
     use test_case::test_case;
 
-    #[cfg(unix)]
-    use super::file_mode;
     use super::{
         EntryFile, Kind, LibraryError, MAX_ENTRY_ID_BYTES, MAX_NAME_BYTES, MAX_SKILL_BYTES, OwnId,
         checked_files, checked_layout, is_entry_name, is_hub_entry_id, renamed_files, revision_of,
     };
+    #[cfg(unix)]
+    use super::{file_mode, names, unlinked};
 
     const NAME: &str = "review";
     const RENAMED: &str = "audit";
@@ -1181,6 +1382,20 @@ mod tests {
     const OWNER_MODE: u32 = 0o600;
     #[cfg(unix)]
     const OWNER_EXECUTABLE_MODE: u32 = 0o700;
+    #[cfg(unix)]
+    const CONFIG_DIR: &str = "config";
+    #[cfg(unix)]
+    const ELSEWHERE_DIR: &str = "elsewhere";
+    #[cfg(unix)]
+    const PLAIN_DIR: &str = "plain";
+    #[cfg(unix)]
+    const LINKED_DIR: &str = "linked";
+    #[cfg(unix)]
+    const MISSING_DIR: &str = "missing";
+    #[cfg(unix)]
+    const SKILLS_DIR: &str = "skills";
+    #[cfg(unix)]
+    const PARENT: &str = "..";
 
     fn file(path: &str, bytes: &[u8]) -> EntryFile {
         EntryFile {
@@ -1352,5 +1567,51 @@ mod tests {
             file_mode(previous.map(|_| path.as_path()), executable),
             expected
         );
+    }
+
+    #[cfg(unix)]
+    #[test_case(&[PLAIN_DIR, SKILLS_DIR], false, true ; "a_plain_directory")]
+    #[test_case(&[LINKED_DIR, SKILLS_DIR], false, false ; "through_a_link")]
+    #[test_case(&[PLAIN_DIR, PARENT, LINKED_DIR, SKILLS_DIR], false, false ; "climbing_back_through_a_link")]
+    #[test_case(&[MISSING_DIR, SKILLS_DIR], true, true ; "a_missing_directory_a_write_creates")]
+    #[test_case(&[LINKED_DIR, MISSING_DIR], true, false ; "a_missing_directory_through_a_link")]
+    fn a_personal_directory_is_refused_through_a_link(parts: &[&str], missing: bool, taken: bool) {
+        let root = TempDir::new().unwrap();
+        let config = root.path().join(CONFIG_DIR);
+        let elsewhere = root.path().join(ELSEWHERE_DIR);
+        for dir in [config.join(PLAIN_DIR), elsewhere.join(SKILLS_DIR)] {
+            fs::create_dir_all(dir.join(SKILLS_DIR)).unwrap();
+        }
+        symlink(&elsewhere, config.join(LINKED_DIR)).unwrap();
+        let roots = LibraryRoots {
+            config: Some(config.clone()),
+            home: None,
+            hub: None,
+        };
+        let dir = parts.iter().fold(config, |dir, part| dir.join(part));
+
+        let checked = unlinked(&dir, &roots, missing);
+
+        assert_eq!(checked.is_ok(), taken, "{checked:?}");
+        if !taken {
+            assert!(
+                matches!(checked, Err(LibraryError::LinkedDirectory)),
+                "{checked:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_does_not_list_is_an_error_and_a_missing_one_lists_none() {
+        let root = TempDir::new().unwrap();
+        let file = root.path().join(SCRIPT);
+        fs::write(&file, SKILL_TEXT).unwrap();
+
+        assert_eq!(
+            names(Kind::Skill, &root.path().join(MISSING_DIR)).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(names(Kind::Skill, &file).is_err());
     }
 }

@@ -49,6 +49,8 @@ import {
   selectAllOf,
   selectedCount,
   selectEntry,
+  SHARE_OWN_DETAIL,
+  shareOwnTitle,
   SHOW_CLASH,
   SOURCE_DETAILS,
   SOURCE_LABELS,
@@ -93,7 +95,7 @@ function Holders({ entry, label }: { entry: HubLibraryEntry; label: (holder: str
 function EntryRow({ library, bulk, kind, entry, label, onEdit, onDelete }: { library: HubLibrary; bulk: LibraryBulk; kind: LibraryKind; entry: HubLibraryEntry; label: (holder: string) => string; onEdit: () => void; onDelete: () => void }) {
   const id = useId()
   const own = entry.source === "own"
-  const switching = library.switching.has(entry.id)
+  const [confirmShare, setConfirmShare] = useState(false)
   return (
     <li id={`entry-${entry.id}`} className="flex scroll-mt-16 items-start gap-3 py-2.5" data-testid="hub-library-entry" data-entry={entry.id} data-name={entry.name} data-source={entry.source}>
       <Checkbox checked={bulk.chosen.has(entry.id)} onCheckedChange={(checked) => bulk.choose([entry.id], checked === true)} aria-label={selectEntry(entry.name)} className="mt-1 pointer-coarse:size-5" data-testid="hub-library-select" />
@@ -115,13 +117,14 @@ function EntryRow({ library, bulk, kind, entry, label, onEdit, onDelete }: { lib
           <Switch
             id={`${id}-all`}
             checked={entry.all_nodes}
-            disabled={switching || (entry.problem !== undefined && !entry.all_nodes)}
-            onCheckedChange={(on) => void library.setAllNodes(entry, on)}
+            disabled={library.switching || (entry.problem !== undefined && !entry.all_nodes)}
+            onCheckedChange={(on) => { if (own && on) setConfirmShare(true); else void library.setAllNodes(entry, on) }}
             aria-describedby={`${id}-all-detail`}
             data-testid="hub-library-all-nodes"
           />
           <Label htmlFor={`${id}-all`} className="text-sm">{ALL_NODES}</Label>
           <span id={`${id}-all-detail`} className="sr-only">{ALL_NODES_DETAIL}</span>
+          {confirmShare && <ConfirmAction open onOpenChange={setConfirmShare} title={shareOwnTitle(entry.name)} detail={SHARE_OWN_DETAIL} confirm={BULK_WORDS.all_nodes_on.run} destructive={false} onConfirm={() => void library.setAllNodes(entry, true)} testId="hub-library-share-confirm" />}
         </div>
         <Holders entry={entry} label={label} />
         {entry.holders.filter((holder) => holder.error).map((holder) => (
@@ -166,7 +169,7 @@ function SelectKind({ bulk, kind, entries }: { bulk: LibraryBulk; kind: LibraryK
 }
 
 /** What the chosen entries can have done to them at once, stuck to the bottom while any is chosen. */
-function SelectionBar({ bulk }: { bulk: LibraryBulk }) {
+function SelectionBar({ bulk, switching }: { bulk: LibraryBulk; switching: boolean }) {
   const count = bulk.entries.length
   if (count === 0) return null
   return (
@@ -176,7 +179,7 @@ function SelectionBar({ bulk }: { bulk: LibraryBulk }) {
         <Button size="sm" variant="ghost" onClick={bulk.clear} className="pointer-coarse:min-h-11" data-testid="hub-library-clear-selection">{CLEAR_SELECTION}</Button>
         <div className="ml-auto flex flex-wrap gap-2">
           {BULK_ACTIONS.map((action) => (
-            <Button key={action} size="sm" variant={action === "delete" ? "destructive" : "outline"} onClick={() => bulk.start(action)} className="pointer-coarse:min-h-11" data-testid={`hub-library-bulk-${action}`}>
+            <Button key={action} size="sm" variant={action === "delete" ? "destructive" : "outline"} disabled={switching} onClick={() => bulk.start(action)} className="pointer-coarse:min-h-11" data-testid={`hub-library-bulk-${action}`}>
               {BULK_WORDS[action].button}
             </Button>
           ))}
@@ -265,7 +268,7 @@ export function HubLibraryPage() {
           ))}
         </div>
       )}
-      <SelectionBar bulk={bulk} />
+      <SelectionBar bulk={bulk} switching={library.switching} />
       <BulkDialog bulk={bulk} label={label} />
       {editing !== null && source !== null && (
         <Suspense fallback={null}>

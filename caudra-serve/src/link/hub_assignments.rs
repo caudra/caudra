@@ -33,11 +33,14 @@ use super::hub_credentials::{
     unreadable,
 };
 use super::hub_endpoints::{EndpointAssignment, EndpointExports};
-use super::hub_env::{CONFLICT_KIND, INVALID_NAME_KIND, UNKNOWN_VARIABLE_KIND};
+use super::hub_env::{
+    CONFLICT_KIND, INVALID_NAME_KIND, TOO_MANY_KIND as TOO_MANY_ENTRIES_KIND, UNKNOWN_VARIABLE_KIND,
+};
 use super::hub_library::{OWN_ENTRY_KIND, UNKNOWN_ENTRY_KIND, same_names};
 use super::hub_mcp::{McpAssignment, McpExports, McpHeld, UNKNOWN_MCP_KIND};
 use super::hub_providers::Exports;
 use super::lent_env::LentEnv;
+use super::library_store::MAX_ENTRIES;
 use super::{LinkHub, blocking};
 use crate::auth::{Auth, Principal};
 use crate::manage::library::store::{Kind, MAX_ENTRY_ID_BYTES, OwnId};
@@ -439,6 +442,9 @@ struct Known<'a> {
     switches: BTreeMap<(String, String), String>,
     /// Who asked for the change.
     by: Option<Acting>,
+    /// The library entries every node the hub manages holds, read for a
+    /// change that gives an entry.
+    all_nodes: BTreeSet<String>,
 }
 
 impl Known<'_> {
@@ -633,8 +639,8 @@ pub(super) fn give_variable_in_turn(
 }
 
 /// Gives each library entry of `entries`, by kind and id, to every holder
-/// of `holders`, or takes it off them, at whatever revision the hub's
-/// assignments are at, as `principal` asked, in one save. Answers what it
+/// of `holders`, or takes it off them, while the hub's assignments read at
+/// revision `expected`, as `principal` asked, in one save. Answers what it
 /// did for each entry and holder and, given, each entry with the holders
 /// it reached for [`same_names`] to narrow.
 pub(super) fn change_library(
@@ -643,6 +649,7 @@ pub(super) fn change_library(
     entries: &[(Kind, String)],
     holders: &[String],
     adding: bool,
+    expected: u64,
 ) -> Result<(Vec<NodeOutcome>, Vec<SameName>), Failure> {
     if entries.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -667,7 +674,7 @@ pub(super) fn change_library(
             }
         })
         .collect();
-    let results = applied(links, principal, None, &ChangeRequest { changes })?;
+    let results = applied(links, principal, Some(expected), &ChangeRequest { changes })?;
     let given = given_library(links, &results)?;
     Ok((results, given))
 }
@@ -871,6 +878,9 @@ fn known<'a>(
         removing,
         switches,
         by,
+        all_nodes: catalog
+            .map(|catalog| catalog.stored.all_nodes)
+            .unwrap_or_default(),
     })
 }
 
@@ -974,6 +984,19 @@ fn add(
         .and_then(|refusals| resource.refused_in(refusals))
     {
         return Err(Refusal::because(NODE_REFUSED_KIND, code));
+    }
+    if let Some((_, id)) = resource.library()
+        && node != SELF_NODE
+        && !known.all_nodes.contains(id)
+        && known.all_nodes.len()
+            + holding
+                .library
+                .iter()
+                .filter(|held| !known.all_nodes.contains(*held))
+                .count()
+            >= MAX_ENTRIES
+    {
+        return Err(Refusal::of(TOO_MANY_ENTRIES_KIND));
     }
     if let Resource::Variable(variable) = resource
         && let Some(held) = conflicting(&variable.id, node, holding, known)

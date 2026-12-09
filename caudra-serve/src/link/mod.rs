@@ -137,6 +137,7 @@ pub(crate) use hub_credentials::HubCredentialsStore;
 #[cfg(test)]
 use hub_credentials::Pause;
 use hub_credentials::{Assignment, Lending, NodeReading, Refusals};
+use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use lent_env::install_hub_choices;
@@ -518,8 +519,12 @@ impl LinkHub {
         )?);
         lent_env.sweep();
         let hub_library = Arc::new(HubLibrary::open(&root.join(SERVE_DIRECTORY), own_library)?);
+        if let Err(error) = reconciled(&hub_library, &hub_credentials, Watch::Opening) {
+            tracing::warn!(%error, "could not reconcile who holds the hub's own library entries");
+        }
+        keep_own_grants(&hub_library, &hub_credentials);
         let announcing = Arc::clone(&hub_library);
-        let own_library = listen(move |_| announcing.announce());
+        let own_library = listen(move |_| announcing.own_files_changed());
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),

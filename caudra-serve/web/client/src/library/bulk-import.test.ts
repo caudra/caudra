@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { assignAfter, bulkRequest, bulkRows } from "@/headless/use-library-bulk"
 import { importClashes, importOne, importPlanned, resolutionFor, type ImportItem } from "@/headless/use-library-import"
-import { blockingProblems, draftsOf, saveOne, uploadBody, uploadProblems, type Draft } from "@/headless/use-library-upload"
+import { blockingProblems, draftFiles, draftPlanned, draftsOf, saveOne, uploadBody, uploadProblems, type Draft } from "@/headless/use-library-upload"
 import { planProblems, suggestedName, type Existing, type Planned } from "@/library/clashes"
 import type { BulkRequest, HubLibraryEntry, LibraryClient, Proposal, UnpackReply } from "@/library/api"
 import { INVALID_ENTRY_NAME, NAME_IN_BATCH, NAME_IN_TARGET, REPLACED_TWICE, REPLACE_OTHER_KIND, refusalWords } from "@/library/text"
@@ -122,17 +122,30 @@ const proposal = (kind: Proposal["kind"], name: string, problems: Proposal["prob
   ({ kind, name, source: `${name}`, files: [{ path: kind === "skill" ? "SKILL.md" : `${name}.md`, size: 1, executable: false, binary: false, content: SKILL_TEXT }], guess: "certain", reason: "", problems })
 const reply = (...entries: Proposal[]): UnpackReply => ({ entries, skipped: [] })
 
-test("an upload's problems hold until fixed: duplicates and names the page checks itself, a misnamed skill until renamed, a size never", () => {
+test("renaming rechecks a duplicate but cannot clear a loader error", () => {
   const drafts = draftsOf(reply(
     proposal("skill", "review", [{ kind: "invalid_entry", message: MISNAMED }]),
     proposal("command", "deploy", [{ kind: "duplicate", message: "dup" }]),
     proposal("command", "deploy", [{ kind: "duplicate", message: "dup" }]),
     proposal("skill", "huge", [{ kind: "too_large", message: TOO_LARGE }]),
   ))
-  expect(Object.fromEntries(uploadProblems(drafts, [], true))).toEqual({ 0: MISNAMED, 2: NAME_IN_BATCH, 3: TOO_LARGE })
+  expect(Object.fromEntries(uploadProblems(drafts, [], null))).toEqual({ 0: MISNAMED, 2: NAME_IN_BATCH, 3: TOO_LARGE })
   const fixed: Draft[] = drafts.map((draft) => (draft.key === "0" ? { ...draft, name: "other" } : draft.key === "2" ? { ...draft, name: "ship" } : draft.key === "3" ? { ...draft, skip: true } : draft))
-  expect(blockingProblems(fixed[0]!)).toEqual([])
-  expect(uploadProblems(fixed, [], true).size).toBe(0)
+  expect(blockingProblems(fixed[0]!)).toEqual([MISNAMED])
+  expect(Object.fromEntries(uploadProblems(fixed, [], null))).toEqual({ 0: MISNAMED })
+})
+
+test("a replacement authorizes only the reviewed target, entry and revision, and does not carry over to new files", () => {
+  const [draft] = draftsOf(reply(proposal("command", "review")))
+  const clash = existing("own:command:review", "commands", "review", true)
+  const confirmed = { ...draft!, replace: { node: null, id: clash.id, revision: clash.revision } }
+  expect(draftPlanned([confirmed], [clash], null)[0]?.replace).toBe(clash)
+  expect(draftPlanned([confirmed], [clash], GPU)[0]?.replace).toBeNull()
+  for (const changed of [{ ...clash, revision: "later" }, { ...clash, id: "lib_review" }]) {
+    expect(uploadProblems([confirmed], [changed], null).get(confirmed.key)).toBe(NAME_IN_TARGET)
+  }
+  expect(uploadProblems(draftsOf(reply(proposal("command", "review"))), [clash], null).get(confirmed.key)).toBe(NAME_IN_TARGET)
+  expect(draftFiles({ ...draft!, name: "renamed" })[0]?.content).toBe(SKILL_TEXT.replace("name: review", "name: renamed"))
 })
 
 test("an upload creates in the hub library to every node as chosen, replaces at the revision read, and writes a node's own entry", async () => {

@@ -84,6 +84,7 @@ export function useLibraryBulk(library: HubLibrary) {
   const [failure, setFailure] = useState<string | null>(null)
   const listed = library.reply?.entries ?? []
   const entries = listed.filter((entry) => chosen.has(entry.id))
+  const ownCount = entries.filter((entry) => entry.source === "own").length
 
   const choose = (ids: readonly string[], on: boolean) => {
     const next = new Set(chosen)
@@ -100,6 +101,7 @@ export function useLibraryBulk(library: HubLibrary) {
     setFailure(null)
     try {
       const reply = await client.hubBulk(library.reply.revision, bulkRequest(running, entries, [...picked]))
+      library.applyRevision(reply.library_revision)
       setRows(bulkRows(reply, entries))
       library.sawSameNames(reply.same_name_on_node ?? [])
       setStep("results")
@@ -118,12 +120,13 @@ export function useLibraryBulk(library: HubLibrary) {
     setRows([])
     setFailure(null)
     setStep("choose")
-    if (next === "all_nodes_on" || next === "all_nodes_off") void run(next, new Set())
+    if ((next === "all_nodes_on" && ownCount === 0) || next === "all_nodes_off") void run(next, new Set())
   }
 
   return {
     chosen,
     entries,
+    ownCount,
     choose,
     clear: () => setChosen(new Set()),
     action,

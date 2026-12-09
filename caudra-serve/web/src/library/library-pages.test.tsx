@@ -42,6 +42,7 @@ import {
   RUN_WAIT,
   sameNameWarning,
   selectedCount,
+  shareOwnCount,
   SOURCE_LABELS,
   STALE_ENTRY,
   STALE_SWITCH,
@@ -236,6 +237,15 @@ test("deleting the node's own entry asks first, then deletes at the revision the
   expect(sent).toEqual([{ path: libraryEntryPath(SELF_NODE, "skills", "deploy"), method: "DELETE", ifMatch: '"rev-deploy"', body: null }])
 })
 
+test("adding a node entry under a new hub library name explicitly enables all nodes for the copy", async () => {
+  const sent = await mountNode({ write: () => Response.json(HUB.entries[0]) })
+  await openMenu(document.querySelector<HTMLElement>('[data-testid="library-own"][data-name="deploy"]')!)
+  await click(testId("library-add-to-hub"))
+  await type(testId("library-add-to-hub-name") as HTMLInputElement, "deploy-copy")
+  await click(testId("library-add-to-hub-save"))
+  expect(sent.map(({ body }) => body)).toEqual([{ node: SELF_NODE, kind: "skill", name: "deploy", rename: "deploy-copy", all_nodes: true }])
+})
+
 const REVIEW: LibraryEntry = own("review", "Reviews a diff", {
   files: [
     { path: "SKILL.md", size: 1, executable: false, binary: false, content: "---\nname: review\ndescription: Reviews a diff\n---\nRead the diff.\n" },
@@ -407,7 +417,37 @@ test("the All managed nodes switch sends the library revision read, warns of nod
   expect(testId("hub-library-same-name")!.textContent).toBe(sameNameWarning("gpu", "terse"))
 
   await click(testId("hub-library-all-nodes", entryRow("lib_terse")))
+  expect(sent[1]).toEqual({ path: hubAllNodesPath("lib_terse"), method: "PUT", ifMatch: '"4"', body: { on: false } })
   expect(testId("hub-library-failed")!.textContent).toBe(STALE_SWITCH)
+})
+
+test("sharing the hub's own entry waits for confirmation and locks other switches until the reply", async () => {
+  const entry = { ...HUB.entries[0]!, id: "own:profile:terse", source: "own" }
+  let answer!: (reply: Response) => void
+  const sent = await mountHub({
+    read: (path) => path === HUB_LIBRARY_PATH ? Response.json({ ...HUB, entries: [entry, ...HUB.entries.slice(1)] }) : null,
+    write: () => new Promise((resolve) => { answer = resolve }),
+  })
+  const toggle = testId("hub-library-all-nodes", entryRow(entry.id))!
+  const next = testId("hub-library-all-nodes", entryRow("lib_review")) as HTMLButtonElement
+  await click(toggle)
+  expect(sent).toEqual([])
+  await click(testId("hub-library-share-confirm"))
+  expect(next.disabled).toBe(true)
+  await act(async () => answer(Response.json({ ...entry, all_nodes: true, library_revision: "4" })))
+  expect(next.disabled).toBe(false)
+  await click(next)
+  expect(sent.map(({ ifMatch, body }) => [ifMatch, body])).toEqual([['"3"', { on: true }], ['"4"', { on: false }]])
+})
+
+test("All nodes on counts own entries in a mixed selection and waits before sending the bulk request", async () => {
+  const sent = await mountHub({ write: () => Response.json({ library_revision: "4", results: [] }) })
+  for (const id of ["lib_review", "own:command:audit"]) await click(testId("hub-library-select", entryRow(id)))
+  await click(testId("hub-library-bulk-all_nodes_on"))
+  expect(testId("hub-library-bulk")!.textContent).toContain(shareOwnCount(1))
+  expect(sent).toEqual([])
+  await click(testId("hub-library-bulk-run"))
+  expect(sent.map(({ body }) => body)).toEqual([{ action: "all_nodes_on", ids: ["lib_review", "own:command:audit"] }])
 })
 
 test("Manage nodes keeps every managed node of an All nodes entry checked, and offers no This hub row for the hub's own", async () => {
@@ -463,6 +503,28 @@ test("a bulk delete of the hub's own entry says its file goes", async () => {
 
 const nodeLibrary = (skills: string[]): LibraryReply => ({ ...LIBRARY, skills: { ...LIBRARY.skills, own: skills.map((name) => own(name, `${name} here`)) }, commands: { ...LIBRARY.commands, own: [] } })
 const ALL_OPERATIONS = { version: 1, operations: [LIBRARY_READ_OPERATION, LIBRARY_WRITE_OPERATION] }
+
+test("Add all to hub library explicitly enables all nodes for each new entry", async () => {
+  const sent = await mount(<NodeLibraryPage node={GPU} />, {
+    listNodes: true,
+    read: (path) => {
+      if (path === capabilitiesPath(GPU)) return Response.json(ALL_OPERATIONS)
+      if (path === libraryPath(GPU)) return Response.json(nodeLibrary(["lint", "ship"]))
+      return null
+    },
+    write: () => Response.json(HUB.entries[0]),
+  })
+  await click(testId("library-add-all-to-hub"))
+  for (const step of ["nodes", "entries", "clashes"]) {
+    expect(testId("library-import")!.dataset.step).toBe(step)
+    await click(testId("library-import-next"))
+  }
+  await click(testId("library-import-run"))
+  expect(sent.filter(({ path }) => path === HUB_LIBRARY_IMPORT_PATH).map(({ body }) => body)).toEqual([
+    { node: GPU, kind: "skill", name: "lint", all_nodes: true },
+    { node: GPU, kind: "skill", name: "ship", all_nodes: true },
+  ])
+})
 
 test("the import wizard reads the chosen nodes, settles a clash by rename, imports each entry as it lands, and stays open until done", async () => {
   const held = new Map<string, (entry: unknown) => void>()

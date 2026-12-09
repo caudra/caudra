@@ -49,7 +49,7 @@ export function hubSource(client: LibraryClient, kind: LibraryKind, entry: { id:
     name: entry?.name ?? null,
     load: async (signal) => client.hubEntry(entry?.id ?? "", signal),
     save: (next, revision, files) => (revision === null || entry === null
-      ? client.hubCreate(HUB_KIND[kind], next, files)
+      ? client.hubCreate(HUB_KIND[kind], next, files, true)
       : client.hubReplace(entry.id, revision, files, next === entry.name ? undefined : next)),
   }
 }
@@ -59,11 +59,11 @@ export type EditorState = { state: "loading" } | { state: "failed"; message: str
 const draftOf = (file: LibraryFile): DraftFile => ({ path: file.path, content: file.content ?? "", binary: file.binary, executable: file.executable })
 const NEW_FILE_TEXT = ""
 
-/** The files `files` saves as entry `name` of `kind`, which a skill's SKILL.md frontmatter name follows from `from`. */
+/** A skill's SKILL.md or a command file follows the entry rename if its frontmatter still names `from`. */
 export function sentFiles(kind: LibraryKind, files: readonly DraftFile[], from: string, name: string): SentFile[] {
   return files.map((file) => ({
     path: file.path,
-    content: kind === "skills" && file.path === SKILL_FILE && !file.binary ? renamedFrontmatter(file.content, from, name) : file.content,
+    content: !file.binary && (kind === "commands" || (kind === "skills" && file.path === SKILL_FILE)) ? renamedFrontmatter(file.content, from, name) : file.content,
     ...(file.binary ? { binary: true } : {}),
     ...(file.executable ? { executable: true } : {}),
   }))

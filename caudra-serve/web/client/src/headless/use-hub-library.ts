@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import { KIND_OF_HUB, LIBRARY_KINDS, type HubLibraryEntry, type HubLibraryReply, type LibraryKind, type SameNameOnNode } from "@/library/api"
 import { allNodesSwitched, deleted, STALE_LIBRARY, STALE_SWITCH } from "@/library/text"
@@ -19,15 +19,17 @@ export function useHubLibrary() {
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [sameNames, setSameNames] = useState<SameNameOnNode[]>([])
-  const [switching, setSwitching] = useState<ReadonlySet<string>>(new Set())
+  const [switching, setSwitching] = useState(false)
+  const generation = useRef(0)
 
   const load = useCallback(async (signal?: AbortSignal) => {
+    const request = ++generation.current
     try {
       const read = await client.hub(signal)
-      if (signal?.aborted) return
+      if (signal?.aborted || request !== generation.current) return
       setReply(read)
     } catch (error) {
-      if (!signal?.aborted) setFailure(libraryRefusal(error))
+      if (!signal?.aborted && request === generation.current) setFailure(libraryRefusal(error))
     }
   }, [client])
 
@@ -38,6 +40,11 @@ export function useHubLibrary() {
   }, [load])
 
   const reload = useCallback(() => load(), [load])
+
+  const applyRevision = (revision: string, entry?: HubLibraryEntry) => {
+    generation.current++ // A read started before this reply must not restore the old revision.
+    setReply((current) => current && ({ revision, entries: entry ? current.entries.map((old) => old.id === entry.id ? entry : old) : current.entries }))
+  }
 
   /** Says `message` on the page and reads the library again, after a dialog changed it. */
   const changed = (message: string) => {
@@ -57,6 +64,7 @@ export function useHubLibrary() {
     sameNames,
     sawSameNames: setSameNames,
     switching,
+    applyRevision,
     reload,
     changed,
     remove: async (entry: HubLibraryEntry) => {
@@ -73,20 +81,21 @@ export function useHubLibrary() {
     },
     /** Switches whether every node the hub manages holds `entry`, against the library revision the page read. */
     setAllNodes: async (entry: HubLibraryEntry, on: boolean) => {
-      if (reply === null) return
+      if (reply === null || switching) return
       setNotice(null)
       setFailure(null)
       setSameNames([])
-      setSwitching((current) => new Set([...current, entry.id]))
+      setSwitching(true)
       try {
         const switched = await client.hubAllNodes(entry.id, on, reply.revision)
+        applyRevision(switched.library_revision, switched)
         setNotice(allNodesSwitched(entry.name, on))
         setSameNames(switched.same_name_on_node ?? [])
       } catch (error) {
         setFailure(refusedStale(error) ? STALE_SWITCH : libraryRefusal(error))
-      } finally {
-        setSwitching((current) => new Set([...current].filter((id) => id !== entry.id)))
         await reload()
+      } finally {
+        setSwitching(false)
       }
     },
   }

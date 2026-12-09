@@ -25,6 +25,7 @@ import {
   CANCEL,
   CHOOSE_FILES,
   CHOOSE_FOLDER,
+  clashWithOwn,
   DONE,
   DROP_HERE,
   GUESSED,
@@ -121,8 +122,8 @@ function DraftRow({ flow, draft }: { flow: LibraryUpload; draft: Draft }) {
         )}
         {!draft.skip && clash !== undefined && clash.kind === draft.kind && (
           <div className="flex items-center gap-2">
-            <Checkbox id={`${id}-replace`} checked={draft.replace} onCheckedChange={(checked) => flow.update(draft.key, { replace: checked === true })} data-testid="library-upload-replace" />
-            <Label htmlFor={`${id}-replace`} className="text-xs">{REPLACE_IT}</Label>
+            <Checkbox id={`${id}-replace`} checked={flow.planned.some((plan) => plan.key === draft.key && plan.replace !== null)} onCheckedChange={(checked) => flow.confirmReplace(draft, checked === true ? clash : null)} data-testid="library-upload-replace" />
+            <Label htmlFor={`${id}-replace`} className="text-xs">{clash.own && `${clashWithOwn(clash.name)} `}{REPLACE_IT}</Label>
           </div>
         )}
         {problem && <p className="text-xs text-destructive" data-testid="library-upload-problem">{problem}</p>}

@@ -5,7 +5,8 @@ import { appendFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/pr
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { SOURCE_LABELS } from "../client/src/library/text"
+import { HUB_LIBRARY_ENTRIES_PATH, HUB_LIBRARY_IMPORT_PATH, HUB_LIBRARY_PATH, type HubLibraryReply } from "../client/src/library/api"
+import { CANCEL, shareOwnCount, SOURCE_LABELS } from "../client/src/library/text"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
@@ -191,14 +192,6 @@ function zipped(files: Record<string, string>): Buffer {
 
 const skillText = (name: string, description: string) => `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the diff and say what breaks.\n`
 
-/** Reloads the hub library until `check` passes, as holders settle only once the nodes answer. */
-async function settled(page: Page, check: () => Promise<void>) {
-  await expect(async () => {
-    await page.getByTestId("hub-library-refresh").click()
-    await check()
-  }).toPass({ timeout: SYNC_TIMEOUT })
-}
-
 test("the hub's own skill shows as its own, reaches every managed node, and the library imports, uploads and deletes in bulk", async ({ page }, info) => {
   test.setTimeout(420_000)
   const hub = await runtime()
@@ -247,17 +240,28 @@ test("the hub's own skill shows as its own, reaches every managed node, and the 
     await test.step("All managed nodes puts it in the node's From the hub list", async () => {
       await page.goto("/hub/library")
       const toggle = hubEntry(page, name).getByTestId("hub-library-all-nodes")
+      const select = hubEntry(page, name).getByTestId("hub-library-select")
+      await select.check()
+      await page.getByTestId("hub-library-bulk-all_nodes_on").click()
+      const bulk = page.getByTestId("hub-library-bulk")
+      await expect(bulk).toContainText(shareOwnCount(1))
+      await bulk.getByRole("button", { name: CANCEL, exact: true }).click()
+      await select.uncheck()
+      await expect(toggle).not.toBeChecked()
       await toggle.click()
-      await expect(toggle).toHaveAttribute("data-state", "checked")
-      await settled(page, async () => {
-        const reached = holder(hubEntry(page, name), linked.id)
-        await expect(reached).toHaveAttribute("data-via", "all_nodes", { timeout: 1_000 })
-        await expect(reached).toHaveAttribute("data-status", "current", { timeout: 1_000 })
-      })
-      await expect(async () => {
-        await openLibrary(page, linked.id)
-        await expect(page.locator(`[data-testid="library-hub"][data-name="hub:${name}"]`).getByTestId("library-entry-description")).toHaveText(EDITED_DESCRIPTION, { timeout: 1_000 })
-      }).toPass({ timeout: SYNC_TIMEOUT })
+      await page.getByTestId("hub-library-share-confirm").click()
+      await expect(toggle).toBeChecked()
+      await expect.poll(async () => {
+        const listing = page.waitForResponse((response) => new URL(response.url()).pathname === HUB_LIBRARY_PATH)
+        await page.getByTestId("hub-library-refresh").click()
+        const reply: HubLibraryReply = await (await listing).json()
+        return reply.entries.find((entry) => entry.name === name)?.holders.find((candidate) => candidate.holder === linked.id)?.status
+      }, { timeout: SYNC_TIMEOUT, message: "the linked node acknowledges the skill" }).toBe("current")
+      const reached = holder(hubEntry(page, name), linked.id)
+      await expect(reached).toHaveAttribute("data-via", "all_nodes")
+      await expect(reached).toHaveAttribute("data-status", "current")
+      await openLibrary(page, linked.id)
+      await expect(page.locator(`[data-testid="library-hub"][data-name="hub:${name}"]`).getByTestId("library-entry-description")).toHaveText(EDITED_DESCRIPTION)
     })
 
     await test.step("copy the hub's own skill to a node, then again over the copy there", async () => {
@@ -281,7 +285,9 @@ test("the hub's own skill shows as its own, reaches every managed node, and the 
       await clash.getByTestId("library-import-choice-rename").click()
       await expect(clash.getByTestId("library-import-rename")).toHaveValue(renamed)
       await wizard.getByTestId("library-import-next").click()
+      const imported = page.waitForRequest((request) => new URL(request.url()).pathname === HUB_LIBRARY_IMPORT_PATH && request.method() === "POST")
       await wizard.getByTestId("library-import-run").click()
+      expect((await imported).postDataJSON()).toMatchObject({ name, rename: renamed, all_nodes: true })
       await expect(wizard.getByTestId("library-import-result")).toHaveAttribute("data-outcome", "created")
       await wizard.getByTestId("library-import-done").click()
       await expect(wizard).toHaveCount(0)
@@ -299,7 +305,9 @@ test("the hub's own skill shows as its own, reaches every managed node, and the 
       })
       await expect(wizard).toHaveAttribute("data-step", "review")
       await expect(wizard.getByTestId("library-upload-entry")).toHaveAttribute("data-name", zippedName)
+      const created = page.waitForRequest((request) => new URL(request.url()).pathname === HUB_LIBRARY_ENTRIES_PATH && request.method() === "POST")
       await wizard.getByTestId("library-upload-run").click()
+      expect((await created).postDataJSON()).toMatchObject({ name: zippedName, all_nodes: true })
       await expect(wizard.getByTestId("library-upload-result")).toHaveAttribute("data-outcome", "created")
       await wizard.getByTestId("library-upload-done").click()
       await expect(wizard).toHaveCount(0)

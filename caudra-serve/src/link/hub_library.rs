@@ -18,7 +18,9 @@
 //! into proposed entries.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::io::ErrorKind;
+use std::sync::{Arc, LazyLock};
+use std::thread;
 use std::time::Duration;
 
 use axum::body::{Bytes, to_bytes};
@@ -30,18 +32,22 @@ use caudra_agent::library::notify_library_changed;
 use caudra_link::LinkError;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::id::LibraryEntryId;
+use futures_lite::future;
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use url::Url;
 
+use super::api::links;
 use super::hub_assignments::{MAX_NAME_BYTES, NodeOutcome, Outcome, SameName, change_library};
-use super::hub_credentials::{Failure, NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable};
+use super::hub_credentials::{
+    Failure, HubCredentialsStore, NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable,
+};
 use super::hub_env::{INVALID_BODY_KIND, NAME_CONFLICT_KIND, TOO_MANY_KIND};
 use super::library_store::{
-    Catalog, LibraryConflict, LibraryEntry, LibraryStoreError, Listing, MAX_ENTRIES, Problem,
-    SYMLINK_PROBLEM, Source, Stored, TOO_LARGE_PROBLEM, own_conflict,
+    Catalog, HubLibrary, LibraryConflict, LibraryEntry, LibraryStoreError, Listing, MAX_ENTRIES,
+    Problem, SYMLINK_PROBLEM, Source, Stored, TOO_LARGE_PROBLEM, own_conflict,
 };
 use super::library_sync::SyncReports;
 use super::{LinkHub, blocking, library_unpack};
@@ -56,9 +62,7 @@ use crate::manage::library::{
     library_refused, precondition,
 };
 use crate::node::{Caller, SELF_NODE};
-use crate::precondition::{
-    REVISION_REQUIRED_KIND, STALE_KIND, if_match, if_match_counter, refused, with_etag,
-};
+use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND, if_match, refused, with_etag};
 use crate::routes::{AppState, get_from_node};
 
 pub(crate) const HUB_LIBRARY_PATH: &str = "/api/hub-library";
@@ -91,8 +95,6 @@ const NAME_CONFLICT: &str = "The hub library keeps another entry of this kind an
 /// What a path to a node's own entry is resolved against, to encode it.
 const NODE_PATH_BASE: &str = "http://node/";
 const PATH_SEPARATOR: char = '/';
-const TOO_MANY: &str = "The hub library keeps at most 1024 entries";
-const TOO_MANY_ALL_NODES: &str = "At most 1024 entries go to every node the hub manages";
 const CREATE_REQUIRED: &str = "Send If-None-Match: * to add an entry";
 const REVISION_REQUIRED: &str = "Send the revision the entry was read at in If-Match";
 const STALE: &str = "The entry changed since it was read. Read it again and make the change again";
@@ -108,8 +110,25 @@ const MAX_BULK_IDS: usize = 1024;
 /// The most entries and holders, multiplied, one bulk assign or unassign
 /// names.
 const MAX_BULK_ASSIGNMENTS: usize = 16_384;
-const INVALID_BULK: &str = "Send {\"action\": \"assign\", \"unassign\", \"all_nodes_on\", \"all_nodes_off\" or \"delete\", \"ids\": [...]}: 1 to 1024 ids, each once, with \"holders\" to assign or unassign, at most 16384 entries and holders multiplied, and \"revisions\" with each id's revision to delete";
 const BULK_REFUSED: &str = "A holder did not take the change, as holders says";
+const OWN_GRANTS_THREAD: &str = "hub-library-own";
+/// How many times an entry read tries again when one of the hub's own
+/// entries changes between listing it and reading its files.
+const OWN_READ_ATTEMPTS: usize = 3;
+static TOO_MANY: LazyLock<String> =
+    LazyLock::new(|| format!("The hub library keeps at most {MAX_ENTRIES} entries"));
+static TOO_MANY_ALL_NODES: LazyLock<String> =
+    LazyLock::new(|| format!("At most {MAX_ENTRIES} entries go to every node the hub manages"));
+static TOO_MANY_ON_A_NODE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "A node the hub manages holds at most {MAX_ENTRIES} hub library entries, counting those that go to every node, and this change would give one more"
+    )
+});
+static INVALID_BULK: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "Send {{\"action\": \"assign\", \"unassign\", \"all_nodes_on\", \"all_nodes_off\" or \"delete\", \"ids\": [...]}}: 1 to {MAX_BULK_IDS} ids, each once, with \"holders\" to assign or unassign, at most {MAX_BULK_ASSIGNMENTS} entries and holders multiplied, and \"revisions\" with the revision each id was read at, for every id to delete and for any id of another action"
+    )
+});
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     let limit = || DefaultBodyLimit::max(WRITE_BODY_LIMIT);
@@ -196,6 +215,17 @@ struct EntryReply {
 struct RemovedReply {
     /// The holders it was taken off.
     withdrawn: Vec<String>,
+    /// The library's revision after the delete.
+    library_revision: String,
+}
+
+/// An entry as a change left it.
+#[derive(Serialize)]
+struct ChangedReply {
+    #[serde(flatten)]
+    entry: ListedEntry,
+    /// The library's revision after the change.
+    library_revision: String,
 }
 
 #[derive(Serialize)]
@@ -210,18 +240,14 @@ struct AllNodesReply {
     same_name_on_node: Vec<SameName>,
 }
 
-fn on() -> bool {
-    true
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewEntry {
     kind: Kind,
     name: String,
     files: Vec<SentFile>,
-    /// Whether every node the hub manages holds it.
-    #[serde(default = "on")]
+    /// Whether every node the hub manages holds it, by default no.
+    #[serde(default)]
     all_nodes: bool,
 }
 
@@ -236,7 +262,7 @@ struct Import {
     #[serde(default)]
     rename: Option<String>,
     /// Whether every node the hub manages holds a new entry, by default
-    /// yes. An import `into` an entry keeps its switch, so it takes none.
+    /// no. An import `into` an entry keeps its switch, so it takes none.
     #[serde(default)]
     all_nodes: Option<bool>,
     /// The entry the import replaces, which keeps its id, holders and
@@ -277,7 +303,9 @@ struct Bulk {
     /// Node ids, or `self` for the hub, to assign or unassign.
     #[serde(default)]
     holders: Vec<String>,
-    /// The revision each entry to delete was read at, by id.
+    /// The revision each entry was read at, by id: every entry to delete,
+    /// and any entry of another action, which is refused alone once it
+    /// reads at another.
     #[serde(default)]
     revisions: BTreeMap<String, String>,
 }
@@ -285,8 +313,8 @@ struct Bulk {
 impl Bulk {
     /// Whether it names 1 to [`MAX_BULK_IDS`] ids, each once; holders, each
     /// once, exactly when it assigns or unassigns, at most
-    /// [`MAX_BULK_ASSIGNMENTS`] with the ids; and a revision for each id
-    /// exactly when it deletes.
+    /// [`MAX_BULK_ASSIGNMENTS`] with the ids; and revisions of its ids
+    /// only, of each when it deletes.
     fn is_valid(&self) -> bool {
         let assigning = matches!(self.action, BulkAction::Assign | BulkAction::Unassign);
         let deleting = self.action == BulkAction::Delete;
@@ -301,13 +329,8 @@ impl Bulk {
                 .iter()
                 .all(|holder| holder.len() <= MAX_NAME_BYTES)
             && self.ids.len() * self.holders.len() <= MAX_BULK_ASSIGNMENTS
-            && match deleting {
-                true => {
-                    self.revisions.len() == self.ids.len()
-                        && self.ids.iter().all(|id| self.revisions.contains_key(id))
-                }
-                false => self.revisions.is_empty(),
-            }
+            && self.revisions.keys().all(|id| self.ids.contains(id))
+            && (!deleting || self.revisions.len() == self.ids.len())
     }
 }
 
@@ -522,17 +545,50 @@ fn free(conflict: Option<LibraryConflict>) -> Result<(), LibraryFailure> {
 }
 
 /// Has every node the hub manages hold entry `id`, refused once
-/// [`MAX_ENTRIES`] do.
-fn give_all_nodes(stored: &mut Stored, id: &str) -> Result<(), LibraryFailure> {
-    if !stored.all_nodes.contains(id) && stored.all_nodes.len() >= MAX_ENTRIES {
+/// [`MAX_ENTRIES`] do, or once a node given the entries of `given` would
+/// hold more.
+fn give_all_nodes(
+    stored: &mut Stored,
+    id: &str,
+    given: &[BTreeSet<String>],
+) -> Result<(), LibraryFailure> {
+    if stored.all_nodes.contains(id) {
+        return Ok(());
+    }
+    if stored.all_nodes.len() >= MAX_ENTRIES {
         return Err(LibraryFailure::Refused(
             StatusCode::CONFLICT,
             TOO_MANY_KIND,
-            TOO_MANY_ALL_NODES,
+            TOO_MANY_ALL_NODES.as_str(),
+        ));
+    }
+    let past = given.iter().any(|assigned| {
+        let assigned_only = assigned
+            .iter()
+            .filter(|held| *held != id && !stored.all_nodes.contains(*held))
+            .count();
+        stored.all_nodes.len() + 1 + assigned_only > MAX_ENTRIES
+    });
+    if past {
+        return Err(LibraryFailure::Refused(
+            StatusCode::CONFLICT,
+            TOO_MANY_KIND,
+            TOO_MANY_ON_A_NODE.as_str(),
         ));
     }
     stored.all_nodes.insert(id.to_owned());
     Ok(())
+}
+
+/// The entries each node the hub manages was given, for
+/// [`give_all_nodes`] to count.
+fn given_to_managed(links: &LinkHub) -> Result<Vec<BTreeSet<String>>, LibraryFailure> {
+    let (_, held) = links.hub_credentials.held(&tenures(links)?)?;
+    Ok(held
+        .into_iter()
+        .filter(|(holder, _)| holder != SELF_NODE)
+        .map(|(_, held)| held.library.into_iter().collect())
+        .collect())
 }
 
 /// Runs `answer` off the runtime's workers with the hub's links.
@@ -540,7 +596,7 @@ async fn answered(
     state: &AppState,
     answer: impl FnOnce(&LinkHub) -> Result<Response, LibraryFailure> + Send + 'static,
 ) -> Response {
-    let links = match super::api::links(state) {
+    let links = match links(state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
     };
@@ -551,42 +607,145 @@ async fn answered(
     }
 }
 
-/// The library as it reads now, once each own entry no longer read, as
-/// one renamed or deleted outside Caudra, is taken off its holders and
-/// every node: they see it withdrawn.
+/// The library as it reads now, reconciled as the running hub does.
 pub(super) fn library_catalog(links: &LinkHub) -> Result<Catalog, LibraryStoreError> {
-    let catalog = links.hub_library.catalog()?;
-    if gone(links, &catalog)?.is_empty() {
-        return Ok(catalog);
-    }
-    let _own = links.hub_library.own_edits();
-    let catalog = links.hub_library.catalog()?;
-    let gone = gone(links, &catalog)?;
-    if gone.is_empty() {
-        return Ok(catalog);
-    }
-    for id in &gone {
-        links.hub_credentials.withdraw_library(id)?;
-    }
-    links.hub_library.save(|stored| {
-        stored.all_nodes.retain(|id| !gone.contains(id));
-        Ok::<(), LibraryStoreError>(())
-    })?;
-    tracing::info!(entries = ?gone, "took the hub's own entries that are gone off every holder");
-    links.hub_library.announce();
-    links.hub_library.catalog()
+    reconciled(&links.hub_library, &links.hub_credentials, Watch::Running)
 }
 
-/// The ids of the hub's own entries a holder holds, or every node, that
-/// `catalog` no longer lists.
-fn gone(links: &LinkHub, catalog: &Catalog) -> Result<BTreeSet<String>, LibraryStoreError> {
-    Ok(links
-        .hub_credentials
-        .library_held()?
-        .into_iter()
-        .chain(catalog.stored.all_nodes.iter().cloned())
-        .filter(|id| OwnId::parse(id).is_some() && catalog.own_entry(id).is_none())
-        .collect())
+/// How long the hub has watched its own entries, which says what an entry
+/// that reads as another file or directory than the one it was given as
+/// is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Watch {
+    /// The hub just opened: it changed while no hub watched, so it is
+    /// another entry, which goes to no holder.
+    Opening,
+    /// The hub watched it: it was replaced in one change, as many editors
+    /// save, so the holders keep it.
+    Running,
+}
+
+/// The library as it reads now, once each of the hub's own entries a
+/// holder or every node holds that no longer reads, as one deleted or
+/// renamed outside Caudra, or that `watch` takes for another entry, is
+/// taken off its holders and every node, and the rest are bound to the
+/// generation they read as. A catalog whose own directories did not list
+/// whole takes nothing off.
+pub(super) fn reconciled(
+    library: &HubLibrary,
+    credentials: &HubCredentialsStore,
+    watch: Watch,
+) -> Result<Catalog, LibraryStoreError> {
+    let catalog = library.catalog()?;
+    if !catalog.complete || Reconciling::of(&catalog, &credentials.library_held()?, watch).is_none()
+    {
+        return Ok(catalog);
+    }
+    let _own = library.own_edits();
+    let catalog = library.catalog()?;
+    let Some(reconciling) =
+        Reconciling::of(&catalog, &credentials.library_held()?, watch).filter(|_| catalog.complete)
+    else {
+        return Ok(catalog);
+    };
+    for id in &reconciling.gone {
+        credentials.withdraw_library(id)?;
+    }
+    library.save(|stored| {
+        reconciling.apply(stored);
+        Ok::<(), LibraryStoreError>(())
+    })?;
+    if !reconciling.gone.is_empty() {
+        tracing::info!(entries = ?reconciling.gone, ?watch, "took the hub's own entries that are gone or replaced off every holder");
+        library.announce();
+    }
+    library.catalog()
+}
+
+/// What reconciling the grants of the hub's own entries changes.
+struct Reconciling {
+    /// The entries to take off every holder.
+    gone: BTreeSet<String>,
+    /// The generation each entry still held is bound to from now on.
+    bound: BTreeMap<String, String>,
+    /// The entries no holder holds, whose generation goes.
+    unheld: BTreeSet<String>,
+}
+
+impl Reconciling {
+    /// What `catalog` with the grants `held` asks to change, `None` when
+    /// nothing.
+    fn of(catalog: &Catalog, held: &BTreeSet<String>, watch: Watch) -> Option<Self> {
+        let stored = &catalog.stored;
+        let granted: BTreeSet<&String> = held
+            .iter()
+            .chain(&stored.all_nodes)
+            .filter(|id| OwnId::parse(id).is_some())
+            .collect();
+        let mut gone = BTreeSet::new();
+        let mut bound = BTreeMap::new();
+        for id in &granted {
+            let Some(own) = catalog.own_entry(id) else {
+                gone.insert((*id).clone());
+                continue;
+            };
+            let Some(now) = &own.generation else {
+                continue;
+            };
+            match stored.own_generations.get(*id) {
+                Some(then) if then == now => {}
+                Some(_) if watch == Watch::Opening => {
+                    gone.insert((*id).clone());
+                }
+                Some(_) | None => {
+                    bound.insert((*id).clone(), now.clone());
+                }
+            }
+        }
+        let unheld: BTreeSet<String> = stored
+            .own_generations
+            .keys()
+            .filter(|id| !granted.contains(id))
+            .cloned()
+            .collect();
+        (!gone.is_empty() || !bound.is_empty() || !unheld.is_empty()).then_some(Self {
+            gone,
+            bound,
+            unheld,
+        })
+    }
+
+    fn apply(&self, stored: &mut Stored) {
+        stored.all_nodes.retain(|id| !self.gone.contains(id));
+        stored
+            .own_generations
+            .retain(|id, _| !self.gone.contains(id) && !self.unheld.contains(id));
+        stored.own_generations.extend(self.bound.clone());
+    }
+}
+
+/// Reconciles the grants of the hub's own entries as the running hub does
+/// each time their files change, on a thread of its own, until `library`
+/// is gone.
+pub(super) fn keep_own_grants(library: &Arc<HubLibrary>, credentials: &Arc<HubCredentialsStore>) {
+    let mut changes = library.own_changes();
+    let (library, credentials) = (Arc::downgrade(library), Arc::downgrade(credentials));
+    let spawned = thread::Builder::new()
+        .name(OWN_GRANTS_THREAD.to_owned())
+        .spawn(move || {
+            while future::block_on(changes.changed()).is_ok() {
+                let (Some(library), Some(credentials)) = (library.upgrade(), credentials.upgrade())
+                else {
+                    return;
+                };
+                if let Err(error) = reconciled(&library, &credentials, Watch::Running) {
+                    tracing::warn!(%error, "could not reconcile who holds the hub's own library entries");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not start reconciling who holds the hub's own library entries");
+    }
 }
 
 /// `GET /api/hub-library`, with the library's revision in `ETag`.
@@ -595,7 +754,7 @@ async fn read_library(State(state): State<Arc<AppState>>) -> Response {
         let catalog = library_catalog(links)?;
         let holding = Holding::read(links)?;
         let reply = LibraryReply {
-            revision: catalog.stored.revision.to_string(),
+            revision: library_revision(&catalog, holding.assignments),
             entries: catalog
                 .entries()
                 .map(|listing| holding.listed(&catalog, listing))
@@ -606,27 +765,76 @@ async fn read_library(State(state): State<Arc<AppState>>) -> Response {
     .await
 }
 
+/// The library's revision, also its `ETag`: it moves with each change of
+/// the entries the library lists, the hub's own among them, and of who
+/// holds them, the assignments at revision `assignments`.
+fn library_revision(catalog: &Catalog, assignments: u64) -> String {
+    let mut named = Vec::new();
+    named.extend(catalog.stored.revision.to_le_bytes());
+    named.extend(assignments.to_le_bytes());
+    for own in &catalog.own {
+        let problem = own.problem.as_ref().map_or("", |problem| problem.kind);
+        for part in [own.entry.id.as_str(), &own.entry.revision, problem] {
+            named.extend((part.len() as u64).to_le_bytes());
+            named.extend(part.as_bytes());
+        }
+    }
+    store::file_digest(&named)
+}
+
+/// The library as it reads now and its revision, refused unless that is
+/// `expected`.
+fn library_at(links: &LinkHub, expected: &str) -> Result<(Catalog, u64), LibraryFailure> {
+    let catalog = library_catalog(links)?;
+    let assignments = links.hub_credentials.revision()?;
+    match library_revision(&catalog, assignments) == expected {
+        true => Ok((catalog, assignments)),
+        false => Err(library_stale()),
+    }
+}
+
+/// The library's revision now.
+fn library_revision_now(links: &LinkHub) -> Result<String, LibraryFailure> {
+    let catalog = links.hub_library.catalog()?;
+    Ok(library_revision(
+        &catalog,
+        links.hub_credentials.revision()?,
+    ))
+}
+
 /// `GET /api/hub-library/entries/{id}`, with the entry's revision in `ETag`.
 /// An own entry that is or holds a symbolic link, or is past its limits,
-/// is refused with its problem.
+/// is refused with its problem, and one that does not read has no files.
 async fn read_entry(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> Response {
     answered(&state, move |links| {
-        let catalog = library_catalog(links)?;
-        let listing = catalog.entry(&id).ok_or_else(unknown)?;
-        let files = match catalog.own_entry(&id) {
-            Some(own) => match &own.problem {
-                Some(problem) if [SYMLINK_PROBLEM, TOO_LARGE_PROBLEM].contains(&problem.kind) => {
-                    return Err(LibraryFailure::Problem(problem.clone()));
+        for _ in 0..OWN_READ_ATTEMPTS {
+            let catalog = library_catalog(links)?;
+            let listing = catalog.entry(&id).ok_or_else(unknown)?;
+            let files = match (catalog.own_entry(&id), OwnId::parse(&id)) {
+                (Some(own), Some(own_id)) => {
+                    if let Some(problem) = own.problem.as_ref().filter(|problem| {
+                        [SYMLINK_PROBLEM, TOO_LARGE_PROBLEM].contains(&problem.kind)
+                    }) {
+                        return Err(LibraryFailure::Problem(problem.clone()));
+                    }
+                    match links
+                        .hub_library
+                        .own_files(&own_id, &listing.entry.revision)
+                    {
+                        Ok(files) => files,
+                        Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                        Err(_) => Vec::new(),
+                    }
                 }
-                _ => own.files.clone(),
-            },
-            None => links.hub_library.files(listing.entry)?,
-        };
-        let reply = EntryReply {
-            entry: Holding::read(links)?.listed(&catalog, listing),
-            files: files.iter().map(|file| file_reply(file, true)).collect(),
-        };
-        Ok(with_etag(&listing.entry.revision, Json(reply)))
+                _ => links.hub_library.files(listing.entry)?,
+            };
+            let reply = EntryReply {
+                entry: Holding::read(links)?.listed(&catalog, listing),
+                files: files.iter().map(|file| file_reply(file, true)).collect(),
+            };
+            return Ok(with_etag(&listing.entry.revision, Json(reply)));
+        }
+        Err(stale())
     })
     .await
 }
@@ -662,6 +870,7 @@ async fn create(
         return invalid_body();
     };
     answered(&state, move |links| {
+        let _mutating = links.hub_library.mutating();
         let entry = add(links, kind, name, files, all_nodes)?;
         tracing::info!(acting = ?principal.acting(), id = %entry.id, kind = kind.manifest_kind(), name = %entry.name, all_nodes, "added an entry to the hub library");
         created_reply(links, &entry)
@@ -725,17 +934,19 @@ async fn import(
             all_nodes,
             into,
         } = import;
+        let _mutating = links.hub_library.mutating();
         if let Some(target) = into {
             tracing::info!(acting = ?principal.acting(), id = %target.id, %node, kind = kind.manifest_kind(), %from, "importing a node's entry over an entry of the hub library");
             let change = Replacing {
                 expected: target.revision,
                 files,
+                named: Some(from),
                 rename,
                 principal,
             };
             return import_into(links, kind, &target.id, change);
         }
-        let all_nodes = all_nodes.unwrap_or(true);
+        let all_nodes = all_nodes.unwrap_or_default();
         let name = rename.unwrap_or_else(|| from.clone());
         let files = store::renamed_files(kind, &from, &name, files);
         let entry = add(links, kind, name, files, all_nodes)?;
@@ -779,14 +990,15 @@ fn node_entry_path(kind: Kind, name: &str) -> Option<String> {
     Some(url.path().to_owned())
 }
 
-/// Entry `id` the library keeps as listed, with its revision.
-fn stored_listed(links: &LinkHub, id: &str) -> Result<(ListedEntry, String), LibraryFailure> {
+/// Entry `id` the library keeps as a change left it, with its revision.
+fn stored_listed(links: &LinkHub, id: &str) -> Result<(ChangedReply, String), LibraryFailure> {
     let catalog = Catalog::stored_only(links.hub_library.read()?);
     let listing = catalog.entry(id).ok_or_else(unknown)?;
-    Ok((
-        Holding::read(links)?.listed(&catalog, listing),
-        listing.entry.revision.clone(),
-    ))
+    let reply = ChangedReply {
+        entry: Holding::read(links)?.listed(&catalog, listing),
+        library_revision: library_revision_now(links)?,
+    };
+    Ok((reply, listing.entry.revision.clone()))
 }
 
 fn created_reply(links: &LinkHub, entry: &LibraryEntry) -> Result<Response, LibraryFailure> {
@@ -815,11 +1027,15 @@ fn add(
         name,
     };
     free(own_conflict(
-        &links.hub_library.own_ids(),
+        &links.hub_library.own_ids()?,
         kind,
         &entry.name,
         &entry.id,
     ))?;
+    let given = match all_nodes {
+        true => given_to_managed(links)?,
+        false => Vec::new(),
+    };
     links
         .hub_library
         .edit(&entry.id, Some((&entry.revision, &files)), |stored| {
@@ -827,12 +1043,12 @@ fn add(
                 return Err(LibraryFailure::Refused(
                     StatusCode::CONFLICT,
                     TOO_MANY_KIND,
-                    TOO_MANY,
+                    TOO_MANY.as_str(),
                 ));
             }
             free(stored.conflict(kind, &entry.name, &entry.id))?;
             if all_nodes {
-                give_all_nodes(stored, &entry.id)?;
+                give_all_nodes(stored, &entry.id, &given)?;
             }
             stored.entries.push(entry.clone());
             Ok(())
@@ -862,9 +1078,11 @@ async fn replace(
         return invalid_body();
     };
     answered(&state, move |links| {
+        let _mutating = links.hub_library.mutating();
         let change = Replacing {
             expected,
             files,
+            named: None,
             rename,
             principal,
         };
@@ -880,6 +1098,9 @@ async fn replace(
 struct Replacing {
     expected: String,
     files: Vec<EntryFile>,
+    /// The name `files` came under, when not the entry's own, as an import
+    /// from a node's entry of another name.
+    named: Option<String>,
     rename: Option<String>,
     principal: Principal,
 }
@@ -892,6 +1113,7 @@ fn replace_stored(
     let Replacing {
         expected,
         files,
+        named,
         rename,
         principal,
     } = change;
@@ -903,13 +1125,19 @@ fn replace_stored(
         .ok_or_else(unknown)?;
     let name = rename.unwrap_or_else(|| current.name.clone());
     store::checked_name(current.kind, &name)?;
+    let files = store::renamed_files(
+        current.kind,
+        named.as_deref().unwrap_or(&current.name),
+        &name,
+        files,
+    );
     let files = store::checked_files(current.kind, &name, files)?;
     let description = store::describe(current.kind, &name, &files)?;
     let revision = revision_of(current.kind, &name, &files);
     let renamed = name != current.name;
     if renamed {
         free(own_conflict(
-            &links.hub_library.own_ids(),
+            &links.hub_library.own_ids()?,
             current.kind,
             &name,
             id,
@@ -945,6 +1173,7 @@ fn replace_own(links: &LinkHub, own: OwnId, change: Replacing) -> Result<Respons
     let Replacing {
         expected,
         files,
+        named,
         rename,
         principal,
     } = change;
@@ -955,23 +1184,27 @@ fn replace_own(links: &LinkHub, own: OwnId, change: Replacing) -> Result<Respons
     };
     let moved_id = moved.to_string();
     let renamed = moved_id != id;
-    if renamed {
-        store::checked_name(moved.kind, &moved.name)?;
-        free(
-            links
-                .hub_library
-                .read()?
-                .conflict(moved.kind, &moved.name, &id),
-        )?;
-        free(own_conflict(
-            &links.hub_library.own_ids(),
-            moved.kind,
-            &moved.name,
-            &id,
-        ))?;
-    }
+    let files = match &named {
+        Some(named) => store::renamed_files(own.kind, named, &own.name, files),
+        None => files,
+    };
     {
         let _own = links.hub_library.own_edits();
+        if renamed {
+            store::checked_name(moved.kind, &moved.name)?;
+            free(
+                links
+                    .hub_library
+                    .read()?
+                    .conflict(moved.kind, &moved.name, &id),
+            )?;
+            free(own_conflict(
+                &links.hub_library.own_ids()?,
+                moved.kind,
+                &moved.name,
+                &id,
+            ))?;
+        }
         store::save(
             links.hub_library.own_roots(),
             SaveRequest {
@@ -983,15 +1216,7 @@ fn replace_own(links: &LinkHub, own: OwnId, change: Replacing) -> Result<Respons
             },
         )?;
         if renamed {
-            links.hub_credentials.move_library(&id, &moved_id)?;
-            if links.hub_library.read()?.all_nodes.contains(&id) {
-                links.hub_library.save(|stored| {
-                    if stored.all_nodes.remove(&id) {
-                        stored.all_nodes.insert(moved_id.clone());
-                    }
-                    Ok::<(), LibraryStoreError>(())
-                })?;
-            }
+            moved_grants(links, &id, &moved)?;
         }
     }
     tracing::info!(acting = ?principal.acting(), %id, kind = own.kind.manifest_kind(), name = %moved.name, renamed, "replaced one of the hub's own library entries");
@@ -999,8 +1224,38 @@ fn replace_own(links: &LinkHub, own: OwnId, change: Replacing) -> Result<Respons
     links.hub_library.announce();
     let catalog = library_catalog(links)?;
     let listing = catalog.entry(&moved_id).ok_or_else(unknown)?;
-    let reply = Holding::read(links)?.listed(&catalog, listing);
+    let holding = Holding::read(links)?;
+    let reply = ChangedReply {
+        entry: holding.listed(&catalog, listing),
+        library_revision: library_revision(&catalog, holding.assignments),
+    };
     Ok(with_etag(&listing.entry.revision, Json(reply)))
+}
+
+/// Moves the holders and the All managed nodes switch of the hub's own
+/// entry `id` to `moved`, which it was renamed to, once whatever `moved`'s
+/// id still held from an entry gone before is taken off, bound to the
+/// generation `moved` reads as.
+fn moved_grants(links: &LinkHub, id: &str, moved: &OwnId) -> Result<(), LibraryFailure> {
+    let moved_id = moved.to_string();
+    links.hub_credentials.withdraw_library(&moved_id)?;
+    links.hub_credentials.move_library(id, &moved_id)?;
+    let generation = links.hub_library.own_generation(moved)?;
+    links.hub_library.save(|stored| {
+        stored.all_nodes.remove(&moved_id);
+        if stored.all_nodes.remove(id) {
+            stored.all_nodes.insert(moved_id.clone());
+        }
+        stored.own_generations.remove(id);
+        stored.own_generations.remove(&moved_id);
+        if let Some(generation) = &generation {
+            stored
+                .own_generations
+                .insert(moved_id.clone(), generation.clone());
+        }
+        Ok::<(), LibraryStoreError>(())
+    })?;
+    Ok(())
 }
 
 /// `DELETE /api/hub-library/entries/{id}` with `If-Match`: deletes the entry,
@@ -1016,9 +1271,14 @@ async fn remove(
         Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
     answered(&state, move |links| {
-        let withdrawn = removed(links, &principal, &id, &expected)?;
+        let _mutating = links.hub_library.mutating();
+        let withdrawn = removed(links, &principal, &id, &expected);
         links.library_changed();
-        Ok(Json(RemovedReply { withdrawn }).into_response())
+        Ok(Json(RemovedReply {
+            withdrawn: withdrawn?,
+            library_revision: library_revision_now(links)?,
+        })
+        .into_response())
     })
     .await
 }
@@ -1057,9 +1317,11 @@ fn remove_own(links: &LinkHub, own: &OwnId, expected: &str) -> Result<Vec<String
     let _own = links.hub_library.own_edits();
     store::delete(links.hub_library.own_roots(), own.kind, &own.name, expected)?;
     let withdrawn = links.hub_credentials.withdraw_library(&id)?;
-    if links.hub_library.read()?.all_nodes.contains(&id) {
+    let stored = links.hub_library.read()?;
+    if stored.all_nodes.contains(&id) || stored.own_generations.contains_key(&id) {
         links.hub_library.save(|stored| {
             stored.all_nodes.remove(&id);
+            stored.own_generations.remove(&id);
             Ok::<(), LibraryStoreError>(())
         })?;
     }
@@ -1080,20 +1342,20 @@ async fn switch_all_nodes(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let expected = match if_match_counter(&headers) {
-        Ok(expected) => expected,
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
         Err(unmet) => return unmet.refusal(LIBRARY_REVISION_REQUIRED, LIBRARY_STALE),
     };
     let Ok(AllNodes { on }) = serde_json::from_slice(&body) else {
         return invalid_body();
     };
-    let links = match super::api::links(&state) {
+    let links = match links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
     };
     let acting = principal.clone();
-    let switched = blocking(move || switched(&links, &acting, &id, expected, on)).await;
-    let (entry, revision, given) = match switched {
+    let switched = blocking(move || switched(&links, &acting, &id, &expected, on)).await;
+    let (entry, library_revision, given) = match switched {
         Ok(Ok(switched)) => switched,
         Ok(Err(failure)) => return failure.into_response(),
         Err(error) => return unreadable(&error),
@@ -1102,7 +1364,6 @@ async fn switch_all_nodes(
         Some(given) => same_names(&state, principal, vec![given]).await,
         None => Vec::new(),
     };
-    let library_revision = revision.to_string();
     with_etag(
         &library_revision.clone(),
         Json(AllNodesReply {
@@ -1113,41 +1374,48 @@ async fn switch_all_nodes(
     )
 }
 
-/// Switches whether every node the hub manages holds entry `id`, at the
-/// library's revision `expected`, answering the entry as listed after, the
-/// revision saved, and, switched on, the entry with every managed node for
-/// [`same_names`] to narrow.
+/// Switches whether every node the hub manages holds entry `id`, while the
+/// library reads at revision `expected`, answering the entry as listed
+/// after, the library's revision after, and, switched on, the entry with
+/// every managed node for [`same_names`] to narrow.
 fn switched(
     links: &LinkHub,
     principal: &Principal,
     id: &str,
-    expected: u64,
+    expected: &str,
     on: bool,
-) -> Result<(ListedEntry, u64, Option<SameName>), LibraryFailure> {
-    let catalog = library_catalog(links)?;
+) -> Result<(ListedEntry, String, Option<SameName>), LibraryFailure> {
+    let _mutating = links.hub_library.mutating();
+    let (catalog, _) = library_at(links, expected)?;
     let listing = catalog.entry(id).ok_or_else(unknown)?;
     if let (true, Some(problem)) = (on, listing.problem) {
         return Err(LibraryFailure::Problem(problem.clone()));
     }
     let (kind, name) = (listing.entry.kind, listing.entry.name.clone());
-    let revision = {
+    let given = match on {
+        true => given_to_managed(links)?,
+        false => Vec::new(),
+    };
+    {
         let _own = links.hub_library.own_edits();
-        if OwnId::parse(id).is_some_and(|own| !links.hub_library.own_ids().contains(&own)) {
+        if let Some(own) = OwnId::parse(id)
+            && !links.hub_library.own_ids()?.contains(&own)
+        {
             return Err(unknown());
         }
         links.hub_library.save(|stored| {
-            if stored.revision != expected {
+            if stored.revision != catalog.stored.revision {
                 return Err(library_stale());
             }
             match on {
-                true => give_all_nodes(stored, id),
+                true => give_all_nodes(stored, id, &given),
                 false => {
                     stored.all_nodes.remove(id);
                     Ok(())
                 }
             }
-        })?
-    };
+        })?;
+    }
     tracing::info!(acting = ?principal.acting(), %id, on, "switched whether every node the hub manages holds a hub library entry");
     links.hub_library.announce();
     let catalog = links.hub_library.catalog()?;
@@ -1159,6 +1427,7 @@ fn switched(
         name,
         nodes: holding.tenures.keys().cloned().collect(),
     });
+    let revision = library_revision(&catalog, holding.assignments);
     Ok((holding.listed(&catalog, listing), revision, given))
 }
 
@@ -1172,12 +1441,14 @@ struct Holding {
     /// The nodes the hub manages, with their tenures.
     tenures: Tenures,
     synced: SyncReports,
+    /// The revision of the hub's assignments read.
+    assignments: u64,
 }
 
 impl Holding {
     fn read(links: &LinkHub) -> Result<Self, LibraryFailure> {
         let tenures = tenures(links)?;
-        let (_, held) = links.hub_credentials.held(&tenures)?;
+        let (assignments, held) = links.hub_credentials.held(&tenures)?;
         let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (holder, held) in held {
             for id in held.library {
@@ -1195,6 +1466,7 @@ impl Holding {
             own,
             tenures,
             synced: links.library_sync.reports_now(),
+            assignments,
         })
     }
 
@@ -1320,31 +1592,32 @@ async fn own_names(
 /// `POST /api/hub-library/bulk` with `If-Match` on the library's revision:
 /// does one action to many entries and answers what it did for each id, in
 /// the order sent. Assign and unassign go through the hub's assignments in
-/// one save, the All managed nodes switch in one save of the library at
-/// the revision read, and each delete at the revision its entry was read
-/// at, sent in `revisions`, since the hub's own entries move no library
-/// revision.
+/// one save at the revision read, the All managed nodes switch in one save
+/// of the library at the revision read, and each delete at the revision its
+/// entry was read at, sent in `revisions`. Nothing changes unless the whole
+/// library, the hub's own entries and who holds each entry among it, still
+/// reads at the revision in `If-Match`.
 async fn bulk(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let expected = match if_match_counter(&headers) {
-        Ok(expected) => expected,
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
         Err(unmet) => return unmet.refusal(LIBRARY_REVISION_REQUIRED, LIBRARY_STALE),
     };
     let request = match serde_json::from_slice::<Bulk>(&body) {
         Ok(request) if request.is_valid() => request,
-        _ => return refused(StatusCode::BAD_REQUEST, INVALID_BULK, INVALID_BODY_KIND),
+        _ => return refused(StatusCode::BAD_REQUEST, &INVALID_BULK, INVALID_BODY_KIND),
     };
-    let links = match super::api::links(&state) {
+    let links = match links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
     };
     let acting = principal.clone();
-    let (results, given, revision) =
-        match blocking(move || bulk_applied(&links, &acting, expected, request)).await {
+    let (results, given, library_revision) =
+        match blocking(move || bulk_applied(&links, &acting, &expected, request)).await {
             Ok(Ok(applied)) => applied,
             Ok(Err(failure)) => return failure.into_response(),
             Err(error) => return unreadable(&error),
@@ -1353,7 +1626,6 @@ async fn bulk(
         true => Vec::new(),
         false => same_names(&state, principal, given).await,
     };
-    let library_revision = revision.to_string();
     with_etag(
         &library_revision.clone(),
         Json(BulkReply {
@@ -1364,50 +1636,68 @@ async fn bulk(
     )
 }
 
-/// Applies `request` at the library's revision `expected`, answering what
-/// it did for each id, each entry given with the holders it reached for
-/// [`same_names`] to narrow, and the library's revision after.
+/// Applies `request` while the library reads at revision `expected`,
+/// answering what it did for each id, each entry given with the holders it
+/// reached for [`same_names`] to narrow, and the library's revision after.
+/// An id `revisions` names at another revision than the entry reads at is
+/// refused alone.
 fn bulk_applied(
     links: &LinkHub,
     principal: &Principal,
-    expected: u64,
+    expected: &str,
     request: Bulk,
-) -> Result<(Vec<BulkResult>, Vec<SameName>, u64), LibraryFailure> {
-    let catalog = library_catalog(links)?;
-    if catalog.stored.revision != expected {
-        return Err(library_stale());
-    }
+) -> Result<(Vec<BulkResult>, Vec<SameName>, String), LibraryFailure> {
+    let _mutating = links.hub_library.mutating();
+    let (catalog, assignments) = library_at(links, expected)?;
     let Bulk {
         action,
         ids,
         holders,
         revisions,
     } = request;
+    let reviewed = |id: &String| {
+        action == BulkAction::Delete
+            || match (revisions.get(id), catalog.entry(id)) {
+                (Some(revision), Some(listing)) => *revision == listing.entry.revision,
+                _ => true,
+            }
+    };
+    let current: Vec<String> = ids.iter().filter(|id| reviewed(id)).cloned().collect();
     let (results, given) = match action {
         BulkAction::Assign | BulkAction::Unassign => {
             let adding = action == BulkAction::Assign;
-            bulk_assigned(links, principal, &catalog, &ids, &holders, adding)?
+            let at = (&catalog, assignments);
+            bulk_assigned(links, principal, at, &current, &holders, adding)?
         }
         BulkAction::AllNodesOn | BulkAction::AllNodesOff => {
             let on = action == BulkAction::AllNodesOn;
-            bulk_switched(links, principal, &catalog, expected, &ids, on)?
+            bulk_switched(links, principal, &catalog, &current, on)?
         }
         BulkAction::Delete => (
             bulk_removed(links, principal, &ids, &revisions)?,
             Vec::new(),
         ),
     };
-    Ok((results, given, links.hub_library.read()?.revision))
+    let mut done = results.into_iter().peekable();
+    let mut answered = Vec::with_capacity(ids.len());
+    for id in &ids {
+        answered.push(match done.next_if(|result| result.id == *id) {
+            Some(result) => result,
+            None => BulkResult::refused(id, stale())?,
+        });
+    }
+    Ok((answered, given, library_revision_now(links)?))
 }
 
 /// Gives each entry of `ids` to `holders`, or takes it off them, in one
-/// change of the hub's assignments. An id the library lists not is refused
-/// alone, and an entry any holder refused answers why, with what the
-/// change did for each holder.
+/// change of the hub's assignments at the revision `at` read them, with
+/// the library `at` read. An id the library lists not is refused alone,
+/// and an entry any holder refused answers why, with what the change did
+/// for each holder.
 fn bulk_assigned(
     links: &LinkHub,
     principal: &Principal,
-    catalog: &Catalog,
+    (catalog, assignments): (&Catalog, u64),
     ids: &[String],
     holders: &[String],
     adding: bool,
@@ -1416,8 +1706,8 @@ fn bulk_assigned(
         .iter()
         .filter_map(|id| Some((catalog.entry(id)?.entry.kind, id.clone())))
         .collect();
-    let (outcomes, given) = change_library(links, principal, &entries, holders, adding)
-        .map_err(LibraryFailure::Assignments)?;
+    let changed = change_library(links, principal, &entries, holders, adding, assignments);
+    let (outcomes, given) = changed.map_err(LibraryFailure::Assignments)?;
     let mut by_id: BTreeMap<&str, Vec<&NodeOutcome>> = BTreeMap::new();
     for outcome in &outcomes {
         if let Some((_, id)) = outcome.resource.library() {
@@ -1453,14 +1743,13 @@ fn bulk_assigned(
 }
 
 /// Switches whether every node the hub manages holds each entry of `ids`
-/// in one save at the library's revision `expected`, refusing alone an id
+/// in one save while the library reads as `catalog`, refusing alone an id
 /// the library lists not and, switched on, an entry with a problem or one
-/// past the limit.
+/// past a limit.
 fn bulk_switched(
     links: &LinkHub,
     principal: &Principal,
     catalog: &Catalog,
-    expected: u64,
     ids: &[String],
     on: bool,
 ) -> Result<(Vec<BulkResult>, Vec<SameName>), LibraryFailure> {
@@ -1474,14 +1763,18 @@ fn bulk_switched(
             _ => Ok(()),
         }
     };
+    let managed = match on {
+        true => given_to_managed(links)?,
+        false => Vec::new(),
+    };
     let mut switched = Vec::new();
     {
         let _own = links.hub_library.own_edits();
-        let own_ids = links.hub_library.own_ids();
+        let own_ids = links.hub_library.own_ids()?;
         let eligible = ids.iter().any(|id| checked(id, &own_ids).is_ok());
         if eligible {
             links.hub_library.save(|stored| {
-                if stored.revision != expected {
+                if stored.revision != catalog.stored.revision {
                     return Err(library_stale());
                 }
                 switched = ids
@@ -1489,7 +1782,7 @@ fn bulk_switched(
                     .map(|id| {
                         checked(id, &own_ids)?;
                         match on {
-                            true => give_all_nodes(stored, id),
+                            true => give_all_nodes(stored, id, &managed),
                             false => {
                                 stored.all_nodes.remove(id);
                                 Ok(())
@@ -1538,44 +1831,31 @@ fn bulk_removed(
     ids: &[String],
     revisions: &BTreeMap<String, String>,
 ) -> Result<Vec<BulkResult>, LibraryFailure> {
-    let mut results = Vec::new();
-    for id in ids {
-        let expected = revisions.get(id).map(String::as_str).unwrap_or_default();
-        results.push(match removed(links, principal, id, expected) {
-            Ok(withdrawn) => BulkResult {
-                withdrawn: Some(withdrawn),
-                file_deleted: OwnId::parse(id).is_some(),
-                ..BulkResult::done(id)
-            },
-            Err(failure) => BulkResult::refused(id, failure)?,
-        });
-    }
+    let results = ids
+        .iter()
+        .map(|id| {
+            let expected = revisions.get(id).map(String::as_str).unwrap_or_default();
+            match removed(links, principal, id, expected) {
+                Ok(withdrawn) => Ok(BulkResult {
+                    withdrawn: Some(withdrawn),
+                    file_deleted: OwnId::parse(id).is_some(),
+                    ..BulkResult::done(id)
+                }),
+                Err(failure) => BulkResult::refused(id, failure),
+            }
+        })
+        .collect();
     links.library_changed();
-    Ok(results)
+    results
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        INVALID_BULK, MAX_BULK_ASSIGNMENTS, MAX_BULK_IDS, MAX_ENTRIES, TOO_MANY,
-        TOO_MANY_ALL_NODES, node_entry_path,
-    };
+    use super::node_entry_path;
     use crate::manage::library::store::Kind;
 
     const AWKWARD_NAME: &str = "a b%#?";
     const ENCODED_PATH: &str = "/manage/library/skills/a%20b%25%23%3F";
-
-    #[test_case::test_case(TOO_MANY ; "kept")]
-    #[test_case::test_case(TOO_MANY_ALL_NODES ; "all_nodes")]
-    fn the_limit_message_names_its_limit(message: &str) {
-        assert!(message.contains(&MAX_ENTRIES.to_string()), "{message}");
-    }
-
-    #[test_case::test_case(MAX_BULK_IDS ; "ids")]
-    #[test_case::test_case(MAX_BULK_ASSIGNMENTS ; "assignments")]
-    fn the_bulk_message_names_its_limits(limit: usize) {
-        assert!(INVALID_BULK.contains(&limit.to_string()), "{INVALID_BULK}");
-    }
 
     #[test]
     fn an_imported_name_is_encoded_as_one_path_segment() {
