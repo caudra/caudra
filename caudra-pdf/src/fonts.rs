@@ -1,11 +1,12 @@
-//! The fonts a page's resources name, keyed as hayro keys the fonts it draws glyphs with, so a run
-//! of text finds its font's name and style.
+//! The fonts a page's resources name, found again by the key of the font program hayro draws
+//! glyphs with, so a run of text finds its font's name and style.
 
 use std::collections::{HashMap, HashSet};
 
-use hayro_interpret::CacheKey;
+use hayro_font::{CharCode, FontCache, FontGlyph, GlyphId};
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Stream};
 use hayro_interpret::hayro_syntax::page::Page;
+use hayro_interpret::{CacheKey, InterpreterSettings};
 use serde::{Deserialize, Serialize};
 
 /// How deep form XObjects nest that the search for fonts follows.
@@ -39,44 +40,72 @@ pub struct FontInfo {
     pub italic: bool,
 }
 
-/// A page's fonts by hayro's cache key.
-pub(crate) type FontTable = HashMap<u128, FontInfo>;
-
-/// The fonts `page` names in its resources, those of the page tree above it, and those of the
-/// forms it draws.
-pub(crate) fn page_fonts(page: &Page<'_>) -> FontTable {
-    let mut search = Search::default();
-    let mut resources = Some(page.resources());
-    while let Some(level) = resources {
-        search.resources(level.fonts.clone(), level.x_objects.clone(), 0);
-        resources = level.parent();
-    }
-    search.fonts
+/// A page's fonts, one per font dictionary.
+#[derive(Default)]
+pub(crate) struct FontTable {
+    fonts: HashMap<u128, FontInfo>,
+    /// The dictionary of each font program, by the key a glyph run reports its font with.
+    programs: HashMap<u128, u128>,
 }
 
-#[derive(Default)]
-struct Search {
-    fonts: FontTable,
+impl FontTable {
+    /// The font whose program a glyph's `font_key` names. Dictionaries that share a program,
+    /// such as two unembedded fonts hayro substitutes with one standard font, give the first.
+    pub(crate) fn get(&self, font_key: &u128) -> Option<&FontInfo> {
+        self.programs
+            .get(font_key)
+            .and_then(|dict| self.fonts.get(dict))
+    }
+}
+
+/// The fonts `page` names in its resources, its own or those it inherits from the page tree,
+/// and those of the forms it draws.
+pub(crate) fn page_fonts<'a>(
+    page: &Page<'a>,
+    cache: &FontCache<'a>,
+    settings: &InterpreterSettings,
+) -> FontTable {
+    let mut search = Search {
+        cache,
+        settings,
+        table: FontTable::default(),
+        forms: HashSet::new(),
+    };
+    let resources = page.resources();
+    search.resources(resources.fonts.clone(), resources.x_objects.clone(), 0);
+    search.table
+}
+
+struct Search<'s, 'a> {
+    cache: &'s FontCache<'a>,
+    settings: &'s InterpreterSettings,
+    table: FontTable,
     forms: HashSet<u128>,
 }
 
-impl Search {
-    fn resources(&mut self, fonts: Dict<'_>, x_objects: Dict<'_>, depth: usize) {
+impl<'a> Search<'_, 'a> {
+    fn resources(&mut self, fonts: Dict<'a>, x_objects: Dict<'a>, depth: usize) {
         for key in fonts.keys() {
-            if self.fonts.len() >= MAX_PAGE_FONTS {
+            if self.table.fonts.len() >= MAX_PAGE_FONTS {
                 return;
             }
-            if let Some(font) = fonts.get::<Dict<'_>>(key.as_ref()) {
-                self.fonts
-                    .entry(font.cache_key())
-                    .or_insert_with(|| font_info(&font));
+            let Some(font) = fonts.get::<Dict<'a>>(key.as_ref()) else {
+                continue;
+            };
+            let dict_key = font.cache_key();
+            if self.table.fonts.contains_key(&dict_key) {
+                continue;
             }
+            if let Some(program) = self.program_key(&font) {
+                self.table.programs.entry(program).or_insert(dict_key);
+            }
+            self.table.fonts.insert(dict_key, font_info(&font));
         }
         if depth >= MAX_FORM_DEPTH {
             return;
         }
         for key in x_objects.keys() {
-            let Some(form) = x_objects.get::<Stream<'_>>(key.as_ref()) else {
+            let Some(form) = x_objects.get::<Stream<'a>>(key.as_ref()) else {
                 continue;
             };
             let dict = form.dict();
@@ -86,11 +115,24 @@ impl Search {
             {
                 continue;
             }
-            if let Some(inner) = dict.get::<Dict<'_>>(b"Resources") {
-                let inner_fonts = inner.get::<Dict<'_>>(b"Font").unwrap_or_default();
-                let inner_forms = inner.get::<Dict<'_>>(b"XObject").unwrap_or_default();
+            if let Some(inner) = dict.get::<Dict<'a>>(b"Resources") {
+                let inner_fonts = inner.get::<Dict<'a>>(b"Font").unwrap_or_default();
+                let inner_forms = inner.get::<Dict<'a>>(b"XObject").unwrap_or_default();
                 self.resources(inner_fonts, inner_forms, depth + 1);
             }
+        }
+    }
+
+    /// The key hayro gives the glyphs of `font`, which loads it as text extraction does.
+    fn program_key(&self, font: &Dict<'a>) -> Option<u128> {
+        let font = self.cache.font(
+            font,
+            &self.settings.font_resolver,
+            &self.settings.cmap_resolver,
+        )?;
+        match font.glyph(GlyphId::NOTDEF, CharCode::default()) {
+            FontGlyph::Outline(glyph) => Some(glyph.identifier().font_key()),
+            FontGlyph::Type3(_) => None,
         }
     }
 }
@@ -140,7 +182,7 @@ pub(crate) fn strip_subset_tag(name: &str) -> &str {
 
 /// The fonts of `table` in name order, each once.
 pub(crate) fn listed(table: &FontTable) -> Vec<FontInfo> {
-    let mut fonts: Vec<FontInfo> = table.values().cloned().collect();
+    let mut fonts: Vec<FontInfo> = table.fonts.values().cloned().collect();
     fonts.sort_by(|a, b| (&a.name, &a.kind).cmp(&(&b.name, &b.kind)));
     fonts.dedup();
     fonts

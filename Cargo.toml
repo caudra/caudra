@@ -431,8 +431,9 @@ bitcode = "0.6.9"
 quick-xml = "0.42.0"
 rayon = "1.12"
 tar = "0.4.46"
-hayro = { version = "=0.7.1", default-features = false }
-hayro-interpret = { version = "=0.7.0", default-features = false }
+hayro = { version = "=0.10.0", default-features = false }
+hayro-interpret = { version = "=0.10.0", default-features = false }
+hayro-font = { version = "=0.6.0", default-features = false }
 kurbo = "=0.13.1"
 office_oxide = { version = "=0.1.17", default-features = false }
 typst = "=0.15.1"

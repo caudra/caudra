@@ -16,13 +16,13 @@ mod layout;
 
 use std::sync::Arc;
 
-use hayro_interpret::font::{FontQuery, Glyph, StandardFont};
+use hayro_interpret::font::{FontQuery, Glyph, GlyphRun, StandardFont};
 use hayro_interpret::hayro_cmap::BfString;
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro_interpret::{
-    BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache,
-    InterpreterSettings, Paint, PathDrawMode, SoftMask, TransformExt, interpret_page,
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    InterpreterCache, InterpreterSettings, RenderContent, SoftMask, TransformExt, interpret_page,
 };
 use kurbo::{Affine, BezPath, Point, Rect};
 use serde::{Deserialize, Serialize};
@@ -185,7 +185,7 @@ pub fn settings() -> InterpreterSettings {
         }),
         cmap_resolver: Arc::new(|_| None),
         warning_sink: Arc::new(|_| {}),
-        render_annotations: true,
+        render_content: RenderContent::all(),
     }
 }
 
@@ -269,31 +269,41 @@ struct Collector {
 }
 
 impl<'a> Device<'a> for Collector {
-    fn set_soft_mask(&mut self, _: Option<SoftMask<'a>>) {}
-    fn set_blend_mode(&mut self, _: BlendMode) {}
-    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &Paint<'a>, _: &PathDrawMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
     fn push_clip_path(&mut self, _: &ClipPath) {}
-    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode) {}
-    fn draw_image(&mut self, _: Image<'a, '_>, _: Affine) {}
-    fn pop_clip_path(&mut self) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
 
-    fn draw_glyph(
-        &mut self,
-        glyph: &Glyph<'a>,
-        transform: Affine,
-        glyph_transform: Affine,
-        _: &Paint<'a>,
-        mode: &GlyphDrawMode,
-    ) {
-        if matches!(mode, GlyphDrawMode::Stroke(_)) || self.chars >= MAX_PAGE_CHARS {
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if matches!(mode, DrawMode::Stroke(_)) {
+            return;
+        }
+        let visible = !matches!(mode, DrawMode::Invisible);
+        for glyph in run.glyphs() {
+            self.collect(glyph, props.transform * glyph.transform(), visible);
+        }
+    }
+}
+
+impl Collector {
+    fn collect(&mut self, glyph: &Glyph<'_>, full: Affine, visible: bool) {
+        if self.chars >= MAX_PAGE_CHARS {
             return;
         }
         let Some(unicode) = glyph.as_unicode() else {
             self.unmapped += 1;
             return;
         };
-        let full = transform * glyph_transform;
         let origin = full * Point::ZERO;
         if !self.bounds.contains(origin) {
             return;
@@ -305,7 +315,7 @@ impl<'a> Device<'a> for Collector {
         let (advance, font) = match glyph {
             Glyph::Outline(outline) => (
                 outline.advance_width().map(f64::from),
-                Some(outline.font_cache_key()),
+                Some(outline.identifier().font_key()),
             ),
             Glyph::Type3(_) => (None, None),
         };
@@ -333,7 +343,7 @@ impl<'a> Device<'a> for Collector {
         {
             return;
         }
-        if !matches!(mode, GlyphDrawMode::Invisible) {
+        if visible {
             self.visible_chars += 1;
         }
         self.chars += 1;

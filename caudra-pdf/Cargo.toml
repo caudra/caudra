@@ -11,6 +11,7 @@ rust-version.workspace = true
 [dependencies]
 hayro.workspace = true
 hayro-interpret.workspace = true
+hayro-font.workspace = true
 image = { workspace = true, features = ["png"] }
 kurbo.workspace = true
 serde.workspace = true

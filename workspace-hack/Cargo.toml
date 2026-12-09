@@ -59,7 +59,6 @@ getrandom = { version = "0.4", default-features = false, features = ["std", "sys
 gix-error = { version = "0.5", default-features = false, features = ["bstr"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
-hayro-syntax = { version = "0.7", features = ["unsafe"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "server-auto", "service"] }
 icu_collections = { version = "2", default-features = false, features = ["serde"] }
@@ -78,6 +77,8 @@ litemap = { version = "0.8", default-features = false, features = ["serde"] }
 lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
+miniz_oxide-c38e5c1d305a1b54 = { package = "miniz_oxide", version = "0.8", features = ["simd"] }
+moxcms = { version = "0.8", features = ["in_place"] }
 num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
@@ -86,13 +87,13 @@ parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13" }
+pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm", "sse"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 rand = { version = "0.10" }
-read-fonts = { version = "0.39" }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
@@ -187,7 +188,6 @@ getrandom = { version = "0.4", default-features = false, features = ["std", "sys
 gix-error = { version = "0.5", default-features = false, features = ["bstr"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
-hayro-syntax = { version = "0.7", features = ["unsafe"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "server-auto", "service"] }
 icu_collections = { version = "2", default-features = false, features = ["serde"] }
@@ -206,6 +206,8 @@ litemap = { version = "0.8", default-features = false, features = ["serde"] }
 lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
+miniz_oxide-c38e5c1d305a1b54 = { package = "miniz_oxide", version = "0.8", features = ["simd"] }
+moxcms = { version = "0.8", features = ["in_place"] }
 num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
@@ -214,6 +216,7 @@ parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13" }
+pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm", "sse"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -222,7 +225,6 @@ quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 quote = { version = "1" }
 rand = { version = "0.10" }
-read-fonts = { version = "0.39" }
 regex = { version = "1" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
@@ -281,7 +283,7 @@ cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -301,7 +303,7 @@ cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
@@ -318,7 +320,7 @@ cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -338,7 +340,7 @@ cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
@@ -355,7 +357,7 @@ cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -375,7 +377,7 @@ cipher = { version = "0.5", default-features = false, features = ["alloc"] }
 event-listener-strategy = { version = "0.5" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
@@ -392,7 +394,7 @@ errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 image = { version = "0.25", default-features = false, features = ["tiff"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
@@ -407,7 +409,7 @@ errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 image = { version = "0.25", default-features = false, features = ["tiff"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
@@ -422,7 +424,7 @@ errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 image = { version = "0.25", default-features = false, features = ["tiff"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
@@ -437,7 +439,7 @@ errno = { version = "0.3" }
 half = { version = "2" }
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 image = { version = "0.25", default-features = false, features = ["tiff"] }
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide-274715c4dabd11b0 = { package = "miniz_oxide", version = "0.9", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
