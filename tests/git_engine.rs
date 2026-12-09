@@ -3,6 +3,9 @@
 //! allocation limit, as gix 0.92 does, so only the engine's own limits bound them.
 #![cfg(debug_assertions)]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;

@@ -3,10 +3,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use test_case::test_case;
-use wasmtime::{Config, Engine};
+use wasmtime::{Config, Engine, Module};
 use workcell_wasm_host::build::digest;
 use workcell_wasm_host::{Artifact, Encoding};
 
+use crate::compilation;
 use crate::engine::{
     GUEST_WASM, MAX_WASM_STACK_BYTES, Origin, PRECOMPILED_GUEST, check_globals, engine,
     guest_module,
@@ -747,6 +748,20 @@ fn a_refused_artifact_falls_back_to_compiling_the_guest(artifact: Vec<u8>) {
     let (module, origin) =
         guest_module(&engine, GUEST_WASM, &artifact_of(artifact)).expect("compile the guest");
     assert_eq!(origin, Origin::Fallback);
+    let runtime = Runtime::assemble(engine, module).expect("assemble the runtime");
+    let image = Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare the prelude");
+    let (_, progress) = start(&image, SEED, "return 1 + 1;", Recorder::default().host());
+    assert_eq!(fulfilled(&progress.state), json!(2));
+}
+
+/// Without a copy-on-write memory image, as on macOS and Windows, instantiating runs guest code
+/// that initializes memory, so the run's deadline must already hold.
+#[test]
+fn a_guest_runs_where_instantiation_initializes_its_memory() {
+    let mut config = Config::new();
+    compilation::configure(&mut config).memory_init_cow(false);
+    let engine = Engine::new(&config).expect("engine");
+    let module = Module::new(&engine, GUEST_WASM).expect("compile the guest");
     let runtime = Runtime::assemble(engine, module).expect("assemble the runtime");
     let image = Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare the prelude");
     let (_, progress) = start(&image, SEED, "return 1 + 1;", Recorder::default().host());

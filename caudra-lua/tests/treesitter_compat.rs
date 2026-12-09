@@ -1,3 +1,6 @@
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::sync::Arc;
 
 use caudra_agent::tools::ToolRegistry;

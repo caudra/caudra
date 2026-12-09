@@ -5,6 +5,9 @@
 //! takes the language from each file's extension (`rs`, `py`, `lua`) and prints p50 and p95 per
 //! operation in milliseconds, with the capture and node counts.
 
+#[cfg(all(caudra_dev_dylib, debug_assertions))]
+extern crate dev_dylib;
+
 use std::env;
 use std::fs;
 use std::path::Path;

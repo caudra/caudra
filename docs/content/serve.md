@@ -1635,7 +1635,7 @@ With the serve experiment enabled, a TUI on Linux or macOS links at startup to t
 
 The node takes a TUI's link over its socket when the process on the other end runs as your user and proves the key in the state directory. Any process of your user that can read the state directory can therefore link to the node as a TUI, and through it announce sessions to paired hubs, lease what the managing hub lends, and send mail. The same process could link to those hubs directly with that key, so the state directory is the trust boundary for both. Keep it private, as [Run a node](#run-a-node) describes.
 
-A hub refuses a link from a TUI on another machine, such as a TUI of an earlier Caudra that dials it directly, and logs why. On the hub's own machine, TUIs keep linking to its server, as [Attach a TUI to a session](#attach-a-tui-to-a-session) and [Move a session to the server](#take-over-a-session) need.
+A hub refuses a link from a TUI on another machine, such as a TUI of an earlier Caudra that dials it directly, and logs why. On the hub's own machine, TUIs keep linking to its server, as [Attach a TUI to a session](#attach-a-tui-to-a-session) and [Move a session to the server](#take-over-a-session) need. These TUIs lend the server their folders, as they lend them to `caudra node`. While a TUI links, the server lists its folders under **This machine** and runs their terminals, built-in browser, workbench, and settings itself. The TUI still serves only its sessions. When the TUI exits, runs `/link off`, or loses its link, its folders leave the list, except a folder you added or one with saved sessions.
 
 The hub reaches only the tabs this TUI has open and shares. A fork opens a native tab. New-session creation is off by default for TUIs. To allow it, turn on `allow_new_sessions` in the [link limits](#link-limits). The permission cap, roots, and services still apply, and the hub's `--yolo` never raises them.
 
@@ -1730,7 +1730,7 @@ What a frame, a media element, or a download link loads is under `/f/<node>/` in
 Linked-node HTTP routes and the chat socket accept `instance=<id>` to select one process. The chat socket also accepts `session=<id>` to select the announced owner, or `new_session=true&cwd=<absolute-path>` to select a process for a new session. Routing follows these rules:
 
 - An explicit instance selects that host even when another instance announced the session. The selected host's `not_served` refusal is final.
-- A TUI serves only its sessions. Terminal, browser, workbench, and management requests never go to a TUI, and one whose `instance` names a TUI gets `403 Forbidden`.
+- A TUI serves only its sessions. Terminal, browser, workbench, and management requests never go to a TUI, and one whose `instance` names a TUI gets `403 Forbidden`. On the hub's own machine, when only TUIs link a node, the server answers those requests itself.
 - Without an explicit instance, an announced session goes to its owner. An offline owner is refused. A saved session with no announced owner may go to a unique admitting non-TUI instance, never implicitly to a TUI.
 - A new-session or node-level request needs exactly one instance whose policy admits it. Zero matches are refused. Several matches return `409 Conflict` and require an explicit instance.
 - The hub compares remote path components after normalizing `.` and `..`. `/foo` does not admit `/foobar`. The selected host resolves symlinks and enforces its roots again. A refusal never triggers a retry on another instance.

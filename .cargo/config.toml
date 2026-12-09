@@ -1,3 +1,6 @@
+# Test binaries link a shared library on Linux when the file exists (scripts/dev-dylib.py).
+include = [{ path = "dev-dylib.toml", optional = true }]
+
 [env]
 # The bundled SQLite opens every connection in defensive mode with an untrusted
 # schema, and leaves out the extension loader and the modules Caudra never uses.

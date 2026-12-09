@@ -13,6 +13,9 @@
 //! credentials folder [`AUTH_ENV`] names, by default a debug build's.
 #![cfg(all(unix, debug_assertions))]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::env;
 use std::fs::{self, File};
 use std::os::unix::fs::symlink;

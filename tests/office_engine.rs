@@ -2,6 +2,9 @@
 //! engine's own tests run in their test binary.
 #![cfg(debug_assertions)]
 
+#[cfg(all(test, caudra_dev_dylib))]
+extern crate dev_dylib;
+
 use std::path::PathBuf;
 
 use caudra_agent::code::office::engine::{Engine, LIMITS, OfficeEngineError};
