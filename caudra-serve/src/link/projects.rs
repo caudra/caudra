@@ -153,10 +153,6 @@ impl LinkHub {
     /// Binds folder `local_id` of node `node` to `project`, as the hub's
     /// operator decided, on the node's open channel. False when none is
     /// open, or its backlog is full. Blocks.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the web UI's operator edits call it")
-    )]
     pub(crate) fn bind_node_folder(
         &self,
         node: &str,
@@ -173,10 +169,6 @@ impl LinkHub {
     /// Refuses every project for folder `local_id` of node `node`, as the
     /// hub's operator decided, on the node's open channel. False when none
     /// is open, or its backlog is full.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the web UI's operator edits call it")
-    )]
     pub(crate) fn unbind_node_folder(&self, node: &str, local_id: &str) -> bool {
         let frame = ProjectsFrame::Unbind {
             local_id: local_id.to_owned(),

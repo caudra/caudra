@@ -36,7 +36,7 @@ use thiserror::Error;
 use tracing::{debug, info};
 
 use super::matching::{Verdict, decide, evidence};
-use super::{bound, open};
+use super::{bound, open, refused};
 
 /// What a `projects` channel's frames speak. Either side closes a channel
 /// whose hello or welcome names another.
@@ -422,24 +422,33 @@ impl HubProjects {
     pub fn review(&self, project: ProjectId) -> Result<Vec<ProjectId>, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
-        let Some(record) = registry.get(project)? else {
-            return Ok(Vec::new());
-        };
-        let evidence = distinct(registry.evidence(record.id)?);
-        let mut matches = registry.matches(&evidence)?;
-        matches.remove(&record.id);
-        Ok(
-            match decide(
-                &fingerprint_of(record.kind, &evidence, true),
-                &matches,
-                true,
-            ) {
-                Verdict::Bind(project) => vec![project],
-                Verdict::Suggest(candidates) => candidates,
-                Verdict::Create | Verdict::Unbound => Vec::new(),
-            },
-        )
+        Ok(match registry.get(project)? {
+            Some(record) => merge_candidates(&registry, &record)?,
+            None => Vec::new(),
+        })
     }
+}
+
+/// The projects `record`'s evidence binds or suggests, which an operator
+/// may merge it into.
+pub(super) fn merge_candidates(
+    registry: &ProjectRegistry<'_>,
+    record: &ProjectRecord,
+) -> Result<Vec<ProjectId>, ProjectRegistryError> {
+    let evidence = distinct(registry.evidence(record.id)?);
+    let mut matches = registry.matches(&evidence)?;
+    matches.remove(&record.id);
+    Ok(
+        match decide(
+            &fingerprint_of(record.kind, &evidence, true),
+            &matches,
+            true,
+        ) {
+            Verdict::Bind(project) => vec![project],
+            Verdict::Suggest(candidates) => candidates,
+            Verdict::Create | Verdict::Unbound => Vec::new(),
+        },
+    )
 }
 
 /// Forgets every folder node `node` reported to the hub at `state`, as its
@@ -704,13 +713,7 @@ impl NodeProjects {
                 Ok(None)
             }
             ProjectsFrame::Unbind { local_id } => {
-                let refused = Decision {
-                    state: BindingState::Refused,
-                    project: None,
-                    decided_by: Some(DecidedBy::Operator),
-                    candidates: Vec::new(),
-                };
-                if !registry.set_state(&local_id, &refused, now)? {
+                if !registry.set_state(&local_id, &refused(), now)? {
                     debug!(local_id, "the hub unbound a folder this node does not have");
                 }
                 Ok(None)

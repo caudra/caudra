@@ -156,6 +156,8 @@ pub(crate) enum Resource {
     Wake,
     /// The node's memory channel to the hub.
     Memory,
+    /// Its projects channel, by which the hub's operator binds its folders.
+    Projects,
     /// Its management routes: its settings and credentials.
     Manage,
 }
@@ -170,7 +172,7 @@ impl Resource {
             Self::Routes(Some(LinkService::Mail)) | Self::Mail => Scope::Mail,
             Self::Routes(Some(LinkService::Memory)) | Self::Memory => Scope::Memory,
             Self::Wake => Scope::MailWake,
-            Self::Manage => Scope::Manage,
+            Self::Projects | Self::Manage => Scope::Manage,
         }
     }
 
@@ -182,6 +184,7 @@ impl Resource {
             Self::Mail => "the node's mail channel",
             Self::Wake => "the node's agents to wake them",
             Self::Memory => "the node's memory channel",
+            Self::Projects => "the node's project folders",
             Self::Manage => "the node's settings and credentials",
         }
     }
@@ -251,7 +254,7 @@ pub(crate) fn authorize(
     let permitted = match (requester, resource) {
         (
             Requester::Cli | Requester::Device,
-            Resource::Routes(_) | Resource::Acp | Resource::Manage,
+            Resource::Routes(_) | Resource::Acp | Resource::Projects | Resource::Manage,
         ) => true,
         (Requester::Local, Resource::Native | Resource::Mail) => true,
         (Requester::Node(id), Resource::Mail | Resource::Memory) => id == node.id,
@@ -353,6 +356,9 @@ mod tests {
     #[test_case(Requester::Local, MANAGED, Resource::Manage, Action::Read, Decision::NotPermitted ; "local_process_reads_management")]
     #[test_case(Requester::Node(NODE), MANAGED, Resource::Manage, Action::Change, Decision::NotPermitted ; "node_manages_itself")]
     #[test_case(Requester::Node(OTHER_NODE), MANAGED, Resource::Manage, Action::Change, Decision::NotPermitted ; "sibling_node_manages")]
+    #[test_case(Requester::Device, MANAGED, Resource::Projects, Action::Change, Decision::Admitted ; "device_binds_a_managed_nodes_folder")]
+    #[test_case(Requester::Device, ALL, Resource::Projects, Action::Change, Decision::NotManaging ; "device_binds_a_folder_of_a_node_this_hub_does_not_manage")]
+    #[test_case(Requester::Hub, MANAGED, Resource::Projects, Action::Change, Decision::NotPermitted ; "hub_binds_folders_for_no_one")]
     fn the_hub_decides_who_reaches_what_of_a_node(
         requester: Requester,
         scopes: &[Scope],

@@ -1,0 +1,284 @@
+//! What a hub's operator reads and decides of its registry: every project
+//! with its evidence and the folders bound to it, on this machine and on
+//! each node, and decisions about one folder by its local id, which is all
+//! the hub knows of a node's folder.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use caudra_files::scm::fingerprint::Fingerprint;
+use caudra_storage::StateDir;
+use caudra_storage::auth::now_millis;
+use caudra_storage::project_identity::ProjectId;
+use caudra_storage::project_registry::{
+    Binding, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, NodeBinding, ProjectEdit, ProjectKind,
+    ProjectRecord, ProjectRegistry, ProjectRegistryError,
+};
+
+use super::matching::evidence;
+use super::sync::merge_candidates;
+use super::{ProjectsError, bound, open, project_kind, refused, sweep_registry};
+
+pub struct ProjectOverview {
+    pub record: ProjectRecord,
+    /// The ids merged into it.
+    pub aliases: Vec<ProjectId>,
+    pub evidence: EvidenceSummary,
+    /// The projects its evidence binds or suggests, which it may merge into.
+    pub merge_candidates: Vec<ProjectId>,
+}
+
+/// A project's evidence from every node, each value once.
+#[derive(Default)]
+pub struct EvidenceSummary {
+    pub remotes: BTreeSet<String>,
+    pub roots: usize,
+    pub names: BTreeSet<String>,
+    pub packages: BTreeSet<String>,
+}
+
+/// A folder of this machine, `node` `None`, or of a node.
+pub struct FolderOverview {
+    pub node: Option<String>,
+    pub local_id: String,
+    /// Its path on this machine, its name on a node.
+    pub path: String,
+    pub decision: Decision,
+}
+
+pub struct Overview {
+    pub projects: Vec<ProjectOverview>,
+    pub folders: Vec<FolderOverview>,
+}
+
+/// Every project and every folder the registry knows, after a sweep of the
+/// folders of this machine that are gone.
+pub fn overview(state: &StateDir) -> Result<Overview, ProjectsError> {
+    let database = open(state)?;
+    let registry = database.project_registry();
+    sweep_registry(&registry, now_millis())?;
+    registry.atomically(|registry| {
+        let mut aliases = BTreeMap::<ProjectId, Vec<ProjectId>>::new();
+        for (alias, project) in registry.aliases()? {
+            aliases.entry(project).or_default().push(alias);
+        }
+        let projects = registry
+            .list()?
+            .into_iter()
+            .map(|record| {
+                Ok(ProjectOverview {
+                    aliases: aliases.remove(&record.id).unwrap_or_default(),
+                    evidence: summary(registry, record.id)?,
+                    merge_candidates: merge_candidates(registry, &record)?,
+                    record,
+                })
+            })
+            .collect::<Result<_, ProjectRegistryError>>()?;
+        let own = registry
+            .bindings()?
+            .into_iter()
+            .map(|binding| FolderOverview {
+                node: None,
+                local_id: binding.local_id,
+                path: binding.root,
+                decision: binding.decision,
+            });
+        let nodes = registry
+            .node_bindings(None)?
+            .into_iter()
+            .map(|binding| FolderOverview {
+                node: Some(binding.node),
+                local_id: binding.local_id,
+                path: binding.display_path,
+                decision: binding.decision,
+            });
+        Ok(Overview {
+            projects,
+            folders: own.chain(nodes).collect(),
+        })
+    })
+}
+
+fn summary(
+    registry: &ProjectRegistry<'_>,
+    project: ProjectId,
+) -> Result<EvidenceSummary, ProjectRegistryError> {
+    let mut summary = EvidenceSummary::default();
+    let mut roots = BTreeSet::new();
+    for record in registry.evidence(project)? {
+        let value = record.evidence.value;
+        match record.evidence.kind {
+            EvidenceKind::Remote => summary.remotes.insert(value),
+            EvidenceKind::Root => roots.insert(value),
+            EvidenceKind::Name => summary.names.insert(value),
+            EvidenceKind::Package => summary.packages.insert(value),
+        };
+    }
+    summary.roots = roots.len();
+    Ok(summary)
+}
+
+/// Renames or describes the project if it is still at `revision`.
+pub fn edit(
+    state: &StateDir,
+    project: ProjectId,
+    edit: ProjectEdit<'_>,
+    revision: u64,
+) -> Result<ProjectRecord, ProjectsError> {
+    Ok(open(state)?
+        .project_registry()
+        .update(project, edit, revision)?)
+}
+
+/// Deletes the project if it is still at `revision`. Its folders become
+/// refused.
+pub fn delete(state: &StateDir, project: ProjectId, revision: u64) -> Result<(), ProjectsError> {
+    open(state)?.project_registry().atomically(|registry| {
+        let record = existing(registry, project)?;
+        if record.revision != revision {
+            return Err(ProjectRegistryError::Conflict {
+                project: record.id,
+                expected: revision,
+                found: record.revision,
+            }
+            .into());
+        }
+        registry.delete(record.id)?;
+        Ok(())
+    })
+}
+
+/// Binds this machine's folder `local_id` to `project` as the operator
+/// decided, and records the folder's evidence for it.
+pub fn bind_folder(
+    state: &StateDir,
+    local_id: &str,
+    project: ProjectId,
+) -> Result<(), ProjectsError> {
+    let now = now_millis();
+    open(state)?.project_registry().atomically(|registry| {
+        let binding = own_folder(registry, local_id)?;
+        let project = existing(registry, project)?.id;
+        if let Some(fingerprint) = fingerprint_of(&binding) {
+            registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+        }
+        registry.set_state(local_id, &bound(project, DecidedBy::Operator), now)?;
+        Ok(())
+    })
+}
+
+/// Refuses every project for this machine's folder `local_id`, so no
+/// evidence binds it again.
+pub fn unbind_folder(state: &StateDir, local_id: &str) -> Result<(), ProjectsError> {
+    match open(state)?
+        .project_registry()
+        .set_state(local_id, &refused(), now_millis())?
+    {
+        true => Ok(()),
+        false => Err(ProjectsError::UnknownFolder(local_id.to_owned())),
+    }
+}
+
+/// Binds this machine's folder `local_id` to a new project of its own,
+/// named after it. The project takes no evidence, so it draws no other
+/// folder and suggests no merge back.
+pub fn split_folder(state: &StateDir, local_id: &str) -> Result<ProjectRecord, ProjectsError> {
+    let now = now_millis();
+    open(state)?.project_registry().atomically(|registry| {
+        let binding = own_folder(registry, local_id)?;
+        let kind = fingerprint_of(&binding).map_or(ProjectKind::Folder, |fingerprint| {
+            project_kind(&fingerprint)
+        });
+        let created = registry.create(&folder_name(&binding.root), kind, LOCAL_NODE, false)?;
+        registry.set_state(local_id, &bound(created.id, DecidedBy::Operator), now)?;
+        Ok(created)
+    })
+}
+
+/// Node `node`'s folder `local_id`, as it last reported it.
+pub fn node_folder(
+    state: &StateDir,
+    node: &str,
+    local_id: &str,
+) -> Result<NodeBinding, ProjectsError> {
+    reported(&open(state)?.project_registry(), node, local_id)
+}
+
+/// A new project for node `node`'s folder `local_id`, named after it, of
+/// the kind of the project it is bound to, for the operator to bind it to.
+pub fn project_for_node_folder(
+    state: &StateDir,
+    node: &str,
+    local_id: &str,
+) -> Result<ProjectRecord, ProjectsError> {
+    open(state)?.project_registry().atomically(|registry| {
+        let folder = reported(registry, node, local_id)?;
+        let kind = match folder.decision.project {
+            Some(project) => existing(registry, project)?.kind,
+            None => ProjectKind::Folder,
+        };
+        Ok(registry.create(&folder_name(&folder.display_path), kind, LOCAL_NODE, false)?)
+    })
+}
+
+/// Shows the operator's decision about node `node`'s folder `local_id` at
+/// once, until the node reports the folder again.
+pub fn settle_node_folder(
+    state: &StateDir,
+    node: &str,
+    local_id: &str,
+    project: Option<ProjectId>,
+) -> Result<(), ProjectsError> {
+    let decision = match project {
+        Some(project) => bound(project, DecidedBy::Operator),
+        None => refused(),
+    };
+    open(state)?.project_registry().atomically(|registry| {
+        let folder = reported(registry, node, local_id)?;
+        registry.upsert_node_binding(&NodeBinding {
+            decision,
+            updated_ms: now_millis(),
+            ..folder
+        })?;
+        Ok(())
+    })
+}
+
+fn existing(
+    registry: &ProjectRegistry<'_>,
+    project: ProjectId,
+) -> Result<ProjectRecord, ProjectRegistryError> {
+    registry
+        .get(project)?
+        .ok_or(ProjectRegistryError::NotFound(project))
+}
+
+fn own_folder(registry: &ProjectRegistry<'_>, local_id: &str) -> Result<Binding, ProjectsError> {
+    registry
+        .binding(local_id)?
+        .ok_or_else(|| ProjectsError::UnknownFolder(local_id.to_owned()))
+}
+
+fn reported(
+    registry: &ProjectRegistry<'_>,
+    node: &str,
+    local_id: &str,
+) -> Result<NodeBinding, ProjectsError> {
+    registry
+        .node_bindings(Some(node))?
+        .into_iter()
+        .find(|folder| folder.local_id == local_id)
+        .ok_or_else(|| ProjectsError::UnknownFolder(local_id.to_owned()))
+}
+
+fn fingerprint_of(binding: &Binding) -> Option<Fingerprint> {
+    serde_json::from_str(&binding.fingerprint).ok()
+}
+
+/// The last component of `path`, or all of it when it has none.
+fn folder_name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(
+        || path.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}

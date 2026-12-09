@@ -10,6 +10,7 @@
 mod manage;
 mod marker;
 pub mod matching;
+pub mod operator;
 mod resolve;
 pub mod sync;
 
@@ -55,6 +56,8 @@ const AMBIGUOUS_NAME: &str = "more than one project is named";
 const CHOOSE_ID: &str = "choose an id";
 const NOT_BOUND: &str = "this folder has no bound project; use `caudra project bind` first";
 const NO_STATUS: &str = "the resolved folder no longer has a registry entry; try again";
+const UNKNOWN_FOLDER: &str = "no folder is known by local id";
+const READ_AGAIN: &str = "read the projects again";
 
 #[derive(Debug, Error)]
 pub enum ProjectsError {
@@ -80,6 +83,8 @@ pub enum ProjectsError {
     NotBound,
     #[error("{NO_STATUS}")]
     NoStatus,
+    #[error("{UNKNOWN_FOLDER} {0:?}; {READ_AGAIN}")]
+    UnknownFolder(String),
 }
 
 /// The resolver sessions ask which project a folder belongs to, after a
@@ -139,16 +144,10 @@ fn bind_with_marker(
 pub fn unbind(state: &StateDir, cwd: &Path) -> Result<(), ProjectsError> {
     let database = open(state)?;
     let folder = Folder::of(cwd);
-    let refused = Decision {
-        state: BindingState::Refused,
-        project: None,
-        decided_by: Some(DecidedBy::Operator),
-        candidates: Vec::new(),
-    };
     settle(
         &database.project_registry(),
         &folder,
-        refused,
+        refused(),
         &fingerprint(&folder.tree),
         now_millis(),
     )
@@ -196,6 +195,16 @@ fn bound(project: ProjectId, by: DecidedBy) -> Decision {
         state: BindingState::Bound,
         project: Some(project),
         decided_by: Some(by),
+        candidates: Vec::new(),
+    }
+}
+
+/// Every project refused for a folder, as the operator decided.
+fn refused() -> Decision {
+    Decision {
+        state: BindingState::Refused,
+        project: None,
+        decided_by: Some(DecidedBy::Operator),
         candidates: Vec::new(),
     }
 }

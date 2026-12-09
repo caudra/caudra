@@ -19,6 +19,7 @@ mod hub_env;
 mod hub_leases;
 mod hub_library;
 mod hub_mcp;
+mod hub_projects;
 mod hub_providers;
 mod lease_work;
 mod lending_relay;
