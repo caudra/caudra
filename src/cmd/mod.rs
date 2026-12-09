@@ -23,6 +23,7 @@ mod prompt;
 mod restart;
 mod serve;
 mod service;
+mod speed;
 mod storage;
 mod subcmd;
 mod tui;
@@ -61,7 +62,7 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ServeAction,
+    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, ServeAction,
     normalize_tool_name,
 };
 use crate::docs;
@@ -120,20 +121,25 @@ fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result
     Ok(())
 }
 
+fn speed_settings(startup: &Startup) -> Result<(bool, Duration)> {
+    let models = layer_global_settings(startup, |_| Ok(None))?
+        .models
+        .resolve()?;
+    let half_life = Duration::from_secs(u64::from(models.speed_half_life_days) * SECONDS_PER_DAY);
+    Ok((models.measure_speed, half_life))
+}
+
 /// Times every model response this process streams, unless the global
 /// `[models] measure_speed` is off.
 fn install_speed_models(startup: &Startup, storage: StateDir) {
-    let models = match layer_global_settings(startup, |_| Ok(None))
-        .and_then(|settings| Ok(settings.models.resolve()?))
-    {
-        Ok(models) => models,
+    let (enabled, half_life) = match speed_settings(startup) {
+        Ok(settings) => settings,
         Err(error) => {
             tracing::warn!(%error, "model speeds not measured: global settings unreadable");
             return;
         }
     };
-    let half_life = Duration::from_secs(u64::from(models.speed_half_life_days) * SECONDS_PER_DAY);
-    if let Err(error) = SpeedModels::new(storage, half_life, models.measure_speed).install() {
+    if let Err(error) = SpeedModels::new(storage, half_life, enabled).install() {
         tracing::warn!(%error, "model speeds not measured: no thread to fit them");
     }
 }
@@ -777,7 +783,11 @@ pub fn dispatch(
         Some(Command::Index { path }) => {
             subcmd::index(&cli, &path)?;
         }
-        Some(Command::Models { jobs, action }) => subcmd::models(&cli, jobs, action.is_some())?,
+        Some(Command::Models { jobs, action }) => match action {
+            None => subcmd::models(&cli, jobs)?,
+            Some(ModelsAction::Refresh) => subcmd::refresh_models(&cli)?,
+            Some(ModelsAction::Speed { json, action }) => speed::run(&cli.startup, json, action)?,
+        },
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {

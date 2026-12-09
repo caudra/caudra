@@ -583,6 +583,18 @@ The plain command streams every model Caudra currently knows about from built-in
 
 `refresh` checks for a newer [model list](/docs/providers/#model-list) now, even when automatic refresh is off.
 
+#### `caudra models speed`
+
+```bash
+caudra models speed [--json]
+caudra models speed reset <ENDPOINT_ID>
+caudra models speed reset --all
+```
+
+Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size. Spread gives the 10th and 90th percentiles of actual total time as multiples of the prediction.
+
+`prior` means the estimate comes from comparable endpoints. `buffered` means recent responses arrived in batches instead of streaming. To delete measurements, pass the ID from the table or use `--all`.
+
 ### `caudra mcp`
 
 ```bash
