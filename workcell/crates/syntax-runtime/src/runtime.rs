@@ -674,7 +674,7 @@ mod tests {
     use wasm_encoder::{
         BlockType, CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection,
         Function, FunctionSection, GlobalSection, GlobalType, ImportSection, InstructionSink,
-        MemArg, MemorySection, MemoryType, Module, TypeSection, ValType,
+        MemArg, MemArgTarget, MemorySection, MemoryType, Module, TypeSection, ValType,
     };
     use wasmtime::{Linker, Module as GuestModule};
     use workcell_wasm_host::build::digest;
@@ -890,7 +890,8 @@ mod tests {
                     .i32_load8_u(MemArg {
                         offset: 0,
                         align: 0,
-                        memory_index: 0,
+                        target: MemArgTarget::Memory(0),
+                        ordering: None,
                     })
                     .i32_const(i32::from(TRAPPING_BYTE))
                     .i32_eq()
@@ -911,7 +912,8 @@ mod tests {
                     .i32_store(MemArg {
                         offset: 0,
                         align: 2,
-                        memory_index: 0,
+                        target: MemArgTarget::Memory(0),
+                        ordering: None,
                     });
                 answer_with(sink, PARSE_AT, len(&parse_output()));
             }
