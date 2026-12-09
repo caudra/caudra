@@ -508,6 +508,46 @@ fn try_lock(
     }
 }
 
+/// Turns the shared lock `file` holds into an exclusive one. Windows locks
+/// stack rather than convert, so there the shared lock is released first and
+/// taken again when another holder keeps the exclusive lock out.
+pub(crate) fn try_upgrade_lock(file: &File) -> Result<(), fs::TryLockError> {
+    #[cfg(windows)]
+    {
+        unlock_once(file).map_err(fs::TryLockError::Error)?;
+        file.try_lock().or_else(|error| {
+            file.lock_shared().map_err(fs::TryLockError::Error)?;
+            Err(error)
+        })
+    }
+    #[cfg(not(windows))]
+    file.try_lock()
+}
+
+/// Turns the exclusive lock `file` holds back into a shared one. On Windows
+/// the shared lock stacks on the exclusive one, and one unlock then releases
+/// the exclusive one first, so other readers never see the file unlocked.
+pub(crate) fn downgrade_lock(file: &File) -> io::Result<()> {
+    file.lock_shared()?;
+    #[cfg(windows)]
+    unlock_once(file)?;
+    Ok(())
+}
+
+/// Releases one of the locks `file` holds, where `File::unlock` releases both
+/// an exclusive and a shared one.
+#[cfg(windows)]
+fn unlock_once(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+
+    if unsafe { UnlockFile(file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub(crate) fn shared_existing_state_lock(path: &Path) -> Result<File, StorageError> {
     let file = existing_state_lock(path)?;
     file.lock_shared()?;

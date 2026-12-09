@@ -558,9 +558,10 @@ use crate::usage_ledger::{
 use crate::usage_place::{self, Place};
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
-    StateClass, StateDir, StorageError, existing_state_lock, lock_session_artifacts,
-    lock_session_artifacts_within, paths, shared_existing_state_lock, shared_state_lock,
-    sync_parent_dir_durable, try_exclusive_existing_state_lock,
+    StateClass, StateDir, StorageError, downgrade_lock, existing_state_lock,
+    lock_session_artifacts, lock_session_artifacts_within, paths, shared_existing_state_lock,
+    shared_state_lock, sync_parent_dir_durable, try_exclusive_existing_state_lock,
+    try_upgrade_lock,
 };
 
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
@@ -6736,13 +6737,11 @@ fn open_writable_connection(
     let cutover = (version > 0 && version < SCHEMA_VERSION)
         || (version == SCHEMA_VERSION && prefixed_ids::pending(&connection)?);
     if cutover {
-        migration_lock
-            .try_lock()
-            .map_err(|_| SessionError::MigrationBlocked {
-                found: version,
-                supported: SCHEMA_VERSION,
-                holders: describe_migration_holders(state_dir, &path),
-            })?;
+        try_upgrade_lock(migration_lock).map_err(|_| SessionError::MigrationBlocked {
+            found: version,
+            supported: SCHEMA_VERSION,
+            holders: describe_migration_holders(state_dir, &path),
+        })?;
     }
     connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES)?;
     if let ConnectionRetry::Runtime(retry) = &retry {
@@ -6773,7 +6772,7 @@ fn open_writable_connection(
     }
     if cutover {
         prefixed_ids::finish_files(&connection, state_dir)?;
-        migration_lock.lock_shared().map_err(StorageError::from)?;
+        downgrade_lock(migration_lock).map_err(StorageError::from)?;
     }
     retry.run(|| configure(&connection))?;
     checkpointer::watch(&mut connection, state_dir)?;
@@ -9218,7 +9217,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    #[cfg(not(windows))]
     const CWD: &str = "/project";
+    #[cfg(windows)]
+    const CWD: &str = r"C:\project";
     /// Names a column that does not exist, which a lenient build reads as the string `missing`.
     const DOUBLE_QUOTED_STRING: &str = r#"SELECT "missing""#;
     const FTS3_TABLE: &str = "CREATE VIRTUAL TABLE unused USING fts3(body)";
@@ -9233,7 +9235,10 @@ mod tests {
     /// SQLite's `WALINDEX_LOCK_OFFSET` (120) plus `WAL_CKPT_LOCK` (1).
     #[cfg(target_os = "linux")]
     const WAL_CHECKPOINT_LOCK_BYTE: libc::off_t = 121;
+    #[cfg(not(windows))]
     const MISSING_LEGACY_CWD: &str = "/definitely/missing/legacy/project";
+    #[cfg(windows)]
+    const MISSING_LEGACY_CWD: &str = r"C:\definitely\missing\legacy\project";
     const MODEL: &str = "test/model";
     const SUBAGENT_THINKING: &str = "xhigh";
     const NEXT_GENERATION: &str = "next-generation";
@@ -9314,12 +9319,21 @@ mod tests {
     const RELEASED: &str = "the release must drop the session's hold in every store, only";
     const TRIM_DROPS_COVERAGE: &str = "the transcript tier must not keep record coverage";
     const VERSION_UNCHANGED: &str = "mark_opened must not bump write_version";
+    #[cfg(not(windows))]
     const RELOCATION_DESTINATION: &str = "/destination with spaces";
+    #[cfg(windows)]
+    const RELOCATION_DESTINATION: &str = r"C:\destination with spaces";
     const CONVERSATION_REVERT: &str = "{}";
     const FILE_REVERT: &str = r#"{"file_status":{}}"#;
+    #[cfg(not(windows))]
     const RELOCATION_NESTED: &str = "/project/nested";
+    #[cfg(windows)]
+    const RELOCATION_NESTED: &str = r"C:\project\nested";
     const RELOCATION_DRAFT: &str = "draft with /project/reference";
+    #[cfg(not(windows))]
     const RELOCATION_PLAN: &str = "/project/plan.md";
+    #[cfg(windows)]
+    const RELOCATION_PLAN: &str = r"C:\project\plan.md";
     const RELOCATION_FAILURE: &str = "injected relocation failure";
     const RELOCATION_STORE: &str = "source-workspace-key";
     const RELOCATION_FIRING: &str = "relocation-firing";
