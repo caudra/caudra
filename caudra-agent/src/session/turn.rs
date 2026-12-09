@@ -34,7 +34,7 @@ use crate::mcp::config::McpServerStatus;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::prompt_preamble;
 use crate::memory::baseline::MemoryBaseline;
-use crate::memory::global::GlobalMemory;
+use crate::memory::collections::Collections;
 use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
@@ -429,8 +429,8 @@ impl TurnAssembler {
         self.memory.store()
     }
 
-    pub fn memory_global(&self) -> &GlobalMemory {
-        self.memory.global()
+    pub fn memory_collections(&self) -> &Collections {
+        self.memory.collections()
     }
 
     pub fn mode(&self) -> Arc<AgentMode> {
@@ -789,7 +789,7 @@ impl TurnAssembler {
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();
         let memory_store = self.memory.store().cloned();
-        let recall_collections = self.memory.global().for_decisions().cloned().collect();
+        let recall_collections = self.memory.collections().for_decisions().cloned().collect();
         let mcp = self.mcp.clone();
         let local_tools = Arc::clone(&self.local_tools);
         let main_prefix = self.main_prefix.clone();
@@ -1126,7 +1126,7 @@ impl ContextRefresh for TurnAssembler {
                 loaded_instructions: instructions.loaded().clone(),
                 task_environment: vars.clone(),
                 memory_store: memory.store().cloned(),
-                recall_collections: memory.global().for_decisions().cloned().collect(),
+                recall_collections: memory.collections().for_decisions().cloned().collect(),
             };
             self.base.task_environment = vars;
             self.instructions = instructions;

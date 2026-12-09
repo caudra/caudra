@@ -21,6 +21,7 @@ pub use caudra_storage::learning::SKIPPED;
 use caudra_storage::learning::{
     FinishedRun, LEARN, LearningEdit, LearningProject, LearningRun, LearningStore, RunCap,
 };
+use caudra_storage::memory_collections::Collection;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -38,7 +39,7 @@ use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
-use crate::memory::global::{self, GlobalStore};
+use crate::memory::collections::SharedStore;
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
@@ -972,24 +973,24 @@ struct Recorded {
     evidence: Evidence,
 }
 
-/// The collection a run writes global notes to: the project's write target,
+/// The collection a run writes global notes to: the fallback collection,
 /// when the global and memory targets are both on and the collection's
 /// folder is there.
 fn global_target(
     targets: &[LearningTarget],
     memory: Option<&MemoryStore>,
     state: &StateDir,
-) -> Option<GlobalStore> {
+) -> Option<SharedStore> {
     if !targets.contains(&LearningTarget::Global) || memory.is_none() {
         return None;
     }
-    let collection = global::write_target();
+    let collection = Collection::fallback();
     let store = MemoryStore::global(state, &collection)
         .inspect_err(|error| warn!(%collection, %error, "global notes not learned"))
         .ok()?;
     store
         .available()
-        .then_some(GlobalStore { collection, store })
+        .then_some(SharedStore { collection, store })
 }
 
 /// A run that needed no learner: the cursor moves to the digest's end.

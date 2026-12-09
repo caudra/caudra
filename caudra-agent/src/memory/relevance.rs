@@ -14,7 +14,7 @@ use caudra_storage::memory_journal::{Entry, heading};
 use serde_json::{Value, json};
 use tracing::warn;
 
-use super::global::GlobalStore;
+use super::collections::{LOCAL, SharedStore};
 use super::index::{self, MAX_RECALL_ROWS};
 use super::search::{
     self, Candidate, Document, Hit, MAX_HITS, name_words, related_tagged, significant_words,
@@ -46,10 +46,9 @@ const RECALL_CLOSE: &str = "Read a note with the memory tool before relying on i
 const ROW_ADDRESS_SUFFIX: &str = "+1 ";
 /// What follows a collection's note's name in a recall row, before the
 /// collection's name.
-const ROW_GLOBAL_INFIX: &str = " in global ";
+const ROW_COLLECTION_INFIX: &str = " in collection ";
 const ROW_HEADING_SEPARATOR: &str = ":";
-const GLOBAL_READ_HINT: &str =
-    "A note `in global` is read with `scope=\"global\"` and that `collection`.";
+const COLLECTION_READ_HINT: &str = "A note `in collection` is read by naming that `collection`.";
 const NAME_BYTES: usize = 160;
 const HEADING_BYTES: usize = 160;
 const EXCERPT_BYTES: usize = 400;
@@ -74,9 +73,7 @@ const COMMAND_KEY: &str = "command";
 const PATH_KEY: &str = "path";
 const ID_KEY: &str = "id";
 const N_KEY: &str = "n";
-const SCOPE_KEY: &str = "scope";
 const COLLECTION_KEY: &str = "collection";
-const GLOBAL_SCOPE: &str = "global";
 const READ_COMMAND: &str = "read";
 const ZOOM_COMMAND: &str = "zoom";
 /// A zoom with this `n` opens one entry whole.
@@ -365,7 +362,7 @@ impl RecallQuery {
 pub struct Recall {
     judge: Judge,
     store: Arc<MemoryStore>,
-    collections: Vec<GlobalStore>,
+    collections: Vec<SharedStore>,
     known: Known,
     query: RecallQuery,
     rows: NoteSink,
@@ -385,8 +382,7 @@ struct Known {
 }
 
 impl Known {
-    /// `target` is the collection a global call that names none acts on.
-    fn new(history: &[Message], target: Option<&Collection>) -> Self {
+    fn new(history: &[Message]) -> Self {
         let mut known = Self {
             reminders: recall_reminders(history),
             ..Self::default()
@@ -396,13 +392,10 @@ impl Known {
                 continue;
             }
             let field = |key: &str| input.get(key);
-            let place = match field(SCOPE_KEY).and_then(Value::as_str) {
-                Some(GLOBAL_SCOPE) => match field(COLLECTION_KEY).and_then(Value::as_str) {
-                    Some(name) => Collection::new(name).ok(),
-                    None => target.cloned(),
-                },
-                _ => None,
-            };
+            let place = field(COLLECTION_KEY)
+                .and_then(Value::as_str)
+                .filter(|name| *name != LOCAL)
+                .and_then(|name| Collection::new(name).ok());
             match field(COMMAND_KEY).and_then(Value::as_str) {
                 Some(READ_COMMAND) => {
                     if let Some(name) = field(PATH_KEY)
@@ -460,20 +453,17 @@ impl Recalled {
 impl Recall {
     /// `rows` places the recall's row, and says the wait is on while the
     /// engine judges a pool.
-    /// `collections` are the global ones the decision engine may read, write
-    /// target first; their notes pool with the project's.
+    /// `collections` are the shared ones the decision engine may read, in
+    /// visibility order; their notes pool with the project's.
     pub fn new(
         judge: Judge,
         store: Arc<MemoryStore>,
-        collections: Vec<GlobalStore>,
+        collections: Vec<SharedStore>,
         history: &[Message],
         query: RecallQuery,
         rows: NoteSink,
     ) -> Self {
-        let known = Known::new(
-            history,
-            collections.first().map(|global| &global.collection),
-        );
+        let known = Known::new(history);
         Self {
             judge,
             store,
@@ -556,12 +546,12 @@ impl Recall {
 async fn gather(
     judge: &Judge,
     store: Arc<MemoryStore>,
-    collections: Vec<GlobalStore>,
+    collections: Vec<SharedStore>,
     known: Known,
     query: &RecallQuery,
     rows: &NoteSink,
     indexed: bool,
-) -> (Pool, Arc<MemoryStore>, Vec<GlobalStore>) {
+) -> (Pool, Arc<MemoryStore>, Vec<SharedStore>) {
     let words = query.words();
     let (topics, store) = match indexed {
         true => smol::unblock(move || (current_topics(&store), store)).await,
@@ -709,11 +699,11 @@ fn topic_candidate(row: &IndexRow) -> Value {
 }
 
 /// Counts one recall of each note a reminder named, in the store it lives in.
-fn count_recalls(store: &MemoryStore, collections: &[GlobalStore], named: &[(Place, String)]) {
+fn count_recalls(store: &MemoryStore, collections: &[SharedStore], named: &[(Place, String)]) {
     let sources = iter::once((None, store)).chain(
         collections
             .iter()
-            .map(|global| (Some(&global.collection), global.store.as_ref())),
+            .map(|shared| (Some(&shared.collection), shared.store.as_ref())),
     );
     for (place, store) in sources {
         let names: Vec<&str> = named
@@ -855,7 +845,7 @@ type Cues = HashMap<String, Vec<String>>;
 /// collection the project cannot see never reaches the pool.
 fn recall_pool(
     store: &MemoryStore,
-    collections: &[GlobalStore],
+    collections: &[SharedStore],
     words: &BTreeSet<String>,
     named: &[String],
     known: &Known,
@@ -866,7 +856,7 @@ fn recall_pool(
     let sources = iter::once((None, store)).chain(
         collections
             .iter()
-            .map(|global| (Some(global.collection.clone()), global.store.as_ref())),
+            .map(|shared| (Some(shared.collection.clone()), shared.store.as_ref())),
     );
     let current: Vec<(Place, Vec<Entry>, Cues)> = sources
         .filter_map(|(place, store)| {
@@ -1021,15 +1011,15 @@ fn recall_reminders(history: &[Message]) -> Vec<String> {
 }
 
 /// `- 12+1 "release.md": "Release tagging"`, one row per note, and
-/// `- 3+1 "ssh.md" in global "work": "SSH hosts"` for a collection's.
+/// `- 3+1 "ssh.md" in collection "work": "SSH hosts"` for a collection's.
 fn recall_reminder<'a>(
     hits: impl IntoIterator<Item = (Option<&'a Collection>, &'a Hit)>,
 ) -> String {
-    let mut global = false;
+    let mut shared = false;
     let mut rows: Vec<String> = hits
         .into_iter()
         .map(|(collection, hit)| {
-            global |= collection.is_some();
+            shared |= collection.is_some();
             let row = format!("- {}{}", hit.seq, recall_row_name(collection, &hit.name));
             match hit.heading.is_empty() {
                 true => row,
@@ -1037,8 +1027,8 @@ fn recall_reminder<'a>(
             }
         })
         .collect();
-    if global {
-        rows.push(GLOBAL_READ_HINT.to_owned());
+    if shared {
+        rows.push(COLLECTION_READ_HINT.to_owned());
     }
     format!("{RECALL_OPEN}\n{}\n{RECALL_CLOSE}", rows.join("\n"))
 }
@@ -1050,7 +1040,7 @@ fn recall_row_name(collection: Option<&Collection>, name: &str) -> String {
     match collection {
         None => format!("{ROW_ADDRESS_SUFFIX}{}", quoted(name)),
         Some(collection) => format!(
-            "{ROW_ADDRESS_SUFFIX}{}{ROW_GLOBAL_INFIX}{}",
+            "{ROW_ADDRESS_SUFFIX}{}{ROW_COLLECTION_INFIX}{}",
             quoted(name),
             quoted(collection.as_str())
         ),
@@ -1091,7 +1081,7 @@ pub(crate) mod tests {
     use crate::decisions::{DecisionNote, ENGINE_UNREACHABLE, NoteAnchor};
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
 
-    use crate::memory::global::tests::{PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial};
+    use crate::memory::collections::tests::{PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial};
     use crate::memory::store::Source;
     use crate::tools::native::tests::tempdir;
     use crate::types::TodoPriority;
@@ -1919,7 +1909,7 @@ pub(crate) mod tests {
     fn recall_pools_only_collections_the_project_sees() {
         smol::block_on(async {
             let state = tempdir();
-            let global = adversarial(&StateDir::from_path(state.path().into()));
+            let collections = adversarial(&StateDir::from_path(state.path().into()));
             let engine = RecordingEngine::default();
             let asked = Arc::clone(&engine.asked);
             let judge = note_judge(
@@ -1932,7 +1922,7 @@ pub(crate) mod tests {
             let recalled = Recall::new(
                 judge,
                 store_of(&state, &release_notes(1)),
-                global.for_decisions().cloned().collect(),
+                collections.for_decisions().cloned().collect(),
                 &[],
                 query(REQUEST),
                 sink,
@@ -1949,7 +1939,7 @@ pub(crate) mod tests {
             assert!(asked.contains(RECALLED));
             assert!(asked.contains(SHARED_NAME));
             let shared_row = recall_row_name(
-                global.target().map(|global| &global.collection),
+                collections.shared().next().map(|shared| &shared.collection),
                 SHARED_NAME,
             );
             assert!(recalled.reminder.contains(&shared_row));
@@ -2018,9 +2008,9 @@ pub(crate) mod tests {
     #[test]
     fn a_project_note_hides_a_collection_note_of_the_same_name() {
         let state = tempdir();
-        let global = adversarial(&StateDir::from_path(state.path().into()));
+        let visible = adversarial(&StateDir::from_path(state.path().into()));
         let store = note_store(state.path(), &[(SHARED_NAME, RELEASE_NOTE)]);
-        let collections: Vec<GlobalStore> = global.for_decisions().cloned().collect();
+        let collections: Vec<SharedStore> = visible.for_decisions().cloned().collect();
 
         let pool = recall_pool(
             &store,
@@ -2042,7 +2032,7 @@ pub(crate) mod tests {
             content: vec![ContentBlock::ToolUse {
                 id: READ_ID.to_owned(),
                 name: MEMORY_TOOL_NAME.to_owned(),
-                input: json!({COMMAND_KEY: READ_COMMAND, PATH_KEY: SHARED_NAME, SCOPE_KEY: GLOBAL_SCOPE}),
+                input: json!({COMMAND_KEY: READ_COMMAND, PATH_KEY: SHARED_NAME, COLLECTION_KEY: DEFAULT_COLLECTION}),
                 thought_signature: None,
             }],
             ..Message::default()
@@ -2055,7 +2045,7 @@ pub(crate) mod tests {
             cues: &[],
         };
 
-        let known = Known::new(&[read], Some(&collection));
+        let known = Known::new(&[read]);
 
         assert!(known.holds(&Some(collection), &document));
         assert!(!known.holds(&None, &document));

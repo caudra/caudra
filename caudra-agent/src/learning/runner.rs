@@ -614,6 +614,7 @@ mod tests {
     use std::path::PathBuf;
 
     use caudra_config::{DefaultEffect, FeatureFlags, PermissionsConfig};
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use serde_json::json;
     use test_case::test_case;
 
@@ -899,8 +900,8 @@ mod tests {
         assert_eq!(answers, expected);
     }
 
-    #[test_case(json!({ "command": "view", "scope": "global" }) ; "view")]
-    #[test_case(json!({ "command": "read", "path": "note.md", "scope": "global" }) ; "read")]
+    #[test_case(json!({ "command": "view", "collection": DEFAULT_COLLECTION }) ; "view")]
+    #[test_case(json!({ "command": "read", "path": "note.md", "collection": DEFAULT_COLLECTION }) ; "read")]
     fn a_learner_reads_no_global_note(input: Value) {
         let host = host_of(&stub_ctx(&AgentMode::Build));
         let ctx = host.chat_context(

@@ -24,7 +24,7 @@ use super::targets::{
     BLOCK_CLOSE, BLOCK_OPEN, InstructionFile, MAX_BULLET_BYTES, MAX_BULLETS, Written, bullets,
     ensure_ignored,
 };
-use crate::memory::global::GlobalStore;
+use crate::memory::collections::SharedStore;
 use crate::memory::store::{MemoryError, MemoryStore, journal_body, note_name};
 use crate::permissions::review::redact_text;
 
@@ -503,7 +503,7 @@ pub fn apply(
     plan: &Plan,
     files: &[InstructionFile],
     memory: Option<&MemoryStore>,
-    global: Option<&GlobalStore>,
+    global: Option<&SharedStore>,
     run: i64,
     model: &str,
 ) -> Result<Applied, ApplyError> {
@@ -968,7 +968,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let state = StateDir::from_path(dir.path().to_path_buf());
         let collection = Collection::new(COLLECTION).unwrap();
-        let global = GlobalStore {
+        let global = SharedStore {
             store: MemoryStore::global(&state, &collection).unwrap(),
             collection: collection.clone(),
         };

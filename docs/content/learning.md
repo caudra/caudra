@@ -59,7 +59,7 @@ The learner reports its findings, and Caudra checks every item before it writes 
 | `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project |
 | `memory` | Project memory notes | Detail too long or narrow for an always-loaded file |
 
-With both `global` and `memory` on, the learner can also add a note to your [global memory](/docs/memory/#global-memory), in the collection the project writes to. Such a note holds in every project, such as how you work or which tools your machine has. The learner cannot read global memory, so Caudra drops a global note whose name the collection already holds. It writes no global note while the collection's folder is missing.
+With both `global` and `memory` on, the learner can also add a note to your [global memory](/docs/memory/#global-memory), in the `default` collection. Such a note holds in every project, such as how you work or which tools your machine has. The learner cannot read global memory, so Caudra drops a global note whose name the collection already holds. It writes no global note while the collection's folder is missing.
 
 In a linked git worktree, the project and local files are the worktree's own, which its sessions load.
 
@@ -107,7 +107,7 @@ Each attempt line has seven fields separated by ` · `: date, history reference,
 
 ## Dreams
 
-A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and, at most once a day across all projects, the [global collection](/docs/memory/#global-memory) the project writes to. It leaves the collection alone when the session turns global memory off and when the project's notes live in a document store. A node also leaves alone a collection it [syncs from a hub](/docs/memory/#sync-through-a-hub-experimental), since only the hub dreams over it.
+A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and, at most once a day across all projects, the `default` [global collection](/docs/memory/#global-memory). It leaves the collection alone when the session turns global memory off and when the project's notes live in a document store. A node also leaves alone a collection it [syncs from a hub](/docs/memory/#sync-through-a-hub-experimental), since only the hub dreams over it.
 
 ### When a dream runs
 

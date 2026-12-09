@@ -1051,6 +1051,16 @@ impl MemoryJournal {
         )
     }
 
+    /// When a note of each scope was last read, for the scopes with a read.
+    pub fn last_reads(&self) -> Result<HashMap<String, i64>, MemoryJournalError> {
+        self.query_rows(
+            "SELECT scope, MAX(last_read_ms) FROM memory_access \
+             WHERE last_read_ms IS NOT NULL GROUP BY scope",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
     pub(crate) fn connection(&self) -> &Connection {
         self.database.connection()
     }

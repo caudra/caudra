@@ -1795,7 +1795,7 @@ pub fn prompt(
     use crate::cli::PromptVariant;
     use caudra_agent::agent::{build_system_prompt, environment_block, load_instruction_text};
     use caudra_agent::memory::baseline::{MemoryBaseline, open_store as open_memory_store};
-    use caudra_agent::memory::global::GlobalMemory;
+    use caudra_agent::memory::collections::Collections;
     use caudra_agent::prompt::{
         PromptId, TASK_BUILD_CONTRACT, TASK_PLAN_CONTRACT, assemble_task_with_filter,
         plan_mode_prompt,
@@ -1899,8 +1899,7 @@ pub fn prompt(
     let output = match variant {
         PromptVariant::System => {
             let memory = MemoryBaseline::adopt(
-                open_memory_store(Some(&storage), &cwd),
-                GlobalMemory::open(&storage),
+                Collections::open(&storage, &cwd, open_memory_store(Some(&storage), &cwd)),
                 None,
                 config.agent.memory.index,
             );

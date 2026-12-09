@@ -42,8 +42,7 @@ use crate::learning::dream::{
 use crate::learning::problem;
 use crate::learning::runner::{self, RUN_TIMEOUT, Tally};
 use crate::learning::{LearnedNotice, LearnerStep};
-use crate::memory::baseline::project_room;
-use crate::memory::global::GlobalMemory;
+use crate::memory::collections::Collections;
 use crate::memory::search::{name_words, significant_words};
 use crate::memory::store::{MemoryError, MemoryStore, now_ms};
 use crate::memory::tree::VIEW;
@@ -136,18 +135,21 @@ impl Shared {
             return Ok(false);
         }
         let ground = {
-            let (state, index, no_global_memory) = (
+            let (state, cwd, index, no_global_memory) = (
                 self.deps.state.clone(),
+                self.deps.cwd.clone(),
                 self.deps.host.config.memory.index,
                 self.deps.host.config.no_global_memory,
             );
             smol::unblock(move || {
-                let reach = dream::reach(memory, &state, no_global_memory, now);
-                let notes = worklist::notes(&reach.places)?;
                 let index_room = match no_global_memory {
                     true => VIEW,
-                    false => project_room(&GlobalMemory::open(&state).view()),
+                    false => {
+                        Collections::open(&state, &cwd, Some(Arc::clone(&memory))).local_room()
+                    }
                 };
+                let reach = dream::reach(memory, &state, no_global_memory, now);
+                let notes = worklist::notes(&reach.places)?;
                 let index = index
                     .then(|| index_ground(&reach.places, &notes, index_room))
                     .flatten();

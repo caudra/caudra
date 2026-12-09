@@ -12,7 +12,7 @@ use std::mem;
 use std::time::{Duration, Instant};
 
 use caudra_agent::decisions::memory_scope::{NoteScope, ScopeAdvice};
-use caudra_agent::memory::global::GLOBAL_VIEW;
+use caudra_agent::memory::collections::{LOCAL, SHARED_VIEW};
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::{EntryStatus, MemorySnapshot};
 use caudra_agent::memory::store::now_ms;
@@ -101,11 +101,10 @@ const MOVE_PROMPT: &str = " again moves ";
 const MOVE_TO: &str = " to ";
 const RETARGET_HINT: &str = " another place";
 const SUGGESTS: &str = "suggests ";
-const PROJECT_SCOPE: &str = "project";
-const GLOBAL_SCOPE: &str = "global ";
+const SHARED_SCOPE: &str = "shared ";
 const MACHINE_SCOPE: &str = "this machine only (AGENTS.local.md)";
 const KEEP_HERE: &str = "keeping it here";
-const NO_COLLECTIONS: &str = "This project sees no global collection";
+const NO_COLLECTIONS: &str = "This session sees no shared collection";
 const SESSION_IS_PROJECT: &str = "This session's prompt is shown for the project's notes only";
 const ENTER_LABEL: &str = "Enter";
 const TAB_LABEL: &str = "Tab";
@@ -298,7 +297,7 @@ pub(crate) struct MemoryInspector {
     reveal_cursor: bool,
     footer: FooterLine,
     footer_hits: FooterHits,
-    /// The global collections the project sees, write target first.
+    /// The shared collections the session sees, in visibility order.
     collections: Vec<String>,
     /// The scope on screen: 0 is the project, then each collection.
     scope: usize,
@@ -368,8 +367,8 @@ impl MemoryInspector {
         self.open && self.popup.contains(pos)
     }
 
-    /// The global collections the project sees, write target first, which
-    /// `g` steps through after the project.
+    /// The shared collections the session sees, in visibility order, which
+    /// `g` steps through after the project's own.
     pub(crate) fn offer_collections(&mut self, collections: Vec<String>) {
         self.collections = collections;
     }
@@ -417,8 +416,8 @@ impl MemoryInspector {
             .checked_sub(1)
             .and_then(|index| self.collections.get(index))
         {
-            Some(collection) => format!("{GLOBAL_SCOPE}{collection}"),
-            None => PROJECT_SCOPE.to_owned(),
+            Some(collection) => format!("{SHARED_SCOPE}{collection}"),
+            None => LOCAL.to_owned(),
         }
     }
 
@@ -1123,8 +1122,8 @@ impl MemoryInspector {
         popup
     }
 
-    /// ` Memory · global work · 12 entries `, naming the scope once the
-    /// project sees a collection.
+    /// ` Memory · shared work · 12 entries `, naming the scope once the
+    /// session sees a shared collection.
     fn title(&self) -> String {
         let mut title = TITLE.to_owned();
         if !self.collections.is_empty() {
@@ -1146,7 +1145,7 @@ impl MemoryInspector {
     fn budget(&self) -> usize {
         match self.scope {
             0 => VIEW,
-            _ => GLOBAL_VIEW,
+            _ => SHARED_VIEW,
         }
     }
 

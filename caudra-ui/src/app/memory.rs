@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_agent::decisions::memory_scope::{self, NoteScope, ScopeAdvice, ScopedNote};
-use caudra_agent::memory::global;
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::MemorySnapshot;
 use caudra_agent::memory::store::{MemoryStore, collection_dir, note_name};
+use caudra_agent::memory::visibility;
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::EntryOrigin;
@@ -46,7 +46,7 @@ const REPLY_MISSING: &str = "the memory store must answer a request in flight";
 #[derive(Clone)]
 enum MemoryPlace {
     Project(StateDir, PathBuf),
-    /// A global collection the project sees.
+    /// A shared collection the session sees.
     Collection(StateDir, Collection),
 }
 
@@ -90,7 +90,7 @@ enum MemoryReply {
 pub(crate) struct MemoryReads {
     tx: flume::Sender<(usize, MemoryReply)>,
     rx: flume::Receiver<(usize, MemoryReply)>,
-    /// The project's memory, then each global collection it sees.
+    /// The project's memory, then each shared collection it sees.
     places: Vec<MemoryPlace>,
     /// The index in `places` the inspector shows.
     scope: usize,
@@ -125,8 +125,9 @@ impl MemoryReads {
 impl App {
     pub(super) fn open_memory_inspector(&mut self) -> Vec<Action> {
         let cwd = PathBuf::from(&self.state.session.cwd);
-        let collections = global::visible(&self.storage)
+        let collections = visibility::visible(&self.storage, &cwd)
             .into_iter()
+            .filter_map(|meta| Collection::from_scope(&meta.scope))
             .map(|collection| MemoryPlace::Collection(self.storage.clone(), collection));
         self.memory_reads.places = iter::once(MemoryPlace::Project(self.storage.clone(), cwd))
             .chain(collections)

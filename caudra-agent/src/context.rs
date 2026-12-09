@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::agent::{compaction_reserve, estimate_message_tokens};
 use crate::code::hosted::hosted_module;
 use crate::mcp::{McpSession, McpToolStatus};
-use crate::memory::tree::Block;
+use crate::memory::collections::view_range;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, TaskProfileBindings};
 use crate::session::query::Revisioned;
 use crate::tools::native::plan::PlanTarget;
@@ -913,7 +913,7 @@ impl RequestAccounting {
 
 fn account_system(system: &str) -> (u32, u32) {
     let total = estimate_tokens_cached(system);
-    let Some(memory_prompt) = Block::view_range(system) else {
+    let Some(memory_prompt) = view_range(system) else {
         return (total, 0);
     };
     let before = system[..memory_prompt.start].trim_end();
@@ -1216,7 +1216,7 @@ mod tests {
 
     use super::*;
     use crate::code::names::HOST_MODULE;
-    use crate::memory::tree::{Line, Part};
+    use crate::memory::tree::{Block, Line, Part};
     use crate::tools::EXECUTION_ENVIRONMENT_TOOL_NAME;
     use crate::tools::report::REASON_CONFIG;
     use crate::tools::test_support::NamedMock;

@@ -163,15 +163,15 @@ Subagents get the `memory` tool without the view.
 
 Some notes hold beyond one project, such as your own habits or the conventions of every repository at work. Global collections keep these notes. A collection is a folder of notes with a journal and summary tree of its own, at `global/<collection>/memories/` in the state directory.
 
-Every project sees one collection, `default`, and writes its global notes there.
+A session sees the `default` collection and every other collection shown everywhere. Its project's own notes form the `local` collection, which never leaves this machine. The agent may write to every collection the session sees.
 
 The collections live in the state directory, and Caudra reads and writes their notes through no symbolic link: a note file that is a link counts as deleted, and a collection folder reached through a link counts as missing. While a collection's folder is missing, its notes stay out of the view and recall, the view says that the folder is missing, and the journal keeps every entry. The notes come back with the folder.
 
-The view carries the visible collections after the project's lines, write target first, each inside `<memory collection="<name>">` tags. Together they take at most 4 KiB of the 32 KiB, and the project's lines get the rest. A collection that does not fit in the room left shows no lines.
+The view opens with a catalog of the collections the session sees, in at most 2 KiB. Each row gives a collection's name, its kind (`local` or `shared`), how many notes it holds, and the first line of its description. The model picks the collection whose description fits a note. The project's lines follow and keep at least 20 KiB of the 32 KiB. The shared collections' lines come last, each inside `<memory collection="<name>">` tags, and split the rest in the order the session sees them. A collection passes the room it does not use to the next one, and the room the last one leaves goes to the project's lines. A collection that does not fit in its room shows no lines.
 
-The `memory` tool takes `scope: "global"` with every command. Without `collection`, a call acts on the write target. `collection` names another visible collection to view, zoom, search or read. `write` and `delete` go only to the write target. Entries that other sessions add to a collection reach the model through the `# Memory updated` reminder, as rows that start with `[global <name>]`.
+Every `memory` command takes `collection`, which is `local` by default or the name of a collection the session sees. `view` also lists the catalog. The tool refuses a collection the session does not see and lists the ones it does. Entries that other sessions add to a shared collection reach the model through the `# Memory updated` reminder, as rows that start with `[<name>]`.
 
-The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to the write target.
+The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to `default`.
 
 The decision engine reads the notes of the collections the project sees as well as the project's own. Recall, search ranking and duplicate advice cover both, and recall pools the collections' notes with the project's. When a project note and a global note share a name, recall names the project note.
 
@@ -285,9 +285,9 @@ New notes then show in the view by their name and first heading, as not summariz
 
 ## The inspector
 
-`/memory` opens an inspector of the current notes and summary tree. It starts on the project's notes, and `g` steps through the [global collections](#global-memory) the project sees, then back to the project. The title names the scope on screen.
+`/memory` opens an inspector of the current notes and summary tree. It starts on the project's `local` notes, and `g` steps through the [shared collections](#global-memory) the session sees, then back to `local`. The title names the scope on screen.
 
-The header counts the entries and the lines of the view, draws a gauge of the bytes the view uses out of 32 KiB, or 4 KiB for a collection, and counts the lines being summarized and those still pending. It shows `summarizing off` when `summarize_memory` is false. While a view line waits for its summary, or a summary is being written, the inspector reads the journal again every 2 seconds.
+The header counts the entries and the lines of the view, draws a gauge of the bytes the view uses out of 32 KiB, or 10 KiB for a shared collection, and counts the lines being summarized and those still pending. It shows `summarizing off` when `summarize_memory` is false. While a view line waits for its summary, or a summary is being written, the inspector reads the journal again every 2 seconds.
 
 The outline lists the view in the order the model reads it. Each line expands one level at a time into the two lines it was made from, down to the notes. A mark in front of each line gives its state:
 
@@ -320,7 +320,7 @@ The inspector takes these keys:
 | `/` | Search the notes. `Enter` on a hit reveals it in the outline |
 | `m` | Jump to the next pair to merge |
 | `s` | Switch between Live and This session. Project notes only |
-| `g` | Show the next scope: the project, then each global collection |
+| `g` | Show the next scope: `local`, then each shared collection |
 | `y` | Copy the line text, or the note |
 | `t` | [Move](#moving-a-note) the note to another scope. Press twice. `Tab` between the presses aims at the next scope. Only on the newest entry of a note |
 | `d` | Delete the note. Press twice. Only on the newest entry of a note |

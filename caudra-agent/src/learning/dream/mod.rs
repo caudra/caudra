@@ -30,7 +30,6 @@ use self::index::PlannedIndex;
 use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp, VERIFIED_TARGET};
 use super::apply::{Dropped, GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
 use super::skills::{self, SKILL_TARGET, SkillError};
-use crate::memory::global;
 use crate::memory::store::{MemoryError, MemoryStore, journal_body, now_ms};
 
 pub const MARKDOWN_SUFFIX: &str = ".md";
@@ -152,7 +151,7 @@ pub fn reach(
     now_ms: i64,
 ) -> Reach {
     let mut places = vec![(Place::Project, project)];
-    let target = (!no_global_memory).then(global::write_target);
+    let target = (!no_global_memory).then(Collection::fallback);
     places.extend(target.and_then(|collection| {
         let store = MemoryStore::global(state, &collection).ok()?;
         let dreamed = store

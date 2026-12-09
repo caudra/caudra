@@ -51,7 +51,7 @@ use crate::decisions::{
     DecisionFeature, DecisionReceipt, DecisionState, Decisions, NoteDraft, NoteOutcome,
     redacted_excerpt,
 };
-use crate::memory::global::{GlobalMemory, GlobalStore};
+use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::MemoryStore;
 use crate::permissions::PassiveDecisionRevision;
 use crate::prompt::PromptId;
@@ -567,7 +567,7 @@ pub struct Subagent {
     terminal_report: Option<Arc<AtomicBool>>,
     /// Recalled from on every prompt, with no memory view in its prompt.
     memory_store: Option<Arc<MemoryStore>>,
-    recall_collections: Vec<GlobalStore>,
+    recall_collections: Vec<SharedStore>,
     /// The launching context's, so a run held to a number of calls holds
     /// its launched agent to them too.
     call_allowance: CallAllowance,
@@ -2181,16 +2181,16 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
         .ok()
 }
 
-/// The global collections a child pools with its project's notes: those its
-/// project sees, when the run may read global notes at all.
-fn recall_collections(ctx: &ToolContext) -> Vec<GlobalStore> {
+/// The shared collections a child pools with its project's notes: those
+/// its parent sees from the same folder, when the run may read them at all.
+fn recall_collections(ctx: &ToolContext) -> Vec<SharedStore> {
     if ctx.config.no_global_memory {
         return Vec::new();
     }
     let Ok(state) = StateDir::resolve() else {
         return Vec::new();
     };
-    GlobalMemory::open(&state)
+    Collections::open(&state, &ctx.permissions.project_cwd(), None)
         .for_decisions()
         .cloned()
         .collect()
@@ -2207,6 +2207,7 @@ fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
 #[cfg(test)]
 mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
+    use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
 
@@ -2218,6 +2219,7 @@ mod tests {
     use caudra_providers::{ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionLabel, DecisionLog};
+    use caudra_storage::memory_collections::Collection;
     use caudra_storage::now_epoch;
     use serde_json::json;
 
@@ -2232,6 +2234,8 @@ mod tests {
         ContextUsage, ContextWindow,
     };
     use crate::decisions::NoteAnchor;
+    use crate::memory::store::collection_dir;
+    use crate::memory::visibility;
     use crate::permissions::{PermissionManager, PermissionMode, PermissionRequest};
     use crate::prompt::EFFICIENT_TOOLS_LABEL;
     use crate::tools::BATCH_TOOL_NAME;
@@ -4655,5 +4659,28 @@ mod tests {
         ctx.config.no_global_memory = true;
 
         assert!(recall_collections(&ctx).is_empty());
+    }
+
+    #[test]
+    fn a_child_recalls_from_the_collections_its_parent_sees() {
+        let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+        let state = StateDir::resolve().unwrap();
+        let fallback = Collection::fallback();
+        fs::create_dir_all(collection_dir(&state, &fallback)).unwrap();
+
+        let recalled: Vec<String> = recall_collections(&ctx)
+            .iter()
+            .map(|shared| shared.collection.scope())
+            .collect();
+
+        let visible: Vec<String> = visibility::visible(&state, &ctx.permissions.project_cwd())
+            .into_iter()
+            .map(|meta| meta.scope)
+            .collect();
+        assert!(recalled.contains(&fallback.scope()), "{recalled:?}");
+        assert!(
+            recalled.iter().all(|scope| visible.contains(scope)),
+            "{recalled:?} {visible:?}"
+        );
     }
 }

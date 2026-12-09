@@ -83,7 +83,7 @@ use crate::decisions::{
 use crate::hooks::handle::HookHandle;
 use crate::hooks::outbox::claim_message;
 use crate::mcp::McpSession;
-use crate::memory::global::GlobalStore;
+use crate::memory::collections::SharedStore;
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
 use crate::memory::store::{MemoryStore, now_ms};
@@ -662,7 +662,7 @@ pub struct AgentRunParams<'h> {
     pub memory_store: Option<Arc<MemoryStore>>,
     /// The global collections recall pools with the project's notes: only
     /// those the decision engine may read.
-    pub recall_collections: Vec<GlobalStore>,
+    pub recall_collections: Vec<SharedStore>,
 }
 
 pub struct Agent<'h> {
@@ -788,7 +788,7 @@ pub struct Agent<'h> {
     /// The group work item this run last reminded autopilot's agent to report.
     work_reminded: Option<String>,
     memory_store: Option<Arc<MemoryStore>>,
-    recall_collections: Vec<GlobalStore>,
+    recall_collections: Vec<SharedStore>,
     /// Provider requests since the last recall, which spaces the recalls the
     /// agent starts on its own.
     requests_since_recall: usize,
