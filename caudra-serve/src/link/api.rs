@@ -50,6 +50,7 @@ pub(crate) const REVOKE_OPERATION: &str = "node.revoke";
 const REMOVE_SEGMENT: &str = "remove";
 /// What a process on this machine asks the server's socket to switch to
 /// before it sends link records.
+#[cfg(unix)]
 pub(crate) const LINK_PROTOCOL: &str = "caudra-link/1";
 const NO_NODE: &str = "No node with this id is paired with this server\n";
 const NO_LINK_UPGRADE: &str =

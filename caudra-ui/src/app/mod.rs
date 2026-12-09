@@ -10,7 +10,7 @@ pub(crate) mod background_delivery;
 mod btw;
 mod credentials;
 pub(crate) mod hooks;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
 pub(crate) mod decisions;

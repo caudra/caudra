@@ -1655,8 +1655,11 @@ mod tests {
     const PNG_MAGIC: &[u8] = b"\x89PNG";
     const UNKNOWN_VARIABLE: &str = "unknown variable: nonexistent";
     const CALL_ID: &str = "typst-call";
+    #[cfg(unix)]
     const SECRET: &str = "secret.txt";
+    #[cfg(unix)]
     const NOTES: &str = "notes.txt";
+    #[cfg(unix)]
     const READS_NOTES: &str = "= Report\n#read(\"notes.txt\")";
     const READS_DATA: &str = "= Report\n#read(\"data-1.txt\")";
     const DATA: &str = "data-1.txt";

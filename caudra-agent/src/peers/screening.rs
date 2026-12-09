@@ -287,7 +287,7 @@ async fn screen_through(screener: Weak<Screener>) {
 
 /// A decision engine that screens mail as a test tells it to, and counts
 /// the calls it took.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod testing {
     use std::path::Path;
     use std::sync::Arc;

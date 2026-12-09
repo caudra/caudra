@@ -79,6 +79,7 @@ const TAMPER: u8 = 1;
 const REPLAY: u8 = 2;
 const OVERSIZED: u8 = 3;
 const EMPTY: u8 = 4;
+#[cfg(unix)]
 const DIRECTORY_MODE: u32 = 0o700;
 const KEPT_HUB: &str = "kept-hub";
 const REMOVED_HUB: &str = "removed-hub";
@@ -173,7 +174,7 @@ struct LegacyHubRegistry {
 }
 
 fn private_tempdir() -> io::Result<TempDir> {
-    let mut builder = Builder::new();
+    let builder = &mut Builder::new();
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(DIRECTORY_MODE));
     builder.tempdir()

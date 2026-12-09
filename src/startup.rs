@@ -337,7 +337,7 @@ mod tests {
         fn new() -> Self {
             let config = TempDir::new().unwrap();
             fs::write(config.path().join(CONFIG_FILE), OLD_LINK_LIMITS).unwrap();
-            let mut private = tempfile::Builder::new();
+            let private = &mut tempfile::Builder::new();
             #[cfg(unix)]
             private.permissions(Permissions::from_mode(PRIVATE_DIR_MODE));
             let state = private.tempdir().unwrap();

@@ -551,12 +551,16 @@ mod tests {
     use url::form_urlencoded;
 
     use super::*;
+    #[cfg(unix)]
     use crate::SERVE_LIMITS;
     use crate::precondition::REVISION_REQUIRED_KIND;
     use crate::projects::PROJECTS_PATH;
+    #[cfg(unix)]
     use crate::roots::Roots;
     use crate::test_logs::capture_logs;
-    use crate::test_server::{Reply, TestServer, projects_of, self_path};
+    #[cfg(unix)]
+    use crate::test_server::projects_of;
+    use crate::test_server::{Reply, TestServer, self_path};
 
     const UPDATE_CHECK: &str = "ui.update_check";
     const UPDATE_CHECK_VARIABLE: &str = "CAUDRA_ENABLE_UPDATE_CHECK";
@@ -583,6 +587,7 @@ mod tests {
     #[cfg(unix)]
     const OWNER_DIRECTORY: u32 = 0o700;
     const SNAPSHOTS_ENABLED: &str = "storage.snapshots.enabled";
+    #[cfg(unix)]
     #[derive(Debug, Clone, Copy)]
     enum LinkAt {
         Directory,

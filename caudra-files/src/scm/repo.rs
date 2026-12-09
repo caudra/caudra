@@ -3360,8 +3360,11 @@ mod tests {
     const SUBMODULE: &str = "sub";
     const GITLINK_COMMITTED: &str = "160000,1111111111111111111111111111111111111111,sub";
     const GITLINK_STAGED: &str = "160000,2222222222222222222222222222222222222222,sub";
+    #[cfg(unix)]
     const LINK: &str = "link";
+    #[cfg(unix)]
     const LINK_COMMITTED: &str = "first-target";
+    #[cfg(unix)]
     const LINK_STAGED: &str = "second-target";
     const FOLDER: &str = "folder";
     const SIDE: &str = "side";

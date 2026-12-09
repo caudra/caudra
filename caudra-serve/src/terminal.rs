@@ -3220,6 +3220,23 @@ async fn listen<S: SocketRead + SocketWrite + Unpin>(
     }
 }
 
+/// A page the tests name themselves, which no rig socket takes.
+#[cfg(test)]
+const NAMED_PAGE: &str = "named-page";
+#[cfg(test)]
+const FIRST_INPUT: u64 = 1;
+
+#[cfg(test)]
+impl From<Bytes> for Input {
+    fn from(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            source: InputSources::default().source(NAMED_PAGE),
+            seq: FIRST_INPUT,
+        }
+    }
+}
+
 #[cfg(test)]
 mod output_tests {
     use std::sync::mpsc::{Receiver, channel};
@@ -3641,8 +3658,6 @@ mod tests {
     const FORKS_IGNORING_HANGUP: &str = r#"exec /bin/sh -c 'trap "" HUP; echo "pids $$"; while :; do sleep 1000 & sleep 0.01; done'"#;
     const PRINTS_ITS_PID_AND_EXITS: &str = r#"echo "pids $$""#;
     const WAITS_FOR_INPUT: &str = "exec cat";
-    /// A page the tests name themselves, which no rig socket takes.
-    const NAMED_PAGE: &str = "named-page";
     const PING_CLOCK: f64 = 12.5;
     const OPENED_FILE: &str = "opened.ts";
     const OPEN_FIELD: &str = "open";
@@ -3660,7 +3675,6 @@ mod tests {
     const RAW_READ_WAITED: &str = "a raw read waited on the screen's lock";
     /// Names a page for each socket the rig opens.
     static PAGES: AtomicUsize = AtomicUsize::new(0);
-    const FIRST_INPUT: u64 = 1;
     const FIRST_LINE: &[u8] = b"one\n";
     const SECOND_LINE: &[u8] = b"two\n";
     /// [`FIRST_LINE`] as the terminal echoes it, then as `cat` prints it.
@@ -4733,16 +4747,6 @@ mod tests {
 
         assert_eq!(unseen_queries, None);
         assert_eq!(times_in(&first_frame(&shared), DEVICE_ATTRIBUTES), 0);
-    }
-
-    impl From<Bytes> for Input {
-        fn from(bytes: Bytes) -> Self {
-            Self {
-                bytes,
-                source: InputSources::default().source(NAMED_PAGE),
-                seq: FIRST_INPUT,
-            }
-        }
     }
 
     #[test]

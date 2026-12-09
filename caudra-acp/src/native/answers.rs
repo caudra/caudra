@@ -461,9 +461,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::e2e::remote::shown;
     use crate::native::OperationId;
-    use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC};
+    use crate::test_support::{OFFLINE_SPEC, SELECTED_SPEC, shown};
 
     const DETAIL: &str = "the detail the host gave";
     const TASK: &str = "task-1";

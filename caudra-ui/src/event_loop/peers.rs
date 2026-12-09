@@ -2189,7 +2189,7 @@ impl EventLoop<'_> {
     /// Waits for the save every release and every removal departure started, and for each
     /// departure's [`Vacating::checked`], keeping each result for its machine to read. Answers
     /// whether each came within `within`.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn departure_saves_landed(&mut self, within: Duration) -> bool {
         self.releases
             .iter_mut()
@@ -2758,11 +2758,11 @@ mod tests {
             RELEASE_RESET_LIMIT, RELEASE_TRANSITION, Release, ReleaseProgress, Stage,
             answer_once_stored, stored_write_version,
         };
+        use super::vacate::pause;
         use crate::app::Msg;
         use crate::app::tests::gated_provider;
         use crate::components::Action;
         use crate::load_app_session;
-        use caudra_agent::session::persist::SessionWriter;
 
         const SAID: &str = "Fix the flaky build";
         const UNSAVED: &str = "an edit not yet saved";
@@ -2777,7 +2777,6 @@ mod tests {
         const EXIT_UNFENCED: &str =
             "a tab exit closes must refuse work as closed before its runtime stops";
         const NOT_SAVED: &str = "the session's save never landed";
-        const NOT_PAUSED: &str = "the storage writer never paused";
         const STILL_SAVING: &str = "the take-over did not wait on the save it started";
         const BLOCKED_ON_SAVE: &str = "the take-over held up the loop until its save ended";
         const NOT_REPLACING: &str = "the only tab did not wait for a fresh session";
@@ -2865,18 +2864,6 @@ mod tests {
             assert_eq!(answer.try_recv(), Ok(Err(UNKNOWN_SESSION.into())));
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
             runtime.handles.cancel();
-        }
-
-        /// Holds the writer on a job of its own until the sender sends.
-        pub(super) fn pause(writer: &SessionWriter) -> Sender<()> {
-            let (entered, on_entered) = flume::bounded(1);
-            let (resume, resumed) = flume::bounded(1);
-            writer.delete(SessionId::generate(), move |_| {
-                entered.send(()).unwrap();
-                let _ = resumed.recv_timeout(WAIT);
-            });
-            on_entered.recv_timeout(WAIT).expect(NOT_PAUSED);
-            resume
         }
 
         /// Waits until the save `release` started is stored, keeping its
@@ -3693,14 +3680,16 @@ mod tests {
         use super::super::{
             MOVED_OUT, VACATE_ONLY_TAB, VACATE_SAVE_TIMED_OUT, VACATED, vacate_tabs,
         };
-        use super::release::pause;
         use crate::agent::ModelSlot;
         use crate::app::mode::Mode;
         use crate::app::tests::{btw_reply, gated_provider};
         use crate::test_host::{runtime_queue, runtime_tasks};
+        use caudra_agent::session::persist::SessionWriter;
+        use caudra_storage::id::SessionId;
 
         const ROOT: &str = "/projects/removed";
         const WAIT: Duration = Duration::from_secs(5);
+        const NOT_PAUSED: &str = "the storage writer never paused";
         const NOT_STORED: &str = "the save of a session leaving its worktree never landed";
         const PROMPTED: &str = "Keep going in the worktree";
         const UNANSWERED: &str = "the tab's runtime never answered the controller";
@@ -3732,6 +3721,18 @@ mod tests {
         const SLOW_SAVE: Duration = Duration::from_secs(4);
 
         type Agreed = Receiver<Result<(), ControlError>>;
+
+        /// Holds the writer on a job of its own until the sender sends.
+        pub(super) fn pause(writer: &SessionWriter) -> Sender<()> {
+            let (entered, on_entered) = flume::bounded(1);
+            let (resume, resumed) = flume::bounded(1);
+            writer.delete(SessionId::generate(), move |_| {
+                entered.send(()).unwrap();
+                let _ = resumed.recv_timeout(WAIT);
+            });
+            on_entered.recv_timeout(WAIT).expect(NOT_PAUSED);
+            resume
+        }
 
         /// The tabs `ctx` runs, the first asked to leave `ROOT` for a removal
         /// with the second focused, once the first's save has landed.

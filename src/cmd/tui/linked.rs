@@ -444,6 +444,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
+    #[cfg(unix)]
     use test_case::test_case;
 
     #[cfg(unix)]

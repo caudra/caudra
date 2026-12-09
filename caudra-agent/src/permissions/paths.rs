@@ -144,6 +144,8 @@ mod tests {
 
     use test_case::test_case;
 
+    #[cfg(unix)]
+    use crate::permissions::normalize_scope_path;
     use crate::permissions::tests::{
         SHELL_WORKDIR, coverage_with, covered_flags, decisions, make_config, mgr_with,
         shell_policy_rule, shell_request, workcell_shell_subject,
@@ -151,13 +153,14 @@ mod tests {
     use crate::permissions::{
         NORMALIZED_COMMAND_ATTRIBUTE, PermissionRequest, PermissionResourceKind,
         StructuredPermissionDecision, configured_selector, normalize_configured_selector,
-        normalize_scope_path, permission_rule_intersects_request, resource_constraint_matches,
-        scope_matches,
+        permission_rule_intersects_request, resource_constraint_matches, scope_matches,
     };
     use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use std::path::{Path, PathBuf};
 
+    #[cfg(unix)]
     const SESSION_ROOT: &str = "/work/tab";
+    #[cfg(unix)]
     const RELATIVE_PLAN: &str = "plans/../plan.md";
 
     /// A relative path resolves under the session's root, whatever directory the process is in.

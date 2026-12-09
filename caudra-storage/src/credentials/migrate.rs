@@ -305,8 +305,10 @@ mod tests {
     const BOTH_KEPT: &str =
         "a name both directories hold must keep the new record and leave the old file";
     const MERGED: &str = "a record only the old directory holds must join the new one";
+    #[cfg(unix)]
     const LINK_MOVED: &str = "a symlinked auth/accounts must move as the link, not its target";
     const FAILED_KEPT: &str = "a failed move must leave the old store and skip the legacy files";
+    #[cfg(unix)]
     const LINK_TARGET: &str = "elsewhere";
 
     fn state() -> (TempDir, StateDir) {

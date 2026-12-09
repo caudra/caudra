@@ -616,6 +616,7 @@ mod tests {
     const FIRST: &str = "first";
     const SECOND: &str = "second";
     const UNKNOWN: &str = "unknown";
+    #[cfg(unix)]
     const LOCAL_SOCKET: &str = "socket";
     const HUB_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
     const LEGACY_HUB_ID: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";

@@ -1072,10 +1072,10 @@ mod tests {
 
     use super::{
         Error, MAX_DRAWING_BYTES, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError,
-        TEMPORARY_PREFIX, Target, WalkedKind, open_no_follow,
+        TEMPORARY_PREFIX, Target, open_no_follow,
     };
     #[cfg(unix)]
-    use super::{MAX_DELETE_DEPTH, TOO_DEEP};
+    use super::{MAX_DELETE_DEPTH, TOO_DEEP, WalkedKind};
 
     const FILE: &str = "new.txt";
     #[cfg(unix)]
@@ -1111,19 +1111,31 @@ mod tests {
     const NESTED: &str = "a/b/new.txt";
     const CONTENTS: &str = "fresh\n";
     const ORIGINAL: &str = "original\n";
+    #[cfg(unix)]
     const LINK: &str = "outside";
+    #[cfg(unix)]
     const IGNORE_FILE: &str = ".gitignore";
+    #[cfg(unix)]
     const IGNORED: &str = "build.log";
+    #[cfg(unix)]
     const HIDDEN: &str = ".hidden";
+    #[cfg(unix)]
     const GIT_CONFIG: &str = ".git/config";
+    #[cfg(unix)]
     const IGNORE_RULES: &str = "*.log\ndist/\n";
+    #[cfg(unix)]
     const DIST: &str = "dist";
+    #[cfg(unix)]
     const DIST_LINK: &str = "linked";
+    #[cfg(unix)]
     const ALIAS: &str = "alias";
+    #[cfg(unix)]
     const DIST_FILE: &str = "dist/out.js";
+    #[cfg(unix)]
     const DIST_NESTED: &str = "dist/sub/deep.js";
     const UPLOAD_LIMIT: u64 = 16;
     const ORIGINAL_FILE: &str = "original.txt";
+    #[cfg(unix)]
     const EXECUTABLE: u32 = 0o755;
     const BROKEN_PIPE: &str = "the browser went away";
 

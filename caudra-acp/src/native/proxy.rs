@@ -1202,8 +1202,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::e2e::remote::shown;
     use crate::native::rpc::{WireRequest, WireTaskOperation};
+    use crate::test_support::shown;
 
     const QUEUE_REVISION: u64 = 4;
     const PLAN_FILE: &str = "plan.md";

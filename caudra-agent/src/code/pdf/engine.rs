@@ -391,7 +391,7 @@ impl PdfExtractor for IsolatedPdfExtractor {
 }
 
 /// Takes every place the engines of this process run in, until the places are dropped.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn take_every_place() -> Vec<Slot<'static>> {
     let never = || false;
     (0..MAX_ENGINES)

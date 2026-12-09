@@ -380,6 +380,7 @@ impl LiveNodePolicy {
         let _ = self.subscribe().wait_for(|snapshot| snapshot.enabled).await;
     }
 
+    #[cfg(unix)]
     pub(crate) async fn disabled(&self) {
         let _ = self
             .subscribe()

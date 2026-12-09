@@ -6,16 +6,21 @@
 extern crate dev_dylib;
 
 use std::cell::Cell;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::mpsc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::thread;
 use std::time::Duration;
 
 use caudra_agent::engine::session::testing::{
-    Answer, COMMAND, Counter, ORPHANED, PANICKED, PARENT, Refused, Request,
+    Answer, COMMAND, Counter, PANICKED, Refused, Request,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use caudra_agent::engine::session::testing::{ORPHANED, PARENT};
 use caudra_agent::engine::session::{Launch, Session, SessionLimits};
 use caudra_agent::engine::{EngineError, MEBIBYTE};
 use test_case::test_case;

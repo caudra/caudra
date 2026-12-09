@@ -600,6 +600,7 @@ mod tests {
     const MOVED: &str = "moved.txt";
     const MAIN_NAME: &str = "main-name.txt";
     const FEATURE_NAME: &str = "feature-name.txt";
+    #[cfg(unix)]
     const MOVED_ASIDE: &str = "file.txt~feature";
     const BINARY: &str = "image.bin";
     const LARGE: &str = "large.txt";

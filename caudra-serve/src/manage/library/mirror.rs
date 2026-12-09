@@ -551,6 +551,7 @@ mod tests {
     const STALE_STAGING: &str = ".caudra-library-0000000000000000";
     const UNASSIGNED: &str = "left-behind";
     const FOREIGN_FILE: &str = "stray.txt";
+    #[cfg(unix)]
     const ELSEWHERE: &str = "elsewhere";
     const REFUSED: &str = "the hub no longer manages this node";
     const NEWER_MANIFEST: &str = "{\"version\":2,\"hub\":\"node_hub\",\"entries\":[]}";

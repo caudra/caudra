@@ -571,7 +571,9 @@ fn grant_memory(stored: &mut Value) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs::Permissions;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
@@ -590,6 +592,7 @@ mod tests {
     const OTHER_NAME: &str = "gpu-02";
     const FIRST_INVITATION: &str = "first-invitation";
     const SECOND_INVITATION: &str = "second-invitation";
+    #[cfg(unix)]
     const PRIVATE_MODE: u32 = 0o700;
     const V1_SCOPES: &[&str] = &["sessions", "workbench", "terminal", "browser", "tui"];
     const V2_SCOPES: &[&str] = &[
@@ -605,10 +608,10 @@ mod tests {
     const NARROWED: &[Scope] = &[Scope::Sessions, Scope::Mail];
 
     fn private_directory() -> TempDir {
-        Builder::new()
-            .permissions(Permissions::from_mode(PRIVATE_MODE))
-            .tempdir()
-            .unwrap()
+        let builder = &mut Builder::new();
+        #[cfg(unix)]
+        builder.permissions(Permissions::from_mode(PRIVATE_MODE));
+        builder.tempdir().unwrap()
     }
 
     fn registry() -> (TempDir, NodeRegistry) {

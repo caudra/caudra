@@ -387,20 +387,27 @@ pub fn random_id() -> Result<Locator> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs::Permissions;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     use caudra_storage::private_file::PrivateFileError;
+    #[cfg(unix)]
     use tempfile::{Builder, TempDir};
 
     use super::{NodeId, NodeIdentity};
+    #[cfg(unix)]
     use crate::LinkError;
 
+    #[cfg(unix)]
     const PRIVATE_MODE: u32 = 0o700;
     const NODE_PREFIX: &str = "node_";
     const TYPEID_LEN: usize = 26;
     const NODE_ID_LEN: usize = NODE_PREFIX.len() + TYPEID_LEN;
 
+    #[cfg(unix)]
     fn private_directory() -> TempDir {
         Builder::new()
             .permissions(Permissions::from_mode(PRIVATE_MODE))
@@ -421,6 +428,7 @@ mod tests {
         assert_eq!(id.to_string().len(), NODE_ID_LEN);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_key_in_use_is_never_held_for_replacement() {
         let directory = private_directory();
@@ -443,6 +451,7 @@ mod tests {
 
     /// No process opens the key while it is held for its replacement, so
     /// none uses the new key before what changes with it did.
+    #[cfg(unix)]
     #[test]
     fn a_key_held_for_replacement_opens_only_once_the_hold_drops() {
         let directory = private_directory();
@@ -469,6 +478,7 @@ mod tests {
     }
 
     /// Reading the key makes none, and reads one a running process holds.
+    #[cfg(unix)]
     #[test]
     fn the_existing_key_is_read_without_making_one() {
         let directory = private_directory();

@@ -799,10 +799,13 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::code::editors::{EditorHost, SaveRequest};
+    use crate::code::editors::EditorHost;
+    #[cfg(unix)]
+    use crate::code::editors::SaveRequest;
     use crate::tools::test_support::stub_ctx_in;
 
     const FLOW: &str = "flow.excalidraw";
+    #[cfg(unix)]
     const LINK: &str = "link.excalidraw";
     const STATE: &str = "state";
     const NEWER_FORMAT: &str = r#"{"type": "excalidraw", "version": 3, "source": "elsewhere", "elements": [], "appState": {}, "files": {}}"#;
