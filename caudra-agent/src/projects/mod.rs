@@ -11,6 +11,7 @@ mod manage;
 mod marker;
 pub mod matching;
 mod resolve;
+pub mod sync;
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;

@@ -48,6 +48,7 @@ use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves, Runner, Tenures};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
 use super::probe::{DirectOffer, DirectOffers, PunchOffer};
+use super::projects::keep_projects;
 use super::relay::relay;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
@@ -317,8 +318,17 @@ pub(crate) async fn serve_link(
             None => future::pending().await,
         }
     };
+    let projects = async {
+        match &pins {
+            Some(store) => keep_projects(&link, store, &hub).await,
+            None => future::pending().await,
+        }
+    };
     let ended = future::or(
-        future::or(future::or(accepting, disabled), library),
+        future::or(
+            future::or(accepting, disabled),
+            future::or(library, projects),
+        ),
         future::or(
             future::or(
                 policies,

@@ -228,6 +228,15 @@ const = "LIBRARY_SYNC_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "projects-sync-frames"
+path = "caudra-agent/src/projects/sync.rs"
+const = "PROJECTS_SYNC_VERSION"
+# The `projects` channel's frames, negotiated through the `projects` hello
+# feature rather than WIRE_VERSION; another version closes the channel, not
+# the link.
+kind = "protocol"
+
+[[tracked]]
 name = "native-protocol"
 path = "caudra-agent/src/native/frame.rs"
 const = "NATIVE_PROTOCOL_VERSION"

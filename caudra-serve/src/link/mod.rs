@@ -37,6 +37,7 @@ mod memory_command;
 mod moves;
 mod policy;
 mod probe;
+mod projects;
 mod quic;
 mod registry;
 mod relay;
@@ -66,8 +67,9 @@ use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
     Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome, LeaseResource,
-    MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy,
-    ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
+    MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PROJECTS_FEATURE,
+    PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell,
+    StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
@@ -499,6 +501,9 @@ pub(crate) struct LinkHub {
     /// The library channels of the nodes it manages, and what each node
     /// last said of the entries it holds.
     library_sync: library_sync::HubLibrarySync,
+    /// The hub's project registry, and the projects channel of each node it
+    /// manages that syncs now.
+    project_sync: projects::HubProjectSync,
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
@@ -571,6 +576,7 @@ impl LinkHub {
             hub_library,
             _own_library: own_library,
             library_sync: library_sync::HubLibrarySync::new(),
+            project_sync: projects::HubProjectSync::default(),
             lease_work: LeaseWork::default(),
             mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
@@ -1328,15 +1334,17 @@ impl LinkHub {
         }
     }
 
-    /// Takes node `id`'s memory memberships and every hub credential, custom
-    /// provider, model endpoint, and MCP server it was given off it, which
-    /// withdraws each lease, once the node was revoked or removed. Tries
-    /// both, and fails when either did.
+    /// Takes node `id`'s memory memberships, the folders it reported, and
+    /// every hub credential, custom provider, model endpoint, and MCP server
+    /// it was given off it, which withdraws each lease, once the node was
+    /// revoked or removed. Tries each, and fails when any did.
     fn take_back(&self, id: &str) -> Result<(), LinkError> {
         let memory = self.drop_memory_node(id);
+        let projects = self.drop_projects_node(id);
         let credentials = self.hub_credentials.forget(id);
         self.changed.notify_one();
         memory.map_err(io::Error::other)?;
+        projects.map_err(io::Error::other)?;
         credentials.map_err(io::Error::other)?;
         Ok(())
     }
@@ -2319,6 +2327,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
             PUNCH_FEATURE.to_owned(),
             MEMORY_FEATURE.to_owned(),
             LIBRARY_FEATURE.to_owned(),
+            PROJECTS_FEATURE.to_owned(),
         ]),
         required_features: BTreeSet::new(),
         policy: Policy::default(),
