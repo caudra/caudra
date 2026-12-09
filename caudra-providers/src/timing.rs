@@ -14,7 +14,7 @@ use futures_lite::future;
 use serde_json::Value;
 use url::Url;
 
-use crate::credentials::{CredentialTier, Failover, QuotaWindow};
+use crate::credentials::{Failover, QuotaWindow};
 use crate::model::{Model, ModelInfo, TokenUsage};
 use crate::model_data::Current;
 use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, WireRequest};
@@ -35,8 +35,6 @@ pub struct SpeedEndpoint {
     /// a local llama.cpp or a `providers.toml` entry. `None` for a hosted
     /// provider at its built-in address.
     pub origin: Option<String>,
-    /// The routed credential's standing, when a credential router chose one.
-    pub tier: Option<String>,
     pub model: String,
     pub fast: bool,
 }
@@ -193,15 +191,10 @@ impl<'a> Probe<'a> {
         };
         let done = self.started.elapsed();
         let marks = &self.marks;
-        let tier = response
-            .and_then(|response| response.credential.as_ref())
-            .map(|credential| credential.tier)
-            .or(marks.tier);
         let timing = ResponseTiming {
             endpoint: SpeedEndpoint {
                 provider: self.slug.to_owned(),
                 origin: self.origin.map(str::to_owned),
-                tier: tier.map(|tier| <&str>::from(tier).to_owned()),
                 model: self.model.to_owned(),
                 fast: self.fast,
             },
@@ -239,7 +232,6 @@ struct Marks {
     thinking_bytes: u64,
     heads: u32,
     prompt_progress: bool,
-    tier: Option<CredentialTier>,
 }
 
 impl Marks {
@@ -250,11 +242,7 @@ impl Marks {
                 self.heads = self.heads.saturating_add(1);
                 return;
             }
-            ProviderEvent::CredentialRouted { credential, .. } => {
-                self.tier = Some(credential.tier);
-                return;
-            }
-            ProviderEvent::ToolAliases { .. } => return,
+            ProviderEvent::CredentialRouted { .. } | ProviderEvent::ToolAliases { .. } => return,
             ProviderEvent::PromptProgress { .. } => self.prompt_progress = true,
             ProviderEvent::ThinkingDelta { text } => {
                 self.thinking_bytes = self.thinking_bytes.saturating_add(text.len() as u64);
@@ -421,7 +409,7 @@ mod tests {
 
     use super::*;
     use crate::ThinkingConfig;
-    use crate::credentials::{RoutedCredential, SelectionMode};
+    use crate::credentials::{CredentialTier, RoutedCredential, SelectionMode};
     use crate::model::Billing;
 
     const SLUG: &str = "anthropic";
@@ -580,7 +568,7 @@ mod tests {
         }
     }
 
-    fn routed(tier: CredentialTier) -> ProviderEvent {
+    fn routed() -> ProviderEvent {
         ProviderEvent::CredentialRouted {
             credential: RoutedCredential {
                 provider: SLUG.into(),
@@ -589,7 +577,7 @@ mod tests {
                 mode: SelectionMode::Auto,
                 left_percent: None,
                 tightest_window: None,
-                tier,
+                tier: CredentialTier::Healthy,
                 pool_size: 1,
             },
             switch: None,
@@ -602,7 +590,7 @@ mod tests {
 
     fn streamed_answer() -> Vec<ProviderEvent> {
         vec![
-            routed(CredentialTier::Low),
+            routed(),
             ProviderEvent::ToolAliases { aliases: None },
             ProviderEvent::ResponseHead,
             ProviderEvent::PromptProgress {
@@ -644,7 +632,7 @@ mod tests {
 
     fn metadata_only() -> Vec<ProviderEvent> {
         vec![
-            routed(CredentialTier::Healthy),
+            routed(),
             ProviderEvent::ToolAliases { aliases: None },
             ProviderEvent::ResponseHead,
         ]
@@ -657,7 +645,6 @@ mod tests {
         heads: u32,
         prompt_progress: bool,
         first_event: bool,
-        tier: Option<&'static str>,
         usage: Option<TokenUsage>,
     }
 
@@ -668,15 +655,14 @@ mod tests {
         heads: 1,
         prompt_progress: true,
         first_event: true,
-        tier: Some("low"),
         usage: Some(USAGE),
     };
 
     #[test_case(streamed_answer(), Ending::Answer, ANSWERED ; "a_streamed_answer")]
     #[test_case(streamed_answer(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, usage: None, ..ANSWERED } ; "an_answer_that_failed")]
-    #[test_case(resent(), Ending::Answer, Expected { content_events: 2, thinking_bytes: 0, heads: 2, prompt_progress: false, tier: None, ..ANSWERED } ; "a_request_resent_inside_the_provider")]
-    #[test_case(metadata_only(), Ending::Answer, Expected { content_events: 0, thinking_bytes: 0, prompt_progress: false, first_event: false, tier: Some("healthy"), ..ANSWERED } ; "routing_and_the_head_alone")]
-    #[test_case(Vec::new(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, heads: 0, prompt_progress: false, first_event: false, tier: None, usage: None } ; "a_request_refused_before_any_event")]
+    #[test_case(resent(), Ending::Answer, Expected { content_events: 2, thinking_bytes: 0, heads: 2, prompt_progress: false, ..ANSWERED } ; "a_request_resent_inside_the_provider")]
+    #[test_case(metadata_only(), Ending::Answer, Expected { content_events: 0, thinking_bytes: 0, prompt_progress: false, first_event: false, ..ANSWERED } ; "routing_and_the_head_alone")]
+    #[test_case(Vec::new(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, heads: 0, prompt_progress: false, first_event: false, usage: None } ; "a_request_refused_before_any_event")]
     fn a_response_is_timed_by_what_it_streamed(
         events: Vec<ProviderEvent>,
         ending: Ending,
@@ -693,7 +679,6 @@ mod tests {
         assert_eq!(timing.first_event.is_some(), expected.first_event);
         assert_eq!(timing.first_content.is_some(), expected.content_events > 0);
         assert_eq!(timing.last_content.is_some(), expected.content_events > 0);
-        assert_eq!(timing.endpoint.tier.as_deref(), expected.tier);
         assert_eq!(timing.usage, expected.usage);
     }
 
@@ -765,7 +750,6 @@ mod tests {
             SpeedEndpoint {
                 provider: SLUG.into(),
                 origin: Some(ORIGIN.into()),
-                tier: None,
                 model: run.model.id.clone(),
                 fast: false,
             }
