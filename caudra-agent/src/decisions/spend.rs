@@ -124,6 +124,7 @@ impl SpeedTarget {
             head_us: Some(micros(billed.latency.head)),
             first_event_us: None,
             first_content_us: Some(done),
+            first_visible_us: Some(done),
             last_content_us: Some(done),
             done_us: done,
             content_events: 1,

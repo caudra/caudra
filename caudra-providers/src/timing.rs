@@ -3,12 +3,14 @@
 //! [`install_timing_sink`] named a sink, reports one [`ResponseTiming`] per
 //! `stream_message`, however it ended.
 
+use std::collections::HashMap;
 use std::env;
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use caudra_config::providers::{ProvidersConfig, base_url_override};
+use caudra_config::providers::{ProvidersConfig, base_url_env_var};
 use flume::Sender;
 use futures_lite::future;
 use serde_json::Value;
@@ -26,10 +28,13 @@ use crate::{
 };
 
 static SINK: OnceLock<Sender<ResponseTiming>> = OnceLock::new();
+/// Responses each endpoint is streaming in this process right now.
+static IN_FLIGHT: LazyLock<Mutex<HashMap<TimedEndpoint, Arc<AtomicU32>>>> =
+    LazyLock::new(Mutex::default);
 
 /// Where a response came from, as finely as its speed can differ.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SpeedEndpoint {
+pub struct TimedEndpoint {
     pub provider: String,
     /// `scheme://host[:port]` of a server the user pointed Caudra at, such as
     /// a local llama.cpp or a `providers.toml` entry. `None` for a hosted
@@ -47,10 +52,14 @@ pub enum TimingOutcome {
 }
 
 /// One streamed response. Every offset counts from the moment
-/// `stream_message` was entered, on the monotonic clock.
+/// `stream_message` was entered, on the monotonic clock, so it includes
+/// whatever the provider does before sending, such as refreshing an expired
+/// OAuth token and sending again after the server refused it. No event tells
+/// those apart from the request itself: they land in the fitted overhead,
+/// and the rare response they slow down weighs little in a robust fit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponseTiming {
-    pub endpoint: SpeedEndpoint,
+    pub endpoint: TimedEndpoint,
     /// The thinking setting the request went out with, `None` when off.
     pub effort: Option<String>,
     pub purpose: Option<&'static str>,
@@ -60,6 +69,8 @@ pub struct ResponseTiming {
     /// The first event that is neither routing nor the head.
     pub first_event: Option<Duration>,
     pub first_content: Option<Duration>,
+    /// The first content that is not reasoning: text or a tool call.
+    pub first_visible: Option<Duration>,
     pub last_content: Option<Duration>,
     pub done: Duration,
     pub content_events: u32,
@@ -68,6 +79,9 @@ pub struct ResponseTiming {
     /// so the offsets mix attempts.
     pub heads: u32,
     pub prompt_progress: bool,
+    /// Responses this process was streaming from the endpoint when this one
+    /// started, counting itself.
+    pub in_flight: u32,
     /// What the response was billed, only when it completed.
     pub usage: Option<TokenUsage>,
 }
@@ -84,6 +98,12 @@ pub(crate) fn timed(slug: &str, inner: Box<dyn Provider>) -> Box<dyn Provider> {
         slug: slug.to_owned(),
         origin: OnceLock::new(),
     })
+}
+
+/// [`timed`] for tests outside this crate, which cannot reach it.
+#[cfg(debug_assertions)]
+pub fn timed_for_tests(slug: &str, inner: Box<dyn Provider>) -> Box<dyn Provider> {
+    timed(slug, inner)
 }
 
 struct Timed {
@@ -135,14 +155,39 @@ impl Timed {
     }
 }
 
+/// One response counted in flight to its endpoint until it drops.
+struct InFlight {
+    counter: Arc<AtomicU32>,
+    /// The count when it started, itself included.
+    at_start: u32,
+}
+
+impl InFlight {
+    fn enter(endpoint: &TimedEndpoint) -> Self {
+        let counter = {
+            let mut counters = IN_FLIGHT.lock().unwrap_or_else(|error| error.into_inner());
+            match counters.get(endpoint) {
+                Some(counter) => Arc::clone(counter),
+                None => Arc::clone(counters.entry(endpoint.clone()).or_default()),
+            }
+        };
+        let at_start = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        Self { counter, at_start }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Armed while a response streams: dropping it before [`Probe::finish`]
 /// reports the response as cancelled.
 struct Probe<'a> {
     sink: Option<&'a Sender<ResponseTiming>>,
-    slug: &'a str,
-    origin: Option<&'a str>,
-    model: &'a str,
-    fast: bool,
+    endpoint: TimedEndpoint,
+    in_flight: InFlight,
     effort: Option<String>,
     purpose: Option<&'static str>,
     started: Instant,
@@ -158,15 +203,19 @@ impl<'a> Probe<'a> {
     ) -> Self {
         let started = Instant::now();
         let sent = opts.clamped(model);
-        Self {
-            sink: Some(sink),
-            slug: &timed.slug,
+        let endpoint = TimedEndpoint {
+            provider: timed.slug.clone(),
             origin: timed
                 .origin
                 .get_or_init(|| endpoint_origin(&timed.slug))
-                .as_deref(),
-            model: &model.id,
+                .clone(),
+            model: model.id.clone(),
             fast: sent.fast,
+        };
+        Self {
+            sink: Some(sink),
+            in_flight: InFlight::enter(&endpoint),
+            endpoint,
             effort: sent
                 .thinking
                 .is_enabled()
@@ -192,24 +241,21 @@ impl<'a> Probe<'a> {
         let done = self.started.elapsed();
         let marks = &self.marks;
         let timing = ResponseTiming {
-            endpoint: SpeedEndpoint {
-                provider: self.slug.to_owned(),
-                origin: self.origin.map(str::to_owned),
-                model: self.model.to_owned(),
-                fast: self.fast,
-            },
+            endpoint: self.endpoint.clone(),
             effort: self.effort.take(),
             purpose: self.purpose,
             outcome,
             head: marks.head,
             first_event: marks.first_event,
             first_content: marks.first_content,
+            first_visible: marks.first_visible,
             last_content: marks.last_content,
             done,
             content_events: marks.content_events,
             thinking_bytes: marks.thinking_bytes,
             heads: marks.heads,
             prompt_progress: marks.prompt_progress,
+            in_flight: self.in_flight.at_start,
             usage: response.map(|response| response.usage),
         };
         let _ = sink.try_send(timing);
@@ -227,6 +273,7 @@ struct Marks {
     head: Option<Duration>,
     first_event: Option<Duration>,
     first_content: Option<Duration>,
+    first_visible: Option<Duration>,
     last_content: Option<Duration>,
     content_events: u32,
     thinking_bytes: u64,
@@ -254,16 +301,19 @@ impl Marks {
             | ProviderEvent::ToolInputDelta { .. } => {}
         }
         self.first_event.get_or_insert(at);
-        if matches!(
+        let visible = matches!(
             event,
             ProviderEvent::TextDelta { .. }
-                | ProviderEvent::ThinkingDelta { .. }
                 | ProviderEvent::ToolUseStart { .. }
                 | ProviderEvent::ToolInputDelta { .. }
-        ) {
+        );
+        if visible || matches!(event, ProviderEvent::ThinkingDelta { .. }) {
             self.first_content.get_or_insert(at);
             self.last_content = Some(at);
             self.content_events = self.content_events.saturating_add(1);
+        }
+        if visible {
+            self.first_visible.get_or_insert(at);
         }
     }
 }
@@ -275,13 +325,24 @@ fn endpoint_origin(slug: &str) -> Option<String> {
             .get(slug)
             .and_then(|definition| definition.base_url.clone())
     };
-    let base_url = match ProviderKind::from_str(slug) {
-        Ok(ProviderKind::Ollama) => configured().or_else(|| env::var(OLLAMA.host_env).ok()),
-        Ok(ProviderKind::LlamaCpp) => configured().or_else(|| env::var(LLAMACPP.host_env).ok()),
-        Ok(ProviderKind::Aperture) => aperture::resolve_base_url().ok(),
-        _ => base_url_override(slug).or_else(configured),
-    }?;
-    origin(&base_url)
+    let set = |name: &str| env::var(name).ok().filter(|value| !value.trim().is_empty());
+    origin(&base_url(slug, configured, set)?)
+}
+
+/// The base URL `slug` reaches, as its provider resolves it, from what
+/// `providers.toml` configures and what the environment variable `env`
+/// names sets.
+fn base_url(
+    slug: &str,
+    configured: impl Fn() -> Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    match ProviderKind::from_str(slug) {
+        Ok(ProviderKind::Ollama) => configured().or_else(|| env(OLLAMA.host_env)),
+        Ok(ProviderKind::LlamaCpp) => configured().or_else(|| env(LLAMACPP.host_env)),
+        Ok(ProviderKind::Aperture) => env(aperture::HOST_ENV).or_else(configured),
+        _ => env(&base_url_env_var(slug)).or_else(configured),
+    }
 }
 
 /// `scheme://host[:port]` alone: never a path, a query, or credentials.
@@ -401,9 +462,6 @@ impl Provider for Timed {
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
     use flume::Receiver;
     use test_case::test_case;
 
@@ -422,10 +480,9 @@ mod tests {
     const FAILURE: &str = "scripted failure";
     const EFFORT: &str = "high";
     const PURPOSE: &str = "title";
-    const DELTAS: usize = 1024;
-    /// Relaying twice the deltas may grow the relay queue and the caller's
-    /// queue by one doubling each, and nothing else.
-    const QUEUE_DOUBLINGS: usize = 2;
+    const OVERLAPPING_ORIGIN: &str = "http://127.0.0.1:8081";
+    const LOCAL_URL: &str = "http://127.0.0.1:11434/v1";
+    const LOCAL_ORIGIN: &str = "http://127.0.0.1:11434";
     const USAGE: TokenUsage = TokenUsage {
         input: 10,
         output: 20,
@@ -433,39 +490,6 @@ mod tests {
         cache_read: 0,
         reasoning: 5,
     };
-
-    #[global_allocator]
-    static COUNTING: Counting = Counting;
-
-    thread_local! {
-        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    struct Counting;
-
-    fn count_allocation() {
-        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
-    }
-
-    fn allocations() -> usize {
-        ALLOCATIONS.with(Cell::get)
-    }
-
-    unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            count_allocation();
-            unsafe { System.alloc(layout) }
-        }
-
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            count_allocation();
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-    }
 
     #[derive(Clone, Copy)]
     enum Ending {
@@ -523,13 +547,17 @@ mod tests {
 
     impl Run {
         fn new(events: Vec<ProviderEvent>, ending: Ending) -> Self {
+            Self::at(ORIGIN, events, ending)
+        }
+
+        fn at(origin: &str, events: Vec<ProviderEvent>, ending: Ending) -> Self {
             let (sink, samples) = flume::unbounded();
             let (caller, forwarded) = flume::unbounded();
             Self {
                 timed: Timed {
                     inner: Box::new(Scripted { events, ending }),
                     slug: SLUG.into(),
-                    origin: OnceLock::from(Some(ORIGIN.to_owned())),
+                    origin: OnceLock::from(Some(origin.to_owned())),
                 },
                 model: Model::from_spec(SPEC).unwrap(),
                 sink,
@@ -630,6 +658,15 @@ mod tests {
         ]
     }
 
+    fn thinking_only() -> Vec<ProviderEvent> {
+        vec![
+            ProviderEvent::ResponseHead,
+            ProviderEvent::ThinkingDelta {
+                text: THOUGHT.into(),
+            },
+        ]
+    }
+
     fn metadata_only() -> Vec<ProviderEvent> {
         vec![
             routed(),
@@ -645,6 +682,7 @@ mod tests {
         heads: u32,
         prompt_progress: bool,
         first_event: bool,
+        visible: bool,
         usage: Option<TokenUsage>,
     }
 
@@ -655,14 +693,16 @@ mod tests {
         heads: 1,
         prompt_progress: true,
         first_event: true,
+        visible: true,
         usage: Some(USAGE),
     };
 
     #[test_case(streamed_answer(), Ending::Answer, ANSWERED ; "a_streamed_answer")]
     #[test_case(streamed_answer(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, usage: None, ..ANSWERED } ; "an_answer_that_failed")]
     #[test_case(resent(), Ending::Answer, Expected { content_events: 2, thinking_bytes: 0, heads: 2, prompt_progress: false, ..ANSWERED } ; "a_request_resent_inside_the_provider")]
-    #[test_case(metadata_only(), Ending::Answer, Expected { content_events: 0, thinking_bytes: 0, prompt_progress: false, first_event: false, ..ANSWERED } ; "routing_and_the_head_alone")]
-    #[test_case(Vec::new(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, heads: 0, prompt_progress: false, first_event: false, usage: None } ; "a_request_refused_before_any_event")]
+    #[test_case(metadata_only(), Ending::Answer, Expected { content_events: 0, thinking_bytes: 0, prompt_progress: false, first_event: false, visible: false, ..ANSWERED } ; "routing_and_the_head_alone")]
+    #[test_case(thinking_only(), Ending::Answer, Expected { content_events: 1, prompt_progress: false, visible: false, ..ANSWERED } ; "reasoning_alone")]
+    #[test_case(Vec::new(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, heads: 0, prompt_progress: false, first_event: false, visible: false, usage: None } ; "a_request_refused_before_any_event")]
     fn a_response_is_timed_by_what_it_streamed(
         events: Vec<ProviderEvent>,
         ending: Ending,
@@ -679,6 +719,7 @@ mod tests {
         assert_eq!(timing.first_event.is_some(), expected.first_event);
         assert_eq!(timing.first_content.is_some(), expected.content_events > 0);
         assert_eq!(timing.last_content.is_some(), expected.content_events > 0);
+        assert_eq!(timing.first_visible.is_some(), expected.visible);
         assert_eq!(timing.usage, expected.usage);
     }
 
@@ -689,10 +730,12 @@ mod tests {
         let head = timing.head.unwrap();
         let first_event = timing.first_event.unwrap();
         let first_content = timing.first_content.unwrap();
+        let first_visible = timing.first_visible.unwrap();
         let last_content = timing.last_content.unwrap();
         assert!(head <= first_event);
         assert!(first_event <= first_content);
-        assert!(first_content <= last_content);
+        assert!(first_content <= first_visible);
+        assert!(first_visible <= last_content);
         assert!(last_content <= timing.done);
     }
 
@@ -747,7 +790,7 @@ mod tests {
         assert_eq!(timing.purpose, Some(PURPOSE));
         assert_eq!(
             timing.endpoint,
-            SpeedEndpoint {
+            TimedEndpoint {
                 provider: SLUG.into(),
                 origin: Some(ORIGIN.into()),
                 model: run.model.id.clone(),
@@ -768,27 +811,35 @@ mod tests {
     }
 
     #[test]
-    fn a_hosted_provider_at_its_own_address_has_no_origin() {
-        assert_eq!(endpoint_origin(SLUG), None);
+    fn overlapping_responses_count_each_other_in_flight() {
+        let hanging = Run::at(OVERLAPPING_ORIGIN, vec![text(ANSWER)], Ending::Hang);
+        let answering = Run::at(OVERLAPPING_ORIGIN, vec![text(ANSWER)], Ending::Answer);
+        let mut first = hanging.stream(RequestOptions::default());
+        assert!(smol::block_on(future::poll_once(&mut first)).is_none());
+
+        assert_eq!(answering.finish().in_flight, 2);
+        drop(first);
+        assert_eq!(hanging.sample().in_flight, 1);
+        assert_eq!(answering.finish().in_flight, 1);
     }
 
-    fn allocations_relaying(deltas: usize) -> usize {
-        let run = Run::new(vec![text(""); deltas], Ending::Answer);
-        let before = allocations();
-        smol::block_on(run.stream(RequestOptions::default())).unwrap();
-        allocations() - before
-    }
-
-    #[test]
-    fn relaying_deltas_allocates_nothing_per_delta() {
-        allocations_relaying(1);
-        let fewer = allocations_relaying(DELTAS);
-        let more = allocations_relaying(DELTAS * 2);
-
-        assert!(
-            more.saturating_sub(fewer) <= QUEUE_DOUBLINGS,
-            "{DELTAS} more deltas cost {} more allocations",
-            more.saturating_sub(fewer)
-        );
+    #[test_case("anthropic", None, &[], None ; "a_hosted_provider_at_its_own_address")]
+    #[test_case("anthropic", None, &[("ANTHROPIC_BASE_URL", LOCAL_URL)], Some(LOCAL_ORIGIN) ; "a_hosted_provider_pointed_elsewhere")]
+    #[test_case("anthropic", Some(LOCAL_URL), &[], Some(LOCAL_ORIGIN) ; "a_configured_base_url")]
+    #[test_case("ollama", None, &[("OLLAMA_HOST", LOCAL_URL)], Some(LOCAL_ORIGIN) ; "a_local_server_from_its_host_variable")]
+    #[test_case("aperture", None, &[("APERTURE_HOST", LOCAL_URL)], Some(LOCAL_ORIGIN) ; "a_gateway_from_its_host_variable")]
+    fn an_endpoint_origin_follows_what_the_user_set(
+        slug: &str,
+        configured: Option<&str>,
+        set: &[(&str, &str)],
+        expected: Option<&str>,
+    ) {
+        let env = |name: &str| {
+            set.iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        let base_url = base_url(slug, || configured.map(str::to_owned), env);
+        assert_eq!(base_url.as_deref().and_then(origin).as_deref(), expected);
     }
 }

@@ -49,7 +49,7 @@ pub use providers::copilot::auth as copilot_auth;
 pub use providers::dynamic;
 pub use providers::openai::auth as openai_auth;
 pub use providers::xai::auth as xai_auth;
-pub use timing::{ResponseTiming, SpeedEndpoint, TimingOutcome, install_timing_sink};
+pub use timing::{ResponseTiming, TimedEndpoint, TimingOutcome, install_timing_sink};
 pub use tokens::{
     TokenScale, estimate_tokens, estimate_tokens_cached, format_hit_rate, token_label,
 };
