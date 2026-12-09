@@ -134,10 +134,10 @@ pub use headless::{
     NodePolicy, hub_lines, hub_status, manage_hub, own_node_id, pair_hub, pair_unless_paired,
     remove_hub, reset_key, reset_key_preview,
 };
-pub(crate) use hub_credentials::HubCredentialsStore;
 #[cfg(test)]
 use hub_credentials::Pause;
-use hub_credentials::{Assignment, Lending, NodeReading, Refusals};
+pub(crate) use hub_credentials::{Assignment, HubCredentialsStore};
+use hub_credentials::{Lending, NodeReading, Refusals};
 use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};

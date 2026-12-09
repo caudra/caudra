@@ -993,7 +993,7 @@ pub fn header_value_takes(value: &str) -> bool {
 
 /// Whether `base_url` is an `http` or `https` URL with a host and no
 /// credentials, query, or fragment.
-fn base_url_takes(base_url: &str) -> bool {
+pub fn base_url_takes(base_url: &str) -> bool {
     Url::parse(base_url).is_ok_and(|url| {
         HUB_PROVIDER_SCHEMES.contains(&url.scheme())
             && url.has_host()

@@ -130,6 +130,17 @@ pub fn names_own_provider(slug: &str) -> bool {
         || (config.get(slug).is_some() && !config.is_hub_defined(slug))
 }
 
+/// Whether a built-in or dynamic provider answers to `slug`, so its
+/// `providers.toml` table changes that provider rather than defining one.
+pub fn built_in(slug: &str) -> bool {
+    custom::answers_itself(slug)
+}
+
+/// The hub credentials this node may use, as last told, none without a hub.
+pub fn hub_assignments() -> Vec<HubAssignment> {
+    hub_leases().map_or_else(Vec::new, |hub| hub.assigned())
+}
+
 /// Makes `defined` the providers the managing hub defines, in this
 /// process's memory only, and answers the slugs that came or went, whose
 /// pools the caller rebuilds with [`super::invalidate`]. Each signs in only

@@ -636,6 +636,23 @@ impl HubCredentialsStore {
             .collect())
     }
 
+    /// The nodes given a credential of `provider`, or its definition alone,
+    /// whatever their tenure.
+    pub(crate) fn holders_of(&self, provider: &str) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .read()?
+            .nodes
+            .into_iter()
+            .filter(|(_, given)| {
+                given
+                    .assigned
+                    .iter()
+                    .any(|assignment| assignment.provider == provider)
+            })
+            .map(|(node, _)| node)
+            .collect())
+    }
+
     /// The store's revision, which moves with each change of who holds what.
     pub(crate) fn revision(&self) -> Result<u64, StoreError> {
         Ok(self.read()?.revision)

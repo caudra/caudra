@@ -21,7 +21,9 @@ pub(crate) fn to_table(value: &impl Serialize) -> Result<Table, toml::ser::Error
 
 /// Brings `current` from `previous` to `desired`, touching only what changed.
 /// A key whose rendering did not change keeps its formatting, a replaced value
-/// keeps its comments, and an inline table stays inline.
+/// keeps its comments, and an inline table stays inline. A key neither
+/// rendering holds, such as one written with its default value or one no
+/// field reads, stays as written.
 pub(crate) fn merge_table(
     current: &mut dyn TableLike,
     previous: &dyn TableLike,
@@ -30,7 +32,7 @@ pub(crate) fn merge_table(
     let dropped: Vec<String> = current
         .iter()
         .map(|(key, _)| key)
-        .filter(|key| !desired.contains_key(key))
+        .filter(|key| previous.contains_key(key) && !desired.contains_key(key))
         .map(str::to_owned)
         .collect();
     for key in dropped {
@@ -52,9 +54,27 @@ pub(crate) fn merge_item(
     if previous.is_some_and(|previous| same_item(previous, desired)) {
         return;
     }
+    let previous_tables = previous.and_then(Item::as_array_of_tables);
     match (parent.get_mut(key), desired) {
         (Some(Item::Value(existing)), Item::Value(desired)) if !existing.is_inline_table() => {
             replace_value(existing, desired.clone());
+        }
+        (Some(Item::ArrayOfTables(existing)), Item::ArrayOfTables(desired))
+            if previous_tables.is_some_and(|previous| {
+                previous.len() == existing.len() && existing.len() == desired.len()
+            }) =>
+        {
+            for ((current, previous), wanted) in existing
+                .iter_mut()
+                .zip(
+                    previous_tables
+                        .into_iter()
+                        .flat_map(|previous| previous.iter()),
+                )
+                .zip(desired.iter())
+            {
+                merge_table(current, previous, wanted);
+            }
         }
         (Some(existing), desired) if existing.is_table_like() && desired.is_table_like() => {
             let empty = Table::new();
@@ -240,6 +260,32 @@ mod tests {
         assert_eq!(
             merged(&current, previous, desired),
             format!("[a]\ny = 2 {KEPT_COMMENT}\n"),
+            "{COMMENT_LOST}"
+        );
+    }
+
+    #[test]
+    fn an_array_of_tables_of_the_same_length_merges_entry_by_entry() {
+        let current = format!("[[a]]\nx = 1\n\n{KEPT_COMMENT}\n[[a]]\nx = 2 {KEPT_COMMENT}\n");
+        let previous = "[[a]]\nx = 1\n\n[[a]]\nx = 2\n";
+        let desired = "[[a]]\nx = 1\n\n[[a]]\nx = 3\n";
+
+        assert_eq!(
+            merged(&current, previous, desired),
+            format!("[[a]]\nx = 1\n\n{KEPT_COMMENT}\n[[a]]\nx = 3 {KEPT_COMMENT}\n"),
+            "{COMMENT_LOST}"
+        );
+    }
+
+    #[test]
+    fn a_key_neither_rendering_holds_stays() {
+        let current = format!("[a]\nx = 1\nunread = 2 {KEPT_COMMENT}\n");
+        let previous = "[a]\nx = 1\n";
+        let desired = "[a]\nx = 3\n";
+
+        assert_eq!(
+            merged(&current, previous, desired),
+            format!("[a]\nx = 3\nunread = 2 {KEPT_COMMENT}\n"),
             "{COMMENT_LOST}"
         );
     }

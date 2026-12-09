@@ -31,9 +31,14 @@ use crate::toml_document::{merge_item, to_table};
 use crate::{ConfigField, ConfigValue};
 
 mod credentials;
+mod editor;
 mod hub_defined;
 
-pub use hub_defined::replace_hub_defined;
+pub use editor::{
+    API_KEY_FIELD, ApiKeyState, AppliesTo, FieldSchema, HIDDEN_API_KEY, ProviderForm,
+    ProviderSchema, ProviderTextError, ProvidersCheckError, SetAside, provider_schema,
+};
+pub use hub_defined::{hub_defined, replace_hub_defined};
 
 use credentials::CREDENTIALS_KEY;
 pub use credentials::{
@@ -97,6 +102,12 @@ pub const BUILTIN_MODEL_FIELDS: [&str; 2] = ["context_window", "max_output_token
 const DISCOVERED_OR_PROTOCOL: &str = "discovered, or the protocol default";
 const OFF_UNLESS_DECLARED: &str = "false";
 const UNPRICED: &str = "0";
+const PROTOCOL_CHOICES: &[&str] = &[
+    Protocol::Openai.as_str(),
+    Protocol::OpenaiResponses.as_str(),
+    Protocol::Anthropic.as_str(),
+    Protocol::Google.as_str(),
+];
 
 /// The last `providers.toml` this process parsed, which a broken edit falls
 /// back to.
@@ -967,7 +978,7 @@ impl ProviderDef {
             min: None,
             max: None,
             env: None,
-            choices: &[],
+            choices: PROTOCOL_CHOICES,
             description: "The wire format: `openai`, `openai-responses`, `anthropic`, or `google`",
             ..ConfigField::GLOBAL
         },
@@ -1501,15 +1512,7 @@ impl ProvidersFile {
             )?;
             migration::ensure_current(&document, format)?;
         }
-        if !self.document.contains_key(CONFIG_VERSION_KEY) {
-            self.document.insert(
-                CONFIG_VERSION_KEY,
-                Item::Value(i64::from(format.latest).into()),
-            );
-            self.document.sort_values_by(|key, _, other, _| {
-                (key.get() != CONFIG_VERSION_KEY).cmp(&(other.get() != CONFIG_VERSION_KEY))
-            });
-        }
+        self.declare_version(format);
         let expected = self
             .revision
             .clone()
@@ -1518,6 +1521,20 @@ impl ProvidersFile {
         self.revision = Some(saved);
         debug!(path = %path.display(), "saved providers config");
         Ok(())
+    }
+
+    /// Writes `format`'s latest version first in a document that names none.
+    fn declare_version(&mut self, format: &ConfigFormat) {
+        if self.document.contains_key(CONFIG_VERSION_KEY) {
+            return;
+        }
+        self.document.insert(
+            CONFIG_VERSION_KEY,
+            Item::Value(i64::from(format.latest).into()),
+        );
+        self.document.sort_values_by(|key, _, other, _| {
+            (key.get() != CONFIG_VERSION_KEY).cmp(&(other.get() != CONFIG_VERSION_KEY))
+        });
     }
 
     /// Puts back `earlier`, this file as loaded before an edit saved over it,
