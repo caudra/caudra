@@ -84,6 +84,7 @@ pub mod serve_record;
 pub mod sessions;
 pub mod shell_history;
 pub mod shell_runs;
+pub mod speed_samples;
 #[cfg(unix)]
 mod stale_ephemeral;
 pub mod state;
