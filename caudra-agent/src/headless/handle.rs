@@ -13,8 +13,10 @@ use arc_swap::ArcSwapOption;
 use async_lock::Mutex;
 use caudra_hooks::request::{HookError, HookRequest, SessionSignal};
 use caudra_hooks::snapshot::PauseSource;
+#[cfg(debug_assertions)]
+use caudra_providers::RequestOptions;
 use caudra_providers::model::Model;
-use caudra_providers::{ModelPurpose, RequestOptions, model_registry};
+use caudra_providers::{ModelPurpose, model_registry};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};

@@ -22,6 +22,7 @@ pub mod testing {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
     use rustls::crypto::{
         ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SupportedKxGroup, ring,
     };
@@ -29,9 +30,14 @@ pub mod testing {
 
     use super::crypto_provider;
 
-    /// The provider earlier builds named: ring, which has no post-quantum key exchange.
+    /// The provider earlier builds named: ring, which has no post-quantum key exchange, with
+    /// the key exchange order rustls gave it then.
+    #[expect(deprecated, reason = "earlier builds named ring")]
     pub fn classical() -> Arc<CryptoProvider> {
-        Arc::new(ring::default_provider())
+        Arc::new(CryptoProvider {
+            kx_groups: vec![X25519, SECP256R1, SECP384R1],
+            ..ring::default_provider()
+        })
     }
 
     /// A peer that offers or accepts X25519MLKEM768 and nothing else, so a handshake with it
@@ -166,7 +172,7 @@ mod tests {
     }
 
     #[test_case(crypto_provider(), crypto_provider(), NamedGroup::X25519MLKEM768 ; "both_upgraded")]
-    #[test_case(crypto_provider(), classical(), NamedGroup::X25519 ; "classical_server")]
+    #[test_case(crypto_provider(), classical(), NamedGroup::secp384r1 ; "classical_server")]
     #[test_case(classical(), crypto_provider(), NamedGroup::X25519 ; "classical_client")]
     #[test_case(post_quantum_only(), crypto_provider(), NamedGroup::X25519MLKEM768 ; "post_quantum_only_client")]
     #[test_case(crypto_provider(), post_quantum_only(), NamedGroup::X25519MLKEM768 ; "post_quantum_only_server")]
