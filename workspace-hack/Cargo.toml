@@ -43,6 +43,7 @@ digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["use_std"] }
 event-listener = { version = "5" }
 fastrand = { version = "2", features = ["js"] }
+fearless_simd = { version = "1" }
 flate2 = { version = "1", features = ["zlib-rs"] }
 float-cmp = { version = "0.9", features = ["std"] }
 flume = { version = "0.12" }
@@ -170,6 +171,7 @@ displaydoc = { version = "0.2" }
 either = { version = "1", features = ["use_std"] }
 event-listener = { version = "5" }
 fastrand = { version = "2", features = ["js"] }
+fearless_simd = { version = "1" }
 flate2 = { version = "1", features = ["zlib-rs"] }
 float-cmp = { version = "0.9", features = ["std"] }
 flume = { version = "0.12" }

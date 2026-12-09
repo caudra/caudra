@@ -1,7 +1,11 @@
+use filtra::types::{Primitive, Rect};
+use filtra::{Plan, Transform as FilterTransform};
 use image::{DynamicImage, RgbaImage};
-use resvg::tiny_skia::{IntRect, NonZeroRect, Pixmap, Transform};
-use resvg::usvg::filter::Kind;
-use resvg::usvg::{ClipPath, Group, ImageHrefResolver, Mask, Node, Options, Paint, Tree};
+use resvg::tiny_skia::{IntRect, Pixmap, Transform};
+use resvg::usvg::filter::Filter;
+use resvg::usvg::{
+    ClipPath, Group, ImageHrefResolver, Mask, Node, Options, Paint, Resolvers, Tree,
+};
 use thiserror::Error;
 
 const MAX_DIMENSION: u32 = 4_096;
@@ -13,9 +17,17 @@ const MAX_LAYER_DIMENSION_MULTIPLIER: u32 = 5;
 const MAX_LAYER_ORIGIN_MULTIPLIER: i32 = -2;
 // Masks and clips can retain multiple layer-sized buffers.
 const MASK_CLIP_BUFFERS: u64 = 3;
-const FILTER_PRIMITIVE_BUFFERS: u64 = 5;
-const FILTER_SOURCE_BUFFERS: u64 = 1;
-const MAX_TURBULENCE_OCTAVES: u32 = 10;
+// filtra's morphology kernel allocates one layer-sized buffer beside its planned buffers.
+const FILTER_SCRATCH_BUFFERS: u64 = 1;
+// Row buffers of filtra's kernels, in layer-wide pixel rows. The blur ring, the largest,
+// needs about 26, because blurs are decimated until a small kernel is left.
+const FILTER_SCRATCH_ROWS: u64 = 32;
+// filtra's convolution caches each kernel row as four `f32` channel planes.
+const CONVOLVE_PIXEL_ROWS_PER_KERNEL_ROW: u64 = 4;
+const CONVOLVE_ROW_PADDING: u64 = 8;
+// Weights and plan bookkeeping that do not grow with the layer.
+const FILTER_FIXED_SCRATCH_PIXELS: u64 = 4_096;
+const MAX_TURBULENCE_OCTAVES: i32 = 10;
 const LAYER_ANTIALIAS_PADDING: i32 = 2;
 
 /// A parsed SVG whose resource and allocation behavior is fixed by this module.
@@ -50,8 +62,7 @@ impl SafeSvg {
             return Err(SvgRasterizeError::DocumentType);
         }
 
-        let options = isolated_options();
-        let tree = Tree::from_data(bytes, &options)?;
+        let tree = Tree::from_data(bytes, &isolated_options(), &isolated_resolvers())?;
         let width = tree.size().width();
         let height = tree.size().height();
         validate_intrinsic_dimensions(width, height)?;
@@ -96,18 +107,23 @@ impl SafeSvg {
     }
 }
 
-pub(crate) fn isolated_options() -> Options<'static> {
-    // resvg is compiled without text, system-font, memmap-font, or raster-image
-    // features. These resolvers additionally deny data URLs and every string
-    // href, so parsing cannot read files or delegate nested image allocation.
+pub(crate) fn isolated_options() -> Options {
     Options {
         resources_dir: None,
         style_sheet: None,
-        image_href_resolver: ImageHrefResolver {
-            resolve_data: Box::new(|_, _, _| None),
-            resolve_string: Box::new(|_, _| None),
-        },
         ..Options::default()
+    }
+}
+
+pub(crate) fn isolated_resolvers() -> Resolvers<'static> {
+    // resvg is compiled without text, system-font, memmap-font, or raster-image
+    // features. These resolvers additionally deny data URLs and every string
+    // href, so parsing cannot read files or delegate nested image allocation.
+    Resolvers {
+        image_href: ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _, _| None),
+            resolve_string: Box::new(|_, _, _| None),
+        },
     }
 }
 
@@ -145,11 +161,12 @@ fn validate_pixmap_budget(
     }
 }
 
+/// Mirrors the bounds resvg's `render::Context` and `render_layer` give each layer.
 struct RenderContext {
     transform: Transform,
     max_bbox: IntRect,
-    render_bbox: IntRect,
-    pixmap_bounds: IntRect,
+    /// The layer's own pixmap, which is also the part of it that reaches the output.
+    needed_bbox: IntRect,
 }
 
 impl RenderContext {
@@ -164,25 +181,17 @@ impl RenderContext {
         Ok(Self {
             transform: Transform::from_scale(scale, scale),
             max_bbox,
-            render_bbox: max_bbox,
-            pixmap_bounds: IntRect::from_xywh(0, 0, width, height)
-                .ok_or(SvgRasterizeError::Allocation)?,
+            needed_bbox: pixmap_rect(width, height)?,
         })
     }
 
     fn for_group(&self, group: &Group) -> Result<Option<Self>, SvgRasterizeError> {
         let transform = self.transform.pre_concat(group.transform());
         if !group.should_isolate() {
-            return Ok(Some(Self {
-                transform,
-                max_bbox: self.max_bbox,
-                render_bbox: self.render_bbox,
-                pixmap_bounds: self.pixmap_bounds,
-            }));
+            return Ok(Some(Self { transform, ..*self }));
         }
-        let inverse = if group.filters().is_empty() {
-            Transform::identity()
-        } else {
+        let filtered = !group.filters().is_empty();
+        let inverse = if filtered {
             let sx = transform.sx.hypot(transform.ky);
             let sy = transform.kx.hypot(transform.sy);
             Transform::from_row(
@@ -195,15 +204,28 @@ impl RenderContext {
             )
             .invert()
             .ok_or(SvgRasterizeError::Allocation)?
+        } else {
+            Transform::identity()
         };
         let max_bbox = transform_bbox(self.max_bbox, inverse)?;
-        let render_bbox = transform_bbox(self.render_bbox, inverse)?;
+        let needed_bbox = transform_bbox(self.needed_bbox, inverse)?;
         let transform = inverse.pre_concat(transform);
-        let bbox = group
-            .layer_bounding_box()
+        let Some(bbox) = group.layer_bounding_box() else {
+            return Ok(None);
+        };
+        let bbox = bbox
             .transform(transform)
             .ok_or(SvgRasterizeError::Allocation)?;
-        let ibbox = if group.filters().is_empty() {
+        let ibbox = if filtered {
+            IntRect::from_xywh(
+                bbox.x().floor() as i32,
+                bbox.y().floor() as i32,
+                bbox.width().ceil().max(1.0) as u32,
+                bbox.height().ceil().max(1.0) as u32,
+            )
+            .ok_or(SvgRasterizeError::Allocation)?
+            .intersect(&max_bbox)
+        } else {
             IntRect::from_xywh(
                 (bbox.x().floor() as i32)
                     .checked_sub(LAYER_ANTIALIAS_PADDING)
@@ -219,58 +241,49 @@ impl RenderContext {
                     .ok_or(SvgRasterizeError::Allocation)?,
             )
             .ok_or(SvgRasterizeError::Allocation)?
-        } else {
-            checked_int_rect(bbox)?
+            .intersect(&needed_bbox)
         };
-        let Some(ibbox) = ibbox.intersect(&render_bbox) else {
+        let Some(ibbox) = ibbox else {
             return Ok(None);
         };
         let dx = bbox.x() - (bbox.x() - ibbox.x() as f32);
         let dy = bbox.y() - (bbox.y() - ibbox.y() as f32);
         Ok(Some(Self {
             transform: Transform::from_translate(-dx, -dy).pre_concat(transform),
-            max_bbox,
-            render_bbox,
-            pixmap_bounds: IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())
+            max_bbox: max_bbox
+                .translate(-ibbox.x(), -ibbox.y())
                 .ok_or(SvgRasterizeError::Allocation)?,
+            needed_bbox: pixmap_rect(ibbox.width(), ibbox.height())?,
         }))
     }
 
-    fn for_filter(&self, rect: NonZeroRect) -> Result<Option<Self>, SvgRasterizeError> {
-        let Some(region) =
-            checked_transformed_int_rect(rect, self.transform)?.intersect(&self.pixmap_bounds)
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            transform: self
-                .transform
-                .post_translate(-region.x() as f32, -region.y() as f32),
-            max_bbox: self.max_bbox,
-            render_bbox: self.render_bbox,
-            pixmap_bounds: region
-                .translate_to(0, 0)
-                .ok_or(SvgRasterizeError::Allocation)?,
-        }))
-    }
-
-    fn for_filter_image(&self, subregion: IntRect) -> Result<Self, SvgRasterizeError> {
+    fn filter_plan<'a>(&self, filter: &'a Filter) -> Plan<'a, Group> {
         let (sx, sy) = self.transform.get_scale();
-        let max_bbox = IntRect::from_xywh(0, 0, self.max_bbox.width(), self.max_bbox.height())
-            .ok_or(SvgRasterizeError::Allocation)?;
-        Ok(Self {
+        Plan::new(
+            filter,
+            FilterTransform::new(sx, sy, self.transform.tx, self.transform.ty),
+            self.needed_bbox.width(),
+            self.needed_bbox.height(),
+        )
+    }
+
+    /// resvg renders an `feImage` into its result buffer, placed at the primitive subregion.
+    /// That buffer lies within this layer, so treating it as the whole layer bounds every
+    /// layer the image content isolates and culls none of it that resvg would draw.
+    fn for_filter_image(&self, subregion: Rect) -> Self {
+        let (sx, sy) = self.transform.get_scale();
+        Self {
             transform: Transform::from_row(
                 sx,
                 0.0,
                 0.0,
                 sy,
-                subregion.x() as f32,
-                subregion.y() as f32,
+                subregion.x * sx + self.transform.tx,
+                subregion.y * sy + self.transform.ty,
             ),
-            max_bbox,
-            render_bbox: self.pixmap_bounds,
-            pixmap_bounds: self.pixmap_bounds,
-        })
+            max_bbox: self.needed_bbox,
+            needed_bbox: self.needed_bbox,
+        }
     }
 
     fn pixels(&self) -> u64 {
@@ -278,31 +291,15 @@ impl RenderContext {
     }
 }
 
+fn pixmap_rect(width: u32, height: u32) -> Result<IntRect, SvgRasterizeError> {
+    IntRect::from_xywh(0, 0, width, height).ok_or(SvgRasterizeError::Allocation)
+}
+
 fn transform_bbox(rect: IntRect, transform: Transform) -> Result<IntRect, SvgRasterizeError> {
     rect.to_rect()
         .transform(transform)
         .and_then(|rect| rect.round_out())
         .ok_or(SvgRasterizeError::Allocation)
-}
-
-fn checked_transformed_int_rect(
-    rect: NonZeroRect,
-    transform: Transform,
-) -> Result<IntRect, SvgRasterizeError> {
-    checked_int_rect(
-        rect.transform(transform)
-            .ok_or(SvgRasterizeError::Allocation)?,
-    )
-}
-
-fn checked_int_rect(rect: NonZeroRect) -> Result<IntRect, SvgRasterizeError> {
-    IntRect::from_xywh(
-        rect.x().floor() as i32,
-        rect.y().floor() as i32,
-        (rect.width().ceil() as u32).max(1),
-        (rect.height().ceil() as u32).max(1),
-    )
-    .ok_or(SvgRasterizeError::Allocation)
 }
 
 #[derive(Default)]
@@ -403,48 +400,59 @@ fn analyze_render_group(
         analyze_mask(mask, depth + 1, layers, context, stats)?;
     }
     for filter in group.filters() {
-        let filter_context = context
-            .map(|context| context.for_filter(filter.rect()))
-            .transpose()?
-            .flatten();
-        if context.is_some() && filter_context.is_none() {
-            continue;
-        }
-        for (retained_results, primitive) in filter.primitives().iter().enumerate() {
-            let subregion = filter_context
-                .as_ref()
-                .map(|context| checked_transformed_int_rect(primitive.rect(), context.transform))
-                .transpose()?;
-            let retained_results = u64::try_from(retained_results).unwrap_or(u64::MAX);
-            let retained_layers = layers.saturating_add(
-                pixels.saturating_mul(retained_results.saturating_add(FILTER_SOURCE_BUFFERS)),
-            );
-            stats.record(
-                depth + 1,
-                retained_layers.saturating_add(pixels.saturating_mul(FILTER_PRIMITIVE_BUFFERS)),
-            )?;
-            if let Kind::Turbulence(turbulence) = primitive.kind()
-                && turbulence.num_octaves() > MAX_TURBULENCE_OCTAVES
-            {
-                return Err(SvgRasterizeError::Complexity);
-            }
-            if let Kind::Image(image) = primitive.kind() {
-                let context = filter_context
-                    .as_ref()
-                    .zip(subregion)
-                    .map(|(context, subregion)| context.for_filter_image(subregion))
-                    .transpose()?;
-                analyze_group(
-                    image.root(),
-                    depth + 1,
-                    retained_layers.saturating_add(pixels),
-                    context.as_ref(),
-                    stats,
-                )?;
+        let filter_layers = context.map_or(layers, |context| {
+            let plan = context.filter_plan(filter);
+            let buffers = u64::try_from(plan.buffer_count())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(plan.buffer_size());
+            layers
+                .saturating_add(buffers)
+                .saturating_add(pixels.saturating_mul(FILTER_SCRATCH_BUFFERS))
+                .saturating_add(filter_row_scratch(filter, context.max_bbox.width()))
+        });
+        for (node, subregion) in filter.nodes().iter().zip(filter.subregions()) {
+            stats.record(depth + 1, filter_layers)?;
+            match &node.primitive {
+                Primitive::Turbulence(turbulence)
+                    if turbulence.num_octaves > MAX_TURBULENCE_OCTAVES =>
+                {
+                    return Err(SvgRasterizeError::Complexity);
+                }
+                Primitive::Image(root) => {
+                    let image_context = context.map(|context| context.for_filter_image(subregion));
+                    analyze_group(
+                        root,
+                        depth + 1,
+                        filter_layers,
+                        image_context.as_ref(),
+                        stats,
+                    )?;
+                }
+                _ => {}
             }
         }
     }
     Ok(())
+}
+
+fn filter_row_scratch(filter: &Filter, layer_width: u32) -> u64 {
+    let layer_width = u64::from(layer_width);
+    filter
+        .nodes()
+        .iter()
+        .map(|node| match &node.primitive {
+            Primitive::ConvolveMatrix(convolve) => u64::from(convolve.order_y)
+                .saturating_mul(CONVOLVE_PIXEL_ROWS_PER_KERNEL_ROW)
+                .saturating_mul(
+                    layer_width
+                        .saturating_add(u64::from(convolve.order_x))
+                        .saturating_add(CONVOLVE_ROW_PADDING),
+                )
+                .saturating_add(u64::try_from(convolve.kernel.len()).unwrap_or(u64::MAX)),
+            _ => 0,
+        })
+        .fold(FILTER_SCRATCH_ROWS.saturating_mul(layer_width), u64::max)
+        .saturating_add(FILTER_FIXED_SCRATCH_PIXELS)
 }
 
 fn analyze_clip(
