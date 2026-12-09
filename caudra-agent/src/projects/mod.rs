@@ -7,6 +7,7 @@
 //! block on the database and on git, so callers keep them off async
 //! executors.
 
+mod manage;
 mod marker;
 pub mod matching;
 mod resolve;
@@ -29,6 +30,10 @@ use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 use tracing::warn;
 
+pub use manage::{
+    FolderStatus, ListedProject, NamedProject, ProjectList, ProjectStatus, bind_named, list,
+    lookup, merge, rename, show,
+};
 pub use marker::{MARKER_PATH, write_marker};
 
 use matching::evidence;
@@ -44,6 +49,11 @@ const RECHECK_AFTER_MS: u64 = 24 * HOUR_MS;
 const PRUNE_AFTER_MS: u64 = 90 * 24 * HOUR_MS;
 /// The issuer of a project first known from a checkout's marker.
 const MARKER_ISSUER: &str = "marker";
+const UNKNOWN_NAME: &str = "no project named";
+const AMBIGUOUS_NAME: &str = "more than one project is named";
+const CHOOSE_ID: &str = "choose an id";
+const NOT_BOUND: &str = "this folder has no bound project; use `caudra project bind` first";
+const NO_STATUS: &str = "the resolved folder no longer has a registry entry; try again";
 
 #[derive(Debug, Error)]
 pub enum ProjectsError {
@@ -61,6 +71,14 @@ pub enum ProjectsError {
     MarkerSyntax(#[from] toml::de::Error),
     #[error("{MARKER_PATH} already names project {0}; force replaces it")]
     MarkerTaken(ProjectId),
+    #[error("{UNKNOWN_NAME} {0:?}; see `caudra project list`")]
+    UnknownName(String),
+    #[error("{AMBIGUOUS_NAME} {name:?}; {CHOOSE_ID}: {ids}")]
+    AmbiguousName { name: String, ids: String },
+    #[error("{NOT_BOUND}")]
+    NotBound,
+    #[error("{NO_STATUS}")]
+    NoStatus,
 }
 
 /// The resolver sessions ask which project a folder belongs to, after a
@@ -87,6 +105,16 @@ pub fn bind(
     project: ProjectId,
     by: DecidedBy,
 ) -> Result<ProjectMatch, ProjectsError> {
+    bind_with_marker(state, cwd, project, by, None)
+}
+
+fn bind_with_marker(
+    state: &StateDir,
+    cwd: &Path,
+    project: ProjectId,
+    by: DecidedBy,
+    force_marker: Option<bool>,
+) -> Result<ProjectMatch, ProjectsError> {
     let database = open(state)?;
     let folder = Folder::of(cwd);
     let fingerprint = fingerprint(&folder.tree);
@@ -98,6 +126,9 @@ pub fn bind(
             .id;
         registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
         settle(registry, &folder, bound(project, by), &fingerprint, now)?;
+        if let Some(force) = force_marker {
+            write_marker(&folder.tree, project, force)?;
+        }
         Ok(folder.matched(project, Some(by)))
     })
 }
@@ -335,6 +366,31 @@ mod tests {
                 .unwrap()
                 .id
         }
+    }
+
+    #[test_case(true ; "id")]
+    #[test_case(false ; "unique name")]
+    fn project_lookup(by_id: bool) {
+        let fixture = Fixture::new();
+        let id = fixture.create_project();
+        let selector = if by_id {
+            id.to_string()
+        } else {
+            NAME.to_owned()
+        };
+        assert_eq!(lookup(&fixture.state, &selector).unwrap().id, id);
+    }
+
+    #[test]
+    fn project_lookup_errors_identify_the_choices() {
+        let fixture = Fixture::new();
+        assert!(
+            matches!(lookup(&fixture.state, NAME), Err(ProjectsError::UnknownName(name)) if name == NAME)
+        );
+        let choices = [fixture.create_project(), fixture.create_project()];
+        let error = lookup(&fixture.state, NAME).unwrap_err().to_string();
+        assert!(error.contains(AMBIGUOUS_NAME));
+        assert!(choices.iter().all(|id| error.contains(&id.to_string())));
     }
 
     fn git(dir: &Path, args: &[&str]) {

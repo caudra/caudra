@@ -84,7 +84,7 @@ impl ProjectResolver for Resolver {
     }
 }
 
-fn resolve(
+pub(super) fn resolve(
     registry: &ProjectRegistry<'_>,
     folder: &Folder,
     auto_bind: bool,
