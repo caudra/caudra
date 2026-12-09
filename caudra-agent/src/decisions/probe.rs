@@ -83,7 +83,9 @@ pub(super) mod tests {
 
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use caudra_decision::DecisionError;
+    use caudra_providers::copilot_decisions::decision_headers;
     use serde_json::{Value, json};
+    use test_case::test_case;
 
     use super::{
         DecisionProbe, TEST_QUESTION, TEST_STATEMENT, TEST_TIMEOUT, test_decision_endpoint,
@@ -97,6 +99,10 @@ pub(super) mod tests {
     const STATUS_OK: u16 = 200;
     const STATUS_UNAUTHORIZED: u16 = 401;
     const REFUSED: &str = "this key was refused:";
+    const COPILOT_DECISIONS_MODEL: &str = "gpt-6-luna-decisions";
+    const COPILOT_SYSTEM_ONE_MODEL: &str = "microsoft-decision-1";
+    const COPILOT_DECISIONS_PATH: &str = "/v1/decisions";
+    const COPILOT_SYSTEM_ONE_PATH: &str = "/v1/systemone";
 
     /// A server that answers one request with `status` and `body`, at the
     /// base URL it returns, and hands over the request it read.
@@ -194,6 +200,31 @@ pub(super) mod tests {
         assert!(error.contains(&STATUS_UNAUTHORIZED.to_string()), "{error}");
         assert!(error.contains(REFUSED), "{error}");
         assert!(!error.contains(KEY), "{error}");
+    }
+
+    #[test_case(COPILOT_DECISIONS_MODEL, COPILOT_DECISIONS_PATH; "decisions")]
+    #[test_case(COPILOT_SYSTEM_ONE_MODEL, COPILOT_SYSTEM_ONE_PATH; "system_one")]
+    fn a_copilot_test_goes_to_the_wire_of_its_model_with_copilot_headers(model: &str, path: &str) {
+        let (base_url, requests) = serve(STATUS_OK, "{}");
+        let mut endpoint = DecisionEndpoint::new(
+            "copilot",
+            DecisionProtocol::Copilot,
+            base_url.parse().unwrap(),
+        );
+        endpoint.model = model.into();
+        let _ = smol::block_on(test_decision_endpoint(&endpoint, Some(KEY)));
+        let request = requests.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(request.starts_with(&format!("POST {path} ")), "{request}");
+        let headers = request.to_ascii_lowercase();
+        for (name, value) in decision_headers() {
+            assert!(
+                headers.contains(&format!("{name}: {}", value.to_ascii_lowercase())),
+                "{name} missing: {request}"
+            );
+        }
+        assert!(headers.contains(&format!("authorization: bearer {KEY}")));
+        let sent: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
+        assert_eq!(sent["model"], model);
     }
 
     #[test]

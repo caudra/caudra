@@ -7,7 +7,9 @@ use std::fmt::Write as _;
 use caudra_config::global_env_value;
 use caudra_storage::auth::ProviderCredentials;
 
-use super::subcmd::PROVIDER_SLUG_WIDTH;
+use super::subcmd::{
+    AUTH_STATUS_EMPTY, AUTH_STATUS_ENV, AUTH_STATUS_KEY, AUTH_STATUS_TOKEN, PROVIDER_SLUG_WIDTH,
+};
 
 pub(super) const INVALID_HOST: &str = "(invalid)";
 pub(super) const ENDPOINTS_OFF: &str = "off";
@@ -29,6 +31,8 @@ pub(super) enum EndpointKey {
     Saved(String),
     /// The environment variable that holds it.
     Env(String),
+    /// The account a Copilot endpoint signs in with.
+    SignIn(String),
     Missing,
 }
 
@@ -50,7 +54,28 @@ impl EndpointKey {
         match self {
             Self::Saved(_) => KEY_SAVED.to_owned(),
             Self::Env(variable) => format!("{KEY_ENV_PREFIX}{variable}"),
+            Self::SignIn(account) => account.clone(),
             Self::Missing => KEY_NONE.to_owned(),
+        }
+    }
+
+    /// The badge an `auth login` menu shows beside the endpoint.
+    pub(super) fn badge(&self) -> &'static str {
+        match self {
+            Self::Saved(_) => AUTH_STATUS_KEY,
+            Self::SignIn(_) => AUTH_STATUS_TOKEN,
+            Self::Env(_) => AUTH_STATUS_ENV,
+            Self::Missing => AUTH_STATUS_EMPTY,
+        }
+    }
+
+    /// The line a saved endpoint's summary shows.
+    pub(super) fn summary(&self) -> String {
+        match self {
+            Self::Saved(masked) => format!("Key: saved ({masked})"),
+            Self::Env(variable) => format!("Key: via {variable}"),
+            Self::SignIn(account) => format!("Signs in with: {account}"),
+            Self::Missing => "Key: none".to_owned(),
         }
     }
 }
@@ -79,6 +104,7 @@ pub(super) fn render_status<'a>(
         let (badge, detail) = match line.key {
             EndpointKey::Saved(masked) => (BADGE_SAVED, format!("key: {masked}")),
             EndpointKey::Env(variable) => (BADGE_ENV, format!("via {variable}")),
+            EndpointKey::SignIn(account) => (BADGE_SAVED, format!("signs in with {account}")),
             EndpointKey::Missing => (BADGE_CONFIGURED, "configured".to_owned()),
         };
         let marker = if line.active { ACTIVE_MARKER } else { "" };

@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use caudra_config::decisions::{
-    DecisionEndpoint, DecisionFeature as FeatureSetting, DecisionFeatures, DecisionProtocol,
+    COPILOT_ENTERPRISE_PRESET, DecisionEndpoint, DecisionEndpointDef,
+    DecisionFeature as FeatureSetting, DecisionFeatures, DecisionPreset, DecisionProtocol,
     DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
 use caudra_config::named_endpoint::KeySource;
@@ -45,6 +46,7 @@ use caudra_decision::{
     Usage,
 };
 use caudra_providers::TokenUsage;
+use caudra_providers::copilot_decisions::{decision_headers, enterprise_decision_base_url};
 use caudra_providers::decision_pricing::decision_cost;
 use caudra_storage::decision_log::{
     DecisionEffect, DecisionLabel, DecisionLog, DecisionLogError, DecisionRecord, EndpointKind,
@@ -55,6 +57,7 @@ use caudra_storage::sessions::SessionError;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use caudra_storage::{StateDir, StorageError, now_epoch};
 use futures_lite::future;
+use http::header::{HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use url::Host;
@@ -469,6 +472,18 @@ pub enum DecisionsError {
     ForeignReceipt,
     #[error(transparent)]
     Endpoints(#[from] EndpointsError),
+    #[error("sign in first: caudra auth login {COPILOT_ENTERPRISE_PRESET}")]
+    EnterpriseSignedOut,
+}
+
+/// `preset`'s table. The Copilot Enterprise preset takes the API of the
+/// signed-in Copilot Enterprise account.
+pub fn preset_def(preset: &DecisionPreset) -> Result<DecisionEndpointDef, DecisionsError> {
+    let mut def = preset.def();
+    if preset.name == COPILOT_ENTERPRISE_PRESET {
+        def.base_url = enterprise_decision_base_url().ok_or(DecisionsError::EnterpriseSignedOut)?;
+    }
+    Ok(def)
 }
 
 /// What a call site knows about the decision it asks for. The session comes
@@ -566,18 +581,34 @@ impl<'a> DecisionInput<'a> {
     }
 }
 
-/// The client for `endpoint`'s protocol.
+/// The client for the wire `endpoint` speaks, with Copilot's headers when
+/// it is a Copilot endpoint.
 fn http_client(
     endpoint: &DecisionEndpoint,
     api_key: Option<&str>,
 ) -> Result<HttpDecisionClient, DecisionError> {
     let url = endpoint.endpoint();
     let proxy = caudra_config::proxy_route(&url);
-    match endpoint.protocol {
+    let client = match endpoint.wire() {
         DecisionProtocol::TypeSafe => HttpDecisionClient::new(url.as_str(), api_key, &proxy),
         DecisionProtocol::OpenAI => HttpDecisionClient::openai(url.as_str(), api_key, &proxy),
         DecisionProtocol::Google => HttpDecisionClient::gemini(url.as_str(), api_key, &proxy),
-    }
+        DecisionProtocol::Copilot => unreachable!("Copilot speaks System One or Decisions"),
+    }?;
+    Ok(match endpoint.protocol {
+        DecisionProtocol::Copilot => client.with_headers(
+            decision_headers()
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        HeaderName::from_static(name),
+                        HeaderValue::from_static(value),
+                    )
+                })
+                .collect(),
+        ),
+        _ => client,
+    })
 }
 
 impl Decisions {
