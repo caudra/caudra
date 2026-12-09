@@ -1457,7 +1457,8 @@ mod tests {
     };
     use caudra_decision::{
         Answer, Billed, Capabilities, Deadlines, DecisionEngine, DecisionError, DecisionImage,
-        DecisionRequest, DecisionResponse, ImageDetail, ImageType, NoulAnswer, QuestionSet, Usage,
+        DecisionRequest, DecisionResponse, ImageDetail, ImageType, NoulAnswer, QuestionSet,
+        ReplyLatency, Usage,
     };
     use caudra_providers::TokenUsage;
     use caudra_storage::decision_log::{
@@ -3255,6 +3256,11 @@ mod tests {
                             cache_read_tokens: 0,
                             cache_write_tokens: 0,
                         },
+                        latency: ReplyLatency {
+                            head: Duration::ZERO,
+                            done: Duration::ZERO,
+                            in_flight: 1,
+                        },
                     }],
                 )
                 .await;
@@ -3312,6 +3318,11 @@ mod tests {
                             output_tokens: 0,
                             cache_read_tokens: 0,
                             cache_write_tokens: 0,
+                        },
+                        latency: ReplyLatency {
+                            head: Duration::ZERO,
+                            done: Duration::ZERO,
+                            in_flight: 1,
                         },
                     }],
                 )

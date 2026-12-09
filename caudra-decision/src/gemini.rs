@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engine::{Billed, DecisionError};
+use crate::engine::DecisionError;
 use crate::openai::Level;
 use crate::question_set::{bounded_json, rendered_text};
 use crate::wire::{
@@ -310,12 +310,12 @@ struct BilledReply {
 
 /// The model and usage of a reply whose answers may not decode. Google may
 /// leave the model out, and then the one requested answered.
-pub(crate) fn billed(bytes: &[u8], requested: &str) -> Option<Billed> {
+pub(crate) fn billed(bytes: &[u8], requested: &str) -> Option<(String, Usage)> {
     let reply: BilledReply = serde_json::from_slice(bytes).ok()?;
-    Some(Billed {
-        model: reply.model.unwrap_or_else(|| requested.to_owned()),
-        usage: reply.usage.into(),
-    })
+    Some((
+        reply.model.unwrap_or_else(|| requested.to_owned()),
+        reply.usage.into(),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -413,7 +413,7 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::{EMPTY_INPUT, INVALID_KEYS, INVALID_LEGEND, billed, decode, encode, is_refusal};
-    use crate::engine::{Billed, DecisionError};
+    use crate::engine::DecisionError;
     use crate::wire::tests::{IMAGE_BASE64, PAGE, image};
     use crate::wire::{DecisionRequest, DecisionResponse, ImageDetail, MAX_STATE_CHARS};
 
@@ -707,10 +707,7 @@ pub(crate) mod tests {
         assert!(decode(&bytes, &request()).is_err());
         assert_eq!(
             billed(&bytes, MODEL),
-            Some(Billed {
-                model: expected.into(),
-                usage: normalized().usage,
-            })
+            Some((expected.into(), normalized().usage))
         );
     }
 
