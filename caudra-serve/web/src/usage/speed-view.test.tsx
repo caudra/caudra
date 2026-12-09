@@ -1,5 +1,5 @@
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, jest, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -9,8 +9,8 @@ import { NodeUsagePage, UsagePage } from "#web/usage/usage-page"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
-import { speedPath } from "@/speed/api"
-import { decisionEndpoint, speedEndpoint } from "@/speed/fixture"
+import { speedEndpointPath, speedPath } from "@/speed/api"
+import { decisionEndpoint, decisionPoint, speedEndpoint, speedPoint } from "@/speed/fixture"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
 
@@ -23,10 +23,13 @@ const settle = () => act(async () => { await new Promise((resolve) => setTimeout
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let root: Root
-afterEach(() => { act(() => root.unmount()); document.body.replaceChildren() })
+afterEach(() => { act(() => root.unmount()); jest.useRealTimers(); document.body.replaceChildren() })
 
-async function mount(at: string, empty = false, decisions = false) {
+interface Scenario { empty?: boolean; decisions?: boolean; slowPeer?: boolean; detail?: "missing" | "pending" }
+
+async function mount(at: string, scenario: Scenario = {}) {
   const reads: string[] = []
+  const details: { path: string; signal?: AbortSignal | null }[] = []
   const deleted: string[] = []
   const store = createAppStore({
     fetch: async (req, init) => {
@@ -38,11 +41,20 @@ async function mount(at: string, empty = false, decisions = false) {
       if (path === NODES_PATH) return Response.json([linked(GPU, "gpu"), linked(OLD, "old")])
       for (const id of [SELF_NODE, GPU, OLD]) {
         if (path === capabilitiesPath(id)) return Response.json({ version: 1, operations: id === OLD ? ["usage.read"] : id === GPU ? ["speed.read", "speed.reset"] : ["speed.read"] })
+        const endpoint = { ...speedEndpoint, provider: id === GPU ? "local" : "cloud" }
         if (path === speedPath(id)) {
           reads.push(path)
-          const endpoint = { ...speedEndpoint, provider: id === GPU ? "local" : "cloud" }
-          const endpoints = empty || (id === GPU && deleted.length) ? [] : decisions && id === GPU ? [endpoint, decisionEndpoint] : [endpoint]
+          if (scenario.slowPeer && id === GPU) return new Promise(() => {})
+          const gone = deleted.includes(speedPath(id)) || deleted.includes(speedEndpointPath(id, endpoint.id)) || (scenario.detail === "missing" && details.some((d) => d.path === speedEndpointPath(id, endpoint.id)))
+          const endpoints = scenario.empty || gone ? [] : scenario.decisions && id === GPU ? [endpoint, decisionEndpoint] : [endpoint]
           return Response.json({ version: 1, half_life_days: 14, endpoints })
+        }
+        for (const [summary, point] of [[endpoint, speedPoint], [decisionEndpoint, decisionPoint]] as const) {
+          if (path !== speedEndpointPath(id, summary.id)) continue
+          details.push({ path, signal: init?.signal })
+          if (scenario.detail === "pending") return new Promise(() => {})
+          if (scenario.detail === "missing") return new Response(null, { status: 404 })
+          return Response.json({ version: 1, endpoint: summary, points: [point] })
         }
       }
       return new Response("Not found", { status: 404 })
@@ -58,7 +70,7 @@ async function mount(at: string, empty = false, decisions = false) {
     {at.startsWith("/nodes/") ? <NodeUsagePage /> : <UsagePage />}
   </TooltipProvider></StoreContext.Provider></RouterContextProvider>))
   await settle()
-  return { router, reads, deleted }
+  return { router, reads, deleted, details }
 }
 
 test("switching to Speed keeps Spend filters and separates endpoints by node", async () => {
@@ -75,11 +87,15 @@ test("switching to Speed keeps Spend filters and separates endpoints by node", a
   expect(buttons("Reset all")).toHaveLength(1)
 })
 
-test("the detail sheet confirms before deleting the selected endpoint on its node and refreshes the fleet", async () => {
-  const { deleted } = await mount("/usage?view=speed")
+test("the sheet fetches points on open and refreshes only the reset node after confirmation", async () => {
+  const { deleted, reads, details } = await mount("/usage?view=speed")
+  expect(details).toEqual([])
+  reads.length = 0
   await click("local/test-model")
+  expect(details.map((d) => d.path)).toEqual([speedEndpointPath(GPU, speedEndpoint.id)])
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Predicted vs. actual time")
   await click("View as tables")
+  expect(document.querySelector('table[aria-label="Decode speed by context"] tbody td')?.textContent).toBe(String(speedPoint.decode_context))
   expect(document.querySelector('[role="dialog"] table[aria-label="Daily medians"]')?.textContent).toContain("0.75")
   await click("Reset endpoint")
   expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("local/test-model")
@@ -87,12 +103,13 @@ test("the detail sheet confirms before deleting the selected endpoint on its nod
   await click("Reset")
   await settle()
   expect(deleted).toEqual([`${speedPath(GPU)}/endpoints/${speedEndpoint.id}`])
+  expect(reads).toEqual([speedPath(GPU)])
   expect(buttons("local/test-model")).toHaveLength(0)
   expect(buttons("cloud/test-model")).toHaveLength(1)
 })
 
 test("a node speed link reads only that node and explains an empty report", async () => {
-  const { reads } = await mount(`/nodes/${GPU}/usage?view=speed`, true)
+  const { reads } = await mount(`/nodes/${GPU}/usage?view=speed`, { empty: true })
   expect(reads).toEqual([speedPath(GPU)])
   expect(document.body.textContent).toContain("Speeds appear after Caudra streams responses from a model")
   expect(document.body.textContent).not.toContain("not supported")
@@ -112,16 +129,48 @@ test("Reset all names its node, allows cancellation, and never resets another no
 })
 
 test("a decision endpoint shows latency alone, apart from the chat endpoint of its model", async () => {
-  await mount(`/nodes/${GPU}/usage?view=speed`, false, true)
+  await mount(`/nodes/${GPU}/usage?view=speed`, { decisions: true })
   const rows = [...document.querySelectorAll("tbody tr")]
   expect(rows).toHaveLength(2)
   const decision = rows.find((row) => row.textContent?.includes("Decisions"))!
   const chat = rows.find((row) => row !== decision)!
   const decode = (row: Element) => row.querySelector('[data-label="Decode (tok/s)"]')?.textContent
   expect(decode(decision)).toBe("—")
-  expect(decode(chat)).not.toBe("—")
+  expect(decode(chat)).toBe("42")
+  expect(chat.querySelector('[data-label="Prefill (tok/s)"]')?.textContent).toBe("300")
+  expect(chat.querySelector('[data-label="First token"]')?.textContent).toBe("650 ms")
   await act(async () => decision.querySelector("button")!.click())
   const sheet = document.querySelector('[role="dialog"]')!.textContent
   expect(sheet).toContain("Latency vs prompt tokens")
   expect(sheet).not.toContain("Decode speed by context")
+})
+
+test("a peer that never responds does not delay this node's rows or its next poll", async () => {
+  const { reads } = await mount("/usage", { slowPeer: true })
+  jest.useFakeTimers()
+  await click("Speed")
+  expect(reads).toContain(speedPath(GPU))
+  expect(buttons("cloud/test-model")).toHaveLength(1)
+  reads.length = 0
+  await act(async () => jest.advanceTimersByTime(60_000))
+  expect(reads).toEqual([speedPath(SELF_NODE)])
+})
+
+test("a removed endpoint closes the sheet and refreshes its node", async () => {
+  const { reads } = await mount("/usage?view=speed", { detail: "missing" })
+  reads.length = 0
+  await click("local/test-model")
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  expect(document.body.textContent).toContain("This endpoint was reset or removed.")
+  expect(buttons("local/test-model")).toHaveLength(0)
+  expect(reads).toEqual([speedPath(GPU)])
+})
+
+test("closing a sheet cancels its pending points request", async () => {
+  const { details } = await mount("/usage?view=speed", { detail: "pending" })
+  await click("local/test-model")
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Loading measurements")
+  expect(details[0]?.signal?.aborted).toBe(false)
+  await click("Close")
+  expect(details[0]?.signal?.aborted).toBe(true)
 })

@@ -12,14 +12,13 @@ import { useSpeed, type NodeSpeed } from "@/headless/use-speed"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
 import type { SpeedEndpoint } from "@/speed/api"
-import { decodeTps, prefillTps, ttft } from "@/speed/model"
 import { useApp } from "@/store"
 import { coverageSummary } from "@/usage/text"
 import { relativeTime } from "@/apps/text"
 
 const STATUS = {
   measured: ["Measured", "Based on recent responses from this endpoint."],
-  stale: ["Stale", "Based on older responses. Speed may have changed."],
+  stale: ["Stale", "Few recent responses count toward this estimate."],
   prior: ["Prior", "A starting estimate, not yet measured on this endpoint."],
   unknown: ["Unknown", "Not enough data to estimate speed."],
 } as const
@@ -40,10 +39,10 @@ function EndpointRow({ endpoint: e, open }: { endpoint: SpeedEndpoint; open: () 
         {e.kind === "decision" && <Badge variant="outline" title="Decision replies arrive whole, so Caudra times only their latency.">Decisions</Badge>}
         {e.origin && <div className="break-all text-xs text-muted-foreground">{e.origin}</div>}
       </Td>
-      <Td label={PREFILL}>{rate(prefillTps(e.theta, e.reference_context, 0))}</Td>
-      <Td label={DECODE}>{rate(e.decodes ? decodeTps(e.theta, e.reference_context) : null)}</Td>
+      <Td label={PREFILL}>{rate(e.rates?.prefill_tps ?? null)}</Td>
+      <Td label={DECODE}>{rate(e.rates?.decode_tps ?? null)}</Td>
       <Td label="Overhead">{duration(e.theta?.overhead ?? null)}</Td>
-      <Td label="First token">{duration(ttft(e.theta, e.reference_context, 0))}</Td>
+      <Td label="First token">{duration(e.ttft_s)}</Td>
       <Td label="Spread">{e.spread ? `${number.format(e.spread.p10)}×–${number.format(e.spread.p90)}×` : "—"}</Td>
       <Td label="Status">
         <Badge variant="secondary" title={`${hint} Confidence: ${Math.round(e.confidence * 100)}%.`}>{status}</Badge>
@@ -78,7 +77,8 @@ function ResetSpeed({ node, endpoint, refresh }: { node: NodeSpeed; endpoint?: S
 }
 
 export function SpeedView({ only }: { only?: NodeId }) {
-  const { nodes, error, refresh } = useSpeed(only, usePageVisible())
+  const { nodes, total, error, refresh } = useSpeed(only, usePageVisible())
+  const [removed, setRemoved] = useState(false)
   const [selected, select] = useState<{ node: NodeId; id: number } | null>(null)
   const node = nodes?.find((row) => row.node === selected?.node)
   const endpoint = node?.endpoints.find((e) => e.id === selected?.id)
@@ -86,24 +86,27 @@ export function SpeedView({ only }: { only?: NodeId }) {
   return (
     <div className="flex min-w-0 flex-col gap-4">
       {error && <Notice tone="danger">{error}</Notice>}
+      {removed && <Notice tone="info" role="status">This endpoint was reset or removed.</Notice>}
       {!nodes && !error && <p role="status">Loading speed estimates…</p>}
       {nodes && <div className="rounded-md border px-3 py-2 text-sm text-muted-foreground">
-        {!nodes.length ? "Node unavailable." : coverageSummary(included.length, nodes.length)}
+        {!total ? "Node unavailable." : coverageSummary(included.length, total)}
         {nodes.map((row) => row.problem && <p key={row.node}><strong>{row.label}:</strong> {row.problem}</p>)}
       </div>}
       {included.map((row) => (
         <Card key={row.node} size="sm">
-          <CardHeader><CardTitle>{row.label}</CardTitle>{row.canReset && row.endpoints.length > 0 && <CardAction><ResetSpeed node={row} refresh={refresh} /></CardAction>}</CardHeader>
+          <CardHeader><CardTitle>{row.label}</CardTitle>{row.canReset && row.endpoints.length > 0 && <CardAction><ResetSpeed node={row} refresh={() => refresh(row.node)} /></CardAction>}</CardHeader>
           <CardContent className="overflow-x-auto">
             {!row.endpoints.length ? <p className="text-sm text-muted-foreground">{EMPTY}</p> : <StackTable aria-label={`Model speeds on ${row.label}`}>
-              <caption className="pb-2 text-left text-xs text-muted-foreground">Rates and first-token times use each endpoint’s typical prompt length, without cached input.</caption>
+              <caption className="pb-2 text-left text-xs text-muted-foreground">Rates and first-token times use a typical uncached prompt. Spread estimates the range of actual time divided by predicted time.</caption>
               <StackHead><Th numeric={false}>Model</Th>{[PREFILL, DECODE, "Overhead", "First token", "Spread", "Status", "Samples", "Last used"].map((label) => <Th key={label}>{label}</Th>)}</StackHead>
-              <StackBody>{row.endpoints.map((e) => <EndpointRow key={e.id} endpoint={e} open={() => select({ node: row.node, id: e.id })} />)}</StackBody>
+              <StackBody>{row.endpoints.map((e) => <EndpointRow key={e.id} endpoint={e} open={() => { setRemoved(false); select({ node: row.node, id: e.id }) }} />)}</StackBody>
             </StackTable>}
           </CardContent>
         </Card>
       ))}
-      {node && endpoint && <SpeedDetail endpoint={endpoint} node={node.label} close={() => select(null)} reset={node.canReset && <ResetSpeed node={node} endpoint={endpoint} refresh={() => { select(null); refresh() }} />} />}
+      {node && endpoint && <SpeedDetail key={`${node.node}/${endpoint.id}`} endpoint={endpoint} node={node.node} label={node.label} close={() => select(null)}
+        missing={() => { setRemoved(true); select(null); refresh(node.node) }}
+        reset={node.canReset && <ResetSpeed node={node} endpoint={endpoint} refresh={() => { select(null); refresh(node.node) }} />} />}
     </div>
   )
 }

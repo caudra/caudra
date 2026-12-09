@@ -18,7 +18,7 @@ test("resetting one endpoint keeps measurements for the other provider and the d
     const db = new Database(path, {create: false})
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON')
     const endpoint = db.prepare("INSERT INTO speed_endpoints (kind, provider, origin, tier, model, fast, last_used) VALUES (?, ?, '', '', ?, 0, ?)")
-    const sample = db.prepare("INSERT INTO speed_samples (endpoint, recorded_at, purpose, effort, outcome, flags, in_flight, head_us, first_event_us, first_content_us, last_content_us, done_us, content_events, thinking_bytes, input, cache_read, cache_write, output, reasoning, predicted_ttft_us, predicted_total_us) VALUES (?, ?, ?, NULL, 0, ?, 1, 100000, ?, 120000, ?, ?, ?, 0, 120, 0, 0, ?, 0, 150000, ?)")
+    const sample = db.prepare("INSERT INTO speed_samples (endpoint, recorded_at, purpose, effort, outcome, flags, head_us, first_event_us, first_content_us, last_content_us, done_us, content_events, thinking_bytes, input, cache_read, cache_write, output, reasoning, predicted_ttft_us, predicted_total_us) VALUES (?, ?, ?, NULL, 0, ?, 100000, ?, 120000, ?, ?, ?, 0, 120, 0, 0, ?, 0, 150000, ?)")
     db.transaction(() => {
       const now = Date.now()
       for (const provider of ['anthropic', 'openai']) {
@@ -39,6 +39,8 @@ test("resetting one endpoint keeps measurements for the other provider and the d
   await expect(decision).toContainText("Decisions")
   await expect(decision.locator('[data-label="Decode (tok/s)"]')).toHaveText("—")
   await target.click()
+  await page.getByRole("button", { name: "View as tables" }).click()
+  await expect(page.getByRole("table", { name: "Predicted vs. actual time" }).getByText("Measured")).toBeVisible()
   await page.getByRole("button", { name: "Reset endpoint" }).click()
   await page.getByRole("alertdialog").getByRole("button", { name: "Reset", exact: true }).click()
   await expect(target).toHaveCount(0)

@@ -1,18 +1,11 @@
 import type { SpeedPoint, SpeedTheta } from "@/speed/api"
 
-const positive = (value: number) => Number.isFinite(value) && value > 0 ? value : null
-const prefillSeconds = (t: SpeedTheta, u: number, r: number) => t.prefill * u + t.prefill_context * u * (r + u / 2) / 1000
-
-export function ttft(t: SpeedTheta | null, uncached: number, cached: number) {
-  return t && positive(t.overhead + prefillSeconds(t, uncached, cached) + t.cached * cached)
-}
-
-export function prefillTps(t: SpeedTheta | null, uncached: number, cached: number) {
-  return t && positive(uncached / prefillSeconds(t, uncached, cached))
+export function ttft(t: SpeedTheta | null, u: number, r: number) {
+  return t && (t.overhead + t.prefill * u + t.prefill_context * u * (r + u / 2) / 1000 + t.cached * r)
 }
 
 export function decodeTps(t: SpeedTheta | null, context: number) {
-  return t && positive(1 / (t.decode + t.decode_context * context / 1000))
+  return t && 1 / Math.max(t.decode + t.decode_context * context / 1000, 1e-6)
 }
 
 export function median(values: readonly number[]) {
