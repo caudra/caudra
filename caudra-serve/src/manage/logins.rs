@@ -794,7 +794,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use caudra_config::providers::Protocol;
+    use caudra_config::providers::{Protocol, custom_provider_def};
     use caudra_providers::copilot_auth::EnterpriseHostError;
     use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
 
@@ -1004,13 +1004,15 @@ mod tests {
 
     #[test]
     fn a_provider_the_hub_defined_offers_no_login() {
-        define_hub_providers(vec![CustomProvider {
-            slug: HUB_SLUG.to_owned(),
-            name: HUB_SLUG.to_owned(),
-            protocol: Protocol::Openai,
-            base_url: HUB_URL.to_owned(),
-            models: Vec::new(),
-        }]);
+        let defined = custom_provider_def(
+            HUB_SLUG,
+            HUB_SLUG.to_owned(),
+            Protocol::Openai,
+            HUB_URL.to_owned(),
+            Vec::new(),
+            false,
+        );
+        define_hub_providers(vec![CustomProvider::of(HUB_SLUG, &defined).unwrap()]);
         let begin = Begin {
             provider: HUB_SLUG.to_owned(),
             method: LoginMethod::ApiKey,

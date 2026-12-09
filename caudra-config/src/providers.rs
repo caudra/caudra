@@ -346,6 +346,16 @@ impl From<PurposeModels> for OneOrMany {
 }
 
 impl PurposeModels {
+    /// `prefixes` as the file writes them, a bare string for one, `None`
+    /// for none or for a blank one.
+    pub fn new(prefixes: Vec<String>) -> Option<Self> {
+        let value = match <[String; 1]>::try_from(prefixes) {
+            Ok([prefix]) => OneOrMany::One(prefix),
+            Err(prefixes) => OneOrMany::Many(prefixes),
+        };
+        Self::try_from(value).ok()
+    }
+
     /// The id that wins the slot when several are declared.
     pub fn preferred(&self) -> Option<&str> {
         self.0.as_slice().first().map(String::as_str)

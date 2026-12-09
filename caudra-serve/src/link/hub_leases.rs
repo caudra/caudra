@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::str::FromStr;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -18,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::ModelClass as EndpointClass;
-use caudra_config::providers::{PROVIDERS_FILE, Protocol, ProvidersFile};
+use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::LinkError;
 use caudra_link::control::{
     Control, HubCredential, HubCredentialKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
@@ -47,6 +46,7 @@ use tokio::sync::watch;
 use self::mcp::{McpFrom, McpScreen};
 use self::variables::VariablesFrom;
 use super::hub_credentials::{LEASE_BUSY, LEASE_NOT_LEASABLE, adopt_retired};
+use super::hub_providers::received;
 use crate::manage::Managers;
 
 mod mcp;
@@ -1228,28 +1228,21 @@ fn screen(defined: Vec<HubProvider>) -> (Vec<CustomProvider>, Vec<RefusedProvide
     let mut taken: Vec<CustomProvider> = Vec::new();
     let mut refused = Vec::new();
     for (position, provider) in defined.into_iter().enumerate() {
-        let code = if position >= MAX_HUB_PROVIDERS {
-            Some(REFUSED_TOO_MANY)
+        let slug = provider.slug.clone();
+        let screened = if position >= MAX_HUB_PROVIDERS {
+            Err(REFUSED_TOO_MANY)
         } else if let Some(code) = provider.problem() {
-            Some(code)
-        } else if names_own_provider(&provider.slug)
-            || taken.iter().any(|kept| kept.slug == provider.slug)
-        {
-            Some(REFUSED_TAKEN)
+            Err(code)
+        } else if names_own_provider(&slug) || taken.iter().any(|kept| kept.slug == slug) {
+            Err(REFUSED_TAKEN)
         } else {
-            None
+            received(provider)
         };
-        match (code, Protocol::from_str(&provider.protocol)) {
-            (None, Ok(protocol)) => taken.push(CustomProvider {
-                slug: provider.slug,
-                name: provider.name,
-                protocol,
-                base_url: provider.base_url,
-                models: provider.models,
-            }),
-            (code, _) => refused.push(RefusedProvider {
-                slug: provider.slug,
-                code: code.unwrap_or(REFUSED_PROTOCOL).to_owned(),
+        match screened {
+            Ok(provider) => taken.push(provider),
+            Err(code) => refused.push(RefusedProvider {
+                slug,
+                code: code.to_owned(),
             }),
         }
     }
@@ -1616,6 +1609,7 @@ mod tests {
     use caudra_link::{
         AddressKind, HubPin, HubTrust, LinkError, Management, NodeIdentity, TrustState,
     };
+    use caudra_providers::Model;
     use caudra_providers::credentials::hub::HubLeases as _;
     use caudra_storage::credentials::CredentialName;
     use caudra_storage::paths::config_dir_path;
@@ -1625,6 +1619,9 @@ mod tests {
         Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HUB_LEASES_FILE, HUB_LEASES_VERSION, HubLeases,
         LEASE_BUSY, LEASE_TERM, LEASE_WITHDRAWN, PRE_NODE_ID_HUB_LEASES_VERSION, Stored, Told,
         decode, millis, screen, screen_endpoints, withdrawn,
+    };
+    use crate::link::hub_providers::tests::{
+        NINFER, NINFER_EFFORTS, NINFER_MODEL, NINFER_OUTPUT, NINFER_WINDOW, ninfer, told,
     };
     use crate::manage::Managers;
     use crate::test_server::private_dir;
@@ -1640,6 +1637,10 @@ mod tests {
     const KEY: &str = "sk-canary-key";
     const REQUEST: &str = "request-one";
     const NOW_MS: u64 = 1_800_000_000_000;
+    const CHANGED_OUTPUT: u32 = 16_384;
+    /// A level above any the hub's models declare.
+    const UNDECLARED_EFFORT: &str = "max";
+    const SNAPPED_EFFORT: &str = "xhigh";
     const DEFINED: &str = "ninfer";
     const DEFINED_URL: &str = "https://ninfer.example.com/v1";
     const DEFINED_PROTOCOL: &str = "openai";
@@ -1863,7 +1864,12 @@ mod tests {
             name: slug.to_owned(),
             protocol: DEFINED_PROTOCOL.to_owned(),
             base_url: DEFINED_URL.to_owned(),
-            models: Vec::new(),
+            discover_models: true,
+            default_model: None,
+            purposes: BTreeMap::new(),
+            model_defaults: None,
+            model_list: Vec::new(),
+            unknown: BTreeMap::new(),
         }
     }
 
@@ -2075,6 +2081,42 @@ mod tests {
         node.leases.recheck_management();
         assert!(ProvidersConfig::load().get(DEFINED).is_none());
         assert!(node.leases.assigned().is_empty());
+    }
+
+    /// What the hub declares of its provider's models is what the node's
+    /// models read, each change the hub tells included, and a level the
+    /// models never declared snaps onto their ladder instead of reaching the
+    /// endpoint. The node never reads a key variable for it.
+    #[test]
+    fn a_hub_provider_brings_its_model_facts_and_each_change() {
+        let node = Node::managed();
+        let mut definition = ninfer();
+        let spec = format!("{NINFER}/{NINFER_MODEL}");
+
+        node.told_defined(vec![keyless(NINFER)], vec![told(&definition).unwrap()]);
+        let model = Model::from_spec(&spec).unwrap();
+        definition
+            .model_defaults
+            .as_mut()
+            .unwrap()
+            .max_output_tokens = Some(CHANGED_OUTPUT);
+        node.told_defined(vec![keyless(NINFER)], vec![told(&definition).unwrap()]);
+        let changed = Model::from_spec(&spec).unwrap();
+
+        assert_eq!(
+            (model.context_window, model.max_output_tokens),
+            (NINFER_WINDOW, Some(NINFER_OUTPUT))
+        );
+        assert_eq!(model.reasoning_options().efforts(), NINFER_EFFORTS);
+        assert_eq!(
+            model.reasoning_options().snap(UNDECLARED_EFFORT),
+            Some(SNAPPED_EFFORT)
+        );
+        assert!(model.supports_cache_breakpoints());
+        assert_eq!(changed.max_output_tokens, Some(CHANGED_OUTPUT));
+        let held = ProvidersConfig::load();
+        assert!(held.is_hub_defined(NINFER));
+        assert!(held.get(NINFER).unwrap().api_key_env.is_none());
     }
 
     /// A definition that none of the credentials told with it belongs to is

@@ -66,6 +66,10 @@ const REFUSALS: Record<string, string> = {
   unknown_protocol: "the node does not know its protocol",
   invalid_base_url: "its base URL is not one the node accepts",
   invalid_models: "it declares too many models, or a model name that is too long",
+  invalid_definition: "it holds a field the node does not read",
+  invalid_model_fields: "a model option is out of range, such as a context window, price, or reasoning level",
+  invalid_purposes: "its fast or best models are not valid model names",
+  invalid_default_model: "its default model is empty or too long",
   too_many_providers: `the node takes at most ${MAX_HUB_PROVIDERS} custom providers from this server`,
 }
 /** Why the node refused one of the hub's custom providers, for the node's credentials page. */

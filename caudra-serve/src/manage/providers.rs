@@ -765,6 +765,7 @@ mod tests {
 
     use caudra_config::providers::{HIDDEN_API_KEY, PROVIDERS_FILE, PROVIDERS_FORMAT};
     use caudra_link::identity::{Encoded, Locator};
+    use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
     use caudra_storage::auth::ProviderCredentials;
     use caudra_storage::credentials::{
         AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret,
@@ -828,6 +829,8 @@ strategy = "drain"
     const TENURE: Locator = Encoded([1; 16]);
     const STALE_REVISION: &str = "0000";
     const REVISION_FIELD: &str = "revision";
+    const NINFER_OUTPUT: u64 = 32_768;
+    const NINFER_EFFORTS: [&str; 4] = ["none", "low", "medium", "xhigh"];
 
     /// Whether this run is the one in a config of its own, else runs `test`
     /// there.
@@ -1213,6 +1216,33 @@ strategy = "drain"
                 .unwrap()
                 .is_empty()
         );
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A provider the managing hub defines lists the whole definition the
+    /// hub lent, model facts included, and no variable to read a key from.
+    #[test]
+    fn a_hub_defined_provider_lists_the_whole_definition_it_was_lent() {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let lent = ProvidersFile::load().unwrap().get(SLUG).cloned().unwrap();
+        write_providers("");
+        define_hub_providers(vec![CustomProvider::of(SLUG, &lent).unwrap()]);
+        let node = Node::start();
+
+        let list = node.list();
+
+        let ninfer = listed(&list, SLUG);
+        let defaults = &ninfer["definition"]["model_defaults"];
+        assert_eq!(ninfer["kind"], HUB_DEFINED_KIND);
+        assert_eq!(defaults["max_output_tokens"], NINFER_OUTPUT);
+        assert_eq!(
+            defaults["reasoning_options"][0]["values"],
+            json!(NINFER_EFFORTS)
+        );
+        assert!(ninfer["definition"]["api_key_env"].is_null());
         println!("{OWN_CONFIG_DONE}");
     }
 

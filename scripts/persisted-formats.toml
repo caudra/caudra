@@ -149,7 +149,11 @@ name = "link-hub-provider"
 path = "caudra-link/src/control.rs"
 const = "HUB_PROVIDER_VERSION"
 # v1 is the shape of a custom provider a hub defines for a node in its
-# `hub_lending` message. A node refuses a definition of another version.
+# `hub_lending` message: name, protocol, base URL, and model ids.
+# v2 lends the whole definition but for how it signs in: whether the node
+# discovers models, the default model, purposes, model defaults, and each
+# model with its facts under `model_list`, so a v1 node still decodes it.
+# A node refuses a definition of another version.
 kind = "protocol"
 
 [[tracked]]
