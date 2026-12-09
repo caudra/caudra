@@ -32,7 +32,7 @@ chacha20 = { version = "0.10", default-features = false, features = ["rng", "xch
 cipher = { version = "0.5", default-features = false, features = ["block-padding", "stream-wrapper"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "env", "help", "std", "suggestions", "usage"] }
-cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
+cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crossterm = { path = "../vendor/crossterm", features = ["osc52"] }
@@ -90,7 +90,7 @@ phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm", "sse"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
-pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
+pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 rand = { version = "0.10" }
@@ -132,7 +132,7 @@ unic-langid-impl = { version = "0.9", default-features = false, features = ["ser
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", default-features = false, features = ["std", "v4", "v7"] }
-wasmtime-internal-core = { version = "50", default-features = false, features = ["anyhow", "serde", "std"] }
+wasmtime-internal-core = { version = "51", default-features = false, features = ["anyhow", "serde", "std"] }
 winnow = { version = "1" }
 writeable = { version = "0.6", default-features = false, features = ["alloc"] }
 yoke = { version = "0.8", features = ["derive", "serde"] }
@@ -159,7 +159,7 @@ chacha20 = { version = "0.10", default-features = false, features = ["rng", "xch
 cipher = { version = "0.5", default-features = false, features = ["block-padding", "stream-wrapper"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_builder = { version = "4", default-features = false, features = ["color", "env", "help", "std", "suggestions", "usage"] }
-cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
+cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crossterm = { path = "../vendor/crossterm", features = ["osc52"] }
@@ -220,7 +220,7 @@ pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
-pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
+pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 quote = { version = "1" }
@@ -266,7 +266,7 @@ unic-langid-impl = { version = "0.9", default-features = false, features = ["ser
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", default-features = false, features = ["std", "v4", "v7"] }
-wasmtime-internal-core = { version = "50", default-features = false, features = ["anyhow", "serde", "std"] }
+wasmtime-internal-core = { version = "51", default-features = false, features = ["anyhow", "serde", "std"] }
 winnow = { version = "1" }
 writeable = { version = "0.6", default-features = false, features = ["alloc"] }
 yoke = { version = "0.8", features = ["derive", "serde"] }
