@@ -30,6 +30,7 @@ use caudra_providers::provider::provider_for_slug;
 use caudra_providers::{ContentBlock, Message, Model, RequestOptions, Timeouts};
 use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::{ItemId, SessionId};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use serde::Deserialize;
 use serde_json::json;
 use tempfile::TempDir;
@@ -346,7 +347,7 @@ async fn replay(model: &Model, case: &Case, digest: &Digest) -> Result<Report, S
             SYSTEM,
             &tools,
             &events,
-            RequestOptions::default().clamped(model),
+            RequestOptions::for_purpose(LedgerPurpose::Learning.storage_name()).clamped(model),
             None,
         )
         .await

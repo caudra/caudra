@@ -1607,6 +1607,7 @@ impl<'h> Agent<'h> {
                 &self.model_policy,
             )
             .map(Arc::new),
+            purpose: self.opts.purpose,
         };
 
         // One budget for every attachment the turn carries, spent in the order
@@ -2954,7 +2955,13 @@ impl<'h> Agent<'h> {
                 &self.event_tx,
                 &self.cancel,
                 &self.retry_now,
-                self.opts.clone(),
+                RequestOptions {
+                    purpose: self
+                        .opts
+                        .purpose
+                        .or(Some(LedgerPurpose::Chat.storage_name())),
+                    ..self.opts.clone()
+                },
                 self.cache_key.as_ref(),
                 self.speculative.as_ref(),
                 CallIds::new(self.history.call_ids(), &self.call_ids),
@@ -8715,12 +8722,14 @@ mod tests {
         output: 7,
         cache_creation: 3,
         cache_read: 5,
+        reasoning: 0,
     };
     const MAIN_REQUEST_USAGE: TokenUsage = TokenUsage {
         input: 73,
         output: 11,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
     const LARGE_CONTEXT: u64 = 170_000;
     const AUTH_ERROR_MESSAGE: &str = "expired";

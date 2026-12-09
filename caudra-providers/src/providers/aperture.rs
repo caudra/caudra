@@ -359,7 +359,7 @@ enum Route {
     Gateway(ResolvedAuth),
 }
 
-fn resolve_base_url() -> Result<String, AgentError> {
+pub(crate) fn resolve_base_url() -> Result<String, AgentError> {
     if let Ok(url) = std::env::var(HOST_ENV)
         && !url.trim().is_empty()
     {

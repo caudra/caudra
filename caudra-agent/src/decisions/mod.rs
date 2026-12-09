@@ -1324,6 +1324,7 @@ fn token_usage(usage: &Usage) -> TokenUsage {
         output: usage.output_tokens,
         cache_creation: usage.cache_write_tokens,
         cache_read: usage.cache_read_tokens,
+        reasoning: 0,
     }
 }
 

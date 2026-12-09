@@ -8,6 +8,7 @@ use caudra_providers::{
     Timeouts, TokenUsage,
 };
 use caudra_storage::sessions::{normalize_title, truncate_title};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::json;
 use tracing::warn;
 
@@ -87,7 +88,7 @@ async fn generate(
         &tools,
         None,
         cancel,
-        RequestOptions::default(),
+        RequestOptions::for_purpose(LedgerPurpose::Title.storage_name()),
         None,
     );
     let response = futures_lite::future::race(request, async {

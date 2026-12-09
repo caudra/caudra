@@ -2,6 +2,7 @@
 //! why it moved, and what is left when every candidate is spent.
 
 use serde::{Deserialize, Serialize};
+use strum::IntoStaticStr;
 
 use super::quota::WindowKind;
 use crate::model::Billing;
@@ -14,8 +15,11 @@ pub enum SelectionMode {
 }
 
 /// Where a credential stands against the switching thresholds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum CredentialTier {
     /// At or above `prefer_below` in every watched window.
     Healthy,
