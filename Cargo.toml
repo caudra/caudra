@@ -375,7 +375,7 @@ include_dir = "0.7"
 mlua = { version = "0.12", features = ["luau", "async", "send", "serde", "macros"] }
 # The fork carries optional `mcp`/`cli` features, the disjunctive-action label fix and `keep_graph` until upstream takes them.
 tla-checker = { git = "https://github.com/tensorninja/tla-rs", rev = "807f334a2825cd6f225fc9a61870d1ab6e4acd86", default-features = false }
-notify = { version = "=9.0.0-rc.6", default-features = false, features = ["flume", "macos_fsevent"] }
+notify = { version = "=9.0.0", default-features = false, features = ["flume", "macos_fsevent"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 shell-words = "1"
 agent-client-protocol-schema = { version = "1", features = ["unstable_end_turn_token_usage", "unstable_session_fork", "unstable_subagents"] }
