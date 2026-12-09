@@ -39,7 +39,7 @@ const PUBLIC_SUBDOMAIN_SUFFIX: &str = ".github.com";
 const GHE_COM_SUFFIX: &str = ".ghe.com";
 const LABEL_SEPARATOR: char = '.';
 pub(crate) const PUBLIC_GRAPHQL_URL: &str = "https://api.github.com/graphql";
-const PUBLIC_USER_URL: &str = "https://api.github.com/user";
+const PUBLIC_REST_ROOT: &str = "https://api.github.com";
 const ENTERPRISE_REST_PREFIX: &str = "https://api.";
 const USER_PATH: &str = "/user";
 const GITHUB_JSON_CONTENT_TYPE: &str = "application/vnd.github+json";
@@ -227,11 +227,18 @@ impl CopilotAccount {
 
     fn user_url(&self) -> String {
         match self {
-            Self::Public => PUBLIC_USER_URL.to_owned(),
-            Self::Enterprise(host) => {
-                format!("{ENTERPRISE_REST_PREFIX}{}{USER_PATH}", host.as_str())
-            }
+            Self::Public => rest_url(None, USER_PATH),
+            Self::Enterprise(host) => rest_url(Some(host), USER_PATH),
         }
+    }
+}
+
+/// `path` on the GitHub REST API of the account at `host`, `None` being
+/// public GitHub.
+pub(crate) fn rest_url(host: Option<&EnterpriseHost>, path: &str) -> String {
+    match host {
+        None => format!("{PUBLIC_REST_ROOT}{path}"),
+        Some(host) => format!("{ENTERPRISE_REST_PREFIX}{}{path}", host.as_str()),
     }
 }
 
@@ -1070,7 +1077,7 @@ mod tests {
         assert!(message(error).contains(&format!("caudra auth login {ENTERPRISE_SLUG}")));
     }
 
-    #[test_case(CopilotAccount::Public, PUBLIC_USER_URL ; "public")]
+    #[test_case(CopilotAccount::Public, "https://api.github.com/user" ; "public")]
     #[test_case(CopilotAccount::Enterprise(enterprise_host()), "https://api.myco.ghe.com/user" ; "enterprise")]
     fn identity_is_read_from_the_accounts_own_api(account: CopilotAccount, expected: &str) {
         assert_eq!(account.user_url(), expected);

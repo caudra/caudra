@@ -5,7 +5,7 @@ use std::time::Duration;
 use caudra_config::client::HttpClient;
 use flume::Sender;
 use futures_lite::io::BufReader;
-use http::Request;
+use http::{Request, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -18,12 +18,13 @@ use crate::manifest::ManifestRegistry;
 use crate::model::{Billing, Model, ModelInfo, ModelPricing, lookup_entry};
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::{
-    AgentError, CacheKey, Message, ProviderEvent, ReasoningOption, ReasoningOptions,
+    AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningOption, ReasoningOptions,
     RequestOptions, StreamResponse, ThinkingConfig,
 };
 
 pub mod auth;
 pub mod decisions;
+mod usage;
 
 use auth::CopilotIdentity;
 
@@ -570,6 +571,20 @@ fn models_request(auth: &CopilotAuth) -> Result<Request<Vec<u8>>, AgentError> {
     .body(Vec::new())?)
 }
 
+/// GitHub's REST API takes the OAuth token under the `token` scheme here and
+/// refuses `Bearer`.
+fn quota_request(creds: &auth::CopilotCredentials) -> Result<Request<Vec<u8>>, AgentError> {
+    Ok(
+        Request::get(auth::rest_url(creds.host.as_ref(), usage::QUOTA_PATH))
+            .header("authorization", format!("token {}", creds.token))
+            .header("accept", "application/json")
+            .header(EDITOR_VERSION, EDITOR_VERSION_HEADER)
+            .header(API_VERSION, API_VERSION_HEADER)
+            .header("user-agent", super::user_agent())
+            .body(Vec::new())?,
+    )
+}
+
 async fn discover_api_endpoint(client: &HttpClient, token: &str, graphql_url: &str) -> String {
     match try_discover_api_endpoint(client, token, graphql_url).await {
         Ok(endpoint) => endpoint,
@@ -798,6 +813,26 @@ impl Provider for Copilot {
             Endpoint::Responses => crate::ReasoningTransport::OpenAiResponses,
             Endpoint::ChatCompletions => crate::ReasoningTransport::OpenAiChatCompletions,
         }
+    }
+
+    /// GitHub's own reading of the account's Copilot quota. A token a
+    /// provider script resolved names no GitHub account, so it has none.
+    fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
+        Box::pin(async move {
+            let AuthSource::Credential(creds) = &self.source else {
+                return Ok(None);
+            };
+            let mut response = self.client.send(quota_request(creds)?).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                return Err(AgentError::from_response(response).await);
+            }
+            let user: usage::CopilotUser =
+                serde_json::from_str(&response.body_mut().text().await?)?;
+            Ok(Some(user.into()))
+        })
     }
 
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
@@ -1323,6 +1358,23 @@ mod tests {
         assert_eq!(
             request.headers()["authorization"],
             format!("Bearer {TEST_TOKEN}")
+        );
+    }
+
+    #[test_case(None, "https://api.github.com/copilot_internal/user" ; "public")]
+    #[test_case(Some(ENTERPRISE_HOST), "https://api.myco.ghe.com/copilot_internal/user" ; "enterprise")]
+    fn the_quota_is_asked_of_the_accounts_own_github(host: Option<&str>, url: &str) {
+        let creds = auth::CopilotCredentials {
+            token: TEST_TOKEN.into(),
+            host: host.map(|host| auth::EnterpriseHost::parse(host).unwrap()),
+        };
+
+        let request = quota_request(&creds).unwrap();
+
+        assert_eq!(request.uri().to_string(), url);
+        assert_eq!(
+            request.headers()["authorization"],
+            format!("token {TEST_TOKEN}")
         );
     }
 
