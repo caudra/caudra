@@ -396,6 +396,13 @@ pub struct ForgetReport {
     pub nodes: usize,
 }
 
+impl ForgetReport {
+    fn add(&mut self, other: Self) {
+        self.entries += other.entries;
+        self.nodes += other.nodes;
+    }
+}
+
 /// What [`MemoryJournal::forget_as`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Forgot {
@@ -627,9 +634,10 @@ impl MemoryJournal {
     /// Moves a note from scope `from` to scope `to`: runs `effect`, which
     /// writes the file in `to` and removes it from `from`, while holding the
     /// write lock, then records `note` in `to` and its delete in `from` in the
-    /// same transaction, and moves the note's access counts along. Returns
-    /// both numbers, or `None` when `from` holds no live note of that name.
-    /// Refused when `to` already holds one.
+    /// same transaction, and moves the note's access counts along. The move
+    /// is kept as lineage, so a Forget reaches the note's history in `from`.
+    /// Returns both numbers, or `None` when `from` holds no live note of
+    /// that name. Refused when `to` already holds one.
     pub fn transfer(
         &self,
         from: &str,
@@ -675,10 +683,23 @@ impl MemoryJournal {
                 params![from, to, name],
             )?;
         }
+        let moved = written.zip(deleted);
+        if let Some((written, deleted)) = moved {
+            transaction.execute(
+                "INSERT INTO memory_transfers (from_scope, to_scope, name, from_seq, to_seq, \
+                 moved_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    from,
+                    to,
+                    name,
+                    sql_integer(deleted, SEQ_FIELD)?,
+                    sql_integer(written, SEQ_FIELD)?,
+                    created_ms
+                ],
+            )?;
+        }
         transaction.commit()?;
-        Ok(written
-            .zip(deleted)
-            .map(|(written, deleted)| [written, deleted]))
+        Ok(moved.map(|(written, deleted)| [written, deleted]))
     }
 
     /// Records changes found on disk under the rules [`Self::append`] skips
@@ -823,7 +844,8 @@ impl MemoryJournal {
     /// go too, so nothing can bring it back, with the conversation of every
     /// run that wrote it and of every dream that read its scope. A dream
     /// still running over the scope can then neither save its conversation
-    /// nor change memory.
+    /// nor change memory. The note's history goes the same way in every
+    /// scope it was moved here from.
     pub fn forget(
         &self,
         scope: &str,
@@ -901,60 +923,12 @@ impl MemoryJournal {
             });
         }
         effect()?;
-        let address = match Collection::from_scope(scope) {
-            Some(_) => format!("{scope}{SCOPE_SEPARATOR}{name}"),
-            None => name.to_owned(),
-        };
-        let mut runs: Vec<i64> = transaction
-            .prepare("SELECT run_id FROM memory_dream_scopes WHERE scope = ?1")?
-            .query_map([scope], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        let origins: Vec<String> = transaction
-            .prepare("SELECT DISTINCT origin FROM memory_entries WHERE scope = ?1 AND name = ?2")?
-            .query_map(params![scope, name], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        runs.extend(origins.iter().filter_map(|origin| {
-            match EntryOrigin::from_storage_name(origin)? {
-                EntryOrigin::Learner(run) | EntryOrigin::Dream(run) => Some(run),
-                _ => None,
-            }
-        }));
-        transaction.execute(
-            "UPDATE memory_dream_scopes SET forgotten = 1 WHERE scope = ?1",
-            [scope],
-        )?;
-        let runs = Value::from(runs).to_string();
-        transaction.execute(
-            "DELETE FROM learning_edits WHERE path = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
-            params![address, runs],
-        )?;
-        transaction.execute(
-            "DELETE FROM learning_transcripts WHERE run_id IN (SELECT value FROM json_each(?1))",
-            [runs],
-        )?;
-        let nodes = transaction.execute(
-            "DELETE FROM memory_nodes WHERE scope = ?1 AND idx >= \
-             ((SELECT min(seq) FROM memory_entries WHERE scope = ?1 AND name = ?2) >> level)",
-            params![scope, name],
-        )?;
-        let entries = transaction.execute(
-            "UPDATE memory_entries SET body = '', heading = '', hash = NULL, forgotten = 1, \
-             model = NULL, evidence = NULL WHERE scope = ?1 AND name = ?2 AND forgotten = 0",
-            params![scope, name],
-        )?;
-        for table in NOTE_SIDE_TABLES {
-            transaction.execute(
-                &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
-                params![scope, name],
-            )?;
-        }
-        transaction.execute(memory_index::FORGET_ROWS, params![scope, name])?;
+        let mut report = blank(&transaction, scope, name, i64::MAX)?;
+        drop_side_rows(&transaction, scope, name)?;
+        report.add(erase_lineage(&transaction, scope, name)?);
         let version = memory_sync::erased(&transaction, scope, name, intent, erasing)?;
         transaction.commit()?;
-        Ok(Forgot::Erased {
-            report: ForgetReport { entries, nodes },
-            version,
-        })
+        Ok(Forgot::Erased { report, version })
     }
 
     /// Deletes the scope's whole journal and tree. Returns how many entries
@@ -970,6 +944,10 @@ impl MemoryJournal {
         for table in NOTE_SIDE_TABLES {
             transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [scope])?;
         }
+        transaction.execute(
+            "DELETE FROM memory_transfers WHERE from_scope = ?1 OR to_scope = ?1",
+            [scope],
+        )?;
         transaction.commit()?;
         Ok(entries as u64)
     }
@@ -1116,6 +1094,125 @@ impl MemoryJournal {
             .query_and_then(params, read)?
             .collect()
     }
+}
+
+/// Blanks the entries of note `name` in `scope` numbered up to `through`
+/// and drops every node whose range ends after the first of them, with the
+/// learned edits of the note and the conversations of every run that wrote
+/// it and of every dream that read the scope.
+fn blank(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    name: &str,
+    through: i64,
+) -> Result<ForgetReport, MemoryJournalError> {
+    let address = match Collection::from_scope(scope) {
+        Some(_) => format!("{scope}{SCOPE_SEPARATOR}{name}"),
+        None => name.to_owned(),
+    };
+    let mut runs: Vec<i64> = transaction
+        .prepare("SELECT run_id FROM memory_dream_scopes WHERE scope = ?1")?
+        .query_map([scope], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let origins: Vec<String> = transaction
+        .prepare(
+            "SELECT DISTINCT origin FROM memory_entries WHERE scope = ?1 AND name = ?2 \
+             AND seq <= ?3",
+        )?
+        .query_map(params![scope, name, through], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    runs.extend(origins.iter().filter_map(|origin| {
+        match EntryOrigin::from_storage_name(origin)? {
+            EntryOrigin::Learner(run) | EntryOrigin::Dream(run) => Some(run),
+            _ => None,
+        }
+    }));
+    transaction.execute(
+        "UPDATE memory_dream_scopes SET forgotten = 1 WHERE scope = ?1",
+        [scope],
+    )?;
+    let runs = Value::from(runs).to_string();
+    transaction.execute(
+        "DELETE FROM learning_edits WHERE path = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+        params![address, runs],
+    )?;
+    transaction.execute(
+        "DELETE FROM learning_transcripts WHERE run_id IN (SELECT value FROM json_each(?1))",
+        [runs],
+    )?;
+    let nodes = transaction.execute(
+        "DELETE FROM memory_nodes WHERE scope = ?1 AND idx >= ((SELECT min(seq) \
+         FROM memory_entries WHERE scope = ?1 AND name = ?2 AND seq <= ?3) >> level)",
+        params![scope, name, through],
+    )?;
+    let entries = transaction.execute(
+        "UPDATE memory_entries SET body = '', heading = '', hash = NULL, forgotten = 1, \
+         model = NULL, evidence = NULL WHERE scope = ?1 AND name = ?2 AND seq <= ?3 \
+         AND forgotten = 0",
+        params![scope, name, through],
+    )?;
+    Ok(ForgetReport { entries, nodes })
+}
+
+/// Drops every row note `name` of `scope` keeps beside its entries.
+fn drop_side_rows(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    name: &str,
+) -> Result<(), MemoryJournalError> {
+    for table in NOTE_SIDE_TABLES {
+        transaction.execute(
+            &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
+            params![scope, name],
+        )?;
+    }
+    transaction.execute(memory_index::FORGET_ROWS, params![scope, name])?;
+    Ok(())
+}
+
+/// Erases what note `name` was before it reached `scope`, following its
+/// moves back: in each scope it came through, its history up to the move
+/// that took it on, and the sync of a collection hears of the Forget. A
+/// scope where a note of that name lives again since keeps that newer note
+/// and what it keeps beside it. Every move followed goes, and so do the
+/// moves out of `scope`, whose history is gone.
+fn erase_lineage(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    name: &str,
+) -> Result<ForgetReport, MemoryJournalError> {
+    let mut report = ForgetReport::default();
+    let mut arrivals = vec![(scope.to_owned(), i64::MAX)];
+    while let Some((into, through)) = arrivals.pop() {
+        let moves: Vec<(String, i64, i64)> = transaction
+            .prepare(
+                "SELECT from_scope, from_seq, to_seq FROM memory_transfers \
+                 WHERE to_scope = ?1 AND name = ?2 AND to_seq <= ?3",
+            )?
+            .query_map(params![into, name, through], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (from, from_seq, to_seq) in moves {
+            transaction.execute(
+                "DELETE FROM memory_transfers WHERE to_scope = ?1 AND to_seq = ?2",
+                params![into, to_seq],
+            )?;
+            if from != scope {
+                report.add(blank(transaction, &from, name, from_seq)?);
+                if !holds_live(transaction, &from, name)? {
+                    drop_side_rows(transaction, &from, name)?;
+                    memory_sync::erased(transaction, &from, name, None, Erasing::Erase)?;
+                }
+            }
+            arrivals.push((from, from_seq));
+        }
+    }
+    transaction.execute(
+        "DELETE FROM memory_transfers WHERE from_scope = ?1 AND name = ?2",
+        params![scope, name],
+    )?;
+    Ok(report)
 }
 
 fn holds_live(
@@ -1304,6 +1401,10 @@ mod tests {
     const SCOPE: &str = "project-a";
     const READER: &str = "session-a";
     const OTHER_SCOPE: &str = "project-b";
+    const COLLECTION_SCOPE: &str = "global/team";
+    const LINEAGE_ERASED: &str =
+        "a forget must erase the note's history in every scope it moved through";
+    const NEWER_NOTE_KEPT: &str = "a note of the name written after the move is another note";
     const SESSION: &str = "session-a";
     const NAME: &str = "build.md";
     const OTHER_NAME: &str = "style.md";
@@ -1488,6 +1589,50 @@ mod tests {
         assert_eq!(effects.get(), 1);
         assert!(journal.live(SCOPE, NAME).unwrap().is_none());
         assert_eq!(journal.live(OTHER_SCOPE, NAME).unwrap().unwrap().body, BODY);
+    }
+
+    fn forgotten_flags(journal: &MemoryJournal, scope: &str) -> Vec<bool> {
+        journal
+            .entries(scope, 0)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.forgotten)
+            .collect()
+    }
+
+    #[test]
+    fn forget_erases_the_history_of_every_scope_the_note_moved_through() {
+        let (_root, _state, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+        append(&journal, SCOPE, note(NAME, EDITED_BODY));
+        for (from, to) in [(SCOPE, COLLECTION_SCOPE), (COLLECTION_SCOPE, OTHER_SCOPE)] {
+            journal
+                .transfer(from, to, note(NAME, EDITED_BODY), &origin(), || Ok(()))
+                .unwrap()
+                .unwrap();
+        }
+        append(&journal, SCOPE, note(NAME, OTHER_BODY));
+
+        let report = journal.forget(OTHER_SCOPE, NAME, || Ok(())).unwrap();
+
+        assert_eq!(
+            [SCOPE, COLLECTION_SCOPE, OTHER_SCOPE].map(|scope| forgotten_flags(&journal, scope)),
+            [vec![true, true, true, false], vec![true, true], vec![true]],
+            "{LINEAGE_ERASED}"
+        );
+        assert_eq!(report.entries, 6, "{LINEAGE_ERASED}");
+        assert_eq!(
+            journal.live(SCOPE, NAME).unwrap().unwrap().body,
+            OTHER_BODY,
+            "{NEWER_NOTE_KEPT}"
+        );
+        let transfers: i64 = journal
+            .connection()
+            .query_row("SELECT count(*) FROM memory_transfers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(transfers, 0, "{LINEAGE_ERASED}");
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
 use caudra_storage::local_documents::MemoryFileStat;
-use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_collections::{Collection, CollectionStoreError, CreatedBy};
 use caudra_storage::memory_groups::{
     BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange, ScopedGroup,
 };
@@ -65,6 +65,8 @@ pub enum MemoryError {
     State(#[from] StorageError),
     #[error(transparent)]
     Journal(#[from] MemoryJournalError),
+    #[error(transparent)]
+    Collections(#[from] CollectionStoreError),
     #[error("memory note access failed: {0}")]
     Io(#[from] io::Error),
     #[error("{reason}")]
@@ -1131,7 +1133,7 @@ fn notes_dir(state: &StateDir, subdir: &Path) -> PathBuf {
 }
 
 /// The store open on `scope`, or a new one when none is or the one open
-/// reads another folder.
+/// reads another folder. A new store's scope gets its collection row.
 fn shared(
     state: &StateDir,
     scope: String,
@@ -1152,6 +1154,17 @@ fn shared(
         source,
         absence,
     )?);
+    let ensured = {
+        let journal = store.journal();
+        let rows = journal.collections();
+        match Collection::from_scope(&store.scope) {
+            Some(collection) => rows.ensure_shared(&collection, CreatedBy::System, None),
+            None => rows.ensure_local(&store.scope),
+        }
+    };
+    if let Err(error) = ensured {
+        warn!(scope = %store.scope, %error, "memory collection row not added");
+    }
     stores.insert(key, Arc::clone(&store));
     Ok(store)
 }

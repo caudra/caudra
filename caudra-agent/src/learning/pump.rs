@@ -983,7 +983,7 @@ fn global_target(
     if !targets.contains(&LearningTarget::Global) || memory.is_none() {
         return None;
     }
-    let collection = global::visible().into_iter().next()?;
+    let collection = global::write_target();
     let store = MemoryStore::global(state, &collection)
         .inspect_err(|error| warn!(%collection, %error, "global notes not learned"))
         .ok()?;

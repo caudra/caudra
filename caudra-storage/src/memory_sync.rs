@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::memory_collections::Collection;
+use crate::memory_collections::{Collection, CreatedBy, insert_shared};
 use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64};
 
 const ADD_MEMBER_OPERATION: &str = "memory sync add member";
@@ -1022,7 +1022,7 @@ impl MemoryJournal {
     }
 
     /// Shares `collection` with `node`, unless this machine accepted it
-    /// from a hub.
+    /// from a hub. A collection with no row gets one.
     pub fn add_sync_member(
         &self,
         collection: &str,
@@ -1045,6 +1045,9 @@ impl MemoryJournal {
              ON CONFLICT(collection, node) DO NOTHING",
             params![collection, node],
         )?;
+        if let Ok(collection) = Collection::new(collection) {
+            insert_shared(&transaction, &collection, CreatedBy::System, None)?;
+        }
         transaction.commit()?;
         Ok(match added {
             0 => Membership::Unchanged,
@@ -1210,7 +1213,8 @@ impl MemoryJournal {
     /// their numbers, whose answers the hub kept, and numbers anew those it
     /// never sent, as the hub may have let go of answers below them
     /// meanwhile. Each new acceptance takes the next generation. Refused
-    /// while this machine shares the collection itself.
+    /// while this machine shares the collection itself. A collection with
+    /// no row gets one that names `hub` as its origin.
     pub fn accept_collection(
         &self,
         collection: &str,
@@ -1281,6 +1285,9 @@ impl MemoryJournal {
                 i64::from(membership == Membership::Changed)
             ],
         )?;
+        if let Ok(collection) = Collection::new(collection) {
+            insert_shared(&transaction, &collection, CreatedBy::System, Some(hub))?;
+        }
         transaction.commit()?;
         Ok(membership)
     }

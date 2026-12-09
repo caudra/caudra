@@ -134,7 +134,7 @@ impl MemoryReads {
 impl App {
     pub(super) fn open_memory_inspector(&mut self) -> Vec<Action> {
         let cwd = PathBuf::from(&self.state.session.cwd);
-        let collections = global::visible()
+        let collections = global::visible(&self.storage)
             .into_iter()
             .map(|collection| MemoryPlace::Collection(self.storage.clone(), collection));
         self.memory_reads.places = iter::once(MemoryPlace::Project(self.storage.clone(), cwd))

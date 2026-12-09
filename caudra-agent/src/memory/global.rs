@@ -1,16 +1,19 @@
 //! The global memory collections a project sees, the one it writes to first.
 //!
-//! Every project sees the fallback collection. Collections a project cannot
-//! see are never opened for it, so their notes cannot reach its view, recall
-//! or reranker.
+//! Every project sees the fallback collection, and every shared collection
+//! whose row says it is seen everywhere. Collections a project cannot see
+//! are never opened for it, so their notes cannot reach its view, recall or
+//! reranker.
 
+use std::fs;
+use std::io;
 use std::sync::Arc;
 
 use caudra_storage::StateDir;
-use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_collections::{Collection, CreatedBy, GLOBAL_DIR};
 use tracing::warn;
 
-use super::store::MemoryStore;
+use super::store::{MemoryError, MemoryStore};
 use super::tree::Block;
 
 /// Most bytes the lines of every visible collection share in the view.
@@ -41,7 +44,7 @@ impl GlobalMemory {
     /// The collections a project sees. A collection whose store cannot open
     /// is logged and left out.
     pub fn open(state: &StateDir) -> Self {
-        let collections = visible()
+        let collections = visible(state)
             .into_iter()
             .filter_map(|collection| {
                 MemoryStore::global(state, &collection)
@@ -201,17 +204,70 @@ pub fn extent(text: &str) -> usize {
     end
 }
 
-/// The collections a project sees, write target first.
-pub fn visible() -> Vec<Collection> {
-    vec![Collection::fallback()]
+/// The collection global notes are written to.
+pub fn write_target() -> Collection {
+    Collection::fallback()
+}
+
+/// The collections a project sees, the write target first, then every
+/// other one seen everywhere by name. A folder under the global directory
+/// with no row yet gets one seen everywhere. Only the write target when the
+/// rows cannot be read.
+pub fn visible(state: &StateDir) -> Vec<Collection> {
+    seen_everywhere(state).unwrap_or_else(|error| {
+        warn!(%error, "memory collections unreadable, only the write target is visible");
+        vec![write_target()]
+    })
+}
+
+fn seen_everywhere(state: &StateDir) -> Result<Vec<Collection>, MemoryError> {
+    let target = write_target();
+    let target_store = MemoryStore::global(state, &target)?;
+    let journal = target_store.journal();
+    let rows = journal.collections();
+    rows.ensure_shared(&target, CreatedBy::System, None)?;
+    for collection in folders(state)? {
+        rows.ensure_shared(&collection, CreatedBy::System, None)?;
+    }
+    let others: Vec<Collection> = rows
+        .everywhere()?
+        .iter()
+        .filter_map(|meta| Collection::from_scope(&meta.scope))
+        .filter(|collection| *collection != target)
+        .collect();
+    Ok([target].into_iter().chain(others).collect())
+}
+
+/// Every folder under the global directory named as a collection.
+fn folders(state: &StateDir) -> io::Result<Vec<Collection>> {
+    let entries = match fs::read_dir(state.persistent_path().join(GLOBAL_DIR)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut collections = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(collection) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| Collection::new(name).ok())
+        {
+            collections.push(collection);
+        }
+    }
+    Ok(collections)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
 
-    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
-    use caudra_storage::memory_journal::EntryOrigin;
+    use caudra_storage::memory_collections::{CollectionDraft, DEFAULT_COLLECTION};
+    use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
     use tempfile::TempDir;
 
     use super::*;
@@ -228,6 +284,23 @@ pub(crate) mod tests {
     pub(crate) const PRIVATE_TEXT: &str = "private-release-secret";
     pub(crate) const SHARED_NAME: &str = "team-release.md";
     const SHARED_RELEASE: &str = "# Release tags\nSign the release tags with the team key.";
+    const TEAM: &str = "team";
+    const OPENED_EVERYWHERE: &str = "a project must open the write target first, then every \
+         collection seen everywhere by name, and a folder without a row as one";
+
+    /// Gives `name` a row that no project sees.
+    fn hidden(state: &StateDir, name: &str) {
+        MemoryJournal::open(state)
+            .unwrap()
+            .collections()
+            .create(
+                &Collection::new(name).unwrap(),
+                &CollectionDraft::default(),
+                CreatedBy::Operator,
+                None,
+            )
+            .unwrap();
+    }
 
     fn write_note(store: &MemoryStore, name: &str) {
         store
@@ -238,6 +311,7 @@ pub(crate) mod tests {
     /// Release notes in the collection a project sees, and in one it does
     /// not, whose note must never reach it.
     pub(crate) fn adversarial(state: &StateDir) -> GlobalMemory {
+        hidden(state, PRIVATE);
         let private = format!("# Release tags\nSign the release tags with {PRIVATE_TEXT}.");
         let notes = [
             (DEFAULT_COLLECTION, SHARED_NAME, SHARED_RELEASE),
@@ -273,6 +347,34 @@ pub(crate) mod tests {
                 .by_scope(&Collection::new(PRIVATE).unwrap().scope())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_project_opens_every_collection_seen_everywhere_write_target_first() {
+        let state = TempDir::new().unwrap();
+        let state = StateDir::from_path(state.path().to_path_buf());
+        hidden(&state, PRIVATE);
+        for name in [WORK, PRIVATE, TEAM] {
+            fs::create_dir_all(collection_dir(&state, &Collection::new(name).unwrap())).unwrap();
+        }
+        MemoryJournal::open(&state)
+            .unwrap()
+            .collections()
+            .ensure_shared(&Collection::new(TEAM).unwrap(), CreatedBy::System, None)
+            .unwrap();
+
+        let global = GlobalMemory::open(&state);
+
+        assert_eq!(
+            names(&global),
+            [DEFAULT_COLLECTION, TEAM, WORK],
+            "{OPENED_EVERYWHERE}"
+        );
+        assert_eq!(
+            global.target().unwrap().collection.as_str(),
+            DEFAULT_COLLECTION
+        );
+        assert!(global.find(&Collection::new(PRIVATE).unwrap()).is_none());
     }
 
     #[test]

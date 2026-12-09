@@ -92,7 +92,7 @@ pub fn global_dirs() -> Vec<(Collection, PathBuf)> {
     let Ok(state) = StateDir::resolve() else {
         return Vec::new();
     };
-    global::visible()
+    global::visible(&state)
         .into_iter()
         .map(|collection| {
             let dir = collection_dir(&state, &collection);
@@ -463,11 +463,12 @@ impl MemoryCall {
         if ctx.config.no_global_memory {
             return Err(invalid(GLOBAL_WITHHELD));
         }
-        let visible = global::visible();
-        let target = visible[0].clone();
+        let target = global::write_target();
         let Some(name) = self.collection.as_deref() else {
             return Ok(target);
         };
+        let state = StateDir::resolve().map_err(MemoryError::from)?;
+        let visible = global::visible(&state);
         let Some(collection) = visible
             .iter()
             .find(|collection| collection.as_str() == name)
@@ -1094,9 +1095,10 @@ impl From<MemoryError> for ToolError {
             MemoryError::Io(error) | MemoryError::Journal(MemoryJournalError::Io(error)) => {
                 ToolFailure::from(error)
             }
-            MemoryError::State(_) | MemoryError::Journal(_) | MemoryError::Unavailable(_) => {
-                ToolFailure::Other
-            }
+            MemoryError::State(_)
+            | MemoryError::Journal(_)
+            | MemoryError::Collections(_)
+            | MemoryError::Unavailable(_) => ToolFailure::Other,
         };
         Self::new(failure, error.to_string())
     }

@@ -152,10 +152,7 @@ pub fn reach(
     now_ms: i64,
 ) -> Reach {
     let mut places = vec![(Place::Project, project)];
-    let target = global::visible()
-        .into_iter()
-        .next()
-        .filter(|_| !no_global_memory);
+    let target = (!no_global_memory).then(global::write_target);
     places.extend(target.and_then(|collection| {
         let store = MemoryStore::global(state, &collection).ok()?;
         let dreamed = store
