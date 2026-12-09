@@ -6,7 +6,9 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use caudra_agent::decisions::{DecisionsError, SavedDecisionEndpoint, save_decision_endpoint};
+use caudra_agent::decisions::{
+    DecisionsError, SavedDecisionEndpoint, preset_def, save_decision_endpoint,
+};
 use caudra_agent::embeddings::{EmbeddingsError, SavedEmbeddingEndpoint, save_embedding_endpoint};
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol, DecisionsConfigError,
@@ -16,12 +18,13 @@ use caudra_config::embeddings::{
     EmbeddingProtocol,
 };
 use caudra_config::providers::{
-    self, Protocol, ProviderDef, ProviderSlugError, ProvidersConfig, ProvidersFile,
+    self, EndpointTable, Protocol, ProviderDef, ProviderSlugError, ProvidersConfig, ProvidersFile,
     custom_provider_slug,
 };
 use caudra_grab::grab_scope;
 use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{self, CopilotIdentity};
+use caudra_providers::copilot_decisions::decision_sign_in;
 use caudra_providers::credentials::{LoginCredential, save_login};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{
@@ -51,6 +54,8 @@ const DETAIL_ACTIVE: &str = "active";
 const DETAIL_SAVED_KEY: &str = "saved key";
 const DETAIL_ENV: &str = "env";
 const DETAIL_CONFIGURED: &str = "configured";
+const DETAIL_SIGNED_IN: &str = "signed in";
+const COPILOT_PROTOCOL_DETAIL: &str = "GitHub Copilot · /v1/decisions or /v1/systemone, by model";
 const ENDPOINT_NAME_HINT: &str = "Lowercase letters, digits, - and _, then Enter";
 const DECISION_PROTOCOL_TITLE: &str = " Decision protocol ";
 const ENDPOINT_MODEL_HINT: &str = "Edit the model, then Enter";
@@ -149,6 +154,10 @@ impl PickerItem for ProviderItem {
     fn detail(&self) -> Option<&str> {
         if matches!(self.kind, ItemKind::Endpoint { active: true, .. }) {
             Some(DETAIL_ACTIVE)
+        } else if self.stored_auth.is_some()
+            && matches!(&self.kind, ItemKind::Endpoint { draft, .. } if draft.signs_in())
+        {
+            Some(DETAIL_SIGNED_IN)
         } else if self.stored_auth == Some(ProviderAuthKind::OAuth) {
             Some("oauth")
         } else if self.stored_auth == Some(ProviderAuthKind::ApiKey) {
@@ -284,6 +293,21 @@ impl EndpointDraft {
         }
     }
 
+    /// Whether it sends a Copilot sign-in rather than a key.
+    fn signs_in(&self) -> bool {
+        matches!(&self.def, EndpointDef::Decision(def) if def.signs_in())
+    }
+
+    /// Whether the sign-in it sends exists now.
+    fn signed_in(&self) -> bool {
+        match &self.def {
+            EndpointDef::Decision(def) => def
+                .resolve(&self.name)
+                .is_ok_and(|endpoint| decision_sign_in(&endpoint.base_url).is_ok()),
+            EndpointDef::Embedding(_) => false,
+        }
+    }
+
     /// The draft at `base_url`, consent to plain HTTP asked for again.
     fn at(&self, base_url: &str, allow_http: Option<bool>) -> Self {
         let mut draft = self.clone();
@@ -381,7 +405,7 @@ impl EndpointDraft {
     fn key_url(&self) -> Option<&'static str> {
         match self.class() {
             EndpointClass::Decision => {
-                DecisionPreset::find(&self.name).map(|preset| preset.key_url)
+                DecisionPreset::find(&self.name).and_then(|preset| preset.key_url)
             }
             EndpointClass::Embedding => {
                 EmbeddingPreset::find(&self.name).and_then(|preset| preset.key_url)
@@ -406,7 +430,10 @@ impl PickerItem for DecisionProtocolItem {
     }
 
     fn detail(&self) -> Option<&str> {
-        Some(self.0.endpoint_path())
+        Some(match &self.0 {
+            DecisionProtocol::Copilot => COPILOT_PROTOCOL_DETAIL,
+            protocol => protocol.endpoint_path(),
+        })
     }
 }
 
@@ -1152,6 +1179,27 @@ impl LoginPicker {
         }
     }
 
+    /// Saves an endpoint that takes no key, the Copilot Enterprise preset at
+    /// the API of the signed-in account.
+    fn save_signed_in(&mut self, mut draft: EndpointDraft) -> StepAction {
+        let Some(storage) = self.storage.clone() else {
+            return StepAction::Close;
+        };
+        if let Some(preset) = DecisionPreset::find(&draft.name)
+            && draft.base_url().is_empty()
+        {
+            match preset_def(preset) {
+                Ok(def) => draft.def = EndpointDef::Decision(def),
+                Err(error) => {
+                    return StepAction::GoError {
+                        message: format!("Error: {error}"),
+                    };
+                }
+            }
+        }
+        self.save_endpoint(&storage, draft, "")
+    }
+
     /// A provider that already has credentials asks which one the sign-in is
     /// for before it goes on.
     fn map_provider_action(
@@ -1289,6 +1337,10 @@ impl LoginPicker {
     fn transition(&mut self, action: StepAction) -> LoginPickerAction {
         match action {
             StepAction::None => LoginPickerAction::Consumed,
+            StepAction::GoEnterKey(KeyTarget::Endpoint(draft)) if draft.signs_in() => {
+                let action = self.save_signed_in(draft);
+                self.transition(action)
+            }
             StepAction::GoEnterKey(target) => {
                 let hint = match &target {
                     KeyTarget::Provider(provider) => {
@@ -1898,7 +1950,7 @@ fn endpoint_items(config: &ProvidersConfig, storage: &StateDir) -> Vec<ProviderI
                 .decisions
                 .get(preset.name)
                 .cloned()
-                .unwrap_or_else(|| preset.def()),
+                .unwrap_or_else(|| preset_def(preset).unwrap_or_else(|_| preset.def())),
         ),
     });
     let decisions = config
@@ -1955,9 +2007,13 @@ fn endpoint_rows(
         .map(|draft| ProviderItem {
             slug: draft.name.clone(),
             display_name: draft.display_name.clone(),
-            stored_auth: class
-                .stored_key(storage, &draft.name)
-                .then_some(ProviderAuthKind::ApiKey),
+            stored_auth: if draft.signs_in() {
+                draft.signed_in().then_some(ProviderAuthKind::OAuth)
+            } else {
+                class
+                    .stored_key(storage, &draft.name)
+                    .then_some(ProviderAuthKind::ApiKey)
+            },
             has_env: draft
                 .api_key_env()
                 .is_some_and(|variable| std::env::var_os(variable).is_some()),
@@ -2032,6 +2088,7 @@ mod tests {
     use crate::components::buffer_text;
     use crate::components::keybindings::key;
     use caudra_config::config_version::CONFIG_VERSION_KEY;
+    use caudra_config::decisions::COPILOT_PRESET;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2390,7 +2447,7 @@ mod tests {
         }
     }
 
-    #[test_case(EndpointClass::Decision, DECISION_PRESETS[0].name, DECISION_PRESETS[0].key_url; "decision")]
+    #[test_case(EndpointClass::Decision, DECISION_PRESETS[0].name, DECISION_PRESETS[0].key_url.unwrap(); "decision")]
     #[test_case(EndpointClass::Embedding, EMBEDDING_PRESETS[0].name, EMBEDDING_PRESETS[0].key_url.unwrap(); "embedding")]
     fn a_preset_goes_straight_to_its_key(class: EndpointClass, name: &str, key_url: &str) {
         let (_tmp, mut picker) = endpoint_picker();
@@ -2410,6 +2467,19 @@ mod tests {
         assert!(matches!(
             &picker.step,
             Step::Done { message } if message.starts_with(class.labels().saved)
+        ));
+    }
+
+    #[test]
+    fn a_copilot_preset_saves_without_a_key() {
+        let (_tmp, mut picker) = endpoint_picker();
+        select(&mut picker, |item| item.slug == COPILOT_PRESET);
+
+        let action = configured(picker.handle_key(enter()));
+        assert_eq!(action, Some((COPILOT_PRESET.to_owned(), true)));
+        assert!(matches!(
+            &picker.step,
+            Step::Done { message } if message.starts_with(DECISION_LABELS.saved)
         ));
     }
 

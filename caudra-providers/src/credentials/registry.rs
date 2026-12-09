@@ -1266,6 +1266,20 @@ pub struct CredentialStatus {
 }
 
 impl CredentialStatus {
+    /// Whether this process asks the provider for its quota: a subscription
+    /// signed in here, which a Copilot token is as much as a login. A hub
+    /// reads the credentials it lends.
+    pub fn reads_own_quota(&self) -> bool {
+        self.billing == Billing::Subscription
+            && !matches!(
+                self.kind,
+                CredentialKind::HubSubscription
+                    | CredentialKind::HubKey
+                    | CredentialKind::HubUnreachable
+                    | CredentialKind::SignedOut
+            )
+    }
+
     /// The saved selection that pins it: a hub's credential by its hub and the
     /// hub's own name, which keep naming it whatever name the pool gives it.
     pub fn pin(&self) -> Option<SavedSelection> {

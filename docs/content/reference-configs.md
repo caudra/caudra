@@ -2399,8 +2399,10 @@ version = 4
 # to send decision context to it, and `/decisions model` or
 # `caudra decisions use` makes it the active one.
 
-# Decision wire protocol: `typesafe`, `openai`, or `google`. Never inferred
-# from the URL or model.
+# Decision wire protocol: `typesafe`, `openai`, `google`, or `copilot`. Never
+# inferred from the URL. `copilot` signs in with your Copilot account and picks
+# the wire by model: System One for `microsoft-decision` models, OpenAI
+# Decisions for the rest.
 # Type: string. Required.
 # protocol = "typesafe"
 
@@ -2408,22 +2410,24 @@ version = 4
 # `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take
 # a versioned base, such as `https://api.openai.com/v1` or
 # `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`.
-# A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the
-# base from the environment. HTTPS is required, except for numeric loopback
-# HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or
-# control characters.
+# A path prefix stays, and a full endpoint is rejected. Copilot takes only an
+# HTTPS root: `https://api.githubcopilot.com`, another `githubcopilot.com`
+# host, or `https://copilot-api.<enterprise host>`, and appends `/v1/decisions`
+# or `/v1/systemone`. `{env:NAME}` reads the base from the environment. HTTPS
+# is required, except for numeric loopback HTTP or with `allow_http`. No
+# credentials, query, fragment, whitespace, or control characters.
 # Type: string. Required.
 # base_url = "https://api.typesafe.ai"
 
 # Decision model identifier, nonblank and without control characters.
 # Type: string. Default: `jev-latest` for typesafe, `gpt-6-luna` for openai,
-# `gemini-decision-1` for google.
+# `gemini-decision-1` for google, `gpt-6-luna-decisions` for copilot.
 # model = <string>
 
 # Environment variable holding the credential when no key is saved for this
 # endpoint, never the credential itself. Project environment values are
 # excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and
-# `GEMINI_API_KEY`.
+# `GEMINI_API_KEY`. Copilot takes none.
 # Type: string. Default: unset.
 # api_key_env = <string>
 
@@ -2433,8 +2437,10 @@ version = 4
 # allow_http = false
 
 # Whether features such as `browser` may send screenshots to this endpoint.
-# `false` keeps it to text. TypeSafe takes text only and refuses `true`.
-# Type: boolean. Default: `true` for openai and google, `false` for typesafe.
+# `false` keeps it to text. TypeSafe and Copilot's `microsoft-decision` models
+# take text only and refuse `true`.
+# Type: boolean. Default: `true` for openai, google, and copilot, `false` for
+# typesafe and copilot's `microsoft-decision` models.
 # images = <boolean>
 
 # [embeddings.my-embeddings]

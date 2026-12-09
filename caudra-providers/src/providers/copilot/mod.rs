@@ -5,7 +5,7 @@ use std::time::Duration;
 use caudra_config::client::HttpClient;
 use flume::Sender;
 use futures_lite::io::BufReader;
-use http::Request;
+use http::{Request, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
@@ -18,11 +18,13 @@ use crate::manifest::ManifestRegistry;
 use crate::model::{Billing, Model, ModelInfo, ModelPricing, lookup_entry};
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::{
-    AgentError, CacheKey, Message, ProviderEvent, ReasoningOption, ReasoningOptions,
+    AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningOption, ReasoningOptions,
     RequestOptions, StreamResponse, ThinkingConfig,
 };
 
 pub mod auth;
+pub mod decisions;
+mod usage;
 
 use auth::CopilotIdentity;
 
@@ -57,8 +59,12 @@ inventory::submit!(caudra_config::providers::BuiltInProvider {
     needs_url: false,
 });
 const GRAPHQL_QUERY: &str = "query { viewer { copilotEndpoints { api } } }";
+const API_VERSION: &str = "x-github-api-version";
 const API_VERSION_HEADER: &str = "2025-10-01";
+const EDITOR_VERSION: &str = "editor-version";
 const EDITOR_VERSION_HEADER: &str = concat!("Caudra/", env!("CARGO_PKG_VERSION"));
+const INITIATOR: &str = "x-initiator";
+const AGENT_INITIATOR: &str = "agent";
 const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 const RESPONSES_PATH: &str = "/responses";
 const MESSAGES_PATH: &str = "/v1/messages";
@@ -565,6 +571,20 @@ fn models_request(auth: &CopilotAuth) -> Result<Request<Vec<u8>>, AgentError> {
     .body(Vec::new())?)
 }
 
+/// GitHub's REST API takes the OAuth token under the `token` scheme here and
+/// refuses `Bearer`.
+fn quota_request(creds: &auth::CopilotCredentials) -> Result<Request<Vec<u8>>, AgentError> {
+    Ok(
+        Request::get(auth::rest_url(creds.host.as_ref(), usage::QUOTA_PATH))
+            .header("authorization", format!("token {}", creds.token))
+            .header("accept", "application/json")
+            .header(EDITOR_VERSION, EDITOR_VERSION_HEADER)
+            .header(API_VERSION, API_VERSION_HEADER)
+            .header("user-agent", super::user_agent())
+            .body(Vec::new())?,
+    )
+}
+
 async fn discover_api_endpoint(client: &HttpClient, token: &str, graphql_url: &str) -> String {
     match try_discover_api_endpoint(client, token, graphql_url).await {
         Ok(endpoint) => endpoint,
@@ -611,13 +631,13 @@ fn copilot_request(
     let builder = builder
         .header("authorization", format!("Bearer {}", auth.token))
         .header("content-type", "application/json")
-        .header("editor-version", EDITOR_VERSION_HEADER)
-        .header("x-github-api-version", API_VERSION_HEADER)
+        .header(EDITOR_VERSION, EDITOR_VERSION_HEADER)
+        .header(API_VERSION, API_VERSION_HEADER)
         .header("user-agent", super::user_agent());
 
     if let Some(interaction_type) = interaction_type {
         builder
-            .header("x-initiator", "agent")
+            .header(INITIATOR, AGENT_INITIATOR)
             .header("x-interaction-type", interaction_type)
             .header("openai-intent", interaction_type)
     } else {
@@ -629,12 +649,12 @@ fn copilot_headers(auth: &CopilotAuth, interaction_type: Option<&str>) -> Vec<(S
     let mut headers = vec![
         ("authorization".into(), format!("Bearer {}", auth.token)),
         ("content-type".into(), "application/json".into()),
-        ("editor-version".into(), EDITOR_VERSION_HEADER.into()),
-        ("x-github-api-version".into(), API_VERSION_HEADER.into()),
+        (EDITOR_VERSION.into(), EDITOR_VERSION_HEADER.into()),
+        (API_VERSION.into(), API_VERSION_HEADER.into()),
     ];
     if let Some(interaction_type) = interaction_type {
         headers.extend([
-            ("x-initiator".into(), "agent".into()),
+            (INITIATOR.into(), AGENT_INITIATOR.into()),
             ("x-interaction-type".into(), interaction_type.into()),
             ("openai-intent".into(), interaction_type.into()),
         ]);
@@ -793,6 +813,26 @@ impl Provider for Copilot {
             Endpoint::Responses => crate::ReasoningTransport::OpenAiResponses,
             Endpoint::ChatCompletions => crate::ReasoningTransport::OpenAiChatCompletions,
         }
+    }
+
+    /// GitHub's own reading of the account's Copilot quota. A token a
+    /// provider script resolved names no GitHub account, so it has none.
+    fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
+        Box::pin(async move {
+            let AuthSource::Credential(creds) = &self.source else {
+                return Ok(None);
+            };
+            let mut response = self.client.send(quota_request(creds)?).await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                return Err(AgentError::from_response(response).await);
+            }
+            let user: usage::CopilotUser =
+                serde_json::from_str(&response.body_mut().text().await?)?;
+            Ok(Some(user.into()))
+        })
     }
 
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
@@ -1318,6 +1358,23 @@ mod tests {
         assert_eq!(
             request.headers()["authorization"],
             format!("Bearer {TEST_TOKEN}")
+        );
+    }
+
+    #[test_case(None, "https://api.github.com/copilot_internal/user" ; "public")]
+    #[test_case(Some(ENTERPRISE_HOST), "https://api.myco.ghe.com/copilot_internal/user" ; "enterprise")]
+    fn the_quota_is_asked_of_the_accounts_own_github(host: Option<&str>, url: &str) {
+        let creds = auth::CopilotCredentials {
+            token: TEST_TOKEN.into(),
+            host: host.map(|host| auth::EnterpriseHost::parse(host).unwrap()),
+        };
+
+        let request = quota_request(&creds).unwrap();
+
+        assert_eq!(request.uri().to_string(), url);
+        assert_eq!(
+            request.headers()["authorization"],
+            format!("token {TEST_TOKEN}")
         );
     }
 

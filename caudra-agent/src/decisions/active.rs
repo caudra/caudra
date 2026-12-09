@@ -2,7 +2,9 @@
 //! active, read from `providers.toml` and the `decisions.active` state row.
 
 use caudra_config::atomic_file::Locking;
-use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionsConfig};
+use caudra_config::decisions::{
+    DecisionEndpoint, DecisionEndpointDef, DecisionProtocol, DecisionsConfig,
+};
 use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::ProvidersConfig;
 use caudra_storage::StateDir;
@@ -61,8 +63,9 @@ pub fn resolve_active_decisions(
     Ok(config.clone().with_endpoint(endpoint))
 }
 
-/// The key `endpoint` sends: for one the hub lends, its lease alone, else
-/// the saved key, else the global value of its `api_key_env`.
+/// The key `endpoint` sends: for one the hub lends, its lease alone; for a
+/// Copilot one, the Copilot sign-in; else the saved key, else the global
+/// value of its `api_key_env`.
 pub fn endpoint_api_key(
     endpoint: &DecisionEndpoint,
     state_dir: &StateDir,
@@ -71,6 +74,9 @@ pub fn endpoint_api_key(
         return Ok(named_endpoints::lent_api_key::<DecisionEndpoints>(
             endpoint,
         )?);
+    }
+    if endpoint.protocol == DecisionProtocol::Copilot {
+        return Ok(Some(named_endpoints::copilot_sign_in(endpoint)?));
     }
     let stored = load_decision_credentials(state_dir, &endpoint.name)?;
     Ok(endpoint.api_key(stored.map(|credentials| credentials.api_key))?)

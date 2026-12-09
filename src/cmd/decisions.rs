@@ -5,8 +5,9 @@ use caudra_agent::decisions::{
     test_decision_endpoint, use_decision_endpoint,
 };
 use caudra_agent::tools::ToolRegistry;
-use caudra_config::decisions::{DecisionEndpoint, DecisionsConfig};
-use caudra_config::providers::ProvidersConfig;
+use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionsConfig};
+use caudra_config::providers::{EndpointTable, ProvidersConfig};
+use caudra_providers::copilot_decisions::decision_sign_in;
 use caudra_storage::{
     StateDir,
     auth::load_decision_credentials,
@@ -147,14 +148,25 @@ fn tested_endpoint(storage: &StateDir, name: Option<&str>) -> Result<DecisionEnd
         .ok_or_else(|| eyre!("no decision endpoint named '{name}'; {DECISION_LOGIN_HINT}"))
 }
 
+/// Where `name`'s key comes from, or for a Copilot endpoint, the account
+/// it signs in with.
 pub(super) fn decision_key(
     storage: &StateDir,
     name: &str,
-    api_key_env: Option<&str>,
+    def: &DecisionEndpointDef,
 ) -> Result<EndpointKey> {
+    if def.signs_in() {
+        return Ok(def
+            .resolve(name)
+            .ok()
+            .and_then(|endpoint| decision_sign_in(&endpoint.base_url).ok())
+            .map_or(EndpointKey::Missing, |sign_in| {
+                EndpointKey::SignIn(sign_in.account)
+            }));
+    }
     let stored = load_decision_credentials(storage, name)
         .with_context(|| format!("load the key for decision endpoint '{name}'"))?;
-    Ok(EndpointKey::of(stored, api_key_env))
+    Ok(EndpointKey::of(stored, def.api_key_env.as_deref()))
 }
 
 /// Every configured endpoint. One that does not resolve still lists, with
@@ -180,7 +192,7 @@ pub(super) fn decision_rows(
                     .clone()
                     .unwrap_or_else(|| def.protocol.default_model().into()),
                 host,
-                key: decision_key(storage, name, def.api_key_env.as_deref())?,
+                key: decision_key(storage, name, def)?,
                 active: active.as_deref() == Some(name),
             })
         })
@@ -256,7 +268,10 @@ typesafe  typesafe  jev-latest         (invalid)                          none
 
     fn providers() -> ProvidersConfig {
         let mut providers = ProvidersConfig::default();
-        for preset in &DECISION_PRESETS {
+        for preset in DECISION_PRESETS
+            .iter()
+            .filter(|preset| preset.protocol != DecisionProtocol::Copilot)
+        {
             let mut def = preset.def();
             def.api_key_env = Some(UNSET_VARIABLE.into());
             providers.decisions.insert(preset.name.into(), def);

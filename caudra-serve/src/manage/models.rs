@@ -16,7 +16,7 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use caudra_agent::decisions::test_decision_endpoint;
+use caudra_agent::decisions::{preset_def, test_decision_endpoint};
 use caudra_agent::embeddings::test_embedding_endpoint;
 use caudra_agent::named_endpoints::{
     self, Committed, DecisionEndpoints, EmbeddingEndpoints, EndpointClass, EndpointsError,
@@ -483,7 +483,12 @@ fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> Class
                     )
                 }))
                 .collect(),
-            presets: DECISION_PRESETS.iter().map(decision_preset).collect(),
+            presets: DECISION_PRESETS
+                .iter()
+                .filter_map(|preset| {
+                    Some(decision_preset(preset, preset_def(preset).ok()?.base_url))
+                })
+                .collect(),
         },
         Class::Embeddings => ClassReply {
             active: snapshot
@@ -667,14 +672,16 @@ fn shown_base_url(written: &str, expanded: Option<&str>) -> Option<String> {
     safe.then(|| written.to_owned())
 }
 
-fn decision_preset(preset: &DecisionPreset) -> Preset {
+/// `preset` at `base_url`, which the Copilot Enterprise preset takes from
+/// the signed-in account.
+fn decision_preset(preset: &DecisionPreset, base_url: String) -> Preset {
     Preset {
         name: preset.name.to_owned(),
         label: preset.display_name.to_owned(),
         protocol: preset.protocol.as_str().to_owned(),
-        base_url: preset.base_url.to_owned(),
+        base_url,
         model: preset.model.to_owned(),
-        key_url: Some(preset.key_url.to_owned()),
+        key_url: preset.key_url.map(str::to_owned),
         keyless: false,
         dimensions: false,
     }
@@ -1008,7 +1015,7 @@ fn decision_def(
                     .preset
                     .as_deref()
                     .and_then(DecisionPreset::find)
-                    .map(|preset| preset.api_key_env.to_owned())
+                    .and_then(|preset| preset.api_key_env.map(str::to_owned))
             },
             |existing| existing.api_key_env.clone(),
         ),
@@ -1180,6 +1187,7 @@ mod tests {
     use std::{env, fs, thread};
 
     use caudra_agent::embeddings::resolve_active_embedding_endpoint;
+    use caudra_config::decisions::COPILOT_ENTERPRISE_PRESET;
     use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT, ProvidersConfig};
     use caudra_storage::paths::config_dir_path;
     use http::Method;
@@ -1433,10 +1441,18 @@ mod tests {
                 .len(),
             EMBEDDING_PRESETS.len()
         );
-        assert_eq!(
-            before[DECISIONS_CLASS]["presets"].as_array().unwrap().len(),
-            DECISION_PRESETS.len()
-        );
+        let presets: Vec<&str> = before[DECISIONS_CLASS]["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|preset| preset["name"].as_str().unwrap())
+            .collect();
+        let signed_out: Vec<&str> = DECISION_PRESETS
+            .iter()
+            .map(|preset| preset.name)
+            .filter(|name| *name != COPILOT_ENTERPRISE_PRESET)
+            .collect();
+        assert_eq!(presets, signed_out);
 
         let (reply, saved) = node.save(LOCAL, draft(&base_url, Some(CANARY)));
 

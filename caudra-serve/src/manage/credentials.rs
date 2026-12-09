@@ -942,10 +942,9 @@ fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
             pool.credentials
                 .iter()
                 .filter(move |credential| {
-                    matches!(
-                        credential.kind,
-                        CredentialKind::Subscription | CredentialKind::HubSubscription
-                    ) && reading_due(credential.read_at, now_ms)
+                    (credential.reads_own_quota()
+                        || credential.kind == CredentialKind::HubSubscription)
+                        && reading_due(credential.read_at, now_ms)
                 })
                 .map(|credential| (pool.provider.clone(), credential.name.clone()))
         })
