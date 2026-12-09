@@ -136,21 +136,19 @@ impl Shared {
             return Ok(false);
         }
         let ground = {
-            let (state, config, no_global_memory, cwd) = (
+            let (state, index, no_global_memory) = (
                 self.deps.state.clone(),
-                self.deps.host.config.memory.clone(),
+                self.deps.host.config.memory.index,
                 self.deps.host.config.no_global_memory,
-                self.deps.cwd.clone(),
             );
             smol::unblock(move || {
-                let reach = dream::reach(memory, &state, &config, no_global_memory, &cwd, now);
+                let reach = dream::reach(memory, &state, no_global_memory, now);
                 let notes = worklist::notes(&reach.places)?;
                 let index_room = match no_global_memory {
                     true => VIEW,
-                    false => project_room(&GlobalMemory::open(&state, &config, &cwd).view()),
+                    false => project_room(&GlobalMemory::open(&state).view()),
                 };
-                let index = config
-                    .index
+                let index = index
                     .then(|| index_ground(&reach.places, &notes, index_room))
                     .flatten();
                 let mut held = HashSet::new();
@@ -618,7 +616,6 @@ impl Shared {
             .iter()
             .filter(|note| note.access.last_read_ms.is_some_and(|read| read > since))
             .filter(|note| !ground.contradicted.contains_key(&note.address()))
-            .filter(|note| ground.reach.decides(&note.place))
             .collect();
         read.sort_by_key(|note| Reverse(note.access.last_read_ms));
         read.truncate(MAX_STILL_TRUE);
@@ -690,8 +687,7 @@ impl Shared {
         let volatile = candidates
             .iter()
             .filter(|candidate| candidate.source == Source::Volatile)
-            .filter_map(|candidate| notes.get(&candidate.address))
-            .filter(|note| ground.reach.decides(&note.place));
+            .filter_map(|candidate| notes.get(&candidate.address));
         for note in volatile {
             let hash = body_hash(&note.entry.body);
             if known.get(&note.address()) == Some(&hash) {
@@ -745,10 +741,7 @@ impl Shared {
             .iter_mut()
             .filter(|candidate| candidate.source == Source::Duplicate)
         {
-            let Some(older) = notes
-                .get(&candidate.address)
-                .filter(|older| ground.reach.decides(&older.place))
-            else {
+            let Some(older) = notes.get(&candidate.address) else {
                 continue;
             };
             let mut judged = Vec::new();

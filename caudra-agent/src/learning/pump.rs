@@ -7,12 +7,12 @@
 //! so a failed or conflicting run leaves its history for the next one.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use caudra_config::LearningTarget;
 use caudra_config::decisions::FeatureMode;
-use caudra_config::{LearningTarget, MemoryConfig};
 use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
@@ -681,9 +681,8 @@ impl Shared {
         let (notes, global_notes, global) = {
             let memory = memory.clone();
             let (targets, state) = (self.deps.targets.clone(), self.deps.state.clone());
-            let (config, cwd) = (self.host.config.memory.clone(), self.deps.cwd.clone());
             smol::unblock(move || {
-                let global = global_target(&targets, memory.as_deref(), &state, &config, &cwd);
+                let global = global_target(&targets, memory.as_deref(), &state);
                 Ok::<_, LearnError>((
                     memory.as_deref().map(apply::note_names).transpose()?,
                     global
@@ -980,14 +979,12 @@ fn global_target(
     targets: &[LearningTarget],
     memory: Option<&MemoryStore>,
     state: &StateDir,
-    config: &MemoryConfig,
-    cwd: &Path,
 ) -> Option<GlobalStore> {
     if !targets.contains(&LearningTarget::Global) || memory.is_none() {
         return None;
     }
-    let collection = global::visible(config, cwd).into_iter().next()?;
-    let store = MemoryStore::global(state, &collection, config.global_dir.as_deref())
+    let collection = global::visible().into_iter().next()?;
+    let store = MemoryStore::global(state, &collection)
         .inspect_err(|error| warn!(%collection, %error, "global notes not learned"))
         .ok()?;
     store
@@ -1232,14 +1229,8 @@ mod tests {
             Notes::Local => Some(MemoryStore::for_cwd(&state, root.path()).unwrap()),
         };
 
-        global_target(
-            targets,
-            memory.as_deref(),
-            &state,
-            &MemoryConfig::default(),
-            root.path(),
-        )
-        .map(|global| global.collection.to_string())
+        global_target(targets, memory.as_deref(), &state)
+            .map(|global| global.collection.to_string())
     }
 
     #[test]

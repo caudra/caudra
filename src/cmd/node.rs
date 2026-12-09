@@ -132,7 +132,6 @@ fn node_parts(
         forks: _,
         peer_host,
         messaging: _,
-        memory_sync,
     } = served;
     let defaults = LimitDefaults {
         allow_new_sessions: NODE_ALLOWS_NEW_SESSIONS,
@@ -174,7 +173,6 @@ fn node_parts(
         label: name,
         peer_host: peer_host.as_deref().cloned(),
         mail_hub: link.mail_hub,
-        memory: memory_sync,
         limits: Some(defaults),
     };
     Ok(Ok((parts, guards)))

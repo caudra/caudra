@@ -587,10 +587,6 @@ pub struct NodeParts {
     pub peer_host: Option<PeerHost>,
     /// The hub that holds this machine's mail, by id or label.
     pub mail_hub: Option<String>,
-    /// Keeps the global memory collections this machine accepted in step
-    /// with the hubs that offer them: off while `[memory] global_dir`
-    /// holds the collections.
-    pub memory: bool,
     /// Keeps `policy` at the machine's link limits in force, filling what
     /// they leave unset from these. `None` holds `policy` as it is.
     pub limits: Option<LimitDefaults>,
@@ -646,7 +642,6 @@ impl LinkedProcess {
             label,
             peer_host,
             mail_hub,
-            memory,
             limits,
         } = parts;
         let hubs = match kind {
@@ -818,7 +813,7 @@ impl LinkedProcess {
                 relayed: relayed.clone(),
             }),
             mail,
-            memory: memory.then(|| NodeMemory::new(state_dir.clone())),
+            memory: Some(NodeMemory::new(state_dir.clone())),
             stop: stop.clone(),
         });
         #[cfg(unix)]

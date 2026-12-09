@@ -830,15 +830,14 @@ impl MemoryJournal {
         name: &str,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<ForgetReport, MemoryJournalError> {
-        match self.forget_as(scope, None, name, &Erasure::Local, effect)? {
+        match self.forget_as(scope, name, &Erasure::Local, effect)? {
             Forgot::Erased { report, .. } => Ok(report),
             Forgot::Recorded | Forgot::Refused => Ok(ForgetReport::default()),
         }
     }
 
     /// [`Self::forget`] as `erasure` asks, which the sync uses for the
-    /// Forgets another machine made, of a note whose file lives in `folder`
-    /// as [`Intent::folder`] names it. In a collection with sync state, the
+    /// Forgets another machine made. In a collection with sync state, the
     /// Forget's intent is committed first with the authority it comes under,
     /// so a Forget cut short is finished, by [`Self::finish_forget`], before
     /// the sync reads the folder again, and the sync's own rows change in
@@ -847,7 +846,6 @@ impl MemoryJournal {
     pub fn forget_as(
         &self,
         scope: &str,
-        folder: Option<&str>,
         name: &str,
         erasure: &Erasure,
         effect: impl FnOnce() -> io::Result<()>,
@@ -855,7 +853,7 @@ impl MemoryJournal {
         let intent = match Collection::from_scope(scope) {
             Some(_) => {
                 let transaction = self.begin_write(FORGET_INTENT_OPERATION)?;
-                let intent = memory_sync::intend(&transaction, scope, folder, name, erasure)?;
+                let intent = memory_sync::intend(&transaction, scope, name, erasure)?;
                 transaction.commit()?;
                 intent
             }

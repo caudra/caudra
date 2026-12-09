@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::{LearningTarget, MemoryConfig};
+use caudra_config::LearningTarget;
 use caudra_storage::StateDir;
 use caudra_storage::learning::{LearningEdit, LearningStore, Proposal, StoredEdit};
 use caudra_storage::memory_collections::Collection;
@@ -73,16 +73,11 @@ impl Place {
         }
     }
 
-    /// The memory this place names, a collection kept in `global_dir` when set.
-    pub fn store(
-        &self,
-        state: &StateDir,
-        cwd: &Path,
-        global_dir: Option<&Path>,
-    ) -> Result<Arc<MemoryStore>, MemoryError> {
+    /// The memory this place names.
+    pub fn store(&self, state: &StateDir, cwd: &Path) -> Result<Arc<MemoryStore>, MemoryError> {
         match self {
             Self::Project => MemoryStore::for_cwd(state, cwd),
-            Self::Collection(collection) => MemoryStore::global(state, collection, global_dir),
+            Self::Collection(collection) => MemoryStore::global(state, collection),
         }
     }
 
@@ -140,47 +135,29 @@ pub struct Cluster {
 /// How long a collection waits between dreams, whichever project dreams it.
 pub const COLLECTION_DREAM_EVERY_MS: i64 = 24 * 60 * 60 * 1000;
 
-/// What a dream may reread and rewrite, and which of it the decision engine
-/// may read. Every rule global memory sets for dreams is in [`reach`].
+/// What a dream may reread and rewrite. Every rule global memory sets for
+/// dreams is in [`reach`].
 pub struct Reach {
     pub places: Vec<(Place, Arc<MemoryStore>)>,
-    collection_decisions: bool,
 }
 
-impl Reach {
-    /// Whether the decision engine may read notes in `place`.
-    pub fn decides(&self, place: &Place) -> bool {
-        match place {
-            Place::Project => true,
-            Place::Collection(_) => self.collection_decisions,
-        }
-    }
-}
-
-/// The places a dream of the project at `cwd` reaches: its own memory, and
-/// the collection it writes global notes to, when
+/// The places a dream reaches: the project's own memory, and the collection
+/// it writes global notes to, when
 /// - the session reads global memory at all (`no_global_memory` is off),
-/// - the collection lives on this machine only, not in `[memory] global_dir`
-///   where other machines may share it,
 /// - and no dream took the collection within a day, from any project.
-///
-/// The decision engine reads a collection's notes only with
-/// `[memory] global_decisions`.
 pub fn reach(
     project: Arc<MemoryStore>,
     state: &StateDir,
-    config: &MemoryConfig,
     no_global_memory: bool,
-    cwd: &Path,
     now_ms: i64,
 ) -> Reach {
     let mut places = vec![(Place::Project, project)];
-    let target = global::visible(config, cwd)
+    let target = global::visible()
         .into_iter()
         .next()
-        .filter(|_| !no_global_memory && config.global_dir.is_none());
+        .filter(|_| !no_global_memory);
     places.extend(target.and_then(|collection| {
-        let store = MemoryStore::global(state, &collection, None).ok()?;
+        let store = MemoryStore::global(state, &collection).ok()?;
         let dreamed = store
             .journal()
             .dreamed_since(store.scope(), now_ms - COLLECTION_DREAM_EVERY_MS)
@@ -189,10 +166,7 @@ pub fn reach(
         (store.available() && !dreamed && !mirrored)
             .then_some((Place::Collection(collection), store))
     }));
-    Reach {
-        places,
-        collection_decisions: config.global_decisions,
-    }
+    Reach { places }
 }
 
 /// Records each note run `run_id` was shown as reread at `now_ms`, in its
@@ -631,6 +605,7 @@ mod tests {
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::learning::{DREAM, FinishedRun};
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use caudra_storage::memory_index::IndexRow;
     use serde_json::json;
     use tempfile::TempDir;
@@ -645,7 +620,6 @@ mod tests {
     use crate::learning::problem;
     use crate::learning::pump::LEARNED;
     use crate::memory::store::Source;
-    use crate::memory::global::tests::rules;
 
     const PROJECT: &str = "/work/project";
     const OWNER: &str = "dreamer";
@@ -663,12 +637,9 @@ mod tests {
     const CUE: &str = "compile";
     const MODEL: &str = "dreamer-model";
     const SESSION: &str = "ses_writer";
-    const TARGET: &str = "work";
-    const ALSO_SEEN: &str = "team";
+    const TARGET: &str = DEFAULT_COLLECTION;
     const HUB: &str = "hub-a";
     const NODE: &str = "node-a";
-    const PROJECT_PATTERN: &str = "/work/**";
-    const SHARED_DIR: &str = "synced";
     const NOW_MS: i64 = 1_800_000_000_000;
     const CRASHED: &str = "the process stopped mid-change";
     const INDEX_TOPIC: &str = "build";
@@ -1549,7 +1520,6 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Session {
         Local,
-        SharedCollections,
         NoGlobalMemory,
         DreamedToday,
         MirroredFromAHub,
@@ -1557,7 +1527,6 @@ mod tests {
     }
 
     #[test_case(Session::Local => vec![TARGET.to_owned()] ; "only_the_write_target")]
-    #[test_case(Session::SharedCollections => Vec::<String>::new() ; "collections_in_a_shared_dir")]
     #[test_case(Session::NoGlobalMemory => Vec::<String>::new() ; "no_global_memory")]
     #[test_case(Session::DreamedToday => Vec::<String>::new() ; "a_collection_dreamed_today")]
     #[test_case(Session::MirroredFromAHub => Vec::<String>::new() ; "a_collection_mirrored_from_a_hub")]
@@ -1566,14 +1535,9 @@ mod tests {
         session: Session,
     ) -> Vec<String> {
         let fixture = Fixture::new();
-        let mut config = rules(&[(TARGET, PROJECT_PATTERN), (ALSO_SEEN, PROJECT_PATTERN)]);
-        if let Session::SharedCollections = session {
-            config.global_dir = Some(fixture.state.path().join(SHARED_DIR));
-        }
         if let Session::DreamedToday = session {
             let target =
-                MemoryStore::global(&fixture.state, &Collection::new(TARGET).unwrap(), None)
-                    .unwrap();
+                MemoryStore::global(&fixture.state, &Collection::new(TARGET).unwrap()).unwrap();
             target
                 .journal()
                 .take_dream_day(target.scope(), NOW_MS, 0)
@@ -1593,14 +1557,7 @@ mod tests {
         let project = fixture.memory.clone();
         let no_global_memory = matches!(session, Session::NoGlobalMemory);
 
-        let reach = reach(
-            project,
-            &fixture.state,
-            &config,
-            no_global_memory,
-            Path::new(PROJECT),
-            NOW_MS,
-        );
+        let reach = reach(project, &fixture.state, no_global_memory, NOW_MS);
 
         reach
             .places
@@ -1610,27 +1567,6 @@ mod tests {
                 Place::Collection(collection) => Some(collection.to_string()),
             })
             .collect()
-    }
-
-    #[test_case(false => false ; "kept_from_the_engine_by_default")]
-    #[test_case(true => true ; "read_when_global_decisions_allows")]
-    fn a_collection_reaches_the_decision_engine_only_when_allowed(decisions: bool) -> bool {
-        let fixture = Fixture::new();
-        let mut config = rules(&[(TARGET, PROJECT_PATTERN)]);
-        config.global_decisions = decisions;
-
-        let reach = reach(
-            fixture.memory.clone(),
-            &fixture.state,
-            &config,
-            false,
-            Path::new(PROJECT),
-            NOW_MS,
-        );
-
-        assert!(reach.decides(&Place::Project));
-        let (collection, _) = reach.places.last().unwrap();
-        reach.decides(collection)
     }
 
     fn notes_dir(fixture: &Fixture) -> PathBuf {

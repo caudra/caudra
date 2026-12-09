@@ -36,7 +36,7 @@ use super::relay::{Paired, Process, refusal};
 use super::{FIRST_EPOCH, HUB_LABEL, Rig, TestNode, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
-use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
+use crate::link::headless::{LinkedProcess, pair_hub};
 use crate::link::hub_credentials::Pause;
 use crate::link::memory::{MAX_MANIFEST_NOTES, NodeMemory};
 use crate::link::memory_api::{COLLECTIONS_PATH, CollectionView, NoteText};
@@ -81,7 +81,7 @@ fn written(store: &MemoryStore, name: &str, body: &str) {
         .unwrap();
 }
 
-/// A hub that shares memory, as `caudra serve` does without `global_dir`.
+/// A hub that shares memory, as `caudra serve` does.
 fn sharing_hub() -> Rig {
     Rig::around(TestServer::start_with_access(Access {
         memory: true,
@@ -95,7 +95,7 @@ impl Rig {
     }
 
     fn hub_store(&self, name: &str) -> Arc<MemoryStore> {
-        MemoryStore::global(&self.hub_state(), &collection(name), None).unwrap()
+        MemoryStore::global(&self.hub_state(), &collection(name)).unwrap()
     }
 
     fn share(&self, name: &str, node: &Node) -> StatusCode {
@@ -146,14 +146,7 @@ impl Node {
     fn link_serving(&mut self, rig: &Rig, services: BTreeSet<LinkService>) {
         let parts = parts(&state_dir(&self.state), self.state.path(), services, false);
         let store = LinkStore::open(self.state.path()).unwrap();
-        let process = LinkedProcess::headless(
-            store,
-            NodeParts {
-                memory: true,
-                ..parts
-            },
-        )
-        .unwrap();
+        let process = LinkedProcess::headless(store, parts).unwrap();
         self.linked = Some(process);
         rig.until_online(&self.id, true);
     }
@@ -179,7 +172,7 @@ impl Node {
     }
 
     fn store(&self, name: &str) -> Arc<MemoryStore> {
-        MemoryStore::global(&self.state(), &collection(name), None).unwrap()
+        MemoryStore::global(&self.state(), &collection(name)).unwrap()
     }
 
     fn journal(&self) -> MemoryJournal {
@@ -376,7 +369,7 @@ impl Wire {
     }
 
     fn store(&self) -> Arc<MemoryStore> {
-        MemoryStore::global(&self.state(), &collection(TEAM), None).unwrap()
+        MemoryStore::global(&self.state(), &collection(TEAM)).unwrap()
     }
 
     fn version(&self, note: &str) -> u64 {
@@ -727,7 +720,7 @@ fn a_file_missing_from_a_mirror_comes_back() {
 }
 
 fn note_path(node: &Node, note: &str) -> PathBuf {
-    collection_dir(&node.state(), &collection(TEAM), None).join(note)
+    collection_dir(&node.state(), &collection(TEAM)).join(note)
 }
 
 #[test]

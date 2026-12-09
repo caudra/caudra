@@ -600,9 +600,8 @@ pub fn note_store(
     path: &str,
     state: &StateDir,
     cwd: &Path,
-    global_dir: Option<&Path>,
 ) -> Result<Arc<MemoryStore>, MemoryError> {
-    Place::locate(path).0.store(state, cwd, global_dir)
+    Place::locate(path).0.store(state, cwd)
 }
 
 /// Undoes one edit, provided what it wrote is still there: a block gets its
@@ -970,7 +969,7 @@ mod tests {
         let state = StateDir::from_path(dir.path().to_path_buf());
         let collection = Collection::new(COLLECTION).unwrap();
         let global = GlobalStore {
-            store: MemoryStore::global(&state, &collection, None).unwrap(),
+            store: MemoryStore::global(&state, &collection).unwrap(),
             collection: collection.clone(),
         };
         let (evidence, refs) = evidence();
@@ -985,12 +984,12 @@ mod tests {
 
         let applied = apply(&plan, &[], None, Some(&global), 7, MODEL).unwrap();
 
-        let file = collection_dir(&state, &collection, None).join(NOTE);
+        let file = collection_dir(&state, &collection).join(NOTE);
         assert_eq!(fs::read_to_string(&file).unwrap(), format!("{NOTE_BODY}\n"));
         let entries = global.store.journal().current(GLOBAL_SCOPE).unwrap();
         assert_eq!(entries[0].meta.origin, EntryOrigin::Learner(7));
         let edit = &applied.edits[0];
-        let store = note_store(&edit.path, &state, Path::new(PROJECT), None).unwrap();
+        let store = note_store(&edit.path, &state, Path::new(PROJECT)).unwrap();
         assert_eq!(store.scope(), GLOBAL_SCOPE);
         let reverted = revert(edit, Some(&store), &EntryOrigin::External);
         assert_eq!(reverted.unwrap(), Reverted::Reverted);

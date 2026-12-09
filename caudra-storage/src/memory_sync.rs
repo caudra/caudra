@@ -137,7 +137,6 @@ CREATE TABLE memory_sync_deleted (
 CREATE TABLE memory_sync_forgotten (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     scope     TEXT NOT NULL,
-    folder    TEXT,
     name      TEXT NOT NULL,
     source    TEXT NOT NULL CHECK(source IN ('local', 'sibling', 'hub', 'node')),
     peer      TEXT CHECK((source IN ('local', 'sibling')) = (peer IS NULL)),
@@ -307,10 +306,6 @@ pub struct Intent {
     pub id: u64,
     pub name: String,
     pub erasure: Erasure,
-    /// The folder outside the state directory the note's file lives in, as
-    /// `[memory] global_dir` keeps it, `None` for the collection's folder in
-    /// the state directory: only a store of the same folder finishes it.
-    pub folder: Option<String>,
     /// The generation of the acceptance a hub's Forget came under, or the
     /// epoch of the membership a node's came under.
     authority: Option<u64>,
@@ -410,15 +405,14 @@ pub(crate) fn unmark_deleted(
     Ok(())
 }
 
-/// Commits the intent of the Forget of note `name` of `scope`, whose file
-/// lives in `folder`, that `erasure` asks for, when `scope` is a collection
+/// Commits the intent of the Forget of note `name` of `scope` that `erasure`
+/// asks for, when `scope` is a collection
 /// this machine syncs, with the authority it comes under: a hub's only
 /// while this node accepts the collection from it, a node's only while it
 /// is a member. `None` when no intent was written.
 pub(crate) fn intend(
     transaction: &Transaction<'_>,
     scope: &str,
-    folder: Option<&str>,
     name: &str,
     erasure: &Erasure,
 ) -> Result<Option<Intent>, MemoryJournalError> {
@@ -457,8 +451,8 @@ pub(crate) fn intend(
         .query_row(
             &format!(
                 "INSERT INTO memory_sync_forgotten \
-                 (scope, folder, name, source, peer, op, digest, version, authority) \
-                 SELECT ?2, ?9, ?3, ?5, ?4, ?6, ?7, ?8, authority FROM ({authority}) \
+                 (scope, name, source, peer, op, digest, version, authority) \
+                 SELECT ?2, ?3, ?5, ?4, ?6, ?7, ?8, authority FROM ({authority}) \
                  RETURNING id, authority"
             ),
             params![
@@ -469,8 +463,7 @@ pub(crate) fn intend(
                 erasure.source(),
                 op,
                 digest,
-                version,
-                folder
+                version
             ],
             |row| Ok((row.get::<_, i64>(0)?, optional_u64(row, 1))),
         )
@@ -482,7 +475,6 @@ pub(crate) fn intend(
         id: row_id(id)?,
         name: name.to_owned(),
         erasure: erasure.clone(),
-        folder: folder.map(str::to_owned),
         authority: authority?,
     }))
 }
@@ -1620,7 +1612,7 @@ impl MemoryJournal {
     /// run, oldest first.
     pub fn forget_intents(&self, scope: &str) -> Result<Vec<Intent>, MemoryJournalError> {
         self.sync_rows(
-            "SELECT id, name, source, peer, op, digest, version, authority, folder \
+            "SELECT id, name, source, peer, op, digest, version, authority \
              FROM memory_sync_forgotten WHERE scope = ?1 ORDER BY id",
             [scope],
             |row| {
@@ -1650,7 +1642,6 @@ impl MemoryJournal {
                     id: row_u64(row, 0, ID_FIELD)?,
                     name: row.get(1)?,
                     erasure,
-                    folder: row.get(8)?,
                     authority: optional_u64(row, 7)?,
                 })
             },
@@ -1721,7 +1712,6 @@ fn settle_taken(
                 intend(
                     transaction,
                     &collection.scope(),
-                    None,
                     &sibling.name,
                     &Erasure::Sibling {
                         version: sibling.version,

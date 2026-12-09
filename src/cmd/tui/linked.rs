@@ -316,7 +316,6 @@ fn connect(
             label: None,
             peer_host: peer_host.cloned(),
             mail_hub: config.link.mail_hub.clone(),
-            memory: config.agent.memory.global_dir.is_none(),
             limits: Some(defaults),
         },
     )?)

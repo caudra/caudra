@@ -170,7 +170,7 @@ pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
 pub use link::{LinkConfig, LinkFileConfig, LinkService};
-pub use memory::{CollectionRule, MemoryConfig, MemoryFileConfig};
+pub use memory::{MemoryConfig, MemoryFileConfig};
 pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
@@ -915,8 +915,6 @@ pub enum ConfigError {
     #[error(transparent)]
     CodeIntel(#[from] code_intel::CodeIntelConfigError),
     #[error(transparent)]
-    Memory(#[from] memory::MemoryConfigError),
-    #[error(transparent)]
     Connect(#[from] connect::ConnectConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
     InvalidSteering { field: String, message: String },
@@ -1375,7 +1373,7 @@ impl RawConfig {
             ui: UiConfig::from_file(self.ui),
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
-                memory: MemoryConfig::from_file(self.memory.take().unwrap_or_default())?,
+                memory: MemoryConfig::from_file(self.memory.take().unwrap_or_default()),
                 browser: self
                     .browser
                     .take()
@@ -5978,8 +5976,7 @@ mod tests {
     }
 
     #[test_case(""; "empty_table")]
-    #[test_case("global_dir = '/srv/notes'"; "global_dir")]
-    #[test_case("[[memory.collections]]\nname = 'work'\nprojects = ['**']"; "collections")]
+    #[test_case("index = true"; "index")]
     fn project_layers_cannot_hold_memory(options: &str) {
         let mut raw = RawConfig::default();
         raw.merge(toml::from_str(&format!("[memory]\n{options}")).unwrap());

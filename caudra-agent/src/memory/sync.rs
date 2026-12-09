@@ -331,7 +331,7 @@ fn synced_store(
     state: &StateDir,
     collection: &Collection,
 ) -> Result<Option<Arc<MemoryStore>>, MemoryError> {
-    let store = MemoryStore::global(state, collection, None)?;
+    let store = MemoryStore::global(state, collection)?;
     let usable = cfg!(unix) && matches!(store.source(), Source::Anchored(_)) && store.available();
     if !usable {
         debug!(%collection, "a memory collection whose folder is missing or reached through a link does not sync now");
@@ -1741,7 +1741,7 @@ mod tests {
     }
 
     fn store(state: &StateDir) -> Arc<MemoryStore> {
-        MemoryStore::global(state, &collection(), None).unwrap()
+        MemoryStore::global(state, &collection()).unwrap()
     }
 
     fn files(store: &MemoryStore) -> BTreeMap<String, String> {
@@ -2082,7 +2082,7 @@ mod tests {
     fn a_change_of_a_note_the_hub_cannot_read_waits_and_leaves_the_file() {
         let hub = Hub::new();
         let base = hub.written(BODY);
-        let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+        let file = collection_dir(&hub.state, &collection()).join(NAME);
         let unreadable = "x".repeat(MAX_ENTRY_BODY_BYTES + 1);
         fs::write(&file, &unreadable).unwrap();
 
@@ -2245,8 +2245,7 @@ mod tests {
                 node.store().delete(NAME, &EntryOrigin::External).unwrap();
             }
             false => {
-                fs::remove_file(collection_dir(&node.state, &collection(), None).join(NAME))
-                    .unwrap();
+                fs::remove_file(collection_dir(&node.state, &collection()).join(NAME)).unwrap();
             }
         }
 
@@ -2263,7 +2262,7 @@ mod tests {
         node.sync
             .apply(&collection(), NAME, 2, None, Some(BODY))
             .unwrap();
-        fs::remove_file(collection_dir(&node.state, &collection(), None).join(NAME)).unwrap();
+        fs::remove_file(collection_dir(&node.state, &collection()).join(NAME)).unwrap();
 
         let pages = node.sync.manifest(&collection()).unwrap().unwrap();
 
@@ -2517,7 +2516,7 @@ mod tests {
         node.sync
             .apply(&collection(), NAME, 1, None, Some(BODY))
             .unwrap();
-        let file = collection_dir(&node.state, &collection(), None).join(NAME);
+        let file = collection_dir(&node.state, &collection()).join(NAME);
         let unreadable = "x".repeat(MAX_ENTRY_BODY_BYTES + 1);
         fs::write(&file, &unreadable).unwrap();
 
@@ -2538,7 +2537,7 @@ mod tests {
         let outside = tempdir().unwrap();
         let target = outside.path().join("target.md");
         fs::write(&target, BODY).unwrap();
-        let dir = collection_dir(&node.state, &collection(), None);
+        let dir = collection_dir(&node.state, &collection());
         std::os::unix::fs::symlink(&target, dir.join(NAME)).unwrap();
 
         node.sync
@@ -2649,7 +2648,7 @@ mod tests {
         hub.sync.refresh(&collection()).unwrap();
         let outside = tempdir().unwrap();
         let target = outside.path().join(NAME);
-        let path = collection_dir(&hub.state, &collection(), None).join(NAME);
+        let path = collection_dir(&hub.state, &collection()).join(NAME);
         occupy(&path, occupant, &target);
 
         store
@@ -2677,7 +2676,7 @@ mod tests {
             .unwrap();
         let outside = tempdir().unwrap();
         let target = outside.path().join(NAME);
-        let path = collection_dir(&node.state, &collection(), None).join(NAME);
+        let path = collection_dir(&node.state, &collection()).join(NAME);
         occupy(&path, occupant, &target);
 
         let pages = node.sync.manifest(&collection()).unwrap().unwrap();
@@ -2937,7 +2936,7 @@ mod tests {
             store.recover().unwrap();
 
             assert_eq!(read_meanwhile, None);
-            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            let file = collection_dir(&hub.state, &collection()).join(NAME);
             assert_eq!(fs::read_to_string(file).unwrap(), FRONTED_BODY);
             assert_eq!(hub.version(), base);
         }
@@ -2982,7 +2981,7 @@ mod tests {
 
             store.finish_forgets().unwrap();
             hub.written(EDIT);
-            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            let file = collection_dir(&hub.state, &collection()).join(NAME);
             for intent in &late {
                 store
                     .journal()
@@ -3013,7 +3012,7 @@ mod tests {
                 .unwrap();
             node.write(EDIT);
             let (state, scope) = (node.state.clone(), node.store().scope().to_owned());
-            let file = collection_dir(&node.state, &collection(), None).join(NAME);
+            let file = collection_dir(&node.state, &collection()).join(NAME);
             fault::at(Fault::CollectRead, move || {
                 let journal = MemoryJournal::open(&state).map_err(io::Error::other)?;
                 match meanwhile {
@@ -3046,7 +3045,7 @@ mod tests {
             let hub = Hub::new();
             let base = hub.written(BODY);
             let (state, scope) = (hub.state.clone(), hub.store().scope().to_owned());
-            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            let file = collection_dir(&hub.state, &collection()).join(NAME);
             fault::at(Fault::ForgetIntended, move || {
                 MemoryJournal::open(&state)
                     .and_then(|journal| journal.forget(&scope, NAME, || fs::remove_file(&file)))
@@ -3073,7 +3072,7 @@ mod tests {
             let store = hub.store();
             store.write(NAME, BODY, &EntryOrigin::External).unwrap();
             let (state, scope) = (hub.state.clone(), store.scope().to_owned());
-            let file = collection_dir(&hub.state, &collection(), None).join(NAME);
+            let file = collection_dir(&hub.state, &collection()).join(NAME);
             fault::at(Fault::RefreshRead, move || {
                 MemoryJournal::open(&state)
                     .and_then(|journal| journal.forget(&scope, NAME, || fs::remove_file(&file)))

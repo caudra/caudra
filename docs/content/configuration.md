@@ -829,7 +829,7 @@ Redaction is best effort. Decision context can include commands, task text, tool
 | `memory_recall` | `advise` | `off`, `shadow`, `advise` | Remind the agent of at most three saved notes likely relevant to a new user message, a todo step it starts, an unmet goal, or the work after compaction, without loading them. Sends a redacted excerpt of the request and of the open todos, the previous request when this one is short, and an unmet goal with the evaluator's reason, and each keyword-matched note's name, heading, and redacted excerpt. |
 | `memory_duplicates` | `advise` | `off`, `shadow`, `advise` | When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Before a dream, also judge whether two notes a dream rereads together are duplicates, whether one supersedes or refines the other, or whether they are unrelated, as a hint to the dream. Sends redacted excerpts of the new note and of keyword-matched notes, or of both notes. |
 | `memory_nudge` | `off` | `off`, `shadow`, `advise` | Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it. |
-| `memory_scope` | `advise` | `off`, `shadow`, `advise` | When you move a note in `/memory`, suggest where it belongs: the project, this machine only (`AGENTS.local.md`), or one of the global collections the project sees. The note never moves without you. Sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. Leaves a global note out unless `[memory] global_decisions` is on. |
+| `memory_scope` | `advise` | `off`, `shadow`, `advise` | When you move a note in `/memory`, suggest where it belongs: the project, this machine only (`AGENTS.local.md`), or one of the global collections the project sees. The note never moves without you. Sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. |
 | `todo_nudge` | `shadow` | `off`, `shadow`, `advise` | Judge whether a new user message asks for work of several distinct steps. Shadow only records the score. In `advise`, a score at or above `thresholds.todo_nudge` lets the todo-list reminder (`agent.todo_nudge_edits`) go in after one successful edit instead of the configured count across two files. Sends redacted excerpts of the message and, when it is short, of the request before it. |
 | `compaction_retention` | `enforce` | `off`, `shadow`, `enforce` | During compaction, keep the tool results most relevant to the active goal, open todos, and latest request instead of only the newest, and keep the most relevant part of a long result. Sends redacted goal, todo, and request excerpts, and each recent result's tool name with redacted input and output excerpts. |
 | `output_pointers` | `advise` | `off`, `shadow`, `advise` | When a saved tool output was truncated, point the agent to at most two omitted line ranges likely to matter. Nothing extra is removed. Sends redacted excerpts of the in-progress todos, latest request, tool input, and omitted lines. |
@@ -1019,26 +1019,13 @@ allow_private_endpoints = true
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `global_dir` | string | `global/` in the state directory | A folder that holds the global memory collections instead, such as one a file sync tool keeps in step between machines. Each collection is a `<collection>/memories/` folder in it. While the folder is missing, global notes stay out of the view and recall, and nothing is deleted. Dreams never change the collections in this folder |
-| `global_decisions` | bool | `false` | Lets the decision engine read global notes: recall, search ranking and duplicate advice then cover the collections a project sees, and `memory_scope` and a dream's decision features may judge them. When off, the engine reads only project notes |
 | `index` | bool | `false` | Keeps a topic index at the head of the memory view once a project's notes no longer fit a line each. Dreams write its rows, each naming a kind of task and up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for candidates. A row whose note changed stays out until the next dream rewrites the index |
 
-### `[[memory.collections]]`
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `name` | string | required | The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes |
-| `projects` | string[] | required | Globs over project roots that see this collection, such as `~/work/**`. A linked worktree matches as its main checkout. `**` matches every project |
-
-[Global memory](/docs/memory/#global-memory) keeps notes that every project a rule maps to can read. A project sees each collection whose rule matches its root, in file order, and writes to the first. A project no rule matches sees `default`. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot read another project's collection or move its notes into one.
+Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the `default` [global memory](/docs/memory/#global-memory) collection.
 
 ```toml
 [memory]
-global_dir = "~/Sync/caudra-memory"
-
-[[memory.collections]]
-name = "work"
-projects = ["~/work/**"]
+index = true
 ```
 
 ## Plugins

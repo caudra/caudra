@@ -770,7 +770,7 @@ fn build_stack(
         caudra_providers::model_data::start_refresh(&config.models);
         caudra_providers::credentials::start_credential_refresh();
     }
-    super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd, &config.agent.memory);
+    super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd);
     skill::refresh(ToolRegistry::global());
 
     let commands = discover_commands(cli.no_commands, &config.agent.builtin_skills.packs());

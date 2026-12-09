@@ -220,11 +220,10 @@ fn confined(dir: &Path, name: &str) -> io::Result<PathBuf> {
 pub enum Absence {
     /// The project went, so its journal goes too.
     Purge,
-    /// The folder may be unmounted or not synced yet: the journal stays, and
-    /// once the journal holds entries the store is unavailable until the
-    /// folder is back. `mount`, when set, must exist before the store creates
-    /// its folder.
-    Keep { mount: Option<PathBuf> },
+    /// The folder may be gone for now: the journal stays, and once the
+    /// journal holds entries the store is unavailable until the folder is
+    /// back.
+    Keep,
 }
 
 /// The journal and the tree as they stood at one moment.
@@ -277,29 +276,14 @@ impl MemoryStore {
         )
     }
 
-    /// A global collection's memory, shared by everything in this process:
-    /// under `state`, or in `global_dir` when the user keeps collections
-    /// there. Its journal outlives a missing folder.
-    pub fn global(
-        state: &StateDir,
-        collection: &Collection,
-        global_dir: Option<&Path>,
-    ) -> Result<Arc<Self>, MemoryError> {
-        let source = match global_dir {
-            Some(_) => Source::Local(collection_dir(state, collection, global_dir)),
-            None => Source::Anchored(AnchoredDir::new(
-                state.persistent_path().to_path_buf(),
-                collection.subdir().join(MEMORIES_DIR),
-            )),
-        };
-        shared(
-            state,
-            collection.scope(),
-            source,
-            Absence::Keep {
-                mount: global_dir.map(Path::to_path_buf),
-            },
-        )
+    /// A global collection's memory under `state`, shared by everything in
+    /// this process. Its journal outlives a missing folder.
+    pub fn global(state: &StateDir, collection: &Collection) -> Result<Arc<Self>, MemoryError> {
+        let source = Source::Anchored(AnchoredDir::new(
+            state.persistent_path().to_path_buf(),
+            collection.subdir().join(MEMORIES_DIR),
+        ));
+        shared(state, collection.scope(), source, Absence::Keep)
     }
 
     pub fn scope(&self) -> &str {
@@ -381,15 +365,11 @@ impl MemoryStore {
     }
 
     /// Whether the notes can be read and changed: always, unless the store
-    /// keeps its journal past a missing folder and that folder held notes,
-    /// or its mount is gone.
+    /// keeps its journal past a missing folder and that folder held notes.
     pub fn available(&self) -> bool {
-        let Absence::Keep { mount } = &self.absence else {
-            return true;
-        };
-        self.folder_present()
-            || (mount.as_deref().is_none_or(Path::is_dir)
-                && matches!(self.journal().len(&self.scope), Ok(0)))
+        self.absence == Absence::Purge
+            || self.folder_present()
+            || matches!(self.journal().len(&self.scope), Ok(0))
     }
 
     /// Whether the notes' folder is there, reached through no link where
@@ -398,15 +378,6 @@ impl MemoryStore {
         match &self.source {
             Source::Local(dir) => dir.is_dir(),
             Source::Anchored(dir) => dir.exists().unwrap_or(false),
-        }
-    }
-
-    /// The folder outside the state directory a collection's Forgets name,
-    /// as [`Intent::folder`] keeps it.
-    fn intent_folder(&self) -> Option<String> {
-        match &self.source {
-            Source::Local(dir) => Some(dir.to_string_lossy().into_owned()),
-            Source::Anchored(_) => None,
         }
     }
 
@@ -653,14 +624,11 @@ impl MemoryStore {
     /// could have read it. Only the user does this, to take a secret out.
     pub fn forget(&self, name: &str) -> Result<ForgetReport, MemoryError> {
         let name = note_name(name)?;
-        let folder = self.intent_folder();
-        let forgot = self.journal().forget_as(
-            &self.scope,
-            folder.as_deref(),
-            &name,
-            &Erasure::Local,
-            || self.left_standing(&name, self.remove_if_present(&name)),
-        )?;
+        let forgot = self
+            .journal()
+            .forget_as(&self.scope, &name, &Erasure::Local, || {
+                self.left_standing(&name, self.remove_if_present(&name))
+            })?;
         self.tell();
         Ok(match forgot {
             Forgot::Erased { report, .. } => report,
@@ -672,12 +640,9 @@ impl MemoryStore {
     /// made: the file goes only when it is reached through no symbolic link.
     pub fn forget_synced(&self, name: &str, erasure: &Erasure) -> Result<Forgot, MemoryError> {
         let name = note_name(name)?;
-        let folder = self.intent_folder();
-        let forgot =
-            self.journal()
-                .forget_as(&self.scope, folder.as_deref(), &name, erasure, || {
-                    self.left_standing(&name, self.source.unlink(&name))
-                })?;
+        let forgot = self.journal().forget_as(&self.scope, &name, erasure, || {
+            self.left_standing(&name, self.source.unlink(&name))
+        })?;
         self.tell();
         Ok(forgot)
     }
@@ -702,24 +667,16 @@ impl MemoryStore {
         }
     }
 
-    /// Finishes every Forget of this collection's folder cut short between
-    /// its intent and its erasure, each as its intent asked and only while
-    /// the authority it was asked under stands, so nothing reads a file a
-    /// Forget meant to erase. A Forget of another folder waits for a store
-    /// of that folder, and every Forget waits while the folder is missing,
-    /// as a file that is not there then may come back. A project keeps no
-    /// intents.
+    /// Finishes every Forget of this collection cut short between its intent
+    /// and its erasure, each as its intent asked and only while the authority
+    /// it was asked under stands, so nothing reads a file a Forget meant to
+    /// erase. Every Forget waits while the folder is missing, as a file that
+    /// is not there then may come back. A project keeps no intents.
     pub fn finish_forgets(&self) -> Result<(), MemoryError> {
         if Collection::from_scope(&self.scope).is_none() {
             return Ok(());
         }
-        let folder = self.intent_folder();
-        let intents: Vec<Intent> = self
-            .journal()
-            .forget_intents(&self.scope)?
-            .into_iter()
-            .filter(|intent| intent.folder == folder)
-            .collect();
+        let intents: Vec<Intent> = self.journal().forget_intents(&self.scope)?;
         if intents.is_empty() {
             return Ok(());
         }
@@ -1162,17 +1119,9 @@ pub fn local_dir(cwd: &Path) -> Result<PathBuf, MemoryError> {
     Ok(notes_dir(&StateDir::resolve()?, &project_subdir(cwd)))
 }
 
-/// The directory a global collection's notes live in: under `state`, or in
-/// `global_dir` when the user keeps collections there.
-pub fn collection_dir(
-    state: &StateDir,
-    collection: &Collection,
-    global_dir: Option<&Path>,
-) -> PathBuf {
-    match global_dir {
-        Some(root) => root.join(collection.as_str()).join(MEMORIES_DIR),
-        None => notes_dir(state, &collection.subdir()),
-    }
+/// The directory a global collection's notes live in under `state`.
+pub fn collection_dir(state: &StateDir, collection: &Collection) -> PathBuf {
+    notes_dir(state, &collection.subdir())
 }
 
 /// The name comes from [`project_subdir`], which plans share: any drift
@@ -1181,8 +1130,8 @@ fn notes_dir(state: &StateDir, subdir: &Path) -> PathBuf {
     state.persistent_path().join(subdir).join(MEMORIES_DIR)
 }
 
-/// The store open on `scope`, or a new one when none is, or the one open
-/// reads another folder, as a collection does after `global_dir` changed.
+/// The store open on `scope`, or a new one when none is or the one open
+/// reads another folder.
 fn shared(
     state: &StateDir,
     scope: String,
@@ -1531,8 +1480,8 @@ mod tests {
             StateDir::from_path(self.state.path().to_path_buf())
         }
 
-        fn open(&self, global_dir: Option<&Path>) -> Arc<MemoryStore> {
-            MemoryStore::global(&self.state(), &self.collection, global_dir).unwrap()
+        fn open(&self) -> Arc<MemoryStore> {
+            MemoryStore::global(&self.state(), &self.collection).unwrap()
         }
 
         fn dir(&self, store: &MemoryStore) -> PathBuf {
@@ -1550,7 +1499,7 @@ mod tests {
     fn a_move_writes_the_collection_and_deletes_the_project_note_in_one_step() {
         let global = global();
         let project = global.project();
-        let collection = global.open(None);
+        let collection = global.open();
         project.write(NOTE, TAGGED, &session()).unwrap();
 
         let moved = project
@@ -1581,7 +1530,7 @@ mod tests {
     fn a_move_keeps_the_writer_the_evidence_and_the_counts() {
         let global = global();
         let project = global.project();
-        let collection = global.open(None);
+        let collection = global.open();
         let provenance = Provenance {
             model: Some(AUTHOR_MODEL.to_owned()),
             evidence: vec![EVIDENCE_REF.to_owned()],
@@ -1609,7 +1558,7 @@ mod tests {
     fn a_move_onto_a_note_of_the_same_name_changes_nothing() {
         let global = global();
         let project = global.project();
-        let collection = global.open(None);
+        let collection = global.open();
         project.write(NOTE, BODY, &session()).unwrap();
         collection.write(NOTE, EDITED, &session()).unwrap();
 
@@ -1631,7 +1580,7 @@ mod tests {
     fn a_collection_lives_under_global_in_the_state_directory() {
         let global = global();
 
-        let store = global.open(None);
+        let store = global.open();
 
         assert_eq!(store.scope(), format!("global/{COLLECTION}"));
         assert_eq!(
@@ -1649,7 +1598,7 @@ mod tests {
     #[test]
     fn a_missing_collection_folder_purges_nothing_and_comes_back_whole() {
         let global = global();
-        let store = global.open(None);
+        let store = global.open();
         store.write(NOTE, BODY, &session()).unwrap();
         let dir = global.dir(&store);
         let parked = global.state.path().join("parked");
@@ -1685,41 +1634,6 @@ mod tests {
                 .body,
             BODY
         );
-    }
-
-    #[test]
-    fn a_missing_mount_makes_even_an_empty_collection_unavailable() {
-        let global = global();
-        let mount = global.state.path().join("unmounted");
-
-        let store = global.open(Some(&mount));
-
-        assert!(!store.available());
-        assert!(matches!(
-            store.write(NOTE, BODY, &session()),
-            Err(MemoryError::Unavailable(_))
-        ));
-        assert!(!mount.exists(), "{NOT_RECREATED}");
-    }
-
-    /// The scope key never names the folder, so moving the notes into
-    /// `global_dir` and pointing the config at it orphans nothing.
-    #[test]
-    fn a_collection_moved_into_the_global_dir_reconciles_the_same_notes() {
-        let global = global();
-        let store = global.open(None);
-        store.write(NOTE, BODY, &session()).unwrap();
-        let synced = global.state.path().join("synced");
-        let moved = synced.join(COLLECTION).join(MEMORIES_DIR);
-        fs::create_dir_all(moved.parent().unwrap()).unwrap();
-        fs::rename(global.dir(&store), &moved).unwrap();
-
-        let reopened = global.open(Some(&synced));
-
-        assert!(!Arc::ptr_eq(&store, &reopened));
-        assert_eq!(global.dir(&reopened), moved);
-        assert!(reopened.reconcile().unwrap().is_empty());
-        assert_eq!(reopened.live_count().unwrap(), 1);
     }
 
     #[test]
@@ -1971,28 +1885,9 @@ mod tests {
         }
 
         #[test]
-        fn a_forget_cut_short_in_one_folder_never_erases_a_note_of_another() {
-            let global = global();
-            let mirror = global.open(None);
-            forget_cut_short(&mirror, NOTE);
-            let elsewhere = global.open(Some(&global.state.path().join(ELSEWHERE)));
-            let other = global.dir(&elsewhere).join(NOTE);
-            fs::create_dir_all(other.parent().unwrap()).unwrap();
-            fs::write(&other, EDITED).unwrap();
-
-            elsewhere.finish_forgets().unwrap();
-            let kept = fs::read_to_string(&other).unwrap();
-            mirror.finish_forgets().unwrap();
-
-            assert_eq!(kept, EDITED);
-            assert!(!global.dir(&mirror).join(NOTE).exists());
-            assert_eq!(intents(&mirror), 0);
-        }
-
-        #[test]
         fn a_forget_cut_short_waits_while_the_collection_folder_is_missing() {
             let global = global();
-            let store = global.open(None);
+            let store = global.open();
             forget_cut_short(&store, NOTE);
             let dir = global.dir(&store);
             let parked = global.state.path().join(ELSEWHERE);
@@ -2018,7 +1913,7 @@ mod tests {
         #[test_case(Occupant::LinkedFolder ; "a_link_on_the_way")]
         fn a_forget_cut_short_finishes_past_what_stands_at_the_note(occupant: Occupant) {
             let global = global();
-            let store = global.open(None);
+            let store = global.open();
             let dir = global.dir(&store);
             let outside = global.state.path().join(ELSEWHERE);
             let name = match occupant {

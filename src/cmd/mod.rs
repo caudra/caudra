@@ -428,11 +428,10 @@ fn resolve_config(
 fn install_native_permission_rules(
     plugin_rules: &caudra_agent::permissions::PluginRuleStore,
     cwd: &Path,
-    memory: &caudra_config::MemoryConfig,
 ) {
     plugin_rules.replace(
         caudra_agent::tools::native::memory::RULE_OWNER,
-        caudra_agent::tools::native::memory::permission_rules(cwd, memory),
+        caudra_agent::tools::native::memory::permission_rules(cwd),
     );
 }
 
@@ -687,7 +686,7 @@ pub fn dispatch(
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
-        Some(Command::Memory { action }) => return memory::run(action, &cli).map(Finish::Exit),
+        Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;

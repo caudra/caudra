@@ -1242,7 +1242,7 @@ pub fn index(cli: &Cli, path: &str) -> Result<()> {
 
     let config = super::load_config(&host, cli, &cwd)?;
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     ensure_index_enabled(&config.agent)?;
     let reg = ToolRegistry::global_arc();
@@ -1597,7 +1597,7 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         eprintln!("warning: {warning}");
     }
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     let mut model = resolve_model(
         cli.model.as_deref(),
@@ -1815,7 +1815,7 @@ pub fn prompt(
     let config = super::load_config(&host, cli, &cwd)?;
     runtime.host().websearch().apply(&config.websearch);
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     let cwd_str = cwd.to_string_lossy();
     let instructions = load_instruction_text(&cwd_str);
@@ -1897,7 +1897,7 @@ pub fn prompt(
         PromptVariant::System => {
             let memory = MemoryBaseline::adopt(
                 open_memory_store(Some(&storage), &cwd),
-                GlobalMemory::open(&storage, &config.agent.memory, &cwd),
+                GlobalMemory::open(&storage),
                 None,
                 config.agent.memory.index,
             );

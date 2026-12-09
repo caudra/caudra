@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
-use caudra_config::{Effect, MemoryConfig, ToolKey};
+use caudra_config::{Effect, ToolKey};
 use caudra_providers::estimate_tokens;
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
@@ -69,10 +69,10 @@ pub const RULE_OWNER: &str = "native:memory";
 
 /// Every folder this project's notes can live in: its own, then the global
 /// collections it sees.
-pub fn permission_rules(cwd: &Path, memory: &MemoryConfig) -> Vec<caudra_config::PermissionRule> {
+pub fn permission_rules(cwd: &Path) -> Vec<caudra_config::PermissionRule> {
     local_dir(cwd)
         .into_iter()
-        .chain(global_dirs(cwd, memory).into_iter().map(|(_, dir)| dir))
+        .chain(global_dirs().into_iter().map(|(_, dir)| dir))
         .flat_map(|dir| {
             let scope = format!("{}/**", dir.display());
             POLICY_TOOLS
@@ -86,16 +86,16 @@ pub fn permission_rules(cwd: &Path, memory: &MemoryConfig) -> Vec<caudra_config:
         .collect()
 }
 
-/// The folders of the global collections the project at `cwd` sees, write
-/// target first. None without a state directory.
-pub fn global_dirs(cwd: &Path, memory: &MemoryConfig) -> Vec<(Collection, PathBuf)> {
+/// The folders of the global collections a project sees, write target
+/// first. None without a state directory.
+pub fn global_dirs() -> Vec<(Collection, PathBuf)> {
     let Ok(state) = StateDir::resolve() else {
         return Vec::new();
     };
-    global::visible(memory, cwd)
+    global::visible()
         .into_iter()
         .map(|collection| {
-            let dir = collection_dir(&state, &collection, memory.global_dir.as_deref());
+            let dir = collection_dir(&state, &collection);
             (collection, dir)
         })
         .collect()
@@ -290,13 +290,9 @@ pub struct MemoryInventory {
 
 /// The project's notes, then those of every global collection it sees,
 /// named `global/<collection>/<note>`.
-pub fn inventory(cwd: &Path, memory: &MemoryConfig) -> Option<MemoryInventory> {
+pub fn inventory(cwd: &Path) -> Option<MemoryInventory> {
     let directory = local_dir(cwd).ok()?;
-    Some(inventory_with(
-        &directory,
-        &global_dirs(cwd, memory),
-        &TOKEN_CACHE,
-    ))
+    Some(inventory_with(&directory, &global_dirs(), &TOKEN_CACHE))
 }
 
 fn inventory_with(
@@ -454,12 +450,7 @@ impl MemoryCall {
             Scope::Global => {
                 let collection = self.collection_named(ctx)?;
                 let state = StateDir::resolve().map_err(MemoryError::from)?;
-                let memory = &ctx.config.memory;
-                Ok(MemoryStore::global(
-                    &state,
-                    &collection,
-                    memory.global_dir.as_deref(),
-                )?)
+                Ok(MemoryStore::global(&state, &collection)?)
             }
         }
     }
@@ -472,7 +463,7 @@ impl MemoryCall {
         if ctx.config.no_global_memory {
             return Err(invalid(GLOBAL_WITHHELD));
         }
-        let visible = global::visible(&ctx.config.memory, self.cwd(ctx));
+        let visible = global::visible();
         let target = visible[0].clone();
         let Some(name) = self.collection.as_deref() else {
             return Ok(target);
@@ -502,11 +493,7 @@ impl MemoryCall {
             Scope::Global => {
                 let collection = self.collection_named(ctx).ok()?;
                 let state = StateDir::resolve().ok()?;
-                Some(collection_dir(
-                    &state,
-                    &collection,
-                    ctx.config.memory.global_dir.as_deref(),
-                ))
+                Some(collection_dir(&state, &collection))
             }
         }
     }
@@ -655,9 +642,7 @@ impl ToolInvocation for MemoryCall {
                 .and_then(|request| Ok((request, self.store(ctx)?)))
             {
                 Ok((request, store)) => {
-                    let judge = judge(ctx).filter(|_| {
-                        self.scope == Scope::Project || ctx.config.memory.global_decisions
-                    });
+                    let judge = judge(ctx);
                     let rows = ctx.note_sink();
                     self.answer(
                         &store,
@@ -1127,6 +1112,7 @@ mod tests {
     use caudra_storage::decision_log::DecisionEffect;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
     use caudra_storage::id::{ItemId, SessionRef};
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1179,9 +1165,7 @@ mod tests {
     const SHADOW_DUPLICATE_ROW: &str = "would have named 1 existing note on the same topic";
     const DUPLICATE_LINE: &str = "0.95  0+1 release.md  named";
     const WORK_COLLECTION: &str = "work";
-    const TEAM_COLLECTION: &str = "team";
     const HIDDEN_COLLECTION: &str = "hidden";
-    const HIDDEN_PATTERN: &str = "/nowhere/**";
     const INVISIBLE_MSG: &str = "a collection the project cannot see must get no rule";
     const AUTHOR_MODEL: &str = "anthropic/claude-test";
     const CALL_REF: &str = "session-a/call-item";
@@ -2115,27 +2099,10 @@ mod tests {
         );
     }
 
-    fn shared_rules(cwd: &Path) -> MemoryConfig {
-        crate::memory::global::tests::rules(&[
-            (
-                WORK_COLLECTION,
-                &format!("{}/**", cwd.parent().unwrap().display()),
-            ),
-            (TEAM_COLLECTION, &cwd.display().to_string()),
-            (HIDDEN_COLLECTION, HIDDEN_PATTERN),
-        ])
-    }
-
-    fn global_ctx(cwd: &Path) -> ToolContext {
-        let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.config.memory = shared_rules(cwd);
-        ctx
-    }
-
-    fn collection_dir_of(name: &str, cwd: &Path) -> PathBuf {
-        global_dirs(cwd, &shared_rules(cwd))
+    fn fallback_dir() -> PathBuf {
+        global_dirs()
             .into_iter()
-            .find(|(collection, _)| collection.as_str() == name)
+            .find(|(collection, _)| collection.as_str() == DEFAULT_COLLECTION)
             .map(|(_, dir)| dir)
             .unwrap()
     }
@@ -2143,16 +2110,14 @@ mod tests {
     #[test]
     fn permission_rules_cover_every_visible_collection_and_no_other() {
         let cwd = tempdir();
-        let rules = permission_rules(cwd.path(), &shared_rules(cwd.path()));
+        let rules = permission_rules(cwd.path());
         let scopes: Vec<&str> = rules
             .iter()
             .filter_map(|rule| rule.scope.as_deref())
             .collect();
 
-        for name in [WORK_COLLECTION, TEAM_COLLECTION] {
-            let scope = format!("{}/**", collection_dir_of(name, cwd.path()).display());
-            assert!(scopes.contains(&scope.as_str()), "{scope}");
-        }
+        let scope = format!("{}/**", fallback_dir().display());
+        assert!(scopes.contains(&scope.as_str()), "{scope}");
         assert!(
             scopes
                 .iter()
@@ -2166,22 +2131,18 @@ mod tests {
         let cwd = tempdir();
         let input = json!({ "command": "write", "path": NOTE, "content": BODY, "scope": "global" });
 
-        let targets = call_at(input, cwd.path()).mutation_targets(&global_ctx(cwd.path()));
+        let targets = call_at(input, cwd.path()).mutation_targets(&stub_ctx(&AgentMode::Build));
 
-        assert_eq!(
-            targets,
-            [collection_dir_of(WORK_COLLECTION, cwd.path()).join(NOTE)]
-        );
+        assert_eq!(targets, [fallback_dir().join(NOTE)]);
     }
 
-    #[test_case(json!({ "command": "read", "path": NOTE, "scope": "global", "collection": TEAM_COLLECTION }), Ok(TEAM_COLLECTION) ; "read_from_another_visible_collection")]
-    #[test_case(json!({ "command": "write", "path": NOTE, "content": BODY, "scope": "global", "collection": TEAM_COLLECTION }), Err(READ_ONLY_COLLECTION) ; "write_to_a_read_only_collection")]
+    #[test_case(json!({ "command": "read", "path": NOTE, "scope": "global", "collection": DEFAULT_COLLECTION }), Ok(DEFAULT_COLLECTION) ; "read_from_the_visible_collection")]
     #[test_case(json!({ "command": "read", "path": NOTE, "scope": "global", "collection": HIDDEN_COLLECTION }), Err(NOT_VISIBLE) ; "read_from_an_invisible_collection")]
     fn a_global_call_reaches_only_visible_collections(input: Value, expected: Result<&str, &str>) {
         let cwd = tempdir();
         let call = call_at(input, cwd.path());
 
-        let collection = call.collection_named(&global_ctx(cwd.path()));
+        let collection = call.collection_named(&stub_ctx(&AgentMode::Build));
 
         match expected {
             Ok(name) => assert_eq!(collection.unwrap().as_str(), name),
@@ -2190,12 +2151,12 @@ mod tests {
     }
 
     #[test_case(json!({ "command": "view", "scope": "global" }) ; "view")]
-    #[test_case(json!({ "command": "read", "path": NOTE, "scope": "global", "collection": TEAM_COLLECTION }) ; "read")]
+    #[test_case(json!({ "command": "read", "path": NOTE, "scope": "global", "collection": DEFAULT_COLLECTION }) ; "read")]
     #[test_case(json!({ "command": "search", "query": BODY, "scope": "global" }) ; "search")]
     #[test_case(json!({ "command": "write", "path": NOTE, "content": BODY, "scope": "global" }) ; "write")]
     fn a_run_without_global_memory_reaches_no_collection(input: Value) {
         let cwd = tempdir();
-        let mut ctx = global_ctx(cwd.path());
+        let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.config.no_global_memory = true;
         let call = call_at(input, cwd.path());
 
@@ -2209,7 +2170,7 @@ mod tests {
     #[test]
     fn a_run_without_global_memory_keeps_its_project_notes() {
         let cwd = tempdir();
-        let mut ctx = global_ctx(cwd.path());
+        let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.config.no_global_memory = true;
         let input = json!({ "command": "write", "path": NOTE, "content": BODY });
 
@@ -2247,7 +2208,7 @@ mod tests {
     #[test]
     fn permission_rules_cover_each_policy_tool() {
         let temp = tempdir();
-        let rules = permission_rules(temp.path(), &MemoryConfig::default());
+        let rules = permission_rules(temp.path());
         assert!(!rules.is_empty(), "the state directory always resolves");
         for tool in POLICY_TOOLS {
             assert!(

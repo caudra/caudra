@@ -597,7 +597,8 @@ pub struct Access {
     pub messaging: Option<Messaging>,
     pub push: Option<PushConfig>,
     /// Keeps the global memory collections the server shares in step with
-    /// its nodes: off while `[memory] global_dir` holds the collections.
+    /// its nodes. `caudra serve` always does, and tests that need no memory
+    /// database leave it off.
     pub memory: bool,
     /// How the server restarts in place, `None` when it cannot.
     pub restarts: Option<Restarts>,

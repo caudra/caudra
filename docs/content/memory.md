@@ -163,24 +163,9 @@ Subagents get the `memory` tool without the view.
 
 Some notes hold beyond one project, such as your own habits or the conventions of every repository at work. Global collections keep these notes. A collection is a folder of notes with a journal and summary tree of its own, at `global/<collection>/memories/` in the state directory.
 
-Rules in the `[memory]` table of the global `caudra.toml` decide which collections a project sees. A project config cannot hold this table, so a repository cannot read or write your collections.
+Every project sees one collection, `default`, and writes its global notes there.
 
-```toml
-[memory]
-global_dir = "~/Sync/caudra-memory"
-
-[[memory.collections]]
-name = "work"
-projects = ["~/work/**"]
-
-[[memory.collections]]
-name = "personal"
-projects = ["**"]
-```
-
-A project sees every collection whose rule matches its root, in file order. It writes to the first one it sees and only reads the others. With the rules above, a project under `~/work/` writes to `work` and reads `personal`, and every other project writes to `personal`. A project that no rule matches sees the `default` collection, so a rule with `**` replaces `default`. A linked worktree matches as its main checkout. A name uses lowercase ASCII letters, digits and `-`, up to 64 bytes. A pattern starts with `/`, `~/` or `**`.
-
-`global_dir` keeps the collections in a folder of your choice, such as one a file sync tool keeps in step between machines. Each collection is then `<global_dir>/<collection>/memories/`. While a collection's folder is missing, for example while its drive is unmounted, its notes stay out of the view and recall, the view says that the folder is missing, and the journal keeps every entry. The notes come back with the folder. Without `global_dir`, the collections live in the state directory, and Caudra reads and writes their notes through no symbolic link: a note file that is a link counts as deleted, and a collection folder reached through a link counts as missing.
+The collections live in the state directory, and Caudra reads and writes their notes through no symbolic link: a note file that is a link counts as deleted, and a collection folder reached through a link counts as missing. While a collection's folder is missing, its notes stay out of the view and recall, the view says that the folder is missing, and the journal keeps every entry. The notes come back with the folder.
 
 The view carries the visible collections after the project's lines, write target first, each inside `<memory collection="<name>">` tags. Together they take at most 4 KiB of the 32 KiB, and the project's lines get the rest. A collection that does not fit in the room left shows no lines.
 
@@ -188,13 +173,13 @@ The `memory` tool takes `scope: "global"` with every command. Without `collectio
 
 The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to the write target.
 
-The decision engine reads only project notes unless you set `global_decisions = true` in `[memory]`. Recall, search ranking and duplicate advice then cover the collections the project sees as well, and recall pools their notes with the project's. When a project note and a global note share a name, recall names the project note.
+The decision engine reads the notes of the collections the project sees as well as the project's own. Recall, search ranking and duplicate advice cover both, and recall pools the collections' notes with the project's. When a project note and a global note share a name, recall names the project note.
 
 ### Moving a note
 
 Only you move a note between the project and a collection, or between two collections, from the [inspector](#the-inspector). The move writes the note into the target and deletes it from the source as one journal step, so a failed move changes neither. A move is refused when the target already holds a note of that name.
 
-When you start a move, the `memory_scope` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. It sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. It judges a global note only while `global_decisions` is on. The feature is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
+When you start a move, the `memory_scope` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. It sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. The feature is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
 
 ### Sync through a hub (experimental)
 
@@ -210,7 +195,7 @@ Accepting a collection that already holds notes on the node sends those notes to
 
 `unshare` on the hub and `leave` on the node stop the sync, and the node keeps its copy. Accepting the collection again from the same hub resumes from the versions the node held and the changes it still queues. Accepting it from another hub starts afresh and drops the changes still queued for the old one. `accept` takes the collection from the one hub that offers it, and `--hub <hub>` names a hub by id or label when several do. In the TUI, `/memory accept <collection>` and `/memory leave <collection>` do the same on a node. The node keeps what it accepted in its state directory. A machine cannot share a collection it accepted from a hub, or accept one it shares.
 
-The node's [link limits](/docs/serve/#link-limits) also need to serve `memory`, which they do by default, and the hub's [`memory` scope](/docs/serve/#node-scopes). A `services` list without `memory` syncs nothing. A machine with `[memory] global_dir` set neither syncs nor shares, because a file sync tool keeps that folder in step already, and `share` and `accept` refuse to run there.
+The node's [link limits](/docs/serve/#link-limits) also need to serve `memory`, which they do by default, and the hub's [`memory` scope](/docs/serve/#node-scopes). A `services` list without `memory` syncs nothing.
 
 The files are the truth. Each machine keeps its own journal and summary tree, and only note files travel, matched by name. The hub numbers every change to a collection, Forgets included, and each edit names the version it started from. When two machines edit the same version, the first edit to reach the hub wins the note, and the other becomes a sibling note named `<name>.conflict-<node>-<time>.md`, which every machine gets. The sibling's name shortens a long note name or node label. When 64 such names are taken, the edit waits for a later sync. The [inspector](#the-inspector) shows a note the sync wrote as written on another machine.
 

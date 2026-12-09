@@ -240,8 +240,8 @@ use caudra_agent::{
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    Feature, FeatureDisabled, FeatureFlags, MemoryConfig, ModelPolicy, PermissionsConfig,
-    SkillPacks, SnapshotsConfig, UiConfig,
+    Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SkillPacks,
+    SnapshotsConfig, UiConfig,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_hooks::event::{StartedBy, TurnOutcome};
@@ -671,7 +671,6 @@ pub struct App {
     pub(crate) summarize_memory: bool,
     /// Set by the event loop: the `[memory]` table, whose rules name the
     /// global collections `/memory` shows.
-    pub(crate) memory_config: MemoryConfig,
     /// Set by the event loop: `builtin_skills.packs()`, for the commands a remote `cd` rediscovers.
     pub(crate) skill_packs: SkillPacks,
     pub(super) task_picker: TaskPicker,
@@ -1154,7 +1153,6 @@ impl App {
             learn_reads: learning::LearnReads::default(),
             learner: None,
             summarize_memory: true,
-            memory_config: MemoryConfig::default(),
             skill_packs: SkillPacks::default(),
             task_picker: TaskPicker::new(),
             task_picker_inputs: None,

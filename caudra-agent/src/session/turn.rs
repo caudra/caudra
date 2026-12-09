@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use caudra_config::{AgentConfig, CompactionBuffer, MemoryConfig, ProfileToolPolicy};
+use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{AgentError, Message, Model, ModelPurpose, RequestOptions, ThinkingConfig};
 use caudra_storage::id::SessionRef;
@@ -68,7 +68,6 @@ pub struct PreparedContext<'a> {
     tools: Cow<'a, Value>,
     messages: Cow<'a, [Message]>,
     cwd: PathBuf,
-    memory: MemoryConfig,
     inventory: ContextInventory,
 }
 
@@ -83,7 +82,6 @@ impl PreparedContext<'_> {
             tools: Cow::Owned(self.tools.into_owned()),
             messages: Cow::Owned(self.messages.into_owned()),
             cwd: self.cwd,
-            memory: self.memory,
             inventory: self.inventory,
         }
     }
@@ -103,7 +101,7 @@ impl PreparedContext<'_> {
     /// Reads the project's memory and counts the request.
     fn counted(self) -> (ContextPublisher, ContextSnapshot) {
         let mut inventory = self.inventory;
-        inventory.memory = ContextMemoryInventory::at(&self.cwd, &self.memory);
+        inventory.memory = ContextMemoryInventory::at(&self.cwd);
         let snapshot = ContextSnapshot::capture(ContextCapture {
             readiness: ContextReadiness::PreparedNextRequest,
             mode: &self.mode,
@@ -976,7 +974,6 @@ impl TurnAssembler {
             tools: Cow::Borrowed(&self.tools),
             messages,
             cwd: PathBuf::from(self.cwd()),
-            memory: self.base.config.memory.clone(),
             inventory,
         })
     }

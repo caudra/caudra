@@ -1915,17 +1915,11 @@ pub(crate) mod tests {
         assert_eq!(names, [TAGS]);
     }
 
-    #[test_case(true ; "engine_allowed")]
-    #[test_case(false ; "engine_not_allowed")]
-    fn recall_pools_only_collections_the_project_sees_and_the_user_allows(allowed: bool) {
+    #[test]
+    fn recall_pools_only_collections_the_project_sees() {
         smol::block_on(async {
             let state = tempdir();
-            let project = tempdir();
-            let global = adversarial(
-                &StateDir::from_path(state.path().into()),
-                project.path(),
-                allowed,
-            );
+            let global = adversarial(&StateDir::from_path(state.path().into()));
             let engine = RecordingEngine::default();
             let asked = Arc::clone(&engine.asked);
             let judge = note_judge(
@@ -1953,12 +1947,12 @@ pub(crate) mod tests {
                 assert!(!recalled.reminder.contains(leaked), "{leaked}");
             }
             assert!(asked.contains(RECALLED));
-            assert_eq!(asked.contains(SHARED_NAME), allowed);
+            assert!(asked.contains(SHARED_NAME));
             let shared_row = recall_row_name(
                 global.target().map(|global| &global.collection),
                 SHARED_NAME,
             );
-            assert_eq!(recalled.reminder.contains(&shared_row), allowed);
+            assert!(recalled.reminder.contains(&shared_row));
         });
     }
 
@@ -2024,12 +2018,7 @@ pub(crate) mod tests {
     #[test]
     fn a_project_note_hides_a_collection_note_of_the_same_name() {
         let state = tempdir();
-        let project = tempdir();
-        let global = adversarial(
-            &StateDir::from_path(state.path().into()),
-            project.path(),
-            true,
-        );
+        let global = adversarial(&StateDir::from_path(state.path().into()));
         let store = note_store(state.path(), &[(SHARED_NAME, RELEASE_NOTE)]);
         let collections: Vec<GlobalStore> = global.for_decisions().cloned().collect();
 

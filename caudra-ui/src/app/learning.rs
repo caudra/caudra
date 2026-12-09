@@ -99,7 +99,6 @@ struct LearnPlace {
     cwd: PathBuf,
     /// The learner's own key, when one runs: it already resolved the project.
     project: Option<String>,
-    global_dir: Option<PathBuf>,
 }
 
 impl LearnPlace {
@@ -111,13 +110,13 @@ impl LearnPlace {
 
     /// The project's memory, or the global collection, holding the note at `path`.
     fn memory(&self, path: &str) -> Option<Arc<MemoryStore>> {
-        apply::note_store(path, &self.state, &self.cwd, self.global_dir.as_deref())
+        apply::note_store(path, &self.state, &self.cwd)
             .inspect_err(|error| warn!(%error, "memory not opened to revert a learned note"))
             .ok()
     }
 
     fn store(&self, place: &Place) -> Result<Arc<MemoryStore>, MemoryError> {
-        place.store(&self.state, &self.cwd, self.global_dir.as_deref())
+        place.store(&self.state, &self.cwd)
     }
 }
 
@@ -139,7 +138,6 @@ impl App {
             project: self
                 .learner_handle()
                 .map(|handle| handle.project().to_owned()),
-            global_dir: self.memory_config.global_dir.clone(),
         }
     }
 
@@ -591,7 +589,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let state = StateDir::from_path(root.path().join("state"));
         let collection = Collection::fallback();
-        let global = MemoryStore::global(&state, &collection, None).expect("collection");
+        let global = MemoryStore::global(&state, &collection).expect("collection");
         global
             .write(NOTE, LEARNED_NOTE, &EntryOrigin::Learner(1))
             .expect("learned note");
@@ -619,7 +617,7 @@ mod tests {
 
         let flash = app.status_bar.flash_text().unwrap_or_default().to_owned();
         assert_eq!(flash, format!("{REVERTED}{path}"));
-        let file = collection_dir(&state, &collection, None).join(NOTE);
+        let file = collection_dir(&state, &collection).join(NOTE);
         assert_eq!(fs::read_to_string(file).expect("note"), ORIGINAL);
         let project_notes = MemoryStore::for_cwd(&state, root.path()).expect("project memory");
         assert_eq!(project_notes.live_count().expect("count"), 0);

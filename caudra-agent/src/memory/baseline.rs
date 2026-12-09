@@ -172,7 +172,7 @@ impl MemoryBaseline {
         let config = config.clone();
         smol::unblock(move || {
             let global = match &state {
-                Some(state) => GlobalMemory::open(state, &config, &cwd),
+                Some(state) => GlobalMemory::open(state),
                 None => GlobalMemory::default(),
             };
             Self::adopt(open_store(state.as_ref(), &cwd), global, key, config.index)
@@ -320,7 +320,6 @@ mod tests {
 
     struct Fixture {
         state: TempDir,
-        project: TempDir,
         store: Arc<MemoryStore>,
     }
 
@@ -334,7 +333,6 @@ mod tests {
         .unwrap();
         Fixture {
             state,
-            project: TempDir::new().unwrap(),
             store: Arc::new(store),
         }
     }
@@ -345,11 +343,7 @@ mod tests {
         }
 
         fn global(&self) -> GlobalMemory {
-            GlobalMemory::open(
-                &self.state_dir(),
-                &MemoryConfig::default(),
-                self.project.path(),
-            )
+            GlobalMemory::open(&self.state_dir())
         }
 
         fn write(&self, name: &str, session: &str) {
@@ -534,16 +528,12 @@ mod tests {
     fn a_collection_the_project_cannot_see_never_reaches_the_view() {
         let fixture = fixture();
         fixture.write("project.md", OTHER);
-        let global = adversarial(&fixture.state_dir(), fixture.project.path(), true);
+        let global = adversarial(&fixture.state_dir());
         let mut baseline =
             MemoryBaseline::adopt(Some(Arc::clone(&fixture.store)), global, None, false);
 
-        let private = MemoryStore::global(
-            &fixture.state_dir(),
-            &Collection::new(PRIVATE).unwrap(),
-            None,
-        )
-        .unwrap();
+        let private =
+            MemoryStore::global(&fixture.state_dir(), &Collection::new(PRIVATE).unwrap()).unwrap();
         private
             .write(LATER_GLOBAL, BODY, &EntryOrigin::Session(OTHER.to_owned()))
             .unwrap();

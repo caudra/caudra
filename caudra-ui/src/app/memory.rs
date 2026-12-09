@@ -44,8 +44,6 @@ const LEFT: &str = "Left ";
 const NOTES_STAY: &str = ". Its notes stay";
 const NOT_ACCEPTED: &str = " was not accepted from a hub";
 const MEMBERSHIP_FAILED: &str = "Collection not changed: ";
-const KEPT_ELSEWHERE: &str =
-    "Global memory lives in [memory] global_dir, which never syncs through a hub";
 const SURFACE_KEY: &str = "surface";
 const SURFACE: &str = "memory_inspector";
 #[cfg(test)]
@@ -57,25 +55,22 @@ const REPLY_MISSING: &str = "the memory store must answer a request in flight";
 #[derive(Clone)]
 enum MemoryPlace {
     Project(StateDir, PathBuf),
-    /// A global collection the project sees, under `[memory] global_dir`
-    /// when set.
-    Collection(StateDir, Collection, Option<PathBuf>),
+    /// A global collection the project sees.
+    Collection(StateDir, Collection),
 }
 
 impl MemoryPlace {
     fn open(&self) -> Result<Arc<MemoryStore>, String> {
         match self {
             Self::Project(state, cwd) => MemoryStore::for_cwd(state, cwd),
-            Self::Collection(state, collection, global_dir) => {
-                MemoryStore::global(state, collection, global_dir.as_deref())
-            }
+            Self::Collection(state, collection) => MemoryStore::global(state, collection),
         }
         .map_err(|error| error.to_string())
     }
 
     fn collection(&self) -> Option<&Collection> {
         match self {
-            Self::Collection(_, collection, _) => Some(collection),
+            Self::Collection(_, collection) => Some(collection),
             Self::Project(..) => None,
         }
     }
@@ -84,7 +79,7 @@ impl MemoryPlace {
     fn note_scope(&self) -> NoteScope {
         match self {
             Self::Project(..) => NoteScope::Project,
-            Self::Collection(_, collection, _) => NoteScope::Collection(collection.clone()),
+            Self::Collection(_, collection) => NoteScope::Collection(collection.clone()),
         }
     }
 }
@@ -139,16 +134,9 @@ impl MemoryReads {
 impl App {
     pub(super) fn open_memory_inspector(&mut self) -> Vec<Action> {
         let cwd = PathBuf::from(&self.state.session.cwd);
-        let collections =
-            global::visible(&self.memory_config, &cwd)
-                .into_iter()
-                .map(|collection| {
-                    MemoryPlace::Collection(
-                        self.storage.clone(),
-                        collection,
-                        self.memory_config.global_dir.clone(),
-                    )
-                });
+        let collections = global::visible()
+            .into_iter()
+            .map(|collection| MemoryPlace::Collection(self.storage.clone(), collection));
         self.memory_reads.places = iter::once(MemoryPlace::Project(self.storage.clone(), cwd))
             .chain(collections)
             .collect();
@@ -174,10 +162,6 @@ impl App {
         collection: &str,
         accept: bool,
     ) -> Vec<Action> {
-        if accept && self.memory_config.global_dir.is_some() {
-            self.flash(KEPT_ELSEWHERE.to_owned());
-            return Vec::new();
-        }
         let state = self.storage.clone();
         let collection = collection.to_owned();
         let replies = self.memory_reads.tx.clone();
@@ -342,17 +326,13 @@ impl App {
     }
 
     /// Asks the decision engine where the note belongs. Only advice: the
-    /// inspector shows it beside a move and never moves anything itself. A
-    /// global note goes to the engine only under `[memory] global_decisions`.
+    /// inspector shows it beside a move and never moves anything itself.
     fn advise_scope(&mut self, name: String) {
         let (Some(decisions), Some(place)) = (self.permissions.decisions(), self.memory_place())
         else {
             return;
         };
         let current = place.note_scope();
-        if place.collection().is_some() && !self.memory_config.global_decisions {
-            return;
-        }
         let collections: Vec<Collection> = self.memory_reads.collections().cloned().collect();
         let project = state_root(&self.permissions.project_cwd())
             .file_name()
@@ -404,10 +384,9 @@ impl App {
                 let [_, notes] = project_document_dirs(&state, &cwd);
                 note_file(&notes, name)
             }
-            Some(MemoryPlace::Collection(state, collection, global_dir)) => note_file(
-                &collection_dir(&state, &collection, global_dir.as_deref()),
-                name,
-            ),
+            Some(MemoryPlace::Collection(state, collection)) => {
+                note_file(&collection_dir(&state, &collection), name)
+            }
             None => Err(UNRESOLVED.to_owned()),
         }
     }
@@ -513,8 +492,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ACCEPTED_FROM_HUB, Collection, EntryOrigin, KEPT_ELSEWHERE, LEFT, MOVED, MemoryAction,
-        MemoryStore, NOT_OFFERED, NOTE_GONE, OFFERED_BY_MANY, collection_dir, membership,
+        ACCEPTED_FROM_HUB, Collection, EntryOrigin, LEFT, MOVED, MemoryAction, MemoryStore,
+        NOT_OFFERED, NOTE_GONE, OFFERED_BY_MANY, collection_dir, membership,
     };
     use crate::app::tests::test_app;
 
@@ -576,26 +555,8 @@ mod tests {
         assert_eq!(app.locate_note(NOTE), Err(NOTE_GONE.to_owned()));
         app.handle_memory_action(MemoryAction::Scope(COLLECTION_SCOPE));
         app.await_memory_reply();
-        let moved = collection_dir(&state, &Collection::fallback(), None).join(NOTE);
+        let moved = collection_dir(&state, &Collection::fallback()).join(NOTE);
         assert_eq!(app.locate_note(NOTE), Ok(moved.clone()));
         assert_eq!(fs::read_to_string(moved).expect("moved"), MOVED_CONTENT);
-    }
-
-    #[test]
-    fn a_machine_with_a_global_dir_accepts_no_collection() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let state = StateDir::from_path(root.path().join("state"));
-        let journal = MemoryJournal::open(&state).expect("journal");
-        journal
-            .set_offers(HUBS[0], &BTreeSet::from([SHARED.to_owned()]))
-            .expect("offer");
-        let mut app = test_app();
-        app.storage = state;
-        app.memory_config.global_dir = Some(root.path().join("global"));
-
-        app.change_memory_membership(SHARED, true);
-
-        assert_eq!(app.status_bar.flash_text(), Some(KEPT_ELSEWHERE));
-        assert!(journal.accepted_collections().expect("accepted").is_empty());
     }
 }
