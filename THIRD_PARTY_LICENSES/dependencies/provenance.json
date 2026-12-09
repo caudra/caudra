@@ -228,6 +228,16 @@
       "git_blob_sha1": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465"
     },
     {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE",
+      "kind": "license",
+      "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/bytecodealliance/wasmtime/af889753ac9218cb98eb0ed3ffd5e26ee8650c3e/LICENSE",
+      "git_blob_sha1": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465"
+    },
+    {
       "path": "THIRD_PARTY_LICENSES/dependencies/rquickjs-0.14.0/LICENSE",
       "kind": "license",
       "sha256": "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70",
@@ -1265,6 +1275,33 @@
       ]
     },
     {
+      "name": "cranelift-assembler-x64-meta",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "fb3c47010315916ed3cb3ad200a2f6762e653c9efb295e756732890ee5c3a772",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/assembler-x64/meta",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/assembler-x64/meta"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "4aa3af78787a302923d4970ff526ac9bd192c2ec",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "cranelift-assembler-x64",
       "version": "0.137.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1284,6 +1321,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-assembler-x64",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1e3f0670397b48cb1ac491069afd5229a7bac64eb6102c285f1185d56a2d1982",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/assembler-x64",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/assembler-x64"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "c3ccf07b914e517fdbb3efa0be5e33224f497a6b",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1319,6 +1383,33 @@
       ]
     },
     {
+      "name": "cranelift-bitset",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "f7fb2cb0d1e8551fa2cc98dd1b4c34c33f0a9c62170fcf2321a81d4b3ce1122f",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/bitset",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/bitset"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "770b034c5b8b768d70079421b027e8f31e3c8bd6",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "cranelift-isle",
       "version": "0.137.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1338,6 +1429,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-isle",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "def117e190cbbfcdc21b6f6bf16a9e72e1c4161d3e24bf0325162e005342e6ef",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/isle/isle",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/isle/isle"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "01a396d354db0b706b8460f171cecc547c4e7eb2",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1373,6 +1491,33 @@
       ]
     },
     {
+      "name": "cranelift-srcgen",
+      "version": "0.138.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "edc821d1689091a9277e0638a6463d8a013cb1f5cae5d5e68b8582feef7b2e3a",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "cranelift/srcgen",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "cranelift/srcgen"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "ee712849198b10ea52d23e401959e4aadf7e8d81",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "pulley-interpreter",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1392,6 +1537,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "pulley-interpreter",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8345a00a393704a3195710f11800eb86a35ddee962cc2051eb20a0bb40da594d",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "pulley",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "pulley"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "58ed092fa4e201552e7ac2a9397525348c4f3b12",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1427,6 +1599,33 @@
       ]
     },
     {
+      "name": "pulley-macros",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "7856bc0bfba6621c0419f482e87be915201b8d14cedd5d5ec8c793c266c43251",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "pulley/macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "pulley/macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "78c8f9f8eb4f55efcc2bc84d55a492f1a18b6d96",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "wasmtime-internal-component-util",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1446,6 +1645,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-component-util",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "56db007f81976ef523c554928318e1ec5cb1e65247f9c964a9f223cab063d99e",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/component-util",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/component-util"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "7c7a4f1537940c432561dbf2d6fca97b2c58581e",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
@@ -1481,6 +1707,33 @@
       ]
     },
     {
+      "name": "wasmtime-internal-core",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "07cb09d8608a4343c2f039f4ed8ef734c08733887e5e50a19711668c324a1efd",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/core",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/core"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "b8573e2b3a1d645f3ee88f71820f19eda2def5f8",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "wasmtime-internal-jit-icache-coherence",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1508,6 +1761,33 @@
       ]
     },
     {
+      "name": "wasmtime-internal-jit-icache-coherence",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "25b5537454e038b22b38404f9efacb376fa65957064e5b39dff6b044ed46e007",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/jit-icache-coherence",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/jit-icache-coherence"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "81f2068e37870c984506495ad529fa5ad8e17d99",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
       "name": "wasmtime-internal-versioned-export-macros",
       "version": "50.0.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1527,6 +1807,33 @@
       "manifest_match": "exact",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.4/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-versioned-export-macros",
+      "version": "51.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1af2217d501904ce9f9e1771bde6633ddb3c717d5dbef57c994f96acadb7a030",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e",
+      "path_in_vcs": "crates/versioned-export-macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "af889753ac9218cb98eb0ed3ffd5e26ee8650c3e"
+        },
+        "path_in_vcs": "crates/versioned-export-macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "0cd6dc8eb617c750f3e6e3a8c289db9f03322671",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-51.0.1/LICENSE"
       ],
       "notice_files": [],
       "status": "collected",
