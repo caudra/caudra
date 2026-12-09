@@ -595,6 +595,8 @@ Each row shows one endpoint. Prefill and decode rates are in tokens per second a
 
 `prior` means the estimate comes from comparable endpoints. `buffered` means recent responses arrived in batches instead of streaming. To delete measurements, pass the ID from the table or use `--all`.
 
+A model marked `(decision)` is a [decision endpoint](/docs/providers/#decision-endpoints). Its replies arrive whole, so its decode rate shows `-` and its TTFT is the time to the whole reply. A decision request sent while others to the same endpoint were still open may have waited behind them, so the estimate leaves it out. `--json` names each row's `kind` and whether it `decodes`.
+
 ### `caudra mcp`
 
 ```bash

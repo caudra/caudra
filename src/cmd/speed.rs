@@ -4,7 +4,7 @@ use std::time::Duration;
 use caudra_agent::speed::{EndpointSpeed, Request, SpeedEstimate, SpeedStatus, stored_speeds};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
-use caudra_storage::speed_samples::{SpeedSamples, StoredEndpoint};
+use caudra_storage::speed_samples::{EndpointKind, SpeedSamples, StoredEndpoint};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use serde::Serialize;
@@ -34,6 +34,7 @@ const HEADINGS: [&str; 10] = [
 #[derive(Serialize)]
 struct SpeedRow {
     id: i64,
+    kind: EndpointKind,
     model: String,
     provider: String,
     origin: String,
@@ -59,6 +60,7 @@ impl SpeedRow {
             .map(|p| p.ttft.as_secs_f64());
         Self {
             id: stored.id,
+            kind: stored.endpoint.kind,
             model: stored.endpoint.model,
             provider: stored.endpoint.provider,
             origin: stored.endpoint.origin,
@@ -76,6 +78,9 @@ impl SpeedRow {
         let mut model = format!("{}/{}", self.provider, self.model);
         if self.fast {
             model.push_str(" (fast)");
+        }
+        if self.kind == EndpointKind::Decision {
+            model.push_str(" (decision)");
         }
         if !self.origin.is_empty() {
             let _ = write!(model, " @ {}", self.origin);
@@ -99,7 +104,8 @@ impl SpeedRow {
                 .map_or_else(|| MISSING.into(), |r| format!("{:.1}", r.prefill_tps)),
             self.rates
                 .as_ref()
-                .map_or_else(|| MISSING.into(), |r| format!("{:.1}", r.decode_tps)),
+                .and_then(|r| r.decode_tps)
+                .map_or_else(|| MISSING.into(), |tps| format!("{tps:.1}")),
             self.speed
                 .theta
                 .as_ref()
@@ -196,7 +202,8 @@ mod tests {
     use caudra_agent::speed::{EndpointSpeed, SpeedStatus, Spread, Theta};
     use caudra_storage::StateDir;
     use caudra_storage::speed_samples::{
-        SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples, StoredEndpoint,
+        EndpointKind, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples,
+        StoredEndpoint,
     };
     use serde_json::Value;
     use std::time::Duration;
@@ -211,9 +218,12 @@ mod tests {
     const TOKENS: u64 = 100;
     const FIRST_US: u64 = 200_000;
     const DONE_US: u64 = 300_000;
+    const MODEL_CELL: &str = "local/alpha (fast) @ http://localhost";
+    const DECISION_MODEL_CELL: &str = "local/alpha (fast) (decision) @ http://localhost";
 
     fn endpoint(model: &str) -> SpeedEndpoint {
         SpeedEndpoint {
+            kind: EndpointKind::Chat,
             provider: "local".into(),
             model: model.into(),
             origin: "http://localhost".into(),
@@ -222,12 +232,22 @@ mod tests {
         }
     }
 
-    #[test_case(true, "measured (buffered)"; "buffered")]
-    #[test_case(false, "measured"; "streaming")]
-    fn speed_row_formats_reference_request(buffered: bool, status: &str) {
+    #[test_case(EndpointKind::Chat, true, "measured (buffered)", MODEL_CELL, "50.0"; "buffered")]
+    #[test_case(EndpointKind::Chat, false, "measured", MODEL_CELL, "50.0"; "streaming")]
+    #[test_case(EndpointKind::Decision, false, "measured", DECISION_MODEL_CELL, "-"; "decision")]
+    fn speed_row_formats_reference_request(
+        kind: EndpointKind,
+        buffered: bool,
+        status: &str,
+        model: &str,
+        decode: &str,
+    ) {
         let stored = StoredEndpoint {
             id: 3,
-            endpoint: endpoint(MODEL),
+            endpoint: SpeedEndpoint {
+                kind,
+                ..endpoint(MODEL)
+            },
             last_used_ms: LAST_USED,
             samples: 8,
         };
@@ -244,6 +264,7 @@ mod tests {
             confidence: 1.0,
             effective_samples: 8.0,
             buffered,
+            decodes: kind == EndpointKind::Chat,
             spread: Some(Spread { p10: 0.8, p90: 1.4 }),
             newest_age: None,
             reference_context: TOKENS,
@@ -252,9 +273,9 @@ mod tests {
             SpeedRow::new(stored, speed).cells(NOW),
             [
                 "3",
-                "local/alpha (fast) @ http://localhost",
+                model,
                 "1000.0",
-                "50.0",
+                decode,
                 "0.20s",
                 "0.30s",
                 "0.8x–1.4x",
@@ -287,6 +308,7 @@ mod tests {
             effort: None,
             outcome: SampleOutcome::Completed,
             flags: 0,
+            in_flight: 1,
             head_us: None,
             first_event_us: None,
             first_content_us: Some(FIRST_US),
@@ -307,6 +329,18 @@ mod tests {
             .append(&SpeedSample {
                 endpoint: endpoint(OTHER_MODEL),
                 outcome: other_outcome,
+                ..sample.clone()
+            })
+            .unwrap();
+        store
+            .append(&SpeedSample {
+                endpoint: SpeedEndpoint {
+                    kind: EndpointKind::Decision,
+                    ..endpoint(MODEL)
+                },
+                flags: SAMPLE_UNSTREAMED,
+                first_content_us: Some(DONE_US),
+                content_events: 1,
                 ..sample
             })
             .unwrap();
@@ -315,10 +349,19 @@ mod tests {
         assert!(table.contains(MODEL) && table.contains(OTHER_MODEL));
         let rows: Vec<Value> =
             serde_json::from_str(&list(&dir, NOW, HALF_LIFE, true).unwrap()).unwrap();
-        let measured = rows.iter().find(|row| row["model"] == MODEL).unwrap();
-        let borrowed = rows.iter().find(|row| row["model"] == OTHER_MODEL).unwrap();
+        let of = |model: &str, kind: &str| {
+            rows.iter()
+                .find(|row| row["model"] == model && row["kind"] == kind)
+                .unwrap()
+        };
+        let measured = of(MODEL, "chat");
+        let borrowed = of(OTHER_MODEL, "chat");
+        let decision = of(MODEL, "decision");
         assert_eq!(measured["status"], "measured");
+        assert_eq!(measured["decodes"], true);
         assert_eq!(borrowed["status"], "prior");
+        assert_eq!(decision["decodes"], false);
+        assert_eq!(decision["rates"]["decode_tps"], Value::Null);
         let id = measured["id"].as_i64().unwrap();
         assert_eq!(reset(&dir, Some(id), false).unwrap(), 1);
         assert!(
@@ -328,8 +371,9 @@ mod tests {
                 .contains(LIST_HINT)
         );
         let table = list(&dir, NOW, HALF_LIFE, false).unwrap();
-        assert!(!table.contains(MODEL) && table.contains(OTHER_MODEL) && table.contains("unknown"));
-        assert_eq!(reset(&dir, None, true).unwrap(), 1);
+        assert!(table.contains(DECISION_MODEL_CELL) && table.contains(OTHER_MODEL));
+        assert!(!table.contains(MODEL_CELL) && table.contains("unknown"));
+        assert_eq!(reset(&dir, None, true).unwrap(), 2);
         assert_eq!(list(&dir, NOW, HALF_LIFE, false).unwrap(), EMPTY);
     }
 }

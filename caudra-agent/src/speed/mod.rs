@@ -2,9 +2,10 @@
 //! machine streams.
 //!
 //! [`SpeedModels::install`] names the providers' timing sink once per
-//! process. One thread turns each timing into a stored sample, beside what the
-//! fit expected of it, and refits that endpoint in memory: the stream itself
-//! only sends on a channel. An endpoint's samples are read from the state
+//! process, and [`SpeedModels::record`] takes the samples of decision replies.
+//! One thread stores each sample, beside what the fit expected of it, and
+//! refits that endpoint in memory: a stream or a decision call only sends on a
+//! channel. An endpoint's samples are read from the state
 //! database the first time this process meets it, so a restart predicts what
 //! the previous process would have.
 
@@ -21,9 +22,10 @@ use caudra_storage::StateDir;
 use caudra_storage::deferred::{self, DeferredRow};
 use caudra_storage::sessions::SessionError;
 use caudra_storage::speed_samples::{
-    SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples,
-    StoredEndpoint,
+    EndpointKind, SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SAMPLE_UNSTREAMED, SampleOutcome,
+    SpeedEndpoint, SpeedSample, SpeedSamples, StoredEndpoint,
 };
+use flume::{Selector, Sender};
 
 pub use fit::{
     EndpointSpeed, MAX_FIT_SAMPLES, Prediction, Request, SamplePoint, SpeedEstimate, SpeedStatus,
@@ -31,8 +33,8 @@ pub use fit::{
 };
 
 const THREAD_NAME: &str = "speed-models";
-/// Timings waiting for the thread; a stream finding the queue full drops its
-/// timing rather than wait.
+/// Timings, and apart from them decision samples, waiting for the thread; a
+/// sender finding its queue full drops its sample rather than wait.
 const TIMING_QUEUE: usize = 1_024;
 /// A fit older than this is refitted before it answers, so its samples' ages
 /// stay current.
@@ -49,6 +51,7 @@ struct Inner {
     half_life: Duration,
     enabled: bool,
     endpoints: Mutex<HashMap<SpeedEndpoint, Arc<Mutex<Tracked>>>>,
+    samples: OnceLock<Sender<SpeedSample>>,
 }
 
 /// An endpoint's newest samples, oldest first, and their fit.
@@ -102,6 +105,7 @@ impl SpeedModels {
             half_life,
             enabled,
             endpoints: Mutex::default(),
+            samples: OnceLock::new(),
         }))
     }
 
@@ -111,17 +115,33 @@ impl SpeedModels {
         if !self.0.enabled || INSTALLED.set(self.clone()).is_err() {
             return Ok(());
         }
-        let (sender, receiver) = flume::bounded(TIMING_QUEUE);
+        let (timing_sender, timings) = flume::bounded(TIMING_QUEUE);
+        let (sample_sender, samples) = flume::bounded(TIMING_QUEUE);
         let models = self.clone();
         thread::Builder::new()
             .name(THREAD_NAME.into())
             .spawn(move || {
-                for timing in receiver.iter() {
-                    models.observe(&timing, now_ms());
+                while let Ok(sample) = Selector::new()
+                    .recv(&timings, |timing| {
+                        timing.map(|timing| sample_of(&timing, now_ms()))
+                    })
+                    .recv(&samples, |sample| sample)
+                    .wait()
+                {
+                    models.observe(sample, now_ms());
                 }
             })?;
-        install_timing_sink(sender);
+        let _ = self.0.samples.set(sample_sender);
+        install_timing_sink(timing_sender);
         Ok(())
+    }
+
+    /// Queues a sample measured outside the providers' streams, such as a
+    /// decision reply; it is dropped while the queue is full.
+    pub fn record(&self, sample: SpeedSample) {
+        if let Some(sender) = self.0.samples.get() {
+            let _ = sender.try_send(sample);
+        }
     }
 
     /// The models this process times responses into, once installed.
@@ -157,24 +177,24 @@ impl SpeedModels {
             .map(|(endpoint, tracked)| (endpoint, lock(&tracked).speed.clone()))
             .collect();
         match prior_for(key, &others) {
-            Some(prior) => summarize(&[], now_ms, self.0.half_life, Some(&prior)),
+            Some(prior) => borrowed(key, &prior, now_ms, self.0.half_life),
             None => speed,
         }
     }
 
-    /// Stores `timing` with what the fit expected of it, then refits.
-    fn observe(&self, timing: &ResponseTiming, now_ms: u64) {
-        let key = endpoint_key(&timing.endpoint);
-        let tracked = self.tracked(&key, now_ms);
+    /// Stores `sample` with what the fit expected of a completed one, then
+    /// refits.
+    fn observe(&self, mut sample: SpeedSample, now_ms: u64) {
+        let tracked = self.tracked(&sample.endpoint, now_ms);
         let mut tracked = lock(&tracked);
-        let prediction = timing.usage.as_ref().and_then(|usage| {
-            tracked.current(now_ms, self.0.half_life).predict(&Request {
-                uncached: usage.input.saturating_add(usage.cache_creation),
-                cached: usage.cache_read,
-                expected_output: usage.output,
-            })
-        });
-        let sample = sample_of(timing, key, now_ms, prediction.as_ref());
+        if sample.outcome == SampleOutcome::Completed
+            && let Some(prediction) = tracked
+                .current(now_ms, self.0.half_life)
+                .predict(&request_of(&sample))
+        {
+            sample.predicted_ttft_us = Some(micros(prediction.ttft));
+            sample.predicted_total_us = Some(micros(prediction.total));
+        }
         deferred::hold(&self.0.state_dir, DeferredRow::SpeedSample(sample.clone()));
         tracked.push(sample, now_ms, self.0.half_life);
     }
@@ -251,16 +271,40 @@ pub fn stored_speeds(
         if fit.speed.status == SpeedStatus::Unknown
             && let Some(prior) = prior_for(&fit.stored.endpoint, &others)
         {
-            fit.speed = summarize(&[], now_ms, half_life, Some(&prior));
+            fit.speed = borrowed(&fit.stored.endpoint, &prior, now_ms, half_life);
         }
     }
     Ok(fitted)
+}
+
+/// `prior` standing in for `key`'s own samples. Only a chat endpoint
+/// decodes: a decision reply arrives whole.
+fn borrowed(key: &SpeedEndpoint, prior: &Theta, now_ms: u64, half_life: Duration) -> EndpointSpeed {
+    EndpointSpeed {
+        decodes: key.kind == EndpointKind::Chat,
+        ..summarize(&[], now_ms, half_life, Some(prior))
+    }
+}
+
+/// What the fit is asked to expect of `sample`: a reply that arrived whole
+/// is all prompt work.
+fn request_of(sample: &SpeedSample) -> Request {
+    Request {
+        uncached: sample.input.saturating_add(sample.cache_write),
+        cached: sample.cache_read,
+        expected_output: if sample.flags & SAMPLE_UNSTREAMED == 0 {
+            sample.output
+        } else {
+            0
+        },
+    }
 }
 
 /// The stored form of a timed endpoint. The tier stays empty: a
 /// credential's quota health changes with time and says nothing of speed.
 pub fn endpoint_key(endpoint: &caudra_providers::SpeedEndpoint) -> SpeedEndpoint {
     SpeedEndpoint {
+        kind: EndpointKind::Chat,
         provider: endpoint.provider.clone(),
         origin: endpoint.origin.clone().unwrap_or_default(),
         tier: String::new(),
@@ -269,12 +313,7 @@ pub fn endpoint_key(endpoint: &caudra_providers::SpeedEndpoint) -> SpeedEndpoint
     }
 }
 
-fn sample_of(
-    timing: &ResponseTiming,
-    endpoint: SpeedEndpoint,
-    now_ms: u64,
-    prediction: Option<&Prediction>,
-) -> SpeedSample {
+fn sample_of(timing: &ResponseTiming, now_ms: u64) -> SpeedSample {
     let usage = timing.usage.unwrap_or_default();
     let mut flags = 0;
     if timing.heads > 1 {
@@ -284,7 +323,7 @@ fn sample_of(
         flags |= SAMPLE_PROMPT_PROGRESS;
     }
     SpeedSample {
-        endpoint,
+        endpoint: endpoint_key(&timing.endpoint),
         recorded_at_ms: now_ms,
         purpose: timing.purpose.map(str::to_owned),
         effort: timing.effort.clone(),
@@ -294,6 +333,7 @@ fn sample_of(
             TimingOutcome::Cancelled => SampleOutcome::Cancelled,
         },
         flags,
+        in_flight: 1,
         head_us: timing.head.map(micros),
         first_event_us: timing.first_event.map(micros),
         first_content_us: timing.first_content.map(micros),
@@ -306,16 +346,16 @@ fn sample_of(
         cache_write: usage.cache_creation,
         output: usage.output,
         reasoning: usage.reasoning,
-        predicted_ttft_us: prediction.map(|prediction| micros(prediction.ttft)),
-        predicted_total_us: prediction.map(|prediction| micros(prediction.total)),
+        predicted_ttft_us: None,
+        predicted_total_us: None,
     }
 }
 
-fn micros(duration: Duration) -> u64 {
+pub(crate) fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
@@ -334,10 +374,14 @@ mod tests {
     use caudra_providers::{ResponseTiming, SpeedEndpoint, TimingOutcome, TokenUsage};
     use caudra_storage::StateDir;
     use caudra_storage::deferred;
-    use caudra_storage::speed_samples::SpeedSamples;
+    use caudra_storage::speed_samples::{
+        EndpointKind, SAMPLE_UNSTREAMED, SpeedSample, SpeedSamples,
+    };
     use tempfile::TempDir;
 
-    use super::{MAX_FIT_SAMPLES, Request, SpeedModels, SpeedStatus, endpoint_key};
+    use super::{
+        MAX_FIT_SAMPLES, Request, SpeedModels, SpeedStatus, endpoint_key, sample_of, stored_speeds,
+    };
 
     const HALF_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
     const START_MS: u64 = 1_700_000_000_000;
@@ -392,6 +436,55 @@ mod tests {
         }
     }
 
+    /// The decision reply that answered `timing`'s prompt whole.
+    fn decision(timing: &ResponseTiming, now_ms: u64) -> SpeedSample {
+        let mut sample = sample_of(timing, now_ms);
+        let first = sample.first_content_us;
+        sample.endpoint.kind = EndpointKind::Decision;
+        sample.flags = SAMPLE_UNSTREAMED;
+        sample.last_content_us = first;
+        sample.done_us = first.unwrap();
+        sample.content_events = 1;
+        sample
+    }
+
+    #[test]
+    fn chat_and_decision_replies_of_one_model_are_fitted_apart() {
+        let temp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(temp.path().to_owned());
+        let models = SpeedModels::new(dir.clone(), HALF_LIFE, true);
+        let mut now_ms = START_MS;
+        for index in 0..RESPONSES {
+            now_ms = START_MS + index * SPACING_MS;
+            let timing = timing(index);
+            models.observe(sample_of(&timing, now_ms), now_ms);
+            models.observe(decision(&timing, now_ms), now_ms);
+        }
+        deferred::flush(&dir).unwrap();
+
+        let store = SpeedSamples::open_read_only(&dir).unwrap().unwrap();
+        let fitted = stored_speeds(&store, now_ms, HALF_LIFE).unwrap();
+        assert_eq!(fitted.len(), 2);
+        let of = |kind: EndpointKind| {
+            fitted
+                .iter()
+                .find(|fit| fit.stored.endpoint.kind == kind)
+                .unwrap()
+        };
+        let (chat, decided) = (of(EndpointKind::Chat), of(EndpointKind::Decision));
+        assert_eq!(chat.stored.endpoint.model, decided.stored.endpoint.model);
+        assert_eq!(chat.samples.len(), RESPONSES as usize);
+        assert_eq!(decided.samples.len(), RESPONSES as usize);
+        let rates = |fit: &super::StoredSpeed| fit.speed.rates_at(fit.speed.reference_context);
+        assert!(chat.speed.decodes);
+        assert!(rates(chat).unwrap().decode_tps.is_some());
+        assert!(!decided.speed.decodes);
+        assert_eq!(rates(decided).unwrap().decode_tps, None);
+        let newest = &decided.samples[0];
+        assert_eq!(newest.predicted_ttft_us, newest.predicted_total_us);
+        assert!(newest.predicted_total_us.is_some());
+    }
+
     #[test]
     fn a_restart_predicts_what_the_running_process_did() {
         let temp = TempDir::new().unwrap();
@@ -401,7 +494,7 @@ mod tests {
         let mut now_ms = START_MS;
         for index in 0..RESPONSES {
             now_ms = START_MS + index * SPACING_MS;
-            running.observe(&timing(index), now_ms);
+            running.observe(sample_of(&timing(index), now_ms), now_ms);
         }
         deferred::flush(&dir).unwrap();
 

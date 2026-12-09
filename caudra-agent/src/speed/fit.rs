@@ -18,13 +18,18 @@
 //! Observations count less as they age, and Huber weights on the relative
 //! residuals keep one odd response from moving the fit. Neither the rates at
 //! the endpoint's usual context nor their growth go below zero. A stream that
-//! delivers its content all at once times only its total.
+//! delivers its content all at once times only its total, and a reply that
+//! was never streamed, such as a decision's, times only its prompt work. A
+//! request sent while others to the endpoint were in flight may have queued
+//! behind them, so it is kept and shown but never fitted.
 
 use std::cmp::Reverse;
 use std::f64::consts::LN_2;
 use std::time::Duration;
 
-use caudra_storage::speed_samples::{SAMPLE_RESENT, SampleOutcome, SpeedEndpoint, SpeedSample};
+use caudra_storage::speed_samples::{
+    SAMPLE_RESENT, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample,
+};
 use serde::Serialize;
 
 pub const MAX_FIT_SAMPLES: usize = 2_000;
@@ -163,7 +168,8 @@ pub enum SpeedStatus {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SpeedEstimate {
     pub prefill_tps: f64,
-    pub decode_tps: f64,
+    /// `None` for an endpoint whose replies never streamed.
+    pub decode_tps: Option<f64>,
 }
 
 /// Factors on an estimated total between which the 10th and 90th
@@ -202,6 +208,9 @@ pub struct EndpointSpeed {
     pub effective_samples: f64,
     /// Most recent responses arrived all at once rather than streamed.
     pub buffered: bool,
+    /// Some response streamed, so the decode rates are measured rather than
+    /// the prior's.
+    pub decodes: bool,
     pub spread: Option<Spread>,
     #[serde(skip)]
     pub newest_age: Option<Duration>,
@@ -235,6 +244,8 @@ pub struct SamplePoint {
     pub purpose: Option<String>,
     pub effort: Option<String>,
     pub buffered: bool,
+    /// Sent while others were in flight, so left out of the fit.
+    pub in_flight: u32,
     pub uncached: u64,
     pub cached: u64,
     pub output: u64,
@@ -274,6 +285,7 @@ pub fn sample_point(sample: &SpeedSample) -> SamplePoint {
         purpose: sample.purpose.clone(),
         effort: sample.effort.clone(),
         buffered,
+        in_flight: sample.in_flight,
         uncached,
         cached: sample.cache_read,
         output: sample.output,
@@ -293,6 +305,7 @@ impl EndpointSpeed {
             confidence: 0.0,
             effective_samples: 0.0,
             buffered: false,
+            decodes: false,
             spread: None,
             newest_age,
             reference_context: 0,
@@ -306,7 +319,9 @@ impl EndpointSpeed {
             |flat: f64, growth: f64| 1.0 / (flat + growth * thousands).max(MIN_SECONDS_PER_TOKEN);
         Some(SpeedEstimate {
             prefill_tps: rate(theta.prefill, theta.prefill_context),
-            decode_tps: rate(theta.decode, theta.decode_context),
+            decode_tps: self
+                .decodes
+                .then(|| rate(theta.decode, theta.decode_context)),
         })
     }
 
@@ -347,6 +362,8 @@ pub fn summarize(
     let newest_age = newest_first
         .first()
         .map(|sample| Duration::from_millis(now_ms.saturating_sub(sample.recorded_at_ms)));
+    let decodes = newest_first.iter().any(|sample| !unstreamed(sample));
+    newest_first.retain(|sample| sample.in_flight <= 1);
     let half_life_ms = half_life.as_secs_f64() * MILLIS_PER_SECOND;
     let decays: Vec<f64> = newest_first
         .iter()
@@ -372,10 +389,14 @@ pub fn summarize(
                 status: SpeedStatus::Prior,
                 theta: Some(prior.clone()),
                 confidence: PRIOR_CONFIDENCE,
+                decodes,
                 spread: Some(Spread::prior()),
                 ..EndpointSpeed::unknown(newest_age)
             },
-            None => EndpointSpeed::unknown(newest_age),
+            None => EndpointSpeed {
+                decodes,
+                ..EndpointSpeed::unknown(newest_age)
+            },
         };
     }
     let mut centered_prior = prior.map_or(GENERIC, Theta::to_array);
@@ -396,6 +417,7 @@ pub fn summarize(
         confidence: effective / (effective + CONFIDENCE_HALF),
         effective_samples: effective,
         buffered: mostly_buffered(&newest_first),
+        decodes,
         spread: Some(spread(&newest_first, &decays, &theta, effective)),
         newest_age,
         reference_context,
@@ -404,7 +426,8 @@ pub fn summarize(
 }
 
 /// The rates `target` may borrow before it has its own: the median of the
-/// same model measured elsewhere, else of the provider's other models.
+/// same model measured elsewhere, else of the provider's other models, only
+/// ever of the same kind of endpoint.
 pub fn prior_for(
     target: &SpeedEndpoint,
     others: &[(SpeedEndpoint, EndpointSpeed)],
@@ -414,6 +437,7 @@ pub fn prior_for(
             .iter()
             .filter(|(endpoint, speed)| {
                 endpoint != target
+                    && endpoint.kind == target.kind
                     && same(endpoint)
                     && matches!(speed.status, SpeedStatus::Measured | SpeedStatus::Stale)
             })
@@ -514,7 +538,10 @@ fn buffered(sample: &SpeedSample, shape: &Shape) -> Option<bool> {
     let (Some(first), Some(last)) = (sample.first_content_us, sample.last_content_us) else {
         return None;
     };
-    if sample.outcome != SampleOutcome::Completed || (shape.decoded as u64) < BUFFERED_MIN_TOKENS {
+    if sample.outcome != SampleOutcome::Completed
+        || unstreamed(sample)
+        || (shape.decoded as u64) < BUFFERED_MIN_TOKENS
+    {
         return None;
     }
     let micros_per_token = last.saturating_sub(first) as f64 / shape.decoded;
@@ -572,6 +599,9 @@ fn observe(
         return false;
     }
     let shape = Shape::of(sample);
+    if unstreamed(sample) {
+        return push(shape.first_content_row(), sample.done_us, 1.0);
+    }
     if buffered(sample, &shape) == Some(true) {
         return push(
             shape.total_row(),
@@ -752,6 +782,10 @@ fn cholesky_solve(
     Some(vector)
 }
 
+fn unstreamed(sample: &SpeedSample) -> bool {
+    sample.flags & SAMPLE_UNSTREAMED != 0
+}
+
 fn mostly_buffered(newest_first: &[&SpeedSample]) -> bool {
     let (buffered, told) = newest_first
         .iter()
@@ -791,8 +825,17 @@ fn spread(
             sample.outcome == SampleOutcome::Completed && sample.first_content_us.is_some()
         })
         .filter_map(|(sample, decay)| {
-            let actual = micros_to_seconds(sample.last_content_us.unwrap_or(sample.done_us));
-            let predicted = dot(&Shape::of(sample).total_row(), theta);
+            let shape = Shape::of(sample);
+            let (actual, row) = if unstreamed(sample) {
+                (sample.done_us, shape.first_content_row())
+            } else {
+                (
+                    sample.last_content_us.unwrap_or(sample.done_us),
+                    shape.total_row(),
+                )
+            };
+            let actual = micros_to_seconds(actual);
+            let predicted = dot(&row, theta);
             (actual >= MIN_OBSERVED_SECONDS && predicted > 0.0)
                 .then(|| ((actual / predicted).ln(), *decay))
         })
@@ -847,12 +890,14 @@ mod tests {
     use std::f64::consts::TAU;
     use std::time::Duration;
 
-    use caudra_storage::speed_samples::{SampleOutcome, SpeedEndpoint, SpeedSample};
+    use caudra_storage::speed_samples::{
+        EndpointKind, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample,
+    };
     use test_case::test_case;
 
     use super::{
-        DECODE, DECODE_CONTEXT, EndpointSpeed, GENERIC, MICROS_PER_SECOND, PARAMETERS, PREFILL,
-        Request, Shape, SpeedStatus, Theta, dot, prior_for, sample_point, summarize,
+        DECODE, DECODE_CONTEXT, EndpointSpeed, GENERIC, MICROS_PER_SECOND, OVERHEAD, PARAMETERS,
+        PREFILL, Request, Shape, SpeedStatus, Theta, dot, prior_for, sample_point, summarize,
     };
 
     const HALF_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -870,6 +915,9 @@ mod tests {
     /// A pause no decode rate explains, after too few tokens to time one.
     const STALL_US: u64 = 10_000_000;
     const FEW: usize = 5;
+    /// A wait behind other requests that no rate explains.
+    const QUEUED_US: u64 = 5_000_000;
+    const QUEUED_IN_FLIGHT: u32 = 4;
     const PROVIDER: &str = "provider";
     const MODEL: &str = "model";
     const OTHER: &str = "other";
@@ -916,6 +964,14 @@ mod tests {
         hidden: (0.0, 0.0),
     };
 
+    /// A decision: a short prompt and a handful of answer tokens.
+    const DECISION: Tokens = Tokens {
+        uncached: (200.0, 4_000.0),
+        cached: (0.0, 20_000.0),
+        decoded: (1.0, 20.0),
+        hidden: (0.0, 0.0),
+    };
+
     impl Endpoint {
         fn new(truth: [f64; PARAMETERS]) -> Self {
             Self {
@@ -959,6 +1015,7 @@ mod tests {
                 effort: None,
                 outcome: SampleOutcome::Completed,
                 flags: 0,
+                in_flight: 1,
                 head_us: Some(micros(self.truth[0])),
                 first_event_us: Some(first),
                 first_content_us: Some(first),
@@ -987,12 +1044,33 @@ mod tests {
 
     fn endpoint(model: &str) -> SpeedEndpoint {
         SpeedEndpoint {
+            kind: EndpointKind::Chat,
             provider: PROVIDER.into(),
             origin: String::new(),
             tier: String::new(),
             model: model.into(),
             fast: false,
         }
+    }
+
+    /// `sample` as a decision reply: read whole once its prompt was done.
+    fn unstreamed(mut sample: SpeedSample) -> SpeedSample {
+        let first = sample.first_content_us.unwrap();
+        sample.endpoint.kind = EndpointKind::Decision;
+        sample.flags = SAMPLE_UNSTREAMED;
+        sample.last_content_us = Some(first);
+        sample.done_us = first;
+        sample.content_events = 1;
+        sample
+    }
+
+    fn measured(key: SpeedEndpoint, rates: [f64; PARAMETERS]) -> (SpeedEndpoint, EndpointSpeed) {
+        let speed = EndpointSpeed {
+            status: SpeedStatus::Measured,
+            theta: Some(Theta::from(rates)),
+            ..summarize(&[], NOW_MS, HALF_LIFE, None)
+        };
+        (key, speed)
     }
 
     fn micros(seconds: f64) -> u64 {
@@ -1052,7 +1130,12 @@ mod tests {
         samples.extend(Endpoint::new(slower).history(&TYPICAL, after, NOW_MS));
 
         let speed = summarize(&samples, NOW_MS, HALF_LIFE, None);
-        let decode = 1.0 / speed.rates_at(speed.reference_context).unwrap().decode_tps;
+        let decode = 1.0
+            / speed
+                .rates_at(speed.reference_context)
+                .unwrap()
+                .decode_tps
+                .unwrap();
         assert!(error(decode, slower[DECODE]) < 0.1, "{decode}");
     }
 
@@ -1113,7 +1196,11 @@ mod tests {
         let speed = summarize(&samples, NOW_MS, HALF_LIFE, None);
         assert!(speed.buffered);
         let rates = speed.rates_at(speed.reference_context).unwrap();
-        assert!(rates.decode_tps.is_finite() && rates.decode_tps > 0.0);
+        assert!(
+            rates
+                .decode_tps
+                .is_some_and(|tps| tps.is_finite() && tps > 0.0)
+        );
         assert!(rates.prefill_tps.is_finite() && rates.prefill_tps > 0.0);
         assert!(sample_point(&samples[0]).buffered);
         assert_eq!(sample_point(&samples[0]).decode_tps, None);
@@ -1178,25 +1265,91 @@ mod tests {
     #[test_case(MODEL, TRUTH[DECODE] ; "the_same_model_elsewhere_first")]
     #[test_case(OTHER, GENERIC[DECODE] ; "else_the_providers_other_models")]
     fn a_prior_comes_from_the_closest_measured_endpoint(elsewhere_model: &str, decode: f64) {
-        let measured = |model: &str, origin: &str, rates: [f64; PARAMETERS]| {
+        let elsewhere = |model: &str, origin: &str, rates: [f64; PARAMETERS]| {
             let mut key = endpoint(model);
             key.origin = origin.into();
-            let speed = EndpointSpeed {
-                status: SpeedStatus::Measured,
-                theta: Some(Theta::from(rates)),
-                ..summarize(&[], NOW_MS, HALF_LIFE, None)
-            };
-            (key, speed)
+            measured(key, rates)
         };
         let target = endpoint(MODEL);
         let others = [
-            measured(elsewhere_model, OTHER, TRUTH),
-            measured(OTHER, OTHER, GENERIC),
-            measured(OTHER, PROVIDER, GENERIC),
+            elsewhere(elsewhere_model, OTHER, TRUTH),
+            elsewhere(OTHER, OTHER, GENERIC),
+            elsewhere(OTHER, PROVIDER, GENERIC),
         ];
 
         let prior = prior_for(&target, &others).unwrap();
         assert_eq!(prior.decode, decode);
+    }
+
+    #[test]
+    fn chat_and_decision_endpoints_never_lend_each_other_a_prior() {
+        let chat = endpoint(MODEL);
+        let mut decision = endpoint(MODEL);
+        decision.kind = EndpointKind::Decision;
+        let mut other_decision = decision.clone();
+        other_decision.origin = OTHER.into();
+
+        assert_eq!(prior_for(&decision, &[measured(chat.clone(), TRUTH)]), None);
+        assert_eq!(prior_for(&chat, &[measured(decision.clone(), TRUTH)]), None);
+        let prior = prior_for(
+            &decision,
+            &[measured(chat, GENERIC), measured(other_decision, TRUTH)],
+        );
+        assert_eq!(prior, Some(Theta::from(TRUTH)));
+    }
+
+    #[test]
+    fn unstreamed_replies_fit_the_prompt_rates_and_no_decode() {
+        let samples: Vec<SpeedSample> = Endpoint::new(TRUTH)
+            .history(&DECISION, STEADY, NOW_MS)
+            .into_iter()
+            .map(unstreamed)
+            .collect();
+
+        let speed = summarize(&samples, NOW_MS, HALF_LIFE, None);
+        let fitted = theta(&speed);
+        for parameter in [OVERHEAD, PREFILL, CACHED] {
+            assert!(
+                error(fitted[parameter], TRUTH[parameter]) < 0.1,
+                "{parameter}: {fitted:?}"
+            );
+        }
+        assert_eq!(speed.status, SpeedStatus::Measured);
+        assert!(!speed.decodes);
+        assert_eq!(
+            speed.rates_at(speed.reference_context).unwrap().decode_tps,
+            None
+        );
+        let point = sample_point(&samples[0]);
+        assert!(!point.buffered);
+        assert_eq!(point.decode_tps, None);
+    }
+
+    #[test]
+    fn requests_sent_behind_others_never_inflate_prefill() {
+        let mut samples = Endpoint::new(TRUTH).history(&TYPICAL, STEADY, NOW_MS);
+        let clean = rates(&samples);
+        let queued = Endpoint::new(TRUTH)
+            .history(&TYPICAL, STEADY, NOW_MS)
+            .into_iter()
+            .map(|mut sample| {
+                sample.in_flight = QUEUED_IN_FLIGHT;
+                for offset in [&mut sample.first_content_us, &mut sample.last_content_us] {
+                    *offset = offset.map(|micros| micros + QUEUED_US);
+                }
+                sample.done_us += QUEUED_US;
+                sample
+            });
+        samples.extend(queued);
+
+        let fitted = rates(&samples);
+        assert!(error(fitted[PREFILL], clean[PREFILL]) < 0.001, "{fitted:?}");
+        assert!(
+            error(fitted[OVERHEAD], clean[OVERHEAD]) < 0.001,
+            "{fitted:?}"
+        );
+        let point = sample_point(samples.last().unwrap());
+        assert_eq!(point.in_flight, QUEUED_IN_FLIGHT);
     }
 
     #[test]
@@ -1221,8 +1374,9 @@ mod tests {
 
         let far = 4 * speed.reference_context;
         let actual = truth[DECODE] + truth[DECODE_CONTEXT] * far as f64 / 1_000.0;
-        let with_context = 1.0 / speed.rates_at(far).unwrap().decode_tps;
-        let flat = 1.0 / speed.rates_at(speed.reference_context).unwrap().decode_tps;
+        let decode_at = |context: u64| 1.0 / speed.rates_at(context).unwrap().decode_tps.unwrap();
+        let with_context = decode_at(far);
+        let flat = decode_at(speed.reference_context);
         assert!((with_context - actual).abs() < (flat - actual).abs());
     }
 }

@@ -12,7 +12,7 @@ use caudra_config::config_file::load_global_config;
 use caudra_config::models::DEFAULT_SPEED_HALF_LIFE_DAYS;
 use caudra_config::named_endpoint::host_is_loopback;
 use caudra_storage::sessions::SessionError;
-use caudra_storage::speed_samples::{SpeedEndpoint, SpeedSamples};
+use caudra_storage::speed_samples::{EndpointKind, SpeedEndpoint, SpeedSamples};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -72,6 +72,7 @@ struct Report {
 #[derive(Serialize)]
 struct Endpoint {
     id: i64,
+    kind: EndpointKind,
     provider: String,
     origin: Option<String>,
     model: String,
@@ -130,6 +131,7 @@ fn endpoints(
                  speed,
              }| {
                 let SpeedEndpoint {
+                    kind,
                     provider,
                     origin,
                     model,
@@ -138,6 +140,7 @@ fn endpoints(
                 } = stored.endpoint;
                 Endpoint {
                     id: stored.id,
+                    kind,
                     local: Url::parse(&origin).is_ok_and(|url| host_is_loopback(&url)),
                     origin: Some(origin).filter(|origin| !origin.is_empty()),
                     provider,
@@ -212,7 +215,9 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_config::models::DEFAULT_SPEED_HALF_LIFE_DAYS;
     use caudra_storage::sessions::SESSIONS_DB_FILE;
-    use caudra_storage::speed_samples::{SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples};
+    use caudra_storage::speed_samples::{
+        EndpointKind, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples,
+    };
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -228,6 +233,7 @@ mod tests {
     const LOCAL_ORIGIN: &str = "http://127.0.0.1:8080";
     const SPACING_MS: u64 = 1_000;
     const CONFIGURED_DAYS: u32 = 7;
+    const QUEUED_BEHIND: u32 = 2;
 
     fn send(server: &TestServer, method: Method, path: &str) -> Result<Value, Box<dyn Error>> {
         let Reply { status, body, .. } = server.send(method, &self_path(path), |request| {
@@ -239,6 +245,7 @@ mod tests {
 
     fn endpoint(provider: &str, origin: &str) -> SpeedEndpoint {
         SpeedEndpoint {
+            kind: EndpointKind::Chat,
             provider: provider.into(),
             origin: origin.into(),
             tier: String::new(),
@@ -256,6 +263,7 @@ mod tests {
             effort: None,
             outcome: SampleOutcome::Completed,
             flags: 0,
+            in_flight: 1,
             head_us: Some(300_000),
             first_event_us: Some(800_000),
             first_content_us: Some(800_000),
@@ -283,6 +291,24 @@ mod tests {
             content_events: 0,
             output: 0,
             ..streamed(endpoint, recorded_at_ms)
+        }
+    }
+
+    /// A decision reply to the same model, read whole, sent behind another.
+    fn decided(recorded_at_ms: u64) -> SpeedSample {
+        SpeedSample {
+            endpoint: SpeedEndpoint {
+                kind: EndpointKind::Decision,
+                ..endpoint(PROVIDER, LOCAL_ORIGIN)
+            },
+            flags: SAMPLE_UNSTREAMED,
+            in_flight: QUEUED_BEHIND,
+            first_content_us: Some(500_000),
+            last_content_us: Some(500_000),
+            done_us: 500_000,
+            content_events: 1,
+            output: 3,
+            ..streamed(endpoint(PROVIDER, LOCAL_ORIGIN), recorded_at_ms)
         }
     }
 
@@ -340,16 +366,19 @@ mod tests {
             store.append(&streamed(endpoint(PROVIDER, LOCAL_ORIGIN), newest))?;
         }
         store.append(&failed(endpoint(OTHER_PROVIDER, ""), newest))?;
+        store.append(&decided(newest))?;
 
         let report = send(&server, Method::GET, SPEED_PATH)?;
 
         let endpoints = report["endpoints"].as_array().ok_or("no endpoints")?;
-        assert_eq!(endpoints.len(), 2);
+        assert_eq!(endpoints.len(), 3);
         let measured = endpoints
             .iter()
-            .find(|e| e["provider"] == PROVIDER)
+            .find(|e| e["provider"] == PROVIDER && e["kind"] == "chat")
             .ok_or("no measured endpoint")?;
         assert_eq!(measured["status"], "measured");
+        assert_eq!(measured["decodes"], true);
+        assert_eq!(measured["points"][0]["in_flight"], 1);
         assert_eq!(measured["origin"], LOCAL_ORIGIN);
         assert_eq!(measured["local"], true);
         assert_eq!(measured["samples"], MAX_POINTS + 1);
@@ -367,6 +396,15 @@ mod tests {
         assert_eq!(borrowed["local"], false);
         assert_eq!(borrowed["theta"], measured["theta"]);
         assert_eq!(borrowed["points"][0]["outcome"], "errored");
+        let decision = endpoints
+            .iter()
+            .find(|e| e["kind"] == "decision")
+            .ok_or("no decision endpoint")?;
+        assert_eq!(decision["provider"], PROVIDER);
+        assert_eq!(decision["model"], MODEL);
+        assert_eq!(decision["decodes"], false);
+        assert_eq!(decision["points"][0]["in_flight"], QUEUED_BEHIND);
+        assert_eq!(decision["points"][0]["decode_tps"], Value::Null);
         Ok(())
     }
 
