@@ -930,7 +930,7 @@ pub enum McpCommand {
     },
     /// Diff-apply a freshly loaded config; see `McpHandle::reload`.
     Reload {
-        config: McpConfig,
+        config: Box<McpConfig>,
     },
     /// Reads the files the servers started from again and applies them as
     /// [`Self::Reload`] does, for a writer that does not know where they came from.
@@ -1205,6 +1205,16 @@ fn mcp_entries(tools: &[String]) -> Arc<[String]> {
         .collect()
 }
 
+/// Whether config's `disabled_tools` name `qualified_name`, as a session reads them.
+pub fn config_disables(disabled_tools: &[String], qualified_name: &str) -> bool {
+    matches_any(&mcp_entries(disabled_tools), qualified_name)
+}
+
+/// Whether config's `allowed_tools` leave `qualified_name` out, as a session reads them.
+pub fn config_disallows(allowed_tools: &[String], qualified_name: &str) -> bool {
+    !allowed_tools.is_empty() && !matches_any(&mcp_entries(allowed_tools), qualified_name)
+}
+
 impl McpHandle {
     /// Whether the servers' command loop took `cmd`.
     pub fn send(&self, cmd: McpCommand) -> bool {
@@ -1243,7 +1253,9 @@ impl McpHandle {
     /// `AwaitingTrust` rather than starting. Runtime servers stay unless a file
     /// now claims the name.
     pub fn reload(&self, config: McpConfig) {
-        self.send(McpCommand::Reload { config });
+        self.send(McpCommand::Reload {
+            config: Box::new(config),
+        });
     }
 
     /// Whether both handles reach the same running servers.
@@ -1271,8 +1283,9 @@ impl McpHandle {
         self.index.load().read_only(name)
     }
 
-    /// The tools `server` lists now by their own names, in name order, each with whether it
-    /// says it only reads (`readOnlyHint`), whoever runs it.
+    /// The tools `server` lists now by their own names, in name order, each with whether a
+    /// session trusts it to only read: a recognised server annotated it `readOnlyHint`. A
+    /// stranger's annotation earns nothing here either.
     pub fn server_tools(&self, server: &str) -> Vec<(String, bool)> {
         let prefix = format!("{server}{SEPARATOR}");
         let mut tools: Vec<_> = self
@@ -1281,7 +1294,7 @@ impl McpHandle {
             .tools
             .values()
             .filter(|tool| tool.qualified_name.starts_with(&prefix))
-            .map(|tool| (tool.raw_name.clone(), tool.meta.annotations.read_only()))
+            .map(|tool| (tool.raw_name.clone(), tool.read_only()))
             .collect();
         tools.sort();
         tools
@@ -1602,7 +1615,7 @@ async fn run(
                 }
             }
             Step::Command(McpCommand::Reload { config }) => {
-                handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
+                handle_reload(&mut inner, &mut connects, &connected_tx, *config).await;
             }
             Step::Command(McpCommand::Reread) => match reread(&inner).await {
                 Some(Reread::Whole(config)) => {
@@ -2152,12 +2165,13 @@ async fn start_server(config: &ServerConfig) -> Result<StartResult, McpError> {
             program,
             args,
             environment,
-        } => Arc::new(StdioTransport::spawn(
+        } => Arc::new(StdioTransport::spawn_in(
             &config.name,
             program,
             args,
             environment,
             config.timeout,
+            config.cwd.as_deref(),
         )?),
         Transport::Http {
             url,
@@ -2239,6 +2253,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
     let sources = config.sources;
     let project_root = config.project_root;
     let bindings = config.lent_bindings;
+    let cwd = config.cwd;
     let mut entries = Vec::with_capacity(config.mcp.len());
 
     for (name, raw) in config.mcp {
@@ -2291,6 +2306,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         }
         .map(|mut server| {
             server.lent = lend;
+            server.cwd.clone_from(&cwd);
             server
         })
         .map_err(|error| match &hidden_url {
@@ -2718,16 +2734,28 @@ pub fn recognised_stub_session(
     stub_session_from(Some(discovery), tools, Some(result), None, Vec::new())
 }
 
-/// A running server `name` whose tools are `(name, annotated read-only)` and whose every
-/// `tools/call` answers `result`.
+/// A running server `name` that calls itself `calls_itself`, if anything, whose tools are
+/// `(name, annotated read-only)` and whose every `tools/call` answers `result`.
 #[cfg(debug_assertions)]
-pub fn stub_server(name: &str, tools: &[(&str, bool)], result: Value) -> McpHandle {
+pub fn stub_server(
+    name: &str,
+    calls_itself: Option<&str>,
+    tools: &[(&str, bool)],
+    result: Value,
+) -> McpHandle {
+    let discovery = calls_itself.map(|server_name| ServerDiscovery {
+        server_info: protocol::ServerInfo {
+            name: server_name.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
     let tools = annotated_stub_tools(
         tools
             .iter()
             .map(|(tool, read_only)| (format!("{name}{SEPARATOR}{tool}"), *read_only)),
     );
-    stub_handle_from(name, None, tools, Some(result), None, Vec::new())
+    stub_handle_from(name, discovery, tools, Some(result), None, Vec::new())
 }
 
 #[cfg(debug_assertions)]
@@ -3187,6 +3215,7 @@ mod tests {
                 environment: HashMap::new(),
             },
             lent: None,
+            cwd: None,
         }
     }
 

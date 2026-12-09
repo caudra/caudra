@@ -234,6 +234,10 @@ pub struct McpConfig {
     /// The lend of each server the hub lends, by name.
     #[serde(skip)]
     pub lent_bindings: HashMap<String, Revocation>,
+    /// Where stdio servers start, a relative command resolved against it; the process's own
+    /// working directory when `None`.
+    #[serde(skip)]
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -297,6 +301,8 @@ pub struct ServerConfig {
     /// The managing hub lends it, so it signs in only with what the hub
     /// lends, and sends only until the hub takes it back.
     pub lent: Option<Revocation>,
+    /// Where a stdio server starts; the process's own working directory when `None`.
+    pub cwd: Option<PathBuf>,
 }
 
 /// Static OAuth client used when the server has no registration endpoint.
@@ -440,6 +446,7 @@ pub fn parse_server(name: String, server: RawServerConfig) -> Result<ServerConfi
         timeout: Duration::from_millis(server.timeout),
         transport,
         lent: None,
+        cwd: None,
     })
 }
 
@@ -898,6 +905,7 @@ impl McpConfig {
             sources: entry_of(&self.sources, name),
             project_root: None,
             lent_bindings: entry_of(&self.lent_bindings, name),
+            cwd: self.cwd.clone(),
         })
     }
 

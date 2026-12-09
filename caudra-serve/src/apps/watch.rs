@@ -1,14 +1,16 @@
-//! Each installed app's health as the server last assessed it. It is assessed again when the
-//! app's clocks move, and every app's when what apps depend on may have changed: the stamp of
-//! their dependencies moved, or [`RECHECK_EVERY`] passed for what the stamp does not watch. Each
-//! change of an app's health or reasons moves its health clock, which the events stream tells, so
-//! a page reads the app again. An app that starts to fail or to need setup, from neither, is
-//! pushed to the user's devices once, while push is on; it is pushed again only after it left
-//! both. What the server first assesses after it starts, and a newly installed app, push nothing.
+//! Each installed app's health as the server last assessed it. An app is assessed again when
+//! its clocks move, and every app when what apps depend on may have changed: the stamp of their
+//! dependencies moved, or [`RECHECK_EVERY`] passed for what the stamp does not watch. Otherwise
+//! the dependencies read last serve. Each change of an app's health or reasons moves its health
+//! clock, which the events stream tells, so a page reads the app again. An app an assessment
+//! leaves out keeps what the last one said of it. An app that starts to fail or to need setup,
+//! from neither, is pushed to the user's devices while push is on, but not with the same health
+//! within [`PUSH_QUIET`] of the last push unless it was ok in between. What the server first
+//! assesses after it starts, and a newly installed app, push nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_agent::apps::health::{Dependencies, DependencyStamp, assessments};
@@ -23,6 +25,9 @@ use crate::push::{AppNotice, AppNotices, NoticeTitle};
 /// How long the dependencies the stamp does not watch, such as the active decision endpoint, go
 /// without being read.
 const RECHECK_EVERY: Duration = Duration::from_secs(60);
+/// How long an app is not pushed again with the health it was last pushed with, unless it was
+/// ok in between.
+pub(crate) const PUSH_QUIET: Duration = Duration::from_secs(6 * 3_600);
 const NEEDS_SETUP_TITLE: &str = "needs setup";
 const FAILING_TITLE: &str = "is failing";
 
@@ -35,9 +40,18 @@ pub(crate) struct HealthWatch {
 
 #[derive(Default)]
 struct Seen {
-    stamp: Option<DependencyStamp>,
-    read_at: Option<Instant>,
+    /// The dependencies the newest assessment applied read.
+    read: Option<Read>,
     apps: BTreeMap<String, Kept>,
+    /// Numbers each assessment as it begins, so an older one never replaces a newer.
+    begun: u64,
+    applied: u64,
+}
+
+struct Read {
+    stamp: DependencyStamp,
+    at: Instant,
+    dependencies: Arc<Dependencies>,
 }
 
 struct Kept {
@@ -46,6 +60,10 @@ struct Kept {
     reasons: Vec<Reason>,
     /// Moves each time `health` or `reasons` change.
     health_clock: u64,
+    /// The health the app was last pushed with, and when.
+    pushed: Option<(Health, Instant)>,
+    /// An assessment since the last push said the app is ok.
+    ok_since_pushed: bool,
 }
 
 impl HealthWatch {
@@ -57,48 +75,78 @@ impl HealthWatch {
         }
     }
 
+    pub(crate) fn pushes(&self) -> bool {
+        self.notices.is_some()
+    }
+
     /// Each app of `clocks` by name with its health clock, once the apps whose clocks moved, or
-    /// every app when its dependencies may have changed, were assessed again. Blocks.
+    /// every app when its dependencies may have changed, were assessed again. Reads no file or
+    /// database while it holds what it saw. Blocks.
     pub(crate) fn check(&self, apps: &Apps, clocks: &[AppClock]) -> BTreeMap<String, u64> {
-        let mut seen = lock(&self.seen);
         if clocks.is_empty() {
-            seen.apps.clear();
+            lock(&self.seen).apps.clear();
             return BTreeMap::new();
         }
         let stamp = DependencyStamp::read(&self.state_dir);
         let now = Instant::now();
-        let stale = seen.stamp.as_ref() != Some(&stamp)
-            || seen
-                .read_at
-                .is_none_or(|read_at| now.duration_since(read_at) >= RECHECK_EVERY);
-        let moved = seen.apps.len() != clocks.len()
-            || clocks.iter().any(|clock| {
-                seen.apps
-                    .get(&clock.name)
-                    .is_none_or(|kept| kept.clock != *clock)
-            });
-        if stale || moved {
-            match self.assess(apps) {
-                Ok(assessed) => {
-                    for notice in seen.observe(clocks, &assessed) {
-                        self.push(notice);
-                    }
-                    seen.stamp = Some(stamp);
-                    seen.read_at = Some(now);
-                }
-                Err(error) => tracing::warn!(%error, "could not assess the apps' health"),
+        let (number, cached, moved) = {
+            let mut seen = lock(&self.seen);
+            let cached = seen
+                .read
+                .as_ref()
+                .filter(|read| read.stamp == stamp && now.duration_since(read.at) < RECHECK_EVERY)
+                .map(|read| Arc::clone(&read.dependencies));
+            let moved: BTreeSet<String> = clocks
+                .iter()
+                .filter(|clock| {
+                    seen.apps
+                        .get(&clock.name)
+                        .is_none_or(|kept| kept.clock != **clock)
+                })
+                .map(|clock| clock.name.clone())
+                .collect();
+            if cached.is_some() && moved.is_empty() && seen.apps.len() == clocks.len() {
+                return seen.health_clocks();
             }
+            seen.begun += 1;
+            (seen.begun, cached, moved)
+        };
+        let fresh = cached.is_none();
+        let dependencies = cached.unwrap_or_else(|| Arc::new(Dependencies::read(&self.state_dir)));
+        let assessed = self.assess(apps, &dependencies, (!fresh).then_some(&moved));
+        let mut seen = lock(&self.seen);
+        match assessed {
+            Ok(_) if number < seen.applied => {}
+            Ok(assessed) => {
+                seen.applied = number;
+                if fresh {
+                    seen.read = Some(Read {
+                        stamp,
+                        at: now,
+                        dependencies,
+                    });
+                }
+                for notice in seen.observe(clocks, &assessed, now) {
+                    self.push(notice);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not assess the apps' health"),
         }
-        seen.apps
-            .iter()
-            .map(|(name, kept)| (name.clone(), kept.health_clock))
-            .collect()
+        seen.health_clocks()
     }
 
-    fn assess(&self, apps: &Apps) -> Result<BTreeMap<String, Assessment>, InvokeError> {
-        let installed = apps.installed()?;
-        let dependencies = Dependencies::read(&self.state_dir);
-        assessments(apps, &installed, &dependencies, now_ms())
+    /// How the installed apps, or only those `only` names, do with `dependencies`.
+    fn assess(
+        &self,
+        apps: &Apps,
+        dependencies: &Dependencies,
+        only: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, Assessment>, InvokeError> {
+        let mut installed = apps.installed()?;
+        if let Some(only) = only {
+            installed.retain(|app| only.contains(&app.meta.name));
+        }
+        assessments(apps, &installed, dependencies, now_ms())
     }
 
     fn push(&self, notice: AppNotice) {
@@ -112,41 +160,70 @@ impl HealthWatch {
 }
 
 impl Seen {
-    /// Keeps what `assessed` says of each app of `clocks`, and answers what to push of the apps
-    /// that started to fail or to need setup.
+    fn health_clocks(&self) -> BTreeMap<String, u64> {
+        self.apps
+            .iter()
+            .map(|(name, kept)| (name.clone(), kept.health_clock))
+            .collect()
+    }
+
+    /// Keeps what `assessed` says at `now` of each app of `clocks`, and what it said before of
+    /// one it leaves out, and answers what to push of the apps that started to fail or to need
+    /// setup.
     fn observe(
         &mut self,
         clocks: &[AppClock],
         assessed: &BTreeMap<String, Assessment>,
+        now: Instant,
     ) -> Vec<AppNotice> {
         let mut before = mem::take(&mut self.apps);
         let mut notices = Vec::new();
         for clock in clocks {
+            let kept = before.remove(&clock.name);
             let Some(assessment) = assessed.get(&clock.name) else {
+                if let Some(kept) = kept {
+                    self.apps.insert(clock.name.clone(), kept);
+                }
                 continue;
             };
-            let health_clock = match before.remove(&clock.name) {
-                Some(kept) => {
-                    if alarming(assessment.health) && !alarming(kept.health) {
-                        notices.extend(notice(&clock.name, assessment));
-                    }
-                    let changed =
-                        kept.health != assessment.health || kept.reasons != assessment.reasons;
-                    kept.health_clock + u64::from(changed)
-                }
-                None => 0,
+            let mut next = Kept {
+                clock: clock.clone(),
+                health: assessment.health,
+                reasons: assessment.reasons.clone(),
+                health_clock: 0,
+                pushed: None,
+                ok_since_pushed: false,
             };
-            self.apps.insert(
-                clock.name.clone(),
-                Kept {
-                    clock: clock.clone(),
-                    health: assessment.health,
-                    reasons: assessment.reasons.clone(),
-                    health_clock,
-                },
-            );
+            if let Some(kept) = kept {
+                let changed =
+                    kept.health != assessment.health || kept.reasons != assessment.reasons;
+                next.health_clock = kept.health_clock + u64::from(changed);
+                next.pushed = kept.pushed;
+                next.ok_since_pushed = kept.ok_since_pushed || assessment.health == Health::Ok;
+                if alarming(assessment.health)
+                    && !alarming(kept.health)
+                    && next.may_push(now)
+                    && let Some(notice) = notice(&clock.name, assessment)
+                {
+                    notices.push(notice);
+                    next.pushed = Some((assessment.health, now));
+                    next.ok_since_pushed = false;
+                }
+            }
+            self.apps.insert(clock.name.clone(), next);
         }
         notices
+    }
+}
+
+impl Kept {
+    /// Whether its health may be pushed at `now`: it was never pushed with it, or not within
+    /// [`PUSH_QUIET`], or it was ok since.
+    fn may_push(&self, now: Instant) -> bool {
+        self.ok_since_pushed
+            || self.pushed.is_none_or(|(health, at)| {
+                health != self.health || now.saturating_duration_since(at) >= PUSH_QUIET
+            })
     }
 }
 
@@ -188,7 +265,10 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::error::TryRecvError;
 
-    use super::*;
+    use super::{
+        AppClock, AppNotices, Assessment, BTreeMap, Duration, Health, HealthWatch, Instant,
+        MAX_NOTIFICATION_BYTES, NoticeTitle, PUSH_QUIET, Reason, Seen, StateDir, notice,
+    };
 
     const APP: &str = "triage";
     const REVISION: &str = "digest";
@@ -205,6 +285,7 @@ mod tests {
     const JIRA: &str = "jira";
     const JIRA_HOST: &str = "acme.atlassian.net";
     const POST: &str = "POST";
+    const MOMENT: Duration = Duration::from_secs(1);
 
     #[derive(Clone, Copy, Debug)]
     enum State {
@@ -212,6 +293,8 @@ mod tests {
         Disabled,
         NoEngine,
         RunFailed,
+        Limited,
+        Unassessed,
     }
 
     fn assessment(state: State) -> Assessment {
@@ -232,6 +315,11 @@ mod tests {
                 error: None,
                 finished_at: None,
             }],
+            State::Limited => vec![Reason::TriggerLimited {
+                trigger: TRIGGER.to_owned(),
+                at: 0,
+            }],
+            State::Unassessed => unreachable!("an app left out has no assessment"),
         };
         Assessment {
             health: reasons.first().map_or(Health::Ok, Reason::health),
@@ -249,21 +337,35 @@ mod tests {
         }
     }
 
-    /// The notices each assessment in turn pushes, by title and text, and the last health clock.
-    fn observed(states: &[State]) -> (Vec<(String, String)>, u64) {
+    /// The notices each assessment in turn pushes, `apart` after the one before, by title and
+    /// text, and the last health clock.
+    fn observed_apart(states: &[State], apart: Duration) -> (Vec<(String, String)>, u64) {
         let mut seen = Seen::default();
         let mut pushed = Vec::new();
+        let start = Instant::now();
         for (step, state) in states.iter().enumerate() {
-            let assessed = BTreeMap::from([(APP.to_owned(), assessment(*state))]);
+            let assessed = match state {
+                State::Unassessed => BTreeMap::new(),
+                state => BTreeMap::from([(APP.to_owned(), assessment(*state))]),
+            };
             let clocks = [clock(u64::try_from(step).unwrap())];
-            pushed.extend(seen.observe(&clocks, &assessed).into_iter().map(|notice| {
-                let NoticeTitle::Server(title) = notice.title else {
-                    panic!("a health notice titles itself: {notice:?}");
-                };
-                (title, notice.text)
-            }));
+            let now = start + apart * u32::try_from(step).unwrap();
+            pushed.extend(
+                seen.observe(&clocks, &assessed, now)
+                    .into_iter()
+                    .map(|notice| {
+                        let NoticeTitle::Server(title) = notice.title else {
+                            panic!("a health notice titles itself: {notice:?}");
+                        };
+                        (title, notice.text)
+                    }),
+            );
         }
         (pushed, seen.apps[APP].health_clock)
+    }
+
+    fn observed(states: &[State]) -> (Vec<(String, String)>, u64) {
+        observed_apart(states, MOMENT)
     }
 
     fn told(title: &str, text: &str) -> (String, String) {
@@ -276,6 +378,8 @@ mod tests {
     #[test_case(&[State::Ok, State::Disabled, State::Disabled, State::NoEngine], &[(NEEDS_SETUP, DISABLED)] ; "once_while_it_needs_setup")]
     #[test_case(&[State::Ok, State::Disabled, State::RunFailed], &[(NEEDS_SETUP, DISABLED)] ; "not_again_from_setup_to_failing")]
     #[test_case(&[State::Ok, State::Disabled, State::Ok, State::Disabled], &[(NEEDS_SETUP, DISABLED), (NEEDS_SETUP, DISABLED)] ; "again_once_it_recovered")]
+    #[test_case(&[State::Ok, State::Disabled, State::Limited, State::Disabled], &[(NEEDS_SETUP, DISABLED)] ; "not_again_soon_without_recovering")]
+    #[test_case(&[State::Ok, State::Disabled, State::Limited, State::RunFailed], &[(NEEDS_SETUP, DISABLED), (FAILING, RUN_FAILED)] ; "again_with_another_health")]
     fn an_app_is_pushed_once_as_it_starts_to_need_the_user(
         states: &[State],
         expected: &[(&str, &str)],
@@ -288,6 +392,19 @@ mod tests {
         assert_eq!(observed(states).0, expected);
     }
 
+    #[test]
+    fn an_app_flapping_without_recovering_is_pushed_again_once_the_quiet_passed() {
+        let states = [State::Ok, State::Disabled, State::Limited, State::Disabled];
+
+        let (pushed, _) = observed_apart(&states, PUSH_QUIET / 2);
+
+        assert_eq!(
+            pushed,
+            [told(NEEDS_SETUP, DISABLED), told(NEEDS_SETUP, DISABLED)]
+        );
+    }
+
+    #[test_case(&[State::Ok, State::Disabled, State::Unassessed], 1 ; "an_app_left_out_keeps_its_clock")]
     #[test_case(&[State::Ok, State::Ok], 0 ; "unchanged")]
     #[test_case(&[State::Ok, State::Disabled], 1 ; "changed_health")]
     #[test_case(&[State::Ok, State::Disabled, State::NoEngine], 2 ; "changed_reasons")]

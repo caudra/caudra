@@ -46,7 +46,7 @@ use axum::extract::{Path as RoutePath, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use caudra_agent::apps::health::Dependencies;
+use caudra_agent::apps::health::{Dependencies, DependencyStamp};
 use caudra_agent::apps::host::AgentAppHost;
 use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
 use caudra_agent::cancel::CancelToken;
@@ -744,6 +744,8 @@ pub(crate) struct Triggers {
     received: Notify,
     deliveries: Arc<Semaphore>,
     routes: Mutex<HashMap<String, RouteWindow>>,
+    /// What apps depended on at the last pass, which held-back occurrences wait to move.
+    stamp: Mutex<Option<DependencyStamp>>,
     /// How many passes ended, which a test waits on for a run to settle.
     #[cfg(test)]
     passes: watch::Sender<u64>,
@@ -766,6 +768,7 @@ impl Triggers {
             received: Notify::new(),
             deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
             routes: Mutex::default(),
+            stamp: Mutex::default(),
             #[cfg(test)]
             passes: watch::Sender::new(0),
         }
@@ -849,6 +852,8 @@ impl Triggers {
         {
             tracing::warn!(%error, "could not prune the apps' settled occurrences");
         }
+        self.release_on_change(&apps, clock());
+        let dependencies = Dependencies::read(&self.state_dir);
         let claim = match apps.claim(&self.holder, clock(), &policy, CLAIM_BATCH) {
             Ok(claim) => claim,
             Err(error) => {
@@ -879,7 +884,6 @@ impl Triggers {
                 trigger_refusal(load_global_permissions(), &occurrence.app, spec, event)
             };
             let ready = |meta: &AppMeta, revision: &Revision, bindings: &[AppBinding]| {
-                let dependencies = Dependencies::read(&self.state_dir);
                 let context = dependencies.context(clock(), apps.stalled_after());
                 preflight(meta, revision, bindings, &context)
             };
@@ -897,6 +901,9 @@ impl Triggers {
                 Ok(Fired::NeedsSetup(detail)) => {
                     tracing::info!(%app, %trigger, occurrence = %key, %detail, "refused an app's trigger occurrence: the app needs setup");
                 }
+                Ok(Fired::Waiting(detail)) => {
+                    tracing::info!(%app, %trigger, occurrence = %key, %detail, "an app's trigger occurrence waits: the app needs setup");
+                }
                 Ok(Fired::LeaseLost) => {
                     tracing::warn!(%app, %trigger, occurrence = %key, "another server leased an app's trigger occurrence first; nothing ran");
                 }
@@ -909,6 +916,30 @@ impl Triggers {
         Pass {
             next,
             full: claim.full,
+        }
+    }
+
+    /// Makes the occurrences this server holds back for a dependency leasable again at `now_ms`
+    /// when what apps depend on moved since the last pass.
+    fn release_on_change(&self, apps: &Apps, now_ms: u64) {
+        let stamp = DependencyStamp::read(&self.state_dir);
+        let moved = self
+            .stamp
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(stamp.clone())
+            .is_some_and(|before| before != stamp);
+        if !moved {
+            return;
+        }
+        match apps.release_held_back(&self.holder, now_ms) {
+            Ok(0) => {}
+            Ok(released) => {
+                tracing::info!(%released, "what apps depend on changed: retrying the occurrences that waited on it");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not release the apps' occurrences that wait on a dependency");
+            }
         }
     }
 
@@ -1123,7 +1154,7 @@ mod tests {
 
     use axum::response::IntoResponse;
     use caudra_agent::AgentMode;
-    use caudra_agent::apps::mcp::{install, stub_pool};
+    use caudra_agent::apps::mcp::{DISCOVERY_TIMEOUT, install, stub_pool};
     use caudra_agent::apps::shared;
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::apps::TRIGGER_ASKED;
@@ -1979,7 +2010,14 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             json!({ "content": [{ "type": "text", "text": ISSUE }] }),
         ));
         install(&state_dir, Arc::clone(&pool));
-        let server = pool.server(LINEAR, &CancelToken::none()).unwrap().unwrap();
+        let server = pool
+            .server(
+                LINEAR,
+                Instant::now() + DISCOVERY_TIMEOUT,
+                &CancelToken::none(),
+            )
+            .unwrap()
+            .unwrap();
         let role = McpRole {
             name: TRACKER.to_owned(),
             server: Some(LINEAR.to_owned()),

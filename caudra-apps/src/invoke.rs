@@ -153,6 +153,8 @@ pub enum InvokeError {
         expected: String,
         active: String,
     },
+    #[error("app {0}'s roles were bound otherwise since the change was planned: plan it again")]
+    BindingsChanged(String),
     #[error("run {run} may still be running: it has not passed its wall-time limit")]
     NotStalled { run: AppRunId },
     #[error("only a read_only tool may be tried, and {0} is not one")]
@@ -284,6 +286,28 @@ impl Apps {
         expected: Option<&str>,
         bindings: &[AppBinding],
     ) -> Result<Published, InvokeError> {
+        self.publish_checked(bundle, expected, bindings, None)
+    }
+
+    /// As [`publish`](Self::publish), only while the app's roles are still bound as `read`, the
+    /// bindings the change was planned from: a role bound otherwise since is not overwritten.
+    pub fn publish_over(
+        &self,
+        bundle: &Bundle,
+        expected: Option<&str>,
+        bindings: &[AppBinding],
+        read: &[AppBinding],
+    ) -> Result<Published, InvokeError> {
+        self.publish_checked(bundle, expected, bindings, Some(read))
+    }
+
+    fn publish_checked(
+        &self,
+        bundle: &Bundle,
+        expected: Option<&str>,
+        bindings: &[AppBinding],
+        read: Option<&[AppBinding]>,
+    ) -> Result<Published, InvokeError> {
         let report = validate(bundle)?;
         let Some(meta) = report.meta.as_ref().filter(|_| report.is_ok()) else {
             return Err(InvokeError::Invalid(render(&report.diagnostics)));
@@ -294,6 +318,9 @@ impl Apps {
         }
         let installed = Cell::new(None);
         let published = self.store.publish(bundle, expected, |revision| {
+            if let Some(read) = read {
+                self.still_bound(&meta.name, read)?;
+            }
             let installation = match expected {
                 None => self.database().reinstall_app(&meta.name)?,
                 Some(_) => self.install(&meta.name)?.id,
@@ -313,7 +340,8 @@ impl Apps {
     }
 
     /// Switches the app back to `digest` from its history if the active revision is still
-    /// `expected`, its roles bound as `bindings` says, written as a publish writes them, unless
+    /// `expected` and its roles still bound as `read`, the bindings the rollback was planned
+    /// from, its roles bound as `bindings` says, written as a publish writes them, unless
     /// `digest` expects an older state version than the installed state has.
     pub fn rollback(
         &self,
@@ -321,9 +349,11 @@ impl Apps {
         digest: &str,
         expected: &str,
         bindings: &[AppBinding],
+        read: &[AppBinding],
     ) -> Result<Published, InvokeError> {
         let installation = self.installation(name)?;
         let published = self.store.rollback(name, digest, expected, |revision| {
+            self.still_bound(name, read)?;
             self.admit_state_version(name, revision)?;
             self.bind_all(installation.id, revision, bindings)
         })?;
@@ -349,6 +379,14 @@ impl Apps {
         match self.database().uninstall_app(installation.id) {
             Ok(()) | Err(AppError::NotInstalled(_)) => Ok(()),
             Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Refuses unless the app's roles are bound as `read`.
+    fn still_bound(&self, name: &str, read: &[AppBinding]) -> Result<(), InvokeError> {
+        match self.bindings(name)? == read {
+            true => Ok(()),
+            false => Err(InvokeError::BindingsChanged(name.to_owned())),
         }
     }
 
@@ -947,7 +985,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use test_case::test_case;
 
-    use super::*;
+    use super::{AppBinding, MCP_SERVICE, Revision, holds};
     use crate::meta::parse_app;
 
     const ROLE: &str = "tracker";

@@ -87,6 +87,11 @@ pub enum McpCause {
     /// The server needs a sign-in on the MCP page.
     SignIn,
     StartFailed,
+    /// The user's config keeps the tool from every agent: `disabled_tools`, `allowed_tools` or
+    /// a deny rule.
+    Refused,
+    /// The user's MCP config did not read, so whether it still defines the server is unknown.
+    ConfigUnreadable,
 }
 
 /// An MCP call that has no answer.
@@ -274,7 +279,12 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        ANSWER_STRUCTURED, ANSWER_TEXT, ANSWER_TRUNCATED, ARGUMENTS_NOT_OBJECT, AppBinding,
+        AppHost, Effect, ErrorKind, FailureKind, HostFailure, MAX_MCP_CALLS, MAX_RESPONSE_BYTES,
+        MCP_SERVICE, McpAnswer, McpCall, McpCause, McpFailure, Outcome, READ_ONLY_MCP, Redactor,
+        TOO_MANY_MCP_CALLS, UNBOUND_MCP_ROLE, UNGRANTED_TOOL, Value, answered, http,
+    };
     use crate::engine::{AppLimits, Call, Execution, Program, execute};
     use crate::host::{HttpAnswer, OutboundRequest, Secret};
     use crate::state::Memory;

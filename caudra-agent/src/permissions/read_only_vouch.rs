@@ -112,32 +112,41 @@ impl PermissionManager {
     /// was approved. Only mode gates ask. Rules, prompts and change records
     /// still treat the tool as it registered.
     pub fn vouches_read_only(&self, subject: &PermissionSubject) -> bool {
-        let candidates = match subject {
+        match subject {
             PermissionSubject::Lua { tool, .. } => {
-                vec![(ToolKey::Native(tool.as_str().into()), None)]
+                self.vouched(vec![(ToolKey::Native(tool.as_str().into()), None)])
             }
             PermissionSubject::Mcp {
                 server,
                 authority,
                 tool,
                 ..
-            } => vec![
-                (
-                    ToolKey::McpTool {
-                        server: server.as_str().into(),
-                        tool: tool.as_str().into(),
-                    },
-                    Some(authority.as_str()),
-                ),
-                (
-                    ToolKey::McpServer {
-                        server: server.as_str().into(),
-                    },
-                    Some(authority.as_str()),
-                ),
-            ],
-            _ => return false,
-        };
+            } => self.vouches_mcp_read_only(server, tool, authority),
+            _ => false,
+        }
+    }
+
+    /// Whether an approved vouch covers `tool` of the MCP server `server` running under
+    /// `authority`, the tool named alone or with every tool of its server.
+    pub fn vouches_mcp_read_only(&self, server: &str, tool: &str, authority: &str) -> bool {
+        self.vouched(vec![
+            (
+                ToolKey::McpTool {
+                    server: server.into(),
+                    tool: tool.into(),
+                },
+                Some(authority),
+            ),
+            (
+                ToolKey::McpServer {
+                    server: server.into(),
+                },
+                Some(authority),
+            ),
+        ])
+    }
+
+    fn vouched(&self, candidates: Vec<(ToolKey, Option<&str>)>) -> bool {
         let vouched: Vec<_> = {
             let configured = self.configured();
             candidates

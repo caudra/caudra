@@ -778,7 +778,7 @@ fn a_rollback_to_an_older_state_version_is_refused() {
         .unwrap();
     let error = fixture
         .apps
-        .rollback(APP, &first, &next.digest, &[])
+        .rollback(APP, &first, &next.digest, &[], &[])
         .unwrap_err();
     assert!(
         matches!(error, InvokeError::StateVersion { .. }),
@@ -1256,6 +1256,48 @@ fn a_bind_prepared_for_another_revision_is_refused() {
         apps.bindings(TRIAGE).unwrap()[0].connection,
         CONNECTION_LABEL
     );
+}
+
+#[test]
+fn a_change_planned_before_a_role_was_bound_otherwise_is_refused() {
+    let (_root, _database, apps, first) = published_triage();
+    let second = apps
+        .publish(&triage_with_a_timer(), Some(&first), &[tracker_binding()])
+        .unwrap()
+        .digest;
+    let read = apps.bindings(TRIAGE).unwrap();
+    apps.bind(
+        TRIAGE,
+        &AppBinding {
+            revision: second.clone(),
+            connection: OTHER_CONNECTION_ID.to_owned(),
+            ..tracker_binding()
+        },
+    )
+    .unwrap();
+    let example =
+        Bundle::read(&Path::new(env!("CARGO_MANIFEST_DIR")).join(CONNECTED_EXAMPLE)).unwrap();
+
+    let published = apps.publish_over(&example, Some(&second), &read, &read);
+    let rolled_back = apps.rollback(TRIAGE, &first, &second, &read, &read);
+
+    for refused in [published, rolled_back] {
+        assert!(
+            matches!(&refused, Err(InvokeError::BindingsChanged(name)) if name == TRIAGE),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        apps.active(TRIAGE).unwrap().unwrap().revision.digest,
+        second
+    );
+    assert_eq!(
+        apps.bindings(TRIAGE).unwrap()[0].connection,
+        OTHER_CONNECTION_ID
+    );
+    let read = apps.bindings(TRIAGE).unwrap();
+    apps.rollback(TRIAGE, &first, &second, &read, &read)
+        .unwrap();
 }
 
 /// The triage example with a timer whose handler sends the same nudge as the tool.

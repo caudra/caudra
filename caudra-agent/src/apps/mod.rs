@@ -69,6 +69,15 @@ struct Settings {
     transport: Option<Arc<dyn AppTransport>>,
     /// The global `[decisions]`, which `ctx.decisions` joins with the endpoint active at the call.
     decisions: DecisionsConfig,
+    tools: ToolLists,
+}
+
+/// The global `[agent]` `disabled_tools` and `allowed_tools`, which hold `ctx.mcp` to the MCP
+/// tools a session may reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolLists {
+    pub disabled: Vec<String>,
+    pub allowed: Vec<String>,
 }
 
 static SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(RwLock::default);
@@ -125,19 +134,21 @@ pub fn connections(state: &StateDir) -> Arc<dyn Connections> {
     Arc::clone(hub) as Arc<dyn Connections>
 }
 
-/// Applies `[apps]`, the global `[agent.shell_env]`, the transport requests go out on and the
-/// global `[decisions]`, for calls that start from now.
+/// Applies `[apps]`, the global `[agent.shell_env]`, the transport requests go out on, the
+/// global `[decisions]` and the global tool lists, for calls that start from now.
 pub fn configure(
     config: AppsConfig,
     shell_env: ShellEnvConfig,
     transport: Option<Arc<dyn AppTransport>>,
     decisions: DecisionsConfig,
+    tools: ToolLists,
 ) {
     *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = Settings {
         config,
         shell_env,
         transport,
         decisions,
+        tools,
     };
 }
 

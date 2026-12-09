@@ -4,7 +4,7 @@
 //! [`Interruption`] that ends the firing.
 
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -36,12 +36,14 @@ pub trait HookHost {
     /// `model` and `timeout_ms` for [`DecisionKind::Decide`], and `query`, `candidates`,
     /// `threshold`, `top_k`, `model` and `timeout_ms` for [`DecisionKind::Rerank`]. Their
     /// untrusted text is already plain. The answer must hold none of the input, the query or
-    /// the candidates, since the script reads it as trusted. Like a git query, it is not an
-    /// action or a journal entry.
+    /// the candidates, since the script reads it as trusted, nor the engine's words, such as the
+    /// model it names. It gives up at `deadline`, the end of the firing's wall time, or once the
+    /// firing must stop. Like a git query, it is not an action or a journal entry.
     fn decide(
         &self,
         _kind: DecisionKind,
         _arguments: Map<String, Value>,
+        _deadline: Instant,
     ) -> Result<Value, Failure> {
         Err(Failure::new(FailureKind::Unavailable, NO_DECISIONS))
     }

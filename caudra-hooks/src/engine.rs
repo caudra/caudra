@@ -814,7 +814,7 @@ impl Driver<'_> {
                 Err(failure) => Err(failure_json(&failure).to_string()),
             }),
             Some(Pending::Decision(kind, arguments)) => {
-                Ok(match self.host.decide(kind, arguments) {
+                Ok(match self.host.decide(kind, arguments, self.deadline) {
                     Ok(answer) => Ok(answer.to_string()),
                     Err(failure) => Err(failure_json(&failure).to_string()),
                 })

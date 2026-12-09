@@ -156,6 +156,9 @@ pub enum McpUnusableCause {
     ToolGone,
     /// It lists a tool the role was granted as a read as one that may write.
     GrantChanged,
+    /// The user's MCP config did not read, so whether it still serves the role as granted is
+    /// unknown until it does.
+    ConfigUnreadable,
 }
 
 /// Why the decision engine cannot answer.
@@ -174,6 +177,15 @@ pub enum DecisionsCause {
 pub enum DecisionsReadiness {
     Ready,
     Unavailable(DecisionsCause),
+}
+
+/// The user's MCP servers as one read found them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpServers {
+    pub servers: Vec<McpServerState>,
+    /// Every file of the config read. When one did not, a server missing or defined otherwise
+    /// may be one that file defines.
+    pub complete: bool,
 }
 
 /// One of the user's MCP servers, global or lent by the hub, as health reads it.
@@ -197,6 +209,23 @@ pub enum McpObserved {
 }
 
 impl Reason {
+    /// Whether it keeps a schedule occurrence from running: what does not hold until the user
+    /// changes something. What this process saw fail, which may pass on its own, does not.
+    pub fn blocks_runs(&self) -> bool {
+        match self {
+            Self::Unbound { .. } | Self::ConnectionGone { .. } | Self::McpServerGone { .. } => true,
+            Self::McpUnusable { cause, .. } => matches!(
+                cause,
+                McpUnusableCause::ToolGone | McpUnusableCause::GrantChanged
+            ),
+            Self::DecisionsUnavailable { cause } => matches!(
+                cause,
+                DecisionsCause::NotConfigured | DecisionsCause::Credential
+            ),
+            _ => false,
+        }
+    }
+
     pub fn health(&self) -> Health {
         match self {
             Self::RunFailed { .. } | Self::TriggerFailed { .. } => Health::Failing,
@@ -268,6 +297,7 @@ impl fmt::Display for Reason {
                     McpUnusableCause::GrantChanged => {
                         "now lists a tool granted as a read as a write"
                     }
+                    McpUnusableCause::ConfigUnreadable => "could not be read from the MCP config",
                 };
                 write!(f, "mcp role {role}: server {server} {unusable}")
             }
@@ -299,7 +329,7 @@ pub struct Context<'a> {
     /// The connections saved now.
     pub available: Option<&'a [Available]>,
     /// The user's MCP servers now.
-    pub mcp: Option<&'a [McpServerState]>,
+    pub mcp: Option<&'a McpServers>,
     pub decisions: Option<DecisionsReadiness>,
     pub now_ms: u64,
     /// How long a run may stay started: the wall-time limit and [`STALL_GRACE`].
@@ -519,15 +549,19 @@ fn dismissed(run: &RunRecord) -> bool {
 }
 
 /// Whether the app whose active revision is `revision`, declaring `meta` and bound by
-/// `bindings`, may run a trigger occurrence: every dependency [`assess`] checks holds. Otherwise
-/// what does not, each a [`Health::NeedsSetup`] reason.
+/// `bindings`, may run a trigger occurrence: no dependency [`assess`] checks fails for good.
+/// Otherwise what does, each a [`Health::NeedsSetup`] reason that [`Reason::blocks_runs`]. What
+/// may pass on its own lets the run go ahead and fail with its cause.
 pub fn preflight(
     meta: &AppMeta,
     revision: &Revision,
     bindings: &[AppBinding],
     context: &Context,
 ) -> Result<(), Vec<Reason>> {
-    let reasons = dependencies(meta, revision, bindings, context);
+    let reasons: Vec<Reason> = dependencies(meta, revision, bindings, context)
+        .into_iter()
+        .filter(Reason::blocks_runs)
+        .collect();
     match reasons.is_empty() {
         true => Ok(()),
         false => Err(reasons),
@@ -581,16 +615,27 @@ fn dependencies(
     reasons
 }
 
-/// Why the MCP role `binding` grants cannot be served by `servers`, if it cannot.
-fn mcp_reason(meta: &AppMeta, binding: &AppBinding, servers: &[McpServerState]) -> Option<Reason> {
-    let gone = |cause| {
-        Some(Reason::McpServerGone {
+/// Why the MCP role `binding` grants cannot be served by `servers`, if it cannot. A server
+/// missing or defined otherwise while the config read only in part may be one the part that did
+/// not read defines.
+fn mcp_reason(meta: &AppMeta, binding: &AppBinding, servers: &McpServers) -> Option<Reason> {
+    let unusable = |cause| {
+        Some(Reason::McpUnusable {
             role: binding.role.clone(),
             server: binding.connection.clone(),
             cause,
         })
     };
+    let gone = |cause| match servers.complete {
+        true => Some(Reason::McpServerGone {
+            role: binding.role.clone(),
+            server: binding.connection.clone(),
+            cause,
+        }),
+        false => unusable(McpUnusableCause::ConfigUnreadable),
+    };
     let Some(server) = servers
+        .servers
         .iter()
         .find(|server| server.name == binding.connection)
     else {
@@ -609,11 +654,7 @@ fn mcp_reason(meta: &AppMeta, binding: &AppBinding, servers: &[McpServerState]) 
             listing_cause(&binding.methods, declared, tools)?
         }
     };
-    Some(Reason::McpUnusable {
-        role: binding.role.clone(),
-        server: binding.connection.clone(),
-        cause,
-    })
+    unusable(cause)
 }
 
 /// Why a server listing `tools` no longer serves the `declared` tools as `granted`, if it does
@@ -1018,6 +1059,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     const UNDECLARED: &str = "delete_issue";
     const SETUP_DETAIL: &str = "mcp role issues: server linear is disabled";
     const NO_ENGINE_DETAIL: &str = "decisions: not configured";
+    const TOOL_GONE_DETAIL: &str = "mcp role issues: server linear no longer lists a granted tool";
 
     enum Server {
         Missing,
@@ -1045,7 +1087,14 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         }
     }
 
-    fn servers(server: Server) -> Vec<McpServerState> {
+    fn servers(server: Server) -> McpServers {
+        McpServers {
+            servers: server_states(server),
+            complete: true,
+        }
+    }
+
+    fn server_states(server: Server) -> Vec<McpServerState> {
         let state = |enabled, authority: &str, observed| McpServerState {
             name: SERVER.to_owned(),
             authority: authority.to_owned(),
@@ -1064,6 +1113,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
                     .map(|(name, read_only)| McpTool {
                         name: (*name).to_owned(),
                         read_only: *read_only,
+                        refused: None,
                     })
                     .collect();
                 vec![state(true, AUTHORITY, Some(McpObserved::Listing(tools)))]
@@ -1095,7 +1145,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     }
 
     fn dependent_context<'a>(
-        mcp: Option<&'a [McpServerState]>,
+        mcp: Option<&'a McpServers>,
         decisions: Option<DecisionsReadiness>,
     ) -> Context<'a> {
         Context {
@@ -1170,9 +1220,10 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     #[test]
     fn an_app_that_declares_no_dependency_is_not_checked_for_it() {
         let saved = saved();
+        let servers = servers(Server::Missing);
         let context = Context {
             available: Some(&saved),
-            mcp: Some(&[]),
+            mcp: Some(&servers),
             decisions: Some(DecisionsReadiness::Unavailable(
                 DecisionsCause::NotConfigured,
             )),
@@ -1235,6 +1286,10 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     #[test_case(Server::Disabled, DecisionsReadiness::Ready, &[SETUP_DETAIL] ; "a_disabled_server")]
     #[test_case(Server::Unobserved, DecisionsReadiness::Unavailable(DecisionsCause::NotConfigured), &[NO_ENGINE_DETAIL] ; "no_decision_engine")]
     #[test_case(Server::Unobserved, DecisionsReadiness::Ready, &[] ; "ready")]
+    #[test_case(Server::Failed(McpUnusableCause::SignIn), DecisionsReadiness::Ready, &[] ; "a_server_that_needs_a_sign_in")]
+    #[test_case(Server::Failed(McpUnusableCause::StartFailed), DecisionsReadiness::Ready, &[] ; "a_server_that_did_not_start")]
+    #[test_case(Server::Unobserved, DecisionsReadiness::Unavailable(DecisionsCause::Refused), &[] ; "a_refused_key")]
+    #[test_case(Server::Lists(&[(CREATE, false)]), DecisionsReadiness::Ready, &[TOOL_GONE_DETAIL] ; "a_tool_gone")]
     fn preflight_names_each_dependency_that_does_not_hold(
         server: Server,
         decisions: DecisionsReadiness,
@@ -1257,6 +1312,33 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
             .map(Reason::to_string)
             .collect();
         assert_eq!(named, expected);
+    }
+
+    #[test_case(Server::Missing ; "missing")]
+    #[test_case(Server::Changed ; "defined_otherwise")]
+    fn a_server_a_partial_config_lacks_is_unknown_not_removed(server: Server) {
+        let servers = McpServers {
+            complete: false,
+            ..servers(server)
+        };
+        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+        let bindings = [mcp_bound(&[LIST, CREATE_WRITE])];
+
+        let assessment = assess(
+            &dependent(),
+            &revision(),
+            &dependent_activity(&[LIST, CREATE_WRITE]),
+            &context,
+        );
+
+        assert_eq!(
+            assessment.reasons,
+            Vec::from_iter(unusable(McpUnusableCause::ConfigUnreadable))
+        );
+        assert_eq!(
+            preflight(&dependent(), &revision(), &bindings, &context),
+            Ok(())
+        );
     }
 
     #[test]

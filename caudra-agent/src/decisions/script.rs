@@ -2,19 +2,18 @@
 //! `ctx.decisions` and hooks. Each hands its arguments over as one JSON map, which this reads
 //! with one parser, sends through a [`Decisions`] service, and answers in one shape.
 
+use caudra_apps::decisions::MAX_RERANK_CANDIDATES;
 use caudra_decision::DecisionError;
 use serde_json::{Map, Value, json};
 
 use super::dialect::{
-    MAX_RERANK_BATCH, PROBABILITY, RERANK_CANDIDATES_TYPE, RERANK_QUERY_TYPE,
-    RERANK_THRESHOLD_RANGE, RERANK_TOP_K_TYPE, RerankRequest, ScriptQuestions, ScriptedRequest,
-    ranked, rerank_batches, rerank_scores,
+    ANSWERS_FIELD, MAX_RERANK_BATCH, MODEL_FIELD, PROBABILITY, RERANK_CANDIDATES_TYPE,
+    RERANK_QUERY_TYPE, RERANK_THRESHOLD_RANGE, RERANK_TOP_K_TYPE, RerankRequest, ScriptQuestions,
+    ScriptedRequest, ranked, rerank_batches, rerank_scores,
 };
 use super::{DecisionContext, Decisions, join_answered, rerank_budget_units};
 use crate::CancelToken;
 
-/// The most candidates one `rerank()` call judges: four requests of 64, all in flight at once.
-pub const MAX_RERANK_CANDIDATES: usize = 256;
 /// Batch requests one `rerank()` call keeps in flight at once.
 const MAX_RERANK_INFLIGHT: usize = 4;
 pub const INPUT_PARAM: &str = "input";
@@ -33,7 +32,22 @@ const MODEL_TYPE: &str = "model must be a non-empty string";
 const TIMEOUT_TYPE: &str = "timeout_ms must be a positive integer";
 pub const TOO_MANY_CANDIDATES: &str =
     "decisions.rerank() judges at most 256 candidates per call. Filter the list first or split it";
+pub const BAD_REQUEST: u16 = 400;
+pub const UNAUTHORIZED: u16 = 401;
+pub const PAYMENT_REQUIRED: u16 = 402;
+pub const FORBIDDEN: u16 = 403;
+pub const NOT_FOUND: u16 = 404;
+pub const TOO_MANY_REQUESTS: u16 = 429;
+const SERVER_ERRORS: u16 = 500;
 const UNAVAILABLE: &str = "the decision engine could not be reached";
+const MALFORMED_REQUEST: &str = "the decision engine could not read the request";
+const KEY_REFUSED: &str = "the decision engine refused its key";
+const ACCESS_REFUSED: &str =
+    "the decision engine took its key but refused access to the model, for its plan or region";
+const NO_SUCH_MODEL: &str = "the decision engine has no such endpoint or model";
+const QUOTA_SPENT: &str = "the decision engine's quota or rate limit is spent";
+const ENGINE_FAILED: &str = "the decision engine failed";
+const ENGINE_ANSWERED: &str = "the decision engine answered";
 const TIMED_OUT: &str = "the decision engine did not answer in time";
 const INVALID_ANSWER: &str = "the decision engine sent an invalid answer";
 const REJECTED: &str = "the decision request was rejected";
@@ -158,7 +172,7 @@ pub async fn ask(
         .await
         .map_err(|_| CallError::failed(CANCELLED))?;
     let response = outcome.result.map_err(failure)?;
-    Ok(json!({ "answers": response.answers, "model": response.model }))
+    Ok(json!({ ANSWERS_FIELD: response.answers, MODEL_FIELD: response.model }))
 }
 
 /// Asks `decide`'s request and answers `{ answers, by_name, model }` in the script's terms.
@@ -238,9 +252,32 @@ fn timeout(arguments: &Map<String, Value>) -> Result<Option<u64>, CallError> {
     }
 }
 
+/// Whether the engine said its quota or rate limit is spent.
+pub fn over_budget(error: &DecisionError) -> bool {
+    matches!(
+        error,
+        DecisionError::Http {
+            status: PAYMENT_REQUIRED | TOO_MANY_REQUESTS,
+            ..
+        }
+    )
+}
+
 fn failure(error: DecisionError) -> CallError {
     let message = match &error {
-        DecisionError::Unreachable | DecisionError::Http { .. } => UNAVAILABLE.to_owned(),
+        DecisionError::Unreachable => UNAVAILABLE.to_owned(),
+        DecisionError::Http { status, .. } => {
+            let said = match *status {
+                BAD_REQUEST => MALFORMED_REQUEST,
+                UNAUTHORIZED => KEY_REFUSED,
+                FORBIDDEN => ACCESS_REFUSED,
+                NOT_FOUND => NO_SUCH_MODEL,
+                PAYMENT_REQUIRED | TOO_MANY_REQUESTS => QUOTA_SPENT,
+                SERVER_ERRORS.. => ENGINE_FAILED,
+                _ => ENGINE_ANSWERED,
+            };
+            format!("{said} (HTTP {status})")
+        }
         DecisionError::Timeout => TIMED_OUT.to_owned(),
         DecisionError::Invalid(_) => INVALID_ANSWER.to_owned(),
         DecisionError::Rejected(reason) => format!("{REJECTED}: {reason}"),
@@ -264,7 +301,14 @@ fn value_error(message: &str) -> CallError {
 mod tests {
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        ACCESS_REFUSED, BAD_REQUEST, CallError, DecisionError, ENGINE_FAILED, FORBIDDEN,
+        KEY_REFUSED, MALFORMED_REQUEST, MAX_RERANK_CANDIDATES, Map, NO_SUCH_MODEL, NOT_FOUND,
+        PAYMENT_REQUIRED, QUOTA_SPENT, RERANK_CANDIDATES_TYPE, RERANK_QUERY_TYPE,
+        RERANK_THRESHOLD_RANGE, RERANK_TOP_K_TYPE, SERVER_ERRORS, ScriptedRequest,
+        TOO_MANY_CANDIDATES, TOO_MANY_REQUESTS, UNAUTHORIZED, Value, decide_request, failure, json,
+        rerank_request,
+    };
 
     fn arguments(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
@@ -322,11 +366,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn apps_cap_rerank_candidates_where_the_engine_does() {
-        assert_eq!(
-            MAX_RERANK_CANDIDATES,
-            caudra_apps::decisions::MAX_RERANK_CANDIDATES
-        );
+    #[test_case(BAD_REQUEST, MALFORMED_REQUEST ; "bad_request")]
+    #[test_case(UNAUTHORIZED, KEY_REFUSED ; "unauthorized")]
+    #[test_case(FORBIDDEN, ACCESS_REFUSED ; "forbidden")]
+    #[test_case(NOT_FOUND, NO_SUCH_MODEL ; "not_found")]
+    #[test_case(PAYMENT_REQUIRED, QUOTA_SPENT ; "payment_required")]
+    #[test_case(TOO_MANY_REQUESTS, QUOTA_SPENT ; "too_many_requests")]
+    #[test_case(SERVER_ERRORS + 3, ENGINE_FAILED ; "server_error")]
+    fn an_http_failure_says_what_the_engine_answered(status: u16, said: &str) {
+        let failed = failure(DecisionError::Http {
+            status,
+            retry_after: None,
+            detail: None,
+        });
+
+        assert_eq!(failed.message(), format!("{said} (HTTP {status})"));
     }
 }

@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -248,7 +249,10 @@ pub(crate) struct AppFrames {
     manifest: OnceLock<Result<Arc<Manifest>, &'static str>>,
     tickets: Mutex<HashMap<String, Grant>>,
     caps: Mutex<HashMap<String, Grant>>,
-    clocks: Mutex<Arc<BTreeMap<String, AppStand>>>,
+    /// Where the apps stood at the newest read published, and that read's number.
+    clocks: Mutex<(u64, Arc<BTreeMap<String, AppStand>>)>,
+    /// Numbers each read of where the apps stand as it begins.
+    reads: AtomicU64,
     health: HealthWatch,
 }
 
@@ -285,11 +289,18 @@ impl AppFrames {
             tickets: Mutex::default(),
             caps: Mutex::default(),
             clocks: Mutex::default(),
+            reads: AtomicU64::default(),
         }
     }
 
+    /// Whether a change of an app's health is pushed to the user's devices.
+    pub(crate) fn pushes(&self) -> bool {
+        self.health.pushes()
+    }
+
     /// Reads where the apps stand every [`HEALTH_EVERY`] until `stop`, so an app that starts to
-    /// fail or to need setup is pushed while no page is open.
+    /// fail or to need setup is pushed while no page is open. Only worth running while
+    /// [`Self::pushes`]: a page's event stream reads where they stand itself.
     pub(crate) async fn watch_health(self: Arc<Self>, stop: CancellationToken) {
         loop {
             let frames = Arc::clone(&self);
@@ -320,9 +331,11 @@ impl AppFrames {
     }
 
     /// Where each installed app stands, read again, its health assessed again as
-    /// [`HealthWatch::check`] does. A read that fails keeps what the last one read, so a stream
-    /// hears no change it did not see. Blocks.
+    /// [`HealthWatch::check`] does. A read that fails, or that began before the one published
+    /// last, keeps what that one read, so a stream hears no change it did not see and never
+    /// goes back. Blocks.
     pub(crate) fn clocks(&self) -> Arc<BTreeMap<String, AppStand>> {
+        let number = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
         let read = shared(&self.state_dir)
             .map_err(|error| error.to_string())
             .and_then(|apps| {
@@ -332,8 +345,10 @@ impl AppFrames {
             });
         let mut kept = lock(&self.clocks);
         match read {
+            Ok(_) if number < kept.0 => {}
             Ok((clocks, health)) => {
-                *kept = Arc::new(
+                kept.0 = number;
+                kept.1 = Arc::new(
                     clocks
                         .into_iter()
                         .map(|clock| {
@@ -351,7 +366,7 @@ impl AppFrames {
             }
             Err(error) => tracing::debug!(%error, "could not read the apps' clocks"),
         }
-        Arc::clone(&kept)
+        Arc::clone(&kept.1)
     }
 
     /// Keeps `grant` under `token`. A holder past their limit loses their oldest grant to it,

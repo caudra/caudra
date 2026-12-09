@@ -3,14 +3,17 @@
 //! an app call, so the service books its spend as apps' and logs each call with the app and the
 //! tool or trigger that asked.
 //!
-//! The process remembers, per state directory, the endpoint and key the engine last refused, and
-//! forgets it once a call through them answers or either changes; [`readiness`] reads it for
-//! apps' health, and [`generation`] moves whenever it changes.
+//! The process remembers, per state directory, the endpoint and key the engine last refused
+//! (HTTP 401), for [`REFUSAL_MEMORY`]: a call through the same endpoint and key that answers
+//! forgets it sooner, and one through another endpoint or key does not count it. [`readiness`]
+//! reads it for apps' health, and [`generation`] moves whenever it changes. An engine that took
+//! the key and refused access to the model (HTTP 403) fails that call alone.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use caudra_apps::health::{DecisionsCause, DecisionsReadiness};
 use caudra_apps::{
@@ -28,36 +31,69 @@ use smol::Timer;
 
 use super::settings;
 use crate::cancel::CancelToken;
-use crate::decisions::script::{self, CallError};
+use crate::decisions::script::{self, CallError, FORBIDDEN, UNAUTHORIZED, over_budget};
 use crate::decisions::{
     DecisionContext, Decisions, DecisionsError, endpoint_api_key, resolve_active_decisions,
 };
 
-pub const NOT_CONFIGURED: &str = "no decision engine is set up: choose one with `caudra auth login --decision`; [decisions] in the global config sets how it is used";
+pub const NOT_CONFIGURED: &str = "no decision engine is set up: set one up on the web UI's Models page or with `caudra auth login --decision`; [decisions] in the global config sets how it is used";
 pub const NO_STATE: &str = "decisions need the state directory, which this process has none of";
 pub const NO_CREDENTIAL: &str =
     "the decision engine needs a key and none is saved: run `caudra auth login --decision`";
 pub const KEY_REFUSED: &str =
     "the decision engine refused its key: save another with `caudra auth login --decision`";
+pub const ACCESS_REFUSED: &str = "the decision engine took its key but refused access to the model, for the key's plan or region: choose another model or key on the Models page";
 pub const OVER_BUDGET: &str = "the decision engine's quota or rate limit is spent";
+/// How long the process counts the engine as refusing a key it refused once.
+pub const REFUSAL_MEMORY: Duration = Duration::from_secs(10 * 60);
 pub const TIMED_OUT: &str = "the decision call ran past the time its run had left";
 pub const CANCELLED: &str = "the call was cancelled";
 const NOT_CONFIGURED_TARGET: &str = "(not configured)";
 const APP_META: &str = "app";
 const TOOL_META: &str = "tool";
 const TRIGGER_META: &str = "trigger";
-const UNAUTHORIZED: u16 = 401;
-const FORBIDDEN: u16 = 403;
-const PAYMENT_REQUIRED: u16 = 402;
-const TOO_MANY_REQUESTS: u16 = 429;
 
 static SERVICES: LazyLock<Mutex<HashMap<PathBuf, Built>>> = LazyLock::new(Mutex::default);
-/// What the engine of each state directory last refused: the [`KeyPrint`] it was asked with.
-static REFUSED: LazyLock<Mutex<HashMap<PathBuf, KeyPrint>>> = LazyLock::new(Mutex::default);
+static REFUSED: LazyLock<Mutex<Refusals>> = LazyLock::new(Mutex::default);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// An endpoint and the key it is asked with, digested so no key stays in memory twice.
 type KeyPrint = [u8; 32];
+
+/// What the engine of each state directory last refused: the [`KeyPrint`] it was asked with,
+/// and when.
+#[derive(Default)]
+struct Refusals(HashMap<PathBuf, (KeyPrint, Instant)>);
+
+impl Refusals {
+    /// Whether the engine of `state` refused `key` within [`REFUSAL_MEMORY`] before `now`.
+    fn refuses(&self, state: &PathBuf, key: &KeyPrint, now: Instant) -> bool {
+        self.0.get(state).is_some_and(|(refused, at)| {
+            refused == key && now.saturating_duration_since(*at) < REFUSAL_MEMORY
+        })
+    }
+
+    /// Records that a call through `key` at `now` was refused, or answered. Whether what
+    /// [`Self::refuses`] says changed.
+    fn record(&mut self, state: &PathBuf, key: KeyPrint, refused: bool, now: Instant) -> bool {
+        let before = self.refuses(state, &key, now);
+        match refused {
+            true => {
+                self.0.insert(state.clone(), (key, now));
+            }
+            false
+                if self
+                    .0
+                    .get(state)
+                    .is_some_and(|(refused, _)| *refused == key) =>
+            {
+                self.0.remove(state);
+            }
+            false => {}
+        }
+        before != self.refuses(state, &key, now)
+    }
+}
 
 /// A state directory's service, and the key it was built with.
 #[derive(Clone)]
@@ -95,7 +131,13 @@ pub fn decisions_target() -> String {
 /// without asking the engine. Blocks.
 pub fn readiness(state: &StateDir) -> DecisionsReadiness {
     match resolve(state) {
-        Ok(resolved) if lock(&REFUSED).get(state.path()) == Some(&resolved.key) => {
+        Ok(resolved)
+            if lock(&REFUSED).refuses(
+                &state.path().to_path_buf(),
+                &resolved.key,
+                Instant::now(),
+            ) =>
+        {
             DecisionsReadiness::Unavailable(DecisionsCause::Refused)
         }
         Ok(_) => DecisionsReadiness::Ready,
@@ -125,11 +167,12 @@ pub(crate) fn decide(
         Err(failure) if failure.cause == Some(DecisionCause::Refused) => true,
         Err(_) => return answer,
     };
-    let mut remembered = lock(&REFUSED);
-    let changed = match refused {
-        true => remembered.insert(state.path().to_path_buf(), built.key) != Some(built.key),
-        false => remembered.remove(state.path()).is_some(),
-    };
+    let changed = lock(&REFUSED).record(
+        &state.path().to_path_buf(),
+        built.key,
+        refused,
+        Instant::now(),
+    );
     if changed {
         GENERATION.fetch_add(1, Ordering::Relaxed);
     }
@@ -258,6 +301,7 @@ fn refused(error: CallError) -> DecisionFailure {
             };
             let message = match cause {
                 Some(DecisionCause::Refused) => KEY_REFUSED.to_owned(),
+                Some(DecisionCause::Forbidden) => ACCESS_REFUSED.to_owned(),
                 Some(DecisionCause::Budget) => OVER_BUDGET.to_owned(),
                 _ => message,
             };
@@ -271,11 +315,14 @@ fn refused(error: CallError) -> DecisionFailure {
 
 fn engine_cause(error: &DecisionError) -> Option<DecisionCause> {
     match error {
-        DecisionError::Http { status, .. } => match *status {
-            UNAUTHORIZED | FORBIDDEN => Some(DecisionCause::Refused),
-            PAYMENT_REQUIRED | TOO_MANY_REQUESTS => Some(DecisionCause::Budget),
-            _ => None,
-        },
+        DecisionError::Http {
+            status: UNAUTHORIZED,
+            ..
+        } => Some(DecisionCause::Refused),
+        DecisionError::Http {
+            status: FORBIDDEN, ..
+        } => Some(DecisionCause::Forbidden),
+        error if over_budget(error) => Some(DecisionCause::Budget),
         _ => None,
     }
 }
@@ -311,11 +358,22 @@ pub(crate) fn stateless() -> DecisionFailure {
 
 #[cfg(test)]
 mod tests {
+    use caudra_decision::DecisionError;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        ACCESS_REFUSED, APP_META, CallError, DecisionCause, FailureKind, KEY_REFUSED, KeyPrint,
+        OVER_BUDGET, Origin, PathBuf, REFUSAL_MEMORY, Refusals, TOOL_META, TRIGGER_META,
+        attribution, refused, stateless,
+    };
+    use crate::decisions::script::{FORBIDDEN, PAYMENT_REQUIRED, TOO_MANY_REQUESTS, UNAUTHORIZED};
+    use std::time::{Duration, Instant};
 
     const APP: &str = "triage";
+    const STATE: &str = "/state";
+    const KEY: KeyPrint = [1; 32];
+    const OTHER_KEY: KeyPrint = [2; 32];
+    const MOMENT: Duration = Duration::from_secs(1);
     const RUNNER: &str = "rank";
     const MALFORMED: &str = "questions missing";
 
@@ -337,6 +395,8 @@ mod tests {
     }
 
     #[test_case(UNAUTHORIZED, Some(DecisionCause::Refused), KEY_REFUSED ; "a_refused_key")]
+    #[test_case(FORBIDDEN, Some(DecisionCause::Forbidden), ACCESS_REFUSED ; "a_forbidden_model")]
+    #[test_case(PAYMENT_REQUIRED, Some(DecisionCause::Budget), OVER_BUDGET ; "an_unpaid_plan")]
     #[test_case(TOO_MANY_REQUESTS, Some(DecisionCause::Budget), OVER_BUDGET ; "a_spent_quota")]
     fn an_engine_failure_names_its_cause(status: u16, cause: Option<DecisionCause>, message: &str) {
         let failed = refused(CallError::Failed {
@@ -359,6 +419,32 @@ mod tests {
 
         assert_eq!(failed.failure.kind, FailureKind::InvalidArgument);
         assert_eq!(failed.cause, None);
+    }
+
+    #[test]
+    fn a_refused_key_counts_as_refused_until_its_memory_runs_out() {
+        let state = PathBuf::from(STATE);
+        let at = Instant::now();
+        let mut refusals = Refusals::default();
+
+        assert!(refusals.record(&state, KEY, true, at));
+
+        assert!(refusals.refuses(&state, &KEY, at + REFUSAL_MEMORY - MOMENT));
+        assert!(!refusals.refuses(&state, &KEY, at + REFUSAL_MEMORY));
+        assert!(!refusals.refuses(&state, &OTHER_KEY, at));
+    }
+
+    #[test_case(KEY, false ; "an_answer_through_the_same_key_forgets_it")]
+    #[test_case(OTHER_KEY, true ; "an_answer_through_another_key_keeps_it")]
+    fn only_an_answer_through_the_refused_key_forgets_its_refusal(answered: KeyPrint, kept: bool) {
+        let state = PathBuf::from(STATE);
+        let at = Instant::now();
+        let mut refusals = Refusals::default();
+        refusals.record(&state, KEY, true, at);
+
+        refusals.record(&state, answered, false, at + MOMENT);
+
+        assert_eq!(refusals.refuses(&state, &KEY, at + MOMENT), kept);
     }
 
     #[test]

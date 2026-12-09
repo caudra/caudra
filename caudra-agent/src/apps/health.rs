@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use caudra_apps::bindings::Available;
 use caudra_apps::health::{
-    Assessment, Context, DecisionsReadiness, McpObserved, McpServerState, McpUnusableCause, assess,
+    Assessment, Context, DecisionsReadiness, McpObserved, McpServerState, McpServers,
+    McpUnusableCause, assess,
 };
 use caudra_apps::{Apps, Installed, InvokeError};
 use caudra_config::decisions::DecisionsConfig;
@@ -23,7 +24,7 @@ use caudra_storage::StateDir;
 use caudra_storage::integrations::connections_path;
 use tracing::warn;
 
-use super::mcp::{McpPool, Observation, pool};
+use super::mcp::{McpPool, Observation, ReadConfig, pool};
 use super::{connections, decisions, settings};
 use crate::mcp::config::{McpConfig, McpServerStatus};
 
@@ -31,7 +32,7 @@ use crate::mcp::config::{McpConfig, McpServerStatus};
 /// read are `None`, which checks none.
 pub struct Dependencies {
     pub available: Option<Vec<Available>>,
-    pub mcp: Vec<McpServerState>,
+    pub mcp: McpServers,
     pub decisions: DecisionsReadiness,
 }
 
@@ -43,9 +44,13 @@ impl Dependencies {
             .inspect_err(|error| warn!(%error, "apps' health did not read the connections"))
             .ok();
         let pool = pool(state);
+        let ReadConfig { config, complete } = pool.read();
         Self {
             available,
-            mcp: mcp_states(&pool.config(), &pool),
+            mcp: McpServers {
+                servers: mcp_states(&config, &pool),
+                complete,
+            },
             decisions: decisions::readiness(state),
         }
     }
@@ -166,7 +171,10 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        McpConfig, McpObserved, McpServerState, McpServerStatus, McpUnusableCause, Observation,
+        mcp_states, observed,
+    };
     use crate::mcp::config::{McpConfigSource, RawServerConfig, RawStdioFields, RawTransport};
 
     const SERVER: &str = "linear";
@@ -212,7 +220,7 @@ mod tests {
         );
     }
 
-    #[test_case(McpServerStatus::Running, Some(McpObserved::Listing(vec![McpTool { name: LIST.to_owned(), read_only: true }])) ; "running")]
+    #[test_case(McpServerStatus::Running, Some(McpObserved::Listing(vec![McpTool { name: LIST.to_owned(), read_only: true, refused: None }])) ; "running")]
     #[test_case(McpServerStatus::NeedsAuth { url: None }, Some(McpObserved::Failed(McpUnusableCause::SignIn)) ; "needs_a_sign_in")]
     #[test_case(McpServerStatus::Refused, Some(McpObserved::Failed(McpUnusableCause::Refused)) ; "refused")]
     #[test_case(McpServerStatus::Failed(COMMAND.to_owned()), Some(McpObserved::Failed(McpUnusableCause::StartFailed)) ; "failed")]
@@ -227,6 +235,7 @@ mod tests {
             tools: vec![McpTool {
                 name: LIST.to_owned(),
                 read_only: true,
+                refused: None,
             }],
             calls: 0,
         };

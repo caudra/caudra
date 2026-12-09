@@ -19,6 +19,7 @@ use caudra_apps::connections::{CheckedCall, check_direct, hidden_answer};
 use caudra_apps::host::{FailureKind, HostFailure, Method, Operation};
 use caudra_apps::{AppHost, ConnectionCall};
 use caudra_config::ToolKey;
+use caudra_integrations::api::ApiRequest;
 use caudra_storage::StateDir;
 use serde_json::{Map, Value, json};
 
@@ -71,6 +72,16 @@ const UNKNOWN_OUTCOME_ADVICE: &str =
 const THROUGH: &str = "through";
 const READS_ISSUE: &str = "Reads issue";
 const SEARCHES_ISSUES: &str = "Searches issues for";
+/// The most characters of what a write sends that its prompt shows.
+const PREVIEW_CHARS: usize = 200;
+const PREVIEW_CUT: &str = "…";
+const SENDS: &str = "sending";
+const QUERY_KEYS: &str = "query keys";
+/// The last path segment of a GraphQL endpoint, whose document a prompt names by operation.
+const GRAPHQL_PATH: &str = "graphql";
+const GRAPHQL_DOCUMENT: &str = "query";
+const GRAPHQL_OPERATIONS: [&str; 3] = ["query", "mutation", "subscription"];
+const GRAPHQL_COMMENT: char = '#';
 
 static PERSON: NamedType = NamedType {
     name: "Person",
@@ -480,18 +491,88 @@ fn intent(connection: &Available, method: Method) -> PermissionIntent {
     )
 }
 
-/// What the prompt says under the call: `POST repos/o/r/issues through alice on github.com`.
+/// What the prompt says under the call: `POST repos/o/r/issues through alice on github.com`,
+/// and for a write, what it sends.
 fn action(connection: &Available, checked: &CheckedCall) -> String {
     let what = match &checked.operation {
-        Operation::Request(_) => format!(
-            "{} {}",
-            checked.method.as_str(),
-            checked.path.as_deref().unwrap_or_default()
-        ),
+        Operation::Request(request) => {
+            let line = format!(
+                "{} {}",
+                checked.method.as_str(),
+                checked.path.as_deref().unwrap_or_default()
+            );
+            match checked.method.is_safe() {
+                true => line,
+                false => match sent(request) {
+                    Some(sent) => format!("{line} ({sent})"),
+                    None => line,
+                },
+            }
+        }
         Operation::Issue { key, .. } => format!("{READS_ISSUE} {key}"),
         Operation::Search { query, .. } => format!("{SEARCHES_ISSUES} {query:?}"),
     };
     format!("{what} {THROUGH} {}", connection.label)
+}
+
+/// What a write sends, at most [`PREVIEW_CHARS`] of it: a GraphQL document's operation keyword
+/// and name, else the document's start; else the body's start and the query's keys.
+fn sent(request: &ApiRequest) -> Option<String> {
+    let body = request
+        .body
+        .as_deref()
+        .map(String::from_utf8_lossy)
+        .filter(|body| !body.trim().is_empty());
+    let document = body
+        .as_deref()
+        .filter(|_| request.path.trim_end_matches('/').ends_with(GRAPHQL_PATH))
+        .and_then(|body| serde_json::from_str::<Value>(body).ok())
+        .and_then(|body| body.get(GRAPHQL_DOCUMENT)?.as_str().map(str::to_owned));
+    if let Some(document) = document {
+        return Some(format!(
+            "{SENDS} {}",
+            graphql_operation(&document).unwrap_or_else(|| preview(&document))
+        ));
+    }
+    let mut parts = Vec::new();
+    if let Some(body) = body {
+        parts.push(format!("{SENDS} {}", preview(&body)));
+    }
+    if !request.query.is_empty() {
+        let keys: Vec<&str> = request.query.iter().map(|(key, _)| key.as_str()).collect();
+        parts.push(format!("{QUERY_KEYS} {}", keys.join(", ")));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// `mutation closeIssue`: the first operation a GraphQL document defines, when it names it.
+fn graphql_operation(document: &str) -> Option<String> {
+    let code = document
+        .lines()
+        .map(|line| line.split(GRAPHQL_COMMENT).next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name_of = |text: &str| -> String {
+        text.chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let code = code.trim_start();
+    let keyword = name_of(code);
+    if !GRAPHQL_OPERATIONS.contains(&keyword.as_str()) {
+        return None;
+    }
+    let name = name_of(code[keyword.len()..].trim_start());
+    (!name.is_empty()).then(|| format!("{keyword} {name}"))
+}
+
+/// `text` on one line, cut to [`PREVIEW_CHARS`].
+fn preview(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(PREVIEW_CHARS) {
+        Some((cut, _)) => format!("{}{PREVIEW_CUT}", &line[..cut]),
+        None => line,
+    }
 }
 
 fn permission(connection: &Available, checked: &CheckedCall) -> Permission {
@@ -583,7 +664,14 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        AMBIGUOUS_CONNECTION, Arc, Available, CODE_TOOL_NAME, CheckedCall, ConnectionCall,
+        Connections, FailureKind, GRAPHQL_DOCUMENT, GRAPHQL_PATH, HostFailure, INTEGRATIONS_DOCS,
+        INTEGRATIONS_MODULE, ISSUE, IntegrationsModule, KEY, LIST, METHOD, NO_CONNECTIONS,
+        NO_SUCH_CONNECTION, PATH, PREVIEW_CHARS, PREVIEW_CUT, PermissionResourceAccess,
+        PermissionRisk, QUERY, REQUEST, SEARCH, SENDS, ScriptErrorKind, THROUGH, ToolKey,
+        UNKNOWN_OUTCOME_ADVICE, Value, action, check_direct, failed, intent, json, resolve,
+    };
     use crate::AgentMode;
     use crate::code::gateway::Gateway;
     use crate::code::runner::{ScriptHost, ScriptReply};
@@ -605,6 +693,11 @@ mod tests {
     const HIDDEN_TOKEN: &str = "[secret:connection:alice on github.com]";
     const PLAN_FILE: &str = "/tmp/caudra-integrations-plan.md";
     const PLAN_REFUSAL: &str = "plan mode allows only calls that change nothing";
+    const JSON_PARAM: &str = "json";
+    const BODY_PARAM: &str = "body";
+    const LONG_BODY_CHAR: &str = "é";
+    const NAMED_MUTATION: &str = "# closes the issue\nmutation CloseIssue($id: ID!) {\n  closeIssue(input: { issueId: $id }) { clientMutationId }\n}";
+    const ANONYMOUS_MUTATION: &str = "mutation {\n  deleteRepository(id: 1) { id }\n}";
 
     #[derive(Default)]
     struct Fake {
@@ -743,6 +836,40 @@ mod tests {
         assert_eq!(
             action(&connection, &checked),
             format!("{method} {ISSUES_PATH} {THROUGH} {GITHUB_LABEL}")
+        );
+    }
+
+    #[test_case(GRAPHQL_PATH, json!({ JSON_PARAM: { GRAPHQL_DOCUMENT: NAMED_MUTATION } }), "POST graphql (sending mutation CloseIssue)" ; "a_named_graphql_operation")]
+    #[test_case(GRAPHQL_PATH, json!({ JSON_PARAM: { GRAPHQL_DOCUMENT: ANONYMOUS_MUTATION } }), "POST graphql (sending mutation { deleteRepository(id: 1) { id } })" ; "an_anonymous_graphql_operation")]
+    #[test_case(ISSUES_PATH, json!({ JSON_PARAM: { "state": "closed" }, QUERY: { "notify": "false" } }), r#"POST repos/o/r/issues (sending {"state":"closed"}; query keys notify)"# ; "a_json_body_and_its_query_keys")]
+    fn a_write_prompt_shows_what_it_sends(path: &str, sends: Value, expected: &str) {
+        let mut payload = json!({ METHOD: "POST", PATH: path });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(sends.as_object().unwrap().clone());
+        let checked = check_direct(REQUEST, payload).unwrap();
+
+        let action = action(&saved(GITHUB_ID, GITHUB, GITHUB_LABEL), &checked);
+
+        assert_eq!(action, format!("{expected} {THROUGH} {GITHUB_LABEL}"));
+    }
+
+    #[test]
+    fn a_write_prompt_cuts_a_long_body() {
+        let body = LONG_BODY_CHAR.repeat(PREVIEW_CHARS + 1);
+        let checked = check_direct(
+            REQUEST,
+            json!({ METHOD: "PUT", PATH: ISSUES_PATH, BODY_PARAM: body }),
+        )
+        .unwrap();
+
+        let action = action(&saved(GITHUB_ID, GITHUB, GITHUB_LABEL), &checked);
+
+        let shown = LONG_BODY_CHAR.repeat(PREVIEW_CHARS);
+        assert_eq!(
+            action,
+            format!("PUT {ISSUES_PATH} ({SENDS} {shown}{PREVIEW_CUT}) {THROUGH} {GITHUB_LABEL}")
         );
     }
 

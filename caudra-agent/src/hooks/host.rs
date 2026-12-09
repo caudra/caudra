@@ -5,13 +5,14 @@
 //! its JavaScript run under its fire id; a prompt firing runs no isolate and queues its prompt.
 
 use std::any::Any;
+use std::future::Future;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
+use std::time::Instant;
 
-use caudra_decision::DecisionError;
 use caudra_hooks::engine::{
     Discard, ErrorKind, Firing, FiringEnd, FiringError, FiringOutcome, Program, StopKind,
     run_firing,
@@ -25,7 +26,9 @@ use caudra_hooks::limits::LimitRefusal;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionDatabase;
+use futures_lite::future;
 use serde_json::{Map, Value, json};
+use smol::Timer;
 use tracing::warn;
 use workcell_js_runtime::{Journal, StartRecord, StopHandle};
 
@@ -34,9 +37,10 @@ use super::clock::Clock;
 use super::entry::HookEntry;
 use super::git;
 use super::handle::Command;
-use crate::cancel::CancelToken;
+use crate::cancel::{CancelToken, CancelTrigger};
 use crate::decisions::DecisionContext;
-use crate::decisions::script::{self, CallError};
+use crate::decisions::dialect::MODEL_FIELD;
+use crate::decisions::script::{self, CallError, over_budget};
 use crate::script_journal::{ScriptJournalError, StoredJournal};
 
 pub(super) const THREAD_NAME: &str = "hook-firing";
@@ -47,7 +51,11 @@ const UNKNOWN_PANIC: &str = "unknown panic";
 pub const NO_ENGINE: &str =
     "this session has no decision engine: choose one with `caudra auth login --decision`";
 pub const ENGINE_BUSY: &str = "the decision engine's rate limit or quota is spent";
-const TOO_MANY_REQUESTS: u16 = 429;
+/// What a decision a firing waits on fails with once the firing must stop.
+pub const DECISION_STOPPED: &str = "the firing stopped before the decision engine answered";
+/// What a decision fails with once the firing's wall time ran out.
+pub const DECISION_OUT_OF_TIME: &str =
+    "the decision engine did not answer within the firing's wall time";
 const HOOK_META: &str = "hook";
 const FIRE_META: &str = "fire_id";
 
@@ -57,6 +65,8 @@ const FIRE_META: &str = "fire_id";
 pub(super) struct Stop {
     reason: OnceLock<Interruption>,
     script: OnceLock<StopHandle>,
+    /// Fires once a reason is set, ending the decision the firing waits on.
+    decision: Mutex<Option<CancelTrigger>>,
 }
 
 /// What a firing thread runs: the armed hook and its type-checked handler, its event, the state
@@ -236,11 +246,28 @@ fn unplaced(kind: ErrorKind, message: String) -> FiringError {
 
 impl Stop {
     pub(super) fn set(&self, reason: Interruption) {
-        if self.reason.set(reason).is_ok()
-            && let Some(script) = self.script.get()
-        {
+        if self.reason.set(reason).is_err() {
+            return;
+        }
+        if let Some(script) = self.script.get() {
             script.stop();
         }
+        drop(self.decision_slot().take());
+    }
+
+    /// A token for the next decision the firing waits on, which fires once a reason is set, at
+    /// once when one already is.
+    fn decision_cancel(&self) -> CancelToken {
+        let (trigger, token) = CancelToken::new();
+        *self.decision_slot() = Some(trigger);
+        if self.get().is_some() {
+            drop(self.decision_slot().take());
+        }
+        token
+    }
+
+    fn decision_slot(&self) -> MutexGuard<'_, Option<CancelTrigger>> {
+        self.decision.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Stops the script through `script` once a reason is set, at once when one already is.
@@ -265,8 +292,14 @@ impl HookHost for FiringHost {
         git::compare(self.cwd.clone(), base)
     }
 
-    /// Asks no permission: the answers change nothing and hold none of what was judged.
-    fn decide(&self, kind: DecisionKind, arguments: Map<String, Value>) -> Result<Value, Failure> {
+    /// Asks no permission: the answers change nothing and hold none of what was judged, nor the
+    /// model the engine names. Gives up once the firing must stop or `deadline` passes.
+    fn decide(
+        &self,
+        kind: DecisionKind,
+        arguments: Map<String, Value>,
+        deadline: Instant,
+    ) -> Result<Value, Failure> {
         let decisions = self
             .rules
             .as_ref()
@@ -279,8 +312,8 @@ impl HookHost for FiringHost {
             .map_or_else(DecisionContext::default, |rules| {
                 rules.decision_context(json!({ HOOK_META: self.hook, FIRE_META: self.fire_id }))
             });
-        let cancel = CancelToken::none();
-        let answered = smol::block_on(async {
+        let cancel = self.stop.decision_cancel();
+        let answered = bounded(&cancel, deadline, async {
             match kind {
                 DecisionKind::Decide => {
                     let request = script::decide_request(&arguments)?;
@@ -292,7 +325,7 @@ impl HookHost for FiringHost {
                 }
             }
         });
-        answered.map_err(decision_failure)
+        answered.map(without_model)
     }
 
     fn interrupted(&self) -> Option<Interruption> {
@@ -342,6 +375,37 @@ impl FiringHost {
     }
 }
 
+/// `asking`'s answer, unless `cancel` fires or `deadline` passes first. Blocks.
+fn bounded(
+    cancel: &CancelToken,
+    deadline: Instant,
+    asking: impl Future<Output = Result<Value, CallError>>,
+) -> Result<Value, Failure> {
+    let stopped = async {
+        cancel.cancelled().await;
+        Err(Failure::new(FailureKind::Unavailable, DECISION_STOPPED))
+    };
+    let out_of_time = async {
+        Timer::at(deadline).await;
+        Err(Failure::new(FailureKind::Unavailable, DECISION_OUT_OF_TIME))
+    };
+    smol::block_on(future::or(
+        stopped,
+        future::or(out_of_time, async {
+            asking.await.map_err(decision_failure)
+        }),
+    ))
+}
+
+/// The answer without the model the engine named, which is the engine's words, not a judgement
+/// the script may trust.
+fn without_model(mut answer: Value) -> Value {
+    if let Some(fields) = answer.as_object_mut() {
+        fields.remove(MODEL_FIELD);
+    }
+    answer
+}
+
 /// A call that got no answer, as the script catches it: its arguments' fault, or the engine's,
 /// named by what went wrong.
 fn decision_failure(error: CallError) -> Failure {
@@ -350,9 +414,9 @@ fn decision_failure(error: CallError) -> Failure {
             Failure::new(FailureKind::InvalidArgument, message)
         }
         CallError::Failed {
-            engine: Some(DecisionError::Http { status, .. }),
+            engine: Some(engine),
             ..
-        } if status == TOO_MANY_REQUESTS => Failure::new(FailureKind::RateLimited, ENGINE_BUSY),
+        } if over_budget(&engine) => Failure::new(FailureKind::RateLimited, ENGINE_BUSY),
         CallError::Failed { message, .. } => Failure::new(FailureKind::Unavailable, message),
     }
 }
@@ -363,14 +427,24 @@ pub(super) fn shut_down() -> HostError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use caudra_decision::DecisionError;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        Arc, CallError, DECISION_OUT_OF_TIME, DECISION_STOPPED, DecisionKind, Failure, FailureKind,
+        FiringHost, HookHost, Instant, Interruption, MODEL_FIELD, Map, NO_ENGINE, PathBuf, Stop,
+        Value, bounded, decision_failure, json, without_model,
+    };
+    use crate::decisions::script::{PAYMENT_REQUIRED, TOO_MANY_REQUESTS};
     use crate::hooks::clock::SystemClock;
 
     const FIRE_ID: &str = "fire-1";
     const HOOK: &str = "triage";
     const BAD_ARGUMENT: &str = "bad";
+    const MODEL: &str = "engine-model";
+    const LONG_AFTER: Duration = Duration::from_secs(3_600);
 
     fn host() -> FiringHost {
         FiringHost {
@@ -388,15 +462,75 @@ mod tests {
     #[test_case(DecisionKind::Decide ; "decide")]
     #[test_case(DecisionKind::Rerank ; "rerank")]
     fn a_session_without_an_engine_fails_catchably(kind: DecisionKind) {
-        let failure = host().decide(kind, Map::new()).unwrap_err();
+        let failure = host()
+            .decide(kind, Map::new(), Instant::now() + LONG_AFTER)
+            .unwrap_err();
 
         assert_eq!(failure, Failure::new(FailureKind::Unavailable, NO_ENGINE));
     }
 
     #[test_case(CallError::Value(BAD_ARGUMENT.to_owned()), FailureKind::InvalidArgument ; "a_malformed_call")]
     #[test_case(CallError::Failed { message: String::new(), engine: Some(DecisionError::Http { status: TOO_MANY_REQUESTS, retry_after: None, detail: None }) }, FailureKind::RateLimited ; "a_spent_quota")]
+    #[test_case(CallError::Failed { message: String::new(), engine: Some(DecisionError::Http { status: PAYMENT_REQUIRED, retry_after: None, detail: None }) }, FailureKind::RateLimited ; "an_unpaid_plan")]
     #[test_case(CallError::Failed { message: String::new(), engine: Some(DecisionError::Unreachable) }, FailureKind::Unavailable ; "an_unreachable_engine")]
     fn a_failed_call_keeps_a_kind_the_script_knows(error: CallError, kind: FailureKind) {
         assert_eq!(decision_failure(error).kind, kind);
+    }
+
+    #[test_case(Interruption::Paused ; "paused")]
+    #[test_case(Interruption::Disarmed ; "disarmed")]
+    #[test_case(Interruption::Shutdown ; "shut_down")]
+    fn a_firing_that_must_stop_ends_the_decision_it_waits_on(reason: Interruption) {
+        let stop = Arc::new(Stop::default());
+        let cancel = stop.decision_cancel();
+        let stopping = Arc::clone(&stop);
+        let waiting = std::thread::spawn(move || {
+            bounded(&cancel, Instant::now() + LONG_AFTER, std::future::pending())
+        });
+
+        stopping.set(reason);
+
+        assert_eq!(
+            waiting.join().unwrap(),
+            Err(Failure::new(FailureKind::Unavailable, DECISION_STOPPED))
+        );
+    }
+
+    #[test]
+    fn a_decision_asked_after_the_firing_must_stop_ends_at_once() {
+        let stop = Stop::default();
+        stop.set(Interruption::Paused);
+
+        let answered = bounded(
+            &stop.decision_cancel(),
+            Instant::now() + LONG_AFTER,
+            std::future::pending(),
+        );
+
+        assert_eq!(
+            answered,
+            Err(Failure::new(FailureKind::Unavailable, DECISION_STOPPED))
+        );
+    }
+
+    #[test]
+    fn a_decision_ends_with_the_firings_wall_time() {
+        let answered = bounded(
+            &Stop::default().decision_cancel(),
+            Instant::now(),
+            std::future::pending(),
+        );
+
+        assert_eq!(
+            answered,
+            Err(Failure::new(FailureKind::Unavailable, DECISION_OUT_OF_TIME))
+        );
+    }
+
+    #[test]
+    fn a_hook_reads_no_model_in_a_decision() {
+        let answer = without_model(json!({ MODEL_FIELD: MODEL }));
+
+        assert_eq!(answer.get(MODEL_FIELD), None::<&Value>);
     }
 }

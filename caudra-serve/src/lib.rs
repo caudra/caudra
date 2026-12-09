@@ -839,7 +839,7 @@ impl Server {
                 )
                 .start(stop.clone());
             }
-            if let Some(apps) = &apps {
+            if let Some(apps) = apps.as_ref().filter(|apps| apps.pushes()) {
                 tokio::spawn(Arc::clone(apps).watch_health(stop.clone()));
             }
             let serving = Serving {

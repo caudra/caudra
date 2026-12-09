@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::time::Instant;
 
 use serde_json::json;
 use test_case::test_case;
@@ -67,7 +68,6 @@ const EXPECTED_CHECK: &str = "expected a type error";
 const GIT_HEAD: &str = "1111111111111111111111111111111111111111";
 const GIT_BASE_HEAD: &str = "2222222222222222222222222222222222222222";
 const DECISION_NAME: &str = "release";
-const DECISION_MODEL: &str = "judge-1";
 const PROBABILITY: f64 = 0.75;
 
 type Responder = Box<dyn Fn(&ActionRequest) -> HostResult<ActionReply>>;
@@ -105,7 +105,12 @@ impl HookHost for Probe {
         self.comparison.clone()
     }
 
-    fn decide(&self, kind: DecisionKind, arguments: Map<String, Value>) -> Result<Value, Failure> {
+    fn decide(
+        &self,
+        kind: DecisionKind,
+        arguments: Map<String, Value>,
+        _deadline: Instant,
+    ) -> Result<Value, Failure> {
         self.decided.borrow_mut().push((kind, arguments));
         self.decision
             .clone()
@@ -1173,7 +1178,6 @@ fn decide_answers_are_trusted_and_its_input_goes_as_plain_text() {
     let probe = deciding(json!({
         "answers": [{ "type": "predicate", "name": DECISION_NAME, "probability": PROBABILITY }],
         "by_name": { DECISION_NAME: { "type": "predicate", "name": DECISION_NAME, "probability": PROBABILITY } },
-        "model": DECISION_MODEL,
     }));
     let outcome = run(
         &probe,
@@ -1181,7 +1185,7 @@ fn decide_answers_are_trusted_and_its_input_goes_as_plain_text() {
             r#"const decided = await decide({{ title: event.session.title }}, [{{ type: "predicate", name: "{DECISION_NAME}", instructions: "Is `title` about a release?" }}], {{ timeout_ms: 500 }});
 const answer = decided.by_name["{DECISION_NAME}"];
 if (answer?.type === "predicate") state.probability = answer.probability;
-await message(`answered by ${{decided.model}}`);"#
+await message("answered");"#
         ),
     );
     assert_eq!(committed(outcome), json!({ "probability": PROBABILITY }));

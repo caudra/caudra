@@ -47,6 +47,8 @@ const BINDING_STATUS: Record<AppBinding["status"], { label: string; tone: PillTo
   missing: { label: "Removed", tone: "error" },
   other_user: { label: "Signed in as someone else", tone: "error" },
   outdated: { label: "Bound for another revision", tone: "warn" },
+  disabled: { label: "Server disabled", tone: "error" },
+  changed: { label: "Server changed since granted", tone: "error" },
   unknown: { label: "Unknown", tone: "muted" },
 }
 const COUNTED: RunStatus[] = ["completed", "failed", "refused", "started"]

@@ -35,7 +35,7 @@ const reasonSchema = z.discriminatedUnion("kind", [
     kind: z.literal("mcp_unusable"),
     role: z.string(),
     server: z.string(),
-    cause: z.enum(["sign_in", "refused", "start_failed", "tool_gone", "grant_changed"]),
+    cause: z.enum(["sign_in", "refused", "start_failed", "tool_gone", "grant_changed", "config_unreadable"]),
   }),
   z.object({ kind: z.literal("decisions_unavailable"), cause: z.enum(["not_configured", "credential", "refused"]) }),
 ])
@@ -126,10 +126,11 @@ const conflictSchema = z.discriminatedUnion("reason", [
 ])
 const bindingSchema = connectionSchema.extend({
   granted_at: z.number(),
-  /** `missing`: the connection is no longer saved. `other_user`: it signs in as another user than the
-   * one the role was granted for. `outdated`: granted for a revision whose roles differ.
-   * `unknown`: the server could not read the saved connections. */
-  status: z.enum(["connected", "missing", "other_user", "outdated", "unknown"]),
+  /** `missing`: the connection or MCP server is no longer saved. `other_user`: it signs in as another
+   * user than the one the role was granted for. `outdated`: granted for a revision whose roles differ.
+   * `disabled`: the MCP server is disabled. `changed`: the MCP server's definition changed since the
+   * role was granted it. `unknown`: the server could not read the saved connections or MCP config. */
+  status: z.enum(["connected", "missing", "other_user", "outdated", "disabled", "changed", "unknown"]),
 })
 const revisionSchema = z.object({ revision: z.string(), published_at: z.number(), state_version: z.number(), active: z.boolean() })
 const detailSchema = z.object({

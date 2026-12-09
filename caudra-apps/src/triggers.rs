@@ -25,15 +25,25 @@
 //! limited past it. `on_commission_finished` opens no session, so no chain of commissions
 //! outlasts a trigger's budget. A commission a stopped server left open is recorded as cancelled
 //! when the next one starts.
+//!
+//! Before a run starts, and only once neither a pause nor the budget settled the occurrence, a
+//! preflight checks the app's dependencies with its bindings, in the same transaction that would
+//! start the run. Only a dependency that holds no longer until the user changes something keeps
+//! it from starting; one this process merely saw fail lets the run go ahead and fail with its
+//! cause. A schedule occurrence a dependency keeps from starting settles as refused, as the next
+//! instant brings another. A webhook delivery or a commission's end is never sent again, so it
+//! waits: it stays leased, the lease not counted against its attempts, until the lease runs out
+//! or the caller releases it when what apps depend on changed, and it settles as refused only
+//! once [`MAX_HOLD`] passed since it was recorded.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_storage::apps::{
-    Admission, AppBinding, AppError, Budget, Claim, ClaimedOccurrence, CommissionEnd, LeaseTerms,
-    NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, Resume, RunEnd, RunFinish,
-    RunStart, Started, TriggerStart,
+    Admission, AppBinding, AppError, Budget, Claim, ClaimedOccurrence, CommissionEnd, HeldBack,
+    LeaseTerms, NewOccurrence, OccurrenceKind, OccurrenceStatus, Principal, Resume, RunEnd,
+    RunFinish, RunStart, Started, TriggerStart,
 };
 use caudra_storage::id::{AppId, AppRunId};
 use jiff::Timestamp;
@@ -59,6 +69,9 @@ pub const LEASE: Duration = Duration::from_secs(300);
 pub const MAX_ATTEMPTS: u32 = 3;
 /// The rolling window `runs_per_hour` counts run starts in.
 pub const BUDGET_WINDOW: Duration = Duration::from_secs(3_600);
+/// How long a webhook delivery or a commission's end waits for a dependency of its app before
+/// it settles as refused.
+pub const MAX_HOLD: Duration = Duration::from_secs(24 * 3_600);
 const SCHEDULE: &str = "schedule";
 const EVENT_KIND: &str = "kind";
 const FIRED_AT: &str = "fired_at";
@@ -234,6 +247,9 @@ pub enum Fired {
     /// The occurrence settled as refused before its run started, as a dependency of the app does
     /// not hold: the detail recorded, starting with [`NEEDS_SETUP`].
     NeedsSetup(String),
+    /// The occurrence waits for a dependency of the app that does not hold, still leased: the
+    /// detail recorded, starting with [`NEEDS_SETUP`].
+    Waiting(String),
     /// Another holder leased the occurrence since: nothing ran, and nothing was recorded.
     LeaseLost,
 }
@@ -569,6 +585,14 @@ impl Apps {
         )?)
     }
 
+    /// Makes every occurrence `holder` holds back for a dependency leasable again at `now_ms`,
+    /// once what apps depend on changed. How many. Blocks.
+    pub fn release_held_back(&self, holder: &str, now_ms: u64) -> Result<usize, InvokeError> {
+        Ok(self
+            .database()
+            .release_held_back_app_occurrences(holder, now_ms)?)
+    }
+
     /// Deletes settled schedule occurrences scheduled and started before `before_ms`, but the
     /// latest of each trigger, which the next pass counts from. Deliveries stay, so a replay is
     /// always a duplicate. Blocks.
@@ -631,10 +655,11 @@ impl Apps {
     /// is gone, or whose trigger is defined otherwise now, settles as skipped instead, and one
     /// past the trigger's budget as limited. The run starts while no publish can change the
     /// active revision. When `denied` names a reason to refuse the handler with its event, the
-    /// run is recorded as refused with that reason and nothing runs. Before the run starts,
-    /// `preflight` checks the app's dependencies with its bindings: when one does not hold, the
-    /// occurrence settles as refused, naming the first, and no run starts or counts against the
-    /// budget. Blocks for the whole call.
+    /// run is recorded as refused with that reason and nothing runs. Before the run starts, once
+    /// neither a pause nor the budget settled the occurrence, `preflight` checks the app's
+    /// dependencies with its bindings, reading only what the caller read before: when one does
+    /// not hold, no run starts or counts against the budget, and the occurrence settles as
+    /// refused or waits, naming the first, as the module says. Blocks for the whole call.
     pub fn fire(
         &self,
         occurrence: &ClaimedOccurrence,
@@ -816,17 +841,15 @@ impl Apps {
         };
         let installation = self.installation(&occurrence.app)?;
         let bindings = self.bindings_for(&active.revision, program.meta(), installation.id)?;
-        if let Err(reasons) = preflight(program.meta(), &active.revision, &bindings)
-            && let Some(first) = reasons.first()
-        {
-            let detail = format!("{NEEDS_SETUP}{first}");
-            return Ok(Opening::Settled(
-                match settle(OccurrenceStatus::Refused, &detail)? {
-                    true => Fired::NeedsSetup(detail),
-                    false => Fired::LeaseLost,
-                },
-            ));
-        }
+        let unmet = preflight(program.meta(), &active.revision, &bindings)
+            .err()
+            .and_then(|reasons| reasons.into_iter().next())
+            .map(|first| format!("{NEEDS_SETUP}{first}"));
+        let now = host.now_ms();
+        let held_back = unmet.as_deref().map(|detail| HeldBack {
+            detail,
+            wait: !schedule && now.saturating_sub(occurrence.scheduled_for) < millis_of(MAX_HOLD),
+        });
         let state_version = match self.settle_state_version(&installation, &active.revision) {
             Ok(version) => version,
             Err(error) => {
@@ -844,7 +867,6 @@ impl Apps {
             .as_deref()
             .and_then(|event| serde_json::from_str(event).ok())
             .unwrap_or_else(|| json!({}));
-        let now = host.now_ms();
         if schedule {
             event[FIRED_AT] = json!(now);
         }
@@ -864,8 +886,10 @@ impl Apps {
                 budget: policy.budget(now),
                 limited: LIMITED,
                 paused: PAUSED,
+                held_back,
             },
         );
+        let detail = || unmet.clone().unwrap_or_default();
         let run = match started {
             Ok(Started::Run(run)) => run,
             Ok(Started::Limited) => {
@@ -880,6 +904,8 @@ impl Apps {
                     reason: PAUSED,
                 }));
             }
+            Ok(Started::Refused) => return Ok(Opening::Settled(Fired::NeedsSetup(detail()))),
+            Ok(Started::Waiting) => return Ok(Opening::Settled(Fired::Waiting(detail()))),
             Err(AppError::LeaseLost(_)) => return Ok(Opening::Settled(Fired::LeaseLost)),
             Err(error) => return Err(error.into()),
         };

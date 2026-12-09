@@ -375,12 +375,13 @@ struct Hidden {
 /// see them. One redactor serves the whole call, so a response hides a secret an earlier
 /// request sent too.
 #[derive(Default)]
-pub(crate) struct Redactor {
+pub struct Redactor {
     hidden: Vec<Hidden>,
 }
 
 impl Redactor {
-    pub(crate) fn add(&mut self, name: &str, secret: &Secret) {
+    /// Hides `secret` as `[secret:<name>]`.
+    pub fn add(&mut self, name: &str, secret: &Secret) {
         let value = secret.expose();
         if value.is_empty()
             || self
@@ -420,7 +421,7 @@ impl Redactor {
             .unwrap_or_default()
     }
 
-    pub(crate) fn text(&self, text: &str) -> String {
+    pub fn text(&self, text: &str) -> String {
         self.hidden.iter().fold(text.to_owned(), |text, hidden| {
             hidden.forms.iter().fold(text, |text, form| {
                 text.replace(form.as_str(), &hidden.placeholder)
@@ -455,7 +456,7 @@ impl Redactor {
     }
 
     /// Strings, object keys and numbers of `value`.
-    pub(crate) fn value(&self, value: Value) -> Value {
+    pub fn value(&self, value: Value) -> Value {
         match value {
             Value::String(text) => Value::String(self.text(&text)),
             Value::Number(number) => match self

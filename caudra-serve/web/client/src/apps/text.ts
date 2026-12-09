@@ -152,6 +152,7 @@ const MCP_UNUSABLE: Record<McpUnusableCause, Explained> = {
   start_failed: { title: "it did not start", advice: "Check the server on the MCP page; its status says why." },
   tool_gone: { title: "a tool the role was granted is gone", advice: "Ask the agent to publish the app again or to bind the role with apps.bind." },
   grant_changed: { title: "a tool granted as read-only may now write", advice: "Ask the agent to bind the role again with apps.bind so you can approve the tool as one that writes." },
+  config_unreadable: { title: "your MCP config did not load", advice: "Fix the error the MCP page shows for mcp.toml. Until then Caudra cannot tell whether the server changed." },
 }
 
 const DECISIONS: Record<DecisionsCause, Explained> = {

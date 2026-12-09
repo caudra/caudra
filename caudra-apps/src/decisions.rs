@@ -65,8 +65,11 @@ pub enum DecisionCause {
     NotConfigured,
     /// The engine needs a key and none is saved.
     Credential,
-    /// The engine refused the key.
+    /// The engine refused the key (HTTP 401).
     Refused,
+    /// The engine took the key and refused access to the model, for its plan or region (HTTP
+    /// 403).
+    Forbidden,
     /// The engine's quota or rate limit is spent.
     Budget,
 }
@@ -202,7 +205,11 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        DecisionKind, ErrorKind, MAX_DECISION_CALLS, MAX_RERANK_CANDIDATES, Refusal,
+        TOO_MANY_CANDIDATES, TOO_MANY_DECISIONS, UNDECLARED_DECISIONS, UNKNOWN_OPTION, Value,
+        check,
+    };
 
     fn reason(refusal: Refusal) -> String {
         match refusal {

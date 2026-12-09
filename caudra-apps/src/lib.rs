@@ -31,7 +31,8 @@ pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Progra
 pub use host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
     ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
-    Operation, OutboundRequest, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS, TRIAL_MCP, TRIAL_SECRET,
+    Operation, OutboundRequest, Redactor, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS, TRIAL_MCP,
+    TRIAL_SECRET,
 };
 pub use invoke::{
     AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,

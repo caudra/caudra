@@ -354,7 +354,7 @@ declare function decide(
   input: unknown,
   questions: DecisionQuestion[],
   options?: DecisionOptions,
-): Promise<{ answers: DecisionAnswer[]; by_name: Record<string, DecisionAnswer>; model: string }>;
+): Promise<{ answers: DecisionAnswer[]; by_name: Record<string, DecisionAnswer> }>;
 
 /**
  * Ranks up to 256 strings or small objects against `query`, the need rather than keywords:
