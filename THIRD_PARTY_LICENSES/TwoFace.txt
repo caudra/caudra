@@ -1,8 +1,8 @@
-two-face 0.5.2+bat-0.26.1
+two-face 0.5.3+bat-0.27.0
 Source: https://codeberg.org/CosmicHarper/two-face
-Revision: 67b64e632ceefe70e5f20f3eb797d9e33560a11c
+Revision: 948788b9068bbc74bbcf1b3b72396a2876205495
 Crates.io archive SHA-256:
-915be7adc2ff6f4338acbf71f3eda0a146f46003b992a1669c674308610efdac
+8476eba391d01c32d3ef40325aa305a890d797aa57d906d14ac632479ceb22b5
 
 caudra-highlight/src/lib.rs loads two_face::syntax::extra_newlines().
 The Cargo feature is syntect-default-fancy. The crate's code is offered under
