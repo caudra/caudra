@@ -80,7 +80,6 @@ const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact 
 const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
-const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const CREDENTIAL_ENV: &str = "CAUDRA_CREDENTIAL";
 /// What builds before the credentials rename read instead of [`CREDENTIAL_ENV`].
 const RETIRED_CREDENTIAL_ENV: &str = "CAUDRA_ACCOUNT";
@@ -125,8 +124,7 @@ fn speed_settings(startup: &Startup) -> Result<(bool, Duration)> {
     let models = layer_global_settings(startup, |_| Ok(None))?
         .models
         .resolve()?;
-    let half_life = Duration::from_secs(u64::from(models.speed_half_life_days) * SECONDS_PER_DAY);
-    Ok((models.measure_speed, half_life))
+    Ok((models.measure_speed, models.speed_half_life()))
 }
 
 /// Times every model response this process streams, unless the global

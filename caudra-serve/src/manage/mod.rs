@@ -76,13 +76,14 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 50] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 51] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSION_PATH, usage::READ_OPERATION),
     (Method::GET, speed::SPEED_PATH, speed::READ_OPERATION),
     (Method::DELETE, speed::SPEED_PATH, speed::RESET_OPERATION),
+    (Method::GET, speed::ENDPOINT_PATH, speed::READ_OPERATION),
     (Method::DELETE, speed::ENDPOINT_PATH, speed::RESET_OPERATION),
     (
         Method::GET,
@@ -533,7 +534,7 @@ mod tests {
     #[test_case(Method::GET, "manage/speed", "speed.read" ; "speed")]
     #[test_case(Method::DELETE, "manage/speed", "speed.reset" ; "speed_reset_all")]
     #[test_case(Method::DELETE, "manage/speed/endpoints/7", "speed.reset" ; "speed_reset_endpoint")]
-    #[test_case(Method::GET, "manage/speed/endpoints/7", UNKNOWN ; "speed_endpoint_read")]
+    #[test_case(Method::GET, "manage/speed/endpoints/7", "speed.read" ; "speed_endpoint_read")]
     #[test_case(Method::GET, "/manage/credentials", "credentials.read" ; "credentials")]
     #[test_case(Method::POST, "manage/credentials/refresh", "credentials.refresh" ; "refresh")]
     #[test_case(Method::PATCH, "manage/credentials/anthropic", "credentials.write" ; "credentials_change")]

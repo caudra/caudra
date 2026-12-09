@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use caudra_agent::speed::{EndpointSpeed, Request, SpeedEstimate, SpeedStatus, stored_speeds};
+use caudra_agent::speed::{EndpointSpeed, SpeedEstimate, fit_stored, stored_speeds};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::speed_samples::{EndpointKind, SpeedSamples, StoredEndpoint};
@@ -9,7 +9,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use serde::Serialize;
 
-use super::{SECONDS_PER_DAY, speed_settings};
+use super::speed_settings;
 use crate::cli::SpeedAction;
 use crate::startup::Startup;
 
@@ -18,6 +18,7 @@ const MISSING: &str = "-";
 const LIST_HINT: &str = "run `caudra models speed` to list endpoint IDs";
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
+const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 const HEADINGS: [&str; 10] = [
     "ID",
     "MODEL",
@@ -50,14 +51,6 @@ struct SpeedRow {
 
 impl SpeedRow {
     fn new(stored: StoredEndpoint, speed: EndpointSpeed) -> Self {
-        let rates = speed.rates_at(speed.reference_context);
-        let ttft_s = speed
-            .predict(&Request {
-                uncached: speed.reference_context,
-                cached: 0,
-                expected_output: 1,
-            })
-            .map(|p| p.ttft.as_secs_f64());
         Self {
             id: stored.id,
             kind: stored.endpoint.kind,
@@ -68,9 +61,9 @@ impl SpeedRow {
             fast: stored.endpoint.fast,
             last_used_ms: stored.last_used_ms,
             samples: stored.samples,
+            rates: speed.reference_rates(),
+            ttft_s: speed.reference_ttft().map(|ttft| ttft.as_secs_f64()),
             speed,
-            rates,
-            ttft_s,
         }
     }
 
@@ -85,13 +78,7 @@ impl SpeedRow {
         if !self.origin.is_empty() {
             let _ = write!(model, " @ {}", self.origin);
         }
-        let mut status = match self.speed.status {
-            SpeedStatus::Unknown => "unknown",
-            SpeedStatus::Prior => "prior",
-            SpeedStatus::Stale => "stale",
-            SpeedStatus::Measured => "measured",
-        }
-        .to_owned();
+        let mut status = self.speed.status.as_str().to_owned();
         if self.speed.buffered {
             status.push_str(" (buffered)");
         }
@@ -137,10 +124,12 @@ fn relative_age(ms: u64) -> String {
 
 fn list(state: &StateDir, now: u64, half_life: Duration, json: bool) -> Result<String> {
     let rows: Vec<SpeedRow> = match SpeedSamples::open_read_only(state)? {
-        Some(store) => stored_speeds(&store, now, half_life)?
-            .into_iter()
-            .map(|fit| SpeedRow::new(fit.stored, fit.speed))
-            .collect(),
+        Some(store) => stored_speeds(&store, now, half_life, |stored| {
+            fit_stored(&store, stored, now, half_life)
+        })?
+        .into_iter()
+        .map(|fit| SpeedRow::new(fit.stored, fit.speed))
+        .collect(),
         None => Vec::new(),
     };
     if json {
@@ -174,11 +163,11 @@ fn list(state: &StateDir, now: u64, half_life: Duration, json: bool) -> Result<S
     Ok(out)
 }
 
-fn reset(state: &StateDir, endpoint_id: Option<i64>, all: bool) -> Result<u64> {
+fn reset(state: &StateDir, endpoint_id: Option<i64>, all: bool, now: u64) -> Result<u64> {
     let store = SpeedSamples::open(state)?;
     match (endpoint_id, all) {
-        (None, true) => Ok(store.reset_all()?),
-        (Some(id), false) if store.reset(id)? => Ok(1),
+        (None, true) => Ok(store.reset_all(now)?),
+        (Some(id), false) if store.reset(id, now)? => Ok(1),
         (Some(id), false) => bail!("Unknown endpoint ID {id}; {LIST_HINT}"),
         _ => bail!("Pass one endpoint ID or --all"),
     }
@@ -187,7 +176,7 @@ fn reset(state: &StateDir, endpoint_id: Option<i64>, all: bool) -> Result<u64> {
 pub(super) fn run(startup: &Startup, json: bool, action: Option<SpeedAction>) -> Result<()> {
     let state = StateDir::resolve().context("resolve data directory")?;
     if let Some(SpeedAction::Reset { endpoint_id, all }) = action {
-        let removed = reset(&state, endpoint_id, all)?;
+        let removed = reset(&state, endpoint_id, all, now_millis())?;
         println!("Endpoints removed: {removed}");
     } else {
         let (_, half_life) = speed_settings(startup)?;
@@ -213,6 +202,7 @@ mod tests {
     const NOW: u64 = 70_000;
     const LAST_USED: u64 = 10_000;
     const HALF_LIFE: Duration = Duration::from_secs(super::SECONDS_PER_DAY);
+    const RESET_AT: u64 = NOW;
     const MODEL: &str = "alpha";
     const OTHER_MODEL: &str = "beta";
     const TOKENS: u64 = 100;
@@ -250,6 +240,7 @@ mod tests {
             },
             last_used_ms: LAST_USED,
             samples: 8,
+            newest_sample: 8,
         };
         let speed = EndpointSpeed {
             status: SpeedStatus::Measured,
@@ -312,6 +303,7 @@ mod tests {
             head_us: None,
             first_event_us: None,
             first_content_us: Some(FIRST_US),
+            first_visible_us: Some(FIRST_US),
             last_content_us: Some(DONE_US),
             done_us: DONE_US,
             content_events: 8,
@@ -340,6 +332,7 @@ mod tests {
                 },
                 flags: SAMPLE_UNSTREAMED,
                 first_content_us: Some(DONE_US),
+                first_visible_us: Some(DONE_US),
                 content_events: 1,
                 ..sample
             })
@@ -363,9 +356,9 @@ mod tests {
         assert_eq!(decision["decodes"], false);
         assert_eq!(decision["rates"]["decode_tps"], Value::Null);
         let id = measured["id"].as_i64().unwrap();
-        assert_eq!(reset(&dir, Some(id), false).unwrap(), 1);
+        assert_eq!(reset(&dir, Some(id), false, RESET_AT).unwrap(), 1);
         assert!(
-            reset(&dir, Some(id), false)
+            reset(&dir, Some(id), false, RESET_AT)
                 .unwrap_err()
                 .to_string()
                 .contains(LIST_HINT)
@@ -373,7 +366,7 @@ mod tests {
         let table = list(&dir, NOW, HALF_LIFE, false).unwrap();
         assert!(table.contains(DECISION_MODEL_CELL) && table.contains(OTHER_MODEL));
         assert!(!table.contains(MODEL_CELL) && table.contains("unknown"));
-        assert_eq!(reset(&dir, None, true).unwrap(), 2);
+        assert_eq!(reset(&dir, None, true, RESET_AT).unwrap(), 2);
         assert_eq!(list(&dir, NOW, HALF_LIFE, false).unwrap(), EMPTY);
     }
 }

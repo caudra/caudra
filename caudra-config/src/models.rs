@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use caudra_config_macro::ConfigSection;
 use serde::Deserialize;
 use thiserror::Error;
@@ -9,6 +11,7 @@ pub const DEFAULT_URL: &str = "https://models.caudra.ai/v1/models.json";
 pub const DEFAULT_SPEED_HALF_LIFE_DAYS: u32 = 3;
 pub const MIN_SPEED_HALF_LIFE_DAYS: u32 = 1;
 const REFRESH_ENV: &str = "CAUDRA_MODELS_REFRESH";
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelsFileConfig {
@@ -111,6 +114,10 @@ impl ModelsFileConfig {
 }
 
 impl ModelsConfig {
+    pub fn speed_half_life(&self) -> Duration {
+        Duration::from_secs(u64::from(self.speed_half_life_days) * SECONDS_PER_DAY)
+    }
+
     pub fn validate_url(&self) -> Result<(), ModelsConfigError> {
         let url = Url::parse(&self.url).map_err(|_| ModelsConfigError::Url)?;
         let loopback = match url.host() {
