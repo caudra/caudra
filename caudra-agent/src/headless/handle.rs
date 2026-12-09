@@ -2280,14 +2280,7 @@ impl InteractiveHandle {
     ) -> TaskGuideReceipt {
         let call_id = host.call_ids.fresh();
         let (sender, outcome) = ContinuationOutcome::channel();
-        let options = {
-            let selected = lock_selected(&self.choices.selected);
-            RequestOptions {
-                thinking: selected.reasoning.thinking.clone(),
-                fast: selected.reasoning.fast,
-                ..RequestOptions::default()
-            }
-        };
+        let options = lock_selected(&self.choices.selected).request_options();
         let plan = self.prompted_plan.load_full().map(|plan| (*plan).clone());
         let (tasks, host) = (tasks.clone(), Arc::clone(host));
         let events = self.host_events.upgrade();
