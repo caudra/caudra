@@ -37,11 +37,9 @@ cranelift-bitset = { version = "0.137", default-features = false, features = ["e
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crossterm = { path = "../vendor/crossterm", features = ["osc52"] }
-crypto-common = { version = "0.1", default-features = false, features = ["std"] }
 deranged = { version = "0.5", features = ["serde"] }
 derive_more = { version = "2", features = ["add", "add_assign", "display", "from", "is_variant"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
+digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["use_std"] }
 event-listener = { version = "5" }
 fastrand = { version = "2", features = ["js"] }
@@ -120,15 +118,14 @@ time = { version = "0.3", features = ["formatting", "local-offset", "macros", "p
 tinystr = { version = "0.8", features = ["serde", "zerovec"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt"] }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
 toml_writer = { version = "1" }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
-tungstenite = { version = "0.27", default-features = false, features = ["__rustls-tls", "handshake"] }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
+tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
 unic-langid-impl = { version = "0.9", default-features = false, features = ["serde"] }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
@@ -165,12 +162,10 @@ cranelift-bitset = { version = "0.137", default-features = false, features = ["e
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crossterm = { path = "../vendor/crossterm", features = ["osc52"] }
-crypto-common = { version = "0.1", default-features = false, features = ["std"] }
 deranged = { version = "0.5", features = ["serde"] }
 derive_more = { version = "2", features = ["add", "add_assign", "display", "from", "is_variant"] }
 derive_more-impl = { version = "2", features = ["add", "add_assign", "display", "from", "is_variant"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
+digest = { version = "0.11", features = ["alloc", "mac", "oid"] }
 displaydoc = { version = "0.2" }
 either = { version = "1", features = ["use_std"] }
 event-listener = { version = "5" }
@@ -255,15 +250,14 @@ time-macros = { version = "0.2", default-features = false, features = ["formatti
 tinystr = { version = "0.8", features = ["serde", "zerovec"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "0.27", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["codec", "compat", "io", "rt"] }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
 toml_writer = { version = "1" }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
-tungstenite = { version = "0.27", default-features = false, features = ["__rustls-tls", "handshake"] }
-typenum = { version = "1", default-features = false, features = ["const-generics"] }
+tungstenite = { version = "0.30", default-features = false, features = ["__rustls-tls", "handshake"] }
 unic-langid-impl = { version = "0.9", default-features = false, features = ["serde"] }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
@@ -297,7 +291,6 @@ sync_wrapper = { version = "1", default-features = false, features = ["futures"]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
@@ -315,7 +308,6 @@ sync_wrapper = { version = "1", default-features = false, features = ["futures"]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
@@ -336,7 +328,6 @@ sync_wrapper = { version = "1", default-features = false, features = ["futures"]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
@@ -354,7 +345,6 @@ sync_wrapper = { version = "1", default-features = false, features = ["futures"]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
@@ -375,7 +365,6 @@ sync_wrapper = { version = "1", default-features = false, features = ["futures"]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
@@ -393,7 +382,6 @@ sync_wrapper = { version = "1", default-features = false, features = ["futures"]
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 uuid = { version = "1", features = ["serde"] }
 zbus = { version = "5" }
 
@@ -411,7 +399,6 @@ rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
 errno = { version = "0.3" }
@@ -427,7 +414,6 @@ rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.aarch64-apple-darwin.dependencies]
 errno = { version = "0.3" }
@@ -443,7 +429,6 @@ rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 errno = { version = "0.3" }
@@ -459,14 +444,12 @@ rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 winapi = { version = "0.3", default-features = false, features = ["cfg", "consoleapi", "evntrace", "fileapi", "handleapi", "impl-debug", "impl-default", "in6addr", "inaddr", "minwinbase", "minwindef", "namedpipeapi", "ntsecapi", "processenv", "processthreadsapi", "synchapi", "sysinfoapi", "timezoneapi", "winbase", "windef", "winerror", "winioctl", "winnt", "winreg", "winsock2", "winuser"] }
 windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Devices_Communication", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
@@ -476,7 +459,6 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
-tower-http = { version = "0.6", default-features = false, features = ["compression-gzip", "follow-redirect"] }
 winapi = { version = "0.3", default-features = false, features = ["cfg", "consoleapi", "evntrace", "fileapi", "handleapi", "impl-debug", "impl-default", "in6addr", "inaddr", "minwinbase", "minwindef", "namedpipeapi", "ntsecapi", "processenv", "processthreadsapi", "synchapi", "sysinfoapi", "timezoneapi", "winbase", "windef", "winerror", "winioctl", "winnt", "winreg", "winsock2", "winuser"] }
 windows-sys-26f2e2773eea2a46 = { package = "windows-sys", version = "0.101", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Devices_Communication", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }

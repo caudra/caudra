@@ -382,7 +382,7 @@ agent-client-protocol-schema = { version = "1", features = ["unstable_end_turn_t
 async-trait = "0.1"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
-tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 quinn-proto = { version = "0.11.19", default-features = false }
 # A git pin: h3 0.0.8 on crates.io cannot parse `:protocol = websocket`.
@@ -422,7 +422,7 @@ roxmltree = "0.21.1"
 schemars = "1.2.1"
 socket2 = "0.6.5"
 subtle = "2.6.1"
-tower-http = { version = "0.6.11", default-features = false }
+tower-http = { version = "0.7.1", default-features = false }
 wiremock = "0.6.5"
 zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 ironcalc = "=0.9.1"
