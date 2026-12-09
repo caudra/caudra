@@ -9,7 +9,7 @@ An app is a small set of tools that the agent writes in TypeScript and publishes
 const { count } = await standup.add_note({ text: "ship the release" });
 ```
 
-Each tool takes one input object and returns JSON. An app keeps its own state, which lasts across sessions and across new versions of the app. It can also call the web services its header names, with secrets that Caudra adds for it, and services you connected on the [Integrations](/docs/integrations/) page, with tokens it never sees.
+Each tool takes one input object and returns JSON. An app keeps its own state, which lasts across sessions and across new versions of the app. It can also call the web services its header names, with secrets that Caudra adds for it, and services you connected on the [Integrations](/docs/integrations/) page, with tokens it never sees. It can call tools of your [MCP servers](#mcp-servers) and ask your [decision engine](#decisions).
 
 Use an app when a rule must hold every time: a checklist with limits, a tracker that refuses duplicates, or a wrapper around an API that always sends the right headers. The code enforces the rule, so the model cannot skip it. For a one-off calculation, a plain `code` snippet is enough.
 
@@ -36,11 +36,11 @@ You describe what you want, and the agent does the rest in a `code` snippet:
 
 1. It writes a draft: a directory with `app.ts` and, optionally, test cases in `tests/*.json` and a [web UI](#app-uis) under `ui/`. To change a published app, `apps.checkout(name)` copies the active version into a scratch directory and returns the directory and the revision it copied. `apps.checkout("pstack/benny")` copies a [bundled app](#bundled-apps) the same way.
 2. `apps.validate(dir)` type-checks the draft and reports each problem with its file, line, and column.
-3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted answers for HTTP requests and connection calls.
-4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. It never gets secret values or reaches a connection, so a request that needs either fails.
-5. `apps.publish(dir, { expected: revision })` makes the draft the active version, if `revision` is still the active one. It also binds each connection the app asks for, as [Connections](#connections) describes.
+3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted answers for HTTP requests, connection and MCP calls, and decisions.
+4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing. It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state. It never gets secret values or reaches a connection, an MCP server, or the decision engine, so a call that needs one fails.
+5. `apps.publish(dir, { expected: revision })` makes the draft the active version, if `revision` is still the active one. It also binds each connection and MCP server the app asks for, as [Connections](#connections) and [MCP servers](#mcp-servers) describe.
 
-Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, a connection it did not have or may now write to, a new or changed [trigger](#triggers), a new or wider directory its sessions may open in, a session it may now message, or a new `on_commission_finished` handler. Publishing follows your [permission rules](/docs/permissions/) like any other write: YOLO, Auto, autopilot, and an allow rule that names the app skip the prompt, and a deny rule refuses the publish. Rolling back asks the same way.
+Publishing asks you first. The prompt shows the app's name, the version it replaces, a diff of `app.ts`, and anything the new version may reach that the old one could not: a new web origin, secret, or tool, a tool that may now write or delete, a connection it did not have or may now write to, an MCP server or tool it did not have or a tool that may now write, the [decision engine](#decisions), a new or changed [trigger](#triggers), a new or wider directory its sessions may open in, a session it may now message, or a new `on_commission_finished` handler. Publishing follows your [permission rules](/docs/permissions/) like any other write: YOLO, Auto, autopilot, and an allow rule that names the app skip the prompt, and a deny rule refuses the publish. Rolling back asks the same way.
 
 Each published version is a revision, named by a digest of its files. Publishing fails when another revision became active since the agent read the app, so two sessions cannot overwrite each other. `apps.rollback(name, revision)` makes an earlier revision active again. It fails when another revision became active after you answered, or when the earlier revision expects an older state version than the app's state has. You can also [roll back from the web](#roll-back-from-the-web).
 
@@ -57,9 +57,9 @@ The management namespace `apps` has these calls:
 | `apps.validate(dir)` | Type-checks a draft |
 | `apps.test(dir)` | Runs a draft's test cases offline |
 | `apps.try(dir, tool, input?)` | Runs a read-only tool of a draft once, recording nothing |
-| `apps.publish(dir, { expected?, connections? })` | Makes a draft the active revision |
+| `apps.publish(dir, { expected?, connections?, mcp? })` | Makes a draft the active revision |
 | `apps.rollback(name, revision)` | Makes an earlier revision active again |
-| `apps.bind(name, role, connection)` | Moves a role to another connection of its service, or a messaging name to the session that holds it now |
+| `apps.bind(name, role, connection)` | Moves a role to another connection of its service, an MCP role to a server as the server is now, or a messaging name to the session that holds it now |
 | `apps.logs(name, { limit?, before? })` | The app's runs, newest first |
 | `apps.call(name, tool, input?)` | Calls a tool by name |
 | `apps.open(name)` | Opens the app's UI in the web pages connected to the session |
@@ -170,6 +170,71 @@ Before each call, Caudra reads your saved connections again. A call fails withou
 A connection call that runs out of time or is cancelled before it is sent sends nothing, and the tool can catch the `timeout`. When a method other than GET or HEAD may already have reached the service, the call ends with an `unknown_outcome` error that the tool cannot catch, and the run log records the call with `outcome: "unknown"`. Caudra never sends it again. Check the service before you call the tool again.
 
 Caudra hides the token as it hides a secret, as `[secret:connection:<role>]`. The run log records each connection call with its role, the connection, the method, the path without its query, and the status.
+
+## MCP servers
+
+An app can call the tools of your [MCP servers](/docs/mcp/). The header names each server it needs as a role, with the tools the role calls:
+
+```ts
+uses: {
+  mcp: {
+    tracker: { server: "linear", tools: ["list_issues", "create_issue"] },
+  },
+},
+```
+
+`server` is the name of a server in your global `mcp.toml`, or of one a [hub lends](/docs/mcp/#servers-from-a-hub) this machine. It defaults to the role's name. A project's `.caudra/mcp.toml` never counts. `tools` lists at least one tool, and a role may not share its name with a role under `connections`.
+
+A tool reaches a role as `ctx.mcp.<role>`:
+
+```ts
+const answer = await ctx.mcp.tracker.call("list_issues", { team: "core" });
+```
+
+`call(tool, args?, { timeout? })` takes the arguments as an object of up to 1 MiB, and a timeout in seconds of at most 30, which is the default. It answers `{ text, structured?, is_error, truncated? }`: the tool's text blocks joined, its `structuredContent`, and whether the server reported the tool as failed. An answer over 1 MiB is cut, and `truncated` says so. Treat what a server answers as untrusted data.
+
+### Binding and grants
+
+Publishing binds each role to one server. It takes the server that `apps.publish(dir, { mcp: { tracker: "<server>" } })` names. Without one, a role keeps its server while the header names the same server as before. Otherwise the role gets the server its header names, or the server of the role's name. The publish starts the server to list its tools, and waits up to 30 seconds for it. It fails while the server is missing or disabled, does not list a declared tool, or lists one that your global `disabled_tools`, `allowed_tools`, or a global deny rule keeps from every agent.
+
+The binding grants the declared tools and records the server's definition as it was then. A tool counts as a read only when a [recognised server](/docs/mcp/#recognised-servers) marks it read-only, or when you [vouched for it](/docs/permissions/#vouching-for-plugin-and-mcp-tools). Caudra grants every other tool as a write, such as each tool of a server it does not recognise or of a server a hub lends. A `read_only` app tool may call only the tools granted as reads.
+
+The publish prompt shows each role with its server and tools, and marks each tool granted as a write with `*`:
+
+```text
++ mcp tracker -> linear (list_issues, create_issue*)
+```
+
+`+` marks a binding that lets the app reach more than before: a new role, another server, a changed definition of the same server, a tool not granted before, or a tool granted as a read that is now a write. `=` marks a binding that reaches nothing new, and `-` a role the revision drops. `apps.bind(name, role, "<server>")` binds a role to a server as the server is now, and asks under the same rules.
+
+Before each call, Caudra checks the server against the binding. The call fails before anything is sent when the server's definition changed since the grant, the server was removed or disabled, a tool granted as a read is now marked as one that writes, or your global tool lists or deny rules now keep the tool from agents. Publish the app again, or ask the agent to bind the role with `apps.bind`.
+
+### How servers run
+
+A session's process and `caudra serve` each start the servers their app calls need. A server starts on the first call that needs it, in your home directory whatever the project, and stops after 5 minutes without a call. At most 8 run at once. A server that needs a place stops the one idle longest, and a call fails while all 8 are busy.
+
+A server cannot ask an app [questions](/docs/mcp/#server-questions). It signs in only with tokens you stored, so a server that needs a sign-in fails until you [sign in](/docs/mcp/#oauth) to it. Caudra hides each value of 12 characters or more in the server's definition, such as a token in its environment or headers, as `[secret:mcp-config]` in what the server answers or fails with.
+
+A call that fails or times out throws an error the tool can catch. When a call to a tool granted as a write times out or loses its server after it was sent, the call ends with an `unknown_outcome` error that the tool cannot catch, and the run log records it with `outcome: "unknown"`. Caudra never sends it again. Check the service before you call the tool again.
+
+A run makes at most 32 MCP calls. The run log records each call's role, server, tool, and error, never its arguments or answer.
+
+## Decisions
+
+An app can ask your [decision engine](/docs/providers/#decision-endpoints) to judge or rank what a tool gathered, once its header sets `decisions: true` under `uses`:
+
+```ts
+const { by_name } = await ctx.decisions.decide({ body: issue.body }, [
+  { type: "predicate", name: "bug", instructions: "Does `body` report a bug?" },
+]);
+const ranked = await ctx.decisions.rerank("reports of a crash at startup", titles, { top_k: 5 });
+```
+
+`decide` and `rerank` take the same arguments and give the same answers as the `code` tool's [`decisions` module](/docs/code/#decisions-and-reranking). `rerank` judges at most 256 candidates. Tools, `read_only` ones included, and handlers may call them, and they never ask you.
+
+The publish prompt shows `+ decisions` with the engine's host, or with `(not configured)`, for a revision that adds the declaration. Calls go to the decision endpoint active in your global config, whichever session or server runs the app. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under the `app` purpose. When the [decision log](/docs/permissions/#decision-engine-advice) is on, it records each call with the app and the tool or trigger that asked.
+
+A run makes at most 16 calls, and a 17th stops it. With no engine set up, or no key for it, a call fails with `unavailable`, which the tool can catch. A call still waiting when the run's time runs out fails with `timeout`. When the engine refuses its key, Caudra remembers that for 10 minutes, and the app's [health](#health) shows **Needs setup**. The run log records each call and how many questions or candidates it held, never what was judged.
 
 ## Triggers
 
@@ -342,7 +407,7 @@ A call that passes a limit fails with an error that names the limit, and none of
 
 ## Run log
 
-Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests and connection calls it made. Ask the agent to read it with `apps.logs(name)`. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again. Once you have, **Dismiss run** on the [Apps page](#health) records such a run as failed.
+Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests, connection and MCP calls, and decisions it made. Ask the agent to read it with `apps.logs(name)`. A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again. Once you have, **Dismiss run** on the [Apps page](#health) records such a run as failed.
 
 A trigger's run has `principal: "trigger"`, the trigger's name as `principal_id`, and the key of the occurrence it ran for as `occurrence`. A schedule's key is the time it fell due, and a webhook's is the SHA-256 of what the sender signed.
 
@@ -358,11 +423,11 @@ An app's page starts with its health, its active revision, and when that revisio
 - **Edit in a session** opens a **New session** tab. Its message box starts a request to check the app out and change it. Finish the sentence and send it.
 - **Uninstall** removes the app, as [Uninstall an app](#uninstall-an-app) describes.
 
-The page updates as runs, triggers, and bindings change, and when a run passes its wall-time limit or a limited trigger's hour ends. Its tabs:
+The page updates as runs, triggers, bindings, and the app's [health](#health) change, and when a run passes its wall-time limit or a limited trigger's hour ends. Its tabs:
 
 | Tab | What it shows |
 |---|---|
-| **Overview** | Each reason behind the app's health, with what to do about it. The connection each role uses and whether it still works. How much of its state limit the app uses. The run in progress, the last finished run, and how the recent runs ended |
+| **Overview** | Each reason behind the app's health, with what to do about it. The connection or MCP server each role uses and whether it still works. How much of its state limit the app uses. The run in progress, the last finished run, and how the recent runs ended |
 | **Triggers** | Each trigger with its schedule in words or its webhook address, when it fires next, and when it last fired and how that ended. Its switch [pauses](#pause-triggers) it. **History** lists the trigger's occurrences, newest first, with the reason Caudra skipped, limited, or refused one, and **View run** opens the run |
 | **Runs** | The [run log](#run-log), newest first, 50 runs at a time, with **Load older** for the next 50. The buttons above it filter the loaded runs by status. Click a run to see who called it, how long it took, its revision, its error with the line in `app.ts`, its HTTP requests and connection calls, and its logs |
 | **Tools** | Each tool, marked **Read-only** or **Writes**, and **Destructive** when its header says its effects are hard to undo. **Run** takes an input as JSON, calls the tool, and shows its result. A tool that is not `read_only` asks you first in the same dialog as a call from the app's UI. The run log records the call as one from the web UI |
@@ -381,12 +446,37 @@ An app's health is the first state in this list that any of its reasons gives it
 |---|---|---|
 | **Failing** | The app's newest finished run failed or was refused, or the newest occurrence of a trigger failed or was refused | Open the run to read the error, then ask the agent to fix the app. A failed run stops counting once a later run finishes without failing, and a failed occurrence once the trigger's next occurrence does |
 | **Outcome unknown** | The newest finished run sent a write that may or may not have reached the service. Or a run is still `started` more than a minute past the wall-time limit, because the process that ran it stopped before it recorded the end | Check the service before you run the tool again. Caudra never sends such a write again. For a run that never finished, **Dismiss run** on **Overview** records it as failed with an unknown outcome, and it stops counting |
-| **Needs a connection** | A role or a messaging name has no binding for the active revision, its connection was removed from the [Integrations](/docs/integrations/) page, or the connection now signs in as another user than the one the role was bound for | Connect the service on the Integrations page, then ask the agent to bind the role with `apps.bind` |
+| **Needs setup** | Something the app declares is not usable: a role or messaging name without a binding for the active revision, a connection or MCP server that changed or went away, or a decision engine that cannot answer. [When something an app needs goes away](#when-something-an-app-needs-goes-away) lists each reason | Fix what the reason names, such as connecting the service again, then ask the agent to bind the role with `apps.bind` |
 | **Limited** | Within the last hour, Caudra recorded an occurrence of a trigger as limited, because the trigger had used up its [runs for the hour](#schedules) | Wait for the hour to pass, or raise `trigger_runs_per_hour` under `[apps]` |
 | **Paused** | Every trigger the app declares is [paused](#pause-triggers). While some of its triggers still run, the app keeps its other health, and **Overview** lists each paused trigger | Resume them on the **Triggers** tab when you want them to run |
 | **OK** | None of the above | Nothing |
 
-On **Overview**, each role shows its connection as **Connected**, **Removed** when you deleted the connection, **Signed in as someone else** when the connection now signs in as another user than the one the role was bound for, or **Bound for another revision** when the active revision declares the role differently. It shows **Unknown** while the server cannot read your saved connections.
+On **Overview**, each role shows its connection as **Connected**, **Removed** when you deleted the connection, **Signed in as someone else** when the connection now signs in as another user than the one the role was bound for, or **Bound for another revision** when the active revision declares the role differently. An MCP role shows **Removed** when its server is gone, **Server disabled**, or **Server changed since granted** when the server's definition changed. A role shows **Unknown** while the server cannot read your saved connections or your MCP config.
+
+### When something an app needs goes away
+
+Caudra checks what each app depends on: the bindings of its roles and messaging names, your saved connections, your MCP servers, and the decision engine. When one no longer holds, the app's health turns **Needs setup**, and **Overview** names the reason:
+
+| Reason | What to do |
+|---|---|
+| A role or messaging name has no binding for the active revision | Ask the agent to bind it with `apps.bind`, or to publish the app again |
+| A connection was removed from the [Integrations](/docs/integrations/) page, or now signs in as another user than the one the role was bound for | Connect the service again, then ask the agent to bind the role with `apps.bind` |
+| An MCP server was removed or disabled, or its definition changed since the role was granted it | Fix the server in `mcp.toml` or on the [MCP page](/docs/mcp/#manage-servers-from-the-web), then ask the agent to bind the role with `apps.bind` |
+| An MCP server needs a sign-in, refuses the account you signed in with, or did not start | Sign in, or check the server's status on the MCP page |
+| An MCP server no longer lists a granted tool, or now marks a tool granted as a read as one that writes | Ask the agent to bind the role again with `apps.bind`, so you can approve the tool as one that writes, or to publish again |
+| Your MCP config did not load, so Caudra cannot tell whether a server changed | Fix the error the MCP page shows |
+| The decision engine is not set up, has no key, or refused its key | Set up the engine or save a working key on the Models page |
+
+Before a trigger runs, Caudra checks the same things. It holds the run back only for a cause that lasts until you change something: a missing binding, a connection that went away, an MCP server that was removed, disabled, or changed, a granted MCP tool that is gone or now writes, or a decision engine with no endpoint or no key. A cause that may pass on its own, such as a server that did not start, lets the run go ahead, and the run fails with that cause if it still holds.
+
+- A schedule occurrence that Caudra holds back ends as refused, with a history entry that starts with `Needs setup:`. The next occurrence checks again.
+- A webhook delivery, or the end of a session that `on_commission_finished` would hear about, waits instead, because nothing sends it again. Caudra tries it again when something apps depend on changes, and at least every 5 minutes. A delivery still waiting 24 hours after Caudra recorded it ends as refused.
+
+An occurrence held back starts no run, does not count against the trigger's [runs for the hour](#schedules), and does not make the app **Failing**.
+
+While `caudra serve` runs, the Apps page, each app's page, and **Needs you** on [Home](/docs/serve/#home) update as soon as an app's health or its reasons change, such as when you remove a connection or set up the decision engine. `apps.list()` returns the same `health` and `reasons`.
+
+With `experimental.push` on, the server pushes a notice to your devices when an app turns **Failing** or **Needs setup** from any other health. Its title is the app's name followed by `is failing` or `needs setup`, and its text is the main reason. An app is not pushed again with the same health within 6 hours, unless it was **OK** in between. The server pushes nothing for what it finds when it starts or for an app just installed. The notice reaches the same devices as an app's own [notifications](#notifications).
 
 ### Pause triggers
 

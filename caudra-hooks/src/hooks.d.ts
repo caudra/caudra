@@ -347,7 +347,7 @@ interface DecisionOptions {
  * Answers every question about `input` with the session's decision engine, in one request. The
  * input may hold untrusted values, which go as their text; the answer holds none of it, so it is
  * trusted. Read `by_name[name]`. At most 8 `decide` and `rerank` calls per firing, which cost no
- * action; past that the firing stops. Without an engine it throws an `HookError` of kind
+ * action; past that the firing stops. Without an engine it throws a `HookError` of kind
  * `unavailable`.
  */
 declare function decide(

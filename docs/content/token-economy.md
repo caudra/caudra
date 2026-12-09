@@ -205,6 +205,7 @@ Every row records why the model was called, so you can separate the conversation
 | `memory` | Summarizing [project memory](/docs/memory/#summaries-and-spend) in the background |
 | `autopilot` | [Autopilot](/docs/autopilot/) decisions about prompts, questions, plans, and stalls |
 | `decision` | [Decision engine](/docs/providers/#decision-endpoints) calls: Auto mode, advice, screening, reranking, and `decide()` / `rerank()` |
+| `app` | `ctx.decisions` calls from [apps](/docs/apps/#decisions) |
 | `tool_json_repair` | Isolated syntax repair for malformed tool arguments |
 | `cache_warm` | [Cache warming](#cache-warming) refreshes, booked on the model whose cache they kept |
 
