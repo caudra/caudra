@@ -500,7 +500,7 @@ mod tests {
         "# my settings\nversion = 12\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
     const URL: &str = "http://100.64.0.2:8787";
     const SECRET: &str = "secret-canary";
-    const KEY_REFERENCE: &str = "{env:HOME}";
+    const KEY_REFERENCE: &str = "{env:PATH}";
     const EXTERNAL_EDIT: &str = "# edited elsewhere\n";
 
     fn written(contents: &str) -> (TempDir, PathBuf) {

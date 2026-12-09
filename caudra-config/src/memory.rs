@@ -244,9 +244,22 @@ mod tests {
     const WORK: &str = "work";
     const CLIENT: &str = "client";
     const EVERYTHING: &str = "everything";
+    #[cfg(not(windows))]
     const WORK_PROJECT: &str = "/home/me/work/api";
+    #[cfg(not(windows))]
     const CLIENT_PROJECT: &str = "/home/me/work/client-a";
+    #[cfg(not(windows))]
+    const NESTED_CLIENT_PROJECT: &str = "/home/me/work/client-a/nested";
+    #[cfg(not(windows))]
     const HOBBY_PROJECT: &str = "/home/me/hobby/game";
+    #[cfg(windows)]
+    const WORK_PROJECT: &str = r"C:\Users\me\work\api";
+    #[cfg(windows)]
+    const CLIENT_PROJECT: &str = r"C:\Users\me\work\client-a";
+    #[cfg(windows)]
+    const NESTED_CLIENT_PROJECT: &str = r"C:\Users\me\work\client-a\nested";
+    #[cfg(windows)]
+    const HOBBY_PROJECT: &str = r"C:\Users\me\hobby\game";
 
     fn config(rules: &str) -> MemoryConfig {
         MemoryConfig::from_file(toml::from_str(rules).unwrap()).unwrap()
@@ -256,6 +269,7 @@ mod tests {
         visible.iter().map(ToString::to_string).collect()
     }
 
+    #[cfg(not(windows))]
     const RULES: &str = r#"
 [[collections]]
 name = "work"
@@ -264,6 +278,16 @@ projects = ["/home/me/work/**"]
 [[collections]]
 name = "client"
 projects = ["/home/me/work/client-*"]
+"#;
+    #[cfg(windows)]
+    const RULES: &str = r#"
+[[collections]]
+name = "work"
+projects = ['C:\Users\me\work\**']
+
+[[collections]]
+name = "client"
+projects = ['C:\Users\me\work\client-*']
 "#;
 
     #[test_case(HOBBY_PROJECT, &["default"] ; "no_match_uses_the_fallback")]
@@ -295,7 +319,7 @@ projects = ["/home/me/work/client-*"]
         let config = config(RULES);
 
         assert_eq!(
-            names(config.visible(Path::new("/home/me/work/client-a/nested"))),
+            names(config.visible(Path::new(NESTED_CLIENT_PROJECT))),
             [WORK]
         );
     }
