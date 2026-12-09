@@ -150,6 +150,8 @@ A node can borrow credentials from the [`caudra serve` hub](/docs/serve/#hub-cre
 
 For GitHub Copilot, the hub lends only tokens from its own GitHub sign-in. It trusts the token source recorded in the saved file on the hub.
 
+A credential of a hub's [custom provider](/docs/serve/#custom-providers) brings the provider's definition with it, model settings included. To edit the providers of the hub or a node in the browser, open that machine's [Providers](/docs/serve/#node-providers) tab.
+
 Borrowed tokens and keys stay in the node's memory. The node drops them when the link closes and asks again when it reconnects. Only the hub renews a subscription, so its refresh token stays there. While the hub is unreachable, `/credentials` and `caudra auth status` show `hub unreachable` and Auto uses local credentials.
 
 ### Lend only
