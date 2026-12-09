@@ -1,9 +1,7 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use caudra_agent::speed::{
-    EndpointSpeed, MAX_FIT_SAMPLES, Request, SpeedEstimate, SpeedStatus, prior_for, summarize,
-};
+use caudra_agent::speed::{EndpointSpeed, Request, SpeedEstimate, SpeedStatus, stored_speeds};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::speed_samples::{SpeedSamples, StoredEndpoint};
@@ -131,34 +129,12 @@ fn relative_age(ms: u64) -> String {
     format!("{}{suffix} ago", secs / unit)
 }
 
-fn report(store: &SpeedSamples, now: u64, half_life: Duration) -> Result<Vec<SpeedRow>> {
-    let endpoints = store.endpoints()?;
-    let mut fits = Vec::with_capacity(endpoints.len());
-    let mut measured = Vec::new();
-    for stored in endpoints {
-        let samples = store.newest(stored.id, MAX_FIT_SAMPLES)?;
-        let speed = summarize(&samples, now, half_life, None);
-        if speed.status != SpeedStatus::Unknown {
-            measured.push((stored.endpoint.clone(), speed.clone()));
-        }
-        fits.push((stored, speed));
-    }
-    Ok(fits
-        .into_iter()
-        .map(|(stored, mut speed)| {
-            if speed.status == SpeedStatus::Unknown
-                && let Some(prior) = prior_for(&stored.endpoint, &measured)
-            {
-                speed = summarize(&[], now, half_life, Some(&prior));
-            }
-            SpeedRow::new(stored, speed)
-        })
-        .collect())
-}
-
 fn list(state: &StateDir, now: u64, half_life: Duration, json: bool) -> Result<String> {
-    let rows = match SpeedSamples::open_read_only(state)? {
-        Some(store) => report(&store, now, half_life)?,
+    let rows: Vec<SpeedRow> = match SpeedSamples::open_read_only(state)? {
+        Some(store) => stored_speeds(&store, now, half_life)?
+            .into_iter()
+            .map(|fit| SpeedRow::new(fit.stored, fit.speed))
+            .collect(),
         None => Vec::new(),
     };
     if json {

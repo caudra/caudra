@@ -7,14 +7,12 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::delete;
 use axum::{Extension, Json, Router};
-use caudra_agent::speed::{
-    EndpointSpeed, MAX_FIT_SAMPLES, SamplePoint, SpeedStatus, prior_for, sample_point, summarize,
-};
+use caudra_agent::speed::{EndpointSpeed, SamplePoint, StoredSpeed, sample_point, stored_speeds};
 use caudra_config::config_file::load_global_config;
 use caudra_config::models::DEFAULT_SPEED_HALF_LIFE_DAYS;
 use caudra_config::named_endpoint::host_is_loopback;
 use caudra_storage::sessions::SessionError;
-use caudra_storage::speed_samples::{SpeedEndpoint, SpeedSamples, StoredEndpoint};
+use caudra_storage::speed_samples::{SpeedEndpoint, SpeedSamples};
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -93,13 +91,6 @@ struct Reset {
     removed: u64,
 }
 
-/// An endpoint fitted on its own responses alone.
-struct Fitted {
-    stored: StoredEndpoint,
-    speed: EndpointSpeed,
-    points: Vec<SamplePoint>,
-}
-
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(SPEED_PATH, delete(reset_all).get(report))
@@ -124,45 +115,20 @@ async fn report(State(state): State<Arc<NodeState>>) -> Result<Json<Report>, Spe
     ))
 }
 
-/// Each endpoint's fit as a process would answer it now: one without
-/// responses of its own borrows a prior from the others.
 fn endpoints(
     store: &SpeedSamples,
     now_ms: u64,
     half_life_days: u32,
 ) -> Result<Vec<Endpoint>, SessionError> {
     let half_life = Duration::from_secs(u64::from(half_life_days) * SECONDS_PER_DAY);
-    let fitted = store
-        .endpoints()?
-        .into_iter()
-        .map(|stored| {
-            let samples = store.newest(stored.id, MAX_FIT_SAMPLES)?;
-            Ok(Fitted {
-                speed: summarize(&samples, now_ms, half_life, None),
-                points: samples.iter().take(MAX_POINTS).map(sample_point).collect(),
-                stored,
-            })
-        })
-        .collect::<Result<Vec<Fitted>, SessionError>>()?;
-    let others: Vec<(SpeedEndpoint, EndpointSpeed)> = fitted
-        .iter()
-        .map(|fitted| (fitted.stored.endpoint.clone(), fitted.speed.clone()))
-        .collect();
-    Ok(fitted
+    Ok(stored_speeds(store, now_ms, half_life)?
         .into_iter()
         .map(
-            |Fitted {
+            |StoredSpeed {
                  stored,
+                 samples,
                  speed,
-                 points,
              }| {
-                let speed = match speed.status {
-                    SpeedStatus::Unknown => prior_for(&stored.endpoint, &others)
-                        .map_or(speed, |prior| {
-                            summarize(&[], now_ms, half_life, Some(&prior))
-                        }),
-                    _ => speed,
-                };
                 let SpeedEndpoint {
                     provider,
                     origin,
@@ -180,7 +146,7 @@ fn endpoints(
                     last_used_ms: stored.last_used_ms,
                     samples: stored.samples,
                     speed,
-                    points,
+                    points: samples.iter().take(MAX_POINTS).map(sample_point).collect(),
                 }
             },
         )

@@ -22,6 +22,7 @@ use caudra_storage::deferred::{self, DeferredRow};
 use caudra_storage::sessions::SessionError;
 use caudra_storage::speed_samples::{
     SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples,
+    StoredEndpoint,
 };
 
 pub use fit::{
@@ -214,6 +215,46 @@ impl SpeedModels {
             Vec::new()
         })
     }
+}
+
+/// A stored endpoint, its newest samples (newest first) and its fit.
+pub struct StoredSpeed {
+    pub stored: StoredEndpoint,
+    pub samples: Vec<SpeedSample>,
+    pub speed: EndpointSpeed,
+}
+
+/// Every stored endpoint fitted as a process would answer it now: one without
+/// responses of its own borrows a prior from the others.
+pub fn stored_speeds(
+    store: &SpeedSamples,
+    now_ms: u64,
+    half_life: Duration,
+) -> Result<Vec<StoredSpeed>, SessionError> {
+    let mut fitted = store
+        .endpoints()?
+        .into_iter()
+        .map(|stored| {
+            let samples = store.newest(stored.id, MAX_FIT_SAMPLES)?;
+            Ok(StoredSpeed {
+                speed: summarize(&samples, now_ms, half_life, None),
+                stored,
+                samples,
+            })
+        })
+        .collect::<Result<Vec<_>, SessionError>>()?;
+    let others: Vec<(SpeedEndpoint, EndpointSpeed)> = fitted
+        .iter()
+        .map(|fit| (fit.stored.endpoint.clone(), fit.speed.clone()))
+        .collect();
+    for fit in &mut fitted {
+        if fit.speed.status == SpeedStatus::Unknown
+            && let Some(prior) = prior_for(&fit.stored.endpoint, &others)
+        {
+            fit.speed = summarize(&[], now_ms, half_life, Some(&prior));
+        }
+    }
+    Ok(fitted)
 }
 
 /// The stored form of a timed endpoint. The tier stays empty: a
