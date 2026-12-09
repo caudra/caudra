@@ -11,7 +11,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use jiff::tz::TimeZone;
-use jiff::{Span, Timestamp, Zoned};
+use jiff::{Span, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 
 use crate::id::SessionId;
@@ -59,7 +59,7 @@ impl Duration {
 
     /// The instant `self` before `now`, or `None` when the calendar
     /// arithmetic leaves the representable range.
-    fn cutoff(self, now: &Zoned) -> Option<Zoned> {
+    fn cutoff(self, now: &ZonedDateTime) -> Option<ZonedDateTime> {
         let span = Span::new()
             .try_years(i64::from(self.years))
             .ok()?
@@ -338,7 +338,7 @@ impl Period {
         }
     }
 
-    fn bucket(self, moment: &Zoned) -> (i32, i32, i32, i32) {
+    fn bucket(self, moment: &ZonedDateTime) -> (i32, i32, i32, i32) {
         let date = moment.date();
         match self {
             Self::Hour => (
@@ -415,7 +415,7 @@ pub fn apply(
     policy: &KeepPolicy,
     group_by: GroupBy,
     sessions: Vec<SessionFacts>,
-    now: &Zoned,
+    now: &ZonedDateTime,
 ) -> Vec<Group> {
     let mut grouped: HashMap<String, Vec<SessionFacts>> = HashMap::new();
     for session in sessions {
@@ -454,10 +454,10 @@ pub fn apply(
     groups
 }
 
-fn decide(policy: &KeepPolicy, sessions: Vec<SessionFacts>, now: &Zoned) -> Vec<Decision> {
+fn decide(policy: &KeepPolicy, sessions: Vec<SessionFacts>, now: &ZonedDateTime) -> Vec<Decision> {
     let now_epoch = u64::try_from(now.timestamp().as_second()).unwrap_or(0);
     let zone = now.time_zone().clone();
-    let moments: Vec<Option<Zoned>> = sessions
+    let moments: Vec<Option<ZonedDateTime>> = sessions
         .iter()
         .map(|session| zoned(session.active_at(), &zone))
         .collect();
@@ -540,11 +540,11 @@ fn decide(policy: &KeepPolicy, sessions: Vec<SessionFacts>, now: &Zoned) -> Vec<
         .collect()
 }
 
-fn zoned(epoch: u64, zone: &TimeZone) -> Option<Zoned> {
+fn zoned(epoch: u64, zone: &TimeZone) -> Option<ZonedDateTime> {
     let seconds = i64::try_from(epoch).ok()?;
     Timestamp::from_second(seconds)
         .ok()
-        .map(|timestamp| timestamp.to_zoned(zone.clone()))
+        .map(|timestamp| timestamp.to_zoned_datetime(zone.clone()))
 }
 
 #[cfg(test)]
@@ -565,7 +565,7 @@ mod tests {
     fn at_minute(year: i16, month: i8, day: i8, hour: i8, minute: i8) -> u64 {
         let moment = date(year, month, day)
             .at(hour, minute, 0, 0)
-            .to_zoned(utc())
+            .to_zoned_datetime(utc())
             .unwrap();
         u64::try_from(moment.timestamp().as_second()).unwrap()
     }
@@ -589,8 +589,11 @@ mod tests {
         }
     }
 
-    fn now() -> Zoned {
-        date(2025, 5, 3).at(12, 0, 0, 0).to_zoned(utc()).unwrap()
+    fn now() -> ZonedDateTime {
+        date(2025, 5, 3)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(utc())
+            .unwrap()
     }
 
     fn decisions(policy: KeepPolicy, sessions: Vec<SessionFacts>) -> Vec<Decision> {

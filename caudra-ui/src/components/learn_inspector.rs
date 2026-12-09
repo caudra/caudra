@@ -1114,7 +1114,7 @@ fn mark(selected: bool) -> &'static str {
 fn clock(at: i64) -> String {
     Timestamp::from_millisecond(at)
         .map(|at| {
-            at.to_zoned(TimeZone::system())
+            at.to_zoned_datetime(TimeZone::system())
                 .strftime(RUN_TIME_FORMAT)
                 .to_string()
         })

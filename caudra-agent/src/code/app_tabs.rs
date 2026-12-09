@@ -67,7 +67,9 @@ pub fn page_url(state_dir: &StateDir, name: &str) -> Option<String> {
         .inspect_err(|error| tracing::debug!(%error, "could not read the serve record"))
         .ok()??;
     let pid = Pid::from_u32(record.pid);
-    let mut system = System::new();
+    let mut system = System::new()
+        .inspect_err(|error| tracing::debug!(%error, "could not inspect processes"))
+        .ok()?;
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid)?;
     Some(format!(

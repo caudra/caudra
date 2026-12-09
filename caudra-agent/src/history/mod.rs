@@ -65,7 +65,10 @@ pub fn iso_time(at_ms: u64) -> String {
 
 /// `2026-10-16`: the UTC day of Unix milliseconds.
 pub fn iso_date(at_ms: u64) -> String {
-    timestamp(at_ms).to_zoned(TimeZone::UTC).date().to_string()
+    timestamp(at_ms)
+        .to_zoned_datetime(TimeZone::UTC)
+        .date()
+        .to_string()
 }
 
 fn timestamp(at_ms: u64) -> Timestamp {

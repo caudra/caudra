@@ -920,7 +920,8 @@ mod tests {
     fn parse_retry_after_reads_http_dates(offset_secs: i64) {
         let target = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(offset_secs);
         let formatted =
-            jiff::fmt::rfc2822::to_string(&target.to_zoned(jiff::tz::TimeZone::UTC)).unwrap();
+            jiff::fmt::rfc2822::to_string(&target.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+                .unwrap();
         let parsed = parse_retry_after(&headers(&[("retry-after", &formatted)])).unwrap();
         let offset = Duration::from_secs(offset_secs as u64);
         assert!(parsed <= offset);

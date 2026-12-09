@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test_case(crypto_provider(), NamedGroup::X25519MLKEM768 ; "upgraded_hub")]
-    #[test_case(classical(), NamedGroup::X25519 ; "classical_hub")]
+    #[test_case(classical(), NamedGroup::secp384r1 ; "classical_hub")]
     #[tokio::test]
     async fn a_connect_dial_agrees_on(hub: Arc<CryptoProvider>, group: NamedGroup) {
         let (listener, address) = listen().await;

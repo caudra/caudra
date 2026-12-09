@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
-use jiff::{SignedDuration, Timestamp, ToSpan, Zoned, civil::Date};
+use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime, civil::Date};
 use schemars::schema_for;
 use serde::Serialize;
 
@@ -150,7 +150,7 @@ fn execute(command: Command, clock: Timestamp) -> Result<()> {
             let rules = audit::load_rules(&data_dir, &payload.providers)?;
             let catalog = models_dev.map(|path| repo::read_json(&path)).transpose()?;
             let published = published.as_deref().map(read_published).transpose()?;
-            let today = Zoned::now().date();
+            let today = ZonedDateTime::now().date();
             let since =
                 since.map_or_else(|| today.checked_sub(DEFAULT_LOOKBACK_DAYS.days()), Ok)?;
             let report = audit::audit(

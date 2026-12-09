@@ -982,7 +982,11 @@ pub(crate) fn local_time(at_ms: u64, format: &str) -> String {
     i64::try_from(at_ms)
         .ok()
         .and_then(|millis| Timestamp::from_millisecond(millis).ok())
-        .map(|at| at.to_zoned(TimeZone::system()).strftime(format).to_string())
+        .map(|at| {
+            at.to_zoned_datetime(TimeZone::system())
+                .strftime(format)
+                .to_string()
+        })
         .unwrap_or_else(|| at_ms.to_string())
 }
 

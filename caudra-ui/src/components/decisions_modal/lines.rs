@@ -844,7 +844,7 @@ fn local_time(timestamp: u64, clock: ClockFormat) -> String {
         .ok()
         .and_then(|seconds| Timestamp::from_second(seconds).ok())
         .map(|at| {
-            at.to_zoned(TimeZone::system())
+            at.to_zoned_datetime(TimeZone::system())
                 .strftime(&format!("{DATE_FORMAT}{}", hms(clock)))
                 .to_string()
         })

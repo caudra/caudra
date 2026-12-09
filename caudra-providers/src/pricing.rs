@@ -155,7 +155,7 @@ impl Period {
 }
 
 fn utc_day(at: Timestamp) -> Date {
-    at.to_zoned(TimeZone::UTC).date()
+    at.to_zoned_datetime(TimeZone::UTC).date()
 }
 
 /// Rates a provider sets for a span of days: a list price that starts on a

@@ -21,7 +21,7 @@ use instant_acme::{
     Error as AcmeError, HttpClient, Identifier, Key, NewOrder, OrderStatus, RetryPolicy,
     RevocationRequest,
 };
-use rcgen::KeyPair;
+use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -434,7 +434,7 @@ fn account_key(path: &Path) -> Result<Vec<u8>, IssueError> {
     match fs::read_to_string(path) {
         Ok(pem) => Ok(KeyPair::from_pem(&pem)?.serialize_der()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let key = KeyPair::generate()?;
+            let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]

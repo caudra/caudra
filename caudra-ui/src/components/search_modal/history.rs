@@ -867,7 +867,7 @@ fn local_time(at_ms: u64) -> String {
         .ok()
         .and_then(|ms| Timestamp::from_millisecond(ms).ok())
         .map(|at| {
-            at.to_zoned(TimeZone::system())
+            at.to_zoned_datetime(TimeZone::system())
                 .strftime(LOCAL_TIME_FORMAT)
                 .to_string()
         })

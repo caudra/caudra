@@ -1,5 +1,6 @@
 //! Page text, with positioned runs and lines grouped into blocks when asked.
 
+use hayro_font::FontCache;
 use hayro_interpret::InterpreterCache;
 use serde::{Deserialize, Serialize};
 use workcell_pdf_text::{Line, join_line};
@@ -86,6 +87,7 @@ pub fn text(bytes: Vec<u8>, options: &TextOptions) -> Result<TextPages, PdfError
     let indices = selected(options.pages.as_deref(), pages.len(), MAX_PAGES)?;
     let settings = workcell_pdf_text::settings();
     let cache = InterpreterCache::new();
+    let fonts = FontCache::new();
     let mut read = TextPages::default();
     let mut total = 0_u64;
     for index in indices {
@@ -101,7 +103,7 @@ pub fn text(bytes: Vec<u8>, options: &TextOptions) -> Result<TextPages, PdfError
         let runs = options.positions.then(|| runs(&extracted.lines));
         let blocks = options
             .blocks
-            .then(|| blocks(&extracted.lines, &page_fonts(page)));
+            .then(|| blocks(&extracted.lines, &page_fonts(page, &fonts, &settings)));
         let items = runs
             .iter()
             .flatten()

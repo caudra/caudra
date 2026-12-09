@@ -432,7 +432,7 @@ fn datetime(seconds: i64, zone: &TimeZone) -> String {
     Timestamp::from_second(seconds)
         .map(|stamp| {
             stamp
-                .to_zoned(zone.clone())
+                .to_zoned_datetime(zone.clone())
                 .strftime(DATE_FORMAT)
                 .to_string()
         })

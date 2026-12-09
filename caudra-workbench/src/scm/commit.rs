@@ -111,7 +111,7 @@ fn date(seconds: i64) -> String {
     Timestamp::from_second(seconds)
         .map(|stamp| {
             stamp
-                .to_zoned(TimeZone::system())
+                .to_zoned_datetime(TimeZone::system())
                 .strftime(DATE_FORMAT)
                 .to_string()
         })

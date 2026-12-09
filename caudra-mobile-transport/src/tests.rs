@@ -28,9 +28,9 @@ use http::{HeaderValue, Response, StatusCode};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Endpoint, ServerConfig, TransportConfig, VarInt};
 use rcgen::generate_simple_self_signed;
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
 use rustls::crypto::{
-    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SupportedKxGroup, aws_lc_rs,
+    ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SupportedKxGroup, aws_lc_rs, ring,
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::{Error as TlsError, NamedGroup, RootCertStore, ServerConfig as TlsServerConfig};
@@ -232,7 +232,15 @@ fn server_with(extended: bool, transport: TransportConfig) -> Server {
 /// A server's configuration for [`SERVER_NAME`], bounded by `transport`,
 /// and the root that trusts it.
 fn server_config(transport: TransportConfig) -> (ServerConfig, RootCertStore) {
-    server_config_with_provider(transport, default_provider())
+    server_config_with_provider(transport, classical())
+}
+
+#[expect(deprecated, reason = "earlier builds named ring")]
+fn classical() -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: vec![X25519, SECP256R1, SECP384R1],
+        ..ring::default_provider()
+    }
 }
 
 fn server_config_with_provider(
@@ -282,7 +290,7 @@ impl SupportedKxGroup for ObservedGroup {
 }
 
 #[test_case(aws_lc_rs::default_provider(), NamedGroup::X25519MLKEM768; "desktop")]
-#[test_case(default_provider(), NamedGroup::X25519; "classical")]
+#[test_case(classical(), NamedGroup::secp384r1; "classical")]
 #[tokio::test]
 async fn dialer_negotiates_with_server(mut provider: CryptoProvider, expected: NamedGroup) {
     let group = provider

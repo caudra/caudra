@@ -12,6 +12,7 @@ rust-version.workspace = true
 caudra-diff.workspace = true
 caudra-engine.workspace = true
 flume.workspace = true
+getrandom.workspace = true
 gix.workspace = true
 globset.workspace = true
 grep-matcher.workspace = true
@@ -31,7 +32,6 @@ workcell-git.workspace = true
 workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-getrandom.workspace = true
 rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]

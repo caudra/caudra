@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use jiff::tz::{Offset, TimeZone};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use typst::diag::Warned;
@@ -134,7 +134,7 @@ pub enum CompileError {
 impl Now {
     /// This moment, with the local offset the system's time zone has at it.
     pub fn current() -> Self {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         Self {
             unix_seconds: now.timestamp().as_second(),
             local_offset_seconds: now.offset().seconds(),
@@ -142,12 +142,12 @@ impl Now {
     }
 
     /// This moment at `offset_seconds` from UTC.
-    pub(crate) fn at_offset(&self, offset_seconds: i32) -> Option<Zoned> {
+    pub(crate) fn at_offset(&self, offset_seconds: i32) -> Option<ZonedDateTime> {
         let offset = Offset::from_seconds(offset_seconds).ok()?;
         Some(
             Timestamp::from_second(self.unix_seconds)
                 .ok()?
-                .to_zoned(TimeZone::fixed(offset)),
+                .to_zoned_datetime(TimeZone::fixed(offset)),
         )
     }
 }

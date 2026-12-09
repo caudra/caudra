@@ -13,7 +13,7 @@ use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, Predicate, SizeAbove};
 
 /// Below this, gzip saves too little to pay for itself.
-const MIN_COMPRESSED_BYTES: u16 = 1024;
+const MIN_COMPRESSED_BYTES: u64 = 1024;
 /// Names a route [`compressed`] wraps, so a test tells it apart from one it
 /// does not by any answer, however small.
 #[cfg(test)]

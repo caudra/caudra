@@ -992,7 +992,7 @@ pub(in crate::cmd) fn local_time(ms: u64) -> String {
             || UNKNOWN_TIME.to_owned(),
             |timestamp| {
                 timestamp
-                    .to_zoned(TimeZone::system())
+                    .to_zoned_datetime(TimeZone::system())
                     .strftime(TIME_FORMAT)
                     .to_string()
             },

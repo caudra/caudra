@@ -28,7 +28,7 @@ use caudra_storage::usage_ledger::UsageLedger;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use serde::Serialize;
 use tracing::warn;
 
@@ -256,7 +256,7 @@ pub fn run(action: StorageAction, cli: &Cli) -> Result<()> {
                     policy,
                     group_by,
                     scope.directory.as_deref(),
-                    &Zoned::now(),
+                    &ZonedDateTime::now(),
                 )
                 .context("plan trim")?;
                 let outcomes = (!dry_run)
@@ -395,7 +395,7 @@ fn forget_by_policy(
         policy,
         group_by,
         scope.directory.as_deref(),
-        &Zoned::now(),
+        &ZonedDateTime::now(),
     )
     .context("plan forget")?;
     let outcomes = (!options.dry_run)
@@ -876,7 +876,7 @@ fn bucket_time(bucket: &UsageBucket, format: &str) -> String {
         |_| bucket.bucket_start.to_string(),
         |timestamp| {
             timestamp
-                .to_zoned(Zoned::now().time_zone().clone())
+                .to_zoned_datetime(ZonedDateTime::now().time_zone().clone())
                 .strftime(format)
                 .to_string()
         },
@@ -1078,7 +1078,7 @@ fn activity(facts: &SessionFacts) -> String {
     i64::try_from(facts.active_at())
         .ok()
         .and_then(|seconds| Timestamp::from_second(seconds).ok())
-        .map(|timestamp| timestamp.to_zoned(jiff::tz::TimeZone::system()))
+        .map(|timestamp| timestamp.to_zoned_datetime(jiff::tz::TimeZone::system()))
         .map_or_else(
             || "-".to_owned(),
             |zoned| zoned.strftime(TIME_FORMAT).to_string(),

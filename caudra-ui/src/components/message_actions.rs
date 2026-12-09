@@ -83,8 +83,8 @@ pub(crate) fn details_lines(
     let theme = theme::current();
     let zone = TimeZone::system();
     let time = details.created.map(|created| {
-        let zoned = created.to_zoned(zone.clone());
-        let same_day = zoned.date() == now.to_zoned(zone.clone()).date();
+        let zoned = created.to_zoned_datetime(zone.clone());
+        let same_day = zoned.date() == now.to_zoned_datetime(zone.clone()).date();
         let format = crate::clock::hms(clock);
         let text = if same_day {
             zoned.strftime(format).to_string()
@@ -406,7 +406,7 @@ mod tests {
     ) {
         let now = self::created();
         let time = now
-            .to_zoned(TimeZone::system())
+            .to_zoned_datetime(TimeZone::system())
             .strftime(crate::clock::hms(ClockFormat::Hour24))
             .to_string();
         let expected: Vec<String> = expected
@@ -434,7 +434,7 @@ mod tests {
         let now = created().checked_add(hours_later.hours()).unwrap();
         let lines = details_lines(&details(true, false, None), ClockFormat::Hour24, now).unwrap();
         let date = created()
-            .to_zoned(TimeZone::system())
+            .to_zoned_datetime(TimeZone::system())
             .strftime("%Y-%m-%d")
             .to_string();
         assert_eq!(lines_text(&lines)[0].contains(&date), dated);

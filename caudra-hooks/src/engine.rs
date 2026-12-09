@@ -1135,7 +1135,7 @@ impl Shared {
             .map_err(|error| {
                 Refusal::Stop(StopKind::Internal, format!("{CLOCK_OUT_OF_RANGE}: {error}"))
             })?
-            .to_zoned(self.timezone.clone());
+            .to_zoned_datetime(self.timezone.clone());
         let tz = self
             .timezone
             .iana_name()
