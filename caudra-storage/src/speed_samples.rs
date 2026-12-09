@@ -1,25 +1,32 @@
+use std::fmt;
+use std::str::FromStr;
 use std::time::Duration;
 
 use rusqlite::{Connection, Row, params};
+use serde::{Deserialize, Serialize};
 
+use crate::columns::{UnknownVariant, text_enum};
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError, from_i64, to_i64};
 use crate::{StateClass, StateDir, StorageError};
 
 pub const SAMPLE_RESENT: u32 = 1;
 pub const SAMPLE_PROMPT_PROGRESS: u32 = 2;
+/// The reply arrived whole, so it times only its total.
+pub const SAMPLE_UNSTREAMED: u32 = 4;
 pub const MAX_SAMPLES_PER_ENDPOINT: usize = 2_000;
 pub const MAX_ENDPOINTS: usize = 256;
 pub const MAX_SAMPLE_AGE: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 const APPEND: &str = "speed sample append";
 const OUTCOME: &str = "outcome";
 const RECORDED: &str = "recorded_at";
-const UPSERT_ENDPOINT: &str = "INSERT INTO speed_endpoints (provider, origin, tier, model, fast, last_used) \
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(provider, origin, tier, model, fast) DO UPDATE \
+const KIND: &str = "kind";
+const UPSERT_ENDPOINT: &str = "INSERT INTO speed_endpoints (kind, provider, origin, tier, model, fast, last_used) \
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(kind, provider, origin, tier, model, fast) DO UPDATE \
     SET last_used = max(last_used, excluded.last_used) RETURNING id";
 const INSERT_SAMPLE: &str = "INSERT INTO speed_samples (endpoint, recorded_at, purpose, effort, outcome, \
-    flags, head_us, first_event_us, first_content_us, last_content_us, done_us, content_events, \
+    flags, in_flight, head_us, first_event_us, first_content_us, last_content_us, done_us, content_events, \
     thinking_bytes, input, cache_read, cache_write, output, reasoning, predicted_ttft_us, predicted_total_us) \
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)";
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)";
 const PRUNE_SAMPLES: &str = "DELETE FROM speed_samples WHERE id IN (SELECT id FROM speed_samples \
     WHERE endpoint = ?1 ORDER BY recorded_at DESC, id DESC LIMIT -1 OFFSET ?2)";
 const PRUNE_ENDPOINTS: &str = "DELETE FROM speed_endpoints WHERE id IN (SELECT id FROM speed_endpoints \
@@ -28,13 +35,14 @@ const PRUNE_ENDPOINTS: &str = "DELETE FROM speed_endpoints WHERE id IN (SELECT i
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE speed_endpoints (
     id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK(kind IN ('chat', 'decision')),
     provider TEXT NOT NULL,
     origin TEXT NOT NULL,
     tier TEXT NOT NULL,
     model TEXT NOT NULL,
     fast INTEGER NOT NULL CHECK(fast IN (0, 1)),
     last_used INTEGER NOT NULL CHECK(last_used >= 0),
-    UNIQUE(provider, origin, tier, model, fast)
+    UNIQUE(kind, provider, origin, tier, model, fast)
 ) STRICT;
 CREATE INDEX speed_endpoints_recency ON speed_endpoints(last_used);
 CREATE TABLE speed_samples (
@@ -45,6 +53,7 @@ CREATE TABLE speed_samples (
     effort TEXT,
     outcome INTEGER NOT NULL CHECK(outcome IN (0, 1, 2)),
     flags INTEGER NOT NULL CHECK(flags >= 0),
+    in_flight INTEGER NOT NULL DEFAULT 1 CHECK(in_flight >= 1),
     head_us INTEGER CHECK(head_us >= 0),
     first_event_us INTEGER CHECK(first_event_us >= 0),
     first_content_us INTEGER CHECK(first_content_us >= 0),
@@ -64,8 +73,16 @@ CREATE INDEX speed_samples_recency ON speed_samples(endpoint, recorded_at);
 CREATE INDEX speed_samples_age ON speed_samples(recorded_at);
 "#;
 
+text_enum! {
+    EndpointKind as "speed endpoint kind" {
+        Chat = "chat",
+        Decision = "decision",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SpeedEndpoint {
+    pub kind: EndpointKind,
     pub provider: String,
     pub origin: String,
     pub tier: String,
@@ -110,6 +127,9 @@ pub struct SpeedSample {
     pub effort: Option<String>,
     pub outcome: SampleOutcome,
     pub flags: u32,
+    /// Requests to the endpoint this process had in flight when it was
+    /// sent, counting itself.
+    pub in_flight: u32,
     pub head_us: Option<u64>,
     pub first_event_us: Option<u64>,
     pub first_content_us: Option<u64>,
@@ -181,7 +201,7 @@ impl SpeedSamples {
 
     pub fn newest(&self, endpoint_id: i64, limit: usize) -> Result<Vec<SpeedSample>, SessionError> {
         let mut statement = self.database.connection().prepare(
-            "SELECT s.*, e.provider, e.origin, e.tier, e.model, e.fast FROM speed_samples AS s \
+            "SELECT s.*, e.kind, e.provider, e.origin, e.tier, e.model, e.fast FROM speed_samples AS s \
              JOIN speed_endpoints AS e ON e.id = s.endpoint WHERE s.endpoint = ?1 \
              ORDER BY s.recorded_at DESC, s.id DESC LIMIT ?2",
         )?;
@@ -198,6 +218,7 @@ impl SpeedSamples {
                 effort: row.get("effort")?,
                 outcome: SampleOutcome::from_code(row.get(OUTCOME)?)?,
                 flags: row.get("flags")?,
+                in_flight: row.get("in_flight")?,
                 head_us: optional_unsigned(row, "head_us")?,
                 first_event_us: optional_unsigned(row, "first_event_us")?,
                 first_content_us: optional_unsigned(row, "first_content_us")?,
@@ -235,7 +256,14 @@ impl SpeedSamples {
 }
 
 fn endpoint(row: &Row<'_>) -> Result<SpeedEndpoint, SessionError> {
+    let kind: String = row.get(KIND)?;
     Ok(SpeedEndpoint {
+        kind: kind
+            .parse()
+            .map_err(|error: UnknownVariant| SessionError::CorruptDatabaseValue {
+                field: KIND,
+                reason: error.to_string(),
+            })?,
         provider: row.get("provider")?,
         origin: row.get("origin")?,
         tier: row.get("tier")?,
@@ -263,6 +291,7 @@ pub(crate) fn insert(connection: &Connection, sample: &SpeedSample) -> Result<()
     let recorded = to_i64(sample.recorded_at_ms, RECORDED)?;
     let endpoint: i64 = connection.prepare_cached(UPSERT_ENDPOINT)?.query_row(
         params![
+            key.kind.as_str(),
             key.provider,
             key.origin,
             key.tier,
@@ -279,6 +308,7 @@ pub(crate) fn insert(connection: &Connection, sample: &SpeedSample) -> Result<()
         sample.effort,
         sample.outcome.code(),
         sample.flags,
+        sample.in_flight,
         optional_i64(sample.head_us, "head_us")?,
         optional_i64(sample.first_event_us, "first_event_us")?,
         optional_i64(sample.first_content_us, "first_content_us")?,
@@ -313,8 +343,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        MAX_ENDPOINTS, MAX_SAMPLE_AGE, MAX_SAMPLES_PER_ENDPOINT, SAMPLE_PROMPT_PROGRESS,
-        SAMPLE_RESENT, SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples, insert,
+        EndpointKind, MAX_ENDPOINTS, MAX_SAMPLE_AGE, MAX_SAMPLES_PER_ENDPOINT,
+        SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint,
+        SpeedSample, SpeedSamples, insert,
     };
     use crate::StateDir;
     use crate::deferred::{self, DeferredRow};
@@ -334,6 +365,7 @@ mod tests {
     fn sample() -> SpeedSample {
         SpeedSample {
             endpoint: SpeedEndpoint {
+                kind: EndpointKind::Chat,
                 provider: PROVIDER.into(),
                 origin: ORIGIN.into(),
                 tier: String::new(),
@@ -345,6 +377,7 @@ mod tests {
             effort: None,
             outcome: SampleOutcome::Completed,
             flags: SAMPLE_RESENT | SAMPLE_PROMPT_PROGRESS,
+            in_flight: 1,
             head_us: None,
             first_event_us: Some(11),
             first_content_us: Some(12),
@@ -379,6 +412,26 @@ mod tests {
         assert_eq!(endpoints[0].samples, 1);
         assert_eq!(reader.newest(endpoints[0].id, 1).unwrap(), [sample]);
         assert!(reader.reset(endpoints[0].id).is_err());
+    }
+
+    #[test]
+    fn chat_and_decision_samples_of_one_model_stay_apart() {
+        let (_temp, dir) = state();
+        let store = SpeedSamples::open(&dir).unwrap();
+        let chat = sample();
+        let mut decision = sample();
+        decision.endpoint.kind = EndpointKind::Decision;
+        decision.recorded_at_ms += 1;
+        decision.flags = SAMPLE_UNSTREAMED;
+        decision.in_flight = 3;
+        store.append(&chat).unwrap();
+        store.append(&decision).unwrap();
+        let endpoints = store.endpoints().unwrap();
+        assert_eq!(endpoints.len(), 2);
+        for (stored, expected) in endpoints.iter().zip([decision, chat]) {
+            assert_eq!(stored.endpoint, expected.endpoint);
+            assert_eq!(store.newest(stored.id, 2).unwrap(), [expected]);
+        }
     }
 
     #[test]
@@ -465,19 +518,16 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 
-    #[test_case(true; "different_provider")]
-    #[test_case(false; "different_origin")]
-    fn resets_are_endpoint_scoped(different_provider: bool) {
+    #[test_case(|endpoint| endpoint.provider = OTHER.into(); "different_provider")]
+    #[test_case(|endpoint| endpoint.origin = OTHER.into(); "different_origin")]
+    #[test_case(|endpoint| endpoint.kind = EndpointKind::Decision; "different_kind")]
+    fn resets_are_endpoint_scoped(change: fn(&mut SpeedEndpoint)) {
         let (_temp, dir) = state();
         let store = SpeedSamples::open(&dir).unwrap();
         let mut sample = sample();
         store.append(&sample).unwrap();
         let original = store.endpoints().unwrap()[0].id;
-        if different_provider {
-            sample.endpoint.provider = OTHER.into();
-        } else {
-            sample.endpoint.origin = OTHER.into();
-        }
+        change(&mut sample.endpoint);
         store.append(&sample).unwrap();
         assert!(store.reset(original).unwrap());
         assert!(!store.reset(original).unwrap());
