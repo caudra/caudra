@@ -1357,6 +1357,54 @@
       ]
     },
     {
+      "name": "jsonschema-regex",
+      "version": "0.65.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "723d58cb08051f479662f756ae2ed535afd0314bcc0381631f5a863c7d4268ed",
+      "archive_checksum_verified": true,
+      "declared_license": "MIT",
+      "repository": "https://github.com/Stranger6667/jsonschema",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "37f9b146aef84fc790b8482a0d24fbeadfe12933"
+        },
+        "path_in_vcs": "crates/jsonschema-regex"
+      },
+      "revision": "37f9b146aef84fc790b8482a0d24fbeadfe12933",
+      "path_in_vcs": "crates/jsonschema-regex",
+      "manifest_git_blob_sha1": "39003532faa5802f7a0d86c56e047a485ab87875",
+      "manifest_match": "exact",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "lockfiles": [
+        "Cargo.lock"
+      ],
+      "archive_checksum_source": "Cargo.lock and the cached crates.io archive",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "upstream_legal_blobs": {
+        "LICENSE": "20c070f6401feda6f47be1b158f4f5a4a9d14062"
+      },
+      "workspace_license_manifest_git_blob_sha1": "86bc8ad03d6c12e66ff40ab9af31ec16f41f1124",
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
+        "Every packaged source file, excluding Cargo-generated metadata, matches its package-relative path in the pinned Git tree."
+      ],
+      "lockfile": "Cargo.lock",
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "20c070f6401feda6f47be1b158f4f5a4a9d14062",
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "preserved_path": "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+        }
+      ]
+    },
+    {
       "name": "jsonschema-value",
       "version": "0.60.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1390,6 +1438,102 @@
         "LICENSE": "20c070f6401feda6f47be1b158f4f5a4a9d14062"
       },
       "workspace_license_manifest_git_blob_sha1": "97e57b8a4663ec929a7cebcb80650d954033b6e6",
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
+        "Every packaged source file, excluding Cargo-generated metadata, matches its package-relative path in the pinned Git tree."
+      ],
+      "lockfile": "Cargo.lock",
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "20c070f6401feda6f47be1b158f4f5a4a9d14062",
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "preserved_path": "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "jsonschema-value",
+      "version": "0.65.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "3bf0874ee12e88106e6ff7e09563af209e45a16deca387eac7cd54e30345cbe5",
+      "archive_checksum_verified": true,
+      "declared_license": "MIT",
+      "repository": "https://github.com/Stranger6667/jsonschema",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "37f9b146aef84fc790b8482a0d24fbeadfe12933"
+        },
+        "path_in_vcs": "crates/jsonschema-value"
+      },
+      "revision": "37f9b146aef84fc790b8482a0d24fbeadfe12933",
+      "path_in_vcs": "crates/jsonschema-value",
+      "manifest_git_blob_sha1": "b56216aa6f9145cd053be0fc76e3a9ed551ba1fe",
+      "manifest_match": "exact",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "lockfiles": [
+        "Cargo.lock"
+      ],
+      "archive_checksum_source": "Cargo.lock and the cached crates.io archive",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "upstream_legal_blobs": {
+        "LICENSE": "20c070f6401feda6f47be1b158f4f5a4a9d14062"
+      },
+      "workspace_license_manifest_git_blob_sha1": "86bc8ad03d6c12e66ff40ab9af31ec16f41f1124",
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
+        "Every packaged source file, excluding Cargo-generated metadata, matches its package-relative path in the pinned Git tree."
+      ],
+      "lockfile": "Cargo.lock",
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "20c070f6401feda6f47be1b158f4f5a4a9d14062",
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "preserved_path": "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "jsonschema-graph",
+      "version": "0.65.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1b933a381d46fa64864c0f9ed8655bb9d57def0cd41345002e03364fca17f731",
+      "archive_checksum_verified": true,
+      "declared_license": "MIT",
+      "repository": "https://github.com/Stranger6667/jsonschema",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "37f9b146aef84fc790b8482a0d24fbeadfe12933"
+        },
+        "path_in_vcs": "crates/jsonschema-graph"
+      },
+      "revision": "37f9b146aef84fc790b8482a0d24fbeadfe12933",
+      "path_in_vcs": "crates/jsonschema-graph",
+      "manifest_git_blob_sha1": "9324e1cff1f8f07fe6bacc6af3ead5b26d33f7c9",
+      "manifest_match": "exact",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "lockfiles": [
+        "Cargo.lock"
+      ],
+      "archive_checksum_source": "Cargo.lock and the cached crates.io archive",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "upstream_legal_blobs": {
+        "LICENSE": "20c070f6401feda6f47be1b158f4f5a4a9d14062"
+      },
+      "workspace_license_manifest_git_blob_sha1": "86bc8ad03d6c12e66ff40ab9af31ec16f41f1124",
       "notes": [
         "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
         "Every packaged source file, excluding Cargo-generated metadata, matches its package-relative path in the pinned Git tree."

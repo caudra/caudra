@@ -900,6 +900,48 @@
       ]
     },
     {
+      "name": "mlua-sys",
+      "version": "0.14.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8db86de232224cf3909104dd1a2b46eaf94f0f31e137dd15f1ff185a1e54a31f",
+      "declared_license": "MIT",
+      "repository": "https://github.com/mlua-rs/mlua",
+      "revision": "cbd45a79ffdcf424314eaf43b51dcb6807ef5297",
+      "path_in_vcs": "mlua-sys",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "cbd45a79ffdcf424314eaf43b51dcb6807ef5297"
+        },
+        "path_in_vcs": "mlua-sys"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "3f3db11cfef9f36e56e45afdaa123d3131a7d126",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/mlua-sys-0.12.0/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "66f2fa32dff88afeceb8d5f9e3093f6b9b604f98"
+      },
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. Cargo.toml.orig matches the recorded upstream Git blob at the exact revision. Existing license evidence is reused only after byte-identical verification at that exact revision."
+      ],
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "66f2fa32dff88afeceb8d5f9e3093f6b9b604f98",
+          "sha256": "63b61a30d3e3abcfcb1bda4b99f4eea9fdb7d6ab05fbc513461fef6cf89baf29",
+          "preserved_path": "THIRD_PARTY_LICENSES/dependencies/mlua-sys-0.12.0/LICENSE"
+        }
+      ]
+    },
+    {
       "name": "mlua_derive",
       "version": "0.12.2",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1101,6 +1143,48 @@
         "The packaged README is copied from README.md at the same revision; all other packaged source bytes match their package-relative Git paths."
       ],
       "lockfile": "Cargo.lock",
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "1de02305f81f6dc087b6229a1d86a31774d2fa31",
+          "sha256": "f250d08cee4549b22b3b4aaaf3a743473336fd280316df5d0340717e5127a221",
+          "preserved_path": "THIRD_PARTY_LICENSES/dependencies/agent-client-protocol-schema-1.7.0/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "agent-client-protocol-schema",
+      "version": "1.19.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "5d27fec60e79b5682eae06f9c94e028eb7043dfc972a4a38e7008701b4408d21",
+      "declared_license": "Apache-2.0",
+      "repository": "https://github.com/agentclientprotocol/agent-client-protocol",
+      "revision": "50672b4ce6563a90dd0e4a82a2d3a398dc1181ee",
+      "path_in_vcs": "agent-client-protocol-schema",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "50672b4ce6563a90dd0e4a82a2d3a398dc1181ee"
+        },
+        "path_in_vcs": "agent-client-protocol-schema"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "24e9881b6849093559241eb7345ca1dec915cba3",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/agent-client-protocol-schema-1.7.0/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1de02305f81f6dc087b6229a1d86a31774d2fa31"
+      },
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. Cargo.toml.orig matches the recorded upstream Git blob at the exact revision. Existing license evidence is reused only after byte-identical verification at that exact revision."
+      ],
       "verified_ancestor_legal_files": [
         {
           "path": "LICENSE",
