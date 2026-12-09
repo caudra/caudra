@@ -41,6 +41,7 @@ pub mod mail_stream;
 pub mod mail_tokens;
 mod manage;
 mod media;
+mod memory_admin;
 mod node;
 mod node_instance;
 mod notification_policy;

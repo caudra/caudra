@@ -38,6 +38,9 @@ use super::sync;
 use super::tree::{self, Block, Leaf, LeafKind, Part, Tree, VIEW};
 
 const MEMORIES_DIR: &str = "memories";
+/// The folder under the persistent state root that [`project_subdir`] puts
+/// every project's state in.
+const PROJECTS_DIR: &str = "projects";
 const NAME_SEPARATOR: &str = "/";
 const HIDDEN_PREFIX: char = '.';
 const FRONTMATTER_FENCE: &str = "---";
@@ -286,6 +289,22 @@ impl MemoryStore {
             collection.subdir().join(MEMORIES_DIR),
         ));
         shared(state, collection.scope(), source, Absence::Keep)
+    }
+
+    /// The memory of the project whose state directory under `state` is
+    /// named `id`, the store [`Self::for_cwd`] opens inside the project.
+    /// `None` for an id that is not one visible path segment.
+    pub fn project(state: &StateDir, id: &str) -> Result<Option<Arc<Self>>, MemoryError> {
+        let Some(subdir) = project_dir(id) else {
+            return Ok(None);
+        };
+        shared(
+            state,
+            joined(&subdir),
+            Source::Local(notes_dir(state, &subdir)),
+            Absence::Purge,
+        )
+        .map(Some)
     }
 
     pub fn scope(&self) -> &str {
@@ -1128,6 +1147,76 @@ pub fn now_ms() -> i64 {
 /// The directory the notes of the project at `cwd` live in on this machine.
 pub fn local_dir(cwd: &Path) -> Result<PathBuf, MemoryError> {
     Ok(notes_dir(&StateDir::resolve()?, &project_subdir(cwd)))
+}
+
+/// The state-directory-relative home of the project whose state directory
+/// is named `id`, `None` for an id that is not one visible path segment.
+fn project_dir(id: &str) -> Option<PathBuf> {
+    let mut parts = Path::new(id).components();
+    let segment = matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    ) && !id.starts_with(HIDDEN_PREFIX)
+        && !id.contains(['/', '\\']);
+    segment.then(|| Path::new(PROJECTS_DIR).join(id))
+}
+
+/// The journal scope of the memory of the project whose state directory is
+/// named `id`.
+pub fn project_scope(id: &str) -> String {
+    format!("{PROJECTS_DIR}{NAME_SEPARATOR}{id}")
+}
+
+/// The project whose memory the journal keeps under `scope`: the name of
+/// its state directory, `None` for any other scope.
+pub fn project_of_scope(scope: &str) -> Option<&str> {
+    scope
+        .strip_prefix(PROJECTS_DIR)?
+        .strip_prefix(NAME_SEPARATOR)
+        .filter(|id| project_dir(id).is_some())
+}
+
+/// Every note file of the memory journaled at `scope` under `state`, as
+/// its store lists them, without opening the store. `None` while its
+/// folder is missing, or for a scope that is neither a global collection's
+/// nor a project's.
+pub fn listing_of(
+    state: &StateDir,
+    scope: &str,
+) -> Result<Option<Vec<MemoryFileStat>>, MemoryError> {
+    if let Some(collection) = Collection::from_scope(scope) {
+        let dir = AnchoredDir::new(
+            state.persistent_path().to_path_buf(),
+            collection.subdir().join(MEMORIES_DIR),
+        );
+        return Ok(dir.list()?);
+    }
+    match project_of_scope(scope).and_then(project_dir) {
+        Some(subdir) => local_listing(&notes_dir(state, &subdir)),
+        None => Ok(None),
+    }
+}
+
+/// The name of each project state directory under `state` that holds a
+/// notes folder, sorted.
+pub fn project_ids(state: &StateDir) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(state.persistent_path().join(PROJECTS_DIR)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Some(id) = entry.file_name().to_str()
+            && project_dir(id).is_some()
+            && entry.path().join(MEMORIES_DIR).is_dir()
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids.sort();
+    Ok(ids)
 }
 
 /// The directory a global collection's notes live in under `state`.

@@ -25,8 +25,9 @@ use caudra_storage::memory_collections::{
 use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
 use caudra_storage::memory_sync::Queued;
 use futures_lite::io::AsyncWriteExt;
+use http::header::IF_MATCH;
 use http::{Method, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::runtime::Handle;
@@ -41,19 +42,19 @@ use crate::link::dial::{Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, pair_hub};
 use crate::link::hub_credentials::Pause;
 use crate::link::memory::{MAX_MANIFEST_NOTES, NodeMemory};
-use crate::link::memory_api::{COLLECTIONS_PATH, CollectionView, NoteText};
+use crate::link::memory_api::{ASSIGNMENTS_PATH, Assigned, Assignments, MemberOutcome};
 use crate::link::{LinkHub, hello};
-use crate::test_server::{TestServer, private_dir};
+use crate::test_server::{Reply, TestServer, private_dir};
 use crate::{Access, collection_lines};
 
-const TEAM: &str = "team";
+pub(super) const TEAM: &str = "team";
 /// Sorts after [`TEAM`], so a node syncs it last on every wake.
-const TRAIL: &str = "trail";
-const NAME: &str = "release.md";
-const OTHER: &str = "deploy.md";
-const SETTLED: &str = "settled.md";
-const BODY: &str = "# Release\nTag from main.";
-const FIRST_EDIT: &str = "# Release\nTag from main, after the changelog.";
+pub(super) const TRAIL: &str = "trail";
+pub(super) const NAME: &str = "release.md";
+pub(super) const OTHER: &str = "deploy.md";
+pub(super) const SETTLED: &str = "settled.md";
+pub(super) const BODY: &str = "# Release\nTag from main.";
+pub(super) const FIRST_EDIT: &str = "# Release\nTag from main, after the changelog.";
 const SECOND_EDIT: &str = "# Release\nTag from the release branch.";
 const MARK: &str = "# Trail\nThe node synced this far.";
 const CONFLICT: &str = "release.conflict-";
@@ -69,29 +70,33 @@ const NEVER_SYNCING: &str = "the node never opened its memory channel";
 const NEVER_ONLINE: &str = "the hub never showed the older process online";
 const NEVER_DECIDED: &str = "the node neither opened a memory channel nor stopped";
 const NEVER_REFUSED: &str = "the hub never refused the change";
-const NEVER_MIRRORED: &str = "the node never mirrored the collection";
-const NEVER_REMOVED: &str = "the node never removed the collection";
+pub(super) const NEVER_MIRRORED: &str = "the node never mirrored the collection";
+pub(super) const NEVER_REMOVED: &str = "the node never removed the collection";
 const NEVER_CREATED: &str = "the hub never created the collection";
 const NEVER_TOLD: &str = "the hub never told the node";
 /// A collection a node creates.
-const FRESH: &str = "fresh";
+pub(super) const FRESH: &str = "fresh";
 /// The stem of the collections that fill a hub to its cap.
-const FULL: &str = "full-";
-const DESCRIPTION: &str = "Release notes the team keeps";
-const OTHER_DESCRIPTION: &str = "How the team ships";
+pub(super) const FULL: &str = "full-";
+pub(super) const DESCRIPTION: &str = "Release notes the team keeps";
+pub(super) const OTHER_DESCRIPTION: &str = "How the team ships";
+const CHANGES_FIELD: &str = "changes";
+const COLLECTION_FIELD: &str = "collection";
+const ADD_FIELD: &str = "add";
+const REMOVE_FIELD: &str = "remove";
 
-fn collection(name: &str) -> Collection {
+pub(super) fn collection(name: &str) -> Collection {
     Collection::new(name).unwrap()
 }
 
-fn written(store: &MemoryStore, name: &str, body: &str) {
+pub(super) fn written(store: &MemoryStore, name: &str, body: &str) {
     store
         .write(name, body, &EntryOrigin::Session(SESSION.to_owned()))
         .unwrap();
 }
 
 /// A hub that shares memory, as `caudra serve` does.
-fn sharing_hub() -> Rig {
+pub(super) fn sharing_hub() -> Rig {
     Rig::around(TestServer::start_with_access(Access {
         memory: true,
         ..Access::default()
@@ -99,25 +104,74 @@ fn sharing_hub() -> Rig {
 }
 
 impl Rig {
-    fn hub_state(&self) -> StateDir {
+    pub(super) fn hub_state(&self) -> StateDir {
         StateDir::from_path(self.hub.state_dir.persistent_path().canonicalize().unwrap())
     }
 
-    fn hub_store(&self, name: &str) -> Arc<MemoryStore> {
+    pub(super) fn hub_store(&self, name: &str) -> Arc<MemoryStore> {
         MemoryStore::global(&self.hub_state(), &collection(name)).unwrap()
     }
 
-    fn share(&self, name: &str, node: &Node) -> StatusCode {
-        self.send(Method::PUT, &member_path(name, &node.id), None)
-            .status
+    fn share(&self, name: &str, node: &Node) -> MemberOutcome {
+        self.assign(name, &node.id, true)
     }
 
-    fn unshare(&self, name: &str, node: &Node) -> StatusCode {
-        self.send(Method::DELETE, &member_path(name, &node.id), None)
-            .status
+    fn unshare(&self, name: &str, node: &Node) -> MemberOutcome {
+        self.assign(name, &node.id, false)
     }
 
-    fn hub_journal(&self) -> MemoryJournal {
+    /// Adds node `id` to collection `name`'s members, or removes it, at the
+    /// catalog's revision, giving the collection its row first.
+    pub(super) fn assign(&self, name: &str, id: &str, adding: bool) -> MemberOutcome {
+        self.hub_store(name);
+        let field = match adding {
+            true => ADD_FIELD,
+            false => REMOVE_FIELD,
+        };
+        let changes = json!({ CHANGES_FIELD: [{ COLLECTION_FIELD: name, field: [id] }] });
+        let reply = self.matching(
+            Method::POST,
+            ASSIGNMENTS_PATH,
+            &self.catalog_revision(),
+            Some(changes),
+        );
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let assigned: Assigned = serde_json::from_str(&reply.body).unwrap();
+        let [result] = &assigned.results[..] else {
+            panic!("{assigned:?}");
+        };
+        result.outcome
+    }
+
+    /// The revision of the hub's memory collections as they stand.
+    pub(super) fn catalog_revision(&self) -> String {
+        let reply = self.send(Method::GET, ASSIGNMENTS_PATH, None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str::<Assignments>(&reply.body)
+            .unwrap()
+            .revision
+    }
+
+    /// Sends `method` for `path` with `If-Match` naming `revision`.
+    pub(super) fn matching(
+        &self,
+        method: Method,
+        path: &str,
+        revision: &str,
+        body: Option<Value>,
+    ) -> Reply {
+        self.hub.send(method, path, |request| {
+            let request = request
+                .bearer_auth(&self.token)
+                .header(IF_MATCH, format!("\"{revision}\""));
+            match body {
+                Some(body) => request.json(&body),
+                None => request,
+            }
+        })
+    }
+
+    pub(super) fn hub_journal(&self) -> MemoryJournal {
         MemoryJournal::open(&self.hub_state()).unwrap()
     }
 
@@ -132,19 +186,15 @@ impl Rig {
     }
 }
 
-fn member_path(name: &str, node: &str) -> String {
-    format!("{COLLECTIONS_PATH}/{name}/members/{node}")
-}
-
 /// A machine paired with the hub, whose TUI links there.
-struct Node {
-    id: String,
+pub(super) struct Node {
+    pub(super) id: String,
     linked: Option<LinkedProcess>,
     state: TempDir,
 }
 
 impl Node {
-    fn paired(rig: &Rig) -> Self {
+    pub(super) fn paired(rig: &Rig) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
@@ -197,7 +247,7 @@ impl Node {
         MemoryJournal::open(&self.state()).unwrap()
     }
 
-    fn mirrors(&self, name: &str) -> bool {
+    pub(super) fn mirrors(&self, name: &str) -> bool {
         self.journal().mirrors(name).unwrap()
     }
 
@@ -233,15 +283,15 @@ impl Node {
 }
 
 /// The hub shares `names` with `node`, which mirrors each.
-fn joined(rig: &Rig, node: &Node, names: &[&str]) {
+pub(super) fn joined(rig: &Rig, node: &Node, names: &[&str]) {
     for name in names {
-        assert_eq!(rig.share(name, node), StatusCode::NO_CONTENT);
+        assert_eq!(rig.share(name, node), MemberOutcome::Added);
         eventually(NEVER_MIRRORED, || node.mirrors(name));
     }
 }
 
 /// Waits until `node` holds `body` as `note` of `name`, or none when `None`.
-fn holds(node: &Node, name: &str, note: &str, body: Option<&str>) {
+pub(super) fn holds(node: &Node, name: &str, note: &str, body: Option<&str>) {
     let what = if body.is_some() {
         NEVER_SYNCED
     } else {
@@ -276,7 +326,7 @@ fn a_collection_syncs_as_soon_as_the_hub_shares_it(shared: bool) {
     let node = Node::paired(&rig);
     written(&rig.hub_store(TEAM), NAME, BODY);
     if shared {
-        assert_eq!(rig.share(TEAM, &node), StatusCode::NO_CONTENT);
+        assert_eq!(rig.share(TEAM, &node), MemberOutcome::Added);
     }
 
     joined(&rig, &node, &[TRAIL]);
@@ -994,7 +1044,7 @@ fn a_share_checked_before_a_removal_is_gone_once_the_node_pairs_again() {
     let removing = hold(&links, Pause::Removing);
 
     let (shared, removed) = thread::scope(|scope| {
-        let sharing = scope.spawn(|| rig.send(Method::PUT, &member_path(TEAM, &id), None).status);
+        let sharing = scope.spawn(|| rig.assign(TEAM, &id, true));
         checked.wait();
         let removal = scope.spawn(|| rig.remove(&id));
         removing.wait();
@@ -1005,7 +1055,7 @@ fn a_share_checked_before_a_removal_is_gone_once_the_node_pairs_again() {
     node.ended(open);
     let _open = node.pair(&rig.invite()).unwrap();
 
-    assert_eq!(shared, StatusCode::NO_CONTENT);
+    assert_eq!(shared, MemberOutcome::Added);
     assert_eq!(removed, StatusCode::NO_CONTENT);
     let members = links.memory_sync().unwrap().collections().unwrap();
     assert!(
@@ -1014,52 +1064,6 @@ fn a_share_checked_before_a_removal_is_gone_once_the_node_pairs_again() {
             .is_some_and(|members| members.contains(&id)),
         "{members:?}"
     );
-}
-
-#[test]
-fn the_api_needs_a_device_and_reads_the_hubs_files() {
-    let rig = sharing_hub();
-    let node = Node::paired(&rig);
-    written(&rig.hub_store(TEAM), NAME, BODY);
-    joined(&rig, &node, &[TEAM]);
-    let note_path = format!("{COLLECTIONS_PATH}/{TEAM}/notes/{NAME}");
-
-    let anonymous = rig
-        .hub
-        .send(Method::GET, COLLECTIONS_PATH, |request| request);
-    let listed: Vec<CollectionView> =
-        serde_json::from_str(&rig.send(Method::GET, COLLECTIONS_PATH, None).body).unwrap();
-    let note: NoteText =
-        serde_json::from_str(&rig.send(Method::GET, &note_path, None).body).unwrap();
-
-    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        listed,
-        [CollectionView {
-            name: TEAM.to_owned(),
-            members: BTreeSet::from([node.id.clone()]),
-        }]
-    );
-    assert_eq!(note.body, BODY);
-    assert!(
-        MemoryJournal::open(&rig.hub_state())
-            .unwrap()
-            .accepted_collections()
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn sharing_with_an_unknown_node_is_refused() {
-    let rig = sharing_hub();
-
-    let reply = rig.send(Method::PUT, &member_path(TEAM, "node-unknown"), None);
-
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    let listed: Value =
-        serde_json::from_str(&rig.send(Method::GET, COLLECTIONS_PATH, None).body).unwrap();
-    assert_eq!(listed, Value::Array(Vec::new()));
 }
 
 #[test]
@@ -1252,7 +1256,7 @@ async fn a_process_without_the_memory_feature_still_links() {
 
 /// Collection `name`'s row on the hub. Reading its notes through a store
 /// would give the hub a row of its own.
-fn hub_row(rig: &Rig, name: &str) -> Option<CollectionMeta> {
+pub(super) fn hub_row(rig: &Rig, name: &str) -> Option<CollectionMeta> {
     rig.hub_journal()
         .collections()
         .get(&collection(name).scope())
@@ -1260,7 +1264,7 @@ fn hub_row(rig: &Rig, name: &str) -> Option<CollectionMeta> {
 }
 
 /// The row a node asks the hub to create collection `name` with.
-fn asked(name: &str) -> SharedMeta {
+pub(super) fn asked(name: &str) -> SharedMeta {
     SharedMeta {
         name: name.to_owned(),
         description: DESCRIPTION.to_owned(),
@@ -1462,7 +1466,7 @@ fn a_collection_no_longer_shared_goes_from_the_node_with_its_queued_changes(onli
         assert!(!node.queued(TEAM).is_empty());
     }
 
-    assert_eq!(rig.unshare(TEAM, &node), StatusCode::NO_CONTENT);
+    assert_eq!(rig.unshare(TEAM, &node), MemberOutcome::Removed);
     if !online {
         node.link(&rig);
     }

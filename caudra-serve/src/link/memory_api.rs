@@ -1,229 +1,454 @@
-//! `/api/memory/collections`: what a signed-in browser or phone reads of the
-//! global memory collections the hub holds, without keeping a copy, and
-//! where the hub's owner shares a collection with a node or stops.
+//! `/api/memory`: what a signed-in browser or phone reads and changes of
+//! the memory the hub holds, as [`crate::memory_admin`] describes it, and
+//! which nodes each shared collection goes to.
+//!
+//! `GET /api/memory/collections` lists every collection with the catalog's
+//! revision, and `POST` there with `If-None-Match: *` creates a shared one.
+//! `GET`, `PATCH` and `DELETE /api/memory/collections/{collection}` read,
+//! change and delete one, `?with_notes=true` deleting its notes too, and
+//! `GET`, `PUT` and `DELETE …/notes/{name}` do the same to a note.
+//! `POST /api/memory/bulk` moves or deletes many notes. `GET` and `POST
+//! /api/memory/assignments` read and change which nodes each shared
+//! collection goes to, which takes effect at once.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
-use axum::routing::{get, put};
-use axum::{Json, Router};
-use caudra_agent::memory::store::MemoryError;
-use caudra_agent::memory::sync::{HubSync, SyncError};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use caudra_agent::memory::sync::{HubSync, Kept, SyncError};
 use caudra_storage::id::{Node, canonical_id};
-use caudra_storage::memory_collections::Collection;
-use http::StatusCode;
+use caudra_storage::memory_collections::{Collection, CollectionStoreError};
+use http::header::IF_NONE_MATCH;
+use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::task;
 
-use super::LinkHub;
 #[cfg(test)]
 use super::hub_credentials::Pause;
+use super::{LinkHub, NodeKind};
+use crate::access::Scope;
+use crate::memory_admin::{
+    self, ANY_REVISION, Address, AdminError, LOCAL_COLLECTION_KIND, LOCAL_NOT_DELETED,
+    MAX_BULK_ITEMS, MemoryAdmin, NodeView, Nodes, READ_ONLY_KIND, address, answered, blocking,
+    catalog_match, collection_match, parsed,
+};
+use crate::precondition::{REVISION_REQUIRED_KIND, refused};
 use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
 pub(crate) const COLLECTION_PATH: &str = "/api/memory/collections/{collection}";
 pub(crate) const NOTE_PATH: &str = "/api/memory/collections/{collection}/notes/{name}";
-pub(crate) const MEMBER_PATH: &str = "/api/memory/collections/{collection}/members/{node}";
-const MEMORY_OFF: &str = "This server shares no memory collections\n";
-const NO_COLLECTION: &str = "No collection has this name\n";
-const NO_NOTE: &str = "The collection has no note of this name\n";
-const NO_NODE: &str = "No node with this id is paired with this server\n";
-const ACCEPTED_HERE: &str =
-    "This server accepted the collection from another hub, so it cannot share it\n";
-const UNSUPPORTED: &str = "Memory sync runs on Linux and macOS only\n";
-const NOT_READ: &str = "The server could not read its memory; see the server's log\n";
+pub(crate) const BULK_PATH: &str = "/api/memory/bulk";
+pub(crate) const ASSIGNMENTS_PATH: &str = "/api/memory/assignments";
+pub(crate) const MEMORY_OFF_KIND: &str = "memory_off";
+pub(crate) const UNDELETABLE_KIND: &str = "undeletable";
+pub(crate) const NOT_EMPTY_KIND: &str = "not_empty";
+const MEMORY_OFF: &str = "This server shares no memory collections";
+const CREATE_REQUIRED: &str = "Send If-None-Match: * to create a collection";
+const FALLBACK: &str = "Every project falls back to the default collection, so it stays";
+const HOLDS_NOTES: &str =
+    "The collection holds notes. Delete with ?with_notes=true to delete them too";
+const MIRRORED: &str =
+    "This machine mirrors the collection from its hub, so only that hub deletes it";
+const INVALID_CHANGES: &str = "Send {\"changes\": [{\"collection\": …, \"add\": [node, …], \"remove\": [node, …]}]}, at most 1024 nodes in all";
 
-/// A collection as `GET /api/memory/collections` lists it.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CollectionView {
-    pub name: String,
-    /// The nodes it is shared with.
-    pub members: BTreeSet<String>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Removal {
+    #[serde(default)]
+    with_notes: bool,
 }
 
-/// A collection's notes, `None` while its folder is missing.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CollectionNotes {
-    pub name: String,
-    pub members: BTreeSet<String>,
-    pub notes: Option<Vec<NoteView>>,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct NoteView {
-    pub name: String,
-    pub bytes: u64,
+/// Which nodes each shared collection goes to, and every node it may.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Assignments {
+    pub revision: String,
+    pub assignments: Vec<Assignment>,
+    pub nodes: Vec<NodeView>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct NoteText {
-    pub name: String,
-    pub body: String,
+pub(crate) struct Assignment {
+    pub collection: String,
+    pub nodes: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Changes {
+    changes: Vec<Change>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    collection: String,
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MemberOutcome {
+    Added,
+    Removed,
+    Unchanged,
+    Refused,
+}
+
+/// Why a change of members was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MemberRefusal {
+    UnknownCollection,
+    /// A project's own memory never leaves its machine.
+    LocalCollection,
+    /// No node with the id is paired, or it is revoked.
+    UnknownNode,
+    /// The hub does not grant the node the `memory` scope.
+    NoMemoryGrant,
+    /// This machine mirrors the collection from a hub of its own.
+    Mirrored,
+    /// Memory sync runs on Linux and macOS only.
+    Unsupported,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct MemberResult {
+    pub collection: String,
+    pub node: String,
+    pub outcome: MemberOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<MemberRefusal>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Assigned {
+    /// The catalog's revision after the change.
+    pub revision: String,
+    pub results: Vec<MemberResult>,
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route(COLLECTIONS_PATH, get(list))
-        .route(COLLECTION_PATH, get(notes))
-        .route(NOTE_PATH, get(note))
-        .route(MEMBER_PATH, put(share).delete(unshare))
+        .route(COLLECTIONS_PATH, get(list).post(create))
+        .route(
+            COLLECTION_PATH,
+            get(read).patch(change_collection).delete(remove),
+        )
+        .route(
+            NOTE_PATH,
+            get(read_note).put(write_note).delete(delete_note),
+        )
+        .route(BULK_PATH, post(bulk))
+        .route(ASSIGNMENTS_PATH, get(assignments).post(assign))
 }
 
-/// Why a request was refused, answered as its status and a line of text.
-type Refusal = (StatusCode, String);
-
-fn refusal(status: StatusCode, line: &str) -> Refusal {
-    (status, line.to_owned())
+/// The hub, its sync and its memory, `503` while it shares no memory.
+fn hub_sync(state: &AppState) -> Result<(Arc<LinkHub>, Arc<HubSync>, MemoryAdmin), Box<Response>> {
+    let links = super::api::links(state)?;
+    let sync = links.memory_sync().ok_or_else(|| {
+        Box::new(refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            MEMORY_OFF,
+            MEMORY_OFF_KIND,
+        ))
+    })?;
+    let admin = MemoryAdmin::new(links.store.clone());
+    Ok((Arc::clone(links), sync, admin))
 }
 
-fn hub_sync(state: &AppState) -> Result<(Arc<LinkHub>, Arc<HubSync>), Refusal> {
-    let links = state
-        .nodes
-        .links()
-        .map_err(|unavailable| (StatusCode::SERVICE_UNAVAILABLE, format!("{unavailable}\n")))?;
-    let sync = links
-        .memory_sync()
-        .ok_or_else(|| refusal(StatusCode::SERVICE_UNAVAILABLE, MEMORY_OFF))?;
-    Ok((Arc::clone(links), sync))
+/// The hub's memory with the nodes it pairs with, `503` while it shares no
+/// memory.
+async fn hub_memory(state: &AppState) -> Result<(MemoryAdmin, Nodes), Box<Response>> {
+    let (links, _, admin) = hub_sync(state)?;
+    Ok((admin, links.memory_nodes().await))
 }
 
-fn named(collection: &str) -> Result<Collection, Refusal> {
-    Collection::new(collection).map_err(|_| refusal(StatusCode::NOT_FOUND, NO_COLLECTION))
-}
-
-/// Runs `read` on a blocking thread, answering its error as the server's.
-async fn read<T: Send + 'static>(
-    read: impl FnOnce() -> Result<T, SyncError> + Send + 'static,
-) -> Result<T, Refusal> {
-    match task::spawn_blocking(read).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => {
-            tracing::error!(%error, "could not read the memory collections");
-            Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, NOT_READ))
+macro_rules! or_refused {
+    ($answer:expr) => {
+        match $answer {
+            Ok(value) => value,
+            Err(refusal) => return *refusal,
         }
-        Err(error) => {
-            tracing::error!(%error, "a memory read did not finish");
-            Err(refusal(StatusCode::INTERNAL_SERVER_ERROR, NOT_READ))
+    };
+}
+
+async fn list(State(state): State<Arc<AppState>>) -> Response {
+    let (admin, nodes) = or_refused!(hub_memory(&state).await);
+    memory_admin::list(admin, nodes).await
+}
+
+/// `POST /api/memory/collections` with `If-None-Match: *`.
+async fn create(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let (admin, nodes) = or_refused!(hub_memory(&state).await);
+    if headers.get(IF_NONE_MATCH).map(|value| value.as_bytes()) != Some(ANY_REVISION.as_bytes()) {
+        return refused(
+            StatusCode::PRECONDITION_REQUIRED,
+            CREATE_REQUIRED,
+            REVISION_REQUIRED_KIND,
+        );
+    }
+    memory_admin::create(admin, nodes, body).await
+}
+
+async fn read(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    let (admin, nodes) = or_refused!(hub_memory(&state).await);
+    memory_admin::read(admin, nodes, id).await
+}
+
+async fn change_collection(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (admin, nodes) = or_refused!(hub_memory(&state).await);
+    memory_admin::change_collection(admin, None, nodes, id, headers, body).await
+}
+
+/// `DELETE /api/memory/collections/{collection}` at the revision
+/// `If-Match` names: refused for the default collection, for one holding
+/// notes unless `with_notes`, and for a project's own memory.
+async fn remove(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(Removal { with_notes }): Query<Removal>,
+    headers: HeaderMap,
+) -> Response {
+    let (links, sync, admin) = or_refused!(hub_sync(&state));
+    let nodes = links.memory_nodes().await;
+    let answer = blocking(None, move || {
+        let address = address(&id)?;
+        let Address::Shared(collection) = &address else {
+            return Err(AdminError::Refused(
+                LOCAL_NOT_DELETED,
+                LOCAL_COLLECTION_KIND,
+                StatusCode::CONFLICT,
+            ));
+        };
+        let expected = collection_match(&headers)?;
+        match sync.delete(collection, expected, with_notes) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(kept)) => Err(match kept {
+                Kept::Fallback => {
+                    AdminError::Refused(FALLBACK, UNDELETABLE_KIND, StatusCode::CONFLICT)
+                }
+                Kept::HoldsNotes => {
+                    AdminError::Refused(HOLDS_NOTES, NOT_EMPTY_KIND, StatusCode::CONFLICT)
+                }
+                Kept::Mirrored => {
+                    AdminError::Refused(MIRRORED, READ_ONLY_KIND, StatusCode::CONFLICT)
+                }
+            }),
+            Err(SyncError::Collections(error))
+                if matches!(*error, CollectionStoreError::Stale { .. }) =>
+            {
+                Err(admin.stale(&address, &nodes))
+            }
+            Err(error) => Err(sync_error(error)),
         }
+    })
+    .await;
+    match answer {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
-/// `GET /api/memory/collections`: every collection the hub holds or shares.
-async fn list(State(state): State<Arc<AppState>>) -> Result<Json<Vec<CollectionView>>, Refusal> {
-    let (_, sync) = hub_sync(&state)?;
-    let collections = read(move || sync.collections()).await?;
-    Ok(Json(
-        collections
-            .into_iter()
-            .map(|(collection, members)| CollectionView {
-                name: collection.to_string(),
-                members,
-            })
-            .collect(),
-    ))
+async fn read_note(
+    State(state): State<Arc<AppState>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    let (admin, _) = or_refused!(hub_memory(&state).await);
+    memory_admin::read_note(admin, id, name).await
 }
 
-/// `GET /api/memory/collections/{collection}`: its notes by name and size.
-async fn notes(
+async fn write_note(
     State(state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Result<Json<CollectionNotes>, Refusal> {
-    let (_, sync) = hub_sync(&state)?;
-    let collection = named(&name)?;
-    let found = read(move || {
-        let Some(members) = sync.collections()?.remove(&collection) else {
-            return Ok(None);
-        };
-        Ok(Some((members, sync.notes(&collection)?)))
-    })
-    .await?;
-    let (members, notes) = found.ok_or_else(|| refusal(StatusCode::NOT_FOUND, NO_COLLECTION))?;
-    Ok(Json(CollectionNotes {
-        name,
-        members,
-        notes: notes.map(|notes| {
-            notes
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (_, _, admin) = or_refused!(hub_sync(&state));
+    memory_admin::write_note(admin, None, id, name, headers, body).await
+}
+
+async fn delete_note(
+    State(state): State<Arc<AppState>>,
+    Path((id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let (_, _, admin) = or_refused!(hub_sync(&state));
+    memory_admin::delete_note(admin, None, id, name, headers).await
+}
+
+async fn bulk(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let (_, _, admin) = or_refused!(hub_sync(&state));
+    memory_admin::bulk(admin, None, headers, body).await
+}
+
+/// `GET /api/memory/assignments`: the nodes each shared collection goes
+/// to, with the catalog's revision.
+async fn assignments(State(state): State<Arc<AppState>>) -> Response {
+    let (admin, nodes) = or_refused!(hub_memory(&state).await);
+    let answer = blocking(None, move || {
+        let catalog = admin.catalog(&nodes)?;
+        Ok(Assignments {
+            revision: catalog.revision,
+            assignments: catalog
+                .collections
                 .into_iter()
-                .map(|(name, bytes)| NoteView { name, bytes })
-                .collect()
-        }),
-    }))
-}
-
-/// `GET /api/memory/collections/{collection}/notes/{name}`: the note's text
-/// as its file on the hub holds it.
-async fn note(
-    State(state): State<Arc<AppState>>,
-    Path((collection, name)): Path<(String, String)>,
-) -> Result<Json<NoteText>, Refusal> {
-    let (_, sync) = hub_sync(&state)?;
-    let collection = named(&collection)?;
-    let wanted = name.clone();
-    let body = read(move || match sync.note(&collection, &wanted) {
-        Err(SyncError::Memory(MemoryError::InvalidName { .. })) => Ok(None),
-        read => read,
+                .filter(|view| view.project.is_none())
+                .map(|view| Assignment {
+                    collection: view.id,
+                    nodes: view.members.into_iter().map(|member| member.id).collect(),
+                })
+                .collect(),
+            nodes: nodes.into_values().collect(),
+        })
     })
-    .await?
-    .ok_or_else(|| refusal(StatusCode::NOT_FOUND, NO_NOTE))?;
-    Ok(Json(NoteText { name, body }))
+    .await;
+    answered(answer)
 }
 
-/// `PUT /api/memory/collections/{collection}/members/{node}`: shares the
-/// collection with paired node `node`, which syncs it once it accepts it.
-async fn share(
-    State(state): State<Arc<AppState>>,
-    Path((collection, node)): Path<(String, String)>,
-) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, canonical_id::<Node>(&node), true).await
-}
-
-/// `DELETE /api/memory/collections/{collection}/members/{node}`: stops
-/// sharing it. The node keeps its copy.
-async fn unshare(
-    State(state): State<Arc<AppState>>,
-    Path((collection, node)): Path<(String, String)>,
-) -> Result<StatusCode, Refusal> {
-    change(&state, &collection, canonical_id::<Node>(&node), false).await
-}
-
-async fn change(
-    state: &AppState,
-    collection: &str,
-    node: String,
-    member: bool,
-) -> Result<StatusCode, Refusal> {
-    let (links, sync) = hub_sync(state)?;
-    let collection = named(collection)?;
-    read(move || {
+/// `POST /api/memory/assignments` at the catalog revision `If-Match`
+/// names: adds and removes nodes of shared collections at once, refusing
+/// each node no change may name.
+async fn assign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    let (links, sync, admin) = or_refused!(hub_sync(&state));
+    let answer = blocking(None, move || {
+        let expected = catalog_match(&headers)?;
+        let Changes { changes } = parsed(&body)?;
+        let named: usize = changes
+            .iter()
+            .map(|change| change.add.len() + change.remove.len())
+            .sum();
+        if changes.is_empty() || named > MAX_BULK_ITEMS {
+            return Err(AdminError::InvalidBody(INVALID_CHANGES.to_owned()));
+        }
         let _turn = links.granting();
-        if member && !links.pairs(&node) {
-            return Ok(Err(refusal(StatusCode::NOT_FOUND, NO_NODE)));
+        let current = admin.revision()?;
+        if current != expected {
+            return Err(AdminError::StaleCatalog(current));
         }
-        #[cfg(test)]
-        links.hub_credentials.paused(Pause::Checked);
-        let changed = match member {
-            true => sync.share(&collection, &node),
-            false => sync.unshare(&collection, &node),
-        };
-        match changed {
-            Err(SyncError::Accepted(_)) => Ok(Err(refusal(StatusCode::CONFLICT, ACCEPTED_HERE))),
-            Err(SyncError::Unsupported) => {
-                Ok(Err(refusal(StatusCode::NOT_IMPLEMENTED, UNSUPPORTED)))
+        let mut results = Vec::new();
+        for change in changes {
+            let target = match Address::parse(&change.collection) {
+                Some(Address::Local(_)) => Err(MemberRefusal::LocalCollection),
+                Some(Address::Shared(collection)) if admin.holds(&collection)? => Ok(collection),
+                _ => Err(MemberRefusal::UnknownCollection),
+            };
+            for (node, adding) in change
+                .add
+                .iter()
+                .map(|node| (node, true))
+                .chain(change.remove.iter().map(|node| (node, false)))
+            {
+                let node = canonical_id::<Node>(node);
+                let (outcome, reason) = match &target {
+                    Ok(collection) => links.change_member(&sync, collection, &node, adding)?,
+                    Err(refusal) => (MemberOutcome::Refused, Some(*refusal)),
+                };
+                results.push(MemberResult {
+                    collection: change.collection.clone(),
+                    node,
+                    outcome,
+                    reason,
+                });
             }
-            changed => changed.map(|_| Ok(StatusCode::NO_CONTENT)),
         }
+        Ok(Assigned {
+            revision: admin.revision()?,
+            results,
+        })
     })
-    .await?
+    .await;
+    answered(answer)
+}
+
+fn sync_error(error: SyncError) -> AdminError {
+    match error {
+        SyncError::Collections(error) => AdminError::from(*error),
+        SyncError::Memory(error) => AdminError::from(error),
+        error => AdminError::Storage(error.to_string()),
+    }
 }
 
 impl LinkHub {
-    /// Whether node `id` is paired with this hub and not revoked.
-    fn pairs(&self, id: &str) -> bool {
-        self.pairing.registry.list().is_ok_and(|records| {
-            records
-                .iter()
-                .any(|record| record.id == id && record.revoked_at.is_none())
+    /// Every node paired and not revoked, by id.
+    pub(super) async fn memory_nodes(&self) -> Nodes {
+        let views = match self.views().await {
+            Ok(views) => views,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the paired nodes for the memory routes");
+                return Nodes::new();
+            }
+        };
+        views
+            .into_iter()
+            .filter(|view| view.kind == NodeKind::Remote && view.revoked_at.is_none())
+            .map(|view| {
+                let node = NodeView {
+                    memory_allowed: view.scopes.contains(&Scope::Memory),
+                    id: view.id,
+                    label: view.label,
+                    online: view.online,
+                };
+                (node.id.clone(), node)
+            })
+            .collect()
+    }
+
+    /// Adds node `node` to shared `collection`'s members or removes it, as
+    /// `adding` says. Only a paired node the hub grants `memory` is added.
+    /// Runs on its turn of [`Self::granting`], which the caller holds.
+    fn change_member(
+        &self,
+        sync: &HubSync,
+        collection: &Collection,
+        node: &str,
+        adding: bool,
+    ) -> Result<(MemberOutcome, Option<MemberRefusal>), AdminError> {
+        if adding {
+            match self.memory_grant(node) {
+                None => return Ok((MemberOutcome::Refused, Some(MemberRefusal::UnknownNode))),
+                Some(false) => {
+                    return Ok((MemberOutcome::Refused, Some(MemberRefusal::NoMemoryGrant)));
+                }
+                Some(true) => {}
+            }
+            #[cfg(test)]
+            self.hub_credentials.paused(Pause::Checked);
+        }
+        let changed = match adding {
+            true => sync.share(collection, node),
+            false => sync.unshare(collection, node),
+        };
+        Ok(match changed {
+            Ok(true) if adding => (MemberOutcome::Added, None),
+            Ok(true) => (MemberOutcome::Removed, None),
+            Ok(false) => (MemberOutcome::Unchanged, None),
+            Err(SyncError::Accepted(_)) => (MemberOutcome::Refused, Some(MemberRefusal::Mirrored)),
+            Err(SyncError::Unsupported) => {
+                (MemberOutcome::Refused, Some(MemberRefusal::Unsupported))
+            }
+            Err(error) => return Err(sync_error(error)),
         })
+    }
+
+    /// Whether node `id`, paired with this hub and not revoked, has the
+    /// `memory` scope; `None` when no such node is paired.
+    fn memory_grant(&self, id: &str) -> Option<bool> {
+        let records = self.pairing.registry.list().ok()?;
+        records
+            .into_iter()
+            .find(|record| record.id == id && record.revoked_at.is_none())
+            .map(|record| record.scopes.contains(&Scope::Memory))
     }
 }

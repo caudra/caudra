@@ -47,7 +47,7 @@ use caudra_storage::memory_collections::{
 };
 use caudra_storage::memory_groups::{BodyChange, Holds};
 use caudra_storage::memory_journal::{
-    Forgot, MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, body_hash,
+    EntryOrigin, Forgot, MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, body_hash,
 };
 use caudra_storage::memory_sync::{
     Answer, AppliedOp, Collected, Erasure, Membership, Mirrored, NoteMeta, Outgoing, Queued,
@@ -169,6 +169,17 @@ impl Refusal {
             _ => forget,
         }
     }
+}
+
+/// Why the hub kept a collection it was asked to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The collection every project falls back to.
+    Fallback,
+    /// It holds notes, and the delete was not asked to take them too.
+    HoldsNotes,
+    /// This machine mirrors it from a hub of its own.
+    Mirrored,
 }
 
 /// What a node knows of one note: the hub version it holds, and the latest
@@ -784,6 +795,56 @@ impl HubSync {
             .remove_sync_member(collection.as_str(), node)?;
         tell_changed();
         Ok(removed)
+    }
+
+    /// Deletes shared `collection` while its row is still at
+    /// `expected_revision`: with `with_notes`, its notes first, each as a
+    /// delete made on purpose, then its row and every membership, so each
+    /// node it was shared with drops its mirror, then its folder.
+    pub fn delete(
+        &self,
+        collection: &Collection,
+        expected_revision: u64,
+        with_notes: bool,
+    ) -> Result<Result<(), Kept>, SyncError> {
+        if *collection == Collection::fallback() {
+            return Ok(Err(Kept::Fallback));
+        }
+        let _running = self.run();
+        let scope = collection.scope();
+        {
+            let journal = self.journal();
+            if journal.mirrors(collection.as_str())? {
+                return Ok(Err(Kept::Mirrored));
+            }
+            let current = journal
+                .collections()
+                .get(&scope)?
+                .ok_or_else(|| CollectionStoreError::NotFound(scope.clone()))?;
+            if current.revision != expected_revision {
+                return Err(CollectionStoreError::Stale {
+                    current: current.revision,
+                }
+                .into());
+            }
+        }
+        let store = MemoryStore::global(&self.state, collection)?;
+        let notes = store.listing()?.unwrap_or_default();
+        if !notes.is_empty() && !with_notes {
+            return Ok(Err(Kept::HoldsNotes));
+        }
+        for note in notes {
+            store.delete(&note.name, &EntryOrigin::External)?;
+        }
+        let journal = self.journal();
+        journal.collections().delete(&scope, expected_revision)?;
+        for node in journal.sync_members(collection.as_str())? {
+            journal.remove_sync_member(collection.as_str(), &node)?;
+        }
+        drop(journal);
+        remove_folder(&self.state, collection)?;
+        tell_changed();
+        Ok(Ok(()))
     }
 
     /// Forgets `node`, as its revocation does: it is a member of nothing.
