@@ -40,20 +40,20 @@ export function entryMatches(entry: Pick<LibraryEntry, "name" | "description">, 
   return words.every((word) => text.includes(word))
 }
 
-/** Whether `node` lets this page read its library, false until it answers or when it cannot be asked. */
-export function useLibraryReadable(node: NodeId | null): boolean {
+/** Read the advertised operations once for all capability-gated tabs. */
+export function useNodeOperations(node: NodeId | null) {
   const capabilities = useApp((state) => state.settingsClient)
-  const [readable, setReadable] = useState<{ node: NodeId; readable: boolean } | null>(null)
+  const [read, setRead] = useState<{ node: NodeId; operations: string[] } | null>(null)
   useEffect(() => {
     if (node === null) return
     const cancel = new AbortController()
     capabilities.operations(node, cancel.signal).then(
-      (operations) => { if (!cancel.signal.aborted) setReadable({ node, readable: operations.includes(LIBRARY_READ_OPERATION) }) },
+      (operations) => { if (!cancel.signal.aborted) setRead({ node, operations }) },
       () => undefined,
     )
     return () => cancel.abort()
   }, [capabilities, node])
-  return readable?.node === node && readable.readable
+  return read?.node === node ? read.operations : []
 }
 
 /** The skills, system prompts and commands of `node`, read again after each change. A delete goes against the revision

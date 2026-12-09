@@ -1,0 +1,90 @@
+import { expect, test } from "@playwright/test"
+import type { ChildProcess } from "node:child_process"
+import { readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+
+import { fieldLabel, P } from "../client/src/providers/text"
+import type { Providers } from "../client/src/providers/api"
+import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
+import { openServerPage } from "./settings"
+
+const COMMENT = "# Keep this context limit with the deployment notes."
+
+test("the hub edits provider defaults and TOML, and cannot delete a provider lent to a linked node", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const hub = await runtime()
+  const machine = await nodeMachine(hub, `providers-${info.project.name}`)
+  const label = `providers box ${info.project.name}`
+  const file = join(hub.env.XDG_CONFIG_HOME!, hub.env.CAUDRA_NAMESPACE!, "providers.toml")
+  const original = await readFile(file, "utf8")
+  let box: ChildProcess | undefined
+  try {
+    await signIn(page, hub)
+    await openServerPage(page, "nodes")
+    const linked = await linkNode(page, hub, machine, label)
+    box = linked.node
+    await page.goto("/hub/credentials")
+    await page.getByTestId("hub-add-provider").click()
+    await page.getByTestId("provider-name").fill(`E2E gateway ${info.project.name}`)
+    await page.getByTestId("provider-base-url").fill("https://gateway.example.com/v1")
+    await page.getByTestId("provider-models").fill("example-model")
+    await page.getByTestId("provider-key").fill("e2e-provider-test-key")
+    const created = page.waitForResponse((r) => r.url().endsWith("/api/hub-credentials/providers") && r.request().method() === "POST")
+    await page.getByTestId("provider-save").click()
+    const { provider: slug } = await (await created).json()
+    const row = page.locator(`[data-provider="${slug}"]`)
+    await expect(row.getByRole("button", { name: P.options })).toBeVisible()
+    const editor = page.getByTestId("provider-editor")
+    await row.getByRole("button", { name: P.options }).click()
+    await editor.getByLabel(fieldLabel("context_window"), { exact: true }).fill("65536")
+    await editor.getByRole("button", { name: P.save, exact: true }).click()
+    await expect(editor).toHaveCount(0)
+    const written = await readFile(file, "utf8")
+    expect(written).toContain("context_window = 65536")
+    await writeFile(file, written.replace(`[${slug}]`, `[${slug}]\n${COMMENT}`))
+
+    const listing = page.waitForResponse((response) => response.url().endsWith("/api/n/self/manage/providers") && response.request().method() === "GET")
+    await page.goto("/nodes/self/providers")
+    const { providers }: Providers = await (await listing).json()
+    const text = providers.find((p) => p.slug === slug)!.toml!
+    await row.getByRole("button", { name: P.edit, exact: true }).click()
+    await editor.getByRole("tab", { name: P.toml }).click()
+    const cm = editor.locator(".cm-content")
+    await expect(cm).toContainText(COMMENT)
+    await cm.click()
+    await page.keyboard.press("ControlOrMeta+a")
+    await page.keyboard.insertText(text.replace("65536", "98304"))
+    await editor.getByRole("button", { name: P.save, exact: true }).click()
+    await expect(editor).toHaveCount(0)
+    const saved = await readFile(file, "utf8")
+    expect(saved).toContain(COMMENT)
+    expect(saved).toContain("context_window = 98304")
+
+    const assign = async (on: boolean) => {
+      await page.goto(`/nodes/${linked.id}/credentials`)
+      await page.locator(`[data-credential^="${slug}/"]`).setChecked(on)
+      await page.getByTestId("save-hub-credentials").click()
+      await expect(page.getByTestId("node-hub-credentials-saved")).toBeVisible()
+    }
+    await assign(true)
+    await page.goto(`/nodes/${linked.id}/providers`)
+    await expect(async () => { await page.reload(); await expect(row.getByRole("button", { name: P.view })).toBeVisible({ timeout: 2_000 }) }).toPass({ timeout: 30_000 })
+    await row.getByRole("button", { name: P.view }).click()
+    await expect(editor.getByLabel(fieldLabel("context_window"), { exact: true })).toHaveValue("98304")
+    await page.goto("/hub/credentials")
+    await row.getByRole("button", { name: P.delete, exact: true }).click()
+    const deletion = page.getByRole("dialog")
+    await deletion.getByRole("checkbox", { name: P.deleteCredentials }).check()
+    await deletion.getByRole("button", { name: P.delete, exact: true }).click()
+    await expect(deletion.getByRole("alert")).toContainText(label)
+    await assign(false)
+    await page.goto("/hub/credentials")
+    await row.getByRole("button", { name: P.delete, exact: true }).click()
+    await deletion.getByRole("checkbox", { name: P.deleteCredentials }).check()
+    await deletion.getByRole("button", { name: P.delete, exact: true }).click()
+    await expect(row).toHaveCount(0)
+  } finally {
+    await stop(box)
+    await writeFile(file, original)
+  }
+})
