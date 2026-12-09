@@ -834,6 +834,19 @@ version = 12
 # Type: String. Default: unset.
 # url = <String>
 
+# Time every model response to learn how fast each model answers on each
+# server. Caudra keeps the timings and token counts, never the text, in the
+# state database. When off, nothing is timed or recorded. Takes effect after a
+# restart.
+# Type: bool.
+# measure_speed = true
+
+# Days until a timed response counts half as much toward a model's measured
+# speed. A shorter half-life follows a server that got faster or slower sooner.
+# Takes effect after a restart.
+# Type: u32, at least 1.
+# speed_half_life_days = 3
+
 [storage]
 
 # Max total log size (MB).

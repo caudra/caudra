@@ -35,10 +35,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::browser;
 use caudra_agent::tools::native::skill::{
@@ -77,6 +79,7 @@ const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact 
 const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const CREDENTIAL_ENV: &str = "CAUDRA_CREDENTIAL";
 /// What builds before the credentials rename read instead of [`CREDENTIAL_ENV`].
 const RETIRED_CREDENTIAL_ENV: &str = "CAUDRA_ACCOUNT";
@@ -115,6 +118,24 @@ fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result
         set_process_selection(&provider, Some(selection));
     }
     Ok(())
+}
+
+/// Times every model response this process streams, unless the global
+/// `[models] measure_speed` is off.
+fn install_speed_models(startup: &Startup, storage: StateDir) {
+    let models = match layer_global_settings(startup, |_| Ok(None))
+        .and_then(|settings| Ok(settings.models.resolve()?))
+    {
+        Ok(models) => models,
+        Err(error) => {
+            tracing::warn!(%error, "model speeds not measured: global settings unreadable");
+            return;
+        }
+    };
+    let half_life = Duration::from_secs(u64::from(models.speed_half_life_days) * SECONDS_PER_DAY);
+    if let Err(error) = SpeedModels::new(storage, half_life, models.measure_speed).install() {
+        tracing::warn!(%error, "model speeds not measured: no thread to fit them");
+    }
 }
 
 fn run_storage(persistent: StateDir, ephemeral: bool) -> Result<(StateDir, Option<EphemeralRoot>)> {
@@ -668,6 +689,9 @@ pub fn dispatch(
         }
         if let Err(error) = install_hub_choices(&storage) {
             tracing::warn!(%error, "shell commands ignore the hub's own choice of entry per name");
+        }
+        if !cli.ephemeral {
+            install_speed_models(&cli.startup, storage);
         }
     }
     apply_credential_overrides(&cli.credentials)?;
