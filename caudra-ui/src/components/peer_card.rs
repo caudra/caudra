@@ -621,7 +621,9 @@ fn commission_lines(commission: &Commission, lines: &mut Vec<Line<'static>>) {
         lines.push(Line::from(Span::styled(
             format!(
                 "{DUE_LABEL}{}",
-                deadline.to_zoned(TimeZone::system()).strftime(SENT_FORMAT)
+                deadline
+                    .to_zoned_datetime(TimeZone::system())
+                    .strftime(SENT_FORMAT)
             ),
             theme.tool_dim,
         )));
@@ -681,7 +683,7 @@ fn sent_at(ms: u64) -> String {
         .ok()
         .and_then(|ms| Timestamp::from_millisecond(ms).ok())
         .map(|at| {
-            at.to_zoned(TimeZone::system())
+            at.to_zoned_datetime(TimeZone::system())
                 .strftime(SENT_FORMAT)
                 .to_string()
         })

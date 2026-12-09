@@ -277,7 +277,11 @@ fn date_span(snapshot: &MemorySnapshot, first: u64, last: u64, leaf: bool) -> Op
 
 fn local_time(ms: i64, format: &str) -> Option<String> {
     let at = Timestamp::from_millisecond(ms).ok()?;
-    Some(at.to_zoned(TimeZone::system()).strftime(format).to_string())
+    Some(
+        at.to_zoned_datetime(TimeZone::system())
+            .strftime(format)
+            .to_string(),
+    )
 }
 
 /// One sentence placing the node in the mechanism, against the live view.

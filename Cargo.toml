@@ -337,7 +337,7 @@ unicode-segmentation = "1"
 similar = { version = "3", features = ["inline", "unicode"] }
 jsonrepair = { version = "0.1", default-features = false, features = ["serde"] }
 jsonschema = { version = "0.65.0", default-features = false }
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system"] }
 keyring = "4"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -539,7 +539,8 @@ impl RetentionSweeper {
                         Err(RecvTimeoutError::Timeout) => {}
                         Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
                     }
-                    if let Err(error) = sweep_if_due(&storage, &policy, &jiff::Zoned::now()) {
+                    if let Err(error) = sweep_if_due(&storage, &policy, &jiff::ZonedDateTime::now())
+                    {
                         tracing::warn!(%error, "retention sweep failed");
                     }
                     delay = SWEEP_POLL_INTERVAL.min(policy.interval);

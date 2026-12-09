@@ -70,7 +70,8 @@ image = { version = "0.25", default-features = false, features = ["gif", "ico", 
 indexmap = { version = "2", features = ["rayon", "serde"] }
 inout = { version = "0.2", default-features = false, features = ["block-padding"] }
 itertools = { version = "0.14" }
-jiff = { version = "0.2", default-features = false, features = ["serde", "tz-system", "tzdb-bundle-always", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+jiff = { version = "1", features = ["serde", "tzdb-bundle-always"] }
+jiff-core = { version = "1", default-features = false, features = ["std", "tz-fat"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 litemap = { version = "0.8", default-features = false, features = ["serde"] }
 lock_api = { version = "0.4", features = ["arc_lock"] }
@@ -198,7 +199,8 @@ image = { version = "0.25", default-features = false, features = ["gif", "ico", 
 indexmap = { version = "2", features = ["rayon", "serde"] }
 inout = { version = "0.2", default-features = false, features = ["block-padding"] }
 itertools = { version = "0.14" }
-jiff = { version = "0.2", default-features = false, features = ["serde", "tz-system", "tzdb-bundle-always", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
+jiff = { version = "1", features = ["serde", "tzdb-bundle-always"] }
+jiff-core = { version = "1", default-features = false, features = ["std", "tz-fat"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 litemap = { version = "0.8", default-features = false, features = ["serde"] }
 lock_api = { version = "0.4", features = ["arc_lock"] }

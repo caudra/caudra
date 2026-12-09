@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_workspace::RecordHolder;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use serde::Serialize;
 use tracing::{info, warn};
 
@@ -235,7 +235,7 @@ pub fn plan(
     policy: KeepPolicy,
     group_by: GroupBy,
     directory: Option<&str>,
-    now: &Zoned,
+    now: &ZonedDateTime,
 ) -> Result<Plan, SessionError> {
     let facts = database.session_facts(directory)?;
     let groups = retention::apply(&policy, group_by, facts, now)
@@ -467,7 +467,7 @@ pub fn prune(
 pub fn sweep_if_due(
     state_dir: &StateDir,
     policy: &SweepPolicy,
-    now: &Zoned,
+    now: &ZonedDateTime,
 ) -> Result<Option<SweepReport>, SessionError> {
     if policy.interval.is_zero() {
         return Ok(None);
@@ -762,14 +762,14 @@ mod tests {
         (temp, state_dir)
     }
 
-    fn now() -> Zoned {
+    fn now() -> ZonedDateTime {
         date(2025, 5, 3)
             .at(12, 0, 0, 0)
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .unwrap()
     }
 
-    fn epoch(now: &Zoned, days_ago: i64) -> u64 {
+    fn epoch(now: &ZonedDateTime, days_ago: i64) -> u64 {
         u64::try_from(now.timestamp().as_second() - days_ago * 24 * 60 * 60).unwrap()
     }
 

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::AddAssign;
 
 use jiff::tz::TimeZone;
-use jiff::{Span, Timestamp, Zoned};
+use jiff::{Span, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -104,17 +104,20 @@ impl Split {
 }
 
 impl Step {
-    fn start(&self, second: i64, tz: &TimeZone) -> Result<Zoned, jiff::Error> {
-        let local = Timestamp::from_second(second)?.to_zoned(tz.clone());
+    fn start(&self, second: i64, tz: &TimeZone) -> Result<ZonedDateTime, jiff::Error> {
+        let local = Timestamp::from_second(second)?.to_zoned_datetime(tz.clone());
         let date = local.date();
         match self {
             Self::Hour => local.with().minute(0).second(0).build(),
             Self::Day => local.start_of_day(),
             Self::Week => date
                 .checked_sub(Span::new().days(date.weekday().to_monday_zero_offset()))?
-                .to_zoned(tz.clone())?
+                .to_zoned_datetime(tz.clone())?
                 .start_of_day(),
-            Self::Month => date.first_of_month().to_zoned(tz.clone())?.start_of_day(),
+            Self::Month => date
+                .first_of_month()
+                .to_zoned_datetime(tz.clone())?
+                .start_of_day(),
         }
     }
 
@@ -877,7 +880,7 @@ fn month_label(bucket_start: i64) -> String {
         |_| bucket_start.to_string(),
         |timestamp| {
             timestamp
-                .to_zoned(TimeZone::system())
+                .to_zoned_datetime(TimeZone::system())
                 .strftime(MONTH_FORMAT)
                 .to_string()
         },

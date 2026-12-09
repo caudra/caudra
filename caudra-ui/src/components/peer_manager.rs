@@ -19,7 +19,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -968,7 +968,11 @@ impl PeerManager {
                         sessions.first().map(|peer| peer.target.clone());
                 }
                 self.sessions = Some(sessions);
-                self.refreshed_at = Some(Zoned::now().strftime(REFRESH_TIME_FORMAT).to_string());
+                self.refreshed_at = Some(
+                    ZonedDateTime::now()
+                        .strftime(REFRESH_TIME_FORMAT)
+                        .to_string(),
+                );
                 self.discovery_error = None;
             }
             Err(error) => self.discovery_error = Some(literal(&error, false)),
@@ -3371,7 +3375,7 @@ fn local_time(ms: u64) -> String {
             || UNAVAILABLE.to_owned(),
             |timestamp| {
                 timestamp
-                    .to_zoned(TimeZone::system())
+                    .to_zoned_datetime(TimeZone::system())
                     .strftime(HISTORY_TIME_FORMAT)
                     .to_string()
             },

@@ -2558,7 +2558,7 @@ fn history_hits(candidates: &[Value]) -> Result<Vec<HistoryHit>, &'static str> {
                 .date
                 .parse::<civil::Date>()
                 .ok()
-                .and_then(|date| date.to_zoned(TimeZone::UTC).ok())
+                .and_then(|date| date.to_zoned_datetime(TimeZone::UTC).ok())
                 .and_then(|day| u64::try_from(day.timestamp().as_millisecond()).ok())
                 .ok_or(EXCERPT_INVALID)?;
             Ok(HistoryHit {

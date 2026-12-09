@@ -325,7 +325,8 @@ fn server_delay(headers: &HeaderMap, now: SystemTime) -> Option<Option<Duration>
             .and_then(|value| match value.parse() {
                 Ok(seconds) => Duration::try_from_secs_f64(seconds).ok(),
                 Err(_) => {
-                    let retry_at = SystemTime::from(HTTP_DATE.parse_timestamp(value).ok()?);
+                    let retry_at =
+                        SystemTime::try_from(HTTP_DATE.parse_timestamp(value).ok()?).ok()?;
                     Some(retry_at.duration_since(now).unwrap_or_default())
                 }
             }),

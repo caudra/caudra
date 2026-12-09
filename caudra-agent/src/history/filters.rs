@@ -117,7 +117,7 @@ pub fn parse_iso_time(written: &str) -> Option<u64> {
             written
                 .parse::<civil::DateTime>()
                 .ok()
-                .and_then(|datetime| datetime.to_zoned(TimeZone::UTC).ok())
+                .and_then(|datetime| datetime.to_zoned_datetime(TimeZone::UTC).ok())
                 .map(|zoned| zoned.timestamp())
         })
         .and_then(|timestamp| u64::try_from(timestamp.as_millisecond()).ok())
