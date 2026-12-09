@@ -881,7 +881,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let mut builder = Builder::new();
+            let builder = &mut Builder::new();
             #[cfg(unix)]
             builder.permissions(Permissions::from_mode(PRIVATE_DIRECTORY_MODE));
             let root = builder.tempdir().unwrap();

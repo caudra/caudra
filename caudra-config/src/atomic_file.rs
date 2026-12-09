@@ -209,6 +209,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use tempfile::TempDir;
+    #[cfg(unix)]
     use test_case::test_case;
 
     use super::{AtomicFileError, Locking, commit, commit_after, read, revision_of};

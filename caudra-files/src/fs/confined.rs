@@ -1072,10 +1072,10 @@ mod tests {
 
     use super::{
         Error, MAX_DRAWING_BYTES, MAX_FILE_BYTES, NOT_A_FILE, PARENT_IS_FILE, Root, SaveError,
-        TEMPORARY_PREFIX, Target, WalkedKind, open_no_follow,
+        TEMPORARY_PREFIX, Target, open_no_follow,
     };
     #[cfg(unix)]
-    use super::{MAX_DELETE_DEPTH, TOO_DEEP};
+    use super::{MAX_DELETE_DEPTH, TOO_DEEP, WalkedKind};
 
     const FILE: &str = "new.txt";
     #[cfg(unix)]

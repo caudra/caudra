@@ -829,7 +829,7 @@ fn warning_due(warnings: &mut HashMap<PathBuf, Instant>, subject: &Path, now: In
 /// own, so the private files in it open.
 #[cfg(test)]
 pub(crate) fn private_state() -> TempDir {
-    let mut builder = Builder::new();
+    let builder = &mut Builder::new();
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(PRIVATE_MODE));
     builder.tempdir().unwrap()

@@ -1,4 +1,6 @@
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +68,9 @@ const BEARER_TOKEN: &str = "Bearer ghp_canary4711";
 const TITLE: &str = "Fix the thing";
 const DRAFT_TITLE: &str = "Draft: Fix the thing";
 const OAUTH_SET: &str = "true";
+#[cfg(unix)]
 const GLAB_TOKEN: &str = "glpat-fromglab";
+#[cfg(unix)]
 const STATUS_MARK: &str = "status-checked";
 const OK: u16 = 200;
 const OLD_LINE: &str = "fn old() {}\n";

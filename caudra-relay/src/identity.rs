@@ -212,7 +212,7 @@ pub(crate) fn save_new(path: &Path, pem: &str) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new(CURRENT_DIRECTORY));
-    let mut builder = Builder::new();
+    let builder = &mut Builder::new();
     #[cfg(unix)]
     builder.permissions(Permissions::from_mode(IDENTITY_FILE_MODE));
     let mut file = builder.tempfile_in(directory)?;
