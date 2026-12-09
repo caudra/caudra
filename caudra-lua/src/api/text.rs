@@ -44,7 +44,7 @@ mod tests {
     const CODE_MARKDOWN: &str = "```rust\nlet first = 1;\n\n  let second = 2;\n```";
 
     #[test_case(SPANNED_CODE, CODE_MARKDOWN; "highlighted_code_newlines")]
-    #[test_case("<p>Fish &amp; chips: <a href='/source'>details</a>.</p>", "Fish & chips: [details](/source)."; "entities_and_links")]
+    #[test_case("<p>Fish &amp; chips: <a href='/source'>details</a>.</p>", r"Fish \& chips: [details](/source)."; "entities_and_links")]
     #[test_case("<pre><code>`````\nexample\n`````</code></pre>", "``````\n`````\nexample\n`````\n``````"; "noncolliding_code_fence")]
     fn html_conversion_returns_markdown_and_no_error(html: &str, expected: &str) {
         let lua = Lua::new();

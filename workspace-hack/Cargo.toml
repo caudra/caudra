@@ -22,8 +22,7 @@ workspace = true
 aho-corasick = { version = "1" }
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
-bit-set-a6292c17cd707f01 = { package = "bit-set", version = "0.11" }
-bit-set-c38e5c1d305a1b54 = { package = "bit-set", version = "0.8" }
+bit-set = { version = "0.11" }
 bit-vec = { version = "0.10" }
 bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
 bstr = { version = "1", features = ["serde"] }
@@ -86,7 +85,7 @@ once_cell = { version = "1" }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf = { version = "0.13", features = ["macros"] }
-phf_shared = { version = "0.13" }
+phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm", "sse"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
@@ -148,8 +147,7 @@ zune-jpeg = { version = "0.5" }
 aho-corasick = { version = "1" }
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
-bit-set-a6292c17cd707f01 = { package = "bit-set", version = "0.11" }
-bit-set-c38e5c1d305a1b54 = { package = "bit-set", version = "0.8" }
+bit-set = { version = "0.11" }
 bit-vec = { version = "0.10" }
 bitflags = { version = "2", default-features = false, features = ["serde", "std"] }
 bstr = { version = "1", features = ["serde"] }
@@ -215,7 +213,7 @@ once_cell = { version = "1" }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
 phf = { version = "0.13", features = ["macros"] }
-phf_shared = { version = "0.13" }
+phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm", "sse"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
