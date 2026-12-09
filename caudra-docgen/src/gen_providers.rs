@@ -434,6 +434,18 @@ providers = ["anthropic", "openai"]
 {provider_order_fields}
 See [Across providers](/docs/credentials/#across-providers) for which model the conversation moves to and when it comes back.
 
+### Editing in the web UI
+
+With the experimental [web server](/docs/serve/), a machine's **Providers** tab edits this file, on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). Its editor has a **Form** tab built from the fields above and an **Edit as TOML** tab that shows the provider's tables as written. [Node providers](/docs/serve/#node-providers) describes the tab and its routes.
+
+- A save keeps the file's comments and layout, and puts the provider's tables where they stood.
+- A built-in provider's form shows only the keys a built-in reads. The machine refuses a save that sets a key the built-in ignores, and keeps one the table already sets unless the save changes its value.
+- `api_key` goes one way. The form keeps the saved key while its field stays empty, and the text shows a written key as `api_key = "<hidden>"`, which keeps it. Only a key that is one whole `{{env:}}` or `{{file:}}` reference shows as written.
+- The machine refuses a save that moves `base_url` to another origin while the written key stays. A saved credential or a key read from a variable goes to the new origin only once you allow it.
+- On a hub, the machine refuses a save that would stop the hub lending a provider to the nodes that hold it.
+- `credentials` and `switching` stay as written. Change them with [`/credentials`](/docs/credentials/) or a machine's **Credentials** tab.
+- A custom provider the managing hub lends shows read-only. The node holds it in memory and never writes it to this file.
+
 ### Decision endpoints
 
 The optional typed decision engine behind [Auto mode](/docs/permissions/#auto-mode) and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.

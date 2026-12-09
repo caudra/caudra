@@ -121,6 +121,10 @@ impl ReasoningOptions {
         self.0.is_empty()
     }
 
+    pub fn options(&self) -> &[ReasoningOption] {
+        &self.0
+    }
+
     /// Levels the model accepts, in declaration order. Empty when the model
     /// exposes only a toggle or a budget.
     pub fn efforts(&self) -> &[String] {

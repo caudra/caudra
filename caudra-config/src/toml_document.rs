@@ -1,9 +1,16 @@
 //! Edits to TOML files a user also writes by hand. Each change lands in the
 //! parsed document, so comments, quoting and order outside it survive.
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 use serde::ser::Error as _;
-use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, TomlError, Value};
+use toml_edit::{
+    ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, TomlError, Value,
+};
+
+/// The key that names an entry of an array of tables, such as a model.
+const ID_KEY: &str = "id";
 
 /// `value` rendered by serde as a table that belongs to no document yet.
 #[expect(
@@ -21,7 +28,9 @@ pub(crate) fn to_table(value: &impl Serialize) -> Result<Table, toml::ser::Error
 
 /// Brings `current` from `previous` to `desired`, touching only what changed.
 /// A key whose rendering did not change keeps its formatting, a replaced value
-/// keeps its comments, and an inline table stays inline.
+/// keeps its comments, and an inline table stays inline. A key neither
+/// rendering holds, such as one written with its default value or one no
+/// field reads, stays as written.
 pub(crate) fn merge_table(
     current: &mut dyn TableLike,
     previous: &dyn TableLike,
@@ -30,7 +39,7 @@ pub(crate) fn merge_table(
     let dropped: Vec<String> = current
         .iter()
         .map(|(key, _)| key)
-        .filter(|key| !desired.contains_key(key))
+        .filter(|key| previous.contains_key(key) && !desired.contains_key(key))
         .map(str::to_owned)
         .collect();
     for key in dropped {
@@ -56,6 +65,13 @@ pub(crate) fn merge_item(
         (Some(Item::Value(existing)), Item::Value(desired)) if !existing.is_inline_table() => {
             replace_value(existing, desired.clone());
         }
+        (Some(Item::ArrayOfTables(existing)), Item::ArrayOfTables(desired)) => {
+            merge_array(
+                existing,
+                previous.and_then(Item::as_array_of_tables),
+                desired,
+            );
+        }
         (Some(existing), desired) if existing.is_table_like() && desired.is_table_like() => {
             let empty = Table::new();
             let previous = previous.and_then(Item::as_table_like).unwrap_or(&empty);
@@ -74,6 +90,122 @@ pub(crate) fn merge_item(
             let mut item = desired.clone();
             detach(&mut item);
             parent.insert(key, item);
+        }
+    }
+}
+
+/// Brings an array of tables from `previous` to `desired`. Entries that each
+/// name an [`ID_KEY`] pair by it, so an entry keeps its comments wherever
+/// it moves and whatever comes or goes around it. Others pair by place
+/// while the length holds, else the array is replaced, its first entry
+/// keeping the comments above the first one written.
+fn merge_array(
+    existing: &mut ArrayOfTables,
+    previous: Option<&ArrayOfTables>,
+    desired: &ArrayOfTables,
+) {
+    if let Some(merged) = merged_by_id(existing, previous, desired) {
+        *existing = merged;
+        return;
+    }
+    if let Some(previous) = previous
+        && previous.len() == existing.len()
+        && existing.len() == desired.len()
+    {
+        for ((current, previous), wanted) in
+            existing.iter_mut().zip(previous.iter()).zip(desired.iter())
+        {
+            merge_table(current, previous, wanted);
+        }
+        return;
+    }
+    let position = existing.iter().filter_map(Table::position).min();
+    let mut replaced = desired.clone();
+    for table in replaced.iter_mut() {
+        detach_table(table);
+        reposition(table, position);
+    }
+    if let (Some(first), Some(written)) = (replaced.iter_mut().next(), existing.iter().next()) {
+        *first.decor_mut() = written.decor().clone();
+    }
+    *existing = replaced;
+}
+
+/// `desired` with each entry `existing` holds under the same id merged into
+/// the one written, in `desired`'s order, `None` unless every entry of both
+/// names a distinct id. Kept entries take the places the kept ones stood in,
+/// in their new order, and a new entry the place of the entry before it.
+fn merged_by_id(
+    existing: &ArrayOfTables,
+    previous: Option<&ArrayOfTables>,
+    desired: &ArrayOfTables,
+) -> Option<ArrayOfTables> {
+    let existing_ids = ids(existing)?;
+    let desired_ids = ids(desired)?;
+    let previous = previous.and_then(|previous| Some((previous, ids(previous)?)));
+    let mut places: Vec<isize> = existing
+        .iter()
+        .zip(&existing_ids)
+        .filter(|(_, id)| desired_ids.contains(id))
+        .filter_map(|(table, _)| table.position())
+        .collect();
+    places.sort_unstable();
+    let mut at = places.first().copied();
+    let mut places = places.into_iter();
+    let empty = Table::new();
+    let mut merged = ArrayOfTables::new();
+    for (wanted, id) in desired.iter().zip(&desired_ids) {
+        let table = match existing_ids.iter().position(|kept| kept == id) {
+            Some(index) => {
+                let mut kept = existing.get(index)?.clone();
+                let before = previous
+                    .as_ref()
+                    .and_then(|(tables, ids)| tables.get(ids.iter().position(|old| old == id)?))
+                    .unwrap_or(&empty);
+                merge_table(&mut kept, before, wanted);
+                if kept.position().is_some()
+                    && let Some(place) = places.next()
+                {
+                    at = Some(place);
+                    if kept.position() != at {
+                        reposition(&mut kept, at);
+                    }
+                }
+                kept
+            }
+            None => {
+                let mut added = wanted.clone();
+                detach_table(&mut added);
+                reposition(&mut added, at);
+                added
+            }
+        };
+        merged.push(table);
+    }
+    Some(merged)
+}
+
+/// The [`ID_KEY`] of each table, `None` unless each names a distinct one.
+fn ids(tables: &ArrayOfTables) -> Option<Vec<&str>> {
+    let ids: Vec<&str> = tables
+        .iter()
+        .map(|table| table.get(ID_KEY).and_then(Item::as_str))
+        .collect::<Option<_>>()?;
+    let distinct: HashSet<&&str> = ids.iter().collect();
+    (distinct.len() == ids.len()).then_some(ids)
+}
+
+/// Puts `table` and every table below it at `position`, so they render
+/// together, after the tables before it.
+pub(crate) fn reposition(table: &mut Table, position: Option<isize>) {
+    table.set_position(position);
+    for (_, child) in table.iter_mut() {
+        match child {
+            Item::Table(child) => reposition(child, position),
+            Item::ArrayOfTables(children) => children
+                .iter_mut()
+                .for_each(|child| reposition(child, position)),
+            Item::None | Item::Value(_) => {}
         }
     }
 }
@@ -240,6 +372,92 @@ mod tests {
         assert_eq!(
             merged(&current, previous, desired),
             format!("[a]\ny = 2 {KEPT_COMMENT}\n"),
+            "{COMMENT_LOST}"
+        );
+    }
+
+    #[test]
+    fn an_array_of_tables_of_the_same_length_merges_entry_by_entry() {
+        let current = format!("[[a]]\nx = 1\n\n{KEPT_COMMENT}\n[[a]]\nx = 2 {KEPT_COMMENT}\n");
+        let previous = "[[a]]\nx = 1\n\n[[a]]\nx = 2\n";
+        let desired = "[[a]]\nx = 1\n\n[[a]]\nx = 3\n";
+
+        assert_eq!(
+            merged(&current, previous, desired),
+            format!("[[a]]\nx = 1\n\n{KEPT_COMMENT}\n[[a]]\nx = 3 {KEPT_COMMENT}\n"),
+            "{COMMENT_LOST}"
+        );
+    }
+
+    #[test]
+    fn entries_with_ids_keep_their_comments_as_entries_come_and_go() {
+        let current = format!(
+            "[[m]]\nid = \"a\"\nx = 1 {KEPT_COMMENT}\n\n# about b\n[[m]]\nid = \"b\"\nx = 2\n"
+        );
+        let previous = "[[m]]\nid = \"a\"\nx = 1\n\n[[m]]\nid = \"b\"\nx = 2\n";
+        let desired = "[[m]]\nid = \"b\"\nx = 2\n\n[[m]]\nid = \"c\"\nx = 3\n";
+
+        assert_eq!(
+            merged(&current, previous, desired),
+            "\n# about b\n[[m]]\nid = \"b\"\nx = 2\n\n[[m]]\nid = \"c\"\nx = 3\n",
+            "{COMMENT_LOST}"
+        );
+    }
+
+    #[test]
+    fn a_new_entry_keeps_the_comments_of_the_others() {
+        let current = format!("{KEPT_COMMENT}\n[[m]]\nid = \"a\"\nx = 1 {KEPT_COMMENT}\n");
+        let previous = "[[m]]\nid = \"a\"\nx = 1\n";
+        let desired = "[[m]]\nid = \"a\"\nx = 1\n\n[[m]]\nid = \"b\"\nx = 2\n";
+
+        assert_eq!(
+            merged(&current, previous, desired),
+            format!(
+                "{KEPT_COMMENT}\n[[m]]\nid = \"a\"\nx = 1 {KEPT_COMMENT}\n\n[[m]]\nid = \"b\"\nx = 2\n"
+            ),
+            "{COMMENT_LOST}"
+        );
+    }
+
+    #[test]
+    fn reordered_entries_take_their_comments_with_them() {
+        let current =
+            "# about a\n[[m]]\nid = \"a\"\nx = 1\n\n# about b\n[[m]]\nid = \"b\"\nx = 2\n";
+        let previous = "[[m]]\nid = \"a\"\nx = 1\n\n[[m]]\nid = \"b\"\nx = 2\n";
+        let desired = "[[m]]\nid = \"b\"\nx = 2\n\n[[m]]\nid = \"a\"\nx = 1\n";
+
+        let rendered = merged(current, previous, desired);
+
+        assert_eq!(
+            rendered,
+            "\n# about b\n[[m]]\nid = \"b\"\nx = 2\n# about a\n[[m]]\nid = \"a\"\nx = 1\n",
+            "{COMMENT_LOST}"
+        );
+        assert_eq!(document(&rendered)["m"][0]["id"].as_str(), Some("b"));
+    }
+
+    #[test]
+    fn a_longer_array_without_ids_keeps_the_comment_above_it() {
+        let current = format!("{KEPT_COMMENT}\n[[a]]\nx = 1\n");
+        let previous = "[[a]]\nx = 1\n";
+        let desired = "[[a]]\nx = 1\n\n[[a]]\nx = 2\n";
+
+        assert_eq!(
+            merged(&current, previous, desired),
+            format!("{KEPT_COMMENT}\n[[a]]\nx = 1\n\n[[a]]\nx = 2\n"),
+            "{COMMENT_LOST}"
+        );
+    }
+
+    #[test]
+    fn a_key_neither_rendering_holds_stays() {
+        let current = format!("[a]\nx = 1\nunread = 2 {KEPT_COMMENT}\n");
+        let previous = "[a]\nx = 1\n";
+        let desired = "[a]\nx = 3\n";
+
+        assert_eq!(
+            merged(&current, previous, desired),
+            format!("[a]\nx = 3\nunread = 2 {KEPT_COMMENT}\n"),
             "{COMMENT_LOST}"
         );
     }

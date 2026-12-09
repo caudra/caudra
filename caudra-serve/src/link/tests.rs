@@ -536,6 +536,7 @@ impl TestNode {
                 model_tests: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
+                hub_links: None,
                 tuis: None,
                 library: test_library_roots(state_dir.persistent_path()),
             }));

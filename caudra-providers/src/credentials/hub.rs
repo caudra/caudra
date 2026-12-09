@@ -4,7 +4,7 @@
 //! [`HubCredentials`] its link client installs, and only the hub ever
 //! refreshes a token.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -13,7 +13,8 @@ use caudra_config::decisions::DecisionEndpoint;
 use caudra_config::embeddings::EmbeddingEndpoint;
 use caudra_config::named_endpoint::ModelClass;
 use caudra_config::providers::{
-    Protocol, ProvidersConfig, builtin_provider, custom_provider_def, replace_hub_defined,
+    ModelDef, ModelFields, ModelPurpose, Protocol, ProviderDef, ProvidersConfig, PurposeModels,
+    builtin_provider, replace_hub_defined,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::OAuthTokens;
@@ -88,35 +89,63 @@ pub fn stored_leasable(
 }
 
 /// A custom provider of the hub's own, as a node it lends the provider's
-/// credentials to builds them: everything but a key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// credentials to builds them: its definition but for how it signs in.
+#[derive(Debug, Clone)]
 pub struct CustomProvider {
     pub slug: String,
     pub name: String,
     pub protocol: Protocol,
     pub base_url: String,
-    /// The models it declares, none when the node asks the endpoint.
-    pub models: Vec<String>,
+    /// Whether the node asks the endpoint which models it serves.
+    pub discover_models: bool,
+    pub default_model: Option<String>,
+    pub purposes: HashMap<ModelPurpose, PurposeModels>,
+    pub model_defaults: Option<ModelFields>,
+    pub models: Vec<ModelDef>,
+}
+
+impl CustomProvider {
+    /// What `definition` lends under `slug`, `None` without a protocol or a
+    /// base URL.
+    pub fn of(slug: &str, definition: &ProviderDef) -> Option<Self> {
+        Some(Self {
+            slug: slug.to_owned(),
+            name: definition
+                .display_name
+                .clone()
+                .unwrap_or_else(|| slug.to_owned()),
+            protocol: definition.protocol?,
+            base_url: definition.base_url.clone()?,
+            discover_models: definition.discover_models,
+            default_model: definition.default_model.clone(),
+            purposes: definition.purposes.clone(),
+            model_defaults: definition.model_defaults.clone(),
+            models: definition.models.clone(),
+        })
+    }
+
+    /// The definition a node holds: no key, no variable to read one from,
+    /// and no credential of its own, so it signs in only with what the hub
+    /// lends.
+    pub fn definition(self) -> ProviderDef {
+        ProviderDef {
+            display_name: Some(self.name),
+            protocol: Some(self.protocol),
+            base_url: Some(self.base_url),
+            default_model: self.default_model,
+            discover_models: self.discover_models,
+            model_defaults: self.model_defaults,
+            purposes: self.purposes,
+            models: self.models,
+            ..ProviderDef::default()
+        }
+    }
 }
 
 /// `provider` as one of the custom providers `config` defines, `None` for
 /// one Caudra or the catalog knows, or one a hub defined.
 pub fn custom_provider(config: &ProvidersConfig, provider: &str) -> Option<CustomProvider> {
-    let definition = custom::own_definition(provider, config)?;
-    Some(CustomProvider {
-        slug: provider.to_owned(),
-        name: definition
-            .display_name
-            .clone()
-            .unwrap_or_else(|| provider.to_owned()),
-        protocol: definition.protocol?,
-        base_url: definition.base_url.clone()?,
-        models: definition
-            .models
-            .iter()
-            .map(|model| model.id.clone())
-            .collect(),
-    })
+    CustomProvider::of(provider, custom::own_definition(provider, config)?)
 }
 
 /// Whether this machine answers to `slug` without a hub: a built-in, a
@@ -130,6 +159,17 @@ pub fn names_own_provider(slug: &str) -> bool {
         || (config.get(slug).is_some() && !config.is_hub_defined(slug))
 }
 
+/// Whether a built-in or dynamic provider answers to `slug`, so its
+/// `providers.toml` table changes that provider rather than defining one.
+pub fn built_in(slug: &str) -> bool {
+    custom::answers_itself(slug)
+}
+
+/// The hub credentials this node may use, as last told, none without a hub.
+pub fn hub_assignments() -> Vec<HubAssignment> {
+    hub_leases().map_or_else(Vec::new, |hub| hub.assigned())
+}
+
 /// Makes `defined` the providers the managing hub defines, in this
 /// process's memory only, and answers the slugs that came or went, whose
 /// pools the caller rebuilds with [`super::invalidate`]. Each signs in only
@@ -137,17 +177,7 @@ pub fn names_own_provider(slug: &str) -> bool {
 pub fn define_hub_providers(defined: Vec<CustomProvider>) -> HashSet<String> {
     let defined: BTreeMap<_, _> = defined
         .into_iter()
-        .map(|provider| {
-            let definition = custom_provider_def(
-                &provider.slug,
-                provider.name,
-                provider.protocol,
-                provider.base_url,
-                provider.models,
-                false,
-            );
-            (provider.slug, definition)
-        })
+        .map(|provider| (provider.slug.clone(), provider.definition()))
         .collect();
     let mut slugs: HashSet<String> = defined.keys().cloned().collect();
     slugs.extend(replace_hub_defined(defined).into_keys());
@@ -564,7 +594,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use caudra_config::providers::{base_url_env_var, save_custom_provider};
+    use caudra_config::providers::{base_url_env_var, custom_provider_def, save_custom_provider};
     use caudra_storage::auth::{KeyOrigin, ProviderCredentials};
     use caudra_storage::credentials::{AccountIdentity, StoredCredential, save_credential};
     use serde_json::Value;
@@ -911,13 +941,15 @@ mod tests {
             );
             return;
         }
-        define_hub_providers(vec![CustomProvider {
-            slug: HUB_SLUG.into(),
-            name: HUB_SLUG.into(),
-            protocol: Protocol::Openai,
-            base_url: HUB_URL.into(),
-            models: vec![MODEL.into()],
-        }]);
+        let defined = custom_provider_def(
+            HUB_SLUG,
+            HUB_SLUG.into(),
+            Protocol::Openai,
+            HUB_URL.into(),
+            vec![MODEL.into()],
+            false,
+        );
+        define_hub_providers(vec![CustomProvider::of(HUB_SLUG, &defined).unwrap()]);
         let lent = ResolvedCredential {
             id: CredentialId::new(HUB_SLUG, CredentialName::new(CREDENTIAL).unwrap()),
             secret: CredentialSecret::ApiKey {

@@ -7,6 +7,7 @@ import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
 import { envClient, type EnvClient } from "@/env/api"
 import { libraryClient, type LibraryClient } from "@/library/api"
+import { providersClient } from "@/providers/api"
 import { credentialsWriter, fetchCredentials, refreshCredentials, type CredentialsWriter } from "@/credentials/api"
 import type { CredentialsClient } from "@/credentials/fleet"
 import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
@@ -125,6 +126,7 @@ export type AppState = ShellState &
     mcpClient: McpClient
     envClient: EnvClient
     libraryClient: LibraryClient
+    providersClient: ReturnType<typeof providersClient>
     usageClient: UsageClient
   }
 export type AppStore = StoreApi<AppState>
@@ -166,6 +168,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     mcpClient: mcpClient(deps.fetch, deps.storage),
     envClient: envClient(deps.fetch, deps.storage),
     libraryClient: libraryClient(deps.fetch, deps.storage),
+    providersClient: providersClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
