@@ -433,7 +433,7 @@ tar = "0.4.46"
 hayro = { version = "=0.7.1", default-features = false }
 hayro-interpret = { version = "=0.7.0", default-features = false }
 kurbo = "=0.13.1"
-office_oxide = { version = "=0.1.15", default-features = false }
+office_oxide = { version = "=0.1.17", default-features = false }
 typst = "=0.15.1"
 typst-assets = "=0.15.1"
 typst-kit = { version = "=0.15.1", default-features = false }
