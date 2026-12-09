@@ -207,6 +207,10 @@ export const APPS_REPUBLISH_PROMPT = "Publish the tally app again."
 export const APPS_REPUBLISH_REPLY = "The tally app has a new revision."
 /** The draft directory of the app the apps spec writes, relative to the session's project. */
 export const APPS_DRAFT = "tally"
+export const APPS_MCP_PROMPT = "Publish the tracker app."
+export const APPS_MCP_REPLY = "The tracker app is published."
+/** The draft directory of the app with an MCP role, relative to the session's project. */
+export const APPS_MCP_DRAFT = "tracker"
 export const SHEET_PROMPT = "Start the budget workbook, then raise the rent."
 export const SHEET_REPLY = "The budget workbook has the new rent."
 export const SHEET_BOOK = "budget.xlsx"
@@ -606,6 +610,10 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: APPS_REPUBLISH_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `return await apps.publish(${JSON.stringify(APPS_DRAFT)})` } } },
     { text: APPS_REPUBLISH_REPLY },
+  ] },
+  { prompt: APPS_MCP_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `return await apps.publish(${JSON.stringify(APPS_MCP_DRAFT)})` } } },
+    { text: APPS_MCP_REPLY },
   ] },
   { prompt: SHEET_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `const book = await sheet.create(${JSON.stringify(SHEET_BOOK)}, { sheets: ["Q1"] })\nreturn await sheet.write(book, "Q1!A1", ${JSON.stringify(SHEET_GRID)})` } } },

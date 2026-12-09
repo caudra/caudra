@@ -9,6 +9,7 @@ import { byteSize } from "@/chat/tools/output"
 import { useAppDetail, useAppRuns } from "@/headless/use-apps"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
+import { MCP_SERVERS } from "@/mcp-servers/text"
 import { useApp } from "@/store"
 import { appPageHref } from "#web/apps/app-view"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
@@ -41,6 +42,7 @@ export const UNINSTALL_DETAIL =
 export const NOTHING_NEEDS_ATTENTION = "Nothing needs attention."
 export const NO_CONNECTIONS = "This app uses no connections."
 export const LOADING_APP = "Loading app…"
+export const OPEN_MCP_SERVERS = `Open ${MCP_SERVERS}`
 export const UNINSTALL_MOVED = "The app changed since this page read it. Check it again before you uninstall it."
 const BINDING_STATUS: Record<AppBinding["status"], { label: string; tone: PillTone }> = {
   connected: { label: "Connected", tone: "ok" },
@@ -86,8 +88,12 @@ function Connections({ bindings }: { bindings: AppBinding[] }) {
             {binding.service === MCP_SERVICE && <span className="text-xs text-muted-foreground">{grantText(binding)}</span>}
             <StatusPill size="sm" tone={tone} label={label} />
             {binding.status !== "connected" && binding.status !== "unknown" && (
-              <Link to="/hub/integrations" className="ml-auto text-xs underline underline-offset-2 hover:no-underline pointer-coarse:py-2">
-                {OPEN_INTEGRATIONS}
+              <Link
+                to={binding.service === MCP_SERVICE ? "/hub/mcp" : "/hub/integrations"}
+                className="ml-auto text-xs underline underline-offset-2 hover:no-underline pointer-coarse:py-2"
+                data-testid="app-connection-fix"
+              >
+                {binding.service === MCP_SERVICE ? OPEN_MCP_SERVERS : OPEN_INTEGRATIONS}
               </Link>
             )}
           </li>
