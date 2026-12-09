@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_files::scm::fingerprint::{Fingerprint, fingerprint};
 use caudra_storage::StateDir;
@@ -19,11 +19,9 @@ use tracing::{info, warn};
 
 use super::matching::{Verdict, decide as judge, evidence, roots_agree};
 use super::{
-    Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS, TOUCH_AFTER_MS, bound, marker, open,
-    project_kind,
+    ADOPTED_REVISION, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS, TOUCH_AFTER_MS,
+    bound, marker, open, project_kind,
 };
-
-const ADOPTED_REVISION: u64 = 1;
 
 pub(super) struct Resolver {
     state: StateDir,
@@ -41,18 +39,24 @@ impl Resolver {
         }
     }
 
+    /// Runs `work` on the kept connection, or a new one while another call
+    /// holds it, without holding the lock, as `work` may fingerprint.
     pub(super) fn with_registry<T>(
         &self,
         work: impl FnOnce(&ProjectRegistry<'_>) -> Result<T, ProjectsError>,
     ) -> Result<T, ProjectsError> {
-        let mut slot = self.database.lock().unwrap_or_else(PoisonError::into_inner);
-        let database = match slot.take() {
+        let kept = self.slot().take();
+        let database = match kept {
             Some(database) => database,
             None => open(&self.state)?,
         };
         let result = work(&database.project_registry());
-        *slot = Some(database);
+        self.slot().get_or_insert(database);
         result
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<SessionDatabase>> {
+        self.database.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn project_at(&self, cwd: &Path, now: u64) -> Option<ProjectMatch> {
@@ -374,4 +378,26 @@ fn by_marker(
             candidates: vec![project],
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const UNLOCKED: &str = "the resolver's lock must be free while its work runs";
+
+    #[test]
+    fn the_resolver_holds_no_lock_while_its_work_runs() {
+        let temp = TempDir::new().unwrap();
+        let resolver = Resolver::new(StateDir::from_path(temp.path().to_path_buf()), true);
+
+        let free = resolver
+            .with_registry(|_| Ok(resolver.database.try_lock().is_ok()))
+            .unwrap();
+
+        assert!(free, "{UNLOCKED}");
+        assert!(resolver.slot().is_some());
+    }
 }

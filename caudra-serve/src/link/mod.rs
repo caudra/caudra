@@ -2109,6 +2109,9 @@ impl LinkHub {
         };
         node.management = management;
         self.note_presence(id, Some(node), false);
+        if management != Management::Managing {
+            self.close_projects(id);
+        }
         drop(linked);
         tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
         self.changed.notify_one();

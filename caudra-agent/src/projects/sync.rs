@@ -36,7 +36,7 @@ use thiserror::Error;
 use tracing::{debug, info};
 
 use super::matching::{Verdict, decide, evidence};
-use super::{bound, open, refused};
+use super::{ADOPTED_REVISION, MARKER_ISSUER, bound, open, refused};
 
 /// What a `projects` channel's frames speak. Either side closes a channel
 /// whose hello or welcome names another.
@@ -451,20 +451,24 @@ pub(super) fn merge_candidates(
     )
 }
 
-/// Forgets every folder node `node` reported to the hub at `state`, as its
-/// revocation or removal does, without creating a database where there is
-/// none.
+/// Forgets every folder and every piece of evidence node `node` reported to
+/// the hub at `state`, as its revocation or removal does, keeping the
+/// projects, without creating a database where there is none.
 pub fn forget_node(state: &StateDir, node: &str) -> Result<usize, ProjectsSyncError> {
     let state = state.for_class(StateClass::Persistent);
     match SessionDatabase::open_existing_state(&state)? {
-        Some(database) => Ok(database.project_registry().drop_node(node)?),
+        Some(database) => Ok(database.project_registry().atomically(|registry| {
+            registry.drop_node_evidence(node)?;
+            registry.drop_node(node)
+        })?),
         None => Ok(0),
     }
 }
 
 /// Merges one offered project: an id the registry knows resolves as it
 /// does, a sole trusted match takes the id as its alias, and anything else
-/// is adopted under it. The evidence is recorded as `node`'s either way.
+/// is adopted under it at its first revision. The evidence is recorded as
+/// `node`'s, for a known id only when `node` issued it.
 fn merge_offered(
     registry: &ProjectRegistry<'_>,
     node: &str,
@@ -473,23 +477,35 @@ fn merge_offered(
 ) -> Result<ProjectsFrame, ProjectRegistryError> {
     let id = offered.project.id;
     let evidence: Vec<Evidence> = offered.evidence.iter().map(Evidence::from).collect();
-    let project = match registry.get(id)? {
-        Some(known) => known.id,
+    let (project, vouches) = match registry.get(id)? {
+        Some(known) => (known.id, known.issued_by == node),
         None => {
             let fingerprint = fingerprint_of(offered.project.kind, &evidence, offered.trusted);
-            match decide(&fingerprint, &registry.matches(&evidence)?, true) {
+            let project = match decide(&fingerprint, &registry.matches(&evidence)?, true) {
                 Verdict::Bind(project) => {
                     registry.add_alias(id, project)?;
                     project
                 }
                 _ => {
-                    registry.insert(&offered.project.record(node, false))?;
+                    registry.insert(&ProjectRecord {
+                        revision: ADOPTED_REVISION,
+                        ..offered.project.record(node, false)
+                    })?;
                     id
                 }
-            }
+            };
+            (project, true)
         }
     };
-    registry.record_evidence(project, node, &evidence, now)?;
+    match vouches {
+        true => registry.record_evidence(project, node, &evidence, now)?,
+        false => debug!(
+            node,
+            offered = %id,
+            %project,
+            "ignored the evidence a node offered for a project it did not issue"
+        ),
+    }
     info!(node, offered = %id, %project, trusted = offered.trusted, "merged a node's project");
     if project == id {
         return Ok(ProjectsFrame::Adopted { id });
@@ -566,7 +582,7 @@ fn fingerprint_of(kind: ProjectKind, evidence: &[Evidence], trusted: bool) -> Fi
 }
 
 /// Each piece of evidence once, whichever nodes reported it.
-fn distinct(records: Vec<EvidenceRecord>) -> Vec<Evidence> {
+fn distinct(records: impl IntoIterator<Item = EvidenceRecord>) -> Vec<Evidence> {
     let mut evidence: Vec<Evidence> = records.into_iter().map(|record| record.evidence).collect();
     evidence.dedup();
     evidence
@@ -593,14 +609,16 @@ impl NodeProjects {
     }
 
     /// One offer's worth of the projects issued here that no hub holds yet,
-    /// those in `skip` left out, remotes and roots first in their evidence.
+    /// those in `skip` left out, with only the evidence this machine saw,
+    /// remotes and roots first. A project another node offered this
+    /// machine stays here, with that node's evidence.
     pub fn offer(&self, skip: &BTreeSet<ProjectId>) -> Result<Vec<Offered>, ProjectsSyncError> {
         let database = self.database();
         let registry = database.project_registry();
         let unsynced: Vec<ProjectRecord> = registry
             .unsynced()?
             .into_iter()
-            .filter(|record| !skip.contains(&record.id))
+            .filter(|record| issued_here(record) && !skip.contains(&record.id))
             .take(MAX_OFFERED)
             .collect();
         if unsynced.is_empty() {
@@ -610,7 +628,12 @@ impl NodeProjects {
         unsynced
             .into_iter()
             .map(|record| {
-                let mut evidence = distinct(registry.evidence(record.id)?);
+                let mut evidence = distinct(
+                    registry
+                        .evidence(record.id)?
+                        .into_iter()
+                        .filter(|item| item.node == LOCAL_NODE),
+                );
                 evidence.sort_by_key(|item| {
                     !matches!(item.kind, EvidenceKind::Remote | EvidenceKind::Root)
                 });
@@ -723,18 +746,23 @@ impl NodeProjects {
     }
 }
 
-/// Stores the hub's `project`, a newer revision only, as part of the hub's
-/// registry.
+/// Stores the hub's `project` as part of the hub's registry, its name,
+/// description, kind and revision replacing any edit made here.
 fn keep(
     registry: &ProjectRegistry<'_>,
     hub: &str,
     project: &SyncedProject,
 ) -> Result<(), ProjectRegistryError> {
-    registry.insert(&project.record(hub, true))?;
+    registry.take(&project.record(hub, true))?;
     if registry.canonical(project.id)? == project.id {
         registry.mark_synced(project.id)?;
     }
     Ok(())
+}
+
+/// Whether this machine issued `record`, itself or from a checkout's marker.
+fn issued_here(record: &ProjectRecord) -> bool {
+    [LOCAL_NODE, MARKER_ISSUER].contains(&record.issued_by.as_str())
 }
 
 /// The projects a folder of this machine's own user is bound to.
@@ -761,6 +789,7 @@ mod tests {
     use std::path::PathBuf;
 
     use caudra_storage::project_identity::ProjectResolver;
+    use caudra_storage::project_registry::ProjectEdit;
     use caudra_storage::projects::local_project_id;
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
@@ -782,6 +811,14 @@ mod tests {
     const NAME: &str = "repo";
     const NOW: u64 = 1_000_000;
     const NOT_A_REPORT: &str = "a node reports with a report frame";
+    const PACKAGE: &str = "cargo:repo";
+    const FAR_REVISION: u64 = i64::MAX as u64;
+    const NODE_NAME: &str = "renamed-on-the-node";
+    const HUB_NAME: &str = "renamed-on-the-hub";
+    const ISSUER_ONLY: &str = "the hub must take evidence for a known project only from its issuer";
+    const FORGOTTEN: &str = "a forgotten node's evidence must leave the hub";
+    const ISSUED_HERE: &str = "a node must offer only its own projects with its own evidence";
+    const HUB_WINS: &str = "the hub's record must replace a node's edit of the hub's project";
 
     struct Fixture {
         _temp: TempDir,
@@ -1054,6 +1091,151 @@ mod tests {
             (folders[0].state, folders[0].decided_by),
             (BindingState::Refused, Some(DecidedBy::Operator))
         );
+    }
+
+    fn sole_offer(node: &NodeProjects) -> [Offered; 1] {
+        node.offer(&BTreeSet::new()).unwrap().try_into().unwrap()
+    }
+
+    #[test_case(NODE_A, true ; "issuer")]
+    #[test_case(NODE_B, false ; "another_node")]
+    fn evidence_for_a_known_project_counts_only_from_its_issuer(offerer: &str, counted: bool) {
+        let fixture = Fixture::new();
+        let local = fixture.node_project(NODE_A, FIRST, OTHER_REMOTE, true);
+        let node = fixture.node(NODE_A);
+        let [offered] = sole_offer(&node);
+        link(&fixture.hub, NODE_A, &node);
+        let again = Offered {
+            evidence: vec![Clue {
+                kind: EvidenceKind::Package,
+                value: PACKAGE.to_owned(),
+            }],
+            ..offered
+        };
+
+        let answers = fixture.hub.offer(offerer, &[again], NOW).unwrap();
+
+        assert_eq!(answers, [ProjectsFrame::Adopted { id: local }]);
+        let recorded = open(&fixture.hub_state)
+            .unwrap()
+            .project_registry()
+            .evidence(local)
+            .unwrap()
+            .iter()
+            .any(|record| record.node == offerer && record.evidence.value == PACKAGE);
+        assert_eq!(recorded, counted, "{ISSUER_ONLY}");
+    }
+
+    #[test]
+    fn an_adopted_project_starts_at_its_first_revision() {
+        let fixture = Fixture::new();
+        let local = fixture.node_project(NODE_A, FIRST, OTHER_REMOTE, true);
+        let [offered] = sole_offer(&fixture.node(NODE_A));
+        let far = Offered {
+            project: SyncedProject {
+                revision: FAR_REVISION,
+                ..offered.project.clone()
+            },
+            ..offered
+        };
+
+        fixture.hub.offer(NODE_A, &[far], NOW).unwrap();
+
+        let adopted = open(&fixture.hub_state)
+            .unwrap()
+            .project_registry()
+            .get(local)
+            .unwrap()
+            .unwrap();
+        assert_eq!(adopted.revision, ADOPTED_REVISION);
+    }
+
+    #[test]
+    fn forgetting_a_node_drops_its_evidence_and_keeps_its_projects() {
+        let fixture = Fixture::new();
+        let local = fixture.node_project(NODE_A, FIRST, OTHER_REMOTE, true);
+        link(&fixture.hub, NODE_A, &fixture.node(NODE_A));
+
+        forget_node(&fixture.hub_state, NODE_A).unwrap();
+
+        let database = open(&fixture.hub_state).unwrap();
+        let registry = database.project_registry();
+        assert!(registry.evidence(local).unwrap().is_empty(), "{FORGOTTEN}");
+        assert!(registry.get(local).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_node_offers_only_what_it_issued_with_its_own_evidence() {
+        let fixture = Fixture::new();
+        let own = fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let state = fixture.state(NODE_A);
+        let database = open(&state).unwrap();
+        let registry = database.project_registry();
+        let package = [Evidence {
+            kind: EvidenceKind::Package,
+            value: PACKAGE.to_owned(),
+        }];
+        registry
+            .record_evidence(own, NODE_B, &package, NOW)
+            .unwrap();
+        let marked = registry
+            .create(NAME, ProjectKind::Git, MARKER_ISSUER, false)
+            .unwrap()
+            .id;
+        let foreign = registry
+            .create(NAME, ProjectKind::Git, NODE_B, false)
+            .unwrap()
+            .id;
+        registry
+            .record_evidence(foreign, NODE_B, &package, NOW)
+            .unwrap();
+
+        let offered = fixture.node(NODE_A).offer(&BTreeSet::new()).unwrap();
+
+        let mut ids: Vec<ProjectId> = offered.iter().map(|item| item.project.id).collect();
+        ids.sort();
+        let mut expected = vec![own, marked];
+        expected.sort();
+        assert_eq!(ids, expected, "{ISSUED_HERE}");
+        assert!(
+            offered
+                .iter()
+                .flat_map(|item| &item.evidence)
+                .all(|clue| clue.value != PACKAGE),
+            "{ISSUED_HERE}"
+        );
+    }
+
+    #[test]
+    fn the_hubs_rename_replaces_a_nodes_own() {
+        let fixture = Fixture::new();
+        let hub_project = fixture.hub_project(REMOTE);
+        fixture.node_project(NODE_A, FIRST, REMOTE, true);
+        let node = fixture.node(NODE_A);
+        link(&fixture.hub, NODE_A, &node);
+        for (state, name) in [
+            (fixture.state(NODE_A), NODE_NAME),
+            (fixture.hub_state.clone(), HUB_NAME),
+        ] {
+            let database = open(&state).unwrap();
+            let registry = database.project_registry();
+            let revision = registry.get(hub_project).unwrap().unwrap().revision;
+            let edit = ProjectEdit {
+                name: Some(name),
+                description: None,
+            };
+            registry.update(hub_project, edit, revision).unwrap();
+        }
+
+        link(&fixture.hub, NODE_A, &node);
+
+        let kept = open(&fixture.state(NODE_A))
+            .unwrap()
+            .project_registry()
+            .get(hub_project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.name, HUB_NAME, "{HUB_WINS}");
     }
 
     #[test]

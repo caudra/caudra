@@ -57,7 +57,7 @@ A folder that no longer exists turns `absent`. Caudra forgets an absent folder a
 id = "prj_01kc…"
 ```
 
-Commit the marker to bind every checkout of the folder to the project, including plain folders without git and folders a file sync tool copies between machines. A copy of the folder holds the same id, so it binds to the same project. Caudra writes the marker only when you ask, and a binding that comes from a marker is not confirmed. A marker that does not hold exactly one `id` is ignored with a warning.
+Commit the marker to bind every checkout of the folder to the project, including plain folders without git and folders a file sync tool copies between machines. A copy of the folder holds the same id, so it binds to the same project. A session in a subfolder of a marked plain folder belongs to the marked folder's project. Caudra writes the marker only when you ask, and a binding that comes from a marker is not confirmed. A marker that does not hold exactly one `id` is ignored with a warning.
 
 ## Hubs and nodes
 

@@ -27,7 +27,7 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::project_identity::ProjectId;
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task;
 use tokio::time::{self, Instant, Interval};
 
@@ -57,11 +57,25 @@ const OUT_OF_TURN: &str = "a projects frame came out of turn";
 #[derive(Default)]
 pub(super) struct HubProjectSync {
     sync: OnceLock<Arc<HubProjects>>,
-    channels: Mutex<HashMap<String, mpsc::Sender<ProjectsFrame>>>,
+    channels: Mutex<HashMap<String, Open>>,
+}
+
+/// A node's open channel: what an operator's decisions go out on, and what
+/// ends it once the node no longer lets the hub manage it.
+struct Open {
+    pushes: mpsc::Sender<ProjectsFrame>,
+    close: Arc<Notify>,
+}
+
+/// What an admitted channel serves.
+struct Admitted {
+    syncing: Syncing,
+    pushes: mpsc::Receiver<ProjectsFrame>,
+    close: Arc<Notify>,
 }
 
 impl HubProjectSync {
-    fn channels(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<ProjectsFrame>>> {
+    fn channels(&self) -> MutexGuard<'_, HashMap<String, Open>> {
         self.channels.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -99,7 +113,7 @@ impl LinkHub {
         responder: Responder,
         control: Control,
     ) {
-        let (syncing, pushes) = match self.admit_projects(&id, kind) {
+        let admitted = match self.admit_projects(&id, kind) {
             Ok(admitted) => admitted,
             Err(reason) => {
                 tracing::debug!(node = %id, %reason, "refused a projects channel");
@@ -118,36 +132,55 @@ impl LinkHub {
             Err(_) => return,
         };
         match responder.accept().await {
-            Ok(channel) => serve_hub(sync, &syncing.node, channel, pushes, control).await,
+            Ok(channel) => serve_hub(sync, channel, admitted, control).await,
             Err(error) => tracing::debug!(node = %id, %error, "a projects channel did not open"),
         }
     }
 
+    /// Admits node `id`'s channel while the node's management is read, so
+    /// [`LinkHub::close_projects`] ends any channel admitted before it
+    /// changes.
     fn admit_projects(
         self: &Arc<Self>,
         id: &str,
         kind: NodeKind,
-    ) -> Result<(Syncing, mpsc::Receiver<ProjectsFrame>), &'static str> {
+    ) -> Result<Admitted, &'static str> {
         if kind == NodeKind::Local {
             return Err(SHARES_STATE);
         }
-        let managed = self
-            .linked()
+        let linked = self.linked();
+        let managed = linked
             .get(id)
             .is_some_and(|node| node.management == Management::Managing);
         if !managed {
             return Err(NOT_MANAGED);
         }
         let (sender, pushes) = mpsc::channel(PUSH_BACKLOG);
+        let close = Arc::new(Notify::new());
         match self.project_sync.channels().entry(id.to_owned()) {
             Entry::Occupied(_) => return Err(OPEN_ALREADY),
-            Entry::Vacant(vacant) => vacant.insert(sender),
+            Entry::Vacant(vacant) => vacant.insert(Open {
+                pushes: sender,
+                close: Arc::clone(&close),
+            }),
         };
-        let syncing = Syncing {
-            links: Arc::clone(self),
-            node: id.to_owned(),
-        };
-        Ok((syncing, pushes))
+        drop(linked);
+        Ok(Admitted {
+            syncing: Syncing {
+                links: Arc::clone(self),
+                node: id.to_owned(),
+            },
+            pushes,
+            close,
+        })
+    }
+
+    /// Ends node `id`'s projects channel, as when the node stops letting
+    /// this hub manage it.
+    pub(super) fn close_projects(&self, id: &str) {
+        if let Some(open) = self.project_sync.channels().get(id) {
+            open.close.notify_one();
+        }
     }
 
     /// Binds folder `local_id` of node `node` to `project`, as the hub's
@@ -180,7 +213,7 @@ impl LinkHub {
         self.project_sync
             .channels()
             .get(node)
-            .is_some_and(|sender| sender.try_send(frame).is_ok())
+            .is_some_and(|open| open.pushes.try_send(frame).is_ok())
     }
 
     /// Forgets the folders node `id` reported, as its revocation or removal
@@ -251,23 +284,18 @@ fn ended<T>(ended: &Result<T, ProjectsSyncError>, id: u32, control: &Control) {
     }
 }
 
-async fn serve_hub(
-    sync: Arc<HubProjects>,
-    node: &str,
-    channel: Channel,
-    pushes: mpsc::Receiver<ProjectsFrame>,
-    control: Control,
-) {
+async fn serve_hub(sync: Arc<HubProjects>, channel: Channel, admitted: Admitted, control: Control) {
     let id = channel.id();
     let (reader, mut writer) = split(channel);
     let (frames, reading) = incoming(reader);
     let mut hub = HubChannel {
         sync,
-        node: node.to_owned(),
+        node: admitted.syncing.node.clone(),
         reported: None,
         sent: None,
     };
-    let served = future::or(reading, hub.serve(frames, pushes, &mut writer)).await;
+    let serving = hub.serve(frames, admitted.pushes, &admitted.close, &mut writer);
+    let served = future::or(reading, serving).await;
     ended(&served, id, &control);
 }
 
@@ -292,6 +320,7 @@ impl HubChannel {
         &mut self,
         mut frames: mpsc::Receiver<Result<ProjectsFrame, ProjectsSyncError>>,
         mut pushes: mpsc::Receiver<ProjectsFrame>,
+        close: &Notify,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
         let Some(ProjectsFrame::Hello { v }) = frames.recv().await.transpose()? else {
@@ -311,6 +340,7 @@ impl HubChannel {
                     None => return Ok(()),
                 },
                 Some(frame) = pushes.recv() => write_frame(writer, &frame).await?,
+                () = close.notified() => return Ok(()),
                 () = &mut changed => {
                     changed = sync::changed();
                     self.push(writer).await?;

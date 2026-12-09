@@ -40,6 +40,7 @@ const CANDIDATES_FIELD: &str = "project binding candidates";
 const FINGERPRINTED_FIELD: &str = "project_bindings.fingerprinted_ms";
 const BOUND_FIELD: &str = "project_bindings.bound_ms";
 const BINDING_SEEN_FIELD: &str = "project_bindings.last_seen_ms";
+const ABSENT_FIELD: &str = "project_bindings.absent_ms";
 const NODE_UPDATED_FIELD: &str = "project_node_bindings.updated_ms";
 
 pub(crate) const TABLES: &str = r#"
@@ -79,9 +80,11 @@ CREATE TABLE project_bindings (
     fingerprinted_ms INTEGER NOT NULL,
     bound_ms         INTEGER,
     last_seen_ms     INTEGER NOT NULL,
+    absent_ms        INTEGER,
     CHECK(state NOT IN ('bound', 'stale') OR project_id IS NOT NULL),
     CHECK(state NOT IN ('suggested', 'pending') OR project_id IS NULL),
-    CHECK(state != 'bound' OR decided_by IS NOT NULL)
+    CHECK(state != 'bound' OR decided_by IS NOT NULL),
+    CHECK((state = 'absent') = (absent_ms IS NOT NULL))
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE project_node_bindings (
     node         TEXT NOT NULL,
@@ -150,6 +153,17 @@ const ADOPT_PROJECT: &str = concat!(
      revision = excluded.revision, synced = excluded.synced \
      WHERE excluded.revision > projects.revision"
 );
+/// Inserts the project, or replaces the row of the same id whatever revision
+/// it holds, keeping its issuer and creation time. An id merged into another
+/// is never inserted again.
+const TAKE_PROJECT: &str = concat!(
+    "INSERT INTO projects (",
+    project_columns!(),
+    ") SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 \
+     WHERE NOT EXISTS (SELECT 1 FROM project_aliases WHERE alias = ?1) \
+     ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, \
+     kind = excluded.kind, revision = excluded.revision, synced = excluded.synced"
+);
 const SELECT_PROJECT: &str = concat!(
     "SELECT ",
     project_columns!(),
@@ -176,7 +190,7 @@ const PROJECT_EXISTS: &str = "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1
 const DELETE_PROJECT: &str = "DELETE FROM projects WHERE id = ?1";
 const DELETE_ALIASES_TO: &str = "DELETE FROM project_aliases WHERE project_id = ?1";
 const REFUSE_BINDINGS: &str = "UPDATE project_bindings SET project_id = NULL, state = 'refused', \
-     decided_by = 'operator' WHERE project_id = ?1";
+     decided_by = 'operator', absent_ms = NULL WHERE project_id = ?1";
 const REFUSE_NODE_BINDINGS: &str = "UPDATE project_node_bindings SET project_id = NULL, \
      state = 'refused', decided_by = 'operator' WHERE project_id = ?1";
 
@@ -208,11 +222,15 @@ const PROJECTS_WITH: &str = "SELECT DISTINCT project_id FROM project_evidence \
      WHERE kind = ?1 AND value = ?2 ORDER BY project_id";
 const ROOTS_KNOWN: &str =
     "SELECT EXISTS(SELECT 1 FROM project_evidence WHERE project_id = ?1 AND kind = 'root')";
+const DROP_NODE_EVIDENCE: &str = "DELETE FROM project_evidence WHERE node = ?1";
 
+/// An absent folder keeps the time it turned absent, else the time it was
+/// last seen; any other state clears it.
 const UPSERT_BINDING: &str = concat!(
     "INSERT OR REPLACE INTO project_bindings (",
     binding_columns!(),
-    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+    ", absent_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CASE WHEN ?3 = 'absent' THEN \
+     coalesce((SELECT absent_ms FROM project_bindings WHERE local_id = ?1), ?10) END)"
 );
 const SELECT_BINDING: &str = concat!(
     "SELECT ",
@@ -227,15 +245,13 @@ const SELECT_BINDINGS: &str = concat!(
 const SET_STATE: &str = "UPDATE project_bindings SET \
      bound_ms = CASE WHEN ?2 = 'bound' AND (state != 'bound' OR project_id IS NOT ?3) \
      THEN ?6 ELSE bound_ms END, \
+     absent_ms = CASE WHEN ?2 = 'absent' THEN coalesce(absent_ms, ?6) END, \
      state = ?2, project_id = ?3, decided_by = ?4, candidates = ?5 WHERE local_id = ?1";
 const TOUCH_BINDING: &str =
     "UPDATE project_bindings SET last_seen_ms = max(last_seen_ms, ?2) WHERE local_id = ?1";
-const MARK_ABSENT: &str =
-    "UPDATE project_bindings SET state = 'absent' WHERE state != 'absent' AND last_seen_ms < ?1";
-const MARK_ONE_ABSENT: &str =
-    "UPDATE project_bindings SET state = 'absent' WHERE local_id = ?1 AND state != 'absent'";
-const PRUNE_ABSENT: &str =
-    "DELETE FROM project_bindings WHERE state = 'absent' AND last_seen_ms < ?1";
+const MARK_ONE_ABSENT: &str = "UPDATE project_bindings SET state = 'absent', absent_ms = ?2 \
+     WHERE local_id = ?1 AND state != 'absent'";
+const PRUNE_ABSENT: &str = "DELETE FROM project_bindings WHERE state = 'absent' AND absent_ms < ?1";
 const FORGET_BINDING: &str = "DELETE FROM project_bindings WHERE local_id = ?1";
 
 const UPSERT_NODE_BINDING: &str = concat!(
@@ -441,19 +457,28 @@ impl ProjectRegistry<'_> {
     /// stored row only when `record` holds a newer revision. Returns whether
     /// anything was written; an id merged into another is never stored again.
     pub fn insert(&self, record: &ProjectRecord) -> Result<bool, ProjectRegistryError> {
-        let written = self
-            .connection
-            .prepare_cached(ADOPT_PROJECT)?
-            .execute(params![
-                record.id.to_string(),
-                record.name,
-                record.description,
-                record.kind.as_str(),
-                record.issued_by,
-                to_i64(record.created_ms, CREATED_FIELD)?,
-                to_i64(record.revision, REVISION_FIELD)?,
-                record.synced
-            ])?;
+        self.store(ADOPT_PROJECT, record)
+    }
+
+    /// Stores a project as the registry that owns it holds it: its name,
+    /// description, kind and revision replace the stored ones whatever
+    /// revision those are at. An id merged into another is never stored
+    /// again.
+    pub fn take(&self, record: &ProjectRecord) -> Result<bool, ProjectRegistryError> {
+        self.store(TAKE_PROJECT, record)
+    }
+
+    fn store(&self, query: &str, record: &ProjectRecord) -> Result<bool, ProjectRegistryError> {
+        let written = self.connection.prepare_cached(query)?.execute(params![
+            record.id.to_string(),
+            record.name,
+            record.description,
+            record.kind.as_str(),
+            record.issued_by,
+            to_i64(record.created_ms, CREATED_FIELD)?,
+            to_i64(record.revision, REVISION_FIELD)?,
+            record.synced
+        ])?;
         Ok(written > 0)
     }
 
@@ -764,21 +789,12 @@ impl ProjectRegistry<'_> {
         Ok(touched > 0)
     }
 
-    /// Marks absent every folder not seen since `cutoff`. Their projects stay
-    /// named, so a folder that comes back can be bound again.
-    pub fn mark_absent_unseen_since(&self, cutoff: u64) -> Result<usize, ProjectRegistryError> {
-        Ok(self
-            .connection
-            .prepare_cached(MARK_ABSENT)?
-            .execute([to_i64(cutoff, BINDING_SEEN_FIELD)?])?)
-    }
-
-    /// Forgets the absent folders not seen since `cutoff`.
+    /// Forgets the folders absent since before `cutoff`.
     pub fn prune_absent_before(&self, cutoff: u64) -> Result<usize, ProjectRegistryError> {
         Ok(self
             .connection
             .prepare_cached(PRUNE_ABSENT)?
-            .execute([to_i64(cutoff, BINDING_SEEN_FIELD)?])?)
+            .execute([to_i64(cutoff, ABSENT_FIELD)?])?)
     }
 
     pub fn forget_binding(&self, local_id: &str) -> Result<bool, ProjectRegistryError> {
@@ -835,6 +851,14 @@ impl ProjectRegistry<'_> {
         Ok(self.connection.prepare_cached(DROP_NODE)?.execute([node])?)
     }
 
+    /// Forgets every piece of evidence `node` reported, keeping the projects.
+    pub fn drop_node_evidence(&self, node: &str) -> Result<usize, ProjectRegistryError> {
+        Ok(self
+            .connection
+            .prepare_cached(DROP_NODE_EVIDENCE)?
+            .execute([node])?)
+    }
+
     /// Runs `work` in one immediate transaction, so what it reads still holds
     /// when what it writes commits: two processes deciding for one folder at
     /// once decide one after the other. Registry calls inside `work` join the
@@ -849,13 +873,13 @@ impl ProjectRegistry<'_> {
         Ok(value)
     }
 
-    /// Marks the folder absent, keeping its project. Returns whether it was
-    /// present before.
-    pub fn mark_absent(&self, local_id: &str) -> Result<bool, ProjectRegistryError> {
+    /// Marks the folder absent since `now`, keeping its project. Returns
+    /// whether it was present before.
+    pub fn mark_absent(&self, local_id: &str, now: u64) -> Result<bool, ProjectRegistryError> {
         let marked = self
             .connection
             .prepare_cached(MARK_ONE_ABSENT)?
-            .execute([local_id])?;
+            .execute(params![local_id, to_i64(now, ABSENT_FIELD)?])?;
         Ok(marked > 0)
     }
 
@@ -1550,7 +1574,7 @@ mod tests {
     }
 
     #[test]
-    fn unseen_folders_turn_absent_and_are_pruned_later() {
+    fn absent_folders_are_pruned_by_when_they_turned_absent() {
         let (_temp, database) = open();
         let registry = database.project_registry();
         let project = registry
@@ -1562,11 +1586,12 @@ mod tests {
             .upsert_binding(&binding(LOCAL_ID, bound.clone()))
             .unwrap();
         registry
-            .upsert_binding(&binding(OTHER_LOCAL_ID, bound))
+            .upsert_binding(&binding(OTHER_LOCAL_ID, bound.clone()))
             .unwrap();
-        assert!(registry.touch(OTHER_LOCAL_ID, LATEST).unwrap());
 
-        assert_eq!(registry.mark_absent_unseen_since(LATER).unwrap(), 1);
+        assert!(registry.mark_absent(LOCAL_ID, LATER).unwrap());
+        assert!(registry.mark_absent(OTHER_LOCAL_ID, LATER).unwrap());
+        assert!(registry.set_state(OTHER_LOCAL_ID, &bound, LATEST).unwrap());
         let absent = registry.binding(LOCAL_ID).unwrap().unwrap().decision;
         assert_eq!(
             (absent.state, absent.project),
@@ -1574,11 +1599,12 @@ mod tests {
             "{ABSENT_KEPT}"
         );
         assert_eq!(
-            registry.prune_absent_before(EARLY).unwrap(),
+            registry.prune_absent_before(LATER).unwrap(),
             0,
             "{ABSENT_KEPT}"
         );
-        assert_eq!(registry.prune_absent_before(LATER).unwrap(), 1);
+        assert!(registry.mark_absent(OTHER_LOCAL_ID, LATEST).unwrap());
+        assert_eq!(registry.prune_absent_before(LATEST).unwrap(), 1);
         assert_eq!(
             registry
                 .bindings()
@@ -1766,8 +1792,8 @@ mod tests {
             ))
             .unwrap();
 
-        assert!(registry.mark_absent(LOCAL_ID).unwrap());
-        assert!(!registry.mark_absent(LOCAL_ID).unwrap());
+        assert!(registry.mark_absent(LOCAL_ID, LATER).unwrap());
+        assert!(!registry.mark_absent(LOCAL_ID, LATER).unwrap());
         let absent = registry.binding(LOCAL_ID).unwrap().unwrap().decision;
         assert_eq!(
             (absent.state, absent.project),

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use caudra_link::Management;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, Evidence, EvidenceKind, LOCAL_NODE, NodeBinding,
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::hub_credentials::manage;
+use super::hub_credentials::{manage, tell_hub_management};
 use super::{Linked, Rig, TestNode, eventually};
 use crate::agents::REVISION_CONFLICT;
 use crate::link::LinkHub;
@@ -38,6 +39,8 @@ const NEVER_BOUND: &str = "the operator's binding never reached the node and bac
 const NEVER_UNBOUND: &str = "the operator's unbinding never reached the node and back";
 const NEVER_REPORTED: &str = "the node never reported its folder";
 const NEVER_SPLIT: &str = "the node never bound its folder to the project split off";
+const NEVER_SYNCED: &str = "the node never opened its projects channel";
+const NEVER_ENDED: &str = "the hub kept the projects channel after management was withdrawn";
 
 fn database(state: &StateDir) -> SessionDatabase {
     SessionDatabase::open_state(&state.for_class(StateClass::Persistent)).unwrap()
@@ -159,6 +162,27 @@ fn a_managed_nodes_project_merges_into_the_hubs_and_takes_its_operators_binding(
         reported(&links, &linked.id)
             == Some((BindingState::Refused, None, Some(DecidedBy::Operator)))
     });
+}
+
+/// The hub ends a node's projects channel once the node stops letting it
+/// manage the node, even while the node keeps its end open.
+#[test]
+fn the_hub_ends_a_nodes_projects_channel_once_management_is_withdrawn() {
+    let rig = Rig::start();
+    let links = hub_of(&rig);
+    let node = TestNode::local(Arc::default()).with_store();
+    let linked = Linked::around(rig, node);
+    manage(&linked.rig, &linked.node, &linked.open);
+    eventually(NEVER_SYNCED, || links.syncs_projects(&linked.id));
+
+    tell_hub_management(
+        &linked.rig,
+        &linked.node,
+        &linked.open,
+        Management::OptedOut,
+    );
+
+    eventually(NEVER_ENDED, || !links.syncs_projects(&linked.id));
 }
 
 fn hub_of(rig: &Rig) -> Arc<LinkHub> {

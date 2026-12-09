@@ -9,7 +9,6 @@ use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, ProjectEdit, ProjectKind, ProjectRecord, ProjectRegistry,
     ProjectRegistryError,
 };
-use caudra_storage::projects::local_project_id;
 use serde::Serialize;
 
 use super::{Folder, ProjectsError, bind_with_marker, open, resolve::resolve, sweep_registry};
@@ -206,7 +205,7 @@ pub fn rename(
     edit: ProjectEdit<'_>,
 ) -> Result<ProjectRecord, ProjectsError> {
     let database = open(state)?;
-    let local_id = local_project_id(cwd);
+    let local_id = Folder::of(cwd).local_id;
     database.project_registry().atomically(|registry| {
         let id = registry
             .binding(&local_id)?

@@ -21,6 +21,7 @@ use caudra_config::ProjectsConfig;
 use caudra_files::fs::confined;
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
+use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver, Subpath};
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind, ProjectRegistry,
@@ -51,6 +52,9 @@ const RECHECK_AFTER_MS: u64 = 24 * HOUR_MS;
 const PRUNE_AFTER_MS: u64 = 90 * 24 * HOUR_MS;
 /// The issuer of a project first known from a checkout's marker.
 const MARKER_ISSUER: &str = "marker";
+/// The revision of a project taken under an id issued elsewhere.
+const ADOPTED_REVISION: u64 = 1;
+const GIT_MARKER: &str = ".git";
 const UNKNOWN_NAME: &str = "no project named";
 const AMBIGUOUS_NAME: &str = "more than one project is named";
 const CHOOSE_ID: &str = "choose an id";
@@ -157,7 +161,7 @@ pub fn unbind(state: &StateDir, cwd: &Path) -> Result<(), ProjectsError> {
 pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsError> {
     Ok(open(state)?
         .project_registry()
-        .binding(&local_project_id(cwd))?)
+        .binding(&Folder::of(cwd).local_id)?)
 }
 
 fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
@@ -169,7 +173,7 @@ fn sweep_registry(registry: &ProjectRegistry<'_>, now: u64) -> Result<(), Projec
         if binding.decision.state != BindingState::Absent
             && matches!(Path::new(&binding.root).try_exists(), Ok(false))
         {
-            registry.mark_absent(&binding.local_id)?;
+            registry.mark_absent(&binding.local_id, now)?;
         }
     }
     registry.prune_absent_before(now.saturating_sub(PRUNE_AFTER_MS))?;
@@ -228,12 +232,21 @@ struct Folder {
 }
 
 impl Folder {
+    /// `cwd` with its path made canonical, so every spelling of a folder
+    /// lands on one binding. A directory without a repository above it
+    /// belongs to the nearest marked directory it is in, if any.
     fn of(cwd: &Path) -> Self {
-        let tree = project_root(cwd);
+        let cwd = canonicalize_clean(cwd);
+        let root = project_root(&cwd);
+        let plain = root == cwd && !cwd.join(GIT_MARKER).exists();
+        let (base, tree) = match plain.then(|| marked_ancestor(&cwd)).flatten() {
+            Some(marked) => (marked, marked.to_path_buf()),
+            None => (cwd.as_path(), root),
+        };
         Self {
-            subpath: subpath(cwd, &tree),
-            state_root: state_root(cwd),
-            local_id: local_project_id(cwd),
+            subpath: subpath(&cwd, &tree),
+            state_root: state_root(base),
+            local_id: local_project_id(base),
             tree,
         }
     }
@@ -263,6 +276,12 @@ impl Folder {
             confirmed: decided_by == Some(DecidedBy::Operator),
         }
     }
+}
+
+/// The nearest of `dir` and its ancestors holding a project marker.
+fn marked_ancestor(dir: &Path) -> Option<&Path> {
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(MARKER_PATH).is_file())
 }
 
 /// `cwd` below `tree`, or the root when it is not plainly below it.
@@ -311,6 +330,11 @@ mod tests {
     const ONE_PROJECT: &str = "concurrent first lookups must create exactly one project";
     const STAYS_REFUSED: &str = "a folder the operator refused must stay refused";
     const UNCONFIRMED: &str = "only an operator's binding is confirmed";
+    const KEPT_AFTER_VANISHING: &str =
+        "a folder must stay absent for the whole window after it vanished";
+    const ONE_BINDING: &str = "a folder reached through a symlink must share its binding";
+    const MARKED_ABOVE: &str = "a subfolder must belong to the marked plain folder above it";
+    const LINK: &str = "link";
 
     struct Fixture {
         _temp: TempDir,
@@ -589,7 +613,7 @@ mod tests {
         open(&fixture.state)
             .unwrap()
             .project_registry()
-            .mark_absent(&local_project_id(&plain))
+            .mark_absent(&local_project_id(&plain), START)
             .unwrap();
         let back = resolver.project_at(&plain, START + 2 * RECHECK_AFTER_MS);
 
@@ -611,7 +635,7 @@ mod tests {
         open(&fixture.state)
             .unwrap()
             .project_registry()
-            .mark_absent(&local_project_id(&root))
+            .mark_absent(&local_project_id(&root), START)
             .unwrap();
 
         let back = resolver.project_at(&root, START + TOUCH_AFTER_MS);
@@ -633,6 +657,61 @@ mod tests {
 
         assert_eq!(absent, BindingState::Absent);
         assert_eq!(status(&fixture.state, &root).unwrap(), None);
+    }
+
+    #[test]
+    fn a_folder_long_unseen_is_kept_for_the_whole_window_after_it_vanishes() {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+        fixture.resolver(true).project_at(&root, START).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        let vanished = START + PRUNE_AFTER_MS + 1;
+
+        sweep(&fixture.state, vanished).unwrap();
+        let kept = status(&fixture.state, &root).unwrap();
+        sweep(&fixture.state, vanished + PRUNE_AFTER_MS + 1).unwrap();
+
+        assert_eq!(
+            kept.map(|binding| binding.decision.state),
+            Some(BindingState::Absent),
+            "{KEPT_AFTER_VANISHING}"
+        );
+        assert_eq!(status(&fixture.state, &root).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_spelling_of_a_folder_lands_on_one_binding() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        let link = fixture.base.join(LINK);
+        std::os::unix::fs::symlink(&plain, &link).unwrap();
+        let project = fixture.create_project();
+
+        let bound = bind(&fixture.state, &link, project, DecidedBy::Operator).unwrap();
+        let through_real = fixture.resolver(true).project_at(&plain, START);
+
+        assert_eq!(through_real, Some(bound), "{ONE_BINDING}");
+        assert_eq!(fixture.binding(&link), fixture.binding(&plain));
+    }
+
+    #[test]
+    fn a_subfolder_of_a_marked_plain_folder_belongs_to_its_project() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        let nested = plain.join(NESTED);
+        fs::create_dir_all(&nested).unwrap();
+        let project = ProjectId::generate();
+        write_marker(&plain, project, false).unwrap();
+
+        let found = fixture.resolver(true).project_at(&nested, START);
+
+        assert_eq!(
+            found.map(|found| (found.project, found.subpath.as_str().to_owned())),
+            Some((project, NESTED_SUBPATH.to_owned())),
+            "{MARKED_ABOVE}"
+        );
+        assert_eq!(fixture.binding(&nested), fixture.binding(&plain));
     }
 
     #[test]

@@ -218,6 +218,20 @@ pub(super) fn manage(rig: &Rig, node: &TestNode, open: &OpenLink) {
 }
 
 pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Management) {
+    tell_hub_management(rig, node, open, management);
+    if let Some(store) = &node.store {
+        store.management_changed();
+    }
+}
+
+/// Saves `management` on the node and tells the hub, until the hub heard
+/// it, without waking the node's own channels.
+pub(super) fn tell_hub_management(
+    rig: &Rig,
+    node: &TestNode,
+    open: &OpenLink,
+    management: Management,
+) {
     let pin = node.trust.list().unwrap().pop().unwrap();
     eventually(NEVER_SET, || {
         node.trust.set_management(&pin.id, management).is_ok()
@@ -236,9 +250,6 @@ pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, manag
         rig.node(&node.id())
             .is_some_and(|listed| listed[MANAGED_FIELD] == managed)
     });
-    if let Some(store) = &node.store {
-        store.management_changed();
-    }
 }
 
 /// A hub that manages a node it linked with.
