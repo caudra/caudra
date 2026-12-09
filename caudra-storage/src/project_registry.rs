@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Deref;
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -231,6 +232,8 @@ const TOUCH_BINDING: &str =
     "UPDATE project_bindings SET last_seen_ms = max(last_seen_ms, ?2) WHERE local_id = ?1";
 const MARK_ABSENT: &str =
     "UPDATE project_bindings SET state = 'absent' WHERE state != 'absent' AND last_seen_ms < ?1";
+const MARK_ONE_ABSENT: &str =
+    "UPDATE project_bindings SET state = 'absent' WHERE local_id = ?1 AND state != 'absent'";
 const PRUNE_ABSENT: &str =
     "DELETE FROM project_bindings WHERE state = 'absent' AND last_seen_ms < ?1";
 const FORGET_BINDING: &str = "DELETE FROM project_bindings WHERE local_id = ?1";
@@ -832,8 +835,62 @@ impl ProjectRegistry<'_> {
         Ok(self.connection.prepare_cached(DROP_NODE)?.execute([node])?)
     }
 
-    fn transaction(&self) -> Result<Transaction<'_>, rusqlite::Error> {
-        Transaction::new_unchecked(self.connection, TransactionBehavior::Immediate)
+    /// Runs `work` in one immediate transaction, so what it reads still holds
+    /// when what it writes commits: two processes deciding for one folder at
+    /// once decide one after the other. Registry calls inside `work` join the
+    /// transaction, and an error from `work` rolls all of it back.
+    pub fn atomically<T, E>(&self, work: impl FnOnce(&Self) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<ProjectRegistryError>,
+    {
+        let transaction = self.transaction().map_err(ProjectRegistryError::from)?;
+        let value = work(self)?;
+        transaction.commit().map_err(ProjectRegistryError::from)?;
+        Ok(value)
+    }
+
+    /// Marks the folder absent, keeping its project. Returns whether it was
+    /// present before.
+    pub fn mark_absent(&self, local_id: &str) -> Result<bool, ProjectRegistryError> {
+        let marked = self
+            .connection
+            .prepare_cached(MARK_ONE_ABSENT)?
+            .execute([local_id])?;
+        Ok(marked > 0)
+    }
+
+    fn transaction(&self) -> Result<Scope<'_>, rusqlite::Error> {
+        if !self.connection.is_autocommit() {
+            return Ok(Scope::Joined(self.connection));
+        }
+        Transaction::new_unchecked(self.connection, TransactionBehavior::Immediate).map(Scope::Own)
+    }
+}
+
+/// A transaction of its own, or a part of the one already open.
+enum Scope<'a> {
+    Own(Transaction<'a>),
+    Joined(&'a Connection),
+}
+
+impl Deref for Scope<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Own(transaction) => transaction,
+            Self::Joined(connection) => connection,
+        }
+    }
+}
+
+impl Scope<'_> {
+    /// Commits a transaction of its own; a joined one commits with its owner.
+    fn commit(self) -> Result<(), rusqlite::Error> {
+        match self {
+            Self::Own(transaction) => transaction.commit(),
+            Self::Joined(_) => Ok(()),
+        }
     }
 }
 
@@ -1023,6 +1080,7 @@ mod tests {
         "deleting a project must refuse its folders and drop it from candidacies";
     const NEWER_ONLY: &str = "an adopted project must replace only an older revision";
     const BOUND_STAMPED: &str = "binding to another project must stamp the bound time";
+    const ATOMIC: &str = "writes inside atomically must commit or roll back together";
 
     fn open() -> (TempDir, SessionDatabase) {
         let temp = TempDir::new().unwrap();
@@ -1656,5 +1714,65 @@ mod tests {
             .unwrap();
 
         assert!(database.project_registry().list().is_err());
+    }
+
+    #[test_case(true ; "commits")]
+    #[test_case(false ; "rolls_back")]
+    fn calls_inside_atomically_join_its_transaction(succeeds: bool) {
+        let (_temp, database) = open();
+        let registry = database.project_registry();
+
+        let outcome = registry.atomically(|registry| {
+            let project = registry.create(NAME, ProjectKind::Git, LOCAL_NODE, false)?;
+            registry.record_evidence(
+                project.id,
+                LOCAL_NODE,
+                &[evidence(EvidenceKind::Remote, REMOTE)],
+                EARLY,
+            )?;
+            match succeeds {
+                true => Ok(project.id),
+                false => Err(ProjectRegistryError::NotFound(project.id)),
+            }
+        });
+
+        assert_eq!(outcome.is_ok(), succeeds);
+        assert_eq!(
+            registry.list().unwrap().len(),
+            usize::from(succeeds),
+            "{ATOMIC}"
+        );
+        assert_eq!(
+            registry
+                .projects_with(EvidenceKind::Remote, REMOTE)
+                .unwrap()
+                .len(),
+            usize::from(succeeds),
+            "{ATOMIC}"
+        );
+    }
+
+    #[test]
+    fn marking_one_folder_absent_keeps_its_project() {
+        let (_temp, database) = open();
+        let registry = database.project_registry();
+        let project = registry
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap();
+        registry
+            .upsert_binding(&binding(
+                LOCAL_ID,
+                decision(BindingState::Bound, Some(project.id)),
+            ))
+            .unwrap();
+
+        assert!(registry.mark_absent(LOCAL_ID).unwrap());
+        assert!(!registry.mark_absent(LOCAL_ID).unwrap());
+        let absent = registry.binding(LOCAL_ID).unwrap().unwrap().decision;
+        assert_eq!(
+            (absent.state, absent.project),
+            (BindingState::Absent, Some(project.id)),
+            "{ABSENT_KEPT}"
+        );
     }
 }

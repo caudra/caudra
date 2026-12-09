@@ -1,3 +1,630 @@
 //! Binds this machine's folders to projects that hold across machines.
+//!
+//! A folder is keyed by its path-keyed local id, so a linked worktree shares
+//! its main checkout's binding. The first lookup of a folder matches its
+//! fingerprint against the registry and stores the verdict; later lookups
+//! read the binding and take the fingerprint again only once a day. Lookups
+//! block on the database and on git, so callers keep them off async
+//! executors.
 
+mod marker;
 pub mod matching;
+mod resolve;
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use caudra_config::ProjectsConfig;
+use caudra_files::fs::confined;
+use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
+use caudra_storage::auth::now_millis;
+use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver, Subpath};
+use caudra_storage::project_registry::{
+    Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind, ProjectRegistry,
+    ProjectRegistryError,
+};
+use caudra_storage::projects::{local_project_id, project_root, state_root};
+use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::{StateClass, StateDir};
+use thiserror::Error;
+use tracing::warn;
+
+pub use marker::{MARKER_PATH, write_marker};
+
+use matching::evidence;
+use resolve::Resolver;
+
+const SUBPATH_SEPARATOR: &str = "/";
+const HOUR_MS: u64 = 60 * 60 * 1000;
+/// How long lookups go without recording that the folder was seen.
+const TOUCH_AFTER_MS: u64 = HOUR_MS;
+/// How old a folder's fingerprint gets before a lookup takes it again.
+const RECHECK_AFTER_MS: u64 = 24 * HOUR_MS;
+/// How long an absent folder is kept before it is forgotten.
+const PRUNE_AFTER_MS: u64 = 90 * 24 * HOUR_MS;
+/// The issuer of a project first known from a checkout's marker.
+const MARKER_ISSUER: &str = "marker";
+
+#[derive(Debug, Error)]
+pub enum ProjectsError {
+    #[error(transparent)]
+    Registry(#[from] ProjectRegistryError),
+    #[error(transparent)]
+    Storage(#[from] SessionError),
+    #[error("the folder's fingerprint could not be encoded: {0}")]
+    Fingerprint(#[from] serde_json::Error),
+    #[error("{MARKER_PATH}: {0}")]
+    Marker(#[from] confined::Error),
+    #[error("{MARKER_PATH} is not UTF-8")]
+    MarkerEncoding,
+    #[error("{MARKER_PATH} must hold only `id = \"prj_…\"`: {0}")]
+    MarkerSyntax(#[from] toml::de::Error),
+    #[error("{MARKER_PATH} already names project {0}; force replaces it")]
+    MarkerTaken(ProjectId),
+}
+
+/// The resolver sessions ask which project a folder belongs to, after a
+/// sweep of the folders that are gone.
+pub fn resolver(state: &StateDir, config: &ProjectsConfig) -> Arc<dyn ProjectResolver> {
+    let resolver = Resolver::new(state.clone(), config.auto_bind);
+    if let Err(error) = resolver.with_registry(|registry| sweep_registry(registry, now_millis())) {
+        warn!(%error, "cannot sweep the project bindings of folders that are gone");
+    }
+    Arc::new(resolver)
+}
+
+/// Marks absent the folders whose checkout is gone, and forgets the absent
+/// ones not seen for 90 days.
+pub fn sweep(state: &StateDir, now: u64) -> Result<(), ProjectsError> {
+    sweep_registry(&open(state)?.project_registry(), now)
+}
+
+/// Binds `cwd`'s folder to `project` as `by` decided, and records the
+/// folder's evidence for the project.
+pub fn bind(
+    state: &StateDir,
+    cwd: &Path,
+    project: ProjectId,
+    by: DecidedBy,
+) -> Result<ProjectMatch, ProjectsError> {
+    let database = open(state)?;
+    let folder = Folder::of(cwd);
+    let fingerprint = fingerprint(&folder.tree);
+    let now = now_millis();
+    database.project_registry().atomically(|registry| {
+        let project = registry
+            .get(project)?
+            .ok_or(ProjectRegistryError::NotFound(project))?
+            .id;
+        registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+        settle(registry, &folder, bound(project, by), &fingerprint, now)?;
+        Ok(folder.matched(project, Some(by)))
+    })
+}
+
+/// Refuses every project for `cwd`'s folder, as the operator decided, so no
+/// evidence binds it again.
+pub fn unbind(state: &StateDir, cwd: &Path) -> Result<(), ProjectsError> {
+    let database = open(state)?;
+    let folder = Folder::of(cwd);
+    let refused = Decision {
+        state: BindingState::Refused,
+        project: None,
+        decided_by: Some(DecidedBy::Operator),
+        candidates: Vec::new(),
+    };
+    settle(
+        &database.project_registry(),
+        &folder,
+        refused,
+        &fingerprint(&folder.tree),
+        now_millis(),
+    )
+}
+
+/// `cwd`'s folder as it stands with its project, without deciding anything.
+pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsError> {
+    Ok(open(state)?
+        .project_registry()
+        .binding(&local_project_id(cwd))?)
+}
+
+fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
+    SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
+}
+
+fn sweep_registry(registry: &ProjectRegistry<'_>, now: u64) -> Result<(), ProjectsError> {
+    for binding in registry.bindings()? {
+        if binding.decision.state != BindingState::Absent
+            && matches!(Path::new(&binding.root).try_exists(), Ok(false))
+        {
+            registry.mark_absent(&binding.local_id)?;
+        }
+    }
+    registry.prune_absent_before(now.saturating_sub(PRUNE_AFTER_MS))?;
+    Ok(())
+}
+
+/// Stores `decision` for the folder, keeping the rest of its binding.
+fn settle(
+    registry: &ProjectRegistry<'_>,
+    folder: &Folder,
+    decision: Decision,
+    fingerprint: &Fingerprint,
+    now: u64,
+) -> Result<(), ProjectsError> {
+    if !registry.set_state(&folder.local_id, &decision, now)? {
+        registry.upsert_binding(&folder.binding(decision, fingerprint, now)?)?;
+    }
+    Ok(())
+}
+
+fn bound(project: ProjectId, by: DecidedBy) -> Decision {
+    Decision {
+        state: BindingState::Bound,
+        project: Some(project),
+        decided_by: Some(by),
+        candidates: Vec::new(),
+    }
+}
+
+fn project_kind(fingerprint: &Fingerprint) -> ProjectKind {
+    match fingerprint.kind {
+        FingerprintKind::Git => ProjectKind::Git,
+        FingerprintKind::Folder => ProjectKind::Folder,
+    }
+}
+
+/// A working directory as binding sees it.
+struct Folder {
+    /// The checkout the directory is in, which the fingerprint and the
+    /// marker come from.
+    tree: PathBuf,
+    /// Where the checkout's state lives: a linked worktree's main checkout.
+    state_root: PathBuf,
+    local_id: String,
+    subpath: Subpath,
+}
+
+impl Folder {
+    fn of(cwd: &Path) -> Self {
+        let tree = project_root(cwd);
+        Self {
+            subpath: subpath(cwd, &tree),
+            state_root: state_root(cwd),
+            local_id: local_project_id(cwd),
+            tree,
+        }
+    }
+
+    fn binding(
+        &self,
+        decision: Decision,
+        fingerprint: &Fingerprint,
+        now: u64,
+    ) -> Result<Binding, ProjectsError> {
+        Ok(Binding {
+            local_id: self.local_id.clone(),
+            bound_ms: (decision.state == BindingState::Bound).then_some(now),
+            decision,
+            fingerprint: serde_json::to_string(fingerprint)?,
+            root: self.state_root.to_string_lossy().into_owned(),
+            fingerprinted_ms: now,
+            last_seen_ms: now,
+        })
+    }
+
+    /// Only an operator's binding is confirmed: a marker ships with any clone.
+    fn matched(&self, project: ProjectId, decided_by: Option<DecidedBy>) -> ProjectMatch {
+        ProjectMatch {
+            project,
+            subpath: self.subpath.clone(),
+            confirmed: decided_by == Some(DecidedBy::Operator),
+        }
+    }
+}
+
+/// `cwd` below `tree`, or the root when it is not plainly below it.
+fn subpath(cwd: &Path, tree: &Path) -> Subpath {
+    let Ok(relative) = cwd.strip_prefix(tree) else {
+        return Subpath::root();
+    };
+    let names: Option<Vec<&str>> = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    names
+        .and_then(|names| names.join(SUBPATH_SEPARATOR).parse().ok())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+    use std::sync::Barrier;
+    use std::thread;
+
+    use caudra_storage::project_registry::ProjectRecord;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+
+    const REMOTE_URL: &str = "https://github.com/owner/repo.git";
+    const STATE: &str = "state";
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    const WORKTREE: &str = "worktree";
+    const PLAIN: &str = "plain";
+    const NESTED: &str = "services/billing";
+    const NESTED_SUBPATH: &str = "services/billing/";
+    const SOURCE: &str = "src";
+    const SOURCE_SUBPATH: &str = "src/";
+    const NAME: &str = "repo";
+    const START: u64 = 1_000_000;
+    const SAME_PROJECT: &str = "both checkouts must bind to one project";
+    const ONE_PROJECT: &str = "concurrent first lookups must create exactly one project";
+    const STAYS_REFUSED: &str = "a folder the operator refused must stay refused";
+    const UNCONFIRMED: &str = "only an operator's binding is confirmed";
+
+    struct Fixture {
+        _temp: TempDir,
+        base: PathBuf,
+        state: StateDir,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            crate::engine::run_in_process();
+            let temp = TempDir::new().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            Self {
+                state: StateDir::from_path(base.join(STATE)),
+                base,
+                _temp: temp,
+            }
+        }
+
+        fn resolver(&self, auto_bind: bool) -> Resolver {
+            Resolver::new(self.state.clone(), auto_bind)
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            let path = self.base.join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        fn repository(&self, name: &str) -> PathBuf {
+            let root = self.folder(name);
+            git(&root, &["init", "-q"]);
+            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            git(&root, &["remote", "add", "origin", REMOTE_URL]);
+            root
+        }
+
+        /// A clone at another path whose origin is the same hosted remote.
+        fn clone_of(&self, source: &Path, name: &str) -> PathBuf {
+            git(&self.base, &["clone", "-q", source.to_str().unwrap(), name]);
+            let root = self.base.join(name);
+            git(&root, &["remote", "set-url", "origin", REMOTE_URL]);
+            root
+        }
+
+        fn binding(&self, cwd: &Path) -> Binding {
+            status(&self.state, cwd).unwrap().unwrap()
+        }
+
+        fn projects(&self) -> Vec<ProjectRecord> {
+            open(&self.state)
+                .unwrap()
+                .project_registry()
+                .list()
+                .unwrap()
+        }
+
+        fn create_project(&self) -> ProjectId {
+            open(&self.state)
+                .unwrap()
+                .project_registry()
+                .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+                .unwrap()
+                .id
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.test"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn a_new_repository_creates_a_project_that_a_second_clone_joins() {
+        let fixture = Fixture::new();
+        let first = fixture.repository(FIRST);
+        let second = fixture.clone_of(&first, SECOND);
+        let resolver = fixture.resolver(true);
+
+        let one = resolver.project_at(&first, START).unwrap();
+        let two = resolver.project_at(&second, START).unwrap();
+
+        assert_eq!(one.project, two.project, "{SAME_PROJECT}");
+        assert!(!one.confirmed && !two.confirmed, "{UNCONFIRMED}");
+        assert_eq!(fixture.projects().len(), 1);
+        for root in [&first, &second] {
+            let decision = fixture.binding(root).decision;
+            assert_eq!(
+                (decision.state, decision.decided_by),
+                (BindingState::Bound, Some(DecidedBy::Auto))
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_worktree_shares_its_main_binding_with_its_own_subpath() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.base.join(WORKTREE);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        let nested = worktree.join(SOURCE);
+        fs::create_dir_all(&nested).unwrap();
+        let resolver = fixture.resolver(true);
+
+        let from_main = resolver.project_at(&main, START).unwrap();
+        let from_worktree = resolver.project_at(&nested, START).unwrap();
+
+        assert_eq!(local_project_id(&nested), local_project_id(&main));
+        assert_eq!(from_worktree.project, from_main.project, "{SAME_PROJECT}");
+        assert_eq!(from_worktree.subpath.as_str(), SOURCE_SUBPATH);
+        assert_eq!(fixture.projects().len(), 1);
+    }
+
+    #[test_case("", "" ; "root")]
+    #[test_case(NESTED, NESTED_SUBPATH ; "nested")]
+    fn a_folder_resolves_with_its_place_in_the_checkout(below: &str, expected: &str) {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+        let cwd = root.join(below);
+        fs::create_dir_all(&cwd).unwrap();
+
+        let found = fixture.resolver(true).project_at(&cwd, START).unwrap();
+
+        assert_eq!(found.subpath.as_str(), expected);
+    }
+
+    #[test]
+    fn contradicting_roots_make_the_binding_stale_but_it_is_still_served() {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+        let resolver = fixture.resolver(true);
+        let project = resolver.project_at(&root, START).unwrap().project;
+        git(&root, &["checkout", "-q", "--orphan", "rewritten"]);
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "rewritten"]);
+
+        let soon = resolver.project_at(&root, START + TOUCH_AFTER_MS);
+        let state_soon = fixture.binding(&root).decision.state;
+        let later = resolver.project_at(&root, START + RECHECK_AFTER_MS);
+
+        assert_eq!(soon.map(|found| found.project), Some(project));
+        assert_eq!(state_soon, BindingState::Bound);
+        assert_eq!(later.map(|found| found.project), Some(project));
+        assert_eq!(fixture.binding(&root).decision.state, BindingState::Stale);
+    }
+
+    #[test]
+    fn with_auto_bind_off_a_sole_match_is_only_suggested() {
+        let fixture = Fixture::new();
+        let first = fixture.repository(FIRST);
+        let second = fixture.clone_of(&first, SECOND);
+        let project = fixture
+            .resolver(true)
+            .project_at(&first, START)
+            .unwrap()
+            .project;
+
+        let found = fixture.resolver(false).project_at(&second, START);
+
+        let decision = fixture.binding(&second).decision;
+        assert_eq!(found, None);
+        assert_eq!(
+            (decision.state, decision.candidates),
+            (BindingState::Suggested, vec![project])
+        );
+    }
+
+    #[test]
+    fn a_plain_folder_stays_pending() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+
+        assert_eq!(fixture.resolver(true).project_at(&plain, START), None);
+        assert_eq!(
+            fixture.binding(&plain).decision.state,
+            BindingState::Pending
+        );
+        assert!(fixture.projects().is_empty());
+    }
+
+    #[test_case(true, BindingState::Bound ; "auto_bind_binds")]
+    #[test_case(false, BindingState::Suggested ; "auto_bind_off_suggests")]
+    fn a_marker_adopts_the_project_it_names(auto_bind: bool, expected: BindingState) {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        let project = ProjectId::generate();
+        write_marker(&plain, project, false).unwrap();
+
+        let found = fixture.resolver(auto_bind).project_at(&plain, START);
+
+        let decision = fixture.binding(&plain).decision;
+        assert_eq!(decision.state, expected);
+        assert_eq!(decision.decided_by, Some(DecidedBy::Marker));
+        assert_eq!(
+            found,
+            auto_bind.then(|| ProjectMatch {
+                project,
+                subpath: Subpath::root(),
+                confirmed: false,
+            }),
+            "{UNCONFIRMED}"
+        );
+        let [adopted] = fixture.projects().try_into().unwrap();
+        assert_eq!(
+            (adopted.id, adopted.issued_by.as_str()),
+            (project, MARKER_ISSUER)
+        );
+    }
+
+    #[test]
+    fn a_marker_naming_another_project_is_replaced_only_by_force() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        let first = ProjectId::generate();
+        let second = ProjectId::generate();
+        write_marker(&plain, first, false).unwrap();
+
+        let refused = write_marker(&plain, second, false);
+        write_marker(&plain, first, false).unwrap();
+        write_marker(&plain, second, true).unwrap();
+
+        assert!(matches!(refused, Err(ProjectsError::MarkerTaken(found)) if found == first));
+        assert_eq!(marker::read(&plain), Some(second));
+    }
+
+    #[test]
+    fn an_operator_binding_is_confirmed_and_an_unbound_folder_stays_refused() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        let project = fixture.create_project();
+        let resolver = fixture.resolver(true);
+        assert_eq!(resolver.project_at(&plain, START), None);
+
+        let bound = bind(&fixture.state, &plain, project, DecidedBy::Operator).unwrap();
+        let resolved = resolver.project_at(&plain, START);
+        unbind(&fixture.state, &plain).unwrap();
+        let refused = resolver.project_at(&plain, START + RECHECK_AFTER_MS);
+        open(&fixture.state)
+            .unwrap()
+            .project_registry()
+            .mark_absent(&local_project_id(&plain))
+            .unwrap();
+        let back = resolver.project_at(&plain, START + 2 * RECHECK_AFTER_MS);
+
+        assert!(bound.confirmed);
+        assert_eq!(resolved, Some(bound));
+        assert_eq!((refused, back), (None, None), "{STAYS_REFUSED}");
+        assert_eq!(
+            fixture.binding(&plain).decision.state,
+            BindingState::Refused
+        );
+    }
+
+    #[test]
+    fn a_folder_that_comes_back_is_bound_to_its_project_again() {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+        let resolver = fixture.resolver(true);
+        let project = resolver.project_at(&root, START).unwrap().project;
+        open(&fixture.state)
+            .unwrap()
+            .project_registry()
+            .mark_absent(&local_project_id(&root))
+            .unwrap();
+
+        let back = resolver.project_at(&root, START + TOUCH_AFTER_MS);
+
+        assert_eq!(back.map(|found| found.project), Some(project));
+        assert_eq!(fixture.binding(&root).decision.state, BindingState::Bound);
+    }
+
+    #[test]
+    fn a_sweep_marks_gone_folders_absent_then_forgets_them() {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+        fixture.resolver(true).project_at(&root, START).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        sweep(&fixture.state, START).unwrap();
+        let absent = fixture.binding(&root).decision.state;
+        sweep(&fixture.state, START + PRUNE_AFTER_MS + 1).unwrap();
+
+        assert_eq!(absent, BindingState::Absent);
+        assert_eq!(status(&fixture.state, &root).unwrap(), None);
+    }
+
+    #[test]
+    fn same_project_follows_a_merge() {
+        let fixture = Fixture::new();
+        let kept = fixture.create_project();
+        let merged = fixture.create_project();
+        let other = fixture.create_project();
+        open(&fixture.state)
+            .unwrap()
+            .project_registry()
+            .merge(merged, kept)
+            .unwrap();
+        let resolver = fixture.resolver(true);
+
+        assert!(resolver.same_project(&merged, &kept));
+        assert!(!resolver.same_project(&merged, &other));
+    }
+
+    #[test]
+    fn concurrent_first_lookups_create_one_project() {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+        open(&fixture.state).unwrap();
+        let barrier = Barrier::new(2);
+
+        let found: Vec<Option<ProjectMatch>> = thread::scope(|scope| {
+            let lookups: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let resolver = fixture.resolver(true);
+                        barrier.wait();
+                        resolver.project_at(&root, START)
+                    })
+                })
+                .collect();
+            lookups
+                .into_iter()
+                .map(|lookup| lookup.join().unwrap())
+                .collect()
+        });
+
+        let [project] = fixture.projects().try_into().expect(ONE_PROJECT);
+        assert!(
+            found
+                .iter()
+                .all(|found| found.as_ref().map(|found| found.project) == Some(project.id)),
+            "{ONE_PROJECT}"
+        );
+    }
+
+    #[test]
+    fn the_public_resolver_answers_through_the_trait() {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+
+        let resolver = resolver(&fixture.state, &ProjectsConfig::default());
+
+        assert!(resolver.project_for(&root).is_some());
+    }
+}

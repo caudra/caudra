@@ -23,9 +23,10 @@ use caudra_config::{
     AgentConfig, AppsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
     ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
     DecisionsConfig, Feature, FeatureFlags, HooksConfig, LinkConfig, MIN_TOOL_OUTPUT_LINES,
-    MemoryConfig, MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig,
-    PushConfig, RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig, StorageConfig,
-    TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
+    MemoryConfig, MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProjectsConfig,
+    ProviderConfig, PushConfig, RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig,
+    StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig,
+    WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -706,6 +707,20 @@ fn write_memory_section(out: &mut String) {
          [[memory.collections]]\n\
          name = \"work\"\n\
          projects = [\"~/work/**\"]\n\
+         ```\n\n",
+    );
+}
+
+fn write_projects_section(out: &mut String) {
+    write_section(out, "[projects]", ProjectsConfig::FIELDS);
+    out.push_str(
+        "Caudra ties each folder to a project that holds across checkouts and machines, from \
+         the folder's remotes and root commits. A second clone of a repository joins the \
+         project of the first. Only the global `caudra.toml` may hold this table. Caudra \
+         rejects a project `.caudra/caudra.toml` that contains it, even an empty one.\n\n\
+         ```toml\n\
+         [projects]\n\
+         auto_bind = false\n\
          ```\n\n",
     );
 }
@@ -1555,6 +1570,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_connect_section(&mut out);
     write_push_section(&mut out);
     write_memory_section(&mut out);
+    write_projects_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(

@@ -10,6 +10,7 @@ use crate::images::{IMAGES_TABLE, ImagesConfig};
 use crate::link::LINK_TABLE;
 use crate::memory::{COLLECTIONS_TABLE, MEMORY_TABLE, MemoryConfig};
 use crate::models::ModelsConfig;
+use crate::projects::{PROJECTS_TABLE, ProjectsConfig};
 use crate::push::{PUSH_TABLE, PushConfig};
 use crate::shell_env::ShellEnvConfig;
 use crate::steering::{SteeringConfig, SteeringRule, SteeringRulesConfig};
@@ -31,7 +32,7 @@ const USAGE: &str = "To change a setting, copy its line into your caudra.toml un
      <string>, marks a setting that has no default.";
 const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settings, except \
      [experimental], [hooks], [agent.shell_env], [images], [web], [websearch], [browser], \
-     [link], [memory], and the ones marked global-only.";
+     [link], [memory], [projects], and the ones marked global-only.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
 const EXPERIMENTAL_ABOUT: &str = "Experimental features stay off until you turn them on, and each \
@@ -93,6 +94,8 @@ const MEMORY_ABOUT: &str = "Global memory: where its collections live, and wheth
 const COLLECTIONS_ABOUT: &str = "One rule per element. A project sees every collection whose \
      rule matches its root, in file order, and writes to the first; a project no rule matches \
      sees `default`.";
+const PROJECTS_ABOUT: &str = "How this machine ties its folders to projects that hold across \
+     checkouts and machines. Only the global caudra.toml may hold this table.";
 const CODE_INTEL_ABOUT: &str = "Syntax diagnostics and name-based navigation, built in and \
      always local. The web editor uses them unless `web` is off. Agents get them only when \
      `edit_feedback` or `tool` asks.";
@@ -214,6 +217,8 @@ fn tables() -> Vec<Table> {
             MemoryConfig::COLLECTION_FIELDS,
         )
         .about(COLLECTIONS_ABOUT),
+        Table::of(Header::Fixed(PROJECTS_TABLE.into()), ProjectsConfig::FIELDS)
+            .about(PROJECTS_ABOUT),
         Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),
