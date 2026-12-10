@@ -543,6 +543,10 @@ mod tests {
         store.append(&streamed(endpoint(PROVIDER, LOCAL_ORIGIN), newest))?;
         store.append(&failed(endpoint(OTHER_PROVIDER, ""), newest))?;
         store.append(&decided(newest))?;
+        store.append(&SpeedSample {
+            in_flight: 1,
+            ..decided(newest)
+        })?;
 
         let report = send(&server, Method::GET, SPEED_PATH)?;
 
