@@ -418,6 +418,7 @@ pub fn run(
 
     let HeadlessHandle {
         event_rx,
+        answer,
         tool_names,
         session_id,
         cwd,
@@ -467,12 +468,9 @@ pub fn run(
         let parent_tool_use_id = subagent.as_ref().map(|s| s.parent_tool_use_id.as_str());
 
         match event {
-            AgentEvent::TextDelta { text } => {
-                if parent_tool_use_id.is_none() {
-                    result_text.push_str(text);
-                }
-            }
-            AgentEvent::ThinkingDelta { .. } | AgentEvent::ThinkingBoundary => {}
+            AgentEvent::TextDelta { .. }
+            | AgentEvent::ThinkingDelta { .. }
+            | AgentEvent::ThinkingBoundary => {}
             AgentEvent::ToolPending { .. }
             | AgentEvent::ToolInputDelta { .. }
             | AgentEvent::ToolStart(_)
@@ -780,6 +778,9 @@ pub fn run(
         })
         .await;
     });
+    if !is_error && let Ok(Some(answer)) = answer.try_recv() {
+        result_text = answer;
+    }
 
     if let Some(failure) = tally.failure() {
         if !is_error {
