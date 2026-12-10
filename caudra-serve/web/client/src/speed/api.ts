@@ -18,6 +18,7 @@ export const speedBandsSchema = z.object({ prefill_tps: interval, decode_tps: in
 export const speedPointSchema = z.object({
   at_ms: count, outcome: z.enum(["completed", "errored", "cancelled"]), purpose: nullableText, effort: nullableText, buffered: z.boolean(), in_flight: z.int().min(1),
   uncached: count, cached: count, output: count, context: count, decode_context: z.number().nonnegative(),
+  reasoning: count.optional(), visible_span_s: z.number().positive().nullable().optional(),
   ttft_s: seconds.nullable(), decode_tps: z.number().nonnegative().nullable(), total_s: seconds, predicted_total_s: seconds.nullable(),
 })
 export const speedEndpointSchema = z.object({

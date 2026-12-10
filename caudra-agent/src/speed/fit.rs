@@ -330,6 +330,8 @@ pub struct SamplePoint {
     pub uncached: u64,
     pub cached: u64,
     pub output: u64,
+    pub reasoning: u64,
+    pub visible_span_s: Option<f64>,
     /// Prompt tokens, uncached and cached.
     pub context: u64,
     /// Tokens in context halfway through the visible output: where
@@ -351,14 +353,14 @@ pub fn sample_point(sample: &SpeedSample) -> SamplePoint {
     let shape = Shape::of(sample);
     let buffered = buffered(sample, &shape) == Some(true);
     let visible = visible_start(sample).filter(|_| !reasoning_unreported(sample));
-    let decode_tps = match (visible, sample.last_content_us) {
+    let visible_span_s = match (visible, sample.last_content_us) {
         (Some(first), Some(last))
             if !buffered
                 && sample.outcome == SampleOutcome::Completed
                 && shape.decoded as u64 >= MIN_DECODE_TOKENS
                 && last > first =>
         {
-            Some((shape.decoded - 1.0) * MICROS_PER_SECOND / (last - first) as f64)
+            Some(micros_to_seconds(last - first))
         }
         _ => None,
     };
@@ -372,10 +374,12 @@ pub fn sample_point(sample: &SpeedSample) -> SamplePoint {
         uncached: shape.uncached as u64,
         cached: sample.cache_read,
         output: sample.output,
+        reasoning: sample.reasoning,
+        visible_span_s,
         context: shape.prompt() as u64,
         decode_context: shape.decode_context().round() as u64,
         ttft_s: visible.map(micros_to_seconds),
-        decode_tps,
+        decode_tps: visible_span_s.map(|seconds| (shape.decoded - 1.0) / seconds),
         total_s: micros_to_seconds(sample.last_content_us.unwrap_or(sample.done_us)),
         predicted_total_s: sample.predicted_total_us.map(micros_to_seconds),
     }
@@ -1764,6 +1768,8 @@ mod tests {
 
         assert!(sample.first_content_us < sample.first_visible_us);
         assert_eq!(point.ttft_s, Some(first as f64 / MICROS_PER_SECOND));
+        assert_eq!(point.visible_span_s, Some(span as f64 / MICROS_PER_SECOND));
+        assert_eq!(point.reasoning, sample.reasoning);
         let decode_tps = point.decode_tps.unwrap();
         let expected = (visible - 1) as f64 * MICROS_PER_SECOND / span as f64;
         assert!(
@@ -1813,6 +1819,7 @@ mod tests {
         assert!(error(fitted[DECODE], TRUTH[DECODE]) < 0.05, "{fitted:?}");
         let point = sample_point(samples.last().unwrap());
         assert_eq!((point.ttft_s, point.decode_tps), (None, None));
+        assert_eq!(point.visible_span_s, None);
     }
 
     #[test]

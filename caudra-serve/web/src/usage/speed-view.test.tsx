@@ -29,7 +29,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 let root: Root
 afterEach(() => { act(() => root.unmount()); jest.useRealTimers(); document.body.replaceChildren() })
 
-interface Scenario { empty?: boolean; decisions?: boolean; slowPeer?: boolean; detail?: "missing" | "pending" }
+interface Scenario { points?: (typeof speedPoint)[]; empty?: boolean; decisions?: boolean; slowPeer?: boolean; detail?: "missing" | "pending" }
 
 async function mount(at: string, scenario: Scenario = {}) {
   const reads: string[] = []
@@ -58,7 +58,7 @@ async function mount(at: string, scenario: Scenario = {}) {
           details.push({ path, signal: init?.signal })
           if (scenario.detail === "pending") return new Promise(() => {})
           if (scenario.detail === "missing") return new Response(null, { status: 404 })
-          return Response.json({ version: 1, endpoint: summary, points: [point] })
+          return Response.json({ version: 1, endpoint: summary, points: scenario.points ?? [point] })
         }
       }
       return new Response("Not found", { status: 404 })
@@ -112,6 +112,29 @@ test("the sheet fetches points on open and refreshes only the reset node after c
   expect(buttons("cloud/test-model")).toHaveLength(1)
 })
 
+test("chart tables keep delivery spans, cohort counts, gaps and model uncertainty distinct", async () => {
+  const points = [
+    ...[1, 2, 3, 4, 5].map((ttft_s) => ({ ...speedPoint, ttft_s, visible_span_s: 0.25 })),
+    { ...speedPoint, reasoning: 20, visible_span_s: 0.0001, decode_tps: 200000 },
+    { ...speedPoint, reasoning: undefined, visible_span_s: null },
+  ]
+  const layout = jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 176))
+  try {
+    await mount(`/nodes/${GPU}/usage?view=speed`, { points })
+    await click("local/test-model")
+    const chart = document.querySelector('section[aria-label="Decode speed by context"]')!
+    expect(chart.textContent).toContain("log scale")
+    expect(chart.querySelectorAll(".recharts-scatter-symbol path")).toHaveLength(points.length)
+    expect(chart.innerHTML).not.toContain("NaN")
+  } finally { layout.mockRestore() }
+  await click("View as tables")
+  const rows = (name: string) => [...document.querySelectorAll(`table[aria-label="${name}"] tbody tr`)].map((tr) => [...tr.querySelectorAll("td")].map((td) => td.textContent))
+  expect(rows("Decode speed by context").slice(4, 7).map((r) => r.slice(2, 4))).toEqual([["Sustained (≥0.25 s)", "0.25"], ["Short (<0.25 s)", "0.0001"], ["Span unavailable", "—"]])
+  expect(rows("Without reported reasoning")).toEqual([["0–255", "5", "3", "1.4", "4.6"]])
+  for (const group of ["With reported reasoning", "Reasoning count unavailable"]) expect(rows(group)).toEqual([["0–255", "1", "—", "—", "—"]])
+  expect(rows("First token: conditional model reference")[0]?.[2]).toBe("Conditional model reference")
+})
+
 test("a node speed link reads only that node and explains an empty report", async () => {
   const { reads } = await mount(`/nodes/${GPU}/usage?view=speed`, { empty: true })
   expect(reads).toEqual([speedPath(GPU)])
@@ -146,6 +169,10 @@ test("a decision endpoint shows latency alone, apart from the chat endpoint of i
   const sheet = document.querySelector('[role="dialog"]')!.textContent
   expect(sheet).toContain("Latency vs prompt tokens")
   expect(sheet).not.toContain("Decode speed by context")
+  expect(sheet).not.toContain("Without reported reasoning")
+  await click("View as tables")
+  expect(document.querySelector('table[aria-label="Latency vs prompt tokens"] tbody tr')?.textContent).toBe("1000.4Measured——")
+  expect(document.querySelector('table[aria-label="Daily medians"] tbody tr td:last-child')?.textContent).toBe("0.4")
 })
 
 test("the table shows confidence and per-response spread, and the sheet explains both", async () => {
@@ -157,7 +184,7 @@ test("the table shows confidence and per-response spread, and the sheet explains
   await settle()
   const summary = document.querySelector('[role="dialog"] section[aria-label="Confidence"]')!.textContent
   expect(summary).toContain("Fitted to about 1 response.")
-  expect(summary).toContain("Of the responses shown, 1 of 1 did.")
+  expect(summary).toContain("Of the responses shown with earlier estimates, 1 of 1 fell in that range.")
   const intervals = [...document.querySelectorAll('table[aria-label="Confidence intervals"] tbody tr')].map((tr) => tr.textContent)
   expect(intervals).toEqual(["Prefill (tok/s)300285–315tight", "Decode (tok/s)4238–47moderate", "Overhead200 ms100–400 mswide", "First token650 ms550–770 msmoderate"])
 })

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { SPEED_PARAMETERS } from "@/speed/api"
 import { speedPoint } from "@/speed/fixture"
-import { confidenceLevel, dailyMedians, decodeBand, decodeTps, precision, spreadCoverage, ttft, ttftBand } from "@/speed/model"
+import { confidenceLevel, dailyMedians, decodeBand, decodeTps, deliverySpan, firstTokenBins, precision, spreadCoverage, ttft, ttftBand } from "@/speed/model"
 
 const t = { overhead: 1, prefill: 0.001, prefill_context: 0.002, cached: 0.0001, decode: 0.1, decode_context: 0.05, reasoning: 0.2 }
 
@@ -26,6 +26,28 @@ test("daily medians use local dates and ignore missing measurements separately",
     { ...speedPoint, at_ms: day + 1, decode_tps: 8, ttft_s: 2 },
     { ...speedPoint, at_ms: day - 1, decode_tps: null, ttft_s: 1 },
   ])).toEqual([{ day: before, decode: null, ttft: 1 }, { day, decode: 6, ttft: 2 }])
+})
+
+test("short delivery is strictly under 250 ms; an absent span is not sustained", () => {
+  expect([0.000001, 0.2499, 0.25, 30, null, undefined].map((visible_span_s) => deliverySpan({ ...speedPoint, visible_span_s })))
+    .toEqual(["short", "short", "sustained", "sustained", "unknown", "unknown"])
+})
+
+test("observed intervals split reasoning within fixed uncached bins and keep gaps", () => {
+  const timed = (ttft_s: number | null, uncached: number, reasoning?: number) => ({ ...speedPoint, uncached, ttft_s, reasoning })
+  const bins = firstTokenBins([
+    ...[4, 1, 5, 2, 3].map((s) => timed(s, 255, 0)),
+    ...[100, 200, 300, 400, 500].map((s) => timed(s, 255, 7)),
+    timed(null, 255, 0), timed(1, 255), timed(11, 256, 1), timed(0, 4096, 0),
+  ])
+  expect(bins.map((b) => b.low)).toEqual([0, 256, 1024, 4096])
+  expect(bins[0]?.without).toEqual({ count: 5, median: 3, range: [1.4, 4.6] })
+  expect(bins[0]?.with).toEqual({ count: 5, median: 300, range: [140, 460] })
+  expect(bins[0]?.unknown.count).toBe(1)
+  expect(bins[1]?.with).toEqual({ count: 1, median: null, range: null })
+  expect(bins[2]?.without).toEqual({ count: 0, median: null, range: null })
+  expect(bins[3]?.without.count).toBe(1)
+  expect(firstTokenBins([timed(null, 10, 0)])).toEqual([])
 })
 
 test("bands follow the covariance of the rates a time adds up from, as the server's do", () => {
