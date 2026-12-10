@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { ChartContainer, ChartTooltipContent } from "#web/components/ui/chart"
 import { appRouter } from "#web/router"
 import { NodeUsagePage, UsagePage } from "#web/usage/usage-page"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -30,6 +31,20 @@ let root: Root
 afterEach(() => { act(() => root.unmount()); jest.useRealTimers(); document.body.replaceChildren() })
 
 interface Scenario { points?: (typeof speedPoint)[]; empty?: boolean; decisions?: boolean; slowPeer?: boolean; detail?: "missing" | "pending" }
+
+test("chart tooltips round both ends of a range and retain small spans and exact counts", async () => {
+  root = createRoot(document.body.appendChild(document.createElement("div")))
+  const layout = jest.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 176))
+  try {
+    await act(async () => root.render(<ChartContainer config={{}}><ChartTooltipContent active payload={[
+      { graphicalItemId: "range", name: "p10–p90", value: [0.1 + 0.2, 4 / 3] },
+      { graphicalItemId: "span", name: "Visible span", value: 0.0001456789 },
+      { graphicalItemId: "tokens", name: "Context", value: 65353 },
+    ]} /></ChartContainer>))
+  } finally { layout.mockRestore() }
+  const text = [...document.querySelectorAll(".tabular-nums")].map((node) => node.textContent)
+  expect(text).toEqual([`${(0.3).toLocaleString()}–${(1.333).toLocaleString()}`, (0.0001457).toLocaleString(undefined, { maximumFractionDigits: 7 }), (65353).toLocaleString()])
+})
 
 async function mount(at: string, scenario: Scenario = {}) {
   const reads: string[] = []
