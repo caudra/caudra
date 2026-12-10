@@ -365,7 +365,7 @@ pub enum JournalChange {
 }
 
 impl JournalChange {
-    fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         match self {
             Self::Note { name, .. } | Self::Delete { name, .. } => name,
         }
@@ -673,30 +673,16 @@ impl MemoryJournal {
         };
         let written = record(&transaction, to, &note, &origin.storage_name())?;
         let deleted = record_deliberate(&transaction, from, &delete, origin)?;
-        for table in CARRIED_TABLES {
-            transaction.execute(
-                &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
-                params![to, name],
-            )?;
-            transaction.execute(
-                &format!("UPDATE {table} SET scope = ?2 WHERE scope = ?1 AND name = ?3"),
-                params![from, to, name],
-            )?;
-        }
         let moved = written.zip(deleted);
-        if let Some((written, deleted)) = moved {
-            transaction.execute(
-                "INSERT INTO memory_transfers (from_scope, to_scope, name, from_seq, to_seq, \
-                 moved_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    from,
-                    to,
-                    name,
-                    sql_integer(deleted, SEQ_FIELD)?,
-                    sql_integer(written, SEQ_FIELD)?,
-                    created_ms
-                ],
-            )?;
+        match moved {
+            Some((written, deleted)) => record_transfer(
+                &transaction,
+                [from, to],
+                name,
+                [deleted, written],
+                *created_ms,
+            )?,
+            None => carry(&transaction, from, to, name)?,
         }
         transaction.commit()?;
         Ok(moved.map(|(written, deleted)| [written, deleted]))
@@ -1257,6 +1243,53 @@ pub(crate) fn record_deliberate(
         memory_sync::mark_deleted(transaction, scope, change.name())?;
     }
     Ok(seq)
+}
+
+/// Keeps as lineage that note `name` moved from scope `from` to scope `to`,
+/// `deleted` ending it in `from` and `written` beginning it in `to`, and
+/// moves its access counts along.
+pub(crate) fn record_transfer(
+    transaction: &Transaction<'_>,
+    [from, to]: [&str; 2],
+    name: &str,
+    [deleted, written]: [u64; 2],
+    moved_ms: i64,
+) -> Result<(), MemoryJournalError> {
+    carry(transaction, from, to, name)?;
+    transaction.execute(
+        "INSERT INTO memory_transfers (from_scope, to_scope, name, from_seq, to_seq, \
+         moved_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            from,
+            to,
+            name,
+            sql_integer(deleted, SEQ_FIELD)?,
+            sql_integer(written, SEQ_FIELD)?,
+            moved_ms
+        ],
+    )?;
+    Ok(())
+}
+
+/// Moves what note `name` keeps beside its entries from scope `from` to
+/// scope `to`, over whatever `to` kept for a note of that name.
+fn carry(
+    transaction: &Transaction<'_>,
+    from: &str,
+    to: &str,
+    name: &str,
+) -> Result<(), MemoryJournalError> {
+    for table in CARRIED_TABLES {
+        transaction.execute(
+            &format!("DELETE FROM {table} WHERE scope = ?1 AND name = ?2"),
+            params![to, name],
+        )?;
+        transaction.execute(
+            &format!("UPDATE {table} SET scope = ?2 WHERE scope = ?1 AND name = ?3"),
+            params![from, to, name],
+        )?;
+    }
+    Ok(())
 }
 
 /// Appends `change` unless it changes nothing, and returns its number. Drops

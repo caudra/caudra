@@ -2408,7 +2408,7 @@ fn index_dream_writes_the_bench_rows() {
     let nonce = dream_prompt::nonce();
     let prompt = format!(
         "{}{}{DREAM_REPLAY_NOTE}{}",
-        dream_prompt::prompt(&[], &HashMap::new(), &nonce),
+        dream_prompt::prompt(&[], &HashMap::new(), "", &nonce),
         ground.section(&nonce),
         *DREAM_OUTPUT_SCHEMA
     );

@@ -1457,6 +1457,20 @@ impl MemoryJournal {
             .is_some())
     }
 
+    /// Whether this machine mirrors any collection from a hub, which makes
+    /// it a node whose new collections a hub creates too.
+    pub fn mirrors_any(&self) -> Result<bool, MemoryJournalError> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT 1 FROM memory_sync_accepted WHERE active = 1 LIMIT 1",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     /// What this node mirrors of note `name` of `collection`.
     pub fn mirrored_of(
         &self,

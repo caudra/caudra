@@ -23,7 +23,7 @@ use crate::id::OwnerId;
 use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
     EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance,
-    live_note, record_deliberate,
+    live_note, record_deliberate, record_transfer,
 };
 use crate::memory_sync::{self, SyncLedger};
 
@@ -199,6 +199,44 @@ pub enum Ledger {
     Sync(SyncLedger),
 }
 
+/// A note one group of an [`MemoryJournal::apply_groups`] call removes from
+/// scope `from` and another writes into scope `to`, kept as lineage as a
+/// transfer is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub from: String,
+    pub to: String,
+    pub name: String,
+}
+
+/// The dream run operation a change that is no group of notes belongs to:
+/// it applies only while run `run_id` is still running under `owner`'s live
+/// lease at `now_ms`, and records `edits` as operation `op`'s.
+#[derive(Debug, Clone)]
+pub struct RunLedger<'a> {
+    pub run_id: i64,
+    pub owner: &'a str,
+    pub op: i64,
+    pub edits: &'a [LearningEdit],
+    pub now_ms: i64,
+}
+
+impl RunLedger<'_> {
+    /// Whether the run still holds its lease, and then records its edits,
+    /// as `proposal` when given.
+    pub(crate) fn record(
+        &self,
+        transaction: &Transaction<'_>,
+        proposal: Option<Proposal>,
+    ) -> Result<bool, MemoryJournalError> {
+        if !run_live(transaction, self.run_id, self.owner, self.now_ms)? {
+            return Ok(false);
+        }
+        insert_edits(transaction, self.run_id, self.op, self.edits, proposal)?;
+        Ok(true)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeGroup {
     pub changes: Vec<NoteChange>,
@@ -248,15 +286,18 @@ impl MemoryJournal {
                 group,
                 images,
             }],
+            &[],
             effect,
         )
     }
 
     /// [`Self::apply_group`] for groups in several scopes, which apply
-    /// together or not at all.
+    /// together or not at all, keeping each of `moves` as lineage once both
+    /// of its changes were recorded.
     pub fn apply_groups(
         &self,
         groups: &[ScopedGroup<'_>],
+        moves: &[Moved],
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
         let changes: Vec<Vec<JournalChange>> = groups
@@ -276,7 +317,7 @@ impl MemoryJournal {
         if !self.stage(groups, &owner)? {
             return Ok(None);
         }
-        self.commit_staged(groups, &changes, &owner, effect)
+        self.commit_staged(groups, &changes, moves, &owner, effect)
     }
 
     /// The second step of [`Self::apply_groups`], once `owner` staged
@@ -285,6 +326,7 @@ impl MemoryJournal {
         &self,
         groups: &[ScopedGroup<'_>],
         changes: &[Vec<JournalChange>],
+        moves: &[Moved],
         owner: &str,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
@@ -309,14 +351,14 @@ impl MemoryJournal {
             return Err(error.into());
         }
         let mut seqs = Vec::new();
+        let mut recorded: HashMap<(&str, &str), u64> = HashMap::new();
         for (part, changes) in groups.iter().zip(changes) {
             for change in changes {
-                seqs.extend(record_deliberate(
-                    &transaction,
-                    part.scope,
-                    change,
-                    &part.group.origin,
-                )?);
+                let seq = record_deliberate(&transaction, part.scope, change, &part.group.origin)?;
+                if let Some(seq) = seq {
+                    recorded.insert((part.scope, change.name()), seq);
+                }
+                seqs.extend(seq);
             }
             for change in &part.group.changes {
                 if let Some(cues) = &change.cues {
@@ -332,6 +374,19 @@ impl MemoryJournal {
                 }
             }
             write_ledger(&transaction, &part.group.ledger)?;
+        }
+        for moved in moves {
+            let seq = |scope: &str| recorded.get(&(scope, moved.name.as_str())).copied();
+            if let (Some(deleted), Some(written)) = (seq(&moved.from), seq(&moved.to)) {
+                let moved_ms = groups.first().map_or(0, |part| part.group.now_ms);
+                record_transfer(
+                    &transaction,
+                    [&moved.from, &moved.to],
+                    &moved.name,
+                    [deleted, written],
+                    moved_ms,
+                )?;
+            }
         }
         clear_pending(&transaction, owner)?;
         transaction.commit()?;
@@ -621,21 +676,55 @@ impl MemoryJournal {
     /// the user to accept or reject rather than applied. False, and nothing
     /// recorded, when a note moved or the run no longer holds them.
     pub fn propose(&self, scope: &str, group: &ChangeGroup) -> Result<bool, MemoryJournalError> {
-        let Ledger::Applied {
-            run_id, op, edits, ..
-        } = &group.ledger
-        else {
-            return Ok(false);
-        };
+        self.propose_groups(&[(scope, group)])
+    }
+
+    /// [`Self::propose`] for groups in several scopes, as one proposal.
+    pub fn propose_groups(
+        &self,
+        parts: &[(&str, &ChangeGroup)],
+    ) -> Result<bool, MemoryJournalError> {
         let transaction = self.begin_write(PROPOSE_OPERATION)?;
-        if !holds(&transaction, scope, &group.changes)?
-            || !ledger_holds(&transaction, scope, group)?
-        {
-            return Ok(false);
+        for (scope, group) in parts {
+            let Ledger::Applied {
+                run_id, op, edits, ..
+            } = &group.ledger
+            else {
+                return Ok(false);
+            };
+            if !holds(&transaction, scope, &group.changes)?
+                || !ledger_holds(&transaction, scope, group)?
+            {
+                return Ok(false);
+            }
+            insert_edits(&transaction, *run_id, *op, edits, Some(Proposal::Open))?;
         }
-        insert_edits(&transaction, *run_id, *op, edits, Some(Proposal::Open))?;
         transaction.commit()?;
         Ok(true)
+    }
+
+    /// Records `run`'s edits as an open proposal, which changes nothing
+    /// until it is accepted. False, and nothing recorded, once the run lost
+    /// its lease.
+    pub fn propose_edits(&self, run: &RunLedger<'_>) -> Result<bool, MemoryJournalError> {
+        let transaction = self.begin_write(PROPOSE_OPERATION)?;
+        if !run.record(&transaction, Some(Proposal::Open))? {
+            return Ok(false);
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    /// When a dream last took `scope`, `None` when none ever did.
+    pub fn dream_day(&self, scope: &str) -> Result<Option<i64>, MemoryJournalError> {
+        Ok(self
+            .connection()
+            .query_row(
+                "SELECT dreamed_ms FROM memory_dream_days WHERE scope = ?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Lets go of every note run `run_id` holds.
@@ -1115,7 +1204,7 @@ mod tests {
 
         assert_eq!(lapsed, 2);
         let committed = journal
-            .commit_staged(&parts, &[changes], OWNER, || panic!("{TAKEN_OVER}"))
+            .commit_staged(&parts, &[changes], &[], OWNER, || panic!("{TAKEN_OVER}"))
             .unwrap();
         assert_eq!(committed, None, "{TAKEN_OVER}");
         assert_eq!(live(&journal, KEPT).as_deref(), Some(KEPT_BODY));

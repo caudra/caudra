@@ -148,7 +148,7 @@ impl Shared {
                         Collections::open(&state, &cwd, Some(Arc::clone(&memory))).local_room()
                     }
                 };
-                let reach = dream::reach(memory, &state, no_global_memory, now);
+                let reach = dream::reach(memory, &state, &cwd, no_global_memory, now);
                 let notes = worklist::notes(&reach.places)?;
                 let index = index
                     .then(|| index_ground(&reach.places, &notes, index_room))
@@ -445,7 +445,7 @@ impl Shared {
         index: Option<&IndexGround>,
     ) -> DreamRan {
         let nonce = dream::prompt::nonce();
-        let mut prompt = dream::prompt::prompt(picked, &shown, &nonce);
+        let mut prompt = dream::prompt::prompt(picked, &shown, &ground.reach.catalog, &nonce);
         if let Some(index) = index {
             prompt.push_str(&index.section(&nonce));
         }
@@ -516,11 +516,23 @@ impl Shared {
         };
         let files = self.cited_files(&report).await;
         let exists: HashSet<String> = ground.notes.iter().map(Note::address).collect();
-        let mut plan = report::validate(&report, &shown, &exists, &evidence, &files);
+        let mut plan = report::validate(
+            &report,
+            &shown,
+            &exists,
+            &evidence,
+            &files,
+            &ground.reach.collections,
+        );
         let (index, index_dropped) = dream::index::validate(&report, index);
         plan.index = index;
-        let stores: HashMap<Place, Arc<MemoryStore>> =
-            ground.reach.places.iter().cloned().collect();
+        let mut stores: HashMap<Place, Arc<MemoryStore>> = ground
+            .reach
+            .places
+            .iter()
+            .chain(&ground.reach.others)
+            .cloned()
+            .collect();
         let mut dropped = plan.dropped.clone();
         dropped.extend(index_dropped);
         dropped.extend(report.unresolved.iter().map(|unresolved| Dropped {
@@ -535,17 +547,19 @@ impl Shared {
             false => shown,
         };
         let (mut counts, moved, rested) = {
-            let (model, owner) = (model.clone(), self.owner.clone());
+            let (model, owner, state) =
+                (model.clone(), self.owner.clone(), self.deps.state.clone());
             smol::unblock(move || {
                 let dreamer = Dreamer {
                     run_id,
                     owner: &owner,
                     model: &model,
+                    state: &state,
                 };
-                let mut counts = dream::apply(&plan, &stores, &dreamer);
-                let moved = plan.index.as_ref().map_or_else(Vec::new, |index| {
-                    dream::apply_index(index, &stores, &dreamer, &mut counts)
-                });
+                let (mut counts, mut moved) = dream::apply(&plan, &mut stores, &dreamer);
+                if let Some(index) = &plan.index {
+                    moved.extend(dream::apply_index(index, &stores, &dreamer, &mut counts));
+                }
                 let rested = dream::mark_dreamed(&reread, &stores, run_id, now_ms());
                 (counts, moved, rested)
             })

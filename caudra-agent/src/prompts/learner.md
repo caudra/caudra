@@ -26,9 +26,17 @@ hand-written part of an instruction file or the memory view already says; or gue
 - `memory`: project memory notes, for detail too long or narrow for an always-loaded file, such as
   how-tos, decisions and their reasons, and gotchas with their fixes. Name a note `topic.md`.
   Writing a name that exists rewrites that note, so read it first and keep what still holds.
-  When `global` is enabled too, a note true in any project, about how this user works or their
-  machine and tools, takes `"scope": "global"` and goes to their global memory. You cannot read
-  that memory, so give a global note a name of its own.
+  A note goes to the collection whose description and rules fit it, named in its `collection`:
+  `local` (the default) for this project's own memory, or a shared collection listed under Memory
+  collections below. A fact tied to this machine, such as a path, an installed tool or a local
+  quirk, stays `local`. You cannot read a shared collection's notes, only their names, so give a
+  note there a name it does not list.
+- `collections`: a new shared collection, when at least three notes of this report belong
+  together and no listed collection fits them. Give its `name` (lowercase letters, digits and
+  dashes), a one-line `description`, what `belongs` in it and, optionally, what it `excludes`.
+  Set `sensitive` when its notes should not leave this machine's view lightly; leave `everywhere`
+  on unless the notes hold only in this project. Name the new collection in each note's
+  `collection`. When Caudra cannot create it, its notes go to `local`.
 
 Each instruction file holds one block of at most 12 bullets, one line of at most 240 bytes each.
 Reporting a target replaces its whole block with your bullets, so repeat every existing bullet you

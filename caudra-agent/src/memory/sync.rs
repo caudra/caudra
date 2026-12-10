@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::mem;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::StateDir;
@@ -417,8 +418,13 @@ fn synced_store(
 
 /// Deletes `collection`'s folder, unless the global directory is reached
 /// through a symbolic link, which the sync never follows.
-fn remove_folder(state: &StateDir, collection: &Collection) -> io::Result<()> {
-    let global = state.persistent_path().join(GLOBAL_DIR);
+pub(crate) fn remove_folder(state: &StateDir, collection: &Collection) -> io::Result<()> {
+    remove_folder_at(state.persistent_path(), collection)
+}
+
+/// [`remove_folder`] below the persistent state directory `persistent`.
+pub(crate) fn remove_folder_at(persistent: &Path, collection: &Collection) -> io::Result<()> {
+    let global = persistent.join(GLOBAL_DIR);
     if fs::symlink_metadata(&global).is_ok_and(|meta| meta.file_type().is_symlink()) {
         warn!(%collection, "a memory collection's folder reached through a link stays");
         return Ok(());
@@ -445,6 +451,28 @@ pub fn request_create(
         .request(collection, draft, created_by)?;
     fs::create_dir_all(collection_dir(state, collection))?;
     tell_changed();
+    Ok(created)
+}
+
+/// Creates `collection` as `draft` describes it, for a learner or dreamer:
+/// through [`request_create`] on a node, which mirrors collections from a
+/// hub that must create it too, and directly, with its folder, on a hub or
+/// a machine that syncs with none.
+pub fn create_collection(
+    state: &StateDir,
+    collection: &Collection,
+    draft: &CollectionDraft,
+    created_by: CreatedBy,
+) -> Result<CollectionMeta, SyncError> {
+    let journal = MemoryJournal::open(state)?;
+    if journal.mirrors_any()? {
+        drop(journal);
+        return request_create(state, collection, draft, created_by);
+    }
+    let created = journal
+        .collections()
+        .create(collection, draft, created_by, None)?;
+    fs::create_dir_all(collection_dir(state, collection))?;
     Ok(created)
 }
 

@@ -207,6 +207,8 @@ fn allowance() -> CallAllowance {
 pub struct Shown<'a> {
     pub digest: &'a Digest,
     pub memory_view: Option<String>,
+    /// The collections a note may go to, when shared ones are a target.
+    pub collections: Option<String>,
     pub files: &'a [InstructionFile],
     pub targets: &'a [LearningTarget],
     /// Where skill drafts go and the skills earlier drafts wrote.
@@ -241,6 +243,9 @@ pub fn prompt(shown: &Shown<'_>) -> String {
     }
     if let Some(view) = &shown.memory_view {
         let _ = writeln!(prompt, "## Memory view\n\n{view}\n");
+    }
+    if let Some(collections) = &shown.collections {
+        let _ = writeln!(prompt, "## Memory collections\n\n{collections}");
     }
     if let Some(skills) = &shown.skills {
         let _ = writeln!(prompt, "{skills}");

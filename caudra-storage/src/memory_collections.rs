@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::memory_journal::{MemoryJournal, MemoryJournalError};
+use crate::memory_groups::RunLedger;
+use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError};
 use crate::project_identity::Target;
 use crate::sessions::{SessionError, from_i64, from_i64_usize};
 
@@ -235,6 +236,12 @@ pub enum CollectionStoreError {
     SensitiveNeedsOperator,
     #[error("a project's own memory collection is never deleted")]
     LocalKind,
+    #[error("memory collection `{0}` still holds notes")]
+    HoldsNotes(String),
+    #[error("memory collection `{0}` is shared with other machines")]
+    SharedWithNodes(String),
+    #[error("memory collection `{0}` is mirrored from a hub, which alone changes it")]
+    Mirrored(String),
     #[error("invalid {field}: {value}")]
     Invalid { field: &'static str, value: String },
 }
@@ -319,7 +326,7 @@ impl fmt::Display for Collection {
 }
 
 impl CollectionMeta {
-    fn draft(&self) -> CollectionDraft {
+    pub fn draft(&self) -> CollectionDraft {
         CollectionDraft {
             description: self.description.clone(),
             belongs: self.belongs.clone(),
@@ -341,7 +348,7 @@ impl CollectionMeta {
 }
 
 impl CollectionPatch {
-    fn apply(&self, draft: &mut CollectionDraft) {
+    pub fn apply(&self, draft: &mut CollectionDraft) {
         let replace = |field: &mut String, value: &Option<String>| {
             if let Some(value) = value {
                 field.clone_from(value);
@@ -499,14 +506,32 @@ impl CollectionStore<'_> {
     ) -> Result<CollectionMeta, CollectionStoreError> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
         let created = insert_created(&transaction, collection, draft, created_by, None)?;
-        transaction.execute(
-            "INSERT INTO memory_sync_creates (collection, requested_ms) VALUES (?1, ?2) \
-             ON CONFLICT(collection) DO UPDATE SET hub = NULL, \
-             requested_ms = excluded.requested_ms, refused = NULL",
-            params![collection.as_str(), created.created_ms],
-        )?;
+        queue_request(&transaction, collection, created.created_ms)?;
         transaction.commit()?;
         Ok(created)
+    }
+
+    /// [`Self::create`], or [`Self::request`] when `request`, as `run`'s
+    /// operation. `None`, and nothing created, once the run lost its lease.
+    pub fn create_in_run(
+        &self,
+        collection: &Collection,
+        draft: &CollectionDraft,
+        created_by: CreatedBy,
+        request: bool,
+        run: &RunLedger<'_>,
+    ) -> Result<Option<CollectionMeta>, CollectionStoreError> {
+        let transaction = self.journal.begin_write(CREATE_OPERATION)?;
+        if !run.record(&transaction, None)? {
+            return Ok(None);
+        }
+        let created = insert_created(&transaction, collection, draft, created_by, None)?;
+        if request {
+            queue_request(&transaction, collection, created.created_ms)?;
+        }
+        transaction.commit()?;
+        changed();
+        Ok(Some(created))
     }
 
     /// Changes the row of `scope` as `patch` asks, provided it is still at
@@ -520,36 +545,29 @@ impl CollectionStore<'_> {
         by_operator: bool,
     ) -> Result<CollectionMeta, CollectionStoreError> {
         let transaction = self.journal.begin_write(UPDATE_OPERATION)?;
-        let current = current_at(&transaction, scope, expected_revision)?;
-        let mut draft = current.draft();
-        patch.apply(&mut draft);
-        if current.sensitive && !draft.sensitive && !by_operator {
-            return Err(CollectionStoreError::SensitiveNeedsOperator);
-        }
-        check(current.kind, &draft)?;
-        let updated = transaction.query_row_and_then(
-            &format!(
-                "UPDATE memory_collections SET description = ?2, belongs = ?3, excludes = ?4, \
-                 sensitive = ?5, everywhere = ?6, targets = ?7, updated_ms = ?8, \
-                 operator_edited_ms = CASE WHEN ?9 THEN ?8 ELSE operator_edited_ms END, \
-                 revision = revision + 1 WHERE scope = ?1 RETURNING {META_COLUMNS}"
-            ),
-            params![
-                scope,
-                draft.description,
-                draft.belongs,
-                draft.excludes,
-                draft.sensitive,
-                draft.everywhere,
-                targets_json(&draft.targets)?,
-                now_ms(),
-                by_operator
-            ],
-            meta,
-        )?;
+        let updated = update_row(&transaction, scope, expected_revision, patch, by_operator)?;
         transaction.commit()?;
         changed();
-        Ok(updated.presented())
+        Ok(updated)
+    }
+
+    /// [`Self::update`] as `run`'s operation, never the operator's. `None`,
+    /// and nothing changed, once the run lost its lease.
+    pub fn update_in_run(
+        &self,
+        scope: &str,
+        expected_revision: u64,
+        patch: &CollectionPatch,
+        run: &RunLedger<'_>,
+    ) -> Result<Option<CollectionMeta>, CollectionStoreError> {
+        let transaction = self.journal.begin_write(UPDATE_OPERATION)?;
+        if !run.record(&transaction, None)? {
+            return Ok(None);
+        }
+        let updated = update_row(&transaction, scope, expected_revision, patch, false)?;
+        transaction.commit()?;
+        changed();
+        Ok(Some(updated))
     }
 
     /// Deletes the row of the shared collection `scope`, provided it is
@@ -559,16 +577,44 @@ impl CollectionStore<'_> {
         if current_at(&transaction, scope, expected_revision)?.kind == CollectionKind::Local {
             return Err(CollectionStoreError::LocalKind);
         }
-        transaction.execute("DELETE FROM memory_collections WHERE scope = ?1", [scope])?;
-        if let Some(collection) = Collection::from_scope(scope) {
-            transaction.execute(
-                "DELETE FROM memory_sync_creates WHERE collection = ?1",
-                [collection.as_str()],
-            )?;
-        }
+        delete_row(&transaction, scope)?;
         transaction.commit()?;
         changed();
         Ok(())
+    }
+
+    /// Deletes the row of the shared collection `scope` while it is at
+    /// `expected_revision`, holds no live note, is shared with no node and
+    /// mirrored from no hub, so nothing is lost and nobody else drops it.
+    /// Returns the row it deleted. Its folder is the caller's to remove.
+    pub fn retire(
+        &self,
+        scope: &str,
+        expected_revision: u64,
+    ) -> Result<CollectionMeta, CollectionStoreError> {
+        let transaction = self.journal.begin_write(DELETE_OPERATION)?;
+        let retired = retire_row(&transaction, scope, expected_revision)?;
+        transaction.commit()?;
+        changed();
+        Ok(retired)
+    }
+
+    /// [`Self::retire`] as `run`'s operation. `None`, and nothing deleted,
+    /// once the run lost its lease.
+    pub fn retire_in_run(
+        &self,
+        scope: &str,
+        expected_revision: u64,
+        run: &RunLedger<'_>,
+    ) -> Result<Option<CollectionMeta>, CollectionStoreError> {
+        let transaction = self.journal.begin_write(DELETE_OPERATION)?;
+        if !run.record(&transaction, None)? {
+            return Ok(None);
+        }
+        let retired = retire_row(&transaction, scope, expected_revision)?;
+        transaction.commit()?;
+        changed();
+        Ok(Some(retired))
     }
 
     fn exists(&self, scope: &str) -> Result<bool, CollectionStoreError> {
@@ -665,6 +711,107 @@ fn insert_created(
         ],
         meta,
     )
+}
+
+/// Queues the ask that a hub create `collection` too, which the first hub
+/// to sync takes on.
+fn queue_request(
+    connection: &Connection,
+    collection: &Collection,
+    requested_ms: i64,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO memory_sync_creates (collection, requested_ms) VALUES (?1, ?2) \
+         ON CONFLICT(collection) DO UPDATE SET hub = NULL, \
+         requested_ms = excluded.requested_ms, refused = NULL",
+        params![collection.as_str(), requested_ms],
+    )?;
+    Ok(())
+}
+
+fn update_row(
+    connection: &Connection,
+    scope: &str,
+    expected_revision: u64,
+    patch: &CollectionPatch,
+    by_operator: bool,
+) -> Result<CollectionMeta, CollectionStoreError> {
+    let current = current_at(connection, scope, expected_revision)?;
+    let mut draft = current.draft();
+    patch.apply(&mut draft);
+    if current.sensitive && !draft.sensitive && !by_operator {
+        return Err(CollectionStoreError::SensitiveNeedsOperator);
+    }
+    check(current.kind, &draft)?;
+    let updated = connection.query_row_and_then(
+        &format!(
+            "UPDATE memory_collections SET description = ?2, belongs = ?3, excludes = ?4, \
+             sensitive = ?5, everywhere = ?6, targets = ?7, updated_ms = ?8, \
+             operator_edited_ms = CASE WHEN ?9 THEN ?8 ELSE operator_edited_ms END, \
+             revision = revision + 1 WHERE scope = ?1 RETURNING {META_COLUMNS}"
+        ),
+        params![
+            scope,
+            draft.description,
+            draft.belongs,
+            draft.excludes,
+            draft.sensitive,
+            draft.everywhere,
+            targets_json(&draft.targets)?,
+            now_ms(),
+            by_operator
+        ],
+        meta,
+    )?;
+    Ok(updated.presented())
+}
+
+fn retire_row(
+    connection: &Connection,
+    scope: &str,
+    expected_revision: u64,
+) -> Result<CollectionMeta, CollectionStoreError> {
+    let current = current_at(connection, scope, expected_revision)?;
+    let Some(collection) = Collection::from_scope(scope) else {
+        return Err(CollectionStoreError::LocalKind);
+    };
+    let found = |sql: &str, value: &str| -> rusqlite::Result<bool> {
+        Ok(connection
+            .query_row(sql, [value], |_| Ok(()))
+            .optional()?
+            .is_some())
+    };
+    let live = format!("SELECT 1 FROM memory_entries WHERE scope = ?1 AND {LIVE}");
+    if found(&live, scope)? {
+        return Err(CollectionStoreError::HoldsNotes(collection.to_string()));
+    }
+    if found(
+        "SELECT 1 FROM memory_sync_members WHERE collection = ?1",
+        collection.as_str(),
+    )? {
+        return Err(CollectionStoreError::SharedWithNodes(
+            collection.to_string(),
+        ));
+    }
+    if found(
+        "SELECT 1 FROM memory_sync_accepted WHERE collection = ?1 AND active = 1",
+        collection.as_str(),
+    )? {
+        return Err(CollectionStoreError::Mirrored(collection.to_string()));
+    }
+    delete_row(connection, scope)?;
+    Ok(current.presented())
+}
+
+fn delete_row(connection: &Connection, scope: &str) -> rusqlite::Result<()> {
+    connection.execute("DELETE FROM memory_collections WHERE scope = ?1", [scope])?;
+    if let Some(collection) = Collection::from_scope(scope) {
+        connection.execute(
+            "DELETE FROM memory_sync_creates WHERE collection = ?1",
+            [collection.as_str()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Writes `row`, a shared collection's row as its hub holds it, over this

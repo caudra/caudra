@@ -1,9 +1,11 @@
 //! Dreaming: a learning run that rereads a few notes beside the history that
-//! bears on them, and revises, merges, retires, confirms or gives cue words
-//! to them. Each operation applies whole through the memory journal as the
+//! bears on them, and revises, merges, retires, confirms, moves or gives cue
+//! words to them, and creates, describes or retires the collections they
+//! live in. Each operation applies whole through the memory journal as the
 //! run's, and reverts whole.
 
 pub mod anchors;
+pub mod collections;
 pub mod index;
 pub mod prompt;
 pub mod report;
@@ -18,7 +20,7 @@ use caudra_storage::StateDir;
 use caudra_storage::learning::{LearningEdit, LearningStore, Proposal, StoredEdit};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_groups::{
-    BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange, Verified,
+    BodyChange, ChangeGroup, Expected, Holds, Ledger, Moved, NoteChange, Verified,
 };
 use caudra_storage::memory_index::IndexWriter;
 use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
@@ -26,11 +28,16 @@ use caudra_storage::sessions::SessionError;
 use thiserror::Error;
 use tracing::warn;
 
+use self::collections::{ChangeError, CollectionChange, CollectionGround, Seen};
 use self::index::PlannedIndex;
 use self::report::{CUES_TARGET, DreamPlan, OpKind, PlannedOp, VERIFIED_TARGET};
-use super::apply::{Dropped, GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note};
+use super::apply::{
+    COLLECTION_TARGET, Dropped, GLOBAL_PATH_SEPARATOR, Reverted, RunCounts, global_note,
+};
 use super::skills::{self, SKILL_TARGET, SkillError};
+use crate::memory::collections::Collections;
 use crate::memory::store::{MemoryError, MemoryStore, journal_body, now_ms};
+use crate::memory::visibility::session_resolver;
 
 pub const MARKDOWN_SUFFIX: &str = ".md";
 
@@ -42,8 +49,14 @@ pub enum DreamError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Skill(#[from] SkillError),
-    #[error("dream run {run_id} operation {op} changed notes in more than one place")]
-    MixedPlaces { run_id: i64, op: i64 },
+    #[error(transparent)]
+    Collection(Box<ChangeError>),
+}
+
+impl From<ChangeError> for DreamError {
+    fn from(error: ChangeError) -> Self {
+        Self::Collection(Box::new(error))
+    }
 }
 
 /// Where a note lives: the project's memory, or a collection on this machine.
@@ -137,32 +150,79 @@ pub const COLLECTION_DREAM_EVERY_MS: i64 = 24 * 60 * 60 * 1000;
 /// What a dream may reread and rewrite. Every rule global memory sets for
 /// dreams is in [`reach`].
 pub struct Reach {
+    /// The places the dream rereads, whose notes it may change.
     pub places: Vec<(Place, Arc<MemoryStore>)>,
+    /// The other collections the project sees, which notes may only move
+    /// into.
+    pub others: Vec<(Place, Arc<MemoryStore>)>,
+    pub collections: CollectionGround,
+    /// The collections as the dream's prompt lists them, empty when it
+    /// reads no shared memory.
+    pub catalog: String,
 }
 
-/// The places a dream reaches: the project's own memory, and the collection
-/// it writes global notes to, when
-/// - the session reads global memory at all (`no_global_memory` is off),
-/// - and no dream took the collection within a day, from any project.
+/// The places a dream reaches: the project's own memory, and, when the
+/// session reads shared memory at all (`no_global_memory` is off), each
+/// shared collection the project at `cwd` sees whose folder is there:
+/// - one mirrored from a hub only takes notes moved in from the project's
+///   own memory, as the hub alone changes it otherwise,
+/// - one a dream took within a day, from any project, only takes notes,
+/// - and the dream rereads and may change every other one.
 pub fn reach(
     project: Arc<MemoryStore>,
     state: &StateDir,
+    cwd: &Path,
     no_global_memory: bool,
     now_ms: i64,
 ) -> Reach {
-    let mut places = vec![(Place::Project, project)];
-    let target = (!no_global_memory).then(Collection::fallback);
-    places.extend(target.and_then(|collection| {
-        let store = MemoryStore::global(state, &collection).ok()?;
-        let dreamed = store
-            .journal()
-            .dreamed_since(store.scope(), now_ms - COLLECTION_DREAM_EVERY_MS)
-            .unwrap_or(true);
-        let mirrored = store.journal().mirrors(collection.as_str()).unwrap_or(true);
-        (store.available() && !dreamed && !mirrored)
-            .then_some((Place::Collection(collection), store))
-    }));
-    Reach { places }
+    let mut reach = Reach {
+        places: vec![(Place::Project, Arc::clone(&project))],
+        others: Vec::new(),
+        collections: CollectionGround::default(),
+        catalog: String::new(),
+    };
+    if no_global_memory {
+        return reach;
+    }
+    let visible = Collections::open(state, cwd, Some(project));
+    for (meta, shared) in visible.shared_rows() {
+        let store = &shared.store;
+        if !store.available() {
+            continue;
+        }
+        let (mirrored, dreamed, last_look) = {
+            let journal = store.journal();
+            (
+                journal.mirrors(shared.collection.as_str()).unwrap_or(true),
+                journal
+                    .dreamed_since(store.scope(), now_ms - COLLECTION_DREAM_EVERY_MS)
+                    .unwrap_or(true),
+                journal.dream_day(store.scope()).ok().flatten(),
+            )
+        };
+        let reached = !mirrored && !dreamed;
+        let place = (
+            Place::Collection(shared.collection.clone()),
+            Arc::clone(store),
+        );
+        match reached {
+            true => reach.places.push(place),
+            false => reach.others.push(place),
+        }
+        reach.collections.rows.insert(
+            shared.collection.clone(),
+            Seen {
+                meta: meta.clone(),
+                last_look,
+                mirrored,
+                reached,
+            },
+        );
+    }
+    reach.catalog = visible.placement(false);
+    reach.collections.creatable = true;
+    reach.collections.project = session_resolver(state).project_for(cwd);
+    reach
 }
 
 /// Records each note run `run_id` was shown as reread at `now_ms`, in its
@@ -196,43 +256,71 @@ pub fn mark_dreamed(
 }
 
 /// The dream run that applies a plan: its id, the owner of the lease it runs
-/// under, and the model that wrote the plan.
+/// under, the model that wrote the plan, and the state directory its
+/// collections live in.
 pub struct Dreamer<'a> {
     pub run_id: i64,
     pub owner: &'a str,
     pub model: &'a str,
+    pub state: &'a StateDir,
 }
 
-/// Applies each planned operation as `dreamer`'s in the store its place
-/// names. An operation whose notes moved since the dream read them, or that
+/// Applies each planned operation as `dreamer`'s in the stores its places
+/// name. An operation whose notes moved since the dream read them, or that
 /// the run no longer holds, is left out and counted as conflicted; one that
-/// fails is left out, counted as failed, and the rest still apply.
+/// fails is left out, counted as failed, and the rest still apply. A
+/// collection the rows refuse to create is skipped, with every move into
+/// it, which leaves those notes where they are. Returns what was skipped.
 pub fn apply(
     plan: &DreamPlan,
-    stores: &HashMap<Place, Arc<MemoryStore>>,
+    stores: &mut HashMap<Place, Arc<MemoryStore>>,
     dreamer: &Dreamer<'_>,
-) -> RunCounts {
+) -> (RunCounts, Vec<Dropped>) {
     let mut counts = RunCounts {
         proposed: plan.proposed,
         ..RunCounts::default()
     };
+    let mut skipped = Vec::new();
+    let mut refused: HashMap<&Collection, &'static str> = HashMap::new();
     let run = dreamer.run_id;
     for (index, op) in plan.ops.iter().enumerate() {
-        let Some(store) = stores.get(&op.place) else {
-            counts.conflicted += 1;
+        if let Some((to @ Place::Collection(collection), arrival)) = &op.arrival
+            && let Some(reason) = refused.get(collection)
+        {
+            counts.skipped += 1;
+            skipped.push(Dropped::filed(
+                LearningTarget::Memory.as_str(),
+                &to.address(&arrival.name),
+                reason,
+            ));
             continue;
+        }
+        let applied = match &op.collection {
+            Some(change) => collections::apply(op, change, index, dreamer, stores),
+            None => apply_op(stores, op, index, dreamer).map_err(ChangeError::from),
         };
-        match apply_op(store, op, index, dreamer) {
+        match applied {
             Ok(true) if op.proposal => counts.awaiting += 1,
             Ok(true) => counts.applied += 1,
             Ok(false) => counts.conflicted += 1,
+            Err(ChangeError::Refused(reason)) => {
+                counts.skipped += 1;
+                if let Some(CollectionChange::Create(planned)) = &op.collection {
+                    refused.insert(&planned.collection, reason);
+                    skipped.push(Dropped::filed(
+                        COLLECTION_TARGET,
+                        planned.collection.as_str(),
+                        reason,
+                    ));
+                }
+            }
             Err(error) => {
                 warn!(run, op = index, kind = ?op.kind, %error, "dream operation failed to apply");
                 counts.failed += 1;
             }
         }
     }
-    counts
+    (counts, skipped)
 }
 
 /// Replaces the project's topic index with the rows `index` holds, while
@@ -277,18 +365,20 @@ pub fn apply_index(
     }
 }
 
+/// Applies note operation `op`, the `index`th of the plan: a move as one
+/// group in each of its two places, which apply together and keep the note's
+/// lineage, every other operation as one group in its place.
 fn apply_op(
-    store: &MemoryStore,
+    stores: &HashMap<Place, Arc<MemoryStore>>,
     op: &PlannedOp,
     index: usize,
     dreamer: &Dreamer<'_>,
 ) -> Result<bool, MemoryError> {
-    let now = now_ms();
-    let (changes, edits) = match op.kind {
-        OpKind::Confirm => verify(store, op, now)?,
-        _ => (op.changes.clone(), op.edits.clone()),
+    let Some(store) = stores.get(&op.place) else {
+        return Ok(false);
     };
-    let group = ChangeGroup {
+    let now = now_ms();
+    let group = |changes: Vec<NoteChange>, edits: Vec<LearningEdit>| ChangeGroup {
         changes,
         origin: EntryOrigin::Dream(dreamer.run_id),
         provenance: Provenance {
@@ -303,9 +393,39 @@ fn apply_op(
         },
         now_ms: now,
     };
+    let Some((to, arrival)) = &op.arrival else {
+        let (changes, edits) = match op.kind {
+            OpKind::Confirm => verify(store, op, now)?,
+            _ => (op.changes.clone(), op.edits.clone()),
+        };
+        let group = group(changes, edits);
+        return Ok(match op.proposal {
+            true => store.journal().propose(store.scope(), &group)?,
+            false => store.apply_group(&group)?.is_some(),
+        });
+    };
+    let Some(target) = stores.get(to) else {
+        return Ok(false);
+    };
+    let (left, arrived): (Vec<LearningEdit>, Vec<LearningEdit>) = op
+        .edits
+        .iter()
+        .cloned()
+        .partition(|edit| Place::locate(&edit.path).0 == op.place);
+    let left = group(op.changes.clone(), left);
+    let arrived = group(vec![arrival.clone()], arrived);
     Ok(match op.proposal {
-        true => store.journal().propose(store.scope(), &group)?,
-        false => store.apply_group(&group)?.is_some(),
+        true => store
+            .journal()
+            .propose_groups(&[(store.scope(), &left), (target.scope(), &arrived)])?,
+        false => {
+            let moved = Moved {
+                from: store.scope().to_owned(),
+                to: target.scope().to_owned(),
+                name: arrival.name.clone(),
+            };
+            MemoryStore::apply_together(&[(store, &left), (target, &arrived)], &[moved])?.is_some()
+        }
     })
 }
 
@@ -424,39 +544,113 @@ fn revert(
     if edits.is_empty() {
         return Ok((ops, false));
     }
+    let (rows, notes): (Vec<&StoredEdit>, Vec<&StoredEdit>) = edits
+        .iter()
+        .partition(|edit| edit.edit.target == COLLECTION_TARGET);
+    let at_ms = now_ms();
+    let mut reverted = true;
+    if !notes.is_empty() {
+        let stores = stores_for(&notes, store_for)?;
+        let mut parts = Vec::new();
+        for (place, edits) in by_place(&notes) {
+            let group = ChangeGroup {
+                changes: edits.iter().map(|edit| undo(edit)).collect(),
+                origin: EntryOrigin::Revert(run_id),
+                provenance: Provenance::default(),
+                ledger: Ledger::Reverted {
+                    edits: edits.iter().map(|edit| (edit.run_id, edit.seq)).collect(),
+                    at_ms,
+                },
+                now_ms: at_ms,
+            };
+            parts.push((&stores[&place], group));
+        }
+        let parts: Vec<(&MemoryStore, &ChangeGroup)> = parts
+            .iter()
+            .map(|(store, group)| (store.as_ref(), group))
+            .collect();
+        let moves: Vec<Moved> = lineage(&notes, &stores)
+            .into_iter()
+            .map(|moved| Moved {
+                from: moved.to,
+                to: moved.from,
+                name: moved.name,
+            })
+            .collect();
+        reverted = MemoryStore::apply_together(&parts, &moves)?.is_some();
+    }
+    if reverted {
+        for stored in rows.iter().rev() {
+            match collections::undo(stored, store_for)? {
+                true => {
+                    learning.mark_reverted(stored.run_id, stored.seq, at_ms)?;
+                }
+                false => reverted &= !notes.is_empty(),
+            }
+        }
+    }
+    Ok((ops, reverted))
+}
+
+/// `edits` by the place each changes a note in.
+fn by_place<'a>(edits: &[&'a StoredEdit]) -> HashMap<Place, Vec<&'a StoredEdit>> {
     let mut places: HashMap<Place, Vec<&StoredEdit>> = HashMap::new();
-    for edit in &edits {
+    for edit in edits {
         places
             .entry(Place::locate(&edit.edit.path).0)
             .or_default()
             .push(edit);
     }
-    let at_ms = now_ms();
-    let mut parts = Vec::new();
-    for (place, edits) in &places {
-        let group = ChangeGroup {
-            changes: edits.iter().map(|edit| undo(edit)).collect(),
-            origin: EntryOrigin::Revert(run_id),
-            provenance: Provenance::default(),
-            ledger: Ledger::Reverted {
-                edits: edits.iter().map(|edit| (edit.run_id, edit.seq)).collect(),
-                at_ms,
-            },
-            now_ms: at_ms,
-        };
-        parts.push((store_for(place)?, group));
-    }
-    let parts: Vec<(&MemoryStore, &ChangeGroup)> = parts
+    places
+}
+
+/// The store of each place `edits` change a note in.
+fn stores_for(
+    edits: &[&StoredEdit],
+    store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
+) -> Result<HashMap<Place, Arc<MemoryStore>>, MemoryError> {
+    by_place(edits)
+        .into_keys()
+        .map(|place| Ok((place.clone(), store_for(&place)?)))
+        .collect()
+}
+
+/// The notes `edits` move: each removed from one place by an operation that
+/// writes it new in another, by the scopes of `stores`.
+fn lineage(edits: &[&StoredEdit], stores: &HashMap<Place, Arc<MemoryStore>>) -> Vec<Moved> {
+    let scope = |place: &Place| stores.get(place).map(|store| store.scope().to_owned());
+    edits
         .iter()
-        .map(|(store, group)| (store.as_ref(), group))
-        .collect();
-    Ok((ops, MemoryStore::apply_together(&parts)?.is_some()))
+        .filter(|left| left.edit.before.is_some() && left.edit.after.is_none())
+        .flat_map(|left| {
+            let (from, name) = Place::locate(&left.edit.path);
+            edits
+                .iter()
+                .filter(move |arrived| {
+                    arrived.op == left.op
+                        && arrived.edit.before.is_none()
+                        && arrived.edit.after.is_some()
+                })
+                .filter_map(move |arrived| {
+                    let (to, arrived_name) = Place::locate(&arrived.edit.path);
+                    if arrived_name != name || to == from {
+                        return None;
+                    }
+                    Some(Moved {
+                        from: scope(&from)?,
+                        to: scope(&to)?,
+                        name: name.to_owned(),
+                    })
+                })
+        })
+        .collect()
 }
 
 /// Applies the open proposal of operation `op` of run `run_id`, provided every
-/// note it changes still holds what the dream read, or the skill file a draft
-/// writes still holds what the draft was made from. False when one moved, or
-/// the proposal is no longer open.
+/// note it changes still holds what the dream read, the collection row it
+/// changes still says what the dream read, or the skill file a draft writes
+/// still holds what the draft was made from. False when one moved, or the
+/// proposal is no longer open.
 pub fn accept_op(
     learning: &LearningStore,
     run_id: i64,
@@ -471,10 +665,16 @@ pub fn accept_op(
     if edits.iter().any(|edit| edit.edit.target == SKILL_TARGET) {
         return Ok(skills::accept(learning, run_id, op)?);
     }
-    let Some(place) = one_place(&edits, run_id, op)? else {
+    let (rows, notes): (Vec<&StoredEdit>, Vec<&StoredEdit>) = edits
+        .iter()
+        .partition(|edit| edit.edit.target == COLLECTION_TARGET);
+    if !rows.is_empty() {
+        return Ok(collections::accept(learning, run_id, op, &rows, store_for)?);
+    }
+    if notes.is_empty() {
         return Ok(false);
-    };
-    let evidence = edits
+    }
+    let evidence: Vec<String> = notes
         .iter()
         .flat_map(|edit| {
             serde_json::from_str::<Vec<String>>(&edit.edit.evidence).unwrap_or_default()
@@ -482,34 +682,31 @@ pub fn accept_op(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let group = ChangeGroup {
-        changes: edits.iter().map(redo).collect(),
-        origin: EntryOrigin::Dream(run_id),
-        provenance: Provenance {
-            model: None,
-            evidence,
-        },
-        ledger: Ledger::Accepted {
-            edits: edits.iter().map(|edit| (edit.run_id, edit.seq)).collect(),
-        },
-        now_ms: now_ms(),
-    };
-    Ok(store_for(&place)?.apply_group(&group)?.is_some())
-}
-
-/// The one place `edits` change notes in, `None` when there are none.
-fn one_place(edits: &[StoredEdit], run_id: i64, op: i64) -> Result<Option<Place>, DreamError> {
-    let Some(first) = edits.first() else {
-        return Ok(None);
-    };
-    let place = Place::locate(&first.edit.path).0;
-    match edits
+    let stores = stores_for(&notes, store_for)?;
+    let at_ms = now_ms();
+    let groups: Vec<(Place, ChangeGroup)> = by_place(&notes)
+        .into_iter()
+        .map(|(place, edits)| {
+            let group = ChangeGroup {
+                changes: edits.iter().map(|edit| redo(edit)).collect(),
+                origin: EntryOrigin::Dream(run_id),
+                provenance: Provenance {
+                    model: None,
+                    evidence: evidence.clone(),
+                },
+                ledger: Ledger::Accepted {
+                    edits: edits.iter().map(|edit| (edit.run_id, edit.seq)).collect(),
+                },
+                now_ms: at_ms,
+            };
+            (place, group)
+        })
+        .collect();
+    let parts: Vec<(&MemoryStore, &ChangeGroup)> = groups
         .iter()
-        .all(|edit| Place::locate(&edit.edit.path).0 == place)
-    {
-        true => Ok(Some(place)),
-        false => Err(DreamError::MixedPlaces { run_id, op }),
-    }
+        .map(|(place, group)| (stores[place].as_ref(), group))
+        .collect();
+    Ok(MemoryStore::apply_together(&parts, &lineage(&notes, &stores))?.is_some())
 }
 
 /// The change a proposed `edit` makes, expecting what the dream read.
@@ -740,7 +937,14 @@ mod tests {
             };
             let exists: HashSet<String> = shown.keys().cloned().collect();
             let files = HashSet::from([READ_FILE.to_owned()]);
-            validate(&report, shown, &exists, &self.evidence, &files)
+            validate(
+                &report,
+                shown,
+                &exists,
+                &self.evidence,
+                &files,
+                &CollectionGround::default(),
+            )
         }
 
         fn body(&self, name: &str) -> Option<String> {
@@ -787,19 +991,24 @@ mod tests {
                 &exists,
                 &self.evidence,
                 &HashSet::new(),
+                &CollectionGround::default(),
             );
             assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
-            let stores = HashMap::from([(Place::Project, self.memory.clone())]);
-            let dreamer = Dreamer {
-                run_id: run,
+            let mut stores = HashMap::from([(Place::Project, self.memory.clone())]);
+            apply(&plan, &mut stores, &self.dreamer(run)).0
+        }
+
+        fn dreamer(&self, run_id: i64) -> Dreamer<'_> {
+            Dreamer {
+                run_id,
                 owner: OWNER,
                 model: MODEL,
-            };
-            apply(&plan, &stores, &dreamer)
+                state: &self.state,
+            }
         }
 
         fn store_for(&self) -> impl Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError> + '_ {
-            |_| Ok(self.memory.clone())
+            |place| place.store(&self.state, Path::new(PROJECT))
         }
 
         fn merge(&self) -> serde_json::Value {
@@ -863,18 +1072,14 @@ mod tests {
             }],
             read,
         });
-        let stores = HashMap::from([(Place::Project, fixture.memory.clone())]);
-        let dreamer = Dreamer {
-            run_id: run,
-            owner: OWNER,
-            model: MODEL,
-        };
+        let mut stores = HashMap::from([(Place::Project, fixture.memory.clone())]);
+        let dreamer = fixture.dreamer(run);
         let current = || -> Vec<bool> {
             let index = fixture.memory.journal().index(fixture.memory.scope());
             index.unwrap().iter().map(|stored| stored.current).collect()
         };
 
-        let mut counts = apply(&plan, &stores, &dreamer);
+        let (mut counts, _) = apply(&plan, &mut stores, &dreamer);
         let moved = apply_index(plan.index.as_ref().unwrap(), &stores, &dreamer, &mut counts);
 
         assert!(moved.is_empty());
@@ -1345,7 +1550,14 @@ mod tests {
             ..DreamReport::default()
         };
         let exists: HashSet<String> = shown.keys().cloned().collect();
-        let plan = validate(&report, &shown, &exists, &fixture.evidence, &HashSet::new());
+        let plan = validate(
+            &report,
+            &shown,
+            &exists,
+            &fixture.evidence,
+            &HashSet::new(),
+            &CollectionGround::default(),
+        );
         let group = ChangeGroup {
             changes: plan.ops[0].changes.clone(),
             origin: EntryOrigin::Dream(1),
@@ -1553,7 +1765,13 @@ mod tests {
         let project = fixture.memory.clone();
         let no_global_memory = matches!(session, Session::NoGlobalMemory);
 
-        let reach = reach(project, &fixture.state, no_global_memory, NOW_MS);
+        let reach = reach(
+            project,
+            &fixture.state,
+            Path::new(PROJECT),
+            no_global_memory,
+            NOW_MS,
+        );
 
         reach
             .places

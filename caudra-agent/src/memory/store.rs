@@ -19,7 +19,7 @@ use caudra_storage::fault::{self, Fault};
 use caudra_storage::local_documents::MemoryFileStat;
 use caudra_storage::memory_collections::{Collection, CollectionStoreError, CreatedBy};
 use caudra_storage::memory_groups::{
-    BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange, ScopedGroup,
+    BodyChange, ChangeGroup, Expected, Holds, Ledger, Moved, NoteChange, ScopedGroup,
 };
 use caudra_storage::memory_journal::{
     Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport, Forgot, JournalChange,
@@ -748,13 +748,15 @@ impl MemoryStore {
     /// failed write left half done are put back, byte for byte, before the
     /// error returns.
     pub fn apply_group(&self, group: &ChangeGroup) -> Result<Option<Vec<u64>>, MemoryError> {
-        Self::apply_together(&[(self, group)])
+        Self::apply_together(&[(self, group)], &[])
     }
 
     /// [`Self::apply_group`] for groups in several stores of one state
-    /// directory, which apply together or not at all.
+    /// directory, which apply together or not at all, keeping each of
+    /// `moves` as lineage.
     pub fn apply_together(
         parts: &[(&MemoryStore, &ChangeGroup)],
+        moves: &[Moved],
     ) -> Result<Option<Vec<u64>>, MemoryError> {
         let Some((first, _)) = parts.first() else {
             return Ok(Some(Vec::new()));
@@ -802,7 +804,7 @@ impl MemoryStore {
             })
             .collect();
         let moved = Cell::new(false);
-        let applied = first.journal().apply_groups(&scoped, || {
+        let applied = first.journal().apply_groups(&scoped, moves, || {
             for ((store, _), (written, images)) in parts.iter().zip(written.iter().zip(&images)) {
                 for change in written {
                     if !store.holds_on_disk(change, &images[&change.name])? {

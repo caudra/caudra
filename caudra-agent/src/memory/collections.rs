@@ -6,6 +6,7 @@
 //! see are never opened for it, so their notes cannot reach its view,
 //! recall or reranker.
 
+use std::fmt::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -45,6 +46,19 @@ const DESCRIPTION_SEPARATOR: &str = ": ";
 const CLIPPED: &str = "…";
 const OMITTED_PREFIX: &str = "- and ";
 const OMITTED_SUFFIX: &str = " more collections";
+/// Most bytes of note names and headings one shared collection lists for
+/// a learner.
+pub const NOTE_LIST: usize = 1024;
+/// Most bytes one field of a row takes in the placement catalog.
+const PLACEMENT_FIELD: usize = 400;
+const SEEN_EVERYWHERE: &str = "seen everywhere";
+const SEEN_BY_ONE_TARGET: &str = "seen by 1 target";
+const SENSITIVE: &str = "sensitive";
+const MIRRORED: &str = "mirrored from a hub";
+const BELONGS: &str = "belongs";
+const EXCLUDES: &str = "excludes";
+const NOTES: &str = "notes";
+const NOTE_SEPARATOR: &str = "; ";
 
 /// One visible shared collection and its store.
 #[derive(Clone)]
@@ -105,6 +119,13 @@ impl Collections {
     /// Every visible shared collection, in visibility order.
     pub fn shared(&self) -> impl Iterator<Item = &SharedStore> {
         self.visible.iter().map(|visible| &visible.shared)
+    }
+
+    /// Every visible shared collection with its row, in visibility order.
+    pub fn shared_rows(&self) -> impl Iterator<Item = (&CollectionMeta, &SharedStore)> {
+        self.visible
+            .iter()
+            .map(|visible| (&visible.meta, &visible.shared))
     }
 
     /// The project's store, then each shared collection's.
@@ -173,21 +194,70 @@ impl Collections {
         let rows: Vec<(String, String)> = local
             .chain(shared)
             .map(|(name, kind, store, description)| {
-                let notes = store
-                    .journal()
-                    .live_count(store.scope())
-                    .inspect_err(
-                        |error| warn!(scope = store.scope(), %error, "memory notes uncounted"),
-                    )
-                    .unwrap_or_default();
-                let noun = if notes == 1 { "note" } else { "notes" };
                 (
-                    format!("{ROW_PREFIX}{name} ({kind}, {notes} {noun})"),
+                    format!("{ROW_PREFIX}{name} ({kind}, {})", note_count(store)),
                     description.lines().next().unwrap_or_default().to_owned(),
                 )
             })
             .collect();
         fit(rows, cap)
+    }
+
+    /// One entry per collection a learner or dreamer may place notes in,
+    /// local first: its name, kind, whom it shows to, whether it is
+    /// sensitive or mirrored from a hub, its live notes, and what its row
+    /// says belongs in it and stays out. With `notes`, a shared one also
+    /// lists its notes' names and headings within [`NOTE_LIST`] bytes.
+    /// Reads the database.
+    pub fn placement(&self, notes: bool) -> String {
+        let mut out = String::new();
+        if let Some(store) = &self.local {
+            let meta = local_meta(store);
+            let description = meta
+                .as_ref()
+                .map_or(LOCAL_DESCRIPTION, |meta| meta.description.as_str());
+            let _ = writeln!(
+                out,
+                "- `{LOCAL}` ({LOCAL_KIND}, {}): {}",
+                note_count(store),
+                one_line(description)
+            );
+            if let Some(meta) = &meta {
+                rules(&mut out, meta);
+            }
+        }
+        for visible in &self.visible {
+            let (meta, store) = (&visible.meta, &visible.shared.store);
+            let mut traits = vec![SHARED_KIND.to_owned()];
+            traits.push(match (meta.everywhere, meta.targets.len()) {
+                (true, _) => SEEN_EVERYWHERE.to_owned(),
+                (false, 1) => SEEN_BY_ONE_TARGET.to_owned(),
+                (false, targets) => format!("seen by {targets} targets"),
+            });
+            if meta.sensitive {
+                traits.push(SENSITIVE.to_owned());
+            }
+            if store
+                .journal()
+                .mirrors(visible.shared.collection.as_str())
+                .unwrap_or(true)
+            {
+                traits.push(MIRRORED.to_owned());
+            }
+            traits.push(note_count(store));
+            let _ = writeln!(
+                out,
+                "- `{}` ({}): {}",
+                visible.shared.collection,
+                traits.join(", "),
+                one_line(&meta.description)
+            );
+            rules(&mut out, meta);
+            if notes {
+                note_list(&mut out, store);
+            }
+        }
+        out
     }
 
     /// Bytes of the view the project's lines get once the catalog and the
@@ -255,6 +325,64 @@ fn local_meta(store: &MemoryStore) -> Option<CollectionMeta> {
         .get(store.scope())
         .ok()
         .flatten()
+}
+
+/// How many live notes `store` holds, as a row says it.
+fn note_count(store: &MemoryStore) -> String {
+    let notes = store
+        .journal()
+        .live_count(store.scope())
+        .inspect_err(|error| warn!(scope = store.scope(), %error, "memory notes uncounted"))
+        .unwrap_or_default();
+    let noun = if notes == 1 { "note" } else { "notes" };
+    format!("{notes} {noun}")
+}
+
+/// `text` as one line of at most [`PLACEMENT_FIELD`] bytes.
+fn one_line(text: &str) -> String {
+    clip(
+        &text.split_whitespace().collect::<Vec<_>>().join(" "),
+        PLACEMENT_FIELD,
+    )
+}
+
+/// What `meta` says belongs in its collection and stays out, a line each.
+fn rules(out: &mut String, meta: &CollectionMeta) {
+    for (label, text) in [(BELONGS, &meta.belongs), (EXCLUDES, &meta.excludes)] {
+        if !text.trim().is_empty() {
+            let _ = writeln!(out, "  {label}: {}", one_line(text));
+        }
+    }
+}
+
+/// The names and headings of `store`'s live notes, as many as
+/// [`NOTE_LIST`] bytes hold.
+fn note_list(out: &mut String, store: &MemoryStore) {
+    let entries = store
+        .current()
+        .inspect_err(|error| warn!(scope = store.scope(), %error, "memory notes unlisted"))
+        .unwrap_or_default();
+    if entries.is_empty() {
+        return;
+    }
+    let mut listed = String::new();
+    let mut left = entries.len();
+    for entry in &entries {
+        let item = format!("`{}` {}", entry.meta.name, one_line(&entry.meta.heading));
+        if listed.len() + item.len() + NOTE_SEPARATOR.len() > NOTE_LIST {
+            break;
+        }
+        if !listed.is_empty() {
+            listed.push_str(NOTE_SEPARATOR);
+        }
+        listed.push_str(item.trim_end());
+        left -= 1;
+    }
+    let _ = write!(out, "  {NOTES}: {listed}");
+    if left > 0 {
+        let _ = write!(out, "{NOTE_SEPARATOR}{left} more");
+    }
+    out.push('\n');
 }
 
 /// A shared collection's lines within `room`, none when they cannot fit.

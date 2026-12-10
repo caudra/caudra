@@ -323,6 +323,7 @@ fn prompt(case: &Case, digest: &Digest) -> String {
     let prompt = runner::prompt(&Shown {
         digest,
         memory_view: case.memory_view.clone(),
+        collections: None,
         files: &[],
         targets: &LearningTarget::ALL,
         skills: Some(skill_ground().section()),
