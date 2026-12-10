@@ -186,7 +186,7 @@ A `local` collection takes only a description, `belongs` and `excludes`. The lea
 
 A session sees its project's `local` collection first. Then come the shared collections with a target that covers its folder, the most specific target first, then those shown everywhere. A target with a folder covers that folder and every folder inside it, matched by whole folder names, so `services/` covers `services/billing/` and leaves out `services-old/`. A sensitive collection shows only in a folder you bound to its project yourself, with `caudra project bind` or on the Projects page, as [Projects](/docs/projects/) describes. A binding that Caudra made on its own is not enough.
 
-For now, sessions do not look up a folder's project when they choose collections. A session sees `local` and every shared collection that is shown everywhere and not sensitive. Collections with targets and sensitive collections keep their notes, and the Memory page and hub sync handle them as usual, but no session sees them yet.
+A session looks up its folder's project when it starts. A session in a folder that belongs to no project sees `local` and the shared collections shown everywhere that are not sensitive.
 
 The view opens with a catalog of the collections the session sees, in at most 2 KiB. Each row gives a collection's name, its kind (`local` or `shared`), how many notes it holds, and the first line of its description. The project's lines follow and keep at least 20 KiB of the 32 KiB. The shared collections' lines come last, each inside `<memory collection="<name>">` tags, and split the remaining 10 KiB in the order the session sees them. A collection passes the room it does not use to the next one, and the room the last one leaves goes to the project's lines. A collection that does not fit in its room shows no lines.
 
@@ -205,7 +205,7 @@ A session with only the `local` collection asks nothing.
 
 ### How the learner and dreams organise collections
 
-The [learner](/docs/learning/#where-it-writes) files each note it writes in the collection whose description and rules fit it, and it can create a shared collection for at least 3 notes of one run. A [dream](/docs/learning/#collections) rereads shared collections beside the project's notes. It can move notes between collections, create a collection for notes it moves together, describe a collection better, and retire one it emptied. For now, a collection that either one creates is shown everywhere. Each collection records who created it, and the Memory page shows it.
+The [learner](/docs/learning/#where-it-writes) files each note it writes in the collection whose description and rules fit it, and it can create a shared collection for at least 3 notes of one run. A [dream](/docs/learning/#collections) rereads shared collections beside the project's notes. It can move notes between collections, create a collection for notes it moves together, describe a collection better, and retire one it emptied. A collection that either one creates is shown everywhere. When its notes hold only in this project, it targets the project instead. Each collection records who created it, and the Memory page shows it.
 
 ### Moving a note
 
