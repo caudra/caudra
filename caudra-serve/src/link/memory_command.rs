@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 
 use caudra_agent::memory::sync::{HubSync, SyncError};
 use caudra_storage::StateDir;
+use caudra_storage::memory_collections::CreateRefusal;
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
 
 use super::LinkStore;
@@ -17,6 +18,7 @@ const NOTHING_LINE: &str = "No memory collection is shared from this machine or 
 const SHARED_HEADING: &str = "Shared with nodes:";
 const MIRRORED_HEADING: &str = "Mirrored from hubs:";
 const NOT_CREATED_HEADING: &str = "Not created by the hub, kept on this machine only:";
+const RETRY_HEADING: &str = "Waiting to retry on the hub:";
 const INDENT: &str = "  ";
 
 #[derive(Debug, thiserror::Error)]
@@ -66,11 +68,17 @@ pub fn collection_lines(state: &StateDir) -> Result<String, CollectionsError> {
         .map(|(collection, hub)| format!("{collection} from {}", label(&hub)))
         .collect();
     sections.push((MIRRORED_HEADING, mirrored));
-    let refused = journal
-        .refused_creates()?
-        .into_iter()
-        .map(|(collection, reason)| format!("{collection}: {reason}"))
-        .collect();
+    let mut refused = Vec::new();
+    let mut retry = Vec::new();
+    for (collection, reason) in journal.refused_creates()? {
+        let rows = if reason == CreateRefusal::UnknownProject.as_str() {
+            &mut retry
+        } else {
+            &mut refused
+        };
+        rows.push(format!("{collection}: {reason}"));
+    }
+    sections.push((RETRY_HEADING, retry));
     sections.push((NOT_CREATED_HEADING, refused));
     let mut text = String::new();
     for (heading, rows) in sections {

@@ -217,7 +217,7 @@ When you start a move in the inspector, the `memory_placement` decision feature 
 
 The [web UI](/docs/serve/#server-pages) of `caudra serve`, which is experimental, has a **Memory** page at `/hub/memory`. Use it to check what the learner and dreams filed and to correct it. It lists the shared collections with their notes, size, where each one shows, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name. A collection's page edits what it says and lists its notes, and a note's page edits the note.
 
-You pick a collection's targets from the hub's [projects](/docs/projects/), each with an optional folder. Caudra refuses a target whose project this machine does not know. A saved target stays when its project goes away, and the page marks it as not found so you can remove it.
+The hub's Memory page lists the hub's [projects](/docs/projects/). A node's Memory tab lists that node's projects. Pick a project for each target and add a folder if needed. Caudra refuses a new target whose project the machine does not know. A saved target stays when its project goes away, and the page marks it as not found so you can remove it.
 
 On the hub's page you can also:
 
@@ -244,6 +244,8 @@ Sharing `default` includes the notes already in `default` on the node. Other col
 When the hub stops sharing a collection with a node, the node deletes its copy: the notes, the folder, the journal, and queued edits. Pending Forgets still go to the hub. A node that was offline discards the old copy when it next links, even if the hub shared the collection again in the meantime. A machine cannot share a collection it mirrors from a hub.
 
 A collection a node creates goes to its hub. The node writes the collection's notes at once and asks the hub to create it, on the next link when it is offline. The hub creates it with the node's description and rules, and shares it with that node only. The hub refuses when it already has a collection of that name or holds its limit of 32 collections. The node then keeps the collection and its notes on that machine only, and never asks again. `caudra memory collections` lists such a collection with the reason.
+
+If the hub does not know a target project yet, `caudra memory collections` shows `unknown_project`. The node keeps the request and retries as projects sync or when it next links.
 
 The node's [link limits](/docs/serve/#link-limits) also need to serve `memory`, which they do by default, and the hub's [`memory` scope](/docs/serve/#node-scopes). A `services` list without `memory` syncs nothing.
 

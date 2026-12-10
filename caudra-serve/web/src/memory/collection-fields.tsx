@@ -13,6 +13,7 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
 import { EMPTY_FIELDS, fieldsOf, useFieldsForm, useProjectChoices, type FieldsForm } from "@/headless/use-memory-collection"
 import type { MemoryCollections } from "@/headless/use-memory-collections"
+import type { MemoryOwner } from "@/memory/api"
 import {
   ADD_TARGET,
   BELONGS,
@@ -41,10 +42,9 @@ import {
 
 const WHERE = { everywhere: "everywhere", targets: "targets" } as const
 
-/** The projects a collection shows to: each one of the hub's projects, or a `prj_` id typed while the hub cannot
- * list them, and an optional folder, checked as typed. */
-function TargetRows({ form, readOnly, id }: { form: FieldsForm; readOnly: boolean; id: string }) {
-  const choices = useProjectChoices(form.draft.targets)
+/** Each target names a project on the machine that owns the collection and an optional folder. */
+function TargetRows({ owner, form, readOnly, id }: { owner: MemoryOwner; form: FieldsForm; readOnly: boolean; id: string }) {
+  const choices = useProjectChoices(owner, form.draft.targets)
   return (
     <div className="flex flex-col gap-2" data-testid="memory-targets">
       {form.draft.targets.map((target, index) => (
@@ -61,7 +61,7 @@ function TargetRows({ form, readOnly, id }: { form: FieldsForm; readOnly: boolea
                   </SelectTrigger>
                   <SelectContent>
                     {choices.map((choice) => (
-                      <SelectItem key={choice.id} value={choice.id} className={choice.known ? undefined : "font-mono text-muted-foreground"} data-known={choice.known}>{choice.label}</SelectItem>
+                      <SelectItem key={choice.id} value={choice.id} disabled={!choice.known} className={choice.known ? undefined : "font-mono text-muted-foreground"} data-known={choice.known}>{choice.label}</SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
@@ -69,7 +69,7 @@ function TargetRows({ form, readOnly, id }: { form: FieldsForm; readOnly: boolea
             </div>
             <div className="flex min-w-40 flex-1 flex-col gap-1 text-sm">
               <Label htmlFor={`${id}-subpath-${index}`}>{SUBPATH}</Label>
-              <Input id={`${id}-subpath-${index}`} value={target.subpath} readOnly={readOnly} spellCheck={false} autoComplete="off" placeholder="services/api/" onChange={(event) => form.setTarget(index, { ...target, subpath: event.target.value })} className="font-mono pointer-coarse:min-h-11" data-testid="memory-target-subpath" />
+              <Input id={`${id}-subpath-${index}`} value={target.subpath} readOnly={readOnly || choices?.some((choice) => choice.id === target.project && !choice.known)} spellCheck={false} autoComplete="off" placeholder="services/api/" onChange={(event) => form.setTarget(index, { ...target, subpath: event.target.value })} className="font-mono pointer-coarse:min-h-11" data-testid="memory-target-subpath" />
             </div>
             {!readOnly && (
               <Button type="button" size="icon-sm" variant="ghost" aria-label={REMOVE_TARGET} onClick={() => form.removeTarget(index)} className="pointer-coarse:size-11">
@@ -91,7 +91,7 @@ function TargetRows({ form, readOnly, id }: { form: FieldsForm; readOnly: boolea
 
 /** What a collection says: its text, and for a shared one whether it is sensitive and where it shows. A project's own
  * memory takes text only. Each field shows the server's refusal of it under it. */
-export function CollectionFields({ form, local, readOnly }: { form: FieldsForm; local: boolean; readOnly: boolean }) {
+export function CollectionFields({ owner, form, local, readOnly }: { owner: MemoryOwner; form: FieldsForm; local: boolean; readOnly: boolean }) {
   const id = useId()
   const { draft, problems } = form
   const text = (field: "description" | "belongs" | "excludes", label: string) => (
@@ -120,7 +120,7 @@ export function CollectionFields({ form, local, readOnly }: { form: FieldsForm; 
               <ToggleGroupItem value={WHERE.targets} className="pointer-coarse:min-h-11">{SHOWN_TARGETS}</ToggleGroupItem>
             </ToggleGroup>
             {problems.everywhere && <span className="text-xs text-destructive">{problems.everywhere}</span>}
-            {!draft.everywhere && <TargetRows form={form} readOnly={readOnly} id={id} />}
+            {!draft.everywhere && <TargetRows owner={owner} form={form} readOnly={readOnly} id={id} />}
             {problems.targets && <span className="text-xs text-destructive" data-testid="memory-targets-problem">{problems.targets}</span>}
           </div>
         </>
@@ -162,7 +162,7 @@ export function NewCollectionDialog({ memory, onClose }: { memory: MemoryCollect
             <Field id={`${id}-name`} label={NAME} hint={NAME_HINT} problem={nameProblem}>
               <Input id={`${id}-name`} value={name} autoComplete="off" spellCheck={false} aria-invalid={nameProblem !== null} onChange={(event) => { setName(event.target.value); form.setProblems(({ name: _, ...rest }) => rest) }} className="font-mono pointer-coarse:min-h-11" data-testid="memory-new-name" />
             </Field>
-            <CollectionFields form={form} local={false} readOnly={false} />
+            <CollectionFields owner={memory.owner} form={form} local={false} readOnly={false} />
             {refusal && <Notice tone="danger" role="alert" data-testid="memory-new-failed">{refusal}</Notice>}
           </DialogBody>
           <DialogFooter>

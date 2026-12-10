@@ -25,6 +25,7 @@ use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::memory_groups::RunLedger;
 use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError};
 use crate::project_identity::Target;
+use crate::project_registry::ProjectRegistryError;
 use crate::sessions::{SessionError, from_i64, from_i64_usize};
 
 pub const GLOBAL_DIR: &str = "global";
@@ -109,7 +110,7 @@ CREATE TABLE memory_sync_creates (
     hub          TEXT,
     requested_ms INTEGER NOT NULL,
     acknowledged INTEGER,
-    refused      TEXT CHECK(refused IN ('name_taken', 'cap_reached', 'invalid'))
+    refused      TEXT CHECK(refused IN ('name_taken', 'cap_reached', 'invalid', 'unknown_project'))
 ) STRICT, WITHOUT ROWID;
 DROP TABLE memory_sync_offers;
 ALTER TABLE memory_sync_accepted ADD COLUMN epoch INTEGER;
@@ -152,6 +153,7 @@ text_enum! {
         NameTaken = "name_taken",
         CapReached = "cap_reached",
         Invalid = "invalid",
+        UnknownProject = "unknown_project",
     }
 }
 
@@ -220,6 +222,8 @@ pub struct CollectionPatch {
 
 #[derive(Debug, Error)]
 pub enum CollectionStoreError {
+    #[error(transparent)]
+    Project(#[from] ProjectRegistryError),
     #[error(transparent)]
     Journal(#[from] MemoryJournalError),
     #[error("memory collection storage operation failed: {0}")]
@@ -490,7 +494,7 @@ impl CollectionStore<'_> {
     pub fn create_for(
         &self,
         collection: &Collection,
-        draft: &CollectionDraft,
+        mut draft: CollectionDraft,
         created_by: CreatedBy,
         node: &str,
     ) -> Result<u64, CollectionStoreError> {
@@ -507,10 +511,20 @@ impl CollectionStore<'_> {
         {
             return Ok(from_i64(epoch, REVISION_FIELD)?);
         }
+        if !draft.targets.is_empty() {
+            check(CollectionKind::Shared, &draft)?;
+            let registry = self.journal.project_registry();
+            for target in &mut draft.targets {
+                target.project = registry
+                    .get(target.project)?
+                    .ok_or(ProjectRegistryError::NotFound(target.project))?
+                    .id;
+            }
+        }
         insert_created(
             &transaction,
             collection,
-            draft,
+            &draft,
             created_by,
             Some(node),
             now_ms(),
@@ -1552,12 +1566,12 @@ mod tests {
         };
 
         let created = store
-            .create_for(&collection(WORK), &draft, CreatedBy::Learner, NODE)
+            .create_for(&collection(WORK), draft.clone(), CreatedBy::Learner, NODE)
             .unwrap();
         let again = store
-            .create_for(&collection(WORK), &draft, CreatedBy::Learner, NODE)
+            .create_for(&collection(WORK), draft.clone(), CreatedBy::Learner, NODE)
             .unwrap();
-        let other = store.create_for(&collection(WORK), &draft, CreatedBy::Learner, TEAM);
+        let other = store.create_for(&collection(WORK), draft, CreatedBy::Learner, TEAM);
 
         let row = store.get(&collection(WORK).scope()).unwrap().unwrap();
         assert_eq!(row.origin_node.as_deref(), Some(NODE));

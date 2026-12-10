@@ -39,6 +39,7 @@ use caudra_storage::memory_journal::{
     EntryMeta, EntryOrigin, MemoryJournal, MemoryJournalError, Provenance, body_hash,
 };
 use caudra_storage::project_identity::{ProjectId, Target};
+use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{StateClass, StateDir};
 use http::header::IF_NONE_MATCH;
@@ -696,6 +697,24 @@ impl MemoryAdmin {
         }
     }
 
+    fn project_database(&self) -> Result<SessionDatabase, AdminError> {
+        SessionDatabase::open_state(&self.state.for_class(StateClass::Persistent))
+            .map_err(|error| AdminError::Storage(error.to_string()))
+    }
+
+    pub(crate) fn target_projects(&self) -> Result<Value, AdminError> {
+        self.project_database()?.project_registry().atomically(|registry| {
+            let mut aliases = BTreeMap::<ProjectId, Vec<ProjectId>>::new();
+            for (alias, project) in registry.aliases()? {
+                aliases.entry(project).or_default().push(alias);
+            }
+            let projects: Vec<_> = registry.list()?.into_iter().map(|record| json!({
+                "id": record.id, "name": record.name, "aliases": aliases.remove(&record.id).unwrap_or_default()
+            })).collect();
+            Ok::<_, ProjectRegistryError>(json!({"projects": projects}))
+        }).map_err(|error| AdminError::Storage(error.to_string()))
+    }
+
     /// `targets` once each names a project this machine's registry holds,
     /// under its own id or one merged into another. A target `kept` holds
     /// already passes, so a project gone since does not block other changes,
@@ -713,8 +732,7 @@ impl MemoryAdmin {
         if everywhere || asked.peek().is_none() {
             return Ok(targets);
         }
-        let database = SessionDatabase::open_state(&self.state.for_class(StateClass::Persistent))
-            .map_err(|error| AdminError::Storage(error.to_string()))?;
+        let database = self.project_database()?;
         let registry = database.project_registry();
         for target in asked {
             if registry

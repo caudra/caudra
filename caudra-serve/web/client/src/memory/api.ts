@@ -1,5 +1,6 @@
 import { z } from "zod"
 
+import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import type { Fetch, TokenStorage } from "@/store/shell"
@@ -34,6 +35,10 @@ export type MemoryNode = z.infer<typeof memberSchema>
 
 const targetSchema = z.object({ project: z.string(), subpath: z.string().optional() })
 export type MemoryTarget = z.infer<typeof targetSchema>
+
+const targetProjectSchema = z.object({ id: z.string(), name: z.string(), aliases: z.array(z.string()) })
+const targetProjectsSchema = z.object({ projects: z.array(targetProjectSchema) })
+export type TargetProject = z.infer<typeof targetProjectSchema>
 
 const collectionSchema = z.object({
   id: z.string(),
@@ -128,6 +133,7 @@ export interface AssignmentChange {
 }
 
 export interface MemoryClient {
+  targetProjects: (owner: MemoryOwner, signal?: AbortSignal) => Promise<TargetProject[]>
   collections: (owner: MemoryOwner, signal?: AbortSignal) => Promise<MemoryCatalog>
   collection: (owner: MemoryOwner, id: string, signal?: AbortSignal) => Promise<MemoryCollectionDetail>
   /** Creates a shared collection on the hub, refused when one of its name exists. */
@@ -155,6 +161,7 @@ export function memoryClient(fetch: Fetch, storage: TokenStorage): MemoryClient 
   const absent = { "If-None-Match": "*" }
   const at = (revision: number | string) => ({ "If-Match": `"${revision}"` })
   return {
+    targetProjects: async (owner, signal) => targetProjectsSchema.parse(await read(owner === HUB_MEMORY ? HUB_PROJECTS_PATH : `${memoryRoot(owner)}/projects`, signal)).projects,
     collections: async (owner, signal) => catalogSchema.parse(await read(collectionsPath(owner), signal)),
     collection: async (owner, id, signal) => detailSchema.parse(await read(collectionPath(owner, id), signal)),
     create: async (draft) => collectionSchema.parse(await json(collectionsPath(HUB_MEMORY), "POST", draft, absent)),

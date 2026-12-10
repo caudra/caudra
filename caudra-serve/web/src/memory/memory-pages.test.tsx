@@ -192,18 +192,23 @@ test("a stale save of a collection offers a reload rather than overwrite, which 
   expect(reads.filter((path) => path === collectionPath(HUB_MEMORY, "work")).length).toBe(before + 1)
 })
 
-test("a target picks one of the hub's projects by name, and a stored one the hub no longer lists shows its id and can go", async () => {
-  const { sent } = await mountCollection(HUB_MEMORY, "work", {
+test.each([HUB_MEMORY, GPU])("a target picks from the saving registry on %p, and a missing project can go", async (owner) => {
+  const pathToProjects = owner === HUB_MEMORY ? HUB_PROJECTS_PATH : `/api/n/${GPU}/manage/memory/projects`
+  const { sent, reads } = await mountCollection(owner, "work", {
     read: (path) => {
-      if (path === HUB_PROJECTS_PATH) return Response.json({ projects: [hubProject(BILLING, BILLING_NAME)], unbound: [] })
+      if (path === pathToProjects) return Response.json({ projects: [hubProject(BILLING, BILLING_NAME)], unbound: [] })
+      if (path === collectionPath(owner, "work")) return Response.json(WORK_DETAIL)
       if (path === HUB_PROJECTS_REVIEW_PATH) return Response.json({ folders: [], merges: [] })
       return null
     },
     write: () => Response.json(WORK),
   })
   expect(testId("memory-target-project")!.textContent).toBe(missingProject("prj_1"))
+  expect((testId("memory-target-subpath") as HTMLInputElement).readOnly).toBe(true)
+  expect(reads.includes(HUB_PROJECTS_PATH)).toBe(owner === HUB_MEMORY)
   await click(testId("memory-target-add"))
   await key(all("memory-target-project")[1]!, "Enter")
+  expect(document.querySelector('[role="option"][data-known="false"]')?.getAttribute("aria-disabled")).toBe("true")
   await key([...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent === BILLING_NAME)!, "Enter")
   await click(all("memory-target")[0]!.querySelector<HTMLElement>(`[aria-label="${REMOVE_TARGET}"]`))
   expect(all("memory-target-project").map((trigger) => trigger.textContent)).toEqual([BILLING_NAME])

@@ -1308,7 +1308,7 @@ impl MemoryJournal {
         hub: &str,
         epoch: u64,
     ) -> Result<(), MemoryJournalError> {
-        self.write_one(CREATES_OPERATION, "UPDATE memory_sync_creates SET acknowledged = ?3 WHERE collection = ?1 AND hub = ?2 AND refused IS NULL", params![collection,hub,sql_u64(epoch)?])?;
+        self.write_one(CREATES_OPERATION, "UPDATE memory_sync_creates SET acknowledged = ?3, refused = NULL WHERE collection = ?1 AND hub = ?2 AND (refused IS NULL OR refused = ?4)", params![collection,hub,sql_u64(epoch)?,CreateRefusal::UnknownProject.as_str()])?;
         Ok(())
     }
 
@@ -1397,7 +1397,7 @@ impl MemoryJournal {
 
     /// The names of the collections this node asks hub `hub` to create,
     /// oldest first. A create no hub took on yet is `hub`'s from now on; a
-    /// refused one is never asked again.
+    /// refusal is final unless the hub did not know a target project.
     pub fn pending_creates(&self, hub: &str) -> Result<Vec<String>, MemoryJournalError> {
         let transaction = self.begin_write(CREATES_OPERATION)?;
         transaction.execute(
@@ -1406,10 +1406,10 @@ impl MemoryJournal {
         )?;
         let pending = transaction
             .prepare(
-                "SELECT collection FROM memory_sync_creates WHERE hub = ?1 AND refused IS NULL \
+                "SELECT collection FROM memory_sync_creates WHERE hub = ?1 AND (refused IS NULL OR refused = ?2) \
                  ORDER BY requested_ms, collection",
             )?
-            .query_map([hub], |row| row.get(0))?
+            .query_map([hub, CreateRefusal::UnknownProject.as_str()], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         transaction.commit()?;
         Ok(pending)
