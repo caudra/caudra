@@ -28,7 +28,7 @@ use crate::cancel::CancelToken;
 use crate::code::CodeSession;
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
-    ContextReadiness, ContextSnapshot, MainPrefix,
+    ContextReadiness, ContextSnapshot, MainPrefix, RequestPrefix,
 };
 use crate::mcp::config::McpServerStatus;
 use crate::mcp::elicitor::ElicitorFactory;
@@ -421,6 +421,11 @@ impl TurnAssembler {
 
     pub fn context_options(&self) -> &RequestOptions {
         &self.context_options
+    }
+
+    /// What the session's last main request sent, while a run has bound one.
+    pub fn last_request(&self) -> Option<Arc<RequestPrefix>> {
+        self.main_prefix.as_ref().and_then(|slot| slot.load_full())
     }
 
     pub fn loaded_instructions(&self) -> &agent::LoadedInstructions {
