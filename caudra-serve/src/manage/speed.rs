@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::delete;
 use axum::{Extension, Json, Router};
 use caudra_agent::speed::{
-    EndpointSpeed, SamplePoint, SpeedEstimate, StoredSpeed, fit_stored, now_ms, sample_point,
-    stored_speeds,
+    Bands, EndpointSpeed, SamplePoint, SpeedEstimate, StoredSpeed, fit_stored, now_ms,
+    sample_point, stored_speeds,
 };
 use caudra_config::config_file::load_global_config;
 use caudra_config::models::ModelsConfig;
@@ -109,6 +109,8 @@ struct Summary {
     rates: Option<SpeedEstimate>,
     /// For a prompt of the reference context, none of it cached.
     ttft_s: Option<f64>,
+    /// 80% confidence intervals of `rates`, the overhead and `ttft_s`.
+    bands: Option<Bands>,
 }
 
 impl Summary {
@@ -133,6 +135,7 @@ impl Summary {
             samples: stored.samples,
             rates: speed.reference_rates(),
             ttft_s: speed.reference_ttft().map(|ttft| ttft.as_secs_f64()),
+            bands: speed.reference_bands(),
             speed,
         }
     }
@@ -333,7 +336,7 @@ mod tests {
     const SPACING_MS: u64 = 1_000;
     const CONFIGURED_DAYS: u32 = 7;
     const QUEUED_BEHIND: u32 = 2;
-    const SUMMARY_FIELDS: [&str; 19] = [
+    const SUMMARY_FIELDS: [&str; 21] = [
         "id",
         "kind",
         "provider",
@@ -351,8 +354,10 @@ mod tests {
         "reference_context",
         "theta",
         "spread",
+        "covariance",
         "rates",
         "ttft_s",
+        "bands",
     ];
     const POINT_FIELDS: [&str; 15] = [
         "at_ms",
@@ -555,15 +560,20 @@ mod tests {
         assert!(measured["rates"]["prefill_tps"].is_f64());
         assert!(measured["rates"]["decode_tps"].is_f64());
         assert!(measured["ttft_s"].is_f64());
+        assert!(measured["bands"]["decode_tps"]["low"].is_f64());
+        assert_eq!(measured["covariance"].as_array().map(Vec::len), Some(6));
         let borrowed = find(&report, OTHER_PROVIDER, "chat")?;
         assert_eq!(borrowed["status"], "prior");
         assert_eq!(borrowed["origin"], Value::Null);
         assert_eq!(borrowed["local"], false);
         assert_eq!(borrowed["theta"], measured["theta"]);
+        assert_eq!(borrowed["bands"], Value::Null);
         let decision = find(&report, PROVIDER, "decision")?;
         assert_eq!(decision["model"], MODEL);
         assert_eq!(decision["decodes"], false);
         assert_eq!(decision["rates"]["decode_tps"], Value::Null);
+        assert_eq!(decision["bands"]["decode_tps"], Value::Null);
+        assert!(decision["bands"]["ttft_s"]["high"].is_f64());
         Ok(())
     }
 

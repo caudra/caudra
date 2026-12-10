@@ -106,6 +106,9 @@ const CONFIDENCE_HALF: f64 = 5.0;
 const PRIOR_CONFIDENCE: f64 = 0.1;
 /// Before any response, the total may be half or twice the estimate.
 const PRIOR_LOG_SPREAD: f64 = LN_2;
+/// The standard normal's 90th percentile: an 80% band reaches this many
+/// standard deviations to each side.
+const BAND_Z: f64 = 1.281_551_565_545;
 const LOW_QUANTILE: f64 = 0.1;
 const MEDIAN: f64 = 0.5;
 const HIGH_QUANTILE: f64 = 0.9;
@@ -221,6 +224,25 @@ impl Spread {
     }
 }
 
+/// The rates' covariance, in the order of [`Theta`]'s fields.
+pub type Covariance = [[f64; PARAMETERS]; PARAMETERS];
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Interval {
+    pub low: f64,
+    pub high: f64,
+}
+
+/// 80% confidence intervals of the estimates at one context: where the
+/// rates themselves likely lie, not where single responses fall.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Bands {
+    pub prefill_tps: Interval,
+    pub decode_tps: Option<Interval>,
+    pub overhead_s: Interval,
+    pub ttft_s: Interval,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EndpointSpeed {
     pub status: SpeedStatus,
@@ -235,6 +257,10 @@ pub struct EndpointSpeed {
     /// than the prior's.
     pub decodes: bool,
     pub spread: Option<Spread>,
+    /// How far the rates could stray: their residual variance, shrunk toward
+    /// the prior's as the spread is, times the inverse of the fit's normal
+    /// matrix. `None` until the endpoint's own responses time a rate.
+    pub covariance: Option<Covariance>,
     /// Since the newest response that timed a rate.
     #[serde(skip)]
     pub newest_age: Option<Duration>,
@@ -283,10 +309,12 @@ pub struct SamplePoint {
     /// Tokens in context halfway through the visible output: where
     /// `decode_tps` was measured.
     pub decode_context: u64,
-    /// Until the first visible token.
+    /// Until the first visible token, unless the response hid how much it
+    /// reasoned before it.
     pub ttft_s: Option<f64>,
     /// Tokens a second between the first visible and the last content, for
-    /// a streamed response long enough to time it.
+    /// a streamed response long enough to time it that reported its
+    /// reasoning.
     pub decode_tps: Option<f64>,
     /// Until the last content, or the end when nothing streamed.
     pub total_s: f64,
@@ -296,7 +324,8 @@ pub struct SamplePoint {
 pub fn sample_point(sample: &SpeedSample) -> SamplePoint {
     let shape = Shape::of(sample);
     let buffered = buffered(sample, &shape) == Some(true);
-    let decode_tps = match (visible_start(sample), sample.last_content_us) {
+    let visible = visible_start(sample).filter(|_| !reasoning_unreported(sample));
+    let decode_tps = match (visible, sample.last_content_us) {
         (Some(first), Some(last))
             if !buffered
                 && sample.outcome == SampleOutcome::Completed
@@ -319,7 +348,7 @@ pub fn sample_point(sample: &SpeedSample) -> SamplePoint {
         output: sample.output,
         context: shape.prompt() as u64,
         decode_context: shape.decode_context().round() as u64,
-        ttft_s: visible_start(sample).map(micros_to_seconds),
+        ttft_s: visible.map(micros_to_seconds),
         decode_tps,
         total_s: micros_to_seconds(sample.last_content_us.unwrap_or(sample.done_us)),
         predicted_total_s: sample.predicted_total_us.map(micros_to_seconds),
@@ -336,6 +365,7 @@ impl EndpointSpeed {
             buffered: false,
             decodes: false,
             spread: None,
+            covariance: None,
             newest_age: None,
             reference_context: 0,
         }
@@ -356,6 +386,67 @@ impl EndpointSpeed {
 
     pub fn reference_rates(&self) -> Option<SpeedEstimate> {
         self.rates_at(self.reference_context)
+    }
+
+    pub fn bands_at(&self, context_tokens: u64) -> Option<Bands> {
+        let thousands = context_tokens as f64 / TOKENS_PER_THOUSAND;
+        let per_token = |flat: usize, growth: usize| {
+            let mut row = [0.0; PARAMETERS];
+            row[flat] = 1.0;
+            row[growth] = thousands;
+            self.seconds_band(&row).map(|seconds| Interval {
+                low: 1.0 / seconds.high.max(MIN_SECONDS_PER_TOKEN),
+                high: 1.0 / seconds.low.max(MIN_SECONDS_PER_TOKEN),
+            })
+        };
+        let mut overhead = [0.0; PARAMETERS];
+        overhead[OVERHEAD] = 1.0;
+        let first_token = Shape {
+            uncached: context_tokens as f64,
+            cached: 0.0,
+            hidden: 0.0,
+            decoded: 1.0,
+        }
+        .first_token_row();
+        Some(Bands {
+            prefill_tps: per_token(PREFILL, PREFILL_CONTEXT)?,
+            decode_tps: self
+                .decodes
+                .then(|| per_token(DECODE, DECODE_CONTEXT))
+                .flatten(),
+            overhead_s: self.seconds_band(&overhead)?,
+            ttft_s: self.seconds_band(&first_token)?,
+        })
+    }
+
+    pub fn reference_bands(&self) -> Option<Bands> {
+        self.bands_at(self.reference_context)
+    }
+
+    /// The 80% interval of `row · θ` in seconds: log-normal around a positive
+    /// estimate, so it never reaches zero, and from zero otherwise.
+    fn seconds_band(&self, row: &[f64; PARAMETERS]) -> Option<Interval> {
+        let theta = self.theta.as_ref()?.to_array();
+        let covariance = self.covariance.as_ref()?;
+        let estimate = dot(row, &theta);
+        let variance: f64 = covariance
+            .iter()
+            .zip(row)
+            .map(|(covariance_row, weight)| weight * dot(covariance_row, row))
+            .sum();
+        let reach = BAND_Z * variance.max(0.0).sqrt();
+        Some(if estimate > 0.0 {
+            let factor = (reach / estimate).exp();
+            Interval {
+                low: estimate / factor,
+                high: estimate * factor,
+            }
+        } else {
+            Interval {
+                low: 0.0,
+                high: reach,
+            }
+        })
     }
 
     /// Time to the first visible token of a prompt of the reference context,
@@ -453,7 +544,13 @@ pub fn summarize(
         prior.map_or(GENERIC, Theta::to_array),
         reference_context as f64 / TOKENS_PER_THOUSAND,
     );
-    let theta = fit(&observations, &prior);
+    let Fitted {
+        theta,
+        scale,
+        inverse,
+    } = fit(&observations, &prior);
+    let prior_scale = PRIOR_LOG_SPREAD / BAND_Z;
+    let variance = (effective * scale.powi(2) + prior_scale.powi(2)) / (effective + 1.0);
     let stale = effective < STALE_EFFECTIVE && newest_age >= half_life;
     EndpointSpeed {
         status: if stale {
@@ -466,6 +563,7 @@ pub fn summarize(
         buffered: mostly_buffered(&newest_first),
         decodes,
         spread: Some(spread(&newest_first, &decays, &theta, effective)),
+        covariance: inverse.map(|inverse| inverse.map(|row| row.map(|cell| cell * variance))),
         newest_age: Some(newest_age),
         reference_context,
         theta: Some(Theta::from(theta)),
@@ -664,7 +762,7 @@ fn observe(sample: &SpeedSample, decay: f64, observations: &mut Vec<Observation>
             decode: false,
         };
     }
-    if buffered(sample, &shape) == Some(true) {
+    if buffered(sample, &shape) == Some(true) || reasoning_unreported(sample) {
         let timed = push(
             shape.total_row(),
             sample.last_content_us.unwrap_or(sample.done_us),
@@ -728,12 +826,21 @@ struct Reweight {
     robust: f64,
 }
 
+struct Fitted {
+    theta: [f64; PARAMETERS],
+    /// Robust scale of the relative residuals of the final rates.
+    scale: f64,
+    /// Inverse of the final round's normal matrix: the rates' covariance per
+    /// unit of relative residual variance.
+    inverse: Option<Covariance>,
+}
+
 /// Iteratively reweighted least squares. Residuals are relative to the time
 /// the previous round expected, the prior's in the first, as a gamma GLM's
 /// are, so neither a fast nor a slow observation counts for more than the
 /// other, and Huber weights on them keep one odd response from moving the
 /// rates.
-fn fit(observations: &[Observation], prior: &Prior) -> [f64; PARAMETERS] {
+fn fit(observations: &[Observation], prior: &Prior) -> Fitted {
     let mut reweights: Vec<Reweight> = observations
         .iter()
         .map(|observation| Reweight {
@@ -741,29 +848,47 @@ fn fit(observations: &[Observation], prior: &Prior) -> [f64; PARAMETERS] {
             robust: 1.0,
         })
         .collect();
-    let mut theta = Quadratic::new(observations, &reweights, prior).minimize_nonnegative();
+    let mut quadratic = Quadratic::new(observations, &reweights, prior);
+    let mut theta = quadratic.minimize_nonnegative();
+    let mut scale = reweigh(observations, &mut reweights, &theta);
     for _ in 0..HUBER_ROUNDS {
-        let residuals: Vec<f64> = observations
-            .iter()
-            .zip(&mut reweights)
-            .map(|(observation, reweight)| {
-                reweight.expected = expected(observation, &theta);
-                observation.seconds / reweight.expected - 1.0
-            })
-            .collect();
-        let mut magnitudes: Vec<(f64, f64)> = residuals
-            .iter()
-            .zip(observations)
-            .map(|(residual, observation)| (residual.abs(), observation.weight))
-            .collect();
-        let [typical] = weighted_quantiles(&mut magnitudes, [MEDIAN]);
-        let scale = (MAD_TO_SIGMA * typical).max(MIN_RESIDUAL_SCALE);
-        for (reweight, residual) in reweights.iter_mut().zip(&residuals) {
-            reweight.robust = (HUBER_K * scale / residual.abs()).min(1.0);
-        }
-        theta = Quadratic::new(observations, &reweights, prior).minimize_nonnegative();
+        quadratic = Quadratic::new(observations, &reweights, prior);
+        theta = quadratic.minimize_nonnegative();
+        scale = reweigh(observations, &mut reweights, &theta);
     }
-    theta
+    Fitted {
+        theta,
+        scale,
+        inverse: quadratic.inverse(),
+    }
+}
+
+/// Sets each observation's expected time and Huber weight from `theta`, and
+/// returns the robust scale of the relative residuals.
+fn reweigh(
+    observations: &[Observation],
+    reweights: &mut [Reweight],
+    theta: &[f64; PARAMETERS],
+) -> f64 {
+    let residuals: Vec<f64> = observations
+        .iter()
+        .zip(reweights.iter_mut())
+        .map(|(observation, reweight)| {
+            reweight.expected = expected(observation, theta);
+            observation.seconds / reweight.expected - 1.0
+        })
+        .collect();
+    let mut magnitudes: Vec<(f64, f64)> = residuals
+        .iter()
+        .zip(observations)
+        .map(|(residual, observation)| (residual.abs(), observation.weight))
+        .collect();
+    let [typical] = weighted_quantiles(&mut magnitudes, [MEDIAN]);
+    let scale = (MAD_TO_SIGMA * typical).max(MIN_RESIDUAL_SCALE);
+    for (reweight, residual) in reweights.iter_mut().zip(&residuals) {
+        reweight.robust = (HUBER_K * scale / residual.abs()).min(1.0);
+    }
+    scale
 }
 
 fn expected(observation: &Observation, theta: &[f64; PARAMETERS]) -> f64 {
@@ -842,7 +967,7 @@ impl Quadratic {
     }
 
     /// The unconstrained minimum over the free rates, the others held at
-    /// zero, through Jacobi-scaled normal equations.
+    /// zero.
     fn minimize(&self, free: &[bool; PARAMETERS]) -> Option<[f64; PARAMETERS]> {
         let mut normal = self.matrix;
         let mut target = self.target;
@@ -856,19 +981,42 @@ impl Quadratic {
                 target[parameter] = 0.0;
             }
         }
-        let scale: [f64; PARAMETERS] =
-            std::array::from_fn(|parameter| normal[parameter][parameter].sqrt().recip());
-        for (row, (normal_row, target)) in normal.iter_mut().zip(&mut target).enumerate() {
-            *target *= scale[row];
-            for (column, cell) in normal_row.iter_mut().enumerate() {
-                *cell *= scale[row] * scale[column];
+        scaled_solve(&normal, target)
+    }
+
+    fn inverse(&self) -> Option<Covariance> {
+        let mut inverse = [[0.0; PARAMETERS]; PARAMETERS];
+        for column in 0..PARAMETERS {
+            let mut unit = [0.0; PARAMETERS];
+            unit[column] = 1.0;
+            let solution = scaled_solve(&self.matrix, unit)?;
+            for (row, value) in solution.into_iter().enumerate() {
+                inverse[row][column] = value;
             }
         }
-        let solution = cholesky_solve(normal, target)?;
-        Some(std::array::from_fn(|parameter| {
-            solution[parameter] * scale[parameter]
-        }))
+        Some(inverse)
     }
+}
+
+/// Solves `matrix · x = target` through Jacobi-scaled normal equations, as
+/// the rates span many orders of magnitude.
+fn scaled_solve(
+    matrix: &[[f64; PARAMETERS]; PARAMETERS],
+    mut target: [f64; PARAMETERS],
+) -> Option<[f64; PARAMETERS]> {
+    let mut normal = *matrix;
+    let scale: [f64; PARAMETERS] =
+        std::array::from_fn(|parameter| normal[parameter][parameter].sqrt().recip());
+    for (row, (normal_row, target)) in normal.iter_mut().zip(&mut target).enumerate() {
+        *target *= scale[row];
+        for (column, cell) in normal_row.iter_mut().enumerate() {
+            *cell *= scale[row] * scale[column];
+        }
+    }
+    let solution = cholesky_solve(normal, target)?;
+    Some(std::array::from_fn(|parameter| {
+        solution[parameter] * scale[parameter]
+    }))
 }
 
 fn cholesky_solve(
@@ -907,6 +1055,14 @@ fn cholesky_solve(
         vector[row] = (vector[row] - inner) / matrix[row][row];
     }
     Some(vector)
+}
+
+/// The response streamed reasoning but reported none of its tokens apart
+/// from its output, as Anthropic's do: its first content is a summary that
+/// trails the reasoning by an unknown share of it, so only its total, with
+/// every output token decoded after the prompt, times anything.
+fn reasoning_unreported(sample: &SpeedSample) -> bool {
+    sample.reasoning == 0 && sample.thinking_bytes > 0
 }
 
 fn unstreamed(sample: &SpeedSample) -> bool {
@@ -1021,9 +1177,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DECODE, DECODE_CONTEXT, EndpointSpeed, GENERIC, MICROS_PER_SECOND, OVERHEAD, Observation,
-        PARAMETERS, PREFILL, PREFILL_CONTEXT, Prior, Quadratic, Request, Reweight, SpeedStatus,
-        Spread, Theta, dot, prior_for, sample_point, summarize,
+        DECODE, DECODE_CONTEXT, EndpointSpeed, GENERIC, Interval, MICROS_PER_SECOND, OVERHEAD,
+        Observation, PARAMETERS, PREFILL, PREFILL_CONTEXT, Prior, Quadratic, Request, Reweight,
+        SpeedStatus, Spread, Theta, dot, prior_for, sample_point, summarize,
     };
 
     const CACHED_RATE: usize = 3;
@@ -1053,6 +1209,9 @@ mod tests {
     const COPIES: usize = 400;
     /// Far below the thousandfold error a unit mistake makes.
     const UNITS_TOLERANCE: f64 = 0.02;
+    const CALIBRATION_ENDPOINTS: u64 = 40;
+    /// Below the 80% an exact band holds, with room for forty draws.
+    const MIN_COVERAGE: f64 = 0.65;
     const PROVIDER: &str = "provider";
     const MODEL: &str = "model";
     const OTHER: &str = "other";
@@ -1538,6 +1697,113 @@ mod tests {
         assert_eq!(point.decode_context, midway.round() as u64);
     }
 
+    /// `sample` from a provider that counts reasoning only as output, its
+    /// summary streamed halfway through the reasoning.
+    fn reasoning_unreported(mut sample: SpeedSample) -> SpeedSample {
+        let prompt = sample.first_content_us.unwrap();
+        let first = sample.first_visible_us.unwrap();
+        let summary = Some(prompt + (first - prompt) / 2);
+        (
+            sample.first_event_us,
+            sample.first_content_us,
+            sample.reasoning,
+        ) = (summary, summary, 0);
+        sample
+    }
+
+    /// Half the responses reasoned, as adaptive reasoning does.
+    #[test]
+    fn reasoning_reported_only_as_output_times_the_whole_response() {
+        let tokens = Tokens {
+            hidden: (50.0, 500.0),
+            ..TYPICAL
+        };
+        let mut endpoint = Endpoint::new(TRUTH);
+        let mut samples = endpoint.history(&TYPICAL, STEADY, NOW_MS - SPACING_MS / 2);
+        samples.extend(
+            endpoint
+                .history(&tokens, STEADY, NOW_MS)
+                .into_iter()
+                .map(reasoning_unreported),
+        );
+
+        let fitted = rates(&samples);
+        assert!(
+            error(fitted[OVERHEAD], TRUTH[OVERHEAD]) < 0.25,
+            "{fitted:?}"
+        );
+        assert!(error(fitted[DECODE], TRUTH[DECODE]) < 0.05, "{fitted:?}");
+        let point = sample_point(samples.last().unwrap());
+        assert_eq!((point.ttft_s, point.decode_tps), (None, None));
+    }
+
+    #[test]
+    fn confidence_bands_narrow_with_responses() {
+        let mut endpoint = Endpoint::new(TRUTH);
+        let few = summarize(
+            &endpoint.history(&TYPICAL, FEW, NOW_MS),
+            NOW_MS,
+            HALF_LIFE,
+            None,
+        );
+        let many = summarize(
+            &endpoint.history(&TYPICAL, STEADY, NOW_MS),
+            NOW_MS,
+            HALF_LIFE,
+            None,
+        );
+        let (few, many) = (
+            few.reference_bands().unwrap(),
+            many.reference_bands().unwrap(),
+        );
+
+        let ratio = |interval: &Interval| interval.high / interval.low;
+        for (few, many) in [
+            (&few.prefill_tps, &many.prefill_tps),
+            (
+                few.decode_tps.as_ref().unwrap(),
+                many.decode_tps.as_ref().unwrap(),
+            ),
+            (&few.overhead_s, &many.overhead_s),
+            (&few.ttft_s, &many.ttft_s),
+        ] {
+            assert!(ratio(many) < ratio(few), "{many:?} {few:?}");
+        }
+    }
+
+    /// Over endpoints that differ only in their jitter, at least about four
+    /// in five 80% bands hold the true rate, and each is narrower than the
+    /// jitter of a single response.
+    #[test]
+    fn confidence_bands_hold_the_truth_about_as_often_as_they_claim() {
+        let truth_decode = 1.0 / TRUTH[DECODE];
+        let (mut decode_held, mut first_held) = (0, 0);
+        for seed in 0..CALIBRATION_ENDPOINTS {
+            let mut endpoint = Endpoint {
+                noise: Noise(SEED + seed),
+                ..Endpoint::new(TRUTH)
+            };
+            let speed = summarize(
+                &endpoint.history(&TYPICAL, STEADY, NOW_MS),
+                NOW_MS,
+                HALF_LIFE,
+                None,
+            );
+            let bands = speed.reference_bands().unwrap();
+            let truth_first = TRUTH[OVERHEAD] + TRUTH[PREFILL] * speed.reference_context as f64;
+            let holds = |interval: &Interval, truth: f64| {
+                assert!(interval.high / interval.low < 1.0 + JITTER, "{interval:?}");
+                usize::from(interval.low <= truth && truth <= interval.high)
+            };
+            decode_held += holds(bands.decode_tps.as_ref().unwrap(), truth_decode);
+            first_held += holds(&bands.ttft_s, truth_first);
+        }
+        for held in [decode_held, first_held] {
+            let share = held as f64 / CALIBRATION_ENDPOINTS as f64;
+            assert!(share >= MIN_COVERAGE, "{decode_held} {first_held}");
+        }
+    }
+
     #[test]
     fn a_buffered_endpoint_is_flagged_and_still_rated() {
         let mut samples = Endpoint::new(TRUTH).history(&TYPICAL, STEADY, NOW_MS);
@@ -1648,6 +1914,7 @@ mod tests {
                 })
                 .is_some()
         );
+        assert_eq!(borrowed.reference_bands(), None);
     }
 
     #[test_case(MODEL, TRUTH[DECODE] ; "the_same_model_elsewhere_first")]

@@ -19,6 +19,10 @@ const OLD = testNodeId("old")
 const linked = (id: NodeId, label: string): LinkedNode => ({ id, label, kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null })
 const buttons = (text: string) => [...document.querySelectorAll("button")].filter((b) => b.textContent === text)
 const click = (text: string) => act(async () => buttons(text)[0]!.click())
+const estimate = (row: Element, label: string) => {
+  const cell = row.querySelector(`[data-label="${label}"]`)!
+  return [cell.firstChild?.textContent, cell.querySelector('[title="80% confidence interval"]')?.textContent]
+}
 const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -134,15 +138,28 @@ test("a decision endpoint shows latency alone, apart from the chat endpoint of i
   expect(rows).toHaveLength(2)
   const decision = rows.find((row) => row.textContent?.includes("Decisions"))!
   const chat = rows.find((row) => row !== decision)!
-  const decode = (row: Element) => row.querySelector('[data-label="Decode (tok/s)"]')?.textContent
-  expect(decode(decision)).toBe("—")
-  expect(decode(chat)).toBe("42")
-  expect(chat.querySelector('[data-label="Prefill (tok/s)"]')?.textContent).toBe("300")
-  expect(chat.querySelector('[data-label="First token"]')?.textContent).toBe("650 ms")
+  expect(estimate(decision, "Decode (tok/s)")).toEqual(["—", undefined])
+  expect(estimate(chat, "Decode (tok/s)")).toEqual(["42", "38–47"])
+  expect(estimate(chat, "Prefill (tok/s)")).toEqual(["300", "285–315"])
+  expect(estimate(chat, "First token")).toEqual(["650 ms", "550–770 ms"])
   await act(async () => decision.querySelector("button")!.click())
   const sheet = document.querySelector('[role="dialog"]')!.textContent
   expect(sheet).toContain("Latency vs prompt tokens")
   expect(sheet).not.toContain("Decode speed by context")
+})
+
+test("the table shows confidence and per-response spread, and the sheet explains both", async () => {
+  await mount(`/nodes/${GPU}/usage?view=speed`)
+  const row = document.querySelector("tbody tr")!
+  expect(row.querySelector('[data-label="Confidence"]')?.textContent).toBe("MeasuredHigh · 80%")
+  expect(row.querySelector('[data-label="Per response"]')?.textContent).toBe("-20% to +40%")
+  await click("local/test-model")
+  await settle()
+  const summary = document.querySelector('[role="dialog"] section[aria-label="Confidence"]')!.textContent
+  expect(summary).toContain("Fitted to about 1 response.")
+  expect(summary).toContain("Of the responses shown, 1 of 1 did.")
+  const intervals = [...document.querySelectorAll('table[aria-label="Confidence intervals"] tbody tr')].map((tr) => tr.textContent)
+  expect(intervals).toEqual(["Prefill (tok/s)300285–315tight", "Decode (tok/s)4238–47moderate", "Overhead200 ms100–400 mswide", "First token650 ms550–770 msmoderate"])
 })
 
 test("a peer that never responds does not delay this node's rows or its next poll", async () => {

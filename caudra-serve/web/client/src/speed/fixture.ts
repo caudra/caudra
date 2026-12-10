@@ -9,10 +9,13 @@ export const speedEndpoint: SpeedEndpoint = {
   last_used_ms: speedPoint.at_ms, samples: 1, status: "measured", buffered: false, decodes: true, confidence: 0.8, effective_samples: 1, reference_context: 350,
   theta: { overhead: 0.2, prefill: 0.002, prefill_context: 0.001, cached: 0.0001, decode: 0.05, decode_context: 0.005 },
   spread: { p10: 0.8, p90: 1.4 }, rates: { prefill_tps: 300, decode_tps: 42 }, ttft_s: 0.65,
+  covariance: Array.from({ length: 6 }, (_, i) => Array.from({ length: 6 }, (_, j) => i === j ? 1e-6 : 0)),
+  bands: { prefill_tps: { low: 285, high: 315 }, decode_tps: { low: 38, high: 47 }, overhead_s: { low: 0.1, high: 0.4 }, ttft_s: { low: 0.55, high: 0.77 } },
 }
 export const decisionEndpoint: SpeedEndpoint = {
   ...speedEndpoint, id: 13, kind: "decision", decodes: false,
   rates: { prefill_tps: 310, decode_tps: null }, ttft_s: 0.4,
+  bands: { prefill_tps: { low: 120, high: 900 }, decode_tps: null, overhead_s: { low: 0.15, high: 0.27 }, ttft_s: { low: 0.3, high: 0.55 } },
 }
 export const decisionPoint: SpeedPoint = {
   ...speedPoint, purpose: "decision", decode_tps: null, ttft_s: 0.4, total_s: 0.4, predicted_total_s: 0.5, in_flight: 2,

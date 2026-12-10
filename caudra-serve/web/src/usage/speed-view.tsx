@@ -8,6 +8,7 @@ import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/compo
 import { usePageVisible } from "#web/hooks/use-page-visible"
 import { StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
 import { SpeedDetail } from "#web/usage/speed-detail"
+import { Confidence, duration, durationRange, Estimate, rate, rateRange, spreadText } from "#web/usage/speed-parts"
 import { useSpeed, type NodeSpeed } from "@/headless/use-speed"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
@@ -16,21 +17,13 @@ import { useApp } from "@/store"
 import { coverageSummary } from "@/usage/text"
 import { relativeTime } from "@/apps/text"
 
-const STATUS = {
-  measured: ["Measured", "Based on recent responses from this endpoint."],
-  stale: ["Stale", "Few recent responses count toward this estimate."],
-  prior: ["Prior", "A starting estimate, not yet measured on this endpoint."],
-  unknown: ["Unknown", "Not enough data to estimate speed."],
-} as const
 const EMPTY = "Speeds appear after Caudra streams responses from a model."
 const PREFILL = "Prefill (tok/s)"
 const DECODE = "Decode (tok/s)"
-const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 })
-const rate = (n: number | null) => n === null ? "—" : number.format(n)
-const duration = (s: number | null) => s === null ? "—" : s < 1 ? `${Math.round(s * 1000)} ms` : `${number.format(s)} s`
+const SPREAD = "Per response"
 
 function EndpointRow({ endpoint: e, open }: { endpoint: SpeedEndpoint; open: () => void }) {
-  const [status, hint] = STATUS[e.status]
+  const bands = e.bands
   return (
     <StackRow className="cursor-pointer hover:bg-muted/50" onClick={open}>
       <Td lead label="Model" className="max-w-72 break-words">
@@ -39,15 +32,12 @@ function EndpointRow({ endpoint: e, open }: { endpoint: SpeedEndpoint; open: () 
         {e.kind === "decision" && <Badge variant="outline" title="Decision replies arrive whole, so Caudra times only their latency.">Decisions</Badge>}
         {e.origin && <div className="break-all text-xs text-muted-foreground">{e.origin}</div>}
       </Td>
-      <Td label={PREFILL}>{rate(e.rates?.prefill_tps ?? null)}</Td>
-      <Td label={DECODE}>{rate(e.rates?.decode_tps ?? null)}</Td>
-      <Td label="Overhead">{duration(e.theta?.overhead ?? null)}</Td>
-      <Td label="First token">{duration(e.ttft_s)}</Td>
-      <Td label="Spread">{e.spread ? `${number.format(e.spread.p10)}×–${number.format(e.spread.p90)}×` : "—"}</Td>
-      <Td label="Status">
-        <Badge variant="secondary" title={`${hint} Confidence: ${Math.round(e.confidence * 100)}%.`}>{status}</Badge>
-        {e.buffered && <Badge variant="outline" title="Sends the answer at once.">Buffered</Badge>}
-      </Td>
+      <Td label={PREFILL}><Estimate value={rate(e.rates?.prefill_tps ?? null)} range={bands && rateRange(bands.prefill_tps)} /></Td>
+      <Td label={DECODE}><Estimate value={rate(e.rates?.decode_tps ?? null)} range={bands?.decode_tps ? rateRange(bands.decode_tps) : null} /></Td>
+      <Td label="Overhead"><Estimate value={duration(e.theta?.overhead ?? null)} range={bands && durationRange(bands.overhead_s)} /></Td>
+      <Td label="First token"><Estimate value={duration(e.ttft_s)} range={bands && durationRange(bands.ttft_s)} /></Td>
+      <Td label={SPREAD} title="80% of single responses take this much less or more time than predicted.">{spreadText(e.spread)}</Td>
+      <Td label="Confidence"><Confidence endpoint={e} /></Td>
       <Td label="Samples">{e.samples.toLocaleString()}</Td>
       <Td label="Last used" title={new Date(e.last_used_ms).toLocaleString()}>{relativeTime(e.last_used_ms)}</Td>
     </StackRow>
@@ -97,8 +87,8 @@ export function SpeedView({ only }: { only?: NodeId }) {
           <CardHeader><CardTitle>{row.label}</CardTitle>{row.canReset && row.endpoints.length > 0 && <CardAction><ResetSpeed node={row} refresh={() => refresh(row.node)} /></CardAction>}</CardHeader>
           <CardContent className="overflow-x-auto">
             {!row.endpoints.length ? <p className="text-sm text-muted-foreground">{EMPTY}</p> : <StackTable aria-label={`Model speeds on ${row.label}`}>
-              <caption className="pb-2 text-left text-xs text-muted-foreground">Rates and first-token times use a typical uncached prompt. Spread estimates the range of actual time divided by predicted time.</caption>
-              <StackHead><Th numeric={false}>Model</Th>{[PREFILL, DECODE, "Overhead", "First token", "Spread", "Status", "Samples", "Last used"].map((label) => <Th key={label}>{label}</Th>)}</StackHead>
+              <caption className="pb-2 text-left text-xs text-muted-foreground">Rates and first-token times use a typical uncached prompt. The range under each estimate is its 80% confidence interval. {SPREAD} shows how far 80% of single responses stray from the predicted time.</caption>
+              <StackHead><Th numeric={false}>Model</Th>{[PREFILL, DECODE, "Overhead", "First token", SPREAD, "Confidence", "Samples", "Last used"].map((label) => <Th key={label}>{label}</Th>)}</StackHead>
               <StackBody>{row.endpoints.map((e) => <EndpointRow key={e.id} endpoint={e} open={() => { setRemoved(false); select({ node: row.node, id: e.id }) }} />)}</StackBody>
             </StackTable>}
           </CardContent>
