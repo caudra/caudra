@@ -23,7 +23,7 @@ use crate::id::OwnerId;
 use crate::learning::{LearningEdit, Proposal, RUNNING};
 use crate::memory_journal::{
     EntryKind, EntryOrigin, JournalChange, MemoryJournal, MemoryJournalError, Provenance,
-    live_note, record_deliberate, record_transfer,
+    live_note, record_deliberate, record_transfer, writable,
 };
 use crate::memory_sync::{self, SyncLedger};
 
@@ -332,6 +332,7 @@ impl MemoryJournal {
     ) -> Result<Option<Vec<u64>>, MemoryJournalError> {
         let transaction = self.begin_write(GROUP_OPERATION)?;
         for part in groups {
+            writable(&transaction, part.scope)?;
             if !holds(&transaction, part.scope, &part.group.changes)?
                 || !ledger_holds(&transaction, part.scope, part.group)?
                 || !owns(&transaction, part.scope, part.group, owner)?
@@ -399,6 +400,7 @@ impl MemoryJournal {
     fn stage(&self, groups: &[ScopedGroup<'_>], owner: &str) -> Result<bool, MemoryJournalError> {
         let transaction = self.begin_write(PENDING_OPERATION)?;
         for part in groups {
+            writable(&transaction, part.scope)?;
             let (scope, group) = (part.scope, part.group);
             if !holds(&transaction, scope, &group.changes)?
                 || !ledger_holds(&transaction, scope, group)?

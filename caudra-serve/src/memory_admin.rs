@@ -26,10 +26,11 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_agent::memory::store::{
-    MemoryError, MemoryStore, listing_of, note_name, now_ms, project_ids, project_of_scope,
-    project_scope,
+    MemoryError, MemoryStore, journal_body, listing_of, note_name, now_ms, project_ids,
+    project_of_scope, project_scope,
 };
 use caudra_storage::StateDir;
+use caudra_storage::fault::{self, Fault};
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionError, CollectionKind, CollectionMeta, CollectionPatch,
     CollectionStoreError, CreatedBy,
@@ -57,6 +58,7 @@ pub(crate) const ANY_REVISION: &str = "*";
 pub(crate) const MAX_BULK_ITEMS: usize = 1024;
 /// How many bytes of the catalog's digest its revision spells.
 const CATALOG_DIGEST_BYTES: usize = 8;
+const NOTE_READ_ATTEMPTS: usize = 3;
 pub(crate) const NAME_FIELD: &str = "name";
 pub(crate) const TARGETS_FIELD: &str = "targets";
 const EVERYWHERE_FIELD: &str = "everywhere";
@@ -733,18 +735,34 @@ impl MemoryAdmin {
         let journal = self.journal()?;
         let store = self.store(&journal, address)?;
         let name = note_name(name)?;
-        store.reconcile()?;
-        let body = store.file(&name)?.ok_or(AdminError::NoNote)?;
-        let entry = journal
-            .live(store.scope(), &name)?
-            .ok_or(AdminError::NoNote)?;
-        Ok(NoteText {
-            note: NoteView {
-                bytes: body.len() as u64,
-                ..note_view(&entry.meta)
-            },
-            body,
-        })
+        for _ in 0..NOTE_READ_ATTEMPTS {
+            store.reconcile()?;
+            let entry = journal
+                .live(store.scope(), &name)?
+                .ok_or(AdminError::NoNote)?;
+            let Some(body) = store.file(&name)? else {
+                continue;
+            };
+            fault::reached(Fault::EditorRead).map_err(MemoryError::from)?;
+            if journal_body(&body) == entry.body
+                && journal
+                    .live(store.scope(), &name)?
+                    .is_some_and(|after| after.meta.seq == entry.meta.seq)
+            {
+                return Ok(NoteText {
+                    note: NoteView {
+                        bytes: body.len() as u64,
+                        ..note_view(&entry.meta)
+                    },
+                    body,
+                });
+            }
+        }
+        Err(AdminError::Refused(
+            STALE_NOTE,
+            STALE_KIND,
+            StatusCode::CONFLICT,
+        ))
     }
 
     /// Writes note `name` of collection `address` as `condition` allows,
@@ -864,14 +882,8 @@ impl MemoryAdmin {
         }
         let store = self.store(journal, &address)?;
         let name = note_name(&item.name)?;
-        store.reconcile()?;
-        let entry = journal
-            .live(store.scope(), &name)?
-            .ok_or(AdminError::NoNote)?;
-        if entry.meta.seq != item.revision {
-            return Ok(Outcome::Stale);
-        }
-        match store.move_to(&name, target, &EntryOrigin::External) {
+        match store.move_at(&name, target, &EntryOrigin::External, Some(item.revision)) {
+            Err(MemoryError::Journal(MemoryJournalError::StaleNote)) => Ok(Outcome::Stale),
             Ok(Some(_)) => Ok(Outcome::Moved),
             Ok(None) => Ok(Outcome::Missing),
             Err(MemoryError::Journal(MemoryJournalError::Taken { .. })) => Ok(Outcome::Taken),
@@ -1258,5 +1270,41 @@ pub(crate) async fn create(admin: MemoryAdmin, nodes: Nodes, body: Bytes) -> Res
             (StatusCode::CREATED, Json(view)),
         ),
         Err(error) => error.into_response(),
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::{Address, MemoryAdmin};
+    use caudra_agent::memory::store::MemoryStore;
+    use caudra_storage::StateDir;
+    use caudra_storage::fault::{self, Fault};
+    use caudra_storage::memory_collections::Collection;
+    use caudra_storage::memory_journal::EntryOrigin;
+    use std::io;
+    use tempfile::tempdir;
+    use test_case::test_case;
+
+    const NOTE: &str = "note.md";
+    #[test_case("first", "second" ; "concurrent_edit")]
+    fn editor_reads_the_body_at_the_revision_it_returns(before: &str, after: &'static str) {
+        let root = tempdir().unwrap();
+        let state = StateDir::from_path(root.path().to_owned());
+        let key = Collection::fallback();
+        let store = MemoryStore::global(&state, &key).unwrap();
+        let seq = store
+            .write(NOTE, before, &EntryOrigin::External)
+            .unwrap()
+            .unwrap();
+        fault::at(Fault::EditorRead, move || {
+            store
+                .write(NOTE, after, &EntryOrigin::External)
+                .map(drop)
+                .map_err(io::Error::other)
+        });
+        let read = MemoryAdmin::new(state)
+            .note(&Address::Shared(key), NOTE)
+            .unwrap();
+        assert_eq!((read.note.revision, read.body.as_str()), (seq + 1, after));
     }
 }

@@ -507,6 +507,7 @@ impl HubChannel {
                     .await
             }
             SyncFrame::Change {
+                epoch,
                 id,
                 low,
                 collection: name,
@@ -515,6 +516,7 @@ impl HubChannel {
                 body,
             } => {
                 let change = NodeChange {
+                    epoch,
                     id,
                     low,
                     collection: collection(&name)?,
@@ -526,6 +528,7 @@ impl HubChannel {
                 self.change(change, writer).await
             }
             SyncFrame::Forget {
+                epoch,
                 id,
                 low,
                 collection: name,
@@ -533,6 +536,7 @@ impl HubChannel {
                 base,
             } => {
                 let change = NodeChange {
+                    epoch,
                     id,
                     low,
                     collection: collection(&name)?,
@@ -627,14 +631,18 @@ impl HubChannel {
         let collection = asked.name.clone();
         let node = self.node.clone();
         let answer = match off(&self.sync, move |sync| sync.create(&node, &asked)).await? {
-            Ok(()) => SyncFrame::Created { collection },
+            Ok(epoch) => SyncFrame::Created { collection, epoch },
             Err(reason) => {
                 tracing::info!(node = %self.node, %collection, %reason, "did not create the memory collection a node asked for");
                 SyncFrame::NotCreated { collection, reason }
             }
         };
         write_frame(writer, &answer).await?;
-        self.tell(None, writer).await
+        let again = match &answer {
+            SyncFrame::Created { collection, .. } => Collection::new(collection).ok(),
+            _ => None,
+        };
+        self.tell(again.as_ref(), writer).await
     }
 
     /// Takes a change or Forget from the node, refused for a collection not
@@ -644,7 +652,7 @@ impl HubChannel {
         change: NodeChange,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
-        if !self.syncs(&change.collection) {
+        if !change.forget && !self.syncs(&change.collection) {
             let refused = SyncFrame::Refused {
                 id: change.id,
                 code: Refusal::NotMember,
@@ -858,6 +866,24 @@ impl NodeChannel {
                 write_frame(writer, &create).await?;
             }
         }
+        for frame in off(&self.sync, NodeSync::detached_forgets).await? {
+            if let SyncFrame::Forget {
+                id,
+                collection: name,
+                ..
+            } = &frame
+                && !self.in_flight.contains_key(id)
+            {
+                write_frame(writer, &frame).await?;
+                self.in_flight.insert(
+                    *id,
+                    InFlight {
+                        collection: collection(name)?,
+                        forget: true,
+                    },
+                );
+            }
+        }
         for collection in self.synced.clone() {
             self.manifest(collection, writer).await?;
         }
@@ -897,15 +923,20 @@ impl NodeChannel {
                 self.manifest(collection, writer).await
             }
             SyncFrame::Removed { collection: name } => {
-                let collection = collection(&name)?;
+                let Ok(collection) = collection(&name) else {
+                    tracing::warn!(collection = %name, "ignored removal of an invalid memory collection");
+                    return Ok(());
+                };
                 self.synced.remove(&collection);
                 self.in_flight
                     .retain(|_, sent| sent.collection != collection);
                 off(&self.sync, move |sync| sync.removed(&collection)).await
             }
-            SyncFrame::Created { collection } => {
+            SyncFrame::Created { collection, epoch } => {
                 tracing::debug!(%collection, "the hub created a memory collection this machine asked for");
-                self.creating.remove(&collection);
+                if self.creating.remove(&collection) {
+                    off(&self.sync, move |sync| sync.created(&collection, epoch)).await?;
+                }
                 Ok(())
             }
             SyncFrame::NotCreated { collection, reason } => {
@@ -1062,5 +1093,41 @@ impl NodeChannel {
             );
         }
         self.send_outbox(sent.collection, writer).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeChannel;
+    use caudra_agent::memory::sync::{NodeSync, SyncFrame};
+    use caudra_storage::StateDir;
+    use caudra_storage::memory_collections::Collection;
+    use futures_lite::future::block_on;
+    use futures_lite::io::Cursor;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use test_case::test_case;
+
+    #[test_case("../not-a-collection" ; "invalid_name")]
+    fn an_invalid_removal_does_not_close_the_channel(name: &str) {
+        let root = tempdir().unwrap();
+        let sync =
+            NodeSync::open(StateDir::from_path(root.path().to_owned()), String::new()).unwrap();
+        let synced = BTreeSet::from([Collection::fallback()]);
+        let mut channel = NodeChannel {
+            sync: Arc::new(sync),
+            synced: synced.clone(),
+            creating: HashSet::new(),
+            in_flight: HashMap::new(),
+        };
+        block_on(channel.receive(
+            SyncFrame::Removed {
+                collection: name.to_owned(),
+            },
+            &mut Cursor::new(Vec::new()),
+        ))
+        .unwrap();
+        assert_eq!(channel.synced, synced);
     }
 }

@@ -185,7 +185,9 @@ macro_rules! hooks_downgrade {
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
-        "DROP TABLE memory_sync_creates; DROP TABLE memory_transfers; \
+        "DROP TABLE memory_sync_history; DROP TABLE memory_sync_former; DROP TABLE memory_sync_detached; \
+         ALTER TABLE memory_sync_accepted DROP COLUMN epoch; \
+         DROP TABLE memory_sync_creates; DROP TABLE memory_transfers; \
          DROP TABLE memory_collections;\n\
          CREATE TABLE memory_sync_offers (\n    \
              hub        TEXT NOT NULL,\n    \
@@ -7502,6 +7504,9 @@ fn migrate_to_current(
             node_ids::rename_stored(&transaction)?;
         }
         if step.to == 76 {
+            if transaction.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('memory_sync_forgotten') WHERE name = 'folder')", [], |row| row.get::<_,bool>(0))? {
+                transaction.execute_batch("ALTER TABLE memory_sync_forgotten DROP COLUMN folder")?;
+            }
             crate::memory_collections::backfill(&transaction)?;
         }
         transaction.pragma_update(None, "user_version", step.to)?;
@@ -17225,6 +17230,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let connection = &database.connection;
         connection
             .execute_batch(MEMORY_COLLECTIONS_DOWNGRADE)
+            .unwrap();
+        connection
+            .execute_batch("ALTER TABLE memory_sync_forgotten ADD COLUMN folder TEXT")
             .unwrap();
         let scope = |name: &str| Collection::new(name).unwrap().scope();
         for (seq, written) in [

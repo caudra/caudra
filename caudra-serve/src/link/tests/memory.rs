@@ -10,8 +10,8 @@ use std::thread;
 
 use caudra_agent::memory::store::{MemoryStore, collection_dir};
 use caudra_agent::memory::sync::{
-    Held, MEMORY_SYNC_VERSION, NodeSync, Refusal, SharedMeta, SyncFrame, read_frame,
-    request_create, tell_changed, text_hash, write_frame,
+    Held, MEMORY_SYNC_VERSION, NodeSync, Refusal, SharedMeta, SyncFrame, create_collection,
+    read_frame, tell_changed, text_hash, write_frame,
 };
 use caudra_config::LinkService;
 use caudra_link::control::{Counter, MEMORY_FEATURE, Policy, ProcessKind};
@@ -252,7 +252,7 @@ impl Node {
     }
 
     fn create(&self, name: &str) {
-        request_create(
+        create_collection(
             &self.state(),
             &collection(name),
             &CollectionDraft::default(),
@@ -383,6 +383,7 @@ fn put(id: u64, base: Option<u64>, body: &str) -> SyncFrame {
 /// Change `id` of [`NAME`], sent while change `low` is the oldest waiting.
 fn put_above(id: u64, low: u64, base: Option<u64>, body: &str) -> SyncFrame {
     SyncFrame::Change {
+        epoch: 1,
         id,
         low,
         collection: TEAM.to_owned(),
@@ -1123,18 +1124,20 @@ fn a_node_that_joins_after_a_forget_keeps_its_own_note_of_that_name() {
     let rig = sharing_hub();
     let witness = Node::paired(&rig);
     let node = Node::paired(&rig);
-    written(&rig.hub_store(TEAM), NAME, BODY);
-    joined(&rig, &witness, &[TEAM]);
-    holds(&witness, TEAM, NAME, Some(BODY));
-    rig.hub_store(TEAM).forget(NAME).unwrap();
-    holds(&witness, TEAM, NAME, None);
-    written(&node.store(TEAM), NAME, SECOND_EDIT);
+    let fallback = Collection::fallback();
+    let name = fallback.as_str();
+    written(&rig.hub_store(name), NAME, BODY);
+    joined(&rig, &witness, &[name]);
+    holds(&witness, name, NAME, Some(BODY));
+    rig.hub_store(name).forget(NAME).unwrap();
+    holds(&witness, name, NAME, None);
+    written(&node.store(name), NAME, SECOND_EDIT);
 
-    joined(&rig, &node, &[TEAM]);
+    joined(&rig, &node, &[name]);
 
-    hub_holds(&rig, TEAM, NAME, Some(SECOND_EDIT));
-    holds(&witness, TEAM, NAME, Some(SECOND_EDIT));
-    assert_eq!(node.file(TEAM, NAME).as_deref(), Some(SECOND_EDIT));
+    hub_holds(&rig, name, NAME, Some(SECOND_EDIT));
+    holds(&witness, name, NAME, Some(SECOND_EDIT));
+    assert_eq!(node.file(name, NAME).as_deref(), Some(SECOND_EDIT));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1266,6 +1269,7 @@ pub(super) fn hub_row(rig: &Rig, name: &str) -> Option<CollectionMeta> {
 /// The row a node asks the hub to create collection `name` with.
 pub(super) fn asked(name: &str) -> SharedMeta {
     SharedMeta {
+        epoch: 1,
         name: name.to_owned(),
         description: DESCRIPTION.to_owned(),
         belongs: String::new(),
@@ -1317,7 +1321,10 @@ async fn a_collection_a_node_asks_for_is_created_and_shared_with_it_alone() {
 
     let answer = wire
         .ask(&SyncFrame::Create {
-            collection: asked(FRESH),
+            collection: SharedMeta {
+                created_by: CreatedBy::Operator,
+                ..asked(FRESH)
+            },
         })
         .await;
     let told = wire.told().await;
@@ -1325,11 +1332,12 @@ async fn a_collection_a_node_asks_for_is_created_and_shared_with_it_alone() {
     assert_eq!(
         answer,
         SyncFrame::Created {
-            collection: FRESH.to_owned()
+            collection: FRESH.to_owned(),
+            epoch: 1
         }
     );
     assert!(
-        matches!(&told, SyncFrame::Meta { collection } if collection.name == FRESH && collection.origin_node.as_deref() == Some(node.as_str()) && collection.description == DESCRIPTION),
+        matches!(&told, SyncFrame::Meta { collection } if collection.name == FRESH && collection.created_by == CreatedBy::Agent && collection.origin_node.as_deref() == Some(node.as_str()) && collection.description == DESCRIPTION),
         "{NEVER_TOLD}: {told:?}"
     );
     assert_eq!(
@@ -1438,6 +1446,7 @@ fn a_node_whose_create_the_hub_refuses_keeps_its_notes_and_never_asks_again() {
         !node.journal().refused_creates().unwrap().is_empty()
     });
     node.unlink(&rig);
+    rig.share(FRESH, &node);
     node.link(&rig);
     trail(&rig, &node, OTHER);
 
@@ -1448,7 +1457,41 @@ fn a_node_whose_create_the_hub_refuses_keeps_its_notes_and_never_asks_again() {
     assert_eq!(node.file(FRESH, NAME).as_deref(), Some(BODY));
     assert!(!node.mirrors(FRESH));
     assert_eq!(rig.hub_store(FRESH).file(NAME).unwrap(), None);
-    assert!(rig.hub_journal().sync_members(FRESH).unwrap().is_empty());
+    assert!(
+        rig.hub_journal()
+            .sync_members(FRESH)
+            .unwrap()
+            .contains(&node.id)
+    );
+}
+
+#[test_case(false ; "unshared")]
+#[test_case(true ; "shared_again")]
+fn offline_membership_changes_keep_forgets_but_discard_edits(reshared: bool) {
+    let rig = sharing_hub();
+    let mut node = Node::paired(&rig);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    written(&rig.hub_store(TEAM), OTHER, FIRST_EDIT);
+    joined(&rig, &node, &[TEAM]);
+    holds(&node, TEAM, NAME, Some(BODY));
+    holds(&node, TEAM, OTHER, Some(FIRST_EDIT));
+    node.unlink(&rig);
+    node.store(TEAM).forget(NAME).unwrap();
+    written(&node.store(TEAM), OTHER, SECOND_EDIT);
+    assert!(!node.queued(TEAM).is_empty());
+    rig.unshare(TEAM, &node);
+    if reshared {
+        rig.share(TEAM, &node);
+    }
+    node.link(&rig);
+    hub_holds(&rig, TEAM, NAME, None);
+    if reshared {
+        holds(&node, TEAM, OTHER, Some(FIRST_EDIT));
+    }
+    assert_eq!(
+        rig.hub_store(TEAM).file(OTHER).unwrap().as_deref(),
+        Some(FIRST_EDIT)
+    );
 }
 
 #[test_case(true ; "while_linked")]
@@ -1505,8 +1548,11 @@ fn sharing_a_collection_the_node_already_holds_merges_both() {
     assert_eq!(node.file(name, OTHER).as_deref(), Some(SECOND_EDIT));
 }
 
-#[test]
-fn a_move_on_the_hub_reaches_nodes_as_a_delete_and_a_note_and_its_forget_follows_the_lineage() {
+#[test_case(false ; "source_empty")]
+#[test_case(true ; "source_reused")]
+fn a_move_on_the_hub_reaches_nodes_as_a_delete_and_a_note_and_its_forget_follows_the_lineage(
+    reused: bool,
+) {
     let rig = sharing_hub();
     let both = Node::paired(&rig);
     let source_only = Node::paired(&rig);
@@ -1527,12 +1573,19 @@ fn a_move_on_the_hub_reaches_nodes_as_a_delete_and_a_note_and_its_forget_follows
     }
     assert!(!source_only.mirrors(TRAIL));
 
+    if reused {
+        written(&rig.hub_store(TEAM), NAME, FIRST_EDIT);
+        for node in [&both, &source_only] {
+            holds(node, TEAM, NAME, Some(FIRST_EDIT));
+        }
+    }
+
     rig.hub_store(TRAIL).forget(NAME).unwrap();
 
     holds(&both, TRAIL, NAME, None);
     eventually(NEVER_GONE, || {
         entries_in(&both.journal(), TRAIL, NAME) == 0
-            && entries_of(&both.journal(), NAME) == 0
-            && entries_of(&source_only.journal(), NAME) == 0
+            && entries_of(&both.journal(), NAME) == usize::from(reused)
+            && entries_of(&source_only.journal(), NAME) == usize::from(reused)
     });
 }

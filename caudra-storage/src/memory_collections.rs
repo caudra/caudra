@@ -11,10 +11,10 @@
 //! Every change to a row names the revision it read, so two editors never
 //! overwrite each other unseen.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
+use std::{fmt, io};
 
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -88,6 +88,7 @@ CREATE TABLE memory_collections (
     updated_ms         INTEGER NOT NULL,
     operator_edited_ms INTEGER,
     revision           INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
+    deleting           INTEGER NOT NULL DEFAULT 0 CHECK(deleting IN (0, 1)),
     CHECK(kind = 'shared' OR (everywhere = 0 AND targets = '[]' AND sensitive = 0)),
     CHECK(everywhere = 0 OR targets = '[]')
 ) STRICT, WITHOUT ROWID;
@@ -98,6 +99,7 @@ CREATE TABLE memory_transfers (
     from_seq   INTEGER NOT NULL CHECK(from_seq >= 0),
     to_seq     INTEGER NOT NULL CHECK(to_seq >= 0),
     moved_ms   INTEGER NOT NULL,
+    cutoff     INTEGER,
     PRIMARY KEY(to_scope, to_seq)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX memory_transfers_to ON memory_transfers(to_scope, name);
@@ -106,9 +108,23 @@ CREATE TABLE memory_sync_creates (
     collection   TEXT PRIMARY KEY,
     hub          TEXT,
     requested_ms INTEGER NOT NULL,
+    acknowledged INTEGER,
     refused      TEXT CHECK(refused IN ('name_taken', 'cap_reached', 'invalid'))
 ) STRICT, WITHOUT ROWID;
 DROP TABLE memory_sync_offers;
+ALTER TABLE memory_sync_accepted ADD COLUMN epoch INTEGER;
+CREATE TABLE memory_sync_detached (
+    id INTEGER PRIMARY KEY, hub TEXT NOT NULL, epoch INTEGER NOT NULL,
+    collection TEXT NOT NULL, name TEXT NOT NULL, base INTEGER NOT NULL
+) STRICT;
+CREATE TABLE memory_sync_former (
+    collection TEXT NOT NULL, node TEXT NOT NULL, epoch INTEGER NOT NULL,
+    PRIMARY KEY(collection, node, epoch)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE memory_sync_history (
+    collection TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL, seq INTEGER NOT NULL,
+    PRIMARY KEY(collection, name, version)
+) STRICT, WITHOUT ROWID;
 "#;
 
 /// Runs after each change to a shared collection's row in this process.
@@ -470,30 +486,30 @@ impl CollectionStore<'_> {
         draft: &CollectionDraft,
         created_by: CreatedBy,
         node: &str,
-    ) -> Result<CollectionMeta, CollectionStoreError> {
+    ) -> Result<u64, CollectionStoreError> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
         if let Some(row) = read_row(&transaction, &collection.scope())?
             && row.origin_node.as_deref() == Some(node)
-            && transaction
+            && let Some(epoch) = transaction
                 .query_row(
-                    "SELECT 1 FROM memory_sync_members WHERE collection = ?1 AND node = ?2",
+                    "SELECT epoch FROM memory_sync_members WHERE collection = ?1 AND node = ?2",
                     params![collection.as_str(), node],
-                    |_| Ok(()),
+                    |row| row.get::<_, i64>(0),
                 )
                 .optional()?
-                .is_some()
         {
-            return Ok(row);
+            return Ok(from_i64(epoch, REVISION_FIELD)?);
         }
-        let created = insert_created(&transaction, collection, draft, created_by, Some(node))?;
-        transaction.execute(
+        insert_created(&transaction, collection, draft, created_by, Some(node))?;
+        let epoch: i64 = transaction.query_row(
             "INSERT INTO memory_sync_members (collection, node) VALUES (?1, ?2) \
-             ON CONFLICT(collection, node) DO NOTHING",
+             RETURNING epoch",
             params![collection.as_str(), node],
+            |row| row.get(0),
         )?;
         transaction.commit()?;
         changed();
-        Ok(created)
+        Ok(from_i64(epoch, REVISION_FIELD)?)
     }
 
     /// Creates `collection` on this node and queues the ask that a hub
@@ -579,6 +595,84 @@ impl CollectionStore<'_> {
         }
         delete_row(&transaction, scope)?;
         transaction.commit()?;
+        changed();
+        Ok(())
+    }
+
+    /// Claims this revision before removing files. A failed cleanup leaves the claim
+    /// intact: another DELETE at the same revision resumes it, but a PATCH cannot.
+    pub fn delete_shared(
+        &self,
+        collection: &Collection,
+        revision: u64,
+        empty_or_confirmed: impl FnOnce() -> io::Result<bool>,
+        remove: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), CollectionStoreError> {
+        let scope = collection.scope();
+        let tx = self.journal.begin_write(DELETE_OPERATION)?;
+        let deleting: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT revision, deleting FROM memory_collections WHERE scope = ?1",
+                [&scope],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((current, claimed)) = deleting else {
+            return Err(CollectionStoreError::NotFound(scope));
+        };
+        if i64::try_from(revision) != Ok(current) {
+            return Err(CollectionStoreError::Stale {
+                current: from_i64(current, REVISION_FIELD)?,
+            });
+        }
+        if !claimed {
+            if self.journal.mirrors(collection.as_str())? {
+                return Err(CollectionStoreError::Mirrored(collection.to_string()));
+            }
+            if !empty_or_confirmed().map_err(MemoryJournalError::Io)? {
+                return Err(CollectionStoreError::HoldsNotes(collection.to_string()));
+            }
+            tx.execute(
+                "UPDATE memory_collections SET deleting = 1 WHERE scope = ?1",
+                [&scope],
+            )?;
+            tx.execute(
+                "DELETE FROM memory_sync_members WHERE collection = ?1",
+                [collection.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        let tx = self.journal.begin_write(DELETE_OPERATION)?;
+        if tx.execute(
+            "DELETE FROM memory_collections WHERE scope = ?1 AND revision = ?2 AND deleting = 1",
+            params![scope, current],
+        )? == 0
+        {
+            return Err(CollectionStoreError::NotFound(scope));
+        }
+        remove().map_err(MemoryJournalError::Io)?;
+        crate::memory_journal::purge_scope(&tx, &scope)?;
+        for table in [
+            "memory_sync_heads",
+            "memory_sync_notes",
+            "memory_sync_members",
+            "memory_sync_former",
+            "memory_sync_accepted",
+            "memory_sync_creates",
+            "memory_sync_mirror",
+            "memory_sync_history",
+            "memory_sync_outbox",
+            "memory_sync_detached",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE collection = ?1"),
+                [collection.as_str()],
+            )?;
+        }
+        for table in ["memory_sync_deleted", "memory_sync_forgotten"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [&scope])?;
+        }
+        tx.commit()?;
         changed();
         Ok(())
     }
@@ -892,7 +986,13 @@ fn current_at(
 ) -> Result<CollectionMeta, CollectionStoreError> {
     let current = read_row(connection, scope)?
         .ok_or_else(|| CollectionStoreError::NotFound(scope.to_owned()))?;
-    if current.revision != expected_revision {
+    if current.revision != expected_revision
+        || connection.query_row(
+            "SELECT deleting FROM memory_collections WHERE scope = ?1",
+            [scope],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
         return Err(CollectionStoreError::Stale {
             current: current.revision,
         });
@@ -1371,6 +1471,38 @@ mod tests {
         assert!(store.get(PROJECT_SCOPE).unwrap().is_some());
     }
 
+    #[test_case(true ; "cleanup_interrupted")]
+    #[test_case(false ; "stale_revision")]
+    fn deleting_files_requires_a_claim_and_failed_cleanup_can_resume(interrupt: bool) {
+        let (_root, journal) = fixture();
+        let store = journal.collections();
+        let key = collection(WORK);
+        let row = create(&journal, WORK, &sensitive());
+        journal.add_sync_member(WORK, NODE).unwrap();
+        let result = store.delete_shared(
+            &key,
+            row.revision + u64::from(!interrupt),
+            || Ok(true),
+            || {
+                assert!(interrupt);
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(journal.sync_members(WORK).unwrap().is_empty(), interrupt);
+        if interrupt {
+            assert!(
+                store
+                    .update(&row.scope, row.revision, &CollectionPatch::default(), true)
+                    .is_err()
+            );
+            store
+                .delete_shared(&key, row.revision, || Ok(false), || Ok(()))
+                .unwrap();
+            assert!(store.get(&row.scope).unwrap().is_none());
+        }
+    }
+
     #[test]
     fn sharing_or_accepting_a_collection_gives_it_a_row() {
         let (_root, journal) = fixture();
@@ -1405,8 +1537,9 @@ mod tests {
             .unwrap();
         let other = store.create_for(&collection(WORK), &draft, CreatedBy::Learner, TEAM);
 
-        assert_eq!(created.origin_node.as_deref(), Some(NODE));
-        assert_eq!(created.created_by, CreatedBy::Learner);
+        let row = store.get(&collection(WORK).scope()).unwrap().unwrap();
+        assert_eq!(row.origin_node.as_deref(), Some(NODE));
+        assert_eq!(row.created_by, CreatedBy::Learner);
         assert_eq!(again, created);
         assert!(matches!(other, Err(CollectionStoreError::NameTaken(name)) if name == WORK));
         assert_eq!(

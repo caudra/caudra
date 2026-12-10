@@ -276,7 +276,10 @@ impl MemoryStore {
         shared(
             state,
             joined(&subdir),
-            Source::Local(notes_dir(state, &subdir)),
+            Source::Anchored(AnchoredDir::new(
+                state.persistent_path().to_owned(),
+                subdir.join(MEMORIES_DIR),
+            )),
             Absence::Purge,
         )
     }
@@ -291,6 +294,10 @@ impl MemoryStore {
         shared(state, collection.scope(), source, Absence::Keep)
     }
 
+    pub(crate) fn evict(state: &StateDir, collection: &Collection) {
+        lock(&STORES).remove(&(state.persistent_path().to_owned(), collection.scope()));
+    }
+
     /// The memory of the project whose state directory under `state` is
     /// named `id`, the store [`Self::for_cwd`] opens inside the project.
     /// `None` for an id that is not one visible path segment.
@@ -301,7 +308,10 @@ impl MemoryStore {
         shared(
             state,
             joined(&subdir),
-            Source::Local(notes_dir(state, &subdir)),
+            Source::Anchored(AnchoredDir::new(
+                state.persistent_path().to_owned(),
+                subdir.join(MEMORIES_DIR),
+            )),
             Absence::Purge,
         )
         .map(Some)
@@ -609,17 +619,34 @@ impl MemoryStore {
         target: &MemoryStore,
         origin: &EntryOrigin,
     ) -> Result<Option<[u64; 2]>, MemoryError> {
+        self.move_at(name, target, origin, None)
+    }
+
+    pub fn move_at(
+        &self,
+        name: &str,
+        target: &MemoryStore,
+        origin: &EntryOrigin,
+        expected: Option<u64>,
+    ) -> Result<Option<[u64; 2]>, MemoryError> {
         let name = note_name(name)?;
         self.ensure_available()?;
         target.ensure_available()?;
         self.reconcile()?;
         target.reconcile()?;
-        let content = self.source.read(&name)?;
-        let provenance = self
+        let entry = self
             .journal()
             .live(&self.scope, &name)?
-            .map(|entry| entry.meta.provenance)
-            .unwrap_or_default();
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let content = self
+            .source
+            .image(&name)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        if journal_body(&content) != entry.body || expected.is_some_and(|seq| seq != entry.meta.seq)
+        {
+            return Err(MemoryJournalError::StaleNote.into());
+        }
+        let provenance = entry.meta.provenance;
         let note = JournalChange::Note {
             name: name.clone(),
             body: journal_body(&content).to_owned(),
@@ -628,10 +655,10 @@ impl MemoryStore {
         };
         let moved = self
             .journal()
-            .transfer(&self.scope, &target.scope, note, origin, || {
-                target.source.write(&name, &content)?;
-                self.source.remove(&name).inspect_err(|_| {
-                    if let Err(error) = target.source.remove(&name) {
+            .transfer(&self.scope, &target.scope, Some(entry.meta.seq), note, origin, || {
+                target.source.replace(&name, &content)?;
+                self.source.unlink(&name).inspect_err(|_| {
+                    if let Err(error) = target.source.unlink(&name) {
                         warn!(scope = %target.scope, note = %name, %error, "moved note copy not removed");
                     }
                 })
@@ -1666,6 +1693,30 @@ mod tests {
         assert_eq!(moved.meta.provenance, provenance);
         assert_eq!(collection.accesses().unwrap()[NOTE].recalled, 1);
         assert!(project.accesses().unwrap().is_empty());
+    }
+
+    #[test_case(true ; "source")]
+    #[test_case(false ; "destination")]
+    #[cfg(unix)]
+    fn a_move_refuses_a_link_in_place_of_the_project_notes_root(source: bool) {
+        let global = global();
+        let project = MemoryStore::project(&global.state(), COLLECTION)
+            .unwrap()
+            .unwrap();
+        let shared = global.open();
+        let outside = TempDir::new().unwrap();
+        let dir = project.source().dir();
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+        let (from, to) = if source {
+            fs::write(outside.path().join(NOTE), BODY).unwrap();
+            (&project, &shared)
+        } else {
+            shared.write(NOTE, BODY, &session()).unwrap();
+            (&shared, &project)
+        };
+        assert!(from.move_to(NOTE, to, &session()).is_err());
+        assert_eq!(outside.path().join(NOTE).exists(), source);
     }
 
     #[test]

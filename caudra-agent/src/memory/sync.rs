@@ -41,6 +41,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::StateDir;
+use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionKind, CollectionMeta, CollectionStoreError,
@@ -48,7 +49,7 @@ use caudra_storage::memory_collections::{
 };
 use caudra_storage::memory_groups::{BodyChange, Holds};
 use caudra_storage::memory_journal::{
-    EntryOrigin, Forgot, MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, body_hash,
+    Forgot, MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, body_hash,
 };
 use caudra_storage::memory_sync::{
     Answer, AppliedOp, Collected, Erasure, Membership, Mirrored, NoteMeta, Outgoing, Queued,
@@ -197,6 +198,7 @@ pub struct Held {
 /// and as a node asks the hub to create one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedMeta {
+    pub epoch: u64,
     pub name: String,
     pub description: String,
     pub belongs: String,
@@ -218,6 +220,7 @@ impl SharedMeta {
     pub fn of(collection: &Collection, row: CollectionMeta) -> Self {
         Self {
             name: collection.to_string(),
+            epoch: 0,
             description: row.description,
             belongs: row.belongs,
             excludes: row.excludes,
@@ -289,7 +292,7 @@ pub enum SyncFrame {
     Create { collection: SharedMeta },
     /// Hub: it created the collection a node asked for, and shares it with
     /// that node alone; its row follows.
-    Created { collection: String },
+    Created { collection: String, epoch: u64 },
     /// Hub: it did not create the collection a node asked for.
     NotCreated {
         collection: String,
@@ -325,6 +328,7 @@ pub enum SyncFrame {
     /// Node: an edit made over version `base`, or a delete when `body` is
     /// `None`. `low` is its oldest change still waiting for an answer.
     Change {
+        epoch: u64,
         id: u64,
         low: u64,
         collection: String,
@@ -334,6 +338,7 @@ pub enum SyncFrame {
     },
     /// Node: a note forgotten here, which it held at version `base`.
     Forget {
+        epoch: u64,
         id: u64,
         low: u64,
         collection: String,
@@ -599,6 +604,7 @@ fn encoded_len(name: &str) -> usize {
 
 /// A change a node sent, as the hub takes it.
 pub struct NodeChange {
+    pub epoch: u64,
     pub id: u64,
     pub low: u64,
     pub collection: Collection,
@@ -693,7 +699,13 @@ impl HubSync {
                 continue;
             };
             if let Some(row) = journal.collections().get(&collection.scope())? {
-                let meta = SharedMeta::of(&collection, row);
+                let Some(epoch) = journal.member_epoch(&name, node)? else {
+                    continue;
+                };
+                let meta = SharedMeta {
+                    epoch,
+                    ..SharedMeta::of(&collection, row)
+                };
                 shared.insert(collection, meta);
             }
         }
@@ -716,7 +728,7 @@ impl HubSync {
         &self,
         node: &str,
         asked: &SharedMeta,
-    ) -> Result<Result<(), CreateRefusal>, SyncError> {
+    ) -> Result<Result<u64, CreateRefusal>, SyncError> {
         if !cfg!(unix) {
             return Err(SyncError::Unsupported);
         }
@@ -726,11 +738,14 @@ impl HubSync {
         let created = self.journal().collections().create_for(
             &collection,
             &asked.draft(),
-            asked.created_by,
+            match asked.created_by {
+                CreatedBy::Operator | CreatedBy::System => CreatedBy::Agent,
+                creator => creator,
+            },
             node,
         );
         match created {
-            Ok(_) => Ok(Ok(())),
+            Ok(epoch) => Ok(Ok(epoch)),
             Err(CollectionStoreError::NameTaken(_)) => Ok(Err(CreateRefusal::NameTaken)),
             Err(CollectionStoreError::CapReached) => Ok(Err(CreateRefusal::CapReached)),
             Err(
@@ -826,9 +841,8 @@ impl HubSync {
     }
 
     /// Deletes shared `collection` while its row is still at
-    /// `expected_revision`: with `with_notes`, its notes first, each as a
-    /// delete made on purpose, then its row and every membership, so each
-    /// node it was shared with drops its mirror, then its folder.
+    /// `expected_revision`. Ends its memberships before purging its folder,
+    /// journal and sync history. A failed cleanup resumes at the same revision.
     pub fn delete(
         &self,
         collection: &Collection,
@@ -839,38 +853,23 @@ impl HubSync {
             return Ok(Err(Kept::Fallback));
         }
         let _running = self.run();
-        let scope = collection.scope();
-        {
-            let journal = self.journal();
-            if journal.mirrors(collection.as_str())? {
-                return Ok(Err(Kept::Mirrored));
-            }
-            let current = journal
-                .collections()
-                .get(&scope)?
-                .ok_or_else(|| CollectionStoreError::NotFound(scope.clone()))?;
-            if current.revision != expected_revision {
-                return Err(CollectionStoreError::Stale {
-                    current: current.revision,
-                }
-                .into());
-            }
+        match self.journal().collections().delete_shared(
+            collection,
+            expected_revision,
+            || {
+                Ok(with_notes
+                    || super::store::listing_of(&self.state, &collection.scope())
+                        .map_err(io::Error::other)?
+                        .unwrap_or_default()
+                        .is_empty())
+            },
+            || remove_folder(&self.state, collection),
+        ) {
+            Ok(()) => MemoryStore::evict(&self.state, collection),
+            Err(CollectionStoreError::Mirrored(_)) => return Ok(Err(Kept::Mirrored)),
+            Err(CollectionStoreError::HoldsNotes(_)) => return Ok(Err(Kept::HoldsNotes)),
+            Err(error) => return Err(error.into()),
         }
-        let store = MemoryStore::global(&self.state, collection)?;
-        let notes = store.listing()?.unwrap_or_default();
-        if !notes.is_empty() && !with_notes {
-            return Ok(Err(Kept::HoldsNotes));
-        }
-        for note in notes {
-            store.delete(&note.name, &EntryOrigin::External)?;
-        }
-        let journal = self.journal();
-        journal.collections().delete(&scope, expected_revision)?;
-        for node in journal.sync_members(collection.as_str())? {
-            journal.remove_sync_member(collection.as_str(), &node)?;
-        }
-        drop(journal);
-        remove_folder(&self.state, collection)?;
         tell_changed();
         Ok(Ok(()))
     }
@@ -880,13 +879,6 @@ impl HubSync {
         self.journal().drop_sync_node(node)?;
         tell_changed();
         Ok(())
-    }
-
-    fn member(&self, node: &str, collection: &Collection) -> Result<bool, SyncError> {
-        Ok(self
-            .journal()
-            .member_epoch(collection.as_str(), node)?
-            .is_some())
     }
 
     /// Takes the changes made to `collection`'s files on this machine into
@@ -1188,7 +1180,13 @@ impl HubSync {
     ) -> Result<Vec<SyncFrame>, SyncError> {
         let id = change.id;
         let collection = &change.collection;
-        if !self.member(node, collection)? {
+        let authorized = {
+            let journal = self.journal();
+            journal.member_epoch(collection.as_str(), node)? == Some(change.epoch)
+                || (change.forget
+                    && journal.former_member(collection.as_str(), node, change.epoch)?)
+        };
+        if !authorized {
             return Ok(refused(id, Refusal::NotMember));
         }
         let (Ok(name), true) = (
@@ -1205,6 +1203,7 @@ impl HubSync {
             return Ok(refused(id, Refusal::Unavailable));
         };
         let op = AppliedOp {
+            epoch: change.epoch,
             node: node.to_owned(),
             op: id,
             digest: digest(
@@ -1230,7 +1229,7 @@ impl HubSync {
             .and_then(|file| match change.forget {
                 true => {
                     let current = store.journal().synced_note(collection.as_str(), &name)?;
-                    self.take_forget(&store, collection, &name, change.base, current, &op)
+                    self.take_forget(&store, change, &name, current, &op)
                 }
                 false => self.take_change(&store, &name, label, change, file, &op),
             });
@@ -1410,14 +1409,13 @@ impl HubSync {
     fn take_forget(
         &self,
         store: &MemoryStore,
-        collection: &Collection,
+        change: &NodeChange,
         name: &str,
-        base: Option<u64>,
         current: Option<SyncedNote>,
         op: &AppliedOp,
     ) -> Result<Vec<SyncFrame>, SyncError> {
-        let (Some(base), Some(_)) = (base, &current) else {
-            return self.record(store, collection, op, Answer::default());
+        let (Some(base), Some(_)) = (change.base, &current) else {
+            return Ok(answered(op.op, Answer::default()));
         };
         let erasure = Erasure::FromNode {
             op: op.clone(),
@@ -1532,11 +1530,37 @@ impl NodeSync {
             return Ok(None);
         };
         let _running = self.run();
-        let adopted =
-            self.journal()
-                .adopt_collection(&row, &self.hub, Timestamp::now().as_millisecond())?;
+        let old_epoch = self
+            .journal()
+            .accepted_epoch(collection.as_str(), &self.hub)?;
+        if old_epoch.is_some_and(|epoch| epoch != meta.epoch) {
+            self.remove_held(&collection)?;
+        } else if old_epoch.is_none() && collection != Collection::fallback() {
+            let folder =
+                AnchoredDir::new(self.state.persistent_path().to_owned(), collection.subdir());
+            match folder.exists() {
+                Ok(true) => {
+                    self.journal().collections().ensure_shared(
+                        &collection,
+                        CreatedBy::System,
+                        None,
+                    )?;
+                }
+                Ok(false) => (),
+                Err(error) => {
+                    warn!(%collection,%error,"cannot check ownership of the local memory folder");
+                    return Ok(None);
+                }
+            }
+        }
+        let adopted = self.journal().adopt_collection(
+            &row,
+            &self.hub,
+            meta.epoch,
+            Timestamp::now().as_millisecond(),
+        )?;
         if adopted == Membership::OtherRole {
-            debug!(%collection, hub = %self.hub, "a hub shares a memory collection this machine shares or mirrors from another hub");
+            warn!(%collection, hub = %self.hub, "not adopting a memory collection with a conflicting local name or owner");
             return Ok(None);
         }
         Ok(Some(collection))
@@ -1548,6 +1572,10 @@ impl NodeSync {
     /// it is mirrored from this hub.
     pub fn removed(&self, collection: &Collection) -> Result<(), SyncError> {
         let _running = self.run();
+        self.remove_held(collection)
+    }
+
+    fn remove_held(&self, collection: &Collection) -> Result<(), SyncError> {
         if !self.accepted()?.contains(collection.as_str()) {
             return Ok(());
         }
@@ -1556,6 +1584,7 @@ impl NodeSync {
         let Some(discarded) = self.journal().drop_mirror(collection, &self.hub)? else {
             return Ok(());
         };
+        MemoryStore::evict(&self.state, collection);
         warn!(%collection, hub = %self.hub, discarded, entries, "the hub no longer shares a memory collection, so its mirror here and its queued changes were removed");
         Ok(())
     }
@@ -1576,6 +1605,29 @@ impl NodeSync {
             }
         }
         Ok(frames)
+    }
+
+    pub fn created(&self, collection: &str, epoch: u64) -> Result<(), SyncError> {
+        Ok(self
+            .journal()
+            .acknowledged_create(collection, &self.hub, epoch)?)
+    }
+
+    pub fn detached_forgets(&self) -> Result<Vec<SyncFrame>, SyncError> {
+        let journal = self.journal();
+        let low = journal.outbox_low(&self.hub)?;
+        Ok(journal
+            .detached_forgets(&self.hub)?
+            .into_iter()
+            .map(|forget| SyncFrame::Forget {
+                id: forget.id,
+                epoch: forget.epoch,
+                collection: forget.collection,
+                name: forget.name,
+                base: Some(forget.base),
+                low,
+            })
+            .collect())
     }
 
     /// Takes the hub's refusal to create `collection`, which stays on this
@@ -1965,8 +2017,12 @@ impl NodeSync {
         let Some((collection, change)) = journal.freeze(&self.hub, id)? else {
             return Ok(None);
         };
+        let Some(epoch) = journal.accepted_epoch(&collection, &self.hub)? else {
+            return Ok(None);
+        };
         Ok(Some(match change.forget {
             true => SyncFrame::Forget {
+                epoch,
                 id: change.id,
                 low,
                 collection,
@@ -1974,6 +2030,7 @@ impl NodeSync {
                 base: change.base,
             },
             false => SyncFrame::Change {
+                epoch,
                 id: change.id,
                 low,
                 collection,
@@ -2082,6 +2139,31 @@ mod tests {
 
     fn answer(frames: &[SyncFrame]) -> SyncFrame {
         frames.last().unwrap().clone()
+    }
+
+    #[test_case(true ; "delete_confirmed")]
+    fn recreated_collection_has_no_old_versions_or_cached_store(confirmed: bool) {
+        let hub = Hub::new();
+        let old = hub.store();
+        hub.written(BODY);
+        let revision = old
+            .journal()
+            .collections()
+            .get(old.scope())
+            .unwrap()
+            .unwrap()
+            .revision;
+        hub.sync
+            .delete(&collection(), revision, confirmed)
+            .unwrap()
+            .unwrap();
+        hub.sync.share(&collection(), NODE).unwrap();
+        let new = hub.store();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(new.journal().len(new.scope()).unwrap(), 0);
+        assert_eq!(new.journal().sync_head(COLLECTION).unwrap(), 0);
+        assert!(new.journal().synced_meta(COLLECTION, 0).unwrap().is_empty());
+        assert_eq!(hub.written(EDIT), 1);
     }
 
     struct Hub {
@@ -2904,6 +2986,7 @@ mod tests {
 
     fn change(id: u64, base: Option<u64>, body: Option<&str>, forget: bool) -> NodeChange {
         NodeChange {
+            epoch: 1,
             id,
             low: id,
             collection: collection(),
@@ -3306,7 +3389,7 @@ mod tests {
         }
 
         #[test_case(false, None ; "is_finished_once_the_hub_runs_again")]
-        #[test_case(true, Some(BODY) ; "erases_nothing_once_the_node_left")]
+        #[test_case(true, None ; "finishes_after_the_node_left")]
         fn a_node_forget_cut_short_by_a_dying_hub(left: bool, kept: Option<&str>) {
             if let Some(root) = dying_root() {
                 return die_forgetting(root);

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 
 use rusqlite::{
     Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
@@ -439,6 +440,10 @@ pub enum MemoryJournalError {
     },
     #[error("invalid memory journal {field}: {value}")]
     Invalid { field: &'static str, value: String },
+    #[error("memory note changed since it was read")]
+    StaleNote,
+    #[error("memory collection {0} is being deleted")]
+    Deleting(String),
     #[error("memory note {name} already exists in {scope}")]
     Taken { scope: String, name: String },
 }
@@ -469,12 +474,14 @@ pub fn heading(body: &str) -> String {
 /// beside the notes they record.
 pub struct MemoryJournal {
     database: SessionDatabase,
+    pub(crate) state_root: PathBuf,
 }
 
 impl MemoryJournal {
     pub fn open(state_dir: &StateDir) -> Result<Self, MemoryJournalError> {
         Ok(Self {
             database: SessionDatabase::open_state(&state_dir.for_class(StateClass::Persistent))?,
+            state_root: state_dir.persistent_path().to_owned(),
         })
     }
 
@@ -625,6 +632,7 @@ impl MemoryJournal {
     ) -> Result<Option<u64>, MemoryJournalError> {
         change.validate()?;
         let transaction = self.begin_write(APPEND_OPERATION)?;
+        writable(&transaction, scope)?;
         effect()?;
         let seq = record_deliberate(&transaction, scope, &change, origin)?;
         transaction.commit()?;
@@ -642,6 +650,7 @@ impl MemoryJournal {
         &self,
         from: &str,
         to: &str,
+        expected: Option<u64>,
         note: JournalChange,
         origin: &EntryOrigin,
         effect: impl FnOnce() -> io::Result<()>,
@@ -657,7 +666,26 @@ impl MemoryJournal {
         };
         note.validate()?;
         let transaction = self.begin_write(TRANSFER_OPERATION)?;
-        if !holds_live(&transaction, from, name)? {
+        writable(&transaction, from)?;
+        writable(&transaction, to)?;
+        let live = transaction
+            .query_row(
+                &format!(
+                    "SELECT seq FROM memory_entries WHERE scope = ?1 AND name = ?2 AND {LIVE}"
+                ),
+                params![from, name],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if expected.is_some()
+            && live
+                != expected
+                    .map(|seq| sql_integer(seq, SEQ_FIELD))
+                    .transpose()?
+        {
+            return Err(MemoryJournalError::StaleNote);
+        }
+        if live.is_none() {
             return Ok(None);
         }
         if holds_live(&transaction, to, name)? {
@@ -921,21 +949,9 @@ impl MemoryJournal {
     /// went.
     pub fn purge(&self, scope: &str) -> Result<u64, MemoryJournalError> {
         let transaction = self.begin_write(PURGE_OPERATION)?;
-        let entries =
-            transaction.execute("DELETE FROM memory_entries WHERE scope = ?1", [scope])?;
-        transaction.execute("DELETE FROM memory_nodes WHERE scope = ?1", [scope])?;
-        transaction.execute("DELETE FROM memory_nudges WHERE scope = ?1", [scope])?;
-        transaction.execute("DELETE FROM memory_dream_days WHERE scope = ?1", [scope])?;
-        transaction.execute("DELETE FROM memory_index WHERE scope = ?1", [scope])?;
-        for table in NOTE_SIDE_TABLES {
-            transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [scope])?;
-        }
-        transaction.execute(
-            "DELETE FROM memory_transfers WHERE from_scope = ?1 OR to_scope = ?1",
-            [scope],
-        )?;
+        let entries = purge_scope(&transaction, scope)?;
         transaction.commit()?;
-        Ok(entries as u64)
+        Ok(entries)
     }
 
     /// Counts one recall of each live note among `names`.
@@ -1096,7 +1112,7 @@ impl MemoryJournal {
 /// and drops every node whose range ends after the first of them, with the
 /// learned edits of the note and the conversations of every run that wrote
 /// it and of every dream that read the scope.
-fn blank(
+pub(crate) fn blank(
     transaction: &Transaction<'_>,
     scope: &str,
     name: &str,
@@ -1150,6 +1166,48 @@ fn blank(
     Ok(ForgetReport { entries, nodes })
 }
 
+pub(crate) fn writable(connection: &Connection, scope: &str) -> Result<(), MemoryJournalError> {
+    if connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_collections WHERE scope=?1 AND deleting=1)",
+        [scope],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(MemoryJournalError::Deleting(scope.to_owned()));
+    }
+    Ok(())
+}
+
+pub(crate) fn purge_scope(
+    transaction: &Transaction<'_>,
+    scope: &str,
+) -> Result<u64, MemoryJournalError> {
+    let entries = transaction.execute("DELETE FROM memory_entries WHERE scope = ?1", [scope])?;
+    transaction.execute("DELETE FROM memory_nodes WHERE scope = ?1", [scope])?;
+    transaction.execute("DELETE FROM memory_nudges WHERE scope = ?1", [scope])?;
+    transaction.execute("DELETE FROM memory_dream_days WHERE scope = ?1", [scope])?;
+    transaction.execute("DELETE FROM memory_index WHERE scope = ?1", [scope])?;
+    for table in NOTE_SIDE_TABLES {
+        transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [scope])?;
+    }
+    transaction.execute(
+        "WITH bridges AS MATERIALIZED (SELECT i.from_scope, i.from_seq, i.cutoff, \
+                 o.to_scope, o.to_seq FROM memory_transfers i JOIN memory_transfers o \
+                 ON o.from_scope = i.to_scope AND o.name = i.name \
+                 WHERE i.to_scope = ?1 AND o.from_seq = (SELECT min(from_seq) \
+                    FROM memory_transfers WHERE from_scope = ?1 AND name = i.name \
+                    AND from_seq > i.to_seq)) \
+             UPDATE memory_transfers AS dest SET (from_scope, from_seq, cutoff) = \
+                (b.from_scope, b.from_seq, b.cutoff) FROM bridges b \
+             WHERE dest.to_scope = b.to_scope AND dest.to_seq = b.to_seq",
+        [scope],
+    )?;
+    transaction.execute(
+        "DELETE FROM memory_transfers WHERE from_scope = ?1 OR to_scope = ?1",
+        [scope],
+    )?;
+    Ok(entries as u64)
+}
+
 /// Drops every row note `name` of `scope` keeps beside its entries.
 fn drop_side_rows(
     transaction: &Transaction<'_>,
@@ -1180,25 +1238,30 @@ fn erase_lineage(
     let mut report = ForgetReport::default();
     let mut arrivals = vec![(scope.to_owned(), i64::MAX)];
     while let Some((into, through)) = arrivals.pop() {
-        let moves: Vec<(String, i64, i64)> = transaction
+        let moves: Vec<(String, i64, i64, Option<i64>)> = transaction
             .prepare(
-                "SELECT from_scope, from_seq, to_seq FROM memory_transfers \
+                "SELECT from_scope, from_seq, to_seq, cutoff FROM memory_transfers \
                  WHERE to_scope = ?1 AND name = ?2 AND to_seq <= ?3",
             )?
             .query_map(params![into, name, through], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
-        for (from, from_seq, to_seq) in moves {
+        for (from, from_seq, to_seq, cutoff) in moves {
             transaction.execute(
                 "DELETE FROM memory_transfers WHERE to_scope = ?1 AND to_seq = ?2",
                 params![into, to_seq],
             )?;
             if from != scope {
                 report.add(blank(transaction, &from, name, from_seq)?);
-                if !holds_live(transaction, &from, name)? {
+                let reused: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM memory_entries WHERE scope = ?1 AND name = ?2 AND seq > ?3 AND kind = 'note')", params![from,name,from_seq], |row|row.get(0))?;
+                if !reused {
                     drop_side_rows(transaction, &from, name)?;
                     memory_sync::erased(transaction, &from, name, None, Erasing::Erase)?;
+                } else if let Some(cutoff) = cutoff
+                    && let Some(collection) = Collection::from_scope(&from)
+                {
+                    memory_sync::erase_before_move(transaction, collection.as_str(), name, cutoff)?;
                 }
             }
             arrivals.push((from, from_seq));
@@ -1256,16 +1319,21 @@ pub(crate) fn record_transfer(
     moved_ms: i64,
 ) -> Result<(), MemoryJournalError> {
     carry(transaction, from, to, name)?;
+    let cutoff = match Collection::from_scope(from) {
+        Some(collection) => memory_sync::move_boundary(transaction, collection.as_str(), name)?,
+        None => None,
+    };
     transaction.execute(
         "INSERT INTO memory_transfers (from_scope, to_scope, name, from_seq, to_seq, \
-         moved_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         moved_ms, cutoff) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             from,
             to,
             name,
             sql_integer(deleted, SEQ_FIELD)?,
             sql_integer(written, SEQ_FIELD)?,
-            moved_ms
+            moved_ms,
+            cutoff.map(|v| sql_integer(v, SEQ_FIELD)).transpose()?
         ],
     )?;
     Ok(())
@@ -1622,10 +1690,17 @@ mod tests {
         append(&journal, SCOPE, note(NAME, BODY));
         let effects = Cell::new(0);
         let moved = journal
-            .transfer(SCOPE, OTHER_SCOPE, note(NAME, BODY), &origin(), || {
-                effects.set(effects.get() + 1);
-                Ok(())
-            })
+            .transfer(
+                SCOPE,
+                OTHER_SCOPE,
+                None,
+                note(NAME, BODY),
+                &origin(),
+                || {
+                    effects.set(effects.get() + 1);
+                    Ok(())
+                },
+            )
             .unwrap();
 
         assert_eq!(moved, Some([1, 1]));
@@ -1643,27 +1718,46 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn forget_erases_the_history_of_every_scope_the_note_moved_through() {
+    #[test_case(false ; "all_scopes_present")]
+    #[test_case(true ; "intermediate_mirror_purged")]
+    fn forget_erases_the_history_of_every_scope_the_note_moved_through(purged: bool) {
         let (_root, _state, journal) = fixture();
         append(&journal, SCOPE, note(NAME, BODY));
         append(&journal, SCOPE, note(NAME, EDITED_BODY));
         for (from, to) in [(SCOPE, COLLECTION_SCOPE), (COLLECTION_SCOPE, OTHER_SCOPE)] {
             journal
-                .transfer(from, to, note(NAME, EDITED_BODY), &origin(), || Ok(()))
+                .transfer(
+                    from,
+                    to,
+                    None,
+                    note(NAME, EDITED_BODY),
+                    &origin(),
+                    || Ok(()),
+                )
                 .unwrap()
                 .unwrap();
         }
         append(&journal, SCOPE, note(NAME, OTHER_BODY));
+        if purged {
+            journal.purge(COLLECTION_SCOPE).unwrap();
+        }
 
         let report = journal.forget(OTHER_SCOPE, NAME, || Ok(())).unwrap();
 
         assert_eq!(
             [SCOPE, COLLECTION_SCOPE, OTHER_SCOPE].map(|scope| forgotten_flags(&journal, scope)),
-            [vec![true, true, true, false], vec![true, true], vec![true]],
+            [
+                vec![true, true, true, false],
+                if purged { vec![] } else { vec![true, true] },
+                vec![true]
+            ],
             "{LINEAGE_ERASED}"
         );
-        assert_eq!(report.entries, 6, "{LINEAGE_ERASED}");
+        assert_eq!(
+            report.entries,
+            if purged { 4 } else { 6 },
+            "{LINEAGE_ERASED}"
+        );
         assert_eq!(
             journal.live(SCOPE, NAME).unwrap().unwrap().body,
             OTHER_BODY,
@@ -1678,19 +1772,24 @@ mod tests {
         assert_eq!(transfers, 0, "{LINEAGE_ERASED}");
     }
 
-    #[test]
-    fn a_failed_transfer_changes_neither_scope() {
+    #[test_case(false ; "io_error")]
+    #[test_case(true ; "source_revision_changed")]
+    fn a_failed_transfer_changes_neither_scope(stale: bool) {
         let (_root, _state, journal) = fixture();
         append(&journal, SCOPE, note(NAME, BODY));
         let moved = journal.transfer(
             SCOPE,
             OTHER_SCOPE,
+            stale.then_some(1),
             note(NAME, BODY),
             &origin(),
             failing_effect,
         );
 
-        assert!(matches!(moved, Err(MemoryJournalError::Io(_))));
+        assert!(matches!(
+            (stale, moved),
+            (false, Err(MemoryJournalError::Io(_))) | (true, Err(MemoryJournalError::StaleNote))
+        ));
         assert_eq!(journal.len(SCOPE).unwrap(), 1);
         assert_eq!(journal.len(OTHER_SCOPE).unwrap(), 0);
     }
@@ -1701,9 +1800,14 @@ mod tests {
         let (_root, _state, journal) = fixture();
         append(&journal, SCOPE, note(NAME, BODY));
         append(&journal, OTHER_SCOPE, note(NAME, OTHER_BODY));
-        let moved = journal.transfer(SCOPE, OTHER_SCOPE, note(name, BODY), &origin(), || {
-            panic!("{EFFECT_ERROR}")
-        });
+        let moved = journal.transfer(
+            SCOPE,
+            OTHER_SCOPE,
+            None,
+            note(name, BODY),
+            &origin(),
+            || panic!("{EFFECT_ERROR}"),
+        );
 
         match taken {
             true => assert!(matches!(moved, Err(MemoryJournalError::Taken { .. }))),
@@ -1880,7 +1984,14 @@ mod tests {
         journal.count_recalls(SCOPE, &[NAME]).unwrap();
 
         journal
-            .transfer(SCOPE, OTHER_SCOPE, note(NAME, BODY), &origin(), || Ok(()))
+            .transfer(
+                SCOPE,
+                OTHER_SCOPE,
+                None,
+                note(NAME, BODY),
+                &origin(),
+                || Ok(()),
+            )
             .unwrap();
 
         assert!(journal.accesses(SCOPE).unwrap().is_empty());

@@ -17,6 +17,7 @@
 //! sync write changes is changed in the transaction that records the write.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,10 @@ use crate::memory_collections::{
     upsert_row,
 };
 use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64};
+use crate::private_file::PrivateFile;
 
+pub const HUB_PINS_FILE: &str = "link/hubs.json";
+pub const HUB_PINS_LIMIT: usize = 1024 * 1024;
 const ADD_MEMBER_OPERATION: &str = "memory sync add member";
 const REMOVE_MEMBER_OPERATION: &str = "memory sync remove member";
 const DROP_NODE_OPERATION: &str = "memory sync drop node";
@@ -226,6 +230,14 @@ pub struct Queued {
     pub sent: bool,
 }
 
+pub struct DetachedForget {
+    pub id: u64,
+    pub epoch: u64,
+    pub collection: String,
+    pub name: String,
+    pub base: u64,
+}
+
 /// What a node mirrors of one note: the hub version it holds, the hash of
 /// that version's text (or of its own edit the hub kept as a conflict
 /// sibling), and the newest hub Forget of the name it applied.
@@ -239,6 +251,7 @@ pub struct Mirrored {
 /// Change `op` of node `node`, whose frame hashes to `digest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedOp {
+    pub epoch: u64,
     pub node: String,
     pub op: u64,
     pub digest: [u8; 32],
@@ -425,7 +438,13 @@ pub(crate) fn intend(
     };
     let collection = collection.as_str();
     let (peer, op, digest, version, authority) = match erasure {
-        Erasure::Local => (None, None, None, None, format!("SELECT NULL AS authority WHERE {SYNCED}")),
+        Erasure::Local => (
+            None,
+            None,
+            None,
+            None,
+            format!("SELECT NULL AS authority WHERE {SYNCED}"),
+        ),
         Erasure::Sibling { version } => (
             None,
             None,
@@ -447,8 +466,10 @@ pub(crate) fn intend(
             Some(sql_u64(applied.op)?),
             Some(applied.digest),
             Some(sql_u64(*base)?),
-            "SELECT epoch AS authority FROM memory_sync_members WHERE collection = ?1 AND node = ?4"
-                .to_owned(),
+            format!(
+                "SELECT epoch AS authority FROM (SELECT * FROM memory_sync_members UNION ALL SELECT epoch, collection, node FROM memory_sync_former) WHERE collection = ?1 AND node = ?4 AND epoch = {}",
+                sql_u64(applied.epoch)?
+            ),
         ),
     };
     let intended = transaction
@@ -528,11 +549,10 @@ pub(crate) fn erasing(
                 false => Erasing::Record,
             })
         }
-        Erasure::FromNode { op, base } => {
+        Erasure::FromNode { op, base, .. } => {
             let member = transaction
                 .query_row(
-                    "SELECT 1 FROM memory_sync_members \
-                     WHERE collection = ?1 AND node = ?2 AND epoch IS ?3",
+                    "SELECT 1 FROM (SELECT * FROM memory_sync_members UNION ALL SELECT epoch, collection, node FROM memory_sync_former) WHERE collection = ?1 AND node = ?2 AND epoch IS ?3",
                     params![collection, op.node, authority],
                     |_| Ok(()),
                 )
@@ -639,6 +659,10 @@ pub(crate) fn erased(
             Ok(None)
         }
         (Erasure::FromHub { version, .. }, _) => {
+            let through: Option<i64> = transaction.query_row("SELECT min(max(CASE WHEN version <= ?3 THEN seq END), coalesce(min(CASE WHEN version > ?3 THEN seq END)-1,9223372036854775807)) FROM memory_sync_history WHERE collection=?1 AND name=?2", params![collection,name,sql_u64(*version)?], |row|row.get(0))?;
+            if let Some(seq) = through {
+                crate::memory_journal::blank(transaction, scope, name, seq)?;
+            }
             transaction.execute(
                 "INSERT INTO memory_sync_mirror (collection, name, erased) VALUES (?1, ?2, ?3) \
                  ON CONFLICT(collection, name) DO UPDATE SET erased = excluded.erased",
@@ -675,6 +699,45 @@ fn erase_note(
         params![collection, name, sql_u64(next)?],
     )?;
     Ok(Some(next))
+}
+
+/// A separate tombstone version distinguishes the moved note even if its
+/// replacement has identical text and sync never saw the source empty.
+pub(crate) fn move_boundary(
+    tx: &Transaction<'_>,
+    collection: &str,
+    name: &str,
+) -> Result<Option<u64>, MemoryJournalError> {
+    if note_meta(tx, collection, name)?.is_none() {
+        return Ok(None);
+    }
+    let cutoff = next_version(tx, collection)?;
+    tx.execute("UPDATE memory_sync_notes SET version=?3,body=NULL,hash=NULL WHERE collection=?1 AND name=?2", params![collection,name,sql_u64(cutoff)?])?;
+    Ok(Some(cutoff))
+}
+
+pub(crate) fn erase_before_move(
+    tx: &Transaction<'_>,
+    collection: &str,
+    name: &str,
+    cutoff: i64,
+) -> Result<(), MemoryJournalError> {
+    let next = next_version(tx, collection)?;
+    tx.execute("UPDATE memory_sync_notes SET erased=?3, version=?4 WHERE collection=?1 AND name=?2 AND coalesce(erased,0) < ?3",params![collection,name,cutoff,sql_u64(next)?])?;
+    Ok(())
+}
+
+fn record_mirror_seq(
+    tx: &Transaction<'_>,
+    collection: &str,
+    name: &str,
+    version: i64,
+) -> Result<(), MemoryJournalError> {
+    let Ok(key) = Collection::new(collection) else {
+        return Ok(());
+    };
+    tx.execute("INSERT OR IGNORE INTO memory_sync_history(collection,name,version,seq) SELECT ?1,?2,?3,max(seq) FROM memory_entries WHERE scope=?4 AND name=?2 HAVING max(seq) IS NOT NULL",params![collection,name,version,key.scope()])?;
+    Ok(())
 }
 
 /// Whether `ledger`'s preconditions hold in `transaction`.
@@ -728,8 +791,7 @@ pub(crate) fn ledger_holds(
             ..
         } => {
             if let Some(op) = op
-                && (!is_member(transaction, collection, &op.node)?
-                    || receipt(transaction, op)?.is_some())
+                && (!is_member(transaction, collection, op)? || receipt(transaction, op)?.is_some())
             {
                 return Ok(false);
             }
@@ -770,6 +832,7 @@ pub(crate) fn write_ledger(
                 MIRROR_UPSERT,
                 params![collection, name, sql_u64(*version)?, hash],
             )?;
+            record_mirror_seq(transaction, collection, name, sql_u64(*version)?)?;
         }
         SyncLedger::Note {
             collection,
@@ -851,12 +914,12 @@ fn live_with(
 fn is_member(
     connection: &Connection,
     collection: &str,
-    node: &str,
+    op: &AppliedOp,
 ) -> Result<bool, MemoryJournalError> {
     Ok(connection
         .query_row(
-            "SELECT 1 FROM memory_sync_members WHERE collection = ?1 AND node = ?2",
-            params![collection, node],
+            "SELECT 1 FROM memory_sync_members WHERE collection = ?1 AND node = ?2 AND epoch = ?3",
+            params![collection, op.node, sql_u64(op.epoch)?],
             |_| Ok(()),
         )
         .optional()?
@@ -1034,6 +1097,9 @@ impl MemoryJournal {
         node: &str,
     ) -> Result<Membership, MemoryJournalError> {
         let transaction = self.begin_write(ADD_MEMBER_OPERATION)?;
+        if let Ok(key) = Collection::new(collection) {
+            crate::memory_journal::writable(&transaction, &key.scope())?;
+        }
         let accepted = transaction
             .query_row(
                 "SELECT 1 FROM memory_sync_accepted WHERE collection = ?1 AND active = 1",
@@ -1066,11 +1132,14 @@ impl MemoryJournal {
         collection: &str,
         node: &str,
     ) -> Result<bool, MemoryJournalError> {
-        Ok(self.write_one(
-            REMOVE_MEMBER_OPERATION,
+        let tx = self.begin_write(REMOVE_MEMBER_OPERATION)?;
+        tx.execute("INSERT OR IGNORE INTO memory_sync_former SELECT collection,node,epoch FROM memory_sync_members WHERE collection = ?1 AND node = ?2", params![collection,node])?;
+        let removed = tx.execute(
             "DELETE FROM memory_sync_members WHERE collection = ?1 AND node = ?2",
             params![collection, node],
-        )? > 0)
+        )?;
+        tx.commit()?;
+        Ok(removed > 0)
     }
 
     /// Drops every membership of `node`, the answers kept for its changes
@@ -1079,6 +1148,7 @@ impl MemoryJournal {
         let transaction = self.begin_write(DROP_NODE_OPERATION)?;
         for table in [
             "memory_sync_members",
+            "memory_sync_former",
             "memory_sync_applied",
             "memory_sync_floors",
         ] {
@@ -1169,6 +1239,7 @@ impl MemoryJournal {
         receipt(
             self.connection(),
             &AppliedOp {
+                epoch: 0,
                 node: node.to_owned(),
                 op,
                 digest: [0; 32],
@@ -1185,7 +1256,7 @@ impl MemoryJournal {
         answer: &Answer,
     ) -> Result<bool, MemoryJournalError> {
         let transaction = self.begin_write(ANSWER_OPERATION)?;
-        if !is_member(&transaction, collection, &op.node)? {
+        if !is_member(&transaction, collection, op)? {
             return Ok(false);
         }
         insert_receipt(&transaction, op, answer)?;
@@ -1231,31 +1302,83 @@ impl MemoryJournal {
         Ok(membership)
     }
 
+    pub fn acknowledged_create(
+        &self,
+        collection: &str,
+        hub: &str,
+        epoch: u64,
+    ) -> Result<(), MemoryJournalError> {
+        self.write_one(CREATES_OPERATION, "UPDATE memory_sync_creates SET acknowledged = ?3 WHERE collection = ?1 AND hub = ?2 AND refused IS NULL", params![collection,hub,sql_u64(epoch)?])?;
+        Ok(())
+    }
+
+    pub fn accepted_epoch(
+        &self,
+        collection: &str,
+        hub: &str,
+    ) -> Result<Option<u64>, MemoryJournalError> {
+        self.connection().query_row("SELECT coalesce(epoch,0) FROM memory_sync_accepted WHERE collection = ?1 AND hub = ?2 AND active = 1", params![collection,hub], |r| r.get::<_,i64>(0)).optional()?.map(row_id).transpose()
+    }
+
+    pub fn former_member(
+        &self,
+        collection: &str,
+        node: &str,
+        epoch: u64,
+    ) -> Result<bool, MemoryJournalError> {
+        Ok(self.connection().query_row("SELECT EXISTS(SELECT 1 FROM memory_sync_former WHERE collection=?1 AND node=?2 AND epoch=?3)", params![collection,node,sql_u64(epoch)?], |r|r.get(0))?)
+    }
+
     /// Accepts the collection `row` describes from hub `hub`, which shares
-    /// it with this node, and takes `row` as its own: the hub's membership
-    /// alone decides what a node mirrors. Ends a create this node asked any
-    /// hub for under that name. Refused while this machine shares the
-    /// collection itself or mirrors it from another hub. A row naming no
-    /// origin names `hub`.
+    /// it with this node. A locally owned name other than `default` joins
+    /// only when this hub acknowledged its create for this membership.
     pub fn adopt_collection(
         &self,
         row: &CollectionMeta,
         hub: &str,
+        epoch: u64,
         now_ms: i64,
     ) -> Result<Membership, CollectionStoreError> {
         let Some(collection) = Collection::from_scope(&row.scope) else {
             return Ok(Membership::OtherRole);
         };
         let transaction = self.begin_write(ADOPT_OPERATION)?;
-        if acceptance_in(&transaction, collection.as_str())?
+        crate::memory_journal::writable(&transaction, &row.scope)?;
+        let accepted = acceptance_in(&transaction, collection.as_str())?;
+        if accepted
+            .as_ref()
             .is_some_and(|acceptance| acceptance.hub != hub)
         {
             return Ok(Membership::OtherRole);
+        }
+        if accepted.is_none() {
+            let acknowledged = transaction
+                .query_row(
+                    "SELECT hub IS ?2 AND acknowledged IS ?3 AND refused IS NULL \
+                 FROM memory_sync_creates WHERE collection = ?1",
+                    params![collection.as_str(), hub, sql_u64(epoch)?],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?;
+            if acknowledged == Some(false) {
+                return Ok(Membership::OtherRole);
+            }
+            if acknowledged.is_none() && collection != Collection::fallback() && transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_collections WHERE scope = ?1 AND origin_node IS NULL)",
+                [&row.scope], |r|r.get::<_,bool>(0))? {
+                transaction.execute("INSERT INTO memory_sync_creates(collection, hub, requested_ms, refused) VALUES (?1, ?2, ?3, ?4)", params![collection.as_str(),hub,now_ms, CreateRefusal::NameTaken.as_str()])?;
+                transaction.commit()?;
+                return Ok(Membership::OtherRole);
+            }
         }
         let membership = accept(&transaction, collection.as_str(), hub, now_ms)?;
         if membership == Membership::OtherRole {
             return Ok(membership);
         }
+        transaction.execute(
+            "UPDATE memory_sync_accepted SET epoch = ?2 WHERE collection = ?1",
+            params![collection.as_str(), sql_u64(epoch)?],
+        )?;
         let origin = row.origin_node.clone().or_else(|| Some(hub.to_owned()));
         upsert_row(
             &transaction,
@@ -1333,11 +1456,27 @@ impl MemoryJournal {
         if acceptance_in(&transaction, name)?.is_none_or(|acceptance| acceptance.hub != hub) {
             return Ok(None);
         }
+        transaction.execute("INSERT INTO memory_sync_outbox(collection, name, base, forget) \
+            SELECT ?1, f.name, m.version, 1 FROM memory_sync_forgotten f JOIN memory_sync_mirror m \
+            ON m.collection = ?1 AND m.name = f.name WHERE f.scope = ?2 \
+            AND f.source IN ('local','sibling') AND m.version IS NOT NULL AND NOT EXISTS \
+            (SELECT 1 FROM memory_sync_outbox WHERE collection = ?1 AND name = f.name AND forget = 1)", params![name,scope])?;
+        let kept = transaction.execute(
+            "INSERT INTO memory_sync_detached(id, hub, epoch, collection, name, base) \
+            SELECT q.id, a.hub, a.epoch, q.collection, q.name, q.base FROM memory_sync_outbox q \
+            JOIN memory_sync_accepted a USING(collection) WHERE q.collection = ?1 AND q.forget = 1 \
+            AND q.base IS NOT NULL AND a.epoch IS NOT NULL",
+            [name],
+        )?;
         let discarded = transaction.execute(
             "DELETE FROM memory_sync_outbox WHERE collection = ?1",
             [name],
         )?;
-        for table in ["memory_sync_mirror", "memory_sync_creates"] {
+        for table in [
+            "memory_sync_mirror",
+            "memory_sync_history",
+            "memory_sync_creates",
+        ] {
             transaction.execute(
                 &format!("DELETE FROM {table} WHERE collection = ?1"),
                 [name],
@@ -1351,7 +1490,7 @@ impl MemoryJournal {
             transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [&scope])?;
         }
         transaction.commit()?;
-        Ok(Some(discarded as u64))
+        Ok(Some((discarded - kept) as u64))
     }
 }
 
@@ -1457,10 +1596,10 @@ impl MemoryJournal {
             .is_some())
     }
 
-    /// Whether this machine mirrors any collection from a hub, which makes
-    /// it a node whose new collections a hub creates too.
+    /// Whether new collections should be offered to a hub. A paired node can
+    /// create its first collection offline, before it has mirrored anything.
     pub fn mirrors_any(&self) -> Result<bool, MemoryJournalError> {
-        Ok(self
+        if self
             .connection()
             .query_row(
                 "SELECT 1 FROM memory_sync_accepted WHERE active = 1 LIMIT 1",
@@ -1468,7 +1607,36 @@ impl MemoryJournal {
                 |_| Ok(()),
             )
             .optional()?
-            .is_some())
+            .is_some()
+        {
+            return Ok(true);
+        }
+        #[derive(Deserialize)]
+        struct Pins {
+            hubs: Vec<Pin>,
+        }
+        #[derive(Deserialize)]
+        struct Pin {
+            revoked_at: Option<i64>,
+            removed_at: Option<i64>,
+            expires_at: Option<i64>,
+        }
+        if !cfg!(unix) {
+            return Ok(false);
+        }
+        let pins = PrivateFile::new(self.state_root.join(HUB_PINS_FILE), HUB_PINS_LIMIT)
+            .and_then(|file| file.load())
+            .map_err(io::Error::other)?;
+        let Some(data) = pins.data else {
+            return Ok(false);
+        };
+        let pins: Pins = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        let now = jiff::Timestamp::now().as_millisecond();
+        Ok(pins.hubs.iter().any(|pin| {
+            pin.revoked_at.is_none()
+                && pin.removed_at.is_none()
+                && pin.expires_at.is_none_or(|expires| expires > now)
+        }))
     }
 
     /// What this node mirrors of note `name` of `collection`.
@@ -1599,16 +1767,20 @@ impl MemoryJournal {
         )
     }
 
+    pub fn detached_forgets(&self, hub: &str) -> Result<Vec<DetachedForget>, MemoryJournalError> {
+        self.sync_rows("SELECT id, epoch, collection, name, base FROM memory_sync_detached WHERE hub = ?1 ORDER BY id", [hub], |r|Ok(DetachedForget {id:row_id(r.get(0)?)?,epoch:row_id(r.get(1)?)?,collection:r.get(2)?,name:r.get(3)?,base:row_id(r.get(4)?)?}))
+    }
+
     /// The oldest change queued for a collection accepted from `hub`, sent
     /// already or of a collection not left, or the id the next change will
     /// take: `hub` keeps answers from there on, so a change sent before the
     /// collection was left gets its answer once it is accepted again.
     pub fn outbox_low(&self, hub: &str) -> Result<u64, MemoryJournalError> {
         self.connection().query_row_and_then(
-            "SELECT coalesce((SELECT min(change.id) FROM memory_sync_outbox AS change \
+            "SELECT min(coalesce((SELECT min(id) FROM memory_sync_detached WHERE hub=?1), 9223372036854775807), coalesce((SELECT min(change.id) FROM memory_sync_outbox AS change \
                 JOIN memory_sync_accepted AS accepted ON accepted.collection = change.collection \
                 WHERE accepted.hub = ?1 AND (accepted.active = 1 OR change.sent = 1)), \
-             (SELECT seq + 1 FROM sqlite_sequence WHERE name = 'memory_sync_outbox'), 1)",
+             (SELECT seq + 1 FROM sqlite_sequence WHERE name = 'memory_sync_outbox'), 1))",
             [hub],
             |row| row_u64(row, 0, ID_FIELD),
         )
@@ -1655,6 +1827,14 @@ impl MemoryJournal {
     /// change's collection is not accepted from `hub`.
     pub fn settle(&self, hub: &str, id: u64, settle: &Settle) -> Result<bool, MemoryJournalError> {
         let transaction = self.begin_write(SETTLE_OPERATION)?;
+        if transaction.execute(
+            "DELETE FROM memory_sync_detached WHERE hub=?1 AND id=?2",
+            params![hub, sql_u64(id)?],
+        )? > 0
+        {
+            transaction.commit()?;
+            return Ok(true);
+        }
         let row = transaction
             .query_row(
                 "SELECT collection, id, name, base, body, hash, forget FROM memory_sync_outbox \
@@ -1734,6 +1914,7 @@ impl MemoryJournal {
                     (NODE_SOURCE, Some(node)) => Erasure::FromNode {
                         op: AppliedOp {
                             node,
+                            epoch: optional_u64(row, 7)?.unwrap_or_default(),
                             op: optional_u64(row, 4)?.unwrap_or_default(),
                             digest: row.get::<_, Option<[u8; 32]>>(5)?.unwrap_or_default(),
                         },
@@ -1784,6 +1965,7 @@ fn settle_taken(
             let version = sql_u64(version)?;
             let hash = change.hash.filter(|_| !forget);
             transaction.execute(MIRROR_UPSERT, params![collection, name, version, hash])?;
+            record_mirror_seq(transaction, collection, name, version)?;
             if forget {
                 transaction.execute(
                     "UPDATE memory_sync_mirror SET erased = max(coalesce(erased, 0), ?3) \
@@ -2017,6 +2199,7 @@ mod tests {
         let (_root, journal) = journal();
         journal.add_sync_member(COLLECTION, NODE).unwrap();
         let op = |op| AppliedOp {
+            epoch: 1,
             node: NODE.to_owned(),
             op,
             digest: [op as u8; 32],
@@ -2062,7 +2245,19 @@ mod tests {
         let (_root, journal) = journal();
         requested(&journal);
 
-        let adopted = journal.adopt_collection(&hub_row(origin), HUB, 0).unwrap();
+        assert_eq!(
+            journal
+                .adopt_collection(&hub_row(origin), HUB, VERSION, 0)
+                .unwrap(),
+            Membership::OtherRole
+        );
+        journal.pending_creates(HUB).unwrap();
+        journal
+            .acknowledged_create(COLLECTION, HUB, VERSION)
+            .unwrap();
+        let adopted = journal
+            .adopt_collection(&hub_row(origin), HUB, VERSION, 0)
+            .unwrap();
 
         let row = journal.collections().get(SCOPE).unwrap().unwrap();
         assert_eq!(adopted, Membership::Changed);
@@ -2081,12 +2276,39 @@ mod tests {
     #[test]
     fn a_collection_mirrored_from_one_hub_is_never_adopted_from_another() {
         let (_root, journal) = journal();
-        journal.adopt_collection(&hub_row(None), HUB, 0).unwrap();
+        journal
+            .adopt_collection(&hub_row(None), HUB, VERSION, 0)
+            .unwrap();
 
-        let other = journal.adopt_collection(&hub_row(None), OTHER_HUB, 0);
+        let other = journal.adopt_collection(&hub_row(None), OTHER_HUB, VERSION, 0);
 
         assert_eq!(other.unwrap(), Membership::OtherRole);
         assert_eq!(journal.acceptance(COLLECTION).unwrap().unwrap().hub, HUB);
+    }
+
+    #[test_case(CreatedBy::Operator ; "operator_created")]
+    #[test_case(CreatedBy::System ; "folder_discovered")]
+    fn a_local_collection_keeps_its_sensitive_rule_and_lists_the_conflict(creator: CreatedBy) {
+        let (_root, journal) = journal();
+        let draft = CollectionDraft {
+            sensitive: true,
+            ..CollectionDraft::default()
+        };
+        let local = journal
+            .collections()
+            .create(&Collection::new(COLLECTION).unwrap(), &draft, creator, None)
+            .unwrap();
+        assert_eq!(
+            journal
+                .adopt_collection(&hub_row(None), HUB, VERSION, 0)
+                .unwrap(),
+            Membership::OtherRole
+        );
+        assert_eq!(journal.collections().get(SCOPE).unwrap(), Some(local));
+        assert_eq!(
+            journal.refused_creates().unwrap(),
+            [(COLLECTION.to_owned(), CreateRefusal::NameTaken.to_string())]
+        );
     }
 
     #[test]
