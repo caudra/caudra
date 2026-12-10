@@ -23,7 +23,9 @@ test("parses endpoint detail with or without streaming timings", () => {
   for (const [endpoint, point] of [[speedEndpoint, speedPoint], [decisionEndpoint, decisionPoint]] as const) {
     const detail = { version: 1 as const, endpoint, points: [point] }
     expect(speedDetailSchema.parse(detail)).toEqual(detail)
-    for (const change of [{ decode_context: undefined }, { outcome: undefined }, { in_flight: 0 }]) {
+    const { reasoning, visible_span_s, ...legacy } = point
+    expect(speedDetailSchema.parse({ ...detail, points: [legacy] }).points).toEqual([legacy])
+    for (const change of [{ decode_context: undefined }, { outcome: undefined }, { in_flight: 0 }, { reasoning: -1 }, { reasoning: 1.5 }, { visible_span_s: 0 }, { visible_span_s: -1 }]) {
       expect(speedDetailSchema.safeParse({ ...detail, points: [{ ...point, ...change }] }).success).toBe(false)
     }
   }

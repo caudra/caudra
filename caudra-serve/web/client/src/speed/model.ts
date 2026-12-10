@@ -65,13 +65,52 @@ export function median(values: readonly number[]) {
   return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2
 }
 
-export function dailyMedians(points: readonly SpeedPoint[]) {
+export const SHORT_SPAN_S = 0.25
+export function deliverySpan(point: SpeedPoint): "unknown" | "short" | "sustained" {
+  return point.visible_span_s == null ? "unknown" : point.visible_span_s < SHORT_SPAN_S ? "short" : "sustained"
+}
+
+export const MIN_INTERVAL_SAMPLES = 5
+const FIRST_BIN_END = 256
+const BIN_FACTOR = 4
+export const reasoningGroup = (p: SpeedPoint) => p.reasoning === undefined ? "unknown" : p.reasoning > 0 ? "with" : "without"
+type Group = ReturnType<typeof reasoningGroup>
+
+function quantile(sorted: number[], fraction: number) {
+  const index = (sorted.length - 1) * fraction
+  const low = sorted[Math.floor(index)]!
+  return low + (sorted[Math.ceil(index)]! - low) * (index % 1)
+}
+
+/** Half-open prompt bins with common edges across cohorts. Keep empty interior bins. */
+export function firstTokenBins(points: readonly SpeedPoint[]) {
+  const timed = points.filter((p) => p.ttft_s !== null)
+  const max = Math.max(-1, ...timed.map((p) => p.uncached))
+  const bins = []
+  for (let low = 0, end = FIRST_BIN_END; low <= max; low = end, end *= BIN_FACTOR) {
+    const values: Record<Group, number[]> = { with: [], without: [], unknown: [] }
+    for (const p of timed) {
+      if (p.uncached >= low && p.uncached < end) values[reasoningGroup(p)].push(p.ttft_s!)
+    }
+    const summary = (group: Group) => {
+      const times = values[group].sort((a, b) => a - b)
+      const count = times.length
+      if (count < MIN_INTERVAL_SAMPLES) return { count, median: null, range: null }
+      return { count, median: quantile(times, 0.5), range: [quantile(times, 0.1), quantile(times, 0.9)] as [number, number] }
+    }
+    bins.push({ low, end, with: summary("with"), without: summary("without"), unknown: summary("unknown") })
+  }
+  return bins
+}
+
+export function dailyMedians(points: readonly SpeedPoint[], decisionLatency = false) {
   const days = new Map<number, { decode: number[]; ttft: number[] }>()
   for (const point of points) {
     const day = new Date(point.at_ms).setHours(0, 0, 0, 0)
     const values = days.get(day) ?? { decode: [], ttft: [] }
     if (point.decode_tps !== null) values.decode.push(point.decode_tps)
-    if (point.ttft_s !== null) values.ttft.push(point.ttft_s)
+    const seconds = decisionLatency ? point.total_s : point.ttft_s
+    if (seconds !== null) values.ttft.push(seconds)
     days.set(day, values)
   }
   return [...days].sort(([a], [b]) => a - b).map(([day, values]) => ({ day, decode: median(values.decode), ttft: median(values.ttft) }))

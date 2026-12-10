@@ -2,7 +2,7 @@ import { SPEED_PARAMETERS, type SpeedEndpoint, type SpeedPoint } from "@/speed/a
 
 export const speedPoint: SpeedPoint = {
   at_ms: 1700000000000, outcome: "completed", purpose: "chat", effort: null, buffered: false, in_flight: 1,
-  uncached: 100, cached: 250, context: 350, decode_context: 361, output: 22, ttft_s: 0.75, decode_tps: 20, total_s: 1.85, predicted_total_s: 2,
+  reasoning: 0, visible_span_s: 1.05, uncached: 100, cached: 250, context: 350, decode_context: 361, output: 22, ttft_s: 0.75, decode_tps: 20, total_s: 1.85, predicted_total_s: 2,
 }
 export const speedEndpoint: SpeedEndpoint = {
   id: 12, kind: "chat", provider: "local", origin: "http://localhost:9000", model: "test-model", fast: false, local: true,
@@ -18,5 +18,5 @@ export const decisionEndpoint: SpeedEndpoint = {
   bands: { prefill_tps: { low: 120, high: 900 }, decode_tps: null, overhead_s: { low: 0.15, high: 0.27 }, ttft_s: { low: 0.3, high: 0.55 } },
 }
 export const decisionPoint: SpeedPoint = {
-  ...speedPoint, purpose: "decision", decode_tps: null, ttft_s: 0.4, total_s: 0.4, predicted_total_s: 0.5, in_flight: 2,
+  ...speedPoint, purpose: "decision", visible_span_s: null, decode_tps: null, ttft_s: null, total_s: 0.4, predicted_total_s: 0.5, in_flight: 2,
 }

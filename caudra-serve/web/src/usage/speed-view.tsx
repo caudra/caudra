@@ -36,7 +36,7 @@ function EndpointRow({ endpoint: e, open }: { endpoint: SpeedEndpoint; open: () 
       <Td label={DECODE}><Estimate value={rate(e.rates?.decode_tps ?? null)} range={bands?.decode_tps ? rateRange(bands.decode_tps) : null} /></Td>
       <Td label="Overhead"><Estimate value={duration(e.theta?.overhead ?? null)} range={bands && durationRange(bands.overhead_s)} /></Td>
       <Td label="First token"><Estimate value={duration(e.ttft_s)} range={bands && durationRange(bands.ttft_s)} /></Td>
-      <Td label={SPREAD} title="80% of single responses take this much less or more time than predicted.">{spreadText(e.spread)}</Td>
+      <Td label={SPREAD} title="Middle 80% of fitted response times, relative to their estimates.">{spreadText(e.spread)}</Td>
       <Td label="Confidence"><Confidence endpoint={e} /></Td>
       <Td label="Samples">{e.samples.toLocaleString()}</Td>
       <Td label="Last used" title={new Date(e.last_used_ms).toLocaleString()}>{relativeTime(e.last_used_ms)}</Td>

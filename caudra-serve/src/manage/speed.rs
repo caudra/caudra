@@ -361,7 +361,7 @@ mod tests {
         "ttft_s",
         "bands",
     ];
-    const POINT_FIELDS: [&str; 15] = [
+    const POINT_FIELDS: [&str; 17] = [
         "at_ms",
         "outcome",
         "purpose",
@@ -371,6 +371,8 @@ mod tests {
         "uncached",
         "cached",
         "output",
+        "reasoning",
+        "visible_span_s",
         "context",
         "decode_context",
         "ttft_s",
