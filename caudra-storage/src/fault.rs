@@ -19,6 +19,10 @@ pub enum Fault {
     RefreshRead,
     /// The note editor read the file but has not rechecked its revision.
     EditorRead,
+    /// One reviewed bulk item committed; the next has not started its transfer.
+    ReviewedMoveTransferred,
+    MoveCaptured,
+    MovePublished,
     /// A reconcile read the notes it is about to record in the journal.
     ReconcileRead,
 }

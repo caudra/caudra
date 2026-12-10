@@ -45,6 +45,7 @@ use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
 
 mod dreaming;
+mod placement;
 
 use dreaming::DreamCue;
 pub use dreaming::{MAX_DREAMS_PER_DAY, NOTHING_TO_DREAM};
@@ -162,6 +163,7 @@ enum Wake {
     Now,
     /// Dream now, without a learner run first.
     Dream,
+    Placement,
 }
 
 /// A project's learner. Dropping it stops a run in flight, which then
@@ -299,6 +301,8 @@ impl Shared {
     async fn run(self: Arc<Self>, woken: Receiver<Wake>) {
         let mut grace = None;
         let mut catching_up = false;
+        let mut busy = false;
+        let mut placement_delay = Duration::ZERO;
         loop {
             let wake = match grace {
                 Some(grace) => {
@@ -308,19 +312,41 @@ impl Shared {
                     })
                     .await
                 }
-                None => Some(woken.recv_async().await),
+                None if busy || self.memory().is_none() => Some(woken.recv_async().await),
+                None => Some(
+                    future::or(woken.recv_async(), async {
+                        Timer::after(placement_delay).await;
+                        Ok(Wake::Placement)
+                    })
+                    .await,
+                ),
             };
             let cue = match wake {
                 Some(Err(_)) => return,
                 Some(Ok(Wake::Settled)) => {
+                    busy = false;
                     grace = Some(IDLE_GRACE);
                     continue;
                 }
                 Some(Ok(Wake::Busy)) => {
+                    busy = true;
                     grace = None;
                     continue;
                 }
                 Some(Ok(Wake::Dream)) => DreamCue::Asked,
+                Some(Ok(Wake::Placement)) => {
+                    let more = self
+                        .placement()
+                        .await
+                        .inspect_err(|error| warn!(%error,"placement review deferred"))
+                        .unwrap_or(false);
+                    placement_delay = if more {
+                        Duration::ZERO
+                    } else {
+                        placement::POLL
+                    };
+                    continue;
+                }
                 Some(Ok(Wake::Now)) => self.learn_first(true, catching_up).await,
                 None => self.learn_first(false, catching_up).await,
             };

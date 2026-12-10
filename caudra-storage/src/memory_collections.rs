@@ -128,6 +128,18 @@ CREATE TABLE memory_sync_history (
 ) STRICT, WITHOUT ROWID;
 "#;
 
+/// Schema 79: preserve incarnation identity across deletion and name reuse.
+pub(crate) const GENERATIONS: &str = "
+CREATE TABLE memory_collection_generations (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL UNIQUE) STRICT;
+INSERT INTO memory_collection_generations(scope) SELECT scope FROM memory_collections ORDER BY scope;
+CREATE TRIGGER memory_collection_born AFTER INSERT ON memory_collections BEGIN
+  INSERT INTO memory_collection_generations(scope) VALUES(NEW.scope);
+END;
+CREATE TRIGGER memory_collection_gone AFTER DELETE ON memory_collections BEGIN
+  DELETE FROM memory_collection_generations WHERE scope = OLD.scope;
+END;
+";
+
 /// Runs after each change to a shared collection's row in this process.
 static CHANGED: OnceLock<fn()> = OnceLock::new();
 
@@ -640,22 +652,46 @@ impl CollectionStore<'_> {
         &self,
         collection: &Collection,
         revision: u64,
-        empty_or_confirmed: impl FnOnce() -> io::Result<bool>,
+        with_notes: bool,
+        remove: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), CollectionStoreError> {
+        self.delete_incarnation(collection, revision, None, with_notes, remove)
+    }
+
+    pub fn generations(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, String>, CollectionStoreError> {
+        Ok(self
+            .journal
+            .connection()
+            .prepare("SELECT scope, CAST(id AS TEXT) FROM memory_collection_generations")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_incarnation(
+        &self,
+        collection: &Collection,
+        revision: u64,
+        generation: Option<&str>,
+        with_notes: bool,
         remove: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), CollectionStoreError> {
         let scope = collection.scope();
         let tx = self.journal.begin_write(DELETE_OPERATION)?;
-        let deleting: Option<(i64, bool)> = tx
+        let deleting: Option<(i64, bool, String)> = tx
             .query_row(
-                "SELECT revision, deleting FROM memory_collections WHERE scope = ?1",
+                "SELECT revision, deleting, CAST(id AS TEXT) FROM memory_collections JOIN memory_collection_generations USING(scope) WHERE scope = ?1",
                 [&scope],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some((current, claimed)) = deleting else {
+        let Some((current, claimed, incarnation)) = deleting else {
             return Err(CollectionStoreError::NotFound(scope));
         };
-        if i64::try_from(revision) != Ok(current) {
+        if i64::try_from(revision) != Ok(current)
+            || generation.is_some_and(|expected| expected != incarnation)
+        {
             return Err(CollectionStoreError::Stale {
                 current: from_i64(current, REVISION_FIELD)?,
             });
@@ -663,9 +699,6 @@ impl CollectionStore<'_> {
         if !claimed {
             if self.journal.mirrors(collection.as_str())? {
                 return Err(CollectionStoreError::Mirrored(collection.to_string()));
-            }
-            if !empty_or_confirmed().map_err(MemoryJournalError::Io)? {
-                return Err(CollectionStoreError::HoldsNotes(collection.to_string()));
             }
             tx.execute(
                 "UPDATE memory_collections SET deleting = 1 WHERE scope = ?1",
@@ -676,16 +709,33 @@ impl CollectionStore<'_> {
                 [collection.as_str()],
             )?;
         }
-        tx.commit()?;
-        let tx = self.journal.begin_write(DELETE_OPERATION)?;
+        // Destructive cleanup is resumable. An empty-only request never inherits
+        // that authorization, and a refusal must not end any memberships.
+        let tx = if with_notes {
+            tx.commit()?;
+            self.journal.begin_write(DELETE_OPERATION)?
+        } else {
+            let notes = format!(
+                "SELECT EXISTS(SELECT 1 FROM memory_entries WHERE scope = ?1 AND {LIVE}) OR EXISTS(SELECT 1 FROM memory_pending WHERE scope = ?1)"
+            );
+            if tx.query_row(&notes, [&scope], |row| row.get::<_, bool>(0))? {
+                return Err(CollectionStoreError::HoldsNotes(collection.to_string()));
+            }
+            tx
+        };
         if tx.execute(
-            "DELETE FROM memory_collections WHERE scope = ?1 AND revision = ?2 AND deleting = 1",
-            params![scope, current],
+            "DELETE FROM memory_collections WHERE scope = ?1 AND revision = ?2 AND deleting = 1 AND EXISTS(SELECT 1 FROM memory_collection_generations WHERE scope = ?1 AND id = ?3)",
+            params![scope, current, incarnation],
         )? == 0
         {
             return Err(CollectionStoreError::NotFound(scope));
         }
-        remove().map_err(MemoryJournalError::Io)?;
+        match remove() {
+            Err(error) if !with_notes && error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                return Err(CollectionStoreError::HoldsNotes(collection.to_string()));
+            }
+            result => result.map_err(MemoryJournalError::Io)?,
+        }
         crate::memory_journal::purge_scope(&tx, &scope)?;
         for table in [
             "memory_sync_heads",
@@ -873,6 +923,9 @@ fn update_row(
         return Err(CollectionStoreError::SensitiveNeedsOperator);
     }
     check(current.kind, &draft)?;
+    if by_operator && draft != current.draft() {
+        crate::memory_placement::remember_original(connection, &current.clone().presented())?;
+    }
     let updated = connection.query_row_and_then(
         &format!(
             "UPDATE memory_collections SET description = ?2, belongs = ?3, excludes = ?4, \
@@ -1036,7 +1089,7 @@ fn current_at(
     Ok(current)
 }
 
-fn check(kind: CollectionKind, draft: &CollectionDraft) -> Result<(), CollectionStoreError> {
+pub fn check(kind: CollectionKind, draft: &CollectionDraft) -> Result<(), CollectionStoreError> {
     for (field, text, maximum) in [
         (DESCRIPTION_FIELD, &draft.description, MAX_DESCRIPTION_BYTES),
         (BELONGS_FIELD, &draft.belongs, MAX_RULE_BYTES),
@@ -1515,15 +1568,10 @@ mod tests {
         let key = collection(WORK);
         let row = create(&journal, WORK, &sensitive());
         journal.add_sync_member(WORK, NODE).unwrap();
-        let result = store.delete_shared(
-            &key,
-            row.revision + u64::from(!interrupt),
-            || Ok(true),
-            || {
-                assert!(interrupt);
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            },
-        );
+        let result = store.delete_shared(&key, row.revision + u64::from(!interrupt), true, || {
+            assert!(interrupt);
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
         assert!(result.is_err());
         assert_eq!(journal.sync_members(WORK).unwrap().is_empty(), interrupt);
         if interrupt {
@@ -1533,10 +1581,85 @@ mod tests {
                     .is_err()
             );
             store
-                .delete_shared(&key, row.revision, || Ok(false), || Ok(()))
+                .delete_shared(&key, row.revision, true, || Ok(()))
                 .unwrap();
             assert!(store.get(&row.scope).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn empty_only_delete_refuses_recreation_after_final_read() {
+        let (_root, journal) = fixture();
+        let store = journal.collections();
+        let key = collection(WORK);
+        let first = create(&journal, WORK, &sensitive());
+        let reviewed = store.generations().unwrap()[&first.scope].clone();
+        store
+            .delete_incarnation(&key, first.revision, Some(&reviewed), false, || Ok(()))
+            .unwrap();
+        let next = create(&journal, WORK, &sensitive());
+        assert_eq!(first.revision, next.revision);
+        assert!(matches!(
+            store.delete_incarnation(&key, first.revision, Some(&reviewed), false, || panic!(
+                "would delete replacement"
+            )),
+            Err(CollectionStoreError::Stale { .. })
+        ));
+        assert_eq!(store.get(&first.scope).unwrap().unwrap(), next);
+    }
+
+    #[test]
+    fn schema_78_migrates_existing_collection_incarnations() {
+        let (root, journal) = fixture();
+        let row = create(&journal, WORK, &sensitive());
+        journal.connection().execute_batch("DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; PRAGMA user_version=78;").unwrap();
+        drop(journal);
+        let journal = MemoryJournal::open(&StateDir::from_path(root.path().to_owned())).unwrap();
+        let store = journal.collections();
+        let first = store.generations().unwrap()[&row.scope].clone();
+        store
+            .delete_incarnation(&collection(WORK), row.revision, Some(&first), false, || {
+                Ok(())
+            })
+            .unwrap();
+        create(&journal, WORK, &sensitive());
+        assert_ne!(store.generations().unwrap()[&row.scope], first);
+    }
+
+    #[test_case(false; "new_delete")]
+    #[test_case(true; "previous_destructive_claim")]
+    fn empty_only_delete_refuses_live_journal_notes_even_without_files(claimed: bool) {
+        use crate::memory_journal::{EntryOrigin, JournalChange, Provenance};
+
+        let (_root, journal) = fixture();
+        let row = create(&journal, WORK, &sensitive());
+        let key = collection(WORK);
+        let store = journal.collections();
+        let note = JournalChange::Note {
+            name: "guide.md".into(),
+            body: DESCRIPTION.into(),
+            created_ms: 1,
+            provenance: Provenance::default(),
+        };
+        journal
+            .append(&row.scope, note, &EntryOrigin::External, || Ok(()))
+            .unwrap();
+        journal.add_sync_member(WORK, NODE).unwrap();
+        if claimed {
+            assert!(
+                store
+                    .delete_shared(&key, row.revision, true, || Err(
+                        io::ErrorKind::Interrupted.into()
+                    ))
+                    .is_err()
+            );
+        }
+        let result = store.delete_shared(&key, row.revision, false, || {
+            panic!("a live note must prevent cleanup")
+        });
+        assert!(matches!(result, Err(CollectionStoreError::HoldsNotes(_))));
+        assert!(journal.live(&row.scope, "guide.md").unwrap().is_some());
+        assert_eq!(journal.sync_members(WORK).unwrap().is_empty(), claimed);
     }
 
     #[test]

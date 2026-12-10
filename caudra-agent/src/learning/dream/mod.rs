@@ -7,6 +7,7 @@
 pub mod anchors;
 pub mod collections;
 pub mod index;
+pub mod placement;
 pub mod prompt;
 pub mod report;
 pub mod worklist;
@@ -368,7 +369,7 @@ pub fn apply_index(
 /// Applies note operation `op`, the `index`th of the plan: a move as one
 /// group in each of its two places, which apply together and keep the note's
 /// lineage, every other operation as one group in its place.
-fn apply_op(
+pub(crate) fn apply_op(
     stores: &HashMap<Place, Arc<MemoryStore>>,
     op: &PlannedOp,
     index: usize,
@@ -478,9 +479,21 @@ pub fn revert_op(
     op: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<Reverted, DreamError> {
-    let skill = learning
-        .edits(run_id)?
-        .into_iter()
+    revert_op_edits(learning, run_id, op, &learning.edits(run_id)?, store_for)
+}
+
+pub fn revert_op_edits(
+    learning: &LearningStore,
+    run_id: i64,
+    op: i64,
+    edits: &[StoredEdit],
+    store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
+) -> Result<Reverted, DreamError> {
+    if !valid_review(learning, run_id, edits)? {
+        return Ok(Reverted::Changed);
+    }
+    let skill = edits
+        .iter()
         .find(|edit| edit.op == Some(op) && edit.standing() && edit.edit.target == SKILL_TARGET);
     if let Some(skill) = skill {
         let reverted = skills::revert(&skill.edit).map_err(SkillError::from)?;
@@ -489,10 +502,12 @@ pub fn revert_op(
         }
         return Ok(reverted);
     }
-    Ok(match revert(learning, run_id, Some(op), store_for)? {
-        (reverted, 0) if reverted > 0 => Reverted::Reverted,
-        _ => Reverted::Changed,
-    })
+    Ok(
+        match revert(learning, run_id, edits, Some(op), store_for)? {
+            (reverted, 0) if reverted > 0 => Reverted::Reverted,
+            _ => Reverted::Changed,
+        },
+    )
 }
 
 /// Undoes every operation of run `run_id` not yet undone: the notes all
@@ -505,7 +520,22 @@ pub fn revert_run(
     run_id: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<(usize, usize), DreamError> {
-    let (reverted, left) = revert(learning, run_id, None, store_for)?;
+    revert_run_edits(learning, run_id, &learning.edits(run_id)?, store_for)
+}
+
+pub fn revert_run_edits(
+    learning: &LearningStore,
+    run_id: i64,
+    edits: &[StoredEdit],
+    store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
+) -> Result<(usize, usize), DreamError> {
+    if !valid_review(learning, run_id, edits)? {
+        return Ok((0, 1));
+    }
+    let (reverted, left) = revert(learning, run_id, edits, None, store_for)?;
+    if learning.placement_context(run_id)?.is_some() {
+        return Ok((reverted, left));
+    }
     if reverted == 0 && left > 0 {
         return Ok((0, left));
     }
@@ -524,12 +554,12 @@ pub fn revert_run(
 fn revert(
     learning: &LearningStore,
     run_id: i64,
+    edits: &[StoredEdit],
     op: Option<i64>,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<(usize, usize), DreamError> {
-    let edits: Vec<StoredEdit> = learning
-        .edits(run_id)?
-        .into_iter()
+    let all: Vec<&StoredEdit> = edits
+        .iter()
         .filter(|edit| {
             edit.standing()
                 && edit.op.is_some()
@@ -544,7 +574,6 @@ fn revert(
             .collect::<BTreeSet<_>>()
             .len()
     };
-    let all: Vec<&StoredEdit> = edits.iter().collect();
     let (rows, notes): (Vec<&StoredEdit>, Vec<&StoredEdit>) = all
         .iter()
         .copied()
@@ -670,16 +699,40 @@ pub fn accept_op(
     op: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<bool, DreamError> {
-    let edits: Vec<StoredEdit> = learning
-        .edits(run_id)?
-        .into_iter()
+    accept_op_edits(learning, run_id, op, &learning.edits(run_id)?, store_for)
+}
+
+fn valid_review(
+    learning: &LearningStore,
+    run: i64,
+    edits: &[StoredEdit],
+) -> Result<bool, SessionError> {
+    let placement = learning.placement_context(run)?.is_some();
+    Ok(edits.iter().all(|e| {
+        e.run_id == run
+            && (!placement || (e.op.is_some() && e.edit.target == LearningTarget::Memory.as_str()))
+    }))
+}
+
+pub fn accept_op_edits(
+    learning: &LearningStore,
+    run_id: i64,
+    op: i64,
+    edits: &[StoredEdit],
+    store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
+) -> Result<bool, DreamError> {
+    if !valid_review(learning, run_id, edits)? {
+        return Ok(false);
+    }
+    let edits: Vec<&StoredEdit> = edits
+        .iter()
         .filter(|edit| edit.op == Some(op) && edit.proposal == Some(Proposal::Open))
         .collect();
     if edits.iter().any(|edit| edit.edit.target == SKILL_TARGET) {
         return Ok(skills::accept(learning, run_id, op)?);
     }
     let (rows, notes): (Vec<&StoredEdit>, Vec<&StoredEdit>) = edits
-        .iter()
+        .into_iter()
         .partition(|edit| edit.edit.target == COLLECTION_TARGET);
     if !rows.is_empty() {
         return Ok(collections::accept(learning, run_id, op, &rows, store_for)?);

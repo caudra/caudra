@@ -443,6 +443,8 @@ pub enum MemoryJournalError {
     Invalid { field: &'static str, value: String },
     #[error("memory note changed since it was read")]
     StaleNote,
+    #[error("reviewed memory audience changed")]
+    StaleAudience,
     #[error("memory collection {0} is being deleted")]
     Deleting(String),
     #[error("memory note {name} already exists in {scope}")]
@@ -656,6 +658,20 @@ impl MemoryJournal {
         origin: &EntryOrigin,
         effect: impl FnOnce() -> io::Result<()>,
     ) -> Result<Option<[u64; 2]>, MemoryJournalError> {
+        self.transfer_if([from, to], expected, note, origin, |_| true, effect)
+    }
+
+    /// Validate the operator's reviewed audience after obtaining the writer lock,
+    /// on the same connection as the transfer, before touching either file.
+    pub fn transfer_if(
+        &self,
+        [from, to]: [&str; 2],
+        expected: Option<u64>,
+        note: JournalChange,
+        origin: &EntryOrigin,
+        reviewed: impl FnOnce(&Self) -> bool,
+        effect: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Option<[u64; 2]>, MemoryJournalError> {
         let JournalChange::Note {
             name, created_ms, ..
         } = &note
@@ -667,6 +683,9 @@ impl MemoryJournal {
         };
         note.validate()?;
         let transaction = self.begin_write(TRANSFER_OPERATION)?;
+        if !reviewed(self) {
+            return Err(MemoryJournalError::StaleAudience);
+        }
         writable(&transaction, from)?;
         writable(&transaction, to)?;
         let live = transaction
@@ -873,6 +892,27 @@ impl MemoryJournal {
         }
     }
 
+    /// Scopes whose pending placement images must settle before Forget can
+    /// blank either endpoint, including a historical endpoint in its lineage.
+    pub fn pending_placement_scopes(
+        &self,
+        scope: &str,
+        name: &str,
+    ) -> Result<Vec<String>, MemoryJournalError> {
+        self.query_rows(
+            "WITH RECURSIVE lineage(scope,through) AS (
+            SELECT ?1,9223372036854775807 UNION
+            SELECT t.from_scope,t.from_seq FROM memory_transfers t JOIN lineage l
+              ON l.scope=t.to_scope AND t.to_seq<=l.through WHERE t.name=?2)
+            SELECT DISTINCT p.scope FROM memory_pending p JOIN memory_placement_moves m
+              ON m.name=p.name AND p.scope IN (m.source,m.destination)
+            WHERE p.name=?2 AND (m.source IN (SELECT scope FROM lineage) OR
+              m.destination IN (SELECT scope FROM lineage))",
+            params![scope, name],
+            |r| Ok(r.get(0)?),
+        )
+    }
+
     /// [`Self::forget`] as `erasure` asks, which the sync uses for the
     /// Forgets another machine made. In a collection with sync state, the
     /// Forget's intent is committed first with the authority it comes under,
@@ -937,11 +977,11 @@ impl MemoryJournal {
                 _ => Forgot::Refused,
             });
         }
-        effect()?;
         let mut report = blank(&transaction, scope, name, i64::MAX)?;
         drop_side_rows(&transaction, scope, name)?;
         report.add(erase_lineage(&transaction, scope, name)?);
         let version = memory_sync::erased(&transaction, scope, name, intent, erasing)?;
+        effect()?;
         transaction.commit()?;
         Ok(Forgot::Erased { report, version })
     }
@@ -1068,8 +1108,22 @@ impl MemoryJournal {
         self.database.connection()
     }
 
-    pub(crate) fn project_registry(&self) -> ProjectRegistry<'_> {
+    pub fn project_registry(&self) -> ProjectRegistry<'_> {
         self.database.project_registry()
+    }
+
+    /// Read a consistent view of the collection rows, membership and registry.
+    pub fn read_snapshot<T, E: From<MemoryJournalError>>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let tx = self
+            .connection()
+            .unchecked_transaction()
+            .map_err(MemoryJournalError::from)?;
+        let result = read(self)?;
+        tx.commit().map_err(MemoryJournalError::from)?;
+        Ok(result)
     }
 
     /// Takes the write lock, waiting out other writers for the runtime
@@ -1149,8 +1203,31 @@ pub(crate) fn blank(
         [scope],
     )?;
     let runs = Value::from(runs).to_string();
+    // Both halves of a placement operation contain the same private image.
+    // A proposed move has no transfer lineage yet, so walk its scoped pair.
+    let matching =
+        "SELECT run,op FROM memory_placement_moves WHERE name=?2 AND (source=?1 OR destination=?1)";
+    // Let an in-flight or recovering transfer settle first. Its other endpoint
+    // can still hold this image in its crash-recovery row.
+    if transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_placement_moves m JOIN memory_pending p
+         ON p.name=m.name AND p.scope IN (m.source,m.destination)
+         WHERE m.name=?2 AND ?1 IN (m.source,m.destination))",
+        params![scope, name],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(MemoryJournalError::StaleNote);
+    }
     transaction.execute(
-        "DELETE FROM learning_edits WHERE path = ?1 AND run_id IN (SELECT value FROM json_each(?2))",
+        &format!("DELETE FROM learning_edits WHERE (run_id,op) IN ({matching})"),
+        params![scope, name],
+    )?;
+    transaction.execute(
+        "DELETE FROM memory_placement_moves WHERE name=?2 AND (source=?1 OR destination=?1)",
+        params![scope, name],
+    )?;
+    transaction.execute(
+        "DELETE FROM learning_edits WHERE path = ?1 AND run_id IN (SELECT value FROM json_each(?2)) AND run_id NOT IN (SELECT run FROM memory_placement_guards)",
         params![address, runs],
     )?;
     transaction.execute(

@@ -13,12 +13,14 @@ import { Label } from "#web/components/ui/label"
 import { Section } from "#web/env/env-sections"
 import { PageHeader } from "#web/fleet/layout"
 import { CollectionFields } from "#web/memory/collection-fields"
+import { AudiencePreflight, audienceBroadens } from "#web/memory/audience-preflight"
 import { MemoryLink, useMemoryNavigate } from "#web/memory/links"
 import { collectionTitle, MoveDialog } from "#web/memory/move-dialog"
 import { NewNoteDialog } from "#web/memory/new-note-dialog"
-import { matchingNotes, useMemoryCollection, type MemoryCollectionPage } from "@/headless/use-memory-collection"
+import { PlacementReviewDialog, REVIEW_PLACEMENT } from "#web/memory/placement-review"
+import { matchingNotes, patchOf, useMemoryCollection, type MemoryCollectionPage } from "@/headless/use-memory-collection"
 import { useMemoryBulk, type MemoryBulk } from "@/headless/use-memory-bulk"
-import { HUB_MEMORY, type MemoryNote, type MemoryOwner } from "@/memory/api"
+import { HUB_MEMORY, type MemoryCollection, type MemoryNote, type MemoryOwner } from "@/memory/api"
 import {
   BACK_TO_MEMORY,
   BULK_OUTCOMES,
@@ -171,6 +173,13 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
  * revision read. */
 function Settings({ page }: { page: MemoryCollectionPage }) {
   const detail = page.detail!
+  const [review, setReview] = useState<MemoryCollection | null>(null)
+  const [confirming, setConfirming] = useState(false)
+  const patch = patchOf(detail, page.form.draft)
+  const save = async () => {
+    const updated = await page.save()
+    if (updated) setReview(updated)
+  }
   const mirrored = detail.mirrored_from !== undefined
   const readOnly = !page.canWrite || mirrored
   return (
@@ -189,10 +198,13 @@ function Settings({ page }: { page: MemoryCollectionPage }) {
         </Notice>
       )}
       {!readOnly && (
-        <Button className="self-start pointer-coarse:min-h-11" disabled={!page.changed || page.saving} onClick={() => void page.save()} data-testid="memory-settings-save">
+        <Button className="self-start pointer-coarse:min-h-11" disabled={!page.changed || page.saving} onClick={() => audienceBroadens(detail, patch) ? setConfirming(true) : void save()} data-testid="memory-settings-save">
           {page.saving ? SAVING : SAVE}
         </Button>
       )}
+      {page.canWrite && <Button variant="outline" className="self-start pointer-coarse:min-h-11" onClick={() => setReview(detail)} data-testid="memory-review-placement">{REVIEW_PLACEMENT}</Button>}
+      {review && <PlacementReviewDialog owner={page.owner} collection={review} onClose={() => setReview(null)} />}
+      {confirming && <AudiencePreflight owner={page.owner} collection={detail} draft={patch} onApply={() => { setConfirming(false); void save() }} onClose={() => setConfirming(false)} />}
     </section>
   )
 }

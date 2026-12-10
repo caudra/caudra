@@ -219,9 +219,15 @@ The [web UI](/docs/serve/#server-pages) of `caudra serve`, which is experimental
 
 The hub's Memory page lists the hub's [projects](/docs/projects/). A node's Memory tab lists that node's projects. Pick a project for each target and add a folder if needed. Caudra refuses a new target whose project the machine does not know. A saved target stays when its project goes away, and the page marks it as not found so you can remove it.
 
+Choose **Review note placement** to check whether existing notes belong in this collection or should move out of it. Creating a collection or saving changes to its rules offers the same review. **Not now** leaves the saved collection alone. When several local checkouts can see a shared collection, choose the one whose notes you want to review. A queued review waits for a session in that checkout with learning enabled.
+
+The dreamer reads notes in batches alongside the descriptions and rules of that project's visible collections. A new collection comes with its initial rules. For an edited collection the dreamer sees what changed since the last completed review. This review only considers moves: it does not rewrite or delete notes. The page shows progress, moves and proposals separately. Moves that widen access need approval in `/learn`.
+
+Before a change makes existing notes visible to more projects or nodes, **Review first** lets you review the proposed audience without applying the change. The review does not save the draft or share the collection.
+
 On the hub's page you can also:
 
-- Create a shared collection, or delete one. `default` cannot be deleted, and a collection with notes is deleted only after you confirm that its notes go too.
+- Delete a shared collection other than `default`. To keep its notes, choose a destination and review the move. A local destination names the project on this machine. If notes collide, change, or remain in the source, the collection stays. Deleting the notes with the collection is a separate choice.
 - Select notes and move or delete them together. Before a move, a review lists the notes the target already holds, which stay where they are, and the nodes that gain or lose the notes.
 - Choose the nodes that sync a shared collection with **Manage nodes**, as [Sync through a hub](#sync-through-a-hub-experimental) describes. For `default`, the page first asks you to confirm, because each node you add sends the notes of its own `default` to the hub.
 

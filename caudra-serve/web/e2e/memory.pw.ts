@@ -66,6 +66,7 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       await dialog.getByTestId("memory-field-description").fill(DESCRIPTION)
       await dialog.getByTestId("memory-new-save").click()
       await expect(dialog).toHaveCount(0)
+      await page.getByTestId("memory-placement").getByRole("button", { name: "Not now" }).click()
       await expect(collectionRow(page, team).getByTestId("memory-collection-description")).toHaveText(DESCRIPTION)
     })
 

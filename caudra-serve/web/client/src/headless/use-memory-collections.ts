@@ -4,7 +4,7 @@ import { refusalKind, refusedStale } from "@/headless/use-node-library"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { HUB_MEMORY, MEMORY_READ_OPERATION, MEMORY_WRITE_OPERATION, type CollectionDraft, type MemoryCollection, type MemoryOwner } from "@/memory/api"
-import { created, deleted, projectName, refusalWords, STALE_CATALOG } from "@/memory/text"
+import { created, projectName, refusalWords, STALE_CATALOG } from "@/memory/text"
 import { useApp } from "@/store"
 
 /** Some of a machine's memory as a page shows it: not read yet, not served by the node, unreadable, or read, with
@@ -30,7 +30,7 @@ export function refusedField(error: unknown): string | undefined {
   return typeof field === "string" ? field : undefined
 }
 
-export function refusedOutcome(error: unknown, stale?: string): MemoryOutcome {
+export function refusedOutcome(error: unknown, stale?: string): Extract<MemoryOutcome, { done: false }> {
   const field = refusedField(error)
   return { done: false, message: memoryRefusal(error, stale), stale: refusedStale(error), ...(field === undefined ? {} : { field }) }
 }
@@ -77,7 +77,6 @@ export function useMemoryCollections(owner: MemoryOwner) {
   const read = useCallback((signal?: AbortSignal) => client.collections(owner, signal), [client, owner])
   const { view, reload } = useMemoryRead(owner, read)
   const [notice, setNotice] = useState<string | null>(null)
-  const [failure, setFailure] = useState<string | null>(null)
   const collections = view.state === "ready" ? view.read.collections : []
 
   return {
@@ -88,35 +87,20 @@ export function useMemoryCollections(owner: MemoryOwner) {
     shared: collections.filter((collection) => collection.kind === "shared"),
     local: localGroups(collections),
     notice,
-    failure,
     reload,
     /** Says `message` on the page and reads the collections again, after a dialog changed them. */
     changed: (message: string) => {
-      setFailure(null)
       setNotice(message)
       reload()
     },
-    create: async (draft: CollectionDraft): Promise<MemoryOutcome> => {
+    create: async (draft: CollectionDraft): Promise<Exclude<MemoryOutcome, { done: true }> | { done: true; collection: MemoryCollection }> => {
       try {
-        await client.create(draft)
-        setFailure(null)
+        const collection = await client.create(draft)
         setNotice(created(draft.name))
         reload()
-        return { done: true }
+        return { done: true, collection }
       } catch (error) {
         return refusedOutcome(error)
-      }
-    },
-    remove: async (collection: MemoryCollection, withNotes: boolean) => {
-      setNotice(null)
-      setFailure(null)
-      try {
-        await client.remove(collection.id, collection.revision, withNotes)
-        setNotice(deleted(collection.id))
-      } catch (error) {
-        setFailure(memoryRefusal(error))
-      } finally {
-        reload()
       }
     },
   }

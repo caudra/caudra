@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -24,6 +24,7 @@ use crate::node::NodeState;
 pub(crate) const COLLECTIONS_PATH: &str = "/manage/memory/collections";
 pub(crate) const PROJECTS_PATH: &str = "/manage/memory/projects";
 pub(crate) const COLLECTION_PATH: &str = "/manage/memory/collections/{collection}";
+pub(crate) const PLACEMENT_PATH: &str = "/manage/memory/collections/{collection}/placement-review";
 pub(crate) const NOTE_PATH: &str = "/manage/memory/collections/{collection}/notes/{name}";
 pub(crate) const BULK_PATH: &str = "/manage/memory/bulk";
 /// The operations [`super::Capabilities`] lists for these routes.
@@ -40,6 +41,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
             get(read_note).put(write_note).delete(delete_note),
         )
         .route(BULK_PATH, post(bulk))
+        .route(PLACEMENT_PATH, get(placement).post(start_placement))
 }
 
 fn admin(state: &NodeState) -> MemoryAdmin {
@@ -48,6 +50,25 @@ fn admin(state: &NodeState) -> MemoryAdmin {
 
 async fn list(State(state): State<Arc<NodeState>>) -> Response {
     memory_admin::list(admin(&state), Nodes::new()).await
+}
+
+async fn placement(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(q): Query<memory_admin::placement::QueryProject>,
+) -> Response {
+    memory_admin::placement::get(admin(&state), id, q).await
+}
+
+async fn start_placement(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    memory_admin::placement::start(admin(&state), id, Nodes::new(), Some(guard), headers, body)
+        .await
 }
 
 async fn projects(State(state): State<Arc<NodeState>>) -> Response {

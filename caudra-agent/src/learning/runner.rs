@@ -161,6 +161,18 @@ pub const DREAM: Job = Job {
     report_now: DREAM_REPORT_NOW,
 };
 
+static PLACEMENT_SCHEMA: LazyLock<Value> = LazyLock::new(
+    || serde_json::json!({"type":"object","properties":{"placements":{"type":"array","items":{"type":"object","properties":{"item":{"type":"integer"},"to":{"type":"string"}},"required":["item","to"],"additionalProperties":false}}},"required":["placements"],"additionalProperties":false}),
+);
+pub(super) const PLACEMENT: Job = Job {
+    label: "placement dream",
+    call_prefix: "placement:",
+    purpose: ModelPurpose::Dream,
+    schema: &PLACEMENT_SCHEMA,
+    budget: REPORT_BUDGET,
+    report_now: "Return the placement choices now.",
+};
+
 /// A session's task host narrowed to what a learner or dreamer may do: the
 /// reads of [`BACKGROUND_TOOLS`] only, held to the session's read roots
 /// whatever the permission mode or rules allow, no MCP server, no recall or
@@ -329,7 +341,7 @@ fn withheld_unscreened(note: &DecisionNote) -> bool {
 }
 
 /// The learner's host for its final turn: `structured_output` only.
-fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
+pub(super) fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
     let mut host = host.clone();
     host.tool_ceiling = ToolFilter::Only(Vec::new());
     host
@@ -351,6 +363,7 @@ pub async fn run<R: DeserializeOwned>(
     let call_id = format!("{}{run_id}", job.call_prefix);
     let first = request(job, Some(prompt), TaskIdentity::Derive, call_id.clone());
     let mut watched = Watched::new(spend, run_id, job.budget.clone());
+    watched.private = job.call_prefix == PLACEMENT.call_prefix;
     watched.look_up = (!look_up.is_empty()).then_some(look_up);
     let (outcome, stopped) = watched
         .run(Arc::clone(&host), first, RUN_TIMEOUT - REPORT_TIME)
@@ -366,6 +379,7 @@ pub async fn run<R: DeserializeOwned>(
                 format!("{call_id}{REPORT_CALL_SUFFIX}"),
             );
             let mut reporting = Watched::new(spend, run_id, REPORT_BUDGET);
+            reporting.private = watched.private;
             let (last, over) = reporting
                 .run(Arc::new(reporting_host(&host)), last_turn, REPORT_TIME)
                 .await;
@@ -413,6 +427,7 @@ fn request(job: &Job, prompt: Option<String>, task: TaskIdentity, call_id: Strin
 /// conversation once the child hands it back. Everything else it does goes
 /// on to the frontends as [`LearnerActivity`].
 struct Watched<'a> {
+    private: bool,
     spend: &'a Spend,
     run_id: i64,
     budget: RunBudget,
@@ -439,6 +454,7 @@ impl<'a> Watched<'a> {
     fn new(spend: &'a Spend, run_id: i64, budget: RunBudget) -> Self {
         Self {
             spend,
+            private: false,
             run_id,
             budget,
             allowance: allowance(),
@@ -580,6 +596,9 @@ impl<'a> Watched<'a> {
         }
         match &event {
             AgentEvent::SubagentHistory { messages, .. } => {
+                if self.private {
+                    return;
+                }
                 self.transcript = serde_json::to_string(messages)
                     .inspect_err(
                         |error| warn!(%error, run = self.run_id, "learner transcript not kept"),
@@ -597,6 +616,9 @@ impl<'a> Watched<'a> {
             }
             AgentEvent::Decision(note) if withheld_unscreened(note) => self.lookups.failed += 1,
             _ => {}
+        }
+        if self.private {
+            return;
         }
         self.spend
             .events
