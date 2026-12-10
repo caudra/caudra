@@ -490,42 +490,43 @@ pub fn revert_op(
         return Ok(reverted);
     }
     Ok(match revert(learning, run_id, Some(op), store_for)? {
-        (_, true) => Reverted::Reverted,
-        (_, false) => Reverted::Changed,
+        (reverted, 0) if reverted > 0 => Reverted::Reverted,
+        _ => Reverted::Changed,
     })
 }
 
-/// Undoes every operation of run `run_id` not yet undone, all together or,
-/// when any note one changed moved since, none, and drops the index rows it
-/// wrote, which then count as one operation. Returns how many operations
-/// were reverted and how many were left as they are.
+/// Undoes every operation of run `run_id` not yet undone: the notes all
+/// together or, when any note one changed moved since, nothing, then each
+/// collection change that still holds what the run left, and drops the
+/// index rows it wrote, which then count as one operation. Returns how many
+/// operations were reverted and how many were left as they are.
 pub fn revert_run(
     learning: &LearningStore,
     run_id: i64,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<(usize, usize), DreamError> {
-    let (ops, reverted) = revert(learning, run_id, None, store_for)?;
-    if ops > 0 && !reverted {
-        return Ok((0, ops));
+    let (reverted, left) = revert(learning, run_id, None, store_for)?;
+    if reverted == 0 && left > 0 {
+        return Ok((0, left));
     }
     let project = store_for(&Place::Project)?;
     let index = project
         .journal()
         .drop_run_index(project.scope(), run_id)
         .map_err(MemoryError::from)?;
-    Ok((ops + usize::from(index > 0), 0))
+    Ok((reverted + usize::from(index > 0), left))
 }
 
 /// Undoes the standing edits of operation `op` of run `run_id`, or of every
-/// operation, as one step across the places they changed, journaled as the
-/// run's undoing. Returns how many operations that covers and whether they
-/// were undone.
+/// operation: the notes as one step across the places they changed,
+/// journaled as the run's undoing, then each collection change. Returns how
+/// many operations were undone and how many were left as they are.
 fn revert(
     learning: &LearningStore,
     run_id: i64,
     op: Option<i64>,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
-) -> Result<(usize, bool), DreamError> {
+) -> Result<(usize, usize), DreamError> {
     let edits: Vec<StoredEdit> = learning
         .edits(run_id)?
         .into_iter()
@@ -536,19 +537,19 @@ fn revert(
                 && op.is_none_or(|op| edit.op == Some(op))
         })
         .collect();
-    let ops = edits
+    let ops = |edits: &[&StoredEdit]| {
+        edits
+            .iter()
+            .filter_map(|edit| edit.op)
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let all: Vec<&StoredEdit> = edits.iter().collect();
+    let (rows, notes): (Vec<&StoredEdit>, Vec<&StoredEdit>) = all
         .iter()
-        .filter_map(|edit| edit.op)
-        .collect::<BTreeSet<_>>()
-        .len();
-    if edits.is_empty() {
-        return Ok((ops, false));
-    }
-    let (rows, notes): (Vec<&StoredEdit>, Vec<&StoredEdit>) = edits
-        .iter()
+        .copied()
         .partition(|edit| edit.edit.target == COLLECTION_TARGET);
     let at_ms = now_ms();
-    let mut reverted = true;
     if !notes.is_empty() {
         let stores = stores_for(&notes, store_for)?;
         let mut parts = Vec::new();
@@ -577,19 +578,31 @@ fn revert(
                 name: moved.name,
             })
             .collect();
-        reverted = MemoryStore::apply_together(&parts, &moves)?.is_some();
-    }
-    if reverted {
-        for stored in rows.iter().rev() {
-            match collections::undo(stored, store_for)? {
-                true => {
-                    learning.mark_reverted(stored.run_id, stored.seq, at_ms)?;
-                }
-                false => reverted &= !notes.is_empty(),
-            }
+        if MemoryStore::apply_together(&parts, &moves)?.is_none() {
+            return Ok((0, ops(&all)));
         }
     }
-    Ok((ops, reverted))
+    let mut left = Vec::new();
+    for stored in rows.iter().rev() {
+        match collections::undo(stored, store_for)? {
+            true => {
+                learning.mark_reverted(stored.run_id, stored.seq, at_ms)?;
+            }
+            false => left.push(*stored),
+        }
+    }
+    if !left.is_empty() {
+        let collections: Vec<&str> = left
+            .iter()
+            .map(|stored| stored.edit.path.as_str())
+            .collect();
+        warn!(
+            run = run_id,
+            ?collections,
+            "dream collection changes left as they are"
+        );
+    }
+    Ok((ops(&all) - ops(&left), ops(&left)))
 }
 
 /// `edits` by the place each changes a note in.

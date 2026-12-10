@@ -14,6 +14,7 @@ use caudra_storage::learning::LearningEdit;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionStoreError, CreatedBy, GLOBAL_DIR, LOCAL_COLLECTION,
 };
+use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
 use caudra_storage::memory_journal::{EntryOrigin, Provenance};
 use caudra_storage::project_identity::{ProjectMatch, Target};
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,7 @@ use super::targets::{
     ensure_ignored,
 };
 use crate::memory::collections::SharedStore;
-use crate::memory::store::{MemoryError, MemoryStore, journal_body, note_name};
+use crate::memory::store::{MemoryError, MemoryStore, journal_body, note_name, now_ms};
 use crate::memory::sync::{self, SyncError};
 use crate::permissions::review::redact_text;
 
@@ -60,6 +61,8 @@ pub const CAP_REACHED: &str = "the shared collection cap is reached";
 pub const NOT_CREATED: &str = "the collection could not be created";
 pub const REPEATED: &str = "names a collection another item creates";
 pub const LOCAL_TAKEN: &str = "its collection was not created, and a local note has its name";
+pub const KEPT_PRIVATE: &str =
+    "its sensitive collection was not created, and it never goes to less private memory";
 /// Notes one run must write into a collection it creates.
 pub const MIN_COLLECTION_NOTES: usize = 3;
 /// What an item that creates a collection is filed under.
@@ -402,7 +405,8 @@ impl RunCounts {
 /// rewrites one. A new collection needs [`MIN_COLLECTION_NOTES`] notes of
 /// the report, a description and what belongs in it, and shows everywhere
 /// unless the folder belongs to a project. When it fails, its notes go to
-/// the project's own memory. An invalid item is dropped and the rest stand.
+/// the project's own memory, or are dropped when it was to be sensitive. An
+/// invalid item is dropped and the rest stand.
 pub fn validate(
     report: &Report,
     files: &[InstructionFile],
@@ -491,14 +495,21 @@ pub fn validate(
         }
     }
     for (name, checked) in &mut created {
-        let notes_in = passed
+        let notes_in: HashSet<String> = passed
             .iter()
             .filter(|(_, new)| *new == Some(name.as_str()))
-            .count();
-        if checked.is_ok() && notes_in < MIN_COLLECTION_NOTES {
+            .filter_map(|(note, _)| note_name(&note.name).ok())
+            .collect();
+        if checked.is_ok() && notes_in.len() < MIN_COLLECTION_NOTES {
             *checked = Err(FEW_NOTES);
         }
     }
+    let sensitive: HashSet<&str> = report
+        .collections
+        .iter()
+        .filter(|item| item.sensitive)
+        .map(|item| item.name.trim())
+        .collect();
     for (mut note, new) in passed {
         let Some(new) = new else {
             plan.notes.push(note);
@@ -509,6 +520,14 @@ pub fn validate(
         };
         match checked {
             Ok(planned) => note.collection = Some(planned.collection.clone()),
+            Err(_) if sensitive.contains(new) => {
+                plan.dropped.push(Dropped::new(
+                    LearningTarget::Memory,
+                    &note.name,
+                    KEPT_PRIVATE,
+                ));
+                continue;
+            }
             Err(reason) => match notes {
                 None => {
                     plan.dropped
@@ -724,9 +743,10 @@ impl Applied {
 /// Applies the plan: each block through a compare-and-write against the file
 /// the learner was shown, each new collection as the learner's, then each
 /// note through the journal as `run`'s, written by `model` and citing its
-/// evidence, a shared one into its collection's. A note whose collection
-/// could not be created goes to the project's own memory instead, unless a
-/// note there has its name. The local file is kept out of version control
+/// evidence, a shared one into its collection's while no note there has its
+/// name. A note whose collection could not be created goes to the project's
+/// own memory instead, unless a note there has its name or the collection
+/// was to be sensitive. The local file is kept out of version control
 /// before anything is written to it.
 pub fn apply(
     plan: &Plan,
@@ -767,7 +787,7 @@ pub fn apply(
         }
     }
     let mut created: HashMap<&Collection, Arc<MemoryStore>> = HashMap::new();
-    let mut refused: HashMap<&Collection, &str> = HashMap::new();
+    let mut refused: HashMap<&Collection, (&str, bool)> = HashMap::new();
     for planned in &plan.collections {
         let Some(shared) = shared else {
             continue;
@@ -783,7 +803,7 @@ pub fn apply(
                     planned.collection.as_str(),
                     reason,
                 ));
-                refused.insert(&planned.collection, reason);
+                refused.insert(&planned.collection, (reason, planned.draft.sensitive));
             }
         }
     }
@@ -793,12 +813,14 @@ pub fn apply(
             .collection
             .as_ref()
             .and_then(|collection| refused.get(collection));
-        if let Some(reason) = refused_by {
+        if let Some((reason, sensitive)) = refused_by {
             let homeless = match memory {
+                _ if *sensitive => Some(KEPT_PRIVATE),
                 None => Some(*reason),
                 Some(memory) => note_body(memory, &name)?.map(|_| LOCAL_TAKEN),
             };
             if let Some(reason) = homeless {
+                warn!(note = %note.name, reason, "learned note dropped");
                 applied
                     .dropped
                     .push(Dropped::new(LearningTarget::Memory, &note.name, reason));
@@ -807,7 +829,7 @@ pub fn apply(
         }
         let collection = note.collection.as_ref().filter(|_| refused_by.is_none());
         let (memory, path) = match (collection, memory) {
-            (None, Some(memory)) => (memory, name),
+            (None, Some(memory)) => (memory, name.clone()),
             (Some(collection), _) => {
                 let store = created.get(collection).or_else(|| {
                     shared?
@@ -826,20 +848,34 @@ pub fn apply(
             }
             (None, None) => continue,
         };
-        let before = note_body(memory, &note.name)?;
         let provenance = Provenance {
             model: (!model.is_empty()).then(|| model.to_owned()),
             evidence: note.evidence.clone(),
         };
-        if memory
-            .write_with(
-                &note.name,
-                &note.content,
-                &EntryOrigin::Learner(run),
-                provenance,
-            )?
-            .is_none()
-        {
+        let origin = EntryOrigin::Learner(run);
+        let (before, wrote) = match collection {
+            Some(_) => {
+                if !add_note(memory, &name, &note.content, origin, provenance)? {
+                    warn!(note = %path, "a shared note appeared before the learner wrote it");
+                    applied.counts.conflicted += 1;
+                    applied.dropped.push(Dropped::new(
+                        LearningTarget::Memory,
+                        &note.name,
+                        SHARED_EXISTS,
+                    ));
+                    continue;
+                }
+                (None, true)
+            }
+            None => {
+                let before = note_body(memory, &note.name)?;
+                let wrote = memory
+                    .write_with(&note.name, &note.content, &origin, provenance)?
+                    .is_some();
+                (before, wrote)
+            }
+        };
+        if !wrote {
             applied.counts.identical += 1;
         } else {
             applied.counts.applied += 1;
@@ -853,6 +889,35 @@ pub fn apply(
         }
     }
     Ok(applied)
+}
+
+/// Writes `content` as note `name` of `store` only while no note has that
+/// name, as a shared note the learner cannot read is never rewritten. False,
+/// and nothing written, when one appeared since the run looked.
+fn add_note(
+    store: &MemoryStore,
+    name: &str,
+    content: &str,
+    origin: EntryOrigin,
+    provenance: Provenance,
+) -> Result<bool, MemoryError> {
+    let group = ChangeGroup {
+        changes: vec![NoteChange {
+            name: name.to_owned(),
+            expected: Expected {
+                body: Holds::Absent,
+                cues: None,
+            },
+            body: BodyChange::Write(content.to_owned()),
+            cues: None,
+            verified: None,
+        }],
+        origin,
+        provenance,
+        ledger: Ledger::Silent,
+        now_ms: now_ms(),
+    };
+    Ok(store.apply_group(&group)?.is_some())
 }
 
 /// Creates the collection `planned` names as the learner's, and opens it.
@@ -1512,16 +1577,91 @@ mod tests {
         );
     }
 
-    #[test_case(false, NAME_TAKEN ; "a_name_taken_meanwhile")]
-    #[test_case(true, CAP_REACHED ; "the_cap_reached_meanwhile")]
-    fn a_collection_refused_on_creation_leaves_its_notes_local(fill: bool, reason: &str) {
+    #[test]
+    fn notes_of_one_name_count_once_toward_a_new_collection() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let shared = ground(&state, &[], None);
+        let (evidence, refs) = evidence();
+        let mut report = new_collection_report(&refs, false);
+        report.memory[2].name = report.memory[0].name.clone();
+
+        let plan = validate(
+            &report,
+            &[],
+            Some(&HashSet::new()),
+            Some(&shared),
+            &evidence,
+        );
+
+        assert_eq!(reasons(&plan), [FEW_NOTES]);
+        assert!(plan.collections.is_empty());
+        assert!(plan.notes.iter().all(|note| note.collection.is_none()));
+    }
+
+    #[test]
+    fn notes_of_a_sensitive_collection_too_small_to_create_never_go_local() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let shared = ground(&state, &[], None);
+        let (evidence, refs) = evidence();
+        let mut report = new_collection_report(&refs, true);
+        report.memory.pop();
+
+        let plan = validate(
+            &report,
+            &[],
+            Some(&HashSet::new()),
+            Some(&shared),
+            &evidence,
+        );
+
+        assert!(plan.notes.is_empty());
+        assert_eq!(reasons(&plan), [KEPT_PRIVATE, KEPT_PRIVATE, FEW_NOTES]);
+    }
+
+    #[test]
+    fn a_shared_note_written_meanwhile_is_never_overwritten() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let shared = ground(&state, &[(COLLECTION, &[])], None);
+        let (evidence, refs) = evidence();
+        let report = Report {
+            memory: vec![in_collection(NOTE, COLLECTION, refs)],
+            ..Report::default()
+        };
+        let plan = validate(&report, &[], None, Some(&shared), &evidence);
+        let store = &shared.stores[0].store;
+        store
+            .write(NOTE, OTHER_RULE, &EntryOrigin::External)
+            .unwrap();
+
+        let applied = apply(&plan, &[], None, Some(&shared), 7, MODEL).unwrap();
+
+        assert!(applied.edits.is_empty());
+        assert_eq!(applied.counts.conflicted, 1);
+        assert_eq!(
+            applied.dropped,
+            vec![Dropped::new(LearningTarget::Memory, NOTE, SHARED_EXISTS)]
+        );
+        assert_eq!(note_body(store, NOTE).unwrap().as_deref(), Some(OTHER_RULE));
+    }
+
+    #[test_case(false, false, NAME_TAKEN ; "a_name_taken_meanwhile")]
+    #[test_case(true, false, CAP_REACHED ; "the_cap_reached_meanwhile")]
+    #[test_case(false, true, NAME_TAKEN ; "a_sensitive_one_keeps_its_notes_out")]
+    fn a_collection_refused_on_creation_leaves_its_notes_local(
+        fill: bool,
+        sensitive: bool,
+        reason: &str,
+    ) {
         let dir = TempDir::new().unwrap();
         let state = StateDir::from_path(dir.path().to_path_buf());
         let memory = MemoryStore::for_cwd(&state, Path::new(PROJECT)).unwrap();
         let shared = ground(&state, &[], None);
         let (evidence, refs) = evidence();
         let plan = validate(
-            &new_collection_report(&refs, false),
+            &new_collection_report(&refs, sensitive),
             &[],
             Some(&HashSet::new()),
             Some(&shared),
@@ -1546,11 +1686,15 @@ mod tests {
 
         let applied = apply(&plan, &[], Some(&memory), Some(&shared), 7, MODEL).unwrap();
 
-        assert_eq!(
-            applied.dropped,
-            vec![Dropped::filed(COLLECTION_TARGET, NEW_COLLECTION, reason)]
-        );
-        assert_eq!(note_names(&memory).unwrap().len(), NEW_NOTES.len());
+        let mut dropped = vec![Dropped::filed(COLLECTION_TARGET, NEW_COLLECTION, reason)];
+        if sensitive {
+            dropped.extend(
+                NEW_NOTES.map(|note| Dropped::new(LearningTarget::Memory, note, KEPT_PRIVATE)),
+            );
+        }
+        assert_eq!(applied.dropped, dropped);
+        let local = if sensitive { 0 } else { NEW_NOTES.len() };
+        assert_eq!(note_names(&memory).unwrap().len(), local);
         assert!(
             applied
                 .edits

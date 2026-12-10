@@ -601,6 +601,12 @@ impl PermissionManager {
         self
     }
 
+    /// Replaces the rules `owner` registered in the plugin rule store, which
+    /// every manager sharing that store sees.
+    pub fn replace_plugin_rules(&self, owner: &str, rules: Vec<PermissionRule>) {
+        self.plugin_rules.replace(owner, rules);
+    }
+
     /// Every decision a call site asks for names the canonical project, which
     /// is what `/decisions` filters a project's rows by.
     pub fn decision_context(&self, meta: Value) -> DecisionContext {

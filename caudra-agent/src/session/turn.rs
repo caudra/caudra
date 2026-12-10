@@ -42,6 +42,7 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile, TaskProf
 use crate::session::control::SessionSettings;
 use crate::template::{self, Vars};
 use crate::tools::execution::{configure_declared, execution_slots};
+use crate::tools::native::memory::{SHARED_RULE_OWNER, folder_rules};
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{
     DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolDefinitions, ToolFilter,
@@ -433,6 +434,18 @@ impl TurnAssembler {
         self.memory.collections()
     }
 
+    /// Lets the tools work without asking in the folders of the shared
+    /// collections the session sees now, once they are no longer `before`:
+    /// a collection it stopped seeing loses its grant.
+    fn regrant_memory_folders(&self, before: &[PathBuf]) {
+        let now = self.memory.collections().shared_dirs();
+        if now != before {
+            self.base
+                .permissions
+                .replace_plugin_rules(SHARED_RULE_OWNER, folder_rules(now));
+        }
+    }
+
     pub fn mode(&self) -> Arc<AgentMode> {
         self.mode.load_full()
     }
@@ -711,10 +724,12 @@ impl TurnAssembler {
             self.instructions.drift(current, epoch)
         };
         let origin = self.base.session_id.clone();
+        let shared_dirs = self.memory.collections().shared_dirs();
         let memory = self
             .memory
             .refresh(history, origin.as_ref().map(SessionRef::as_str), rebuild)
             .await;
+        self.regrant_memory_folders(&shared_dirs);
         self.install(mode, plan, &thinking, &route);
         for input in inputs.iter_mut() {
             if let Some(prompt) = &input.prompt {
@@ -1040,6 +1055,7 @@ impl ContextRefresh for TurnAssembler {
                 crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
                 crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
             );
+            let shared_dirs = self.memory.collections().shared_dirs();
             let mut memory = self.memory.clone();
             let origin = self.base.session_id.clone();
             let memory_notice = memory
@@ -1131,6 +1147,7 @@ impl ContextRefresh for TurnAssembler {
             self.base.task_environment = vars;
             self.instructions = instructions;
             self.memory = memory;
+            self.regrant_memory_folders(&shared_dirs);
             self.tools = tools;
             self.hosted = definitions.hosted;
             self.mcp = self

@@ -54,6 +54,8 @@ const OPERATION: &str = " operation";
 const OPERATIONS: &str = " operations";
 const RUN_LEFT_ALONE: &str =
     "Nothing reverted: a note the run changed was changed since, so the whole run was left alone";
+const PARTLY_LEFT: &str = "; ";
+const PARTLY_LEFT_END: &str = " left alone: a collection the run changed was changed since";
 const PAUSED: &str = "Learning paused for this project";
 const RESUMED: &str = "Learning resumed for this project";
 const PAUSE_FAILED: &str = "Could not pause learning: ";
@@ -438,10 +440,14 @@ fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
 /// note one changed was changed since.
 fn revert_run(place: &LearnPlace, store: &LearningStore, run_id: i64) -> String {
     match dream::revert_run(store, run_id, &|at| place.store(at)) {
-        Ok((_, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
-        Ok((reverted, _)) => {
+        Ok((0, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
+        Ok((reverted, changed)) => {
             let unit = if reverted == 1 { OPERATION } else { OPERATIONS };
-            format!("{REVERTED}{reverted}{unit}")
+            let mut status = format!("{REVERTED}{reverted}{unit}");
+            if changed > 0 {
+                status.push_str(&format!("{PARTLY_LEFT}{changed}{PARTLY_LEFT_END}"));
+            }
+            status
         }
         Err(error) => format!("{REVERT_FAILED}{error}"),
     }

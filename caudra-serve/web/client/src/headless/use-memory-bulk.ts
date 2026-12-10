@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 
 import { memoryRefusal } from "@/headless/use-memory-collections"
 import type { MemoryCollectionPage } from "@/headless/use-memory-collection"
@@ -34,6 +34,7 @@ export function useMemoryBulk(owner: MemoryOwner, page: MemoryCollectionPage) {
   const [target, setTarget] = useState<MemoryCollectionDetail | null>(null)
   const [results, setResults] = useState<MemoryBulkResult[]>([])
   const [failure, setFailure] = useState<string | null>(null)
+  const asked = useRef(0)
   const notes = (page.detail?.notes ?? []).filter((note) => chosen.has(note.name))
   const names = notes.map((note) => note.name)
   const collisions = target === null ? [] : collisionsOf(names, target)
@@ -83,25 +84,36 @@ export function useMemoryBulk(owner: MemoryOwner, page: MemoryCollectionPage) {
     collisions,
     access: page.detail !== null && target !== null ? accessChange(page.detail, target) : null,
     startMove: () => {
+      asked.current += 1
       setMoving(true)
       setStep("choose")
       setTo(null)
       setTarget(null)
       setFailure(null)
     },
-    setTo,
-    /** Reads the target, to review what the move does. */
+    /** Picks another target, which drops the review of the one before and any read of it still under way. */
+    setTo: (picked: string | null) => {
+      asked.current += 1
+      setTo(picked)
+      setTarget(null)
+      setStep("choose")
+    },
+    /** Reads the target, to review what the move does. An answer for a target no longer picked is dropped. */
     review: async () => {
       if (to === null) return
+      const ask = ++asked.current
       try {
-        setTarget(await page.client.collection(owner, to))
+        const read = await page.client.collection(owner, to)
+        if (ask !== asked.current) return
+        setTarget(read)
         setStep("review")
       } catch (error) {
-        setFailure(memoryRefusal(error))
+        if (ask === asked.current) setFailure(memoryRefusal(error))
       }
     },
     back: () => setStep("choose"),
-    move: () => (to === null ? Promise.resolve() : run({ action: "move", to }, collisions)),
+    /** Moves the notes to the target reviewed, never to one picked after it. */
+    move: () => (target === null ? Promise.resolve() : run({ action: "move", to: target.id }, collisions)),
     remove: () => run({ action: "delete" }, []),
     close: () => setMoving(false),
   }
