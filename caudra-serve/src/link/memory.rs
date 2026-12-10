@@ -16,6 +16,7 @@ use caudra_agent::memory::sync::{
     self, Held, HubSync, MEMORY_SYNC_VERSION, NodeChange, NodeSync, Plan, Planned, Refusal,
     SharedMeta, SyncError, SyncFrame, read_frame, write_frame,
 };
+use caudra_agent::projects::sync as projects_sync;
 use caudra_config::LinkService;
 use caudra_link::control::{Control, MEMORY_FEATURE, Message};
 use caudra_link::identity::random_id;
@@ -819,6 +820,7 @@ impl NodeChannel {
     ) -> Result<(), SyncError> {
         let mut changed = sync::changed();
         write_frame(writer, &self.sync.hello()).await?;
+        let mut projects = projects_sync::changed();
         let Some(SyncFrame::Welcome { v, collections }) = frames.recv().await.transpose()? else {
             return Err(SyncError::Protocol(NO_WELCOME));
         };
@@ -833,6 +835,10 @@ impl NodeChannel {
                 () = &mut changed => {
                     changed = sync::changed();
                     self.wake(writer).await?;
+                }
+                () = &mut projects => {
+                    projects = projects_sync::changed();
+                    self.send_creates(writer).await?;
                 }
                 _ = rescans.tick() => self.wake(writer).await?,
             }
@@ -859,13 +865,7 @@ impl NodeChannel {
     /// Asks the hub to create each collection created here since, and
     /// sends the manifest of each collection it syncs.
     async fn wake(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
-        for create in off(&self.sync, NodeSync::creates).await? {
-            if let SyncFrame::Create { collection } = &create
-                && self.creating.insert(collection.name.clone())
-            {
-                write_frame(writer, &create).await?;
-            }
-        }
+        self.send_creates(writer).await?;
         for frame in off(&self.sync, NodeSync::detached_forgets).await? {
             if let SyncFrame::Forget {
                 id,
@@ -886,6 +886,20 @@ impl NodeChannel {
         }
         for collection in self.synced.clone() {
             self.manifest(collection, writer).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_creates(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        for create in off(&self.sync, NodeSync::creates).await? {
+            if let SyncFrame::Create { collection } = &create
+                && self.creating.insert(collection.name.clone())
+            {
+                write_frame(writer, &create).await?;
+            }
         }
         Ok(())
     }

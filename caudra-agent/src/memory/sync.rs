@@ -56,6 +56,7 @@ use caudra_storage::memory_sync::{
     Settle, Sibling, SyncLedger, SyncedNote,
 };
 use caudra_storage::project_identity::Target;
+use caudra_storage::project_registry::ProjectRegistryError;
 use event_listener::{Event, EventListener};
 use futures_lite::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use jiff::Timestamp;
@@ -737,7 +738,7 @@ impl HubSync {
         };
         let created = self.journal().collections().create_for(
             &collection,
-            &asked.draft(),
+            asked.draft(),
             match asked.created_by {
                 CreatedBy::Operator | CreatedBy::System => CreatedBy::Agent,
                 creator => creator,
@@ -746,6 +747,9 @@ impl HubSync {
         );
         match created {
             Ok(epoch) => Ok(Ok(epoch)),
+            Err(CollectionStoreError::Project(ProjectRegistryError::NotFound(_))) => {
+                Ok(Err(CreateRefusal::UnknownProject))
+            }
             Err(CollectionStoreError::NameTaken(_)) => Ok(Err(CreateRefusal::NameTaken)),
             Err(CollectionStoreError::CapReached) => Ok(Err(CreateRefusal::CapReached)),
             Err(
@@ -1631,13 +1635,17 @@ impl NodeSync {
     }
 
     /// Takes the hub's refusal to create `collection`, which stays on this
-    /// node unsynced and is never asked for again.
+    /// node. An unknown target project may still reach the hub.
     pub fn not_created(&self, collection: &str, reason: CreateRefusal) -> Result<(), SyncError> {
         if self
             .journal()
             .refuse_create(collection, &self.hub, reason)?
         {
-            warn!(%collection, hub = %self.hub, %reason, "the hub did not create a memory collection, which stays on this machine only");
+            if reason == CreateRefusal::UnknownProject {
+                debug!(%collection, hub = %self.hub, %reason, "memory collection create will retry");
+            } else {
+                warn!(%collection, hub = %self.hub, %reason, "the hub did not create a memory collection, which stays on this machine only");
+            }
         }
         Ok(())
     }

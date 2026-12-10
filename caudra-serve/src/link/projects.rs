@@ -617,6 +617,7 @@ impl NodeChannel {
     ) -> Result<(), ProjectsSyncError> {
         if let Some(settled) = off(&self.sync, move |sync| sync.take(frame, now_millis())).await? {
             self.in_flight.remove(&settled);
+            sync::tell_changed();
         }
         self.report(writer).await
     }

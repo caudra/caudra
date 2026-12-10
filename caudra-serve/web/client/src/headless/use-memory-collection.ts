@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { refusedOutcome, useMemoryRead } from "@/headless/use-memory-collections"
-import type { HubProject } from "@/hub-projects/api"
 import { shortProjectId } from "@/hub-projects/model"
-import type { CollectionFields, CollectionPatch, MemoryCollection, MemoryNote, MemoryOwner, MemoryTarget } from "@/memory/api"
+import type { CollectionFields, CollectionPatch, MemoryCollection, MemoryNote, MemoryOwner, MemoryTarget, TargetProject } from "@/memory/api"
 import { missingProject, projectProblem, saved, STALE_COLLECTION, subpathProblem } from "@/memory/text"
 import { useApp } from "@/store"
 
@@ -56,19 +55,19 @@ export function patchOf(collection: MemoryCollection, draft: FieldsDraft): Colle
   return patch
 }
 
-/** A project a target may name: `known` while the hub lists it, by its own id or one merged into it. */
+/** A project a target may name: `known` while the owner lists it, by its own id or one merged into it. */
 export interface ProjectChoice {
   id: string
   label: string
   known: boolean
 }
 
-/** The hub's projects by name, a shared name told apart by its id's end, then each id `targets` names that the hub
+/** The owner's projects by name, a shared name told apart by its id's end, then each id `targets` names that the owner
  * no longer lists, so a stored target still shows and can be removed. */
-export function projectChoices(projects: readonly Pick<HubProject, "id" | "name" | "aliases">[], targets: readonly TargetDraft[]): ProjectChoice[] {
+export function projectChoices(projects: readonly TargetProject[], targets: readonly TargetDraft[]): ProjectChoice[] {
   const named = new Map<string, number>()
   for (const project of projects) named.set(project.name, (named.get(project.name) ?? 0) + 1)
-  const label = (project: Pick<HubProject, "id" | "name">) => ((named.get(project.name) ?? 0) > 1 ? `${project.name} ${shortProjectId(project.id)}` : project.name)
+  const label = (project: TargetProject) => ((named.get(project.name) ?? 0) > 1 ? `${project.name} ${shortProjectId(project.id)}` : project.name)
   const choices = [...projects].sort((left, right) => left.name.localeCompare(right.name)).map((project) => ({ id: project.id, label: label(project), known: true }))
   const listed = new Set(choices.map((choice) => choice.id))
   for (const { project: id } of targets) {
@@ -80,15 +79,19 @@ export function projectChoices(projects: readonly Pick<HubProject, "id" | "name"
   return choices
 }
 
-/** What a target row may pick, listing the hub's projects on first use; null until they are listed or when they
- * cannot be. */
-export function useProjectChoices(targets: readonly TargetDraft[]): ProjectChoice[] | null {
-  const projects = useApp((state) => state.hubProjects)
-  const refresh = useApp((state) => state.refreshHubProjects)
+/** Reads choices from the same machine that checks the targets on save. */
+export function useProjectChoices(owner: MemoryOwner, targets: readonly TargetDraft[]): ProjectChoice[] | null {
+  const client = useApp((state) => state.memoryClient)
+  const [listed, setListed] = useState<{ owner: MemoryOwner; projects: TargetProject[] } | null>(null)
   useEffect(() => {
-    if (projects === null) void refresh()
-  }, [projects, refresh])
-  return useMemo(() => (projects === null ? null : projectChoices(projects.projects, targets)), [projects, targets])
+    const cancel = new AbortController()
+    void client.targetProjects(owner, cancel.signal).then(
+      (projects) => { if (!cancel.signal.aborted) setListed({ owner, projects }) },
+      () => { if (!cancel.signal.aborted) setListed(null) },
+    )
+    return () => cancel.abort()
+  }, [client, owner])
+  return useMemo(() => listed?.owner === owner ? projectChoices(listed.projects, targets) : null, [listed, owner, targets])
 }
 
 /** The notes whose name holds every word of `query`, by name. */
@@ -151,6 +154,7 @@ export function useMemoryCollection(owner: MemoryOwner, id: string) {
 
   return {
     client,
+    owner,
     view,
     detail,
     catalog: view.state === "ready" ? view.read.catalog : null,

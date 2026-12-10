@@ -22,6 +22,7 @@ use crate::memory_admin::{self, MemoryAdmin, Nodes};
 use crate::node::NodeState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/manage/memory/collections";
+pub(crate) const PROJECTS_PATH: &str = "/manage/memory/projects";
 pub(crate) const COLLECTION_PATH: &str = "/manage/memory/collections/{collection}";
 pub(crate) const NOTE_PATH: &str = "/manage/memory/collections/{collection}/notes/{name}";
 pub(crate) const BULK_PATH: &str = "/manage/memory/bulk";
@@ -31,6 +32,7 @@ pub(super) const WRITE_OPERATION: &str = "memory.write";
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
+        .route(PROJECTS_PATH, get(projects))
         .route(COLLECTIONS_PATH, get(list))
         .route(COLLECTION_PATH, get(read).patch(change))
         .route(
@@ -46,6 +48,12 @@ fn admin(state: &NodeState) -> MemoryAdmin {
 
 async fn list(State(state): State<Arc<NodeState>>) -> Response {
     memory_admin::list(admin(&state), Nodes::new()).await
+}
+
+async fn projects(State(state): State<Arc<NodeState>>) -> Response {
+    memory_admin::answered(
+        memory_admin::blocking(None, move || admin(&state).target_projects()).await,
+    )
 }
 
 async fn read(State(state): State<Arc<NodeState>>, Path(id): Path<String>) -> Response {

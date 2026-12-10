@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::fault::{self, Fault};
 use crate::memory_collections::{Collection, SCOPE_SEPARATOR};
 use crate::memory_sync::{Erasing, Erasure, Intent};
+use crate::project_registry::ProjectRegistry;
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
 use crate::{memory_index, memory_sync};
@@ -1065,6 +1066,10 @@ impl MemoryJournal {
 
     pub(crate) fn connection(&self) -> &Connection {
         self.database.connection()
+    }
+
+    pub(crate) fn project_registry(&self) -> ProjectRegistry<'_> {
+        self.database.project_registry()
     }
 
     /// Takes the write lock, waiting out other writers for the runtime

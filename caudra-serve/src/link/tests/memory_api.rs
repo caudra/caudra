@@ -79,6 +79,7 @@ const NO_SUCH_COLLECTION: &str = "nowhere";
 /// A project's state directory under the hub's `projects/`.
 const PROJECT: &str = "billing-0123456789abcdef";
 const PROJECTS_DIR: &str = "projects";
+const ALIASES_FIELD: &str = "aliases";
 const PROJECT_NAME: &str = "billing";
 const MEMORIES_DIR: &str = "memories";
 /// The hub a managed node mirrors a collection from, other than the hub
@@ -745,6 +746,33 @@ fn a_projects_own_memory_takes_notes_and_text_but_is_never_deleted() {
     let detail: CollectionDetail = parsed(&rig.send(Method::GET, &path, None));
     assert_eq!(detail.collection.meta.description, DESCRIPTION);
     assert_eq!(detail.notes.len(), 1);
+}
+
+#[test_case(false ; "locally_issued")]
+#[test_case(true ; "already_synced")]
+fn the_memory_target_list_contains_only_the_nodes_registered_projects(synced: bool) {
+    let linked = managed(TestNode::local(Arc::default()));
+    registered(&linked.rig);
+    let state = StateDir::from_path(linked.node.root().canonicalize().unwrap());
+    let database = SessionDatabase::open_state(&state.for_class(StateClass::Persistent)).unwrap();
+    let registry = database.project_registry();
+    let project = registry
+        .create(PROJECT_NAME, ProjectKind::Git, LOCAL_NODE, synced)
+        .unwrap();
+    let alias = registry
+        .create(TEAM, ProjectKind::Git, LOCAL_NODE, false)
+        .unwrap();
+    registry.merge(alias.id, project.id).unwrap();
+
+    let listed = linked
+        .rig
+        .send(Method::GET, &linked.path(manage::PROJECTS_PATH), None);
+
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(
+        parsed::<Value>(&listed),
+        json!({PROJECTS_DIR: [{ ID_FIELD: project.id, NAME_FIELD: PROJECT_NAME, ALIASES_FIELD: [alias.id] }]})
+    );
 }
 
 #[test]

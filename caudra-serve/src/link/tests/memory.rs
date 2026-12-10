@@ -13,17 +13,21 @@ use caudra_agent::memory::sync::{
     Held, MEMORY_SYNC_VERSION, NodeSync, Refusal, SharedMeta, SyncFrame, create_collection,
     read_frame, tell_changed, text_hash, write_frame,
 };
+use caudra_agent::projects::sync as projects_sync;
 use caudra_config::LinkService;
 use caudra_link::control::{Counter, MEMORY_FEATURE, Policy, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, OpenHeader};
-use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionMeta, CollectionPatch, CollectionStoreError,
     CreateRefusal, CreatedBy,
 };
 use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal};
 use caudra_storage::memory_sync::Queued;
+use caudra_storage::project_identity::Target;
+use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::{StateClass, StateDir};
 use futures_lite::io::AsyncWriteExt;
 use http::header::IF_MATCH;
 use http::{Method, StatusCode};
@@ -1423,6 +1427,95 @@ fn a_collection_a_node_creates_reaches_the_hub_before_its_notes(online: bool) {
     );
     let hub = node.journal().acceptance(FRESH).unwrap().unwrap().hub;
     assert!(node.journal().pending_creates(&hub).unwrap().is_empty());
+}
+
+#[test_case(false ; "after_projects_change")]
+#[test_case(true ; "edited_before_the_next_link")]
+fn an_unknown_project_create_retries_and_stores_the_canonical_target(relink: bool) {
+    let rig = sharing_hub();
+    let mut node = Node::paired(&rig);
+    joined(&rig, &node, &[TRAIL]);
+    let database =
+        SessionDatabase::open_state(&node.state().for_class(StateClass::Persistent)).unwrap();
+    let offered = database
+        .project_registry()
+        .create(TEAM, ProjectKind::Git, LOCAL_NODE, false)
+        .unwrap();
+    let target = Target {
+        project: offered.id,
+        subpath: Some(TRAIL.parse().unwrap()),
+    };
+    let first = if relink {
+        let earlier = database
+            .project_registry()
+            .create(TRAIL, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap();
+        Target {
+            project: earlier.id,
+            subpath: None,
+        }
+    } else {
+        target.clone()
+    };
+    create_collection(
+        &node.state(),
+        &collection(FRESH),
+        &CollectionDraft {
+            targets: vec![first],
+            ..CollectionDraft::default()
+        },
+        CreatedBy::Agent,
+    )
+    .unwrap();
+    eventually(NEVER_REFUSED, || {
+        node.journal().refused_creates().unwrap()
+            == [(FRESH.to_owned(), CreateRefusal::UnknownProject.to_string())]
+    });
+    assert!(
+        collection_lines(&node.state())
+            .unwrap()
+            .contains(CreateRefusal::UnknownProject.as_str())
+    );
+    assert!(hub_row(&rig, FRESH).is_none());
+    if relink {
+        node.unlink(&rig);
+        let journal = node.journal();
+        let rows = journal.collections();
+        let scope = collection(FRESH).scope();
+        let revision = rows.get(&scope).unwrap().unwrap().revision;
+        rows.update(
+            &scope,
+            revision,
+            &CollectionPatch {
+                targets: Some(vec![target.clone()]),
+                ..CollectionPatch::default()
+            },
+            true,
+        )
+        .unwrap();
+    }
+    let hub =
+        SessionDatabase::open_state(&rig.hub_state().for_class(StateClass::Persistent)).unwrap();
+    let registry = hub.project_registry();
+    let canonical = registry
+        .create(TEAM, ProjectKind::Git, LOCAL_NODE, true)
+        .unwrap()
+        .id;
+    registry.add_alias(offered.id, canonical).unwrap();
+    if relink {
+        node.link(&rig);
+    } else {
+        projects_sync::tell_changed();
+    }
+    eventually(NEVER_MIRRORED, || node.mirrors(FRESH));
+    assert_eq!(
+        hub_row(&rig, FRESH).unwrap().targets,
+        [Target {
+            project: canonical,
+            ..target
+        }]
+    );
+    assert!(node.journal().refused_creates().unwrap().is_empty());
 }
 
 #[test]

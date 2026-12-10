@@ -176,7 +176,7 @@ function Settings({ page }: { page: MemoryCollectionPage }) {
   return (
     <section aria-label={SETTINGS} className="flex flex-col gap-3" data-testid="memory-settings">
       {mirrored && <Notice tone="info" data-testid="memory-mirrored-notice">{SYNCED_DETAIL}</Notice>}
-      <CollectionFields form={page.form} local={detail.kind === "local"} readOnly={readOnly} />
+      <CollectionFields owner={page.owner} form={page.form} local={detail.kind === "local"} readOnly={readOnly} />
       {page.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="memory-settings-notice">{page.notice}</p>}
       {page.problem && (
         <Notice
