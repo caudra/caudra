@@ -15,12 +15,14 @@ use caudra_storage::memory_collections::{
     CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
 };
 use caudra_storage::memory_journal::MemoryJournal;
+use caudra_storage::memory_placement::UNATTENDED_POLICY;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
-use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
 use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
 use http::{Method, StatusCode};
+use rusqlite::Connection;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -242,6 +244,81 @@ fn placement_review_get_uses_only_existing_bindings_and_aliases() {
     assert_eq!(snapshot(), before);
 }
 
+#[test_case(false ; "hub")]
+#[test_case(true ; "managed_node")]
+fn placement_review_requires_current_tab_and_can_replace_legacy_job_without_worker(node: bool) {
+    let hub;
+    let linked;
+    let (rig, state, detail) = if node {
+        linked = managed(TestNode::local(Arc::default()));
+        let state = StateDir::from_path(linked.node.root().canonicalize().unwrap());
+        NodeSync::open(state.clone(), MIRRORED_FROM.to_owned())
+            .unwrap()
+            .adopt(&SharedMeta {
+                revision: FIRST_REVISION,
+                ..asked(TEAM)
+            })
+            .unwrap();
+        (
+            &linked.rig,
+            state,
+            on_node(&linked, manage::COLLECTION_PATH),
+        )
+    } else {
+        hub = sharing_hub();
+        assert_eq!(
+            create(&hub, json!({"name":TEAM,"everywhere":true})).status,
+            StatusCode::CREATED
+        );
+        (&hub, hub.hub_state(), collection_path(TEAM))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    caudra_agent::memory::visibility::session_resolver(&state).project_for(dir.path());
+    let path = format!("{detail}/placement-review");
+    let revision = parsed::<CollectionDetail>(&rig.send(Method::GET, &detail, None))
+        .collection
+        .meta
+        .revision
+        .to_string();
+    let start = |body| rig.matching(Method::POST, &path, &revision, Some(body));
+    let read = || {
+        parsed::<Value>(&rig.send(
+            Method::GET,
+            &format!("{path}?project={}", dir.path().display()),
+            None,
+        ))
+    };
+    for request in [
+        json!({"project":dir.path()}),
+        json!({"project":dir.path(), "policy":"unknown"}),
+    ] {
+        let body = refused(
+            &start(request),
+            StatusCode::CONFLICT,
+            "placement_policy_changed",
+        );
+        assert!(
+            body[ERROR_FIELD]
+                .as_str()
+                .unwrap()
+                .contains("Reload this page")
+        );
+        assert!(read()["review"].is_null());
+    }
+    let current = || {
+        let reply = start(json!({"project":dir.path(), "policy":UNATTENDED_POLICY}));
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        parsed::<Value>(&reply)["review"].clone()
+    };
+    let job = current()["id"].as_i64().unwrap();
+    let db = Connection::open(state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
+    db.execute("UPDATE memory_placement_jobs SET spec=json_set(spec,'$.policy','obsolete'),status='running' WHERE id=?1", [job]).unwrap();
+    assert_eq!(read()["review"]["status"], "stale");
+    let fresh = current();
+    assert_eq!(fresh["status"], "queued");
+    assert_ne!(fresh["id"], job);
+}
+
 #[test]
 fn placement_review_selects_one_visible_project_and_does_not_apply_its_draft() {
     let rig = sharing_hub();
@@ -266,7 +343,7 @@ fn placement_review_selects_one_visible_project_and_does_not_apply_its_draft() {
         Method::POST,
         &path,
         &revision,
-        Some(json!({"project":"not-an-option"})),
+        Some(json!({"project":"not-an-option", "policy":UNATTENDED_POLICY})),
     );
     assert_ne!(rejected.status, StatusCode::OK);
     let scheduled = rig.matching(Method::POST, &path, &revision, Some(start));
@@ -292,7 +369,7 @@ fn placement_review_selects_one_visible_project_and_does_not_apply_its_draft() {
     assert_eq!(listed(&rig, ID_FIELD, FRESH).meta.description, DESCRIPTION);
 
     let schedule = |draft| rig.matching(Method::POST, &path, &revision, Some(draft));
-    let another = json!({"project": first.path(), "draft": {"belongs": "signed releases"}});
+    let another = json!({"project": first.path(), "policy":UNATTENDED_POLICY, "draft": {"belongs": "signed releases"}});
     let queued: Value = parsed(&schedule(another.clone()));
     assert_eq!(queued["review"]["preview"], true);
     assert_ne!(queued["review"]["id"], id);
@@ -304,7 +381,9 @@ fn placement_review_selects_one_visible_project_and_does_not_apply_its_draft() {
         parsed::<Value>(&rig.send(Method::GET, &format!("{selected}&job={id}"), None))["review"]["status"],
         "superseded"
     );
-    let real: Value = parsed(&schedule(json!({"project":first.path()})));
+    let real: Value = parsed(&schedule(
+        json!({"project":first.path(),"policy":UNATTENDED_POLICY}),
+    ));
     assert_eq!(real["review"]["preview"], false);
     assert_eq!(real["reason"], "new");
     assert_eq!(real["up_to_date"], false);
@@ -366,7 +445,7 @@ fn placement_review_keeps_first_edit_diff_separate_from_incremental_work() {
             Some(body),
         )
     };
-    let real = || parsed::<Value>(&start(json!({"project":cwd})));
+    let real = || parsed::<Value>(&start(json!({"project":cwd,"policy":UNATTENDED_POLICY})));
     let scheduled = real();
     let job = scheduled["review"]["id"].as_i64().unwrap();
     let diff = json!([{"field":"description","before":DESCRIPTION,"after":OTHER_DESCRIPTION}]);

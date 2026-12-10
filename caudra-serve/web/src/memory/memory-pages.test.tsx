@@ -147,27 +147,32 @@ const placement = { projects: [{ id: BILLING, label: BILLING_NAME }], project: B
 for (const fresh of [true, false]) test(`pinned job uses current note freshness after completion: ${fresh}`, async () => {
   const job = { id: 8, preview: false, status: "queued", total: 14, reviewed: 0, moved: 0, proposed: 0, skipped: 0, failed: 0 }
   await mountCollection(HUB_MEMORY, WORK.id, {
-    read: (path) => path === REVIEW_PATH ? Response.json(placement) : path.startsWith(`${REVIEW_PATH}?`) ? Response.json({ ...placement, up_to_date: fresh, reason: "new", current_reason: fresh ? "unchanged" : "manual", current_changes: [], review: { ...job, reviewed: job.total, status: "completed" } }) : null,
+    read: (path) => path === REVIEW_PATH ? Response.json(placement) : path.startsWith(`${REVIEW_PATH}?`) ? Response.json({ ...placement, up_to_date: fresh, reason: "new", current_reason: fresh ? "unchanged" : "manual", current_changes: [], review: { ...job, reviewed: job.total, moved: 3, proposed: 2, status: "completed" } }) : null,
     write: () => Response.json({ ...placement, review: job }),
   })
   await click(testId("memory-review-placement"))
   await click(testId("placement-start"))
   expect(testId("placement-progress")?.textContent?.includes("Up to date")).toBe(fresh)
+  expect(testId("placement-progress")?.textContent).toContain("3 moved · 2 proposed")
   expect(testId("placement-start") === null).toBe(fresh)
 })
 
-test("placement shows the rule diff and starts only after the operator chooses review", async () => {
+test("a stale real review shows its counts and can start fresh with the policy shown to the operator", async () => {
+  const legacy = { id: 7, preview: false, status: "stale", total: 14, reviewed: 5, moved: 1, proposed: 2, skipped: 0, failed: 0 }
   const { sent } = await mountCollection(HUB_MEMORY, WORK.id, {
-    read: (path) => path === REVIEW_PATH ? Response.json(placement) : null,
+    read: (path) => path === REVIEW_PATH ? Response.json({ ...placement, review: legacy }) : null,
     write: () => Response.json({ ...placement, review: { id: 8, preview: false, status: "queued", total: 14, reviewed: 0, moved: 0, proposed: 0, skipped: 0, failed: 0 } }),
   })
   await click(testId("memory-review-placement"))
   const dialog = testId("memory-placement")!
+  expect(dialog.textContent).toContain("moves notes automatically")
+  expect(dialog.textContent).toContain("without per-note approval")
   expect(dialog.textContent).toContain("− Local paths")
   expect(dialog.textContent).toContain("+ Local paths and temporary status")
+  expect(dialog.textContent).toContain("5 of 14 reviewed · 1 moved · 2 proposed")
   expect(sent).toHaveLength(0)
   await click(testId("placement-start"))
-  expect(sent.map(({ path, ifMatch, body }) => [path, ifMatch, body])).toEqual([[REVIEW_PATH, '"1"', { project: BILLING }]])
+  expect(sent.map(({ path, ifMatch, body }) => [path, ifMatch, body])).toEqual([[REVIEW_PATH, '"1"', { project: BILLING, policy: "configured-audience-v1" }]])
   expect(testId("placement-progress")!.textContent).toContain("0 of 14 reviewed")
   expect(testId("placement-start")).toBeNull()
 })
@@ -183,6 +188,7 @@ test("starting while a different preview is running shows that job without start
   await click(testId("placement-start"))
   expect(reads).toContain(poll)
   expect(testId("placement-progress")?.textContent).toContain("This request has not started")
+  expect(testId("placement-progress")?.textContent).toContain("Preview: 5 of 14 reviewed · 0 moved · 1 proposed")
   expect(testId("placement-start")).toBeNull()
   expect(sent).toHaveLength(1)
 })
@@ -400,6 +406,7 @@ test("clearing sensitive previews the draft without saving it, then requires exp
   expect(testId("memory-audience-impact")!.textContent).toContain("1 note")
   expect(sent).toHaveLength(0)
   await click(testId("memory-audience-review"))
+  expect(testId("memory-placement")?.textContent).toContain("This preview only proposes moves")
   expect(testId("placement-progress")).toBeNull()
   await click(testId("placement-start"))
   expect(reads).toContain(poll)

@@ -134,8 +134,10 @@ const placementSchema = z.object({
   }).nullable(),
 })
 export type PlacementStatus = z.infer<typeof placementSchema>
+export const UNATTENDED_POLICY = "configured-audience-v1"
 export interface PlacementRequest {
   project: string
+  policy?: typeof UNATTENDED_POLICY
   draft?: CollectionPatch
   add_nodes?: string[]
   remove_nodes?: string[]

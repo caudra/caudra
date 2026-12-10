@@ -82,24 +82,3 @@ pub fn catalog(state: &StateDir, cwd: &Path) -> Result<Catalog, MemoryError> {
     }
     Ok(catalog)
 }
-
-/// A narrowing must be provable: uncertain target/alias overlaps and remote
-/// audiences cost a proposal, never an unsolicited disclosure.
-pub fn widens(from: &Row, to: &Row) -> bool {
-    match (from.place(), to.place()) {
-        (Place::Project, Place::Collection(_)) => true,
-        _ if from.meta.sensitive && !to.meta.sensitive => true,
-        (_, Place::Project) => true,
-        _ => {
-            to.mirrored
-                || !to.members.is_subset(&from.members)
-                || (!from.meta.everywhere
-                    && (to.meta.everywhere
-                        || !to
-                            .meta
-                            .targets
-                            .iter()
-                            .all(|target| from.meta.targets.contains(target))))
-        }
-    }
-}

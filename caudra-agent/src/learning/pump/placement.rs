@@ -6,7 +6,7 @@ use crate::learning::apply::{Evidence, RunCounts};
 use crate::learning::dream::{
     self, Dreamer, Place, ShownNote,
     collections::{CollectionGround, Seen},
-    placement::{Catalog, catalog, widens},
+    placement::{Catalog, catalog},
     report::{DreamReport, validate},
 };
 use crate::learning::runner;
@@ -178,9 +178,8 @@ impl Batch {
                     "skipped"
                 }
                 Some(to) => {
-                    // Lower just this move through the ordinary dream validator:
-                    // foreign provenance, operator edits and mirror restrictions
-                    // all retain their existing approval/conflict semantics.
+                    // Reuse dream move validation, not ordinary dream approval policy:
+                    // the configured audience authorizes this exact-image transfer.
                     let report = DreamReport {
                         ops: vec![
                             json!({"op":"move","name":note.name,"from":from.label(),"to":to.label()}),
@@ -208,12 +207,7 @@ impl Batch {
                             counts.skipped += 1;
                             continue;
                         }
-                        op.proposal |= self.work.spec.preview
-                            || from.mirrored
-                            || widens(from, to)
-                            || [from, to].iter().any(|r| {
-                                r.place() == Place::Project && r.meta.operator_edited_ms.is_some()
-                            });
+                        op.proposal = self.work.spec.preview;
                         match dream::apply_op(&self.stores, &op, idx, dreamer) {
                             Ok(true) if op.proposal => "proposed",
                             Ok(true) => "moved",
@@ -391,7 +385,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::{Batch, Choice, Choices, Dreamer, Place, catalog};
-    use crate::learning::dream::{accept_op, accept_op_edits, placement::may_inspect};
+    use crate::learning::dream::{accept_op, accept_op_edits, placement::may_inspect, revert_run};
     use crate::memory::store::{MemoryStore, now_ms};
     use caudra_storage::{
         StateDir,
@@ -401,7 +395,56 @@ mod tests {
         memory_placement::ReviewSpec,
     };
     use serde_json::json;
+    use std::path::Path;
     use tempfile::TempDir;
+    use test_case::test_case;
+
+    fn review(
+        state: &StateDir,
+        cwd: &Path,
+        focus: &str,
+        preview: bool,
+    ) -> (LearningStore, i64, Batch) {
+        let rows = catalog(state, cwd).unwrap();
+        let binding = crate::projects::binding_location(cwd).0;
+        let row = &rows[focus];
+        let scopes = rows.keys().cloned().collect::<Vec<_>>();
+        let journal = MemoryJournal::open(state).unwrap();
+        let project = cwd.to_str().unwrap();
+        let spec = ReviewSpec {
+            metadata: row.metadata(),
+            changes: json!([]),
+            reason: "manual".into(),
+            preview,
+            add_nodes: vec![],
+        };
+        journal
+            .start_placement(
+                &row.meta,
+                project,
+                &scopes,
+                &journal.checkout_authority(&scopes, &binding).unwrap(),
+                &binding,
+                &spec,
+            )
+            .unwrap()
+            .unwrap();
+        let learning = LearningStore::open(state).unwrap();
+        let run = learning
+            .begin_placement(project, "worker", now_ms(), 60000, 0, project)
+            .unwrap()
+            .unwrap()
+            .id;
+        assert!(!may_inspect(state, cwd, &learning, run));
+        let batch = Batch::prepare(
+            state,
+            cwd,
+            journal.pending_placement(project).unwrap().unwrap(),
+            run,
+        )
+        .unwrap();
+        (learning, run, batch)
+    }
 
     #[test]
     fn placement_review_revocation_uses_marked_ancestor_of_nested_session() {
@@ -417,45 +460,10 @@ mod tests {
         local
             .write("nested.md", "reviewed", &EntryOrigin::External)
             .unwrap();
-        let rows = catalog(&state, &cwd).unwrap();
         let binding = binding_location(&cwd).0;
         assert_eq!(binding, binding_location(checkout.path()).0);
         assert_ne!(local.scope(), crate::memory::store::project_scope(&binding));
-        let row = &rows[local.scope()];
-        let scopes = rows.keys().cloned().collect::<Vec<_>>();
-        let journal = MemoryJournal::open(&state).unwrap();
-        let project = cwd.to_str().unwrap();
-        let spec = ReviewSpec {
-            metadata: row.metadata(),
-            changes: json!([]),
-            reason: "manual".into(),
-            preview: false,
-            add_nodes: vec![],
-        };
-        journal
-            .start_placement(
-                &row.meta,
-                project,
-                &scopes,
-                &journal.checkout_authority(&scopes, &binding).unwrap(),
-                &binding,
-                &spec,
-            )
-            .unwrap()
-            .unwrap();
-        let learning = LearningStore::open(&state).unwrap();
-        let run = learning
-            .begin_placement(project, "worker", now_ms(), 60000, 0, project)
-            .unwrap()
-            .unwrap()
-            .id;
-        let batch = Batch::prepare(
-            &state,
-            &cwd,
-            journal.pending_placement(project).unwrap().unwrap(),
-            run,
-        )
-        .unwrap();
+        let (learning, run, batch) = review(&state, &cwd, local.scope(), true);
         let choices = Choices {
             placements: batch
                 .shown
@@ -488,8 +496,88 @@ mod tests {
         );
     }
 
-    #[test]
-    fn placement_review_moves_exact_image_and_forgets_both_halves_of_open_proposal() {
+    enum Conflict {
+        Mirror,
+        Preview,
+        Replaced,
+        Occupied,
+        Audience,
+    }
+
+    #[test_case(Conflict::Mirror ; "hub_owned_endpoint")]
+    #[test_case(Conflict::Preview ; "durable_preview_despite_worker_requesting_apply")]
+    #[test_case(Conflict::Replaced ; "source_changed_away_and_back")]
+    #[test_case(Conflict::Occupied ; "arrival_taken_after_review")]
+    #[test_case(Conflict::Audience ; "membership_changed_after_review")]
+    fn placement_review_skips_unsafe_unattended_moves(conflict: Conflict) {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let state = StateDir::from_path(root.path().to_owned());
+        let local = MemoryStore::for_cwd(&state, cwd.path()).unwrap();
+        let shared = MemoryStore::global(&state, &Collection::fallback()).unwrap();
+        let journal = MemoryJournal::open(&state).unwrap();
+        if matches!(conflict, Conflict::Mirror) {
+            journal
+                .accept_collection("default", "hub", now_ms())
+                .unwrap();
+            assert!(journal.mirrors("default").unwrap());
+        }
+        let name = "reviewed.md";
+        local
+            .write(name, "original", &EntryOrigin::External)
+            .unwrap();
+        let (learning, run, mut batch) = review(
+            &state,
+            cwd.path(),
+            local.scope(),
+            matches!(conflict, Conflict::Preview),
+        );
+        match conflict {
+            Conflict::Preview => batch.work.spec.preview = false,
+            Conflict::Occupied => {
+                shared
+                    .write(name, "occupied", &EntryOrigin::External)
+                    .unwrap();
+            }
+            Conflict::Replaced => {
+                for body in ["changed", "original"] {
+                    local.write(name, body, &EntryOrigin::External).unwrap();
+                }
+            }
+            Conflict::Audience => {
+                journal.add_sync_member("default", "new-member").unwrap();
+            }
+            Conflict::Mirror => (),
+        }
+        let choices = Choices {
+            placements: vec![Choice {
+                item: 0,
+                to: "default".into(),
+            }],
+        };
+        let counts = batch
+            .apply(
+                Some(&choices),
+                &Dreamer {
+                    run_id: run,
+                    owner: "worker",
+                    model: "test",
+                    state: &state,
+                },
+            )
+            .unwrap();
+        assert_eq!((counts.skipped, counts.awaiting, counts.applied), (1, 0, 0));
+        assert!(learning.edits(run).unwrap().is_empty());
+        assert_eq!(local.file(name).unwrap().as_deref(), Some("original"));
+        assert_eq!(
+            shared.file(name).unwrap().as_deref(),
+            matches!(conflict, Conflict::Occupied).then_some("occupied")
+        );
+    }
+
+    #[test_case(false ; "normal_moves_exact_images_and_can_revert")]
+    #[test_case(true ; "preview_preserves_files_and_forget_scrubs_paired_proposal")]
+    fn placement_review_moves_or_proposes_according_to_its_mode(preview: bool) {
         const RAW: &str = "---\ntags: [retain]\n---\n# Original\r\n";
         let root = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
@@ -499,6 +587,11 @@ mod tests {
         let a = MemoryStore::global(&state, &Collection::fallback()).unwrap();
         let b = MemoryStore::global(&state, &Collection::new("other").unwrap()).unwrap();
         let origin = EntryOrigin::Learner(1);
+        local
+            .write("authored.md", RAW, &EntryOrigin::External)
+            .unwrap();
+        let journal = MemoryJournal::open(&state).unwrap();
+        journal.add_sync_member("other", "peer").unwrap();
         for name in ["auto.md", "offer.md", "duplicate.md", "bad.md"] {
             a.write(name, RAW, &origin).unwrap();
         }
@@ -506,46 +599,14 @@ mod tests {
         local
             .write(ambiguous, "unrelated local note", &origin)
             .unwrap();
-        let rows = catalog(&state, cwd).unwrap();
-        let focus = &rows[a.scope()];
-        let scopes = rows.keys().cloned().collect::<Vec<_>>();
-        let journal = MemoryJournal::open(&state).unwrap();
-        let project = cwd.to_str().unwrap();
-        let spec = ReviewSpec {
-            metadata: focus.metadata(),
-            changes: json!([]),
-            reason: "manual".into(),
-            preview: false,
-            add_nodes: vec![],
-        };
-        journal
-            .start_placement(
-                &focus.meta,
-                project,
-                &scopes,
-                &journal
-                    .checkout_authority(&scopes, &crate::projects::binding_location(cwd).0)
-                    .unwrap(),
-                &crate::projects::binding_location(cwd).0,
-                &spec,
-            )
-            .unwrap()
-            .unwrap();
-        let learning = LearningStore::open(&state).unwrap();
-        let run = learning
-            .begin_placement(project, "worker", now_ms(), 60000, 0, project)
-            .unwrap()
-            .unwrap()
-            .id;
-        assert!(!may_inspect(&state, cwd, &learning, run));
-        let work = journal.pending_placement(project).unwrap().unwrap();
-        let batch = Batch::prepare(&state, cwd, work, run).unwrap();
+        let (learning, run, batch) = review(&state, cwd, a.scope(), preview);
         assert!(!batch.prompt().contains("unrelated local note"));
         let mut choices = Choices { placements: vec![] };
         let mut offer = 0;
         for (&idx, n) in &batch.shown {
             let to = match n.name.as_str() {
                 "auto.md" => "other",
+                "authored.md" => "default",
                 "offer.md" => {
                     offer = idx;
                     "local"
@@ -582,27 +643,45 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!((counts.applied, counts.awaiting, counts.failed), (1, 1, 2));
-        assert_eq!(b.file("auto.md").unwrap().as_deref(), Some(RAW));
+        let store_for = |p: &Place| p.store(&state, cwd);
+        assert_eq!(
+            (counts.applied, counts.awaiting, counts.failed),
+            if preview { (0, 3, 2) } else { (3, 0, 2) }
+        );
         assert_eq!(
             local.file(ambiguous).unwrap().as_deref(),
             Some("unrelated local note")
         );
-        assert_eq!(learning.edits(run).unwrap().len(), 4);
         let edits = learning.edits(run).unwrap();
+        assert_eq!(edits.len(), 6);
+        if !preview {
+            for (name, from, to) in [
+                ("auto.md", &a, &b),
+                ("offer.md", &a, &local),
+                ("authored.md", &local, &a),
+            ] {
+                assert!(from.file(name).unwrap().is_none());
+                assert_eq!(to.file(name).unwrap().as_deref(), Some(RAW));
+            }
+            assert_eq!(revert_run(&learning, run, &store_for).unwrap(), (3, 0));
+            assert_eq!(local.file("authored.md").unwrap().as_deref(), Some(RAW));
+            assert!(a.file("authored.md").unwrap().is_none());
+            return;
+        }
+        assert!(b.file("auto.md").unwrap().is_none());
+        assert!(a.file("authored.md").unwrap().is_none());
         let offer_rows: Vec<_> = edits
             .into_iter()
             .filter(|e| e.op == Some(offer as i64))
             .collect();
         assert_eq!(offer_rows.len(), 2);
-        let store_for = |p: &Place| p.store(&state, cwd);
         for half in offer_rows.chunks(1) {
             assert!(!accept_op_edits(&learning, run, offer as i64, half, &store_for).unwrap());
         }
         assert_eq!(a.file("offer.md").unwrap().as_deref(), Some(RAW));
         assert!(local.file("offer.md").unwrap().is_none());
         interrupted_offer_and_forget(&state, &a, &local, &offer_rows);
-        assert_eq!(learning.edits(run).unwrap().len(), 2);
+        assert_eq!(learning.edits(run).unwrap().len(), 4);
         assert!(!accept_op_edits(&learning, run, offer as i64, &offer_rows, &store_for).unwrap());
         assert!(
             !accept_op(&learning, run, offer as i64, &|p: &Place| p
