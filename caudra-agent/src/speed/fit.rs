@@ -1,18 +1,23 @@
-//! How fast an endpoint answers, as six rates fitted to its timed responses.
+//! How fast an endpoint answers, as seven rates fitted to its timed responses.
 //!
 //! A response of `u` uncached prompt tokens (fresh input and cache writes)
 //! after `r` cached ones, which decodes `h` hidden reasoning tokens before its
 //! first visible token and `n` visible tokens from it on, is expected to take
 //!
-//! - until its first visible token: `o + c·u + d·u·(r + u/2)/1000 + e·r + a·h + b·h·(C + h/2)/1000`
+//! - until its first visible token: `o + c·u + d·u·(r + u/2)/1000 + e·r + g·h + b·h·(C + h/2)/1000`
 //! - from its first to its last content: `(n - 1)·(a + b·(C + h + n/2)/1000)`
 //!
 //! where `C = u + r`: an overhead `o`, a cost per prefilled token `c` that
 //! grows by `d` for every thousand tokens already in context, a cost per
-//! cached token `e`, and a cost per decoded token `a` that grows by `b` for
-//! every thousand tokens in context. Every rate is in seconds per token. All
-//! reasoning a response reports counts as hidden, even when the provider
-//! streamed a summary of it: the summary is not what the model decoded.
+//! cached token `e`, a cost per decoded token `a` that grows by `b` for every
+//! thousand tokens in context, and a cost per hidden reasoning token `g` that
+//! grows by `b` too. Every rate is in seconds per token. All reasoning a
+//! response reports counts as hidden, even when the provider streamed a
+//! summary of it: the summary is not what the model decoded. Hidden reasoning
+//! has a rate of its own because a provider may count fewer reasoning tokens
+//! than it decoded, or decode them apart from the answer: OpenAI's reasoning
+//! models take several times as long per reported reasoning token as per
+//! visible one, which a shared rate would push onto the prefill.
 //!
 //! The rates minimise the squared relative error of every observation, so a
 //! ten-second answer counts as much as a one-second one, plus a pull toward a
@@ -41,12 +46,14 @@ use caudra_storage::speed_samples::{
 use serde::{Serialize, Serializer};
 
 pub const MAX_FIT_SAMPLES: usize = MAX_SAMPLES_PER_ENDPOINT;
-const PARAMETERS: usize = 6;
+const PARAMETERS: usize = 7;
 const OVERHEAD: usize = 0;
 const PREFILL: usize = 1;
 const PREFILL_CONTEXT: usize = 2;
+const CACHED: usize = 3;
 const DECODE: usize = 4;
 const DECODE_CONTEXT: usize = 5;
+const REASONING: usize = 6;
 /// Each flat rate and the rate it grows by with context.
 const CONTEXT_TERMS: [(usize, usize); 2] = [(PREFILL, PREFILL_CONTEXT), (DECODE, DECODE_CONTEXT)];
 /// Every subset of the rates the fit may leave free.
@@ -63,7 +70,8 @@ const BUFFERED_MAX_EVENTS: u32 = 2;
 const BUFFERED_MAX_MICROS_PER_TOKEN: f64 = 50.0;
 /// Newest responses that decide whether an endpoint buffers.
 const BUFFERED_WINDOW: usize = 20;
-/// Newest responses whose prompt sizes give the reference context.
+/// Newest responses whose prompt and reasoning sizes give the reference
+/// request.
 const REFERENCE_WINDOW: usize = 50;
 /// Decoded tokens at which a decode observation counts half as much as a
 /// first-token one.
@@ -73,11 +81,21 @@ const HEAD_WEIGHT: f64 = 0.1;
 /// Shorter observations are clock noise.
 const MIN_OBSERVED_SECONDS: f64 = 0.001;
 /// A generic hosted model: half a second to answer, 5,000 prefilled and
-/// 50,000 cached tokens a second, 60 decoded tokens a second, and no
-/// slowdown with context.
-const GENERIC: [f64; PARAMETERS] = [0.5, 1.0 / 5_000.0, 0.0, 1.0 / 50_000.0, 1.0 / 60.0, 0.0];
+/// 50,000 cached tokens a second, 60 decoded tokens a second, visible or
+/// reasoning, and no slowdown with context.
+const GENERIC: [f64; PARAMETERS] = [
+    0.5,
+    1.0 / 5_000.0,
+    0.0,
+    1.0 / 50_000.0,
+    1.0 / 60.0,
+    0.0,
+    1.0 / 60.0,
+];
 /// How far each rate plausibly strays from the prior. The context terms
-/// scale to a rate that doubles at 100,000 tokens of context.
+/// scale to a rate that doubles at 100,000 tokens of context. A reported
+/// reasoning token may stand for several decoded ones, so its rate may stray
+/// as far as ten a second.
 const PRIOR_SCALES: [f64; PARAMETERS] = [
     0.5,
     1.0 / 5_000.0,
@@ -85,12 +103,13 @@ const PRIOR_SCALES: [f64; PARAMETERS] = [
     1.0 / 50_000.0,
     1.0 / 60.0,
     1.0 / 6_000.0,
+    1.0 / 10.0,
 ];
 /// About how many fresh observations the prior is worth for each rate. The
 /// flat rates are pulled at the reference context, which responses of one
 /// size alone pin, so the context terms need less and stay near their prior
 /// unless responses of other sizes say otherwise.
-const PRIOR_STRENGTH: [f64; PARAMETERS] = [0.25, 0.25, 0.05, 0.25, 0.25, 0.05];
+const PRIOR_STRENGTH: [f64; PARAMETERS] = [0.25, 0.25, 0.05, 0.25, 0.25, 0.05, 0.25];
 const HUBER_ROUNDS: usize = 3;
 const HUBER_K: f64 = 1.345;
 const MAD_TO_SIGMA: f64 = 1.4826;
@@ -125,6 +144,8 @@ pub struct Theta {
     pub cached: f64,
     pub decode: f64,
     pub decode_context: f64,
+    /// Per hidden reasoning token, before the first visible one.
+    pub reasoning: f64,
 }
 
 impl Theta {
@@ -136,6 +157,7 @@ impl Theta {
             self.cached,
             self.decode,
             self.decode_context,
+            self.reasoning,
         ]
     }
 }
@@ -149,6 +171,7 @@ impl From<[f64; PARAMETERS]> for Theta {
             cached,
             decode,
             decode_context,
+            reasoning,
         ]: [f64; PARAMETERS],
     ) -> Self {
         Self {
@@ -158,6 +181,7 @@ impl From<[f64; PARAMETERS]> for Theta {
             cached,
             decode,
             decode_context,
+            reasoning,
         }
     }
 }
@@ -266,6 +290,8 @@ pub struct EndpointSpeed {
     pub newest_age: Option<Duration>,
     /// Median prompt tokens of the recent responses.
     pub reference_context: u64,
+    /// Median hidden reasoning tokens of the recent responses.
+    pub reference_reasoning: u64,
 }
 
 /// A request to estimate, in tokens.
@@ -368,6 +394,7 @@ impl EndpointSpeed {
             covariance: None,
             newest_age: None,
             reference_context: 0,
+            reference_reasoning: 0,
         }
     }
 
@@ -388,7 +415,9 @@ impl EndpointSpeed {
         self.rates_at(self.reference_context)
     }
 
-    pub fn bands_at(&self, context_tokens: u64) -> Option<Bands> {
+    /// The bands at `context_tokens` of uncached prompt, the first token's
+    /// after `reasoning_tokens` of hidden reasoning.
+    pub fn bands_at(&self, context_tokens: u64, reasoning_tokens: u64) -> Option<Bands> {
         let thousands = context_tokens as f64 / TOKENS_PER_THOUSAND;
         let per_token = |flat: usize, growth: usize| {
             let mut row = [0.0; PARAMETERS];
@@ -404,7 +433,7 @@ impl EndpointSpeed {
         let first_token = Shape {
             uncached: context_tokens as f64,
             cached: 0.0,
-            hidden: 0.0,
+            hidden: reasoning_tokens as f64,
             decoded: 1.0,
         }
         .first_token_row();
@@ -420,7 +449,7 @@ impl EndpointSpeed {
     }
 
     pub fn reference_bands(&self) -> Option<Bands> {
-        self.bands_at(self.reference_context)
+        self.bands_at(self.reference_context, self.reference_reasoning)
     }
 
     /// The 80% interval of `row · θ` in seconds: log-normal around a positive
@@ -450,13 +479,13 @@ impl EndpointSpeed {
     }
 
     /// Time to the first visible token of a prompt of the reference context,
-    /// none of it cached.
+    /// none of it cached, after the reference reasoning.
     pub fn reference_ttft(&self) -> Option<Duration> {
         self.predict(&Request {
             uncached: self.reference_context,
             cached: 0,
             expected_output: 1,
-            expected_reasoning: 0,
+            expected_reasoning: self.reference_reasoning,
         })
         .map(|prediction| prediction.ttft)
     }
@@ -514,7 +543,7 @@ pub fn summarize(
             (-age_ms / half_life_ms).exp2()
         })
         .collect();
-    let reference_context = reference_context(&newest_first);
+    let (reference_context, reference_reasoning) = reference_request(&newest_first);
     let mut observations = Vec::with_capacity(newest_first.len() * 2);
     let mut newest_timed = None;
     let mut effective = 0.0;
@@ -566,6 +595,7 @@ pub fn summarize(
         covariance: inverse.map(|inverse| inverse.map(|row| row.map(|cell| cell * variance))),
         newest_age: Some(newest_age),
         reference_context,
+        reference_reasoning,
         theta: Some(Theta::from(theta)),
     }
 }
@@ -641,14 +671,14 @@ impl Shape {
             hidden,
             ..
         } = *self;
-        [
-            1.0,
-            uncached,
-            uncached * (cached + uncached / 2.0) / TOKENS_PER_THOUSAND,
-            cached,
-            hidden,
-            hidden * (self.prompt() + hidden / 2.0) / TOKENS_PER_THOUSAND,
-        ]
+        let mut row = [0.0; PARAMETERS];
+        row[OVERHEAD] = 1.0;
+        row[PREFILL] = uncached;
+        row[PREFILL_CONTEXT] = uncached * (cached + uncached / 2.0) / TOKENS_PER_THOUSAND;
+        row[CACHED] = cached;
+        row[DECODE_CONTEXT] = hidden * (self.prompt() + hidden / 2.0) / TOKENS_PER_THOUSAND;
+        row[REASONING] = hidden;
+        row
     }
 
     /// The intervals between the visible tokens.
@@ -1080,17 +1110,21 @@ fn mostly_buffered(newest_first: &[&SpeedSample]) -> bool {
     buffered * 2 > told
 }
 
-fn reference_context(newest_first: &[&SpeedSample]) -> u64 {
-    let mut prompts: Vec<f64> = newest_first
+/// The median prompt and hidden reasoning tokens of the recent responses.
+fn reference_request(newest_first: &[&SpeedSample]) -> (u64, u64) {
+    let (mut prompts, mut reasoning): (Vec<f64>, Vec<f64>) = newest_first
         .iter()
         .filter(|sample| fitted(sample))
         .take(REFERENCE_WINDOW)
-        .map(|sample| Shape::of(sample).prompt())
-        .collect();
-    if prompts.is_empty() {
-        return 0;
-    }
-    median(&mut prompts).round() as u64
+        .map(|sample| {
+            let shape = Shape::of(sample);
+            (shape.prompt(), shape.hidden)
+        })
+        .unzip();
+    (
+        median(&mut prompts).round() as u64,
+        median(&mut reasoning).round() as u64,
+    )
 }
 
 /// How far actual totals strayed from the fitted ones, as decay-weighted
@@ -1177,12 +1211,11 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DECODE, DECODE_CONTEXT, EndpointSpeed, GENERIC, Interval, MICROS_PER_SECOND, OVERHEAD,
-        Observation, PARAMETERS, PREFILL, PREFILL_CONTEXT, Prior, Quadratic, Request, Reweight,
-        SpeedStatus, Spread, Theta, dot, prior_for, sample_point, summarize,
+        CACHED, DECODE, DECODE_CONTEXT, EndpointSpeed, GENERIC, Interval, MICROS_PER_SECOND,
+        OVERHEAD, Observation, PARAMETERS, PREFILL, PREFILL_CONTEXT, Prior, Quadratic, REASONING,
+        Request, Reweight, SpeedStatus, Spread, Theta, dot, prior_for, sample_point, summarize,
     };
 
-    const CACHED_RATE: usize = 3;
     const HALF_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
     const HOUR_MS: u64 = 60 * 60 * 1_000;
     const NOW_MS: u64 = 1_000 * 24 * HOUR_MS;
@@ -1193,8 +1226,20 @@ mod tests {
     /// Log-normal jitter on every timed span.
     const JITTER: f64 = 0.05;
     /// 0.4 s to answer, 4,000 prefilled and 40,000 cached tokens a second,
-    /// 50 decoded tokens a second.
-    const TRUTH: [f64; PARAMETERS] = [0.4, 1.0 / 4_000.0, 0.0, 1.0 / 40_000.0, 1.0 / 50.0, 0.0];
+    /// 50 decoded tokens a second, visible or reasoning.
+    const TRUTH: [f64; PARAMETERS] = [
+        0.4,
+        1.0 / 4_000.0,
+        0.0,
+        1.0 / 40_000.0,
+        1.0 / 50.0,
+        0.0,
+        1.0 / 50.0,
+    ];
+    /// How much longer a reported reasoning token takes than a visible one
+    /// on an endpoint that counts only part of its reasoning, as OpenAI's
+    /// reasoning models seem to.
+    const SLOW_REASONING: f64 = 6.0;
     const STEADY: usize = 200;
     /// A pause no decode rate explains, after too few tokens to time one.
     const STALL_US: u64 = 10_000_000;
@@ -1270,7 +1315,7 @@ mod tests {
     /// rows the fit builds: until the first visible token, and from it to
     /// the last.
     fn documented_times(
-        [o, c, d, e, a, b]: [f64; PARAMETERS],
+        [o, c, d, e, a, b, g]: [f64; PARAMETERS],
         uncached: f64,
         cached: f64,
         hidden: f64,
@@ -1281,7 +1326,7 @@ mod tests {
             + c * uncached
             + d * uncached * (cached + uncached / 2.0) / 1_000.0
             + e * cached
-            + a * hidden
+            + g * hidden
             + b * hidden * (context + hidden / 2.0) / 1_000.0;
         let decode = (visible - 1.0) * (a + b * (context + hidden + visible / 2.0) / 1_000.0);
         (first, decode)
@@ -1471,7 +1516,7 @@ mod tests {
             "{rates:?}"
         );
         assert!(
-            error(1.0 / fitted[CACHED_RATE], 40_000.0) < UNITS_TOLERANCE,
+            error(1.0 / fitted[CACHED], 40_000.0) < UNITS_TOLERANCE,
             "{fitted:?}"
         );
         assert!(
@@ -1515,7 +1560,7 @@ mod tests {
         ttft: f64,
         total: f64,
     ) {
-        let theta = [0.5, 0.001, 0.0, 0.0, 0.02, 0.0];
+        let theta = [0.5, 0.001, 0.0, 0.0, 0.02, 0.0, 0.02];
         let prediction = speed_of(theta, decodes, buffered)
             .predict(&Request {
                 uncached: 1_000,
@@ -1660,16 +1705,49 @@ mod tests {
         assert!(speed.newest_age.unwrap() >= HALF_LIFE);
     }
 
-    #[test_case(Tokens { uncached: (1_000.0, 10_000.0), cached: (40_000.0, 160_000.0), ..TYPICAL } ; "cache_heavy")]
-    #[test_case(Tokens { hidden: (50.0, 500.0), ..TYPICAL } ; "summarized_hidden_reasoning")]
-    fn time_spent_elsewhere_does_not_inflate_prefill(tokens: Tokens) {
-        let fitted = rates(&Endpoint::new(TRUTH).history(&tokens, STEADY, NOW_MS));
-        assert!(error(fitted[PREFILL], TRUTH[PREFILL]) < 0.1, "{fitted:?}");
-        assert!(
-            error(fitted[CACHED_RATE], TRUTH[CACHED_RATE]) < 0.2,
-            "{fitted:?}"
+    #[test_case(Tokens { uncached: (1_000.0, 10_000.0), cached: (40_000.0, 160_000.0), ..TYPICAL }, 1.0 ; "cache_heavy")]
+    #[test_case(Tokens { hidden: (50.0, 500.0), ..TYPICAL }, 1.0 ; "summarized_hidden_reasoning")]
+    #[test_case(Tokens { hidden: (0.0, 150.0), ..TYPICAL }, SLOW_REASONING ; "reasoning_slower_than_the_answer")]
+    fn time_spent_elsewhere_does_not_inflate_prefill(tokens: Tokens, reasoning_slowdown: f64) {
+        let mut truth = TRUTH;
+        truth[REASONING] *= reasoning_slowdown;
+        let fitted = rates(&Endpoint::new(truth).history(&tokens, STEADY, NOW_MS));
+        assert!(error(fitted[PREFILL], truth[PREFILL]) < 0.1, "{fitted:?}");
+        assert!(error(fitted[CACHED], truth[CACHED]) < 0.2, "{fitted:?}");
+        assert!(error(fitted[DECODE], truth[DECODE]) < 0.05, "{fitted:?}");
+        if tokens.hidden.1 > 0.0 {
+            assert!(
+                error(fitted[REASONING], truth[REASONING]) < 0.1,
+                "{fitted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reference_first_token_waits_for_the_typical_reasoning() {
+        let mut truth = TRUTH;
+        truth[REASONING] *= SLOW_REASONING;
+        let tokens = Tokens {
+            hidden: (0.0, 150.0),
+            ..TYPICAL
+        };
+        let speed = summarize(
+            &Endpoint::exact(truth).history(&tokens, STEADY, NOW_MS),
+            NOW_MS,
+            HALF_LIFE,
+            None,
         );
-        assert!(error(fitted[DECODE], TRUTH[DECODE]) < 0.05, "{fitted:?}");
+
+        assert!(speed.reference_reasoning > 0);
+        let (expected, _) = documented_times(
+            truth,
+            speed.reference_context as f64,
+            0.0,
+            speed.reference_reasoning as f64,
+            1.0,
+        );
+        let ttft = speed.reference_ttft().unwrap().as_secs_f64();
+        assert!(error(ttft, expected) < 0.05, "{ttft} {expected}");
     }
 
     #[test]
@@ -1963,7 +2041,7 @@ mod tests {
 
         let speed = summarize(&samples, NOW_MS, HALF_LIFE, None);
         let fitted = theta(&speed);
-        for parameter in [OVERHEAD, PREFILL, CACHED_RATE] {
+        for parameter in [OVERHEAD, PREFILL, CACHED] {
             assert!(
                 error(fitted[parameter], TRUTH[parameter]) < 0.1,
                 "{parameter}: {fitted:?}"

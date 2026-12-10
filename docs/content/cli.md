@@ -591,7 +591,7 @@ caudra models speed reset <ENDPOINT_ID>
 caudra models speed reset --all
 ```
 
-Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size. The range in parentheses after a value, such as `0.20s (0.11–0.38)`, is its 80% confidence interval, which narrows as responses arrive. Spread estimates the 10th and 90th percentiles of actual total time as multiples of the prediction, from recent responses. It is no promise about the next one.
+Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size, after the typical hidden reasoning. The range in parentheses after a value, such as `0.20s (0.11–0.38)`, is its 80% confidence interval, which narrows as responses arrive. Spread estimates the 10th and 90th percentiles of actual total time as multiples of the prediction, from recent responses. It is no promise about the next one.
 
 A failed or cancelled response counts only toward the overhead. A response that was sent again, or that waited behind other open requests to the same endpoint, does not change the rates.
 

@@ -107,7 +107,8 @@ struct Summary {
     speed: EndpointSpeed,
     /// At the reference context.
     rates: Option<SpeedEstimate>,
-    /// For a prompt of the reference context, none of it cached.
+    /// For a prompt of the reference context, none of it cached, after the
+    /// reference reasoning.
     ttft_s: Option<f64>,
     /// 80% confidence intervals of `rates`, the overhead and `ttft_s`.
     bands: Option<Bands>,
@@ -336,7 +337,7 @@ mod tests {
     const SPACING_MS: u64 = 1_000;
     const CONFIGURED_DAYS: u32 = 7;
     const QUEUED_BEHIND: u32 = 2;
-    const SUMMARY_FIELDS: [&str; 21] = [
+    const SUMMARY_FIELDS: [&str; 22] = [
         "id",
         "kind",
         "provider",
@@ -352,6 +353,7 @@ mod tests {
         "confidence",
         "effective_samples",
         "reference_context",
+        "reference_reasoning",
         "theta",
         "spread",
         "covariance",
@@ -565,7 +567,10 @@ mod tests {
         assert!(measured["rates"]["decode_tps"].is_f64());
         assert!(measured["ttft_s"].is_f64());
         assert!(measured["bands"]["decode_tps"]["low"].is_f64());
-        assert_eq!(measured["covariance"].as_array().map(Vec::len), Some(6));
+        assert_eq!(
+            measured["covariance"].as_array().map(Vec::len),
+            measured["theta"].as_object().map(|theta| theta.len())
+        );
         let borrowed = find(&report, OTHER_PROVIDER, "chat")?;
         assert_eq!(borrowed["status"], "prior");
         assert_eq!(borrowed["origin"], Value::Null);

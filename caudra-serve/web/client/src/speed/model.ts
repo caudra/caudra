@@ -4,10 +4,11 @@ import type { SpeedEndpoint, SpeedInterval, SpeedPoint, SpeedTheta } from "@/spe
 const BAND_Z = 1.2815515655446004
 const MIN_SECONDS_PER_TOKEN = 1e-6
 type Covariance = SpeedEndpoint["covariance"]
-type Row = readonly [number, number, number, number, number, number]
+type Row = readonly [number, number, number, number, number, number, number]
 
-export function ttft(t: SpeedTheta | null, u: number, r: number) {
-  return t && (t.overhead + t.prefill * u + t.prefill_context * u * (r + u / 2) / 1000 + t.cached * r)
+/** Seconds to the first visible token of `u` uncached tokens after `r` cached ones, after `h` hidden reasoning tokens. */
+export function ttft(t: SpeedTheta | null, u: number, r: number, h = 0) {
+  return t && dot(firstTokenRow(u, r, h), thetaRow(t))
 }
 
 export function decodeTps(t: SpeedTheta | null, context: number) {
@@ -15,23 +16,25 @@ export function decodeTps(t: SpeedTheta | null, context: number) {
 }
 
 const dot = (a: readonly number[], b: readonly number[]) => a.reduce((sum, value, i) => sum + value * b[i]!, 0)
+const thetaRow = (t: SpeedTheta): Row => [t.overhead, t.prefill, t.prefill_context, t.cached, t.decode, t.decode_context, t.reasoning]
+const firstTokenRow = (u: number, r: number, h: number): Row => [1, u, u * (r + u / 2) / 1000, r, 0, h * (u + r + h / 2) / 1000, h]
 
 /** The 80% confidence interval of `row · θ` seconds: log-normal around a positive estimate, as the server computes it. */
 function secondsBand(t: SpeedTheta | null, covariance: Covariance, row: Row): SpeedInterval | null {
   if (!t || !covariance) return null
-  const estimate = dot(row, [t.overhead, t.prefill, t.prefill_context, t.cached, t.decode, t.decode_context])
+  const estimate = dot(row, thetaRow(t))
   const reach = BAND_Z * Math.sqrt(Math.max(0, row.reduce((sum, weight, i) => sum + weight * dot(covariance[i]!, row), 0)))
   if (estimate <= 0) return { low: 0, high: reach }
   const factor = Math.exp(reach / estimate)
   return { low: estimate / factor, high: estimate * factor }
 }
 
-export function ttftBand(t: SpeedTheta | null, covariance: Covariance, u: number, r: number) {
-  return secondsBand(t, covariance, [1, u, u * (r + u / 2) / 1000, r, 0, 0])
+export function ttftBand(t: SpeedTheta | null, covariance: Covariance, u: number, r: number, h = 0) {
+  return secondsBand(t, covariance, firstTokenRow(u, r, h))
 }
 
 export function decodeBand(t: SpeedTheta | null, covariance: Covariance, context: number) {
-  const seconds = secondsBand(t, covariance, [0, 0, 0, 0, 1, context / 1000])
+  const seconds = secondsBand(t, covariance, [0, 0, 0, 0, 1, context / 1000, 0])
   return seconds && { low: 1 / Math.max(seconds.high, MIN_SECONDS_PER_TOKEN), high: 1 / Math.max(seconds.low, MIN_SECONDS_PER_TOKEN) }
 }
 
