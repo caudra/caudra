@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useState } from "react"
 import { BrainIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -6,14 +6,13 @@ import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "#web/components/ui/alert-dialog"
 import { Button } from "#web/components/ui/button"
-import { Checkbox } from "#web/components/ui/checkbox"
-import { Label } from "#web/components/ui/label"
 import { Section } from "#web/env/env-sections"
 import { PageHeader } from "#web/fleet/layout"
 import { useNodeLabel } from "#web/hub-credentials/credentials-page"
 import { NewCollectionDialog } from "#web/memory/collection-fields"
 import { MemoryLink } from "#web/memory/links"
 import { MembersDialog } from "#web/memory/members-dialog"
+import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
 import { useMemoryCollections, type MemoryCollections } from "@/headless/use-memory-collections"
 import { DEFAULT_COLLECTION, HUB_MEMORY, type MemoryCollection, type MemoryNode, type MemoryOwner } from "@/memory/api"
 import {
@@ -22,9 +21,6 @@ import {
   CONTINUE,
   createdBy,
   DELETE,
-  deleteCollectionDetail,
-  deleteNotesToo,
-  deleteTitle,
   HUB_MEMORY_DETAIL,
   LOADING_MEMORY,
   LOCAL_BADGE,
@@ -103,33 +99,6 @@ function CollectionRow({ memory, collection, title, onManage, onDelete }: { memo
   )
 }
 
-/** Asks before deleting a shared collection, and for one with notes asks again that its notes go too. */
-function DeleteCollection({ collection, onDelete, onClose }: { collection: MemoryCollection; onDelete: (withNotes: boolean) => void; onClose: () => void }) {
-  const id = useId()
-  const [withNotes, setWithNotes] = useState(false)
-  const holdsNotes = collection.note_count > 0
-  return (
-    <AlertDialog open onOpenChange={(open) => { if (!open) onClose() }}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{deleteTitle(collection.id)}</AlertDialogTitle>
-          <AlertDialogDescription>{deleteCollectionDetail(collection.members.map((member) => member.label))}</AlertDialogDescription>
-        </AlertDialogHeader>
-        {holdsNotes && (
-          <div className="flex items-center gap-2 text-sm">
-            <Checkbox id={id} checked={withNotes} onCheckedChange={(checked) => setWithNotes(checked === true)} data-testid="memory-delete-notes-too" />
-            <Label htmlFor={id}>{deleteNotesToo(collection.note_count)}</Label>
-          </div>
-        )}
-        <AlertDialogFooter>
-          <AlertDialogCancel>{CANCEL}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" disabled={holdsNotes && !withNotes} onClick={() => onDelete(holdsNotes)} data-testid="memory-delete-confirm">{DELETE}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  )
-}
-
 /** Asks before managing the nodes of `default`, since each node added merges its own default notes into it. */
 function ShareDefault({ onContinue, onClose }: { onContinue: () => void; onClose: () => void }) {
   return (
@@ -154,13 +123,15 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
   const hub = memory.owner === HUB_MEMORY
   const [managing, setManaging] = useState<string | null>(null)
   const [confirmingDefault, setConfirmingDefault] = useState(false)
-  const [deleting, setDeleting] = useState<MemoryCollection | null>(null)
+  const [deleting, setDeleting] = useState<string | null>(null)
+  const [deleteError, setDeleteError] = useState("")
   const { view } = memory
+  const managedCollection = memory.shared.find((collection) => collection.id === managing)
+  const selected = memory.shared.find((collection) => collection.id === deleting)
   const manageable = (collection: MemoryCollection) => hub && collection.mirrored_from === undefined
   return (
     <>
       {memory.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="memory-notice">{memory.notice}</p>}
-      {memory.failure && <Notice tone="danger" role="alert" data-testid="memory-failed">{memory.failure}</Notice>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_MEMORY}</p>}
       {view.state === "unsupported" && <Notice tone="info" data-testid="memory-unsupported">{MEMORY_UNSUPPORTED}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="memory-unreadable">{view.message}</Notice>}
@@ -176,7 +147,7 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
                     memory={memory}
                     collection={collection}
                     title={collection.id}
-                    {...(manageable(collection) ? { onManage: () => (collection.id === DEFAULT_COLLECTION ? setConfirmingDefault(true) : setManaging(collection.id)), onDelete: () => setDeleting(collection) } : {})}
+                    {...(manageable(collection) ? { onManage: () => (collection.id === DEFAULT_COLLECTION ? setConfirmingDefault(true) : setManaging(collection.id)), onDelete: () => { setDeleteError(""); setDeleting(collection.id) } } : {})}
                   />
                 ))}
               </ul>
@@ -195,8 +166,8 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
         </div>
       )}
       {confirmingDefault && <ShareDefault onClose={() => setConfirmingDefault(false)} onContinue={() => { setConfirmingDefault(false); setManaging(DEFAULT_COLLECTION) }} />}
-      {managing !== null && <MembersDialog collection={managing} onClose={() => setManaging(null)} onChanged={memory.reload} />}
-      {deleting !== null && <DeleteCollection collection={deleting} onClose={() => setDeleting(null)} onDelete={(withNotes) => void memory.remove(deleting, withNotes)} />}
+      {managedCollection && <MembersDialog collection={managedCollection} onClose={() => setManaging(null)} onChanged={memory.reload} />}
+      {selected && manageable(selected) && view.state === "ready" && view.canWrite && <DeleteCollectionDialog key={JSON.stringify([view.read.revision, selected])} memory={memory} collection={selected} catalog={view.read} error={deleteError} setError={setDeleteError} onClose={() => setDeleting(null)} />}
     </>
   )
 }

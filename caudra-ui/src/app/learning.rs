@@ -104,6 +104,9 @@ struct LearnPlace {
 }
 
 impl LearnPlace {
+    fn sees(&self, store: &LearningStore, run: i64) -> bool {
+        dream::placement::may_inspect(&self.state, &self.cwd, store, run)
+    }
     fn project(&self) -> String {
         self.project
             .clone()
@@ -145,7 +148,7 @@ impl App {
 
     fn read_learning(&mut self) {
         self.ask_learning(|place, store| {
-            LearnReply::Snapshot(load(&store, place.project()).map_err(|error| error.to_string()))
+            LearnReply::Snapshot(load(&store, place).map_err(|error| error.to_string()))
         });
     }
 
@@ -307,6 +310,15 @@ impl App {
             LearnAction::Revert(edit) => {
                 let session = self.state.session.id.to_string();
                 self.ask_learning(move |place, store| {
+                    if !place.sees(&store, edit.run_id)
+                        || store
+                            .placement_context(edit.run_id)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    {
+                        return LearnReply::Changed(NOT_OPEN.to_owned());
+                    }
                     LearnReply::Changed(revert(place, &store, &edit, session))
                 });
             }
@@ -326,7 +338,10 @@ impl App {
                 });
             }
             LearnAction::RejectOp { run_id, op } => {
-                self.ask_learning(move |_, store| {
+                self.ask_learning(move |place, store| {
+                    if !place.sees(&store, run_id) {
+                        return LearnReply::Changed(NOT_OPEN.to_owned());
+                    }
                     LearnReply::Changed(match store.reject(run_id, op) {
                         Ok(true) => format!("{REJECTED}{OP_LABEL}{}", op + 1),
                         Ok(false) => NOT_OPEN.to_owned(),
@@ -336,7 +351,10 @@ impl App {
             }
             LearnAction::Transcript(run_id) => match self.learn_transcripts.has(run_id) {
                 true => self.learn_transcripts.show(run_id),
-                false => self.ask_learning(move |_, store| {
+                false => self.ask_learning(move |place, store| {
+                    if !place.sees(&store, run_id) {
+                        return LearnReply::Changed(NOT_OPEN.to_owned());
+                    }
                     LearnReply::Transcript(
                         run_id,
                         store.transcript(run_id).map_err(|error| error.to_string()),
@@ -368,20 +386,26 @@ impl App {
     }
 }
 
-fn load(store: &LearningStore, project: String) -> Result<LearnSnapshot, SessionError> {
+fn load(store: &LearningStore, place: &LearnPlace) -> Result<LearnSnapshot, SessionError> {
+    let project = place.project();
     let mut runs = store.kind_runs(&project, LEARN, RUN_LIMIT)?;
     runs.extend(store.kind_runs(&project, DREAM, RUN_LIMIT)?);
     runs.sort_by_key(|run| Reverse(run.id));
     let day_from = now_ms() - DAY_MS;
     let runs = runs
         .into_iter()
-        .map(|run| {
-            Ok(LearnRun {
-                edits: store.edits(run.id)?,
+        .filter_map(|run| {
+            let edits = match store.inspect_edits(run.id, || place.sees(store, run.id)) {
+                Ok(Some(edits)) => edits,
+                Ok(None) => return None,
+                Err(e) => return Some(Err(e)),
+            };
+            Some(Ok(LearnRun {
+                edits,
                 dropped: serde_json::from_str::<Vec<Dropped>>(&run.dropped).unwrap_or_default(),
                 counts: serde_json::from_str::<RunCounts>(&run.counts).unwrap_or_default(),
                 run,
-            })
+            }))
         })
         .collect::<Result<_, SessionError>>()?;
     Ok(LearnSnapshot {
@@ -416,8 +440,11 @@ fn revert(place: &LearnPlace, store: &LearningStore, edit: &StoredEdit, session:
 
 /// Undoes dream operation `op` whole.
 fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
+    let Ok(Some(edits)) = store.inspect_edits(run_id, || place.sees(store, run_id)) else {
+        return NOT_OPEN.to_owned();
+    };
     let label = format!("{OP_LABEL}{}", op + 1);
-    match dream::revert_op(store, run_id, op, &|at| place.store(at)) {
+    match dream::revert_op_edits(store, run_id, op, &edits, &|at| place.store(at)) {
         Ok(Reverted::Reverted) => format!("{REVERTED}{label}"),
         Ok(Reverted::Changed) => format!("{label}{LEFT_ALONE}"),
         Err(error) => format!("{REVERT_FAILED}{error}"),
@@ -428,8 +455,11 @@ fn revert_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
 /// read, or writes the skill draft it proposes when the file still holds what
 /// the draft was made from.
 fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) -> String {
+    let Ok(Some(edits)) = store.inspect_edits(run_id, || place.sees(store, run_id)) else {
+        return NOT_OPEN.to_owned();
+    };
     let label = format!("{OP_LABEL}{}", op + 1);
-    match dream::accept_op(store, run_id, op, &|at| place.store(at)) {
+    match dream::accept_op_edits(store, run_id, op, &edits, &|at| place.store(at)) {
         Ok(true) => format!("{ACCEPTED}{label}"),
         Ok(false) => format!("{label}{MOVED_SINCE}"),
         Err(error) => format!("{REVERT_FAILED}{error}"),
@@ -439,7 +469,10 @@ fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
 /// Undoes every operation of dream run `run_id` together, or none when a
 /// note one changed was changed since.
 fn revert_run(place: &LearnPlace, store: &LearningStore, run_id: i64) -> String {
-    match dream::revert_run(store, run_id, &|at| place.store(at)) {
+    let Ok(Some(edits)) = store.inspect_edits(run_id, || place.sees(store, run_id)) else {
+        return NOT_OPEN.to_owned();
+    };
+    match dream::revert_run_edits(store, run_id, &edits, &|at| place.store(at)) {
         Ok((0, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
         Ok((reverted, changed)) => {
             let unit = if reverted == 1 { OPERATION } else { OPERATIONS };

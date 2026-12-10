@@ -77,6 +77,64 @@ impl AnchoredDir {
     pub fn unlink(&self, name: &str) -> io::Result<()> {
         imp::unlink(self, &parts(name)?)
     }
+
+    /// Publish an independent file containing exactly the reviewed bytes. No rollback unlinks the destination
+    /// or replaces a recreated source. A contested restore leaves both versions
+    /// in the source collection, the captured one under its recovery name.
+    pub fn move_exact(&self, name: &str, dest: &Self, image: &str) -> io::Result<()> {
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        ))]
+        {
+            imp::move_exact(self, &parts(name)?, dest, image)
+        }
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        )))]
+        {
+            let _ = (name, dest, image);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Remove only directories, bottom-up. Unlike a listing followed by recursive
+    /// deletion, the final rmdir cannot consume a file that arrived in between.
+    pub fn remove_empty_tree(&self) -> io::Result<()> {
+        if self.below.file_name().is_none()
+            || !self
+                .below
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_RELATIVE));
+        }
+        let mut pending = vec![(self.clone(), false)];
+        while let Some((dir, visited)) = pending.pop() {
+            let result =
+                if visited {
+                    imp::rmdir(&dir)
+                } else {
+                    pending.push((dir.clone(), true));
+                    imp::subdirs(&dir).map(|children| {
+                        pending.extend(children.into_iter().map(|name| {
+                            (Self::new(dir.root.clone(), dir.below.join(name)), false)
+                        }));
+                    })
+                };
+            if let Err(error) = result
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn parts(name: &str) -> io::Result<Vec<&str>> {
@@ -213,6 +271,38 @@ mod imp {
         Ok((current, last))
     }
 
+    pub(super) fn subdirs(dir: &AnchoredDir) -> io::Result<Vec<std::ffi::OsString>> {
+        let folder = open_dir(dir, false)?;
+        let mut children = Vec::new();
+        for entry in Dir::read_from(&folder)? {
+            let entry = entry?;
+            let bytes = entry.file_name().to_bytes();
+            if matches!(bytes, b"." | b"..") {
+                continue;
+            }
+            let name = OsStr::from_bytes(bytes);
+            let stat = statat(&folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                return Err(io::ErrorKind::DirectoryNotEmpty.into());
+            }
+            children.push(name.to_owned());
+        }
+        Ok(children)
+    }
+
+    pub(super) fn rmdir(dir: &AnchoredDir) -> io::Result<()> {
+        let name = dir.below.file_name().ok_or_else(through_link)?;
+        let parent = AnchoredDir::new(
+            dir.root.clone(),
+            dir.below.parent().ok_or_else(through_link)?.to_owned(),
+        );
+        Ok(unlinkat(
+            open_dir(&parent, false)?,
+            name,
+            AtFlags::REMOVEDIR,
+        )?)
+    }
+
     pub(super) fn read(dir: &AnchoredDir, parts: &[&str], limit: u64) -> io::Result<String> {
         let (parent, name) = parent(dir, parts, false)?;
         let file = File::from(openat(&parent, name, READ, Mode::empty()).map_err(opened)?);
@@ -245,6 +335,74 @@ mod imp {
         let (parent, name) = parent(dir, parts, false)?;
         unlinkat(&parent, name, AtFlags::empty())?;
         parent.sync_all()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(super) fn move_exact(
+        dir: &AnchoredDir,
+        parts: &[&str],
+        dest: &AnchoredDir,
+        image: &str,
+    ) -> io::Result<()> {
+        use crate::fault::{self, Fault};
+        use rustix::fs::{RenameFlags, renameat_with};
+
+        let (source, name) = parent(dir, parts, false)?;
+        let (target, _) = parent(dest, parts, true)?;
+        let recovered = format!("recovered-move-{}.md", OwnerId::generate());
+        let exclusive = RenameFlags::NOREPLACE;
+        renameat_with(&source, name, &source, recovered.as_str(), exclusive)?;
+        let unchanged = || -> io::Result<()> {
+            let file = File::from(
+                openat(&source, recovered.as_str(), READ, Mode::empty()).map_err(opened)?,
+            );
+            let stat = file.metadata()?;
+            if !stat.is_file()
+                || stat.len() != image.len() as u64
+                || read_text(file, stat.len(), stat.len())? != image
+            {
+                return Err(io::Error::other("the source changed before the move"));
+            }
+            Ok(())
+        };
+        let publish = || -> io::Result<()> {
+            fault::reached(Fault::MoveCaptured)?;
+            unchanged()?;
+            match statat(&source, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => (),
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Err(io::Error::other("the source was recreated during the move")),
+            }
+            let stage = format!("{STAGE_PREFIX}{}", OwnerId::generate());
+            let mut file = File::from(openat(&target, stage.as_str(), STAGE, FILE_MODE)?);
+            let written = file
+                .lock()
+                .and_then(|()| file.write_all(image.as_bytes()))
+                .and_then(|()| file.sync_all())
+                .and_then(|()| {
+                    renameat_with(&target, stage.as_str(), &target, name, exclusive)
+                        .map_err(io::Error::from)
+                });
+            if written.is_err() {
+                let _ = unlinkat(&target, stage.as_str(), AtFlags::empty());
+            }
+            written?;
+            target.sync_all()?;
+            fault::reached(Fault::MovePublished)?;
+            unchanged()?;
+            Ok(unlinkat(&source, recovered.as_str(), AtFlags::empty())?)
+        };
+        if let Err(error) = publish() {
+            if let Err(restore) =
+                renameat_with(&source, recovered.as_str(), &source, name, exclusive)
+            {
+                return Err(io::Error::other(format!(
+                    "{error}; restore refused ({restore}); retained {recovered}"
+                )));
+            }
+            return Err(error);
+        }
+        source.sync_all()
     }
 
     /// Folder `path` below the notes folder, `""` for the notes folder.
@@ -411,6 +569,112 @@ mod imp {
         fs::remove_file(note(dir, parts)?)
     }
 
+    #[cfg(windows)]
+    pub(super) fn move_exact(
+        dir: &AnchoredDir,
+        parts: &[&str],
+        dest: &AnchoredDir,
+        image: &str,
+    ) -> io::Result<()> {
+        use crate::fault::{self, Fault};
+        use crate::{id::OwnerId, move_file_write_through};
+        use std::io::Write;
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        // Pin every parent against rename/delete and refuse junctions as well as symlinks.
+        let mut pinned = Vec::new();
+        for (root, create) in [(dir, false), (dest, true)] {
+            let mut parent = root.root.clone();
+            for component in root
+                .below
+                .iter()
+                .chain(parts[..parts.len() - 1].iter().map(std::ffi::OsStr::new))
+            {
+                parent.push(component);
+                if create
+                    && let Err(e) = fs::create_dir(&parent)
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                let f = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&parent)?;
+                let meta = f.metadata()?;
+                if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(through_link());
+                }
+                pinned.push(f);
+            }
+        }
+        let src = note(dir, parts)?;
+        let dst = note(dest, parts)?;
+        let recovered = src.with_file_name(format!("recovered-move-{}.md", OwnerId::generate()));
+        move_file_write_through(&src, &recovered, false)?;
+        let unchanged = || {
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&recovered)?;
+            let meta = f.metadata()?;
+            if !meta.is_file()
+                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || meta.len() != image.len() as u64
+                || read_text(f, meta.len(), meta.len())? != image
+            {
+                return Err(io::Error::other("the source changed before the move"));
+            }
+            Ok(())
+        };
+        let publish = || {
+            fault::reached(Fault::MoveCaptured)?;
+            unchanged()?;
+            if src.try_exists()? {
+                return Err(io::Error::other("the source was recreated during the move"));
+            }
+            let mut staged =
+                tempfile::NamedTempFile::new_in(dst.parent().ok_or_else(through_link)?)?;
+            staged.write_all(image.as_bytes())?;
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(&dst).map_err(|e| e.error)?;
+            fault::reached(Fault::MovePublished)?;
+            unchanged()?;
+            fs::remove_file(&recovered)
+        };
+        if let Err(error) = publish() {
+            if let Err(restore) = move_file_write_through(&recovered, &src, false) {
+                return Err(io::Error::other(format!(
+                    "{error}; restore refused ({restore}); retained {}",
+                    recovered.display()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn subdirs(dir: &AnchoredDir) -> io::Result<Vec<std::ffi::OsString>> {
+        fs::read_dir(open_dir(dir, false)?)?
+            .map(|entry| {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    return Err(io::ErrorKind::DirectoryNotEmpty.into());
+                }
+                Ok(entry.file_name())
+            })
+            .collect()
+    }
+
+    pub(super) fn rmdir(dir: &AnchoredDir) -> io::Result<()> {
+        fs::remove_dir(checked(dir, &dir.below)?)
+    }
+
     pub(super) fn list(dir: &AnchoredDir) -> io::Result<Vec<MemoryFileStat>> {
         let root = open_dir(dir, false)?;
         let mut files = Vec::new();
@@ -493,6 +757,20 @@ mod tests {
             ErrorKind::NotFound
         );
         assert_eq!(dir.read(name, LIMIT).expect("read"), None);
+    }
+
+    #[test]
+    fn empty_only_cleanup_keeps_new_files_and_removes_empty_subdirectories() {
+        let (_root, dir) = anchored();
+        dir.replace(NESTED, BODY.as_bytes()).unwrap();
+        assert_eq!(
+            dir.remove_empty_tree().unwrap_err().kind(),
+            ErrorKind::DirectoryNotEmpty
+        );
+        assert_eq!(dir.read(NESTED, LIMIT).unwrap().as_deref(), Some(BODY));
+        dir.unlink(NESTED).unwrap();
+        dir.remove_empty_tree().unwrap();
+        assert!(!dir.exists().unwrap());
     }
 
     #[test]
@@ -596,5 +874,34 @@ mod tests {
 
         assert_eq!(listed.len(), 1, "{listed:?}");
         assert_eq!(path.exists(), kept);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_move_tests {
+    use super::AnchoredDir;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn windows_move_refuses_collisions_and_isolates_the_published_file() {
+        let root = tempfile::tempdir().unwrap();
+        let from = AnchoredDir::new(root.path().to_owned(), "source".into());
+        let to = AnchoredDir::new(root.path().to_owned(), "destination".into());
+        const NAME: &str = "folder/note.md";
+        const REVIEWED: &str = "reviewed bytes";
+        from.replace(NAME, REVIEWED.as_bytes()).unwrap();
+        to.replace(NAME, b"other").unwrap();
+        assert!(from.move_exact(NAME, &to, REVIEWED).is_err());
+        assert_eq!(fs::read(to.path().join(NAME)).unwrap(), b"other");
+        to.unlink(NAME).unwrap();
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .open(from.path().join(NAME))
+            .unwrap();
+        from.move_exact(NAME, &to, REVIEWED).unwrap();
+        writer.write_all(b"changed after success").unwrap();
+        drop(writer);
+        assert!(!from.path().join(NAME).exists());
+        assert_eq!(fs::read(to.path().join(NAME)).unwrap(), REVIEWED.as_bytes());
     }
 }

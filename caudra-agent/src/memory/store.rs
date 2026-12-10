@@ -43,8 +43,6 @@ const MEMORIES_DIR: &str = "memories";
 const PROJECTS_DIR: &str = "projects";
 const NAME_SEPARATOR: &str = "/";
 const HIDDEN_PREFIX: char = '.';
-const FRONTMATTER_FENCE: &str = "---";
-const FRONTMATTER_CLOSE: &str = "\n---";
 pub const NAME_REQUIRED: &str = "path is required";
 pub const NAME_MUST_BE_RELATIVE: &str = "path must be relative";
 pub const NAME_TRAVERSAL: &str = "path traversal outside memories directory is not allowed";
@@ -240,6 +238,7 @@ pub struct MemoryState {
 }
 
 pub struct MemoryStore {
+    state: StateDir,
     scope: String,
     source: Source,
     absence: Absence,
@@ -261,6 +260,7 @@ impl MemoryStore {
         absence: Absence,
     ) -> Result<Self, MemoryError> {
         Ok(Self {
+            state: state.clone(),
             scope,
             source,
             absence,
@@ -629,6 +629,17 @@ impl MemoryStore {
         origin: &EntryOrigin,
         expected: Option<u64>,
     ) -> Result<Option<[u64; 2]>, MemoryError> {
+        self.move_if(name, target, origin, expected, |_| true)
+    }
+
+    pub fn move_if(
+        &self,
+        name: &str,
+        target: &MemoryStore,
+        origin: &EntryOrigin,
+        expected: Option<u64>,
+        reviewed: impl FnOnce(&MemoryJournal) -> bool,
+    ) -> Result<Option<[u64; 2]>, MemoryError> {
         let name = note_name(name)?;
         self.ensure_available()?;
         target.ensure_available()?;
@@ -653,16 +664,31 @@ impl MemoryStore {
             created_ms: now_ms(),
             provenance,
         };
-        let moved = self
-            .journal()
-            .transfer(&self.scope, &target.scope, Some(entry.meta.seq), note, origin, || {
-                target.source.replace(&name, &content)?;
-                self.source.unlink(&name).inspect_err(|_| {
-                    if let Err(error) = target.source.unlink(&name) {
-                        warn!(scope = %target.scope, note = %name, %error, "moved note copy not removed");
-                    }
-                })
-            })?;
+        let anchored = |source: &Source| match source {
+            Source::Anchored(dir) => dir.clone(),
+            Source::Local(dir) => AnchoredDir::new(
+                dir.parent().unwrap_or(dir).to_owned(),
+                dir.file_name().unwrap_or_default().into(),
+            ),
+        };
+        let result = self.journal().transfer_if(
+            [&self.scope, &target.scope],
+            Some(entry.meta.seq),
+            note,
+            origin,
+            reviewed,
+            || anchored(&self.source).move_exact(&name, &anchored(&target.source), &content),
+        );
+        // An external writer can still hold the moved inode open or recreate the
+        // source. Record what actually survived, even when publication was refused.
+        lock(&self.seen).remove(&name);
+        lock(&target.seen).remove(&name);
+        self.reconcile()?;
+        target.reconcile()?;
+        let moved = result?;
+        if self.file(&name)?.is_some() || target.file(&name)?.as_ref() != Some(&content) {
+            return Err(MemoryJournalError::StaleNote.into());
+        }
         self.tell();
         target.tell();
         Ok(moved)
@@ -672,6 +698,7 @@ impl MemoryStore {
     /// could have read it. Only the user does this, to take a secret out.
     pub fn forget(&self, name: &str) -> Result<ForgetReport, MemoryError> {
         let name = note_name(name)?;
+        self.recover_forget(&name)?;
         let forgot = self
             .journal()
             .forget_as(&self.scope, &name, &Erasure::Local, || {
@@ -688,6 +715,7 @@ impl MemoryStore {
     /// made: the file goes only when it is reached through no symbolic link.
     pub fn forget_synced(&self, name: &str, erasure: &Erasure) -> Result<Forgot, MemoryError> {
         let name = note_name(name)?;
+        self.recover_forget(&name)?;
         let forgot = self.journal().forget_as(&self.scope, &name, erasure, || {
             self.left_standing(&name, self.source.unlink(&name))
         })?;
@@ -733,6 +761,7 @@ impl MemoryStore {
             return Ok(());
         }
         for intent in &intents {
+            self.recover_forget(&intent.name)?;
             let forgot = self.journal().finish_forget(&self.scope, intent, || {
                 self.left_standing(&intent.name, self.source.unlink(&intent.name))?;
                 match self.folder_present() {
@@ -743,6 +772,40 @@ impl MemoryStore {
             info!(scope = %self.scope, note = %intent.name, ?forgot, "finished a Forget cut short");
         }
         self.tell();
+        Ok(())
+    }
+
+    /// Recover just the scopes whose staged images could block erasure. Open
+    /// their filesystem sources without recreating collections or recursively
+    /// replaying their own Forget intents. Live leases still win.
+    fn recover_forget(&self, name: &str) -> Result<(), MemoryError> {
+        let scopes = self.journal().pending_placement_scopes(&self.scope, name)?;
+        for scope in scopes {
+            if scope == self.scope {
+                self.recover()?;
+                continue;
+            }
+            let subdir = Collection::from_scope(&scope)
+                .map(|c| c.subdir())
+                .or_else(|| {
+                    // A persisted checkout ID can start with a dot (e.g. a
+                    // hidden worktree). It is not a public project selector.
+                    let id = scope.strip_prefix("projects/")?;
+                    let mut parts = Path::new(id).components();
+                    (matches!(
+                        (parts.next(), parts.next()),
+                        (Some(Component::Normal(_)), None)
+                    ) && !id.contains(['/', '\\']))
+                    .then(|| Path::new(PROJECTS_DIR).join(id))
+                });
+            if let Some(subdir) = subdir {
+                let source = Source::Anchored(AnchoredDir::new(
+                    self.state.persistent_path().to_owned(),
+                    subdir.join(MEMORIES_DIR),
+                ));
+                Self::open(&self.state, scope, source)?.recover()?;
+            }
+        }
         Ok(())
     }
 
@@ -1152,22 +1215,7 @@ pub fn note_name(path: &str) -> Result<String, MemoryError> {
 
 /// A note as the journal keeps it: without the YAML frontmatter earlier
 /// releases kept its tags in. A fence that never closes is text.
-pub fn journal_body(content: &str) -> &str {
-    let Some(rest) = content
-        .trim_start()
-        .strip_prefix(FRONTMATTER_FENCE)
-        .and_then(|rest| {
-            rest.strip_prefix('\n')
-                .or_else(|| rest.strip_prefix("\r\n"))
-        })
-    else {
-        return content;
-    };
-    match rest.find(FRONTMATTER_CLOSE) {
-        Some(end) => rest[end + FRONTMATTER_CLOSE.len()..].trim_start_matches(['\n', '\r']),
-        None => content,
-    }
-}
+pub use caudra_storage::memory_groups::journal_body;
 
 pub fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
@@ -1665,6 +1713,129 @@ mod tests {
         );
         assert!(project.reconcile().unwrap().is_empty());
         assert!(collection.reconcile().unwrap().is_empty());
+    }
+
+    #[cfg(all(
+        debug_assertions,
+        any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        )
+    ))]
+    #[test_case("destination"; "competing_create")]
+    #[test_case("rewrite"; "open_inode_edited")]
+    #[test_case("both"; "source_recreated_before_restore")]
+    #[test_case("published"; "source_recreated_after_publish")]
+    #[test_case("late_write"; "open_inode_edited_after_publish")]
+    fn move_preserves_racing_files_and_reconciles_both_journals(race: &'static str) {
+        use std::io::Write;
+        let g = global();
+        let source = g.project();
+        let target = g.open();
+        let seq = source
+            .write(NOTE, BODY, &EntryOrigin::External)
+            .unwrap()
+            .unwrap();
+        let original = source.source.dir().join(NOTE);
+        let destination = target.source.dir().join(NOTE);
+        let mut writer = fs::OpenOptions::new().write(true).open(&original).unwrap();
+        fault::at(
+            if matches!(race, "published" | "late_write") {
+                Fault::MovePublished
+            } else {
+                Fault::MoveCaptured
+            },
+            move || match race {
+                "destination" => fs::write(destination, "another destination"),
+                "rewrite" | "late_write" => {
+                    writer.set_len(0)?;
+                    writer.write_all(b"edited through open handle")
+                }
+                _ => fs::write(original, "new source"),
+            },
+        );
+        assert!(
+            source
+                .move_at(NOTE, &target, &EntryOrigin::External, Some(seq))
+                .is_err()
+        );
+        for store in [&source, target.as_ref()] {
+            for entry in store.journal().current(store.scope()).unwrap() {
+                assert_eq!(
+                    store.file(&entry.meta.name).unwrap().as_deref(),
+                    Some(entry.body.as_str())
+                );
+            }
+        }
+        let (src, dst) = match race {
+            "destination" => (BODY, Some("another destination")),
+            "rewrite" => ("edited through open handle", None),
+            "published" => ("new source", Some(BODY)),
+            "late_write" => ("edited through open handle", Some(BODY)),
+            _ => {
+                let entries = source.journal().current(source.scope()).unwrap();
+                assert!(
+                    entries
+                        .iter()
+                        .any(|e| e.meta.name.starts_with("recovered-move-") && e.body == BODY)
+                );
+                ("new source", None)
+            }
+        };
+        assert_eq!(source.file(NOTE).unwrap().as_deref(), Some(src));
+        assert_eq!(target.file(NOTE).unwrap().as_deref(), dst);
+        assert_eq!(
+            source
+                .journal()
+                .live(source.scope(), NOTE)
+                .unwrap()
+                .unwrap()
+                .body,
+            src
+        );
+        assert_eq!(
+            target
+                .journal()
+                .live(target.scope(), NOTE)
+                .unwrap()
+                .map(|e| e.body)
+                .as_deref(),
+            dst
+        );
+    }
+
+    #[test]
+    fn completed_move_is_isolated_from_a_still_open_source_writer() {
+        use std::io::Write;
+        let g = global();
+        let source = g.project();
+        let target = g.open();
+        let seq = source
+            .write(NOTE, BODY, &EntryOrigin::External)
+            .unwrap()
+            .unwrap();
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .open(source.source.dir().join(NOTE))
+            .unwrap();
+        source
+            .move_at(NOTE, &target, &EntryOrigin::External, Some(seq))
+            .unwrap()
+            .unwrap();
+        writer.write_all(b"changed after success").unwrap();
+        writer.sync_all().unwrap();
+        assert_eq!(target.file(NOTE).unwrap().as_deref(), Some(BODY));
+        assert_eq!(
+            target
+                .journal()
+                .live(target.scope(), NOTE)
+                .unwrap()
+                .unwrap()
+                .body,
+            BODY
+        );
     }
 
     #[test]

@@ -269,6 +269,13 @@ struct Folder {
     subpath: Subpath,
 }
 
+/// Binding key and effective checkout-relative folder, using the session resolver's
+/// canonicalization without refreshing bindings or writing from a read snapshot.
+pub fn binding_location(cwd: &Path) -> (String, Subpath) {
+    let folder = Folder::of(cwd);
+    (folder.local_id, folder.subpath)
+}
+
 impl Folder {
     /// `cwd` with its path made canonical, so every spelling of a folder
     /// lands on one binding. A directory without a repository above it

@@ -45,7 +45,7 @@ test("each write names what it read: a quoted revision in If-Match, or If-None-M
   const { client, sent } = recording((request) => (request.method === "DELETE" ? new Response(null, { status: 204 }) : request.path.endsWith("/bulk") ? Response.json({ results: [] }) : request.path.includes("/notes/") ? Response.json(NOTE) : Response.json(collection("work"))))
   await client.create({ name: "work", description: "", belongs: "", excludes: "", sensitive: false, everywhere: true, targets: [] })
   await client.change(HUB_MEMORY, "local:cHJq", 3, { description: "d" })
-  await client.remove("work", 4, true)
+  await client.remove("work", 4, true, "33")
   await client.writeNote(GPU, "work", "ops/deploy.md", null, "text")
   await client.writeNote(GPU, "work", "deploy.md", 7, "text")
   await client.bulk(HUB_MEMORY, "abc", { action: "move", to: "default", items: [{ collection: "work", name: "deploy.md", revision: 7 }] })

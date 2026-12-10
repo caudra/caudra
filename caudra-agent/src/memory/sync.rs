@@ -853,21 +853,33 @@ impl HubSync {
         expected_revision: u64,
         with_notes: bool,
     ) -> Result<Result<(), Kept>, SyncError> {
+        self.delete_incarnation(collection, expected_revision, None, with_notes)
+    }
+
+    pub fn delete_incarnation(
+        &self,
+        collection: &Collection,
+        expected_revision: u64,
+        generation: Option<&str>,
+        with_notes: bool,
+    ) -> Result<Result<(), Kept>, SyncError> {
         if *collection == Collection::fallback() {
             return Ok(Err(Kept::Fallback));
         }
         let _running = self.run();
-        match self.journal().collections().delete_shared(
+        match self.journal().collections().delete_incarnation(
             collection,
             expected_revision,
+            generation,
+            with_notes,
             || {
-                Ok(with_notes
-                    || super::store::listing_of(&self.state, &collection.scope())
-                        .map_err(io::Error::other)?
-                        .unwrap_or_default()
-                        .is_empty())
+                if with_notes {
+                    remove_folder(&self.state, collection)
+                } else {
+                    AnchoredDir::new(self.state.persistent_path().to_owned(), collection.subdir())
+                        .remove_empty_tree()
+                }
             },
-            || remove_folder(&self.state, collection),
         ) {
             Ok(()) => MemoryStore::evict(&self.state, collection),
             Err(CollectionStoreError::Mirrored(_)) => return Ok(Err(Kept::Mirrored)),

@@ -174,9 +174,10 @@ export function useMemoryCollection(owner: MemoryOwner, id: string) {
       setProblem(null)
       setNotice(null)
       try {
-        await client.change(owner, id, base.revision, patch)
+        const updated = await client.change(owner, id, base.revision, patch)
         setNotice(saved(id))
         reload()
+        return updated
       } catch (error) {
         const outcome = refusedOutcome(error, STALE_COLLECTION)
         if (outcome.done) return

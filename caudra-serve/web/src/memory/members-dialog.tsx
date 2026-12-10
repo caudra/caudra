@@ -1,4 +1,4 @@
-import { useId } from "react"
+import { useEffect, useId, useState } from "react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -6,6 +6,10 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Label } from "#web/components/ui/label"
+import { AudienceImpact } from "#web/memory/audience-preflight"
+import { PlacementReviewDialog } from "#web/memory/placement-review"
+import { HUB_MEMORY, type MemoryCollection, type MemoryCollectionDetail } from "@/memory/api"
+import { memoryRefusal } from "@/headless/use-memory-collections"
 import { changeable, useMemoryAssignments, type MemberRow, type MemoryAssignmentsFlow } from "@/headless/use-memory-assignments"
 import {
   adds,
@@ -28,7 +32,7 @@ import {
   STALE_CATALOG,
   WHEN_ONLINE,
 } from "@/memory/text"
-import { OFFLINE, ONLINE } from "@/store"
+import { OFFLINE, ONLINE, useApp } from "@/store"
 
 const SHEET = "sm:max-w-lg max-sm:h-[calc(100dvh-2rem)]"
 
@@ -96,13 +100,27 @@ function Results({ flow }: { flow: MemoryAssignmentsFlow }) {
 
 /** Which nodes sync one shared collection: choose them, review the change, then read what the hub did for each. A
  * node without the hub's memory grant shows but cannot join. */
-export function MembersDialog({ collection, onClose, onChanged }: { collection: string; onClose: () => void; onChanged: () => void }) {
-  const flow = useMemoryAssignments(collection, true, onChanged)
+export function MembersDialog({ collection, onClose, onChanged }: { collection: MemoryCollection; onClose: () => void; onChanged: () => void }) {
+  const flow = useMemoryAssignments(collection.id, true, onChanged)
+  const client = useApp((state) => state.memoryClient)
+  const [preview, setPreview] = useState(false)
+  const [detail, setDetail] = useState<MemoryCollectionDetail | null>(null)
+  const [error, setError] = useState("")
+  const adding = flow.plan.add.length > 0
+  useEffect(() => {
+    setDetail(null)
+    setError("")
+    if (!adding || flow.step !== "review") return
+    const abort = new AbortController()
+    void client.collection(HUB_MEMORY, collection.id, abort.signal).then((current) => { if (!abort.signal.aborted) setDetail(current) }, (e: unknown) => { if (!abort.signal.aborted) setError(memoryRefusal(e)) })
+    return () => abort.abort()
+  }, [adding, flow.step, flow.reply?.revision, client, collection.id])
+  if (preview && detail) return <PlacementReviewDialog owner={HUB_MEMORY} collection={detail} addNodes={flow.plan.add.map((row) => row.id)} removeNodes={flow.plan.remove.map((row) => row.id)} onClose={() => setPreview(false)} />
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent className={SHEET} data-testid="memory-members">
         <DialogHeader>
-          <DialogTitle>{manageTitle(collection)}</DialogTitle>
+          <DialogTitle>{manageTitle(collection.id)}</DialogTitle>
           <DialogDescription>{MANAGE_DETAIL}</DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-3">
@@ -110,6 +128,7 @@ export function MembersDialog({ collection, onClose, onChanged }: { collection: 
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}
           {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} />}
           {flow.step === "review" && <Review flow={flow} />}
+          {flow.step === "review" && adding && (detail ? <AudienceImpact collection={detail} add={flow.plan.add} /> : error ? <Notice role="alert" tone="danger">{error}</Notice> : <p role="status">Checking existing notes…</p>)}
           {flow.step === "results" && <Results flow={flow} />}
         </DialogBody>
         <DialogFooter>
@@ -122,7 +141,8 @@ export function MembersDialog({ collection, onClose, onChanged }: { collection: 
           {flow.step === "review" && (
             <>
               <Button variant="outline" disabled={flow.saving} onClick={() => flow.setStep("targets")} className="pointer-coarse:min-h-11">{BACK}</Button>
-              <Button disabled={flow.saving || flow.changes === 0} onClick={() => void flow.save()} className="pointer-coarse:min-h-11" data-testid="memory-members-save">{flow.saving ? SAVING : SAVE}</Button>
+              {adding && <Button variant="outline" disabled={flow.saving || !detail} onClick={() => setPreview(true)} data-testid="memory-members-placement">Review first</Button>}
+              <Button disabled={flow.saving || flow.changes === 0 || (adding && !detail)} onClick={() => void flow.save()} className="pointer-coarse:min-h-11" data-testid="memory-members-save">{flow.saving ? SAVING : adding ? "Apply sharing" : SAVE}</Button>
             </>
           )}
           {flow.step === "results" && <DialogClose asChild><Button className="pointer-coarse:min-h-11" data-testid="memory-members-done">{DONE}</Button></DialogClose>}

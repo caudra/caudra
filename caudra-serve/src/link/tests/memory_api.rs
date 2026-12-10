@@ -7,13 +7,16 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
+use caudra_agent::learning::dream::placement::catalog as placement_catalog;
 use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
+use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
     CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
 };
+use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::project_identity::{ProjectId, Target};
-use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
+use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
@@ -28,7 +31,7 @@ use super::memory::{
     OTHER_DESCRIPTION, SETTLED, TEAM, TRAIL, asked, collection, holds, hub_row, joined,
     sharing_hub, written,
 };
-use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
+use super::{KIND_FIELD, Linked, Rig, StoredMessage, StoredSession, TestNode, eventually};
 use crate::access::Scope;
 use crate::link::api::node_path;
 use crate::link::memory_api::{
@@ -123,6 +126,14 @@ fn create(rig: &Rig, draft: Value) -> Reply {
     creating(rig, Method::POST, COLLECTIONS_PATH, draft)
 }
 
+fn remove_read(rig: &Rig, path: &str, revision: &str, generation: &str) -> Reply {
+    rig.hub.send(Method::DELETE, path, |r| {
+        r.bearer_auth(&rig.token)
+            .header(http::header::IF_MATCH, format!("\"{revision}\""))
+            .header("if-collection-generation", generation)
+    })
+}
+
 /// Asserts `reply` refused with `status` and `kind`, and answers its body.
 fn refused(reply: &Reply, status: StatusCode, kind: &str) -> Value {
     assert_eq!(reply.status, status, "{}", reply.body);
@@ -172,6 +183,253 @@ fn on_node(linked: &Linked, route: &str) -> String {
             .replace(COLLECTION_PARAMETER, TEAM)
             .replace(NAME_PARAMETER, NAME),
     )
+}
+
+#[test]
+fn placement_review_get_uses_only_existing_bindings_and_aliases() {
+    let rig = sharing_hub();
+    let state = rig.hub_state();
+    let mut db = SessionDatabase::open_state(&state.for_class(StateClass::Persistent)).unwrap();
+    let unbound = tempfile::tempdir().unwrap();
+    let cwd = unbound.path().to_str().unwrap();
+    db.save(
+        &StoredSession::<StoredMessage, Value, Value>::new("test", cwd),
+        None,
+    )
+    .unwrap();
+    let bound = tempfile::tempdir().unwrap();
+    let registry = db.project_registry();
+    let old = registry
+        .create(FRESH, ProjectKind::Folder, LOCAL_NODE, false)
+        .unwrap()
+        .id;
+    let target = registry
+        .create(TEAM, ProjectKind::Folder, LOCAL_NODE, false)
+        .unwrap()
+        .id;
+    caudra_agent::projects::bind(&state, bound.path(), target, DecidedBy::Operator).unwrap();
+    let path = |name| format!("{}/placement-review", collection_path(name));
+    assert_eq!(
+        create(
+            &rig,
+            json!({"name":FRESH,"sensitive":true,"targets":[{"project":old}]})
+        )
+        .status,
+        StatusCode::CREATED
+    );
+    registry.merge(old, target).unwrap();
+    assert_eq!(
+        create(&rig, json!({"name":TRAIL,"everywhere":true})).status,
+        StatusCode::CREATED
+    );
+    let snapshot = || {
+        (
+            registry.list().unwrap(),
+            registry.bindings().unwrap(),
+            registry.aliases().unwrap(),
+            registry.evidence(target).unwrap(),
+        )
+    };
+    let before = snapshot();
+    let choices: Value = parsed(&rig.send(Method::GET, &path(FRESH), None));
+    assert_eq!(
+        choices["projects"],
+        json!([{"id":bound.path(),"label":bound.path()}])
+    );
+    let status: Value =
+        parsed(&rig.send(Method::GET, &format!("{}?project={cwd}", path(TRAIL)), None));
+    assert_eq!(status["project"], cwd);
+    assert_eq!(snapshot(), before);
+}
+
+#[test]
+fn placement_review_selects_one_visible_project_and_does_not_apply_its_draft() {
+    let rig = sharing_hub();
+    let state = rig.hub_state();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let resolver = caudra_agent::memory::visibility::session_resolver(&state);
+    for dir in [&first, &second] {
+        resolver.project_for(dir.path());
+    }
+    let created = create(
+        &rig,
+        json!({"name":FRESH,"description":DESCRIPTION,"everywhere":true}),
+    );
+    let revision = etag(&created);
+    let path = format!("{}/placement-review", collection_path(FRESH));
+    let choices: Value = parsed(&rig.send(Method::GET, &path, None));
+    assert!(choices["project"].is_null());
+    assert!(choices["projects"].as_array().unwrap().len() >= 2);
+    let start = json!({"project": first.path(),"draft":{"description":OTHER_DESCRIPTION}});
+    let rejected = rig.matching(
+        Method::POST,
+        &path,
+        &revision,
+        Some(json!({"project":"not-an-option"})),
+    );
+    assert_ne!(rejected.status, StatusCode::OK);
+    let scheduled = rig.matching(Method::POST, &path, &revision, Some(start));
+    assert_eq!(scheduled.status, StatusCode::OK, "{}", scheduled.body);
+    let status: Value = parsed(&scheduled);
+    assert_eq!(status["review"]["status"], "queued");
+    assert_eq!(status["review"]["preview"], true);
+    let id = status["review"]["id"].as_i64().unwrap();
+    let selected = format!("{path}?project={}", first.path().display());
+    let current: Value = parsed(&rig.send(Method::GET, &selected, None));
+    assert!(current["review"].is_null());
+    let pinned: Value = parsed(&rig.send(Method::GET, &format!("{selected}&job={id}"), None));
+    assert_eq!(pinned["review"], status["review"]);
+    let other = format!("{path}?project={}&job={id}", second.path().display());
+    assert_eq!(
+        rig.send(Method::GET, &other, None).status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status["changes"],
+        json!([{"field":"description","before":DESCRIPTION,"after":OTHER_DESCRIPTION}])
+    );
+    assert_eq!(listed(&rig, ID_FIELD, FRESH).meta.description, DESCRIPTION);
+
+    let schedule = |draft| rig.matching(Method::POST, &path, &revision, Some(draft));
+    let another = json!({"project": first.path(), "draft": {"belongs": "signed releases"}});
+    let queued: Value = parsed(&schedule(another.clone()));
+    assert_eq!(queued["review"]["preview"], true);
+    assert_ne!(queued["review"]["id"], id);
+    assert_eq!(
+        parsed::<Value>(&schedule(another))["review"],
+        queued["review"]
+    );
+    assert_eq!(
+        parsed::<Value>(&rig.send(Method::GET, &format!("{selected}&job={id}"), None))["review"]["status"],
+        "superseded"
+    );
+    let real: Value = parsed(&schedule(json!({"project":first.path()})));
+    assert_eq!(real["review"]["preview"], false);
+    assert_eq!(real["reason"], "new");
+    assert_eq!(real["up_to_date"], false);
+    // Both earlier previews are still readable with their own diff and counts.
+    for old in [&status, &queued] {
+        let old_id = &old["review"]["id"];
+        let polled: Value =
+            parsed(&rig.send(Method::GET, &format!("{selected}&job={old_id}"), None));
+        let mut expected = old["review"].clone();
+        expected["status"] = json!("superseded");
+        assert_eq!(polled["review"], expected);
+        assert_eq!(polled["changes"], old["changes"]);
+    }
+    let conflict = refused(
+        &schedule(json!({"project":first.path(),"draft":{}})),
+        StatusCode::CONFLICT,
+        "placement_busy",
+    );
+    assert_eq!(
+        conflict["review"],
+        json!({"id":real["review"]["id"],"preview":false,"status":"queued"})
+    );
+}
+
+#[test]
+fn placement_review_keeps_first_edit_diff_separate_from_incremental_work() {
+    let rig = sharing_hub();
+    let state = rig.hub_state();
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    caudra_agent::memory::visibility::session_resolver(&state).project_for(dir.path());
+    let created = create(
+        &rig,
+        json!({"name":FRESH,"description":DESCRIPTION,"everywhere":true}),
+    );
+    let path = collection_path(FRESH);
+    let edited = rig.matching(
+        Method::PATCH,
+        &path,
+        &etag(&created),
+        Some(json!({"description":OTHER_DESCRIPTION})),
+    );
+    assert_eq!(edited.status, StatusCode::OK);
+    let store = rig.hub_store(FRESH);
+    written(&store, NAME, BODY);
+    let review = format!("{path}/placement-review");
+    let status = |job| {
+        parsed::<Value>(&rig.send(
+            Method::GET,
+            &format!("{review}?project={cwd}&job={job}"),
+            None,
+        ))
+    };
+    let start = |body| {
+        rig.matching(
+            Method::POST,
+            &review,
+            &listed(&rig, ID_FIELD, FRESH).meta.revision.to_string(),
+            Some(body),
+        )
+    };
+    let real = || parsed::<Value>(&start(json!({"project":cwd})));
+    let scheduled = real();
+    let job = scheduled["review"]["id"].as_i64().unwrap();
+    let diff = json!([{"field":"description","before":DESCRIPTION,"after":OTHER_DESCRIPTION}]);
+    assert_eq!(scheduled["reason"], "edited");
+    assert_eq!(scheduled["changes"], diff);
+    let scopes = placement_catalog(&state, dir.path())
+        .unwrap()
+        .into_keys()
+        .collect::<Vec<_>>();
+    let journal = MemoryJournal::open(&state).unwrap();
+    let learning = LearningStore::open(&state).unwrap();
+    let batch = |job| {
+        let run = learning
+            .begin(cwd, "worker", 1, 10000, 0, DREAM, None)
+            .unwrap()
+            .unwrap()
+            .id;
+        (
+            run,
+            journal
+                .placement_batch(
+                    job,
+                    run,
+                    &scopes,
+                    &caudra_agent::projects::binding_location(dir.path()).0,
+                )
+                .unwrap(),
+        )
+    };
+    let (run, items) = batch(job);
+    assert_eq!(items.len(), 1);
+    let busy = refused(
+        &start(json!({"project":cwd,"draft":{}})),
+        StatusCode::CONFLICT,
+        "placement_busy",
+    );
+    assert_eq!(
+        busy["review"],
+        json!({"id":job,"status":"running","preview":false})
+    );
+    written(&store, OTHER, BODY);
+    journal.placement_result(run, 0, "kept").unwrap();
+    let (run, items) = batch(job);
+    assert_eq!(items[0].name, OTHER);
+    journal.placement_result(run, 0, "skipped").unwrap();
+    assert!(batch(job).1.is_empty());
+    let dirty = status(job);
+    assert_eq!(dirty["review"]["status"], "completed");
+    assert_eq!(dirty["changes"], diff);
+    assert_eq!(dirty["current_changes"], json!([]));
+    assert_eq!(dirty["current_reason"], "manual");
+    assert_eq!(dirty["up_to_date"], false);
+    let incremental = real();
+    let next = incremental["review"]["id"].as_i64().unwrap();
+    assert_eq!(incremental["review"]["total"], 1);
+    let (run, items) = batch(next);
+    assert_eq!(items[0].name, OTHER);
+    journal.placement_result(run, 0, "kept").unwrap();
+    assert!(batch(next).1.is_empty());
+    assert_eq!(status(next)["up_to_date"], true);
+    written(&store, NAME, FIRST_EDIT);
+    assert_eq!(status(next)["up_to_date"], false);
+    assert_eq!(status(job)["changes"], diff);
 }
 
 #[test]
@@ -238,17 +496,21 @@ fn a_collection_is_created_changed_and_deleted_at_its_revision() {
     assert_eq!(changed.meta.description, OTHER_DESCRIPTION);
     assert_ne!(changed.meta.revision, view.meta.revision);
 
-    let stale = rig.matching(Method::DELETE, &path, &first, None);
-    let deleted = rig.matching(
-        Method::DELETE,
-        &path,
-        &changed.meta.revision.to_string(),
-        None,
-    );
+    let generation = view.generation.as_deref().unwrap();
+    let stale = remove_read(&rig, &path, &first, generation);
+    let deleted = remove_read(&rig, &path, &changed.meta.revision.to_string(), generation);
 
     refused(&stale, StatusCode::PRECONDITION_FAILED, STALE_KIND);
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
     assert!(hub_row(&rig, FRESH).is_none());
+    let replacement: CollectionView = parsed(&create(&rig, json!({ NAME_FIELD: FRESH })));
+    assert_eq!(view.meta.revision, replacement.meta.revision);
+    refused(
+        &remove_read(&rig, &path, &first, generation),
+        StatusCode::PRECONDITION_FAILED,
+        STALE_KIND,
+    );
+    assert!(hub_row(&rig, FRESH).is_some());
 }
 
 #[test]
@@ -453,12 +715,13 @@ fn a_collection_with_notes_goes_only_with_them_and_leaves_every_node() {
     holds(&node, TEAM, NAME, Some(BODY));
     let revision = hub_row(&rig, TEAM).unwrap().revision.to_string();
 
-    let kept = rig.matching(Method::DELETE, &collection_path(TEAM), &revision, None);
-    let deleted = rig.matching(
-        Method::DELETE,
+    let generation = listed(&rig, ID_FIELD, TEAM).generation.unwrap();
+    let kept = remove_read(&rig, &collection_path(TEAM), &revision, &generation);
+    let deleted = remove_read(
+        &rig,
         &format!("{}{WITH_NOTES}", collection_path(TEAM)),
         &revision,
-        None,
+        &generation,
     );
 
     refused(&kept, StatusCode::CONFLICT, NOT_EMPTY_KIND);

@@ -15,6 +15,9 @@
 //! here is journaled as an edit made outside Caudra, which dreaming treats
 //! as the user's own.
 
+pub(crate) mod placement;
+pub(crate) mod reviewed_move;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
@@ -38,6 +41,7 @@ use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Le
 use caudra_storage::memory_journal::{
     EntryMeta, EntryOrigin, MemoryJournal, MemoryJournalError, Provenance, body_hash,
 };
+use caudra_storage::memory_placement::ActiveReview;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::SessionDatabase;
@@ -187,6 +191,7 @@ pub(crate) type Nodes = BTreeMap<String, NodeView>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CollectionView {
     pub id: String,
+    pub generation: Option<String>,
     /// The state directory name of the project a local collection is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -321,6 +326,7 @@ enum BulkKind {
 #[serde(deny_unknown_fields)]
 struct Bulk {
     action: BulkKind,
+    review: Option<reviewed_move::Review>,
     /// The collection a move takes the notes to.
     #[serde(default)]
     to: Option<String>,
@@ -405,6 +411,8 @@ pub(crate) enum AdminError {
     },
     #[error("{0}")]
     Refused(&'static str, &'static str, StatusCode),
+    #[error(transparent)]
+    PlacementBusy(ActiveReview),
     #[error(transparent)]
     Manage(#[from] ManageRefusal),
     #[error("{NOT_READ}")]
@@ -499,6 +507,7 @@ impl IntoResponse for AdminError {
             ),
             Self::Precondition { unmet, texts } => return unmet.refusal(texts.0, texts.1),
             Self::Refused(_, kind, status) => (status, kind, None),
+            Self::PlacementBusy(review) => (StatusCode::CONFLICT, "placement_busy", Some(("review", json!(review)))),
             Self::Manage(refusal) => return refusal.into_response(),
             Self::Storage(error) => {
                 tracing::error!(%error, "a memory request failed");
@@ -894,12 +903,13 @@ impl MemoryAdmin {
             }
             None => None,
         };
-        Ok(bulk
+        bulk
             .items
             .into_iter()
             .map(|item| {
                 let (outcome, detail) =
-                    match self.bulk_item(&journal, &item, target.as_ref()) {
+                    match self.bulk_item(&journal, &item, target.as_ref(), bulk.review.as_ref()) {
+                        Err(error @ AdminError::Refused(_, "stale_move_audience", _)) => return Err(error),
                         Ok(outcome) => (outcome, None),
                         Err(AdminError::NoCollection | AdminError::NoNote) => {
                             (Outcome::Missing, None)
@@ -913,14 +923,17 @@ impl MemoryAdmin {
                             (Outcome::Refused, Some(NOT_CHANGED.to_owned()))
                         }
                     };
-                BulkResult {
+                if bulk.review.is_some() && outcome == Outcome::Moved {
+                    fault::reached(Fault::ReviewedMoveTransferred).map_err(MemoryError::from)?;
+                }
+                Ok(BulkResult {
                     collection: item.collection,
                     name: item.name,
                     outcome,
                     detail,
-                }
+                })
             })
-            .collect())
+            .collect()
     }
 
     fn bulk_item(
@@ -928,6 +941,7 @@ impl MemoryAdmin {
         journal: &MemoryJournal,
         item: &BulkItem,
         target: Option<&(Arc<MemoryStore>, Address)>,
+        review: Option<&reviewed_move::Review>,
     ) -> Result<Outcome, AdminError> {
         let address = Address::parse(&item.collection).ok_or(AdminError::NoCollection)?;
         let Some((target, to)) = target else {
@@ -942,7 +956,21 @@ impl MemoryAdmin {
         }
         let store = self.store(journal, &address)?;
         let name = note_name(&item.name)?;
-        match store.move_at(&name, target, &EntryOrigin::External, Some(item.revision)) {
+        match store.move_if(
+            &name,
+            target,
+            &EntryOrigin::External,
+            Some(item.revision),
+            |locked| {
+                review.is_none_or(|r| {
+                    reviewed_move::token(locked, &address, to, &r.project)
+                        .is_ok_and(|token| token == r.token)
+                })
+            },
+        ) {
+            Err(MemoryError::Journal(MemoryJournalError::StaleAudience)) => {
+                Err(reviewed_move::changed())
+            }
             Err(MemoryError::Journal(MemoryJournalError::StaleNote)) => Ok(Outcome::Stale),
             Ok(Some(_)) => Ok(Outcome::Moved),
             Ok(None) => Ok(Outcome::Missing),
@@ -997,6 +1025,7 @@ impl MemoryAdmin {
 /// What a view of a collection needs beyond its row.
 struct Context<'a> {
     nodes: &'a Nodes,
+    generations: BTreeMap<String, String>,
     members: BTreeMap<String, BTreeSet<String>>,
     mirrored: BTreeMap<String, String>,
 }
@@ -1009,6 +1038,7 @@ impl<'a> Context<'a> {
         }
         Ok(Self {
             nodes,
+            generations: journal.collections().generations()?,
             members,
             mirrored: journal.accepted_collections()?.into_iter().collect(),
         })
@@ -1043,6 +1073,7 @@ impl<'a> Context<'a> {
         };
         CollectionView {
             id: address.to_string(),
+            generation: self.generations.get(&meta.scope).cloned(),
             project,
             meta,
             note_count,
@@ -1313,7 +1344,8 @@ pub(crate) async fn bulk(
             .collect();
         let valid = (1..=MAX_BULK_ITEMS).contains(&bulk.items.len())
             && names.len() == bulk.items.len()
-            && (bulk.action == BulkKind::Move) == bulk.to.is_some();
+            && (bulk.action == BulkKind::Move) == bulk.to.is_some()
+            && (bulk.review.is_none() || bulk.action == BulkKind::Move);
         if !valid {
             return Err(AdminError::InvalidBody(INVALID_BULK.clone()));
         }

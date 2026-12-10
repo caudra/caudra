@@ -40,6 +40,7 @@ use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
 pub(crate) const COLLECTION_PATH: &str = "/api/memory/collections/{collection}";
+const PLACEMENT_PATH: &str = "/api/memory/collections/{collection}/placement-review";
 pub(crate) const NOTE_PATH: &str = "/api/memory/collections/{collection}/notes/{name}";
 pub(crate) const BULK_PATH: &str = "/api/memory/bulk";
 pub(crate) const ASSIGNMENTS_PATH: &str = "/api/memory/assignments";
@@ -146,6 +147,8 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
             get(read_note).put(write_note).delete(delete_note),
         )
         .route(BULK_PATH, post(bulk))
+        .route("/api/memory/move-review", get(review_move))
+        .route(PLACEMENT_PATH, get(placement).post(start_placement))
         .route(ASSIGNMENTS_PATH, get(assignments).post(assign))
 }
 
@@ -182,6 +185,25 @@ macro_rules! or_refused {
 async fn list(State(state): State<Arc<AppState>>) -> Response {
     let (admin, nodes) = or_refused!(hub_memory(&state).await);
     memory_admin::list(admin, nodes).await
+}
+
+async fn placement(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<memory_admin::placement::QueryProject>,
+) -> Response {
+    let (admin, _) = or_refused!(hub_memory(&state).await);
+    memory_admin::placement::get(admin, id, q).await
+}
+
+async fn start_placement(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (admin, nodes) = or_refused!(hub_memory(&state).await);
+    memory_admin::placement::start(admin, id, nodes, None, headers, body).await
 }
 
 /// `POST /api/memory/collections` with `If-None-Match: *`.
@@ -233,7 +255,23 @@ async fn remove(
             ));
         };
         let expected = collection_match(&headers)?;
-        match sync.delete(collection, expected, with_notes) {
+        if *collection == caudra_storage::memory_collections::Collection::fallback() {
+            return Err(AdminError::Refused(
+                FALLBACK,
+                UNDELETABLE_KIND,
+                StatusCode::CONFLICT,
+            ));
+        }
+        let generation = headers
+            .get("if-collection-generation")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .ok_or(AdminError::Refused(
+                "Send the generation read with this collection.",
+                REVISION_REQUIRED_KIND,
+                StatusCode::PRECONDITION_REQUIRED,
+            ))?;
+        match sync.delete_incarnation(collection, expected, Some(generation), with_notes) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(kept)) => Err(match kept {
                 Kept::Fallback => {
@@ -291,6 +329,14 @@ async fn delete_note(
 async fn bulk(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     let (_, _, admin) = or_refused!(hub_sync(&state));
     memory_admin::bulk(admin, None, headers, body).await
+}
+
+async fn review_move(
+    State(state): State<Arc<AppState>>,
+    Query(selection): Query<memory_admin::reviewed_move::Selection>,
+) -> Response {
+    let (admin, nodes) = or_refused!(hub_memory(&state).await);
+    answered(blocking(None, move || admin.review_move(selection, &nodes)).await)
 }
 
 /// `GET /api/memory/assignments`: the nodes each shared collection goes

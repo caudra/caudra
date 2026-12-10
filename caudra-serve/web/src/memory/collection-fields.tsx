@@ -11,9 +11,10 @@ import { Switch } from "#web/components/ui/switch"
 import { Textarea } from "#web/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
+import { PlacementReviewDialog } from "#web/memory/placement-review"
 import { EMPTY_FIELDS, fieldsOf, useFieldsForm, useProjectChoices, type FieldsForm } from "@/headless/use-memory-collection"
 import type { MemoryCollections } from "@/headless/use-memory-collections"
-import type { MemoryOwner } from "@/memory/api"
+import type { MemoryCollection, MemoryOwner } from "@/memory/api"
 import {
   ADD_TARGET,
   BELONGS,
@@ -136,6 +137,7 @@ export function NewCollectionDialog({ memory, onClose }: { memory: MemoryCollect
   const [name, setName] = useState("")
   const [refusal, setRefusal] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [created, setCreated] = useState<MemoryCollection | null>(null)
   const nameProblem = form.problems.name ?? null
   const submit = async (event: FormEvent) => {
     event.preventDefault()
@@ -146,10 +148,11 @@ export function NewCollectionDialog({ memory, onClose }: { memory: MemoryCollect
     setRefusal(null)
     const outcome = await memory.create({ name: name.trim(), ...fieldsOf(form.draft) })
     setSaving(false)
-    if (outcome.done) return onClose()
+    if (outcome.done) return setCreated(outcome.collection)
     if (outcome.field !== undefined) form.setProblems({ [outcome.field]: outcome.message })
     else setRefusal(outcome.message)
   }
+  if (created) return <PlacementReviewDialog owner={memory.owner} collection={created} onClose={onClose} />
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent className="sm:max-w-lg max-sm:h-[calc(100dvh-2rem)]" data-testid="memory-new-collection">

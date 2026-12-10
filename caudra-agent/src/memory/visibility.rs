@@ -44,7 +44,10 @@ pub fn visible(state: &StateDir, cwd: &Path) -> Vec<CollectionMeta> {
     })
 }
 
-fn shared_rows(state: &StateDir, cwd: &Path) -> Result<Vec<CollectionMeta>, MemoryError> {
+pub(crate) fn shared_rows(
+    state: &StateDir,
+    cwd: &Path,
+) -> Result<Vec<CollectionMeta>, MemoryError> {
     let fallback = Collection::fallback();
     let store = MemoryStore::global(state, &fallback)?;
     let journal = store.journal();

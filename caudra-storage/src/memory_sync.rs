@@ -1111,14 +1111,24 @@ impl MemoryJournal {
         if accepted {
             return Ok(Membership::OtherRole);
         }
+        if let Ok(key) = Collection::new(collection) {
+            insert_shared(&transaction, &key, CreatedBy::System, None)?;
+            if let Some(meta) =
+                self.collections()
+                    .get(&key.scope())
+                    .map_err(|e| MemoryJournalError::Invalid {
+                        field: "placement metadata",
+                        value: e.to_string(),
+                    })?
+            {
+                crate::memory_placement::remember_original(&transaction, &meta)?;
+            }
+        }
         let added = transaction.execute(
             "INSERT INTO memory_sync_members (collection, node) VALUES (?1, ?2) \
              ON CONFLICT(collection, node) DO NOTHING",
             params![collection, node],
         )?;
-        if let Ok(collection) = Collection::new(collection) {
-            insert_shared(&transaction, &collection, CreatedBy::System, None)?;
-        }
         transaction.commit()?;
         Ok(match added {
             0 => Membership::Unchanged,
@@ -1133,6 +1143,17 @@ impl MemoryJournal {
         node: &str,
     ) -> Result<bool, MemoryJournalError> {
         let tx = self.begin_write(REMOVE_MEMBER_OPERATION)?;
+        if let Ok(key) = Collection::new(collection)
+            && let Some(meta) =
+                self.collections()
+                    .get(&key.scope())
+                    .map_err(|e| MemoryJournalError::Invalid {
+                        field: "placement metadata",
+                        value: e.to_string(),
+                    })?
+        {
+            crate::memory_placement::remember_original(&tx, &meta)?;
+        }
         tx.execute("INSERT OR IGNORE INTO memory_sync_former SELECT collection,node,epoch FROM memory_sync_members WHERE collection = ?1 AND node = ?2", params![collection,node])?;
         let removed = tx.execute(
             "DELETE FROM memory_sync_members WHERE collection = ?1 AND node = ?2",

@@ -42,6 +42,7 @@ export type TargetProject = z.infer<typeof targetProjectSchema>
 
 const collectionSchema = z.object({
   id: z.string(),
+  generation: z.string().nullish(),
   /** The state directory name of the project a local collection is. */
   project: z.string().optional(),
   kind: z.enum(["local", "shared"]),
@@ -78,6 +79,7 @@ const noteSchema = z.object({ name: z.string(), bytes: z.number(), revision: z.n
 export type MemoryNote = z.infer<typeof noteSchema>
 
 const detailSchema = collectionSchema.extend({ notes: z.array(noteSchema) })
+const moveReviewSchema = z.object({ token: z.string().min(1), source: detailSchema, target: detailSchema })
 export type MemoryCollectionDetail = z.infer<typeof detailSchema>
 
 const noteTextSchema = noteSchema.extend({ body: z.string() })
@@ -118,13 +120,35 @@ export interface CollectionFields {
 export type CollectionDraft = CollectionFields & { name: string }
 export type CollectionPatch = Partial<CollectionFields>
 
+const placementReason = z.enum(["new", "edited", "manual", "unchanged"])
+const placementChanges = z.array(z.object({ field: z.string(), before: z.json(), after: z.json() }))
+const placementSchema = z.object({
+  projects: z.array(z.object({ id: z.string(), label: z.string() })),
+  project: z.string().nullable(),
+  reason: placementReason, changes: placementChanges,
+  up_to_date: z.boolean(), current_reason: placementReason, current_changes: placementChanges,
+  review: z.object({
+    id: z.number(), preview: z.boolean(),
+    status: z.enum(["queued", "running", "completed", "stale", "superseded"]),
+    total: z.number(), reviewed: z.number(), moved: z.number(), proposed: z.number(), skipped: z.number(), failed: z.number(),
+  }).nullable(),
+})
+export type PlacementStatus = z.infer<typeof placementSchema>
+export interface PlacementRequest {
+  project: string
+  draft?: CollectionPatch
+  add_nodes?: string[]
+  remove_nodes?: string[]
+}
+const placementPath = (owner: MemoryOwner, id: string) => `${collectionPath(owner, id)}/placement-review`
+
 export interface BulkItem {
   collection: string
   name: string
   revision: number
 }
 
-export type BulkRequest = { action: "move"; to: string; items: BulkItem[] } | { action: "delete"; items: BulkItem[] }
+export type BulkRequest = { action: "move"; to: string; items: BulkItem[]; review?: { project: string; token: string } } | { action: "delete"; items: BulkItem[] }
 
 export interface AssignmentChange {
   collection: string
@@ -133,6 +157,9 @@ export interface AssignmentChange {
 }
 
 export interface MemoryClient {
+  reviewMove: (from: string, to: string, project: string) => Promise<z.infer<typeof moveReviewSchema>>
+  placement: (owner: MemoryOwner, id: string, project: string | null, signal?: AbortSignal, job?: number) => Promise<PlacementStatus>
+  startPlacement: (owner: MemoryOwner, id: string, revision: number, request: PlacementRequest) => Promise<PlacementStatus>
   targetProjects: (owner: MemoryOwner, signal?: AbortSignal) => Promise<TargetProject[]>
   collections: (owner: MemoryOwner, signal?: AbortSignal) => Promise<MemoryCatalog>
   collection: (owner: MemoryOwner, id: string, signal?: AbortSignal) => Promise<MemoryCollectionDetail>
@@ -141,7 +168,7 @@ export interface MemoryClient {
   /** Changes what collection `id` says while its row is at `revision`. */
   change: (owner: MemoryOwner, id: string, revision: number, patch: CollectionPatch) => Promise<MemoryCollection>
   /** Deletes shared collection `id` on the hub at `revision`, its notes too when `withNotes`. */
-  remove: (id: string, revision: number, withNotes: boolean) => Promise<void>
+  remove: (id: string, revision: number, withNotes: boolean, generation: string) => Promise<void>
   note: (owner: MemoryOwner, id: string, name: string, signal?: AbortSignal) => Promise<MemoryNoteText>
   /** Writes note `name` at `revision`, or creates it when `revision` is null. */
   writeNote: (owner: MemoryOwner, id: string, name: string, revision: number | null, body: string) => Promise<MemoryNoteText>
@@ -161,13 +188,19 @@ export function memoryClient(fetch: Fetch, storage: TokenStorage): MemoryClient 
   const absent = { "If-None-Match": "*" }
   const at = (revision: number | string) => ({ "If-Match": `"${revision}"` })
   return {
+    reviewMove: async (from, to, project) => moveReviewSchema.parse(await read(`${HUB_MEMORY_PATH}/move-review?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&project=${encodeURIComponent(project)}`)),
+    placement: async (owner, id, project, signal, job) => {
+      const query = [project !== null && `project=${encodeURIComponent(project)}`, job !== undefined && `job=${job}`].filter(Boolean).join("&")
+      return placementSchema.parse(await read(`${placementPath(owner, id)}${query ? `?${query}` : ""}`, signal))
+    },
+    startPlacement: async (owner, id, revision, request) => placementSchema.parse(await json(placementPath(owner, id), "POST", request, at(revision))),
     targetProjects: async (owner, signal) => targetProjectsSchema.parse(await read(owner === HUB_MEMORY ? HUB_PROJECTS_PATH : `${memoryRoot(owner)}/projects`, signal)).projects,
     collections: async (owner, signal) => catalogSchema.parse(await read(collectionsPath(owner), signal)),
     collection: async (owner, id, signal) => detailSchema.parse(await read(collectionPath(owner, id), signal)),
     create: async (draft) => collectionSchema.parse(await json(collectionsPath(HUB_MEMORY), "POST", draft, absent)),
     change: async (owner, id, revision, patch) => collectionSchema.parse(await json(collectionPath(owner, id), "PATCH", patch, at(revision))),
-    remove: async (id, revision, withNotes) => {
-      await send(`${collectionPath(HUB_MEMORY, id)}${withNotes ? "?with_notes=true" : ""}`, { method: "DELETE", headers: at(revision) })
+    remove: async (id, revision, withNotes, generation) => {
+      await send(`${collectionPath(HUB_MEMORY, id)}${withNotes ? "?with_notes=true" : ""}`, { method: "DELETE", headers: { ...at(revision), "If-Collection-Generation": generation } })
     },
     note: async (owner, id, name, signal) => noteTextSchema.parse(await read(notePath(owner, id, name), signal)),
     writeNote: async (owner, id, name, revision, body) => noteTextSchema.parse(await json(notePath(owner, id, name), "PUT", { body }, revision === null ? absent : at(revision))),

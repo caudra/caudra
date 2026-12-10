@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { CollectionView } from "#web/memory/collection-page"
+import { audienceBroadens } from "#web/memory/audience-preflight"
 import { HubMemoryPage, NodeMemoryPage } from "#web/memory/collections-page"
 import { collectionTitle } from "#web/memory/move-dialog"
 import { NoteView } from "#web/memory/note-page"
@@ -26,7 +27,7 @@ const TARGET_PROBLEM = "A target is {\"project\": \"prj_…\"} with an optional 
 const member = (id: string, label: string, online: boolean, memory_allowed = true): MemoryNode => ({ id, label, online, memory_allowed })
 const collection = (id: string, extra: Partial<MemoryCollection> = {}): MemoryCollection => ({
   id, kind: "shared", description: "", belongs: "", excludes: "", sensitive: false, everywhere: false, targets: [], created_by: "operator",
-  origin_node: null, created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, bytes: 0, members: [], ...extra,
+  origin_node: null, generation: "33", created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, bytes: 0, members: [], ...extra,
 })
 const note = (name: string, revision: number) => ({ name, bytes: 10, revision, updated_ms: 1_700_000_000_000, origin: { kind: "learner" as const, run: 1 } })
 const DEFAULT = collection("default", { everywhere: true, note_count: 2, members: [member(GPU, "gpu", true)] })
@@ -139,6 +140,79 @@ async function mount(page: ReactNode, { write = () => null, read = () => null, o
 
 const mountCollection = (owner: MemoryOwner, id: string, answers?: Answers) => mount(<CollectionView owner={owner} id={id} />, answers)
 
+const REVIEW_PATH = `${collectionPath(HUB_MEMORY, WORK.id)}/placement-review`
+const edits = [{ field: "excludes", before: "Local paths", after: "Local paths and temporary status" }]
+const placement = { projects: [{ id: BILLING, label: BILLING_NAME }], project: BILLING, reason: "edited", changes: edits, up_to_date: false, current_reason: "edited", current_changes: edits, review: null }
+
+for (const fresh of [true, false]) test(`pinned job uses current note freshness after completion: ${fresh}`, async () => {
+  const job = { id: 8, preview: false, status: "queued", total: 14, reviewed: 0, moved: 0, proposed: 0, skipped: 0, failed: 0 }
+  await mountCollection(HUB_MEMORY, WORK.id, {
+    read: (path) => path === REVIEW_PATH ? Response.json(placement) : path.startsWith(`${REVIEW_PATH}?`) ? Response.json({ ...placement, up_to_date: fresh, reason: "new", current_reason: fresh ? "unchanged" : "manual", current_changes: [], review: { ...job, reviewed: job.total, status: "completed" } }) : null,
+    write: () => Response.json({ ...placement, review: job }),
+  })
+  await click(testId("memory-review-placement"))
+  await click(testId("placement-start"))
+  expect(testId("placement-progress")?.textContent?.includes("Up to date")).toBe(fresh)
+  expect(testId("placement-start") === null).toBe(fresh)
+})
+
+test("placement shows the rule diff and starts only after the operator chooses review", async () => {
+  const { sent } = await mountCollection(HUB_MEMORY, WORK.id, {
+    read: (path) => path === REVIEW_PATH ? Response.json(placement) : null,
+    write: () => Response.json({ ...placement, review: { id: 8, preview: false, status: "queued", total: 14, reviewed: 0, moved: 0, proposed: 0, skipped: 0, failed: 0 } }),
+  })
+  await click(testId("memory-review-placement"))
+  const dialog = testId("memory-placement")!
+  expect(dialog.textContent).toContain("− Local paths")
+  expect(dialog.textContent).toContain("+ Local paths and temporary status")
+  expect(sent).toHaveLength(0)
+  await click(testId("placement-start"))
+  expect(sent.map(({ path, ifMatch, body }) => [path, ifMatch, body])).toEqual([[REVIEW_PATH, '"1"', { project: BILLING }]])
+  expect(testId("placement-progress")!.textContent).toContain("0 of 14 reviewed")
+  expect(testId("placement-start")).toBeNull()
+})
+
+test("starting while a different preview is running shows that job without starting another", async () => {
+  const blocker = { id: 21, preview: true, status: "running", total: 14, reviewed: 5, moved: 0, proposed: 1, skipped: 0, failed: 0 }
+  const poll = `${REVIEW_PATH}?project=${encodeURIComponent(BILLING)}&job=${blocker.id}`
+  const { sent, reads } = await mountCollection(HUB_MEMORY, WORK.id, {
+    read: (path) => path === REVIEW_PATH ? Response.json(placement) : path === poll ? Response.json({ ...placement, review: blocker }) : null,
+    write: () => Response.json({ kind: "placement_busy", error: "Review in progress", review: blocker }, { status: 409 }),
+  })
+  await click(testId("memory-review-placement"))
+  await click(testId("placement-start"))
+  expect(reads).toContain(poll)
+  expect(testId("placement-progress")?.textContent).toContain("This request has not started")
+  expect(testId("placement-start")).toBeNull()
+  expect(sent).toHaveLength(1)
+})
+
+test("an expired review pin returns to the collection without starting another review", async () => {
+  const { sent, reads } = await mountCollection(HUB_MEMORY, WORK.id, {
+    read: (path) => path === REVIEW_PATH || path === `${REVIEW_PATH}?project=${BILLING}` ? Response.json(placement) : path.includes("&job=") ? Response.json({ error: "Not found" }, { status: 404 }) : null,
+    write: () => Response.json({ ...placement, review: { id: 21, preview: false, status: "queued", total: 14, reviewed: 0, moved: 0, proposed: 0, skipped: 0, failed: 0 } }),
+  })
+  await click(testId("memory-review-placement"))
+  await click(testId("placement-start"))
+  expect(reads).toContain(`${REVIEW_PATH}?project=${BILLING}`)
+  expect(testId("memory-placement")?.textContent).toContain("The earlier review is no longer available")
+  expect(testId("placement-progress")).toBeNull()
+  expect(sent).toHaveLength(1)
+})
+
+test("saving collection text offers placement without spending a dream", async () => {
+  const { sent } = await mountCollection(HUB_MEMORY, WORK.id, {
+    read: (path) => path === REVIEW_PATH ? Response.json(placement) : null,
+    write: () => Response.json({ ...WORK, revision: 2 }),
+  })
+  await type(testId("memory-field-excludes"), "Local paths and temporary status")
+  await click(testId("memory-settings-save"))
+  const dialog = testId("memory-placement")!
+  await click([...dialog.querySelectorAll("button")].find((button) => button.textContent === "Not now") ?? null)
+  expect(testId("memory-placement")).toBeNull()
+  expect(sent.map(({ method }) => method)).toEqual(["PATCH"])
+})
+
 test("the hub's memory lists shared collections, then each project's own under its name", async () => {
   await mount(<HubMemoryPage />)
   const shared = testId("memory-shared")!
@@ -179,6 +253,100 @@ test("deleting a collection with notes waits until its notes are confirmed to go
   expect(sent.map(({ path, method, ifMatch }) => [method, path, ifMatch])).toEqual([["DELETE", `${collectionPath(HUB_MEMORY, "work")}?with_notes=true`, '"1"']])
 })
 
+test("retrying a refused empty delete reviews the newly nonempty collection at its current revision", async () => {
+  let arrived = false
+  const { sent } = await mount(<HubMemoryPage />, {
+    read: (path) => path === collectionsPath(HUB_MEMORY) ? Response.json({ revision: arrived ? "second" : "first", collections: [{ ...WORK, note_count: arrived ? 1 : 0, revision: arrived ? 2 : 1 }] }) : null,
+    write: () => { arrived = true; return Response.json({error: "not empty", kind:"not_empty"}, {status:409}) },
+  })
+  await click(testId("memory-delete-collection"))
+  await click(testId("memory-delete-confirm"))
+  expect((testId("memory-delete-confirm") as HTMLButtonElement).disabled).toBe(true)
+  expect(testId("memory-delete-notes-too")).not.toBeNull()
+  expect(sent).toHaveLength(1)
+  await click(testId("memory-delete-notes-too"))
+  await click(testId("memory-delete-confirm"))
+  expect(sent.map(({ ifMatch }) => ifMatch)).toEqual(['"1"', '"2"'])
+})
+
+test("a partial move that shrinks the source resets consent but keeps the warning", async () => {
+  const full = { ...WORK, note_count: 2, notes: [note("a.md", 3), note("b.md", 4)] }
+  let partial = false
+  const { sent } = await mount(<HubMemoryPage />, {
+    read: (path) => {
+      if (path === collectionsPath(HUB_MEMORY)) return Response.json({ ...CATALOG, collections: [partial ? WORK : full, LOCAL] })
+      if (path.endsWith("/placement-review")) return Response.json(placement)
+      if (path.startsWith("/api/memory/move-review?")) return Response.json({ source: full, target: { ...LOCAL, notes: [] }, token: "reviewed" })
+      if (path === collectionPath(HUB_MEMORY, WORK.id)) return Response.json(full)
+      if (path === collectionPath(HUB_MEMORY, LOCAL.id)) return Response.json({ ...LOCAL, notes: [] })
+      return null
+    },
+    write: () => { partial = true; return Response.json({ results: [{ collection: WORK.id, name: "a.md", outcome: "moved" }, { collection: WORK.id, name: "b.md", outcome: "taken" }] }) },
+  })
+  await click(testId("memory-delete-collection"))
+  await click(testId("memory-delete-move-open"))
+  const select = testId("memory-delete-destination") as HTMLSelectElement
+  await act(async () => { select.value = "0"; select.dispatchEvent(new Event("change", { bubbles: true })) })
+  await click(testId("memory-delete-review"))
+  await click(testId("memory-delete-confirm"))
+  expect(document.querySelector('[role="alert"]')!.textContent).toContain("notes already moved stay there")
+  expect(testId("memory-delete-preview")).toBeNull()
+  expect((testId("memory-delete-confirm") as HTMLButtonElement).disabled).toBe(true)
+  expect(sent.map(({ method }) => method)).toEqual(["POST"])
+})
+
+test.each(["success", "collision", "edited", "new before move", "bulk conflict", "bulk failure", "partial reply", "remaining", "final conflict"])("move then delete to a named local collection: %s", async (scenario) => {
+  let sourceReads = 0
+  const unavailable = `${collectionPath(HUB_MEMORY, DEFAULT.id)}/placement-review`
+  const { sent } = await mount(<HubMemoryPage />, {
+    read: (path) => {
+      if (path === unavailable) return Response.json({ ...placement, projects: [{ id: "other", label: "Other" }] })
+      if (path === `/api/memory/move-review?from=work&to=${encodeURIComponent(LOCAL.id)}&project=${BILLING}`) {
+        sourceReads++
+        return Response.json({ source: WORK_DETAIL, target: { ...LOCAL, notes: scenario === "collision" ? WORK_DETAIL.notes : [] }, token: "reviewed" })
+      }
+      if (path.endsWith("/placement-review")) return Response.json(placement)
+      if (path === collectionPath(HUB_MEMORY, LOCAL.id)) return Response.json({ ...LOCAL, notes: scenario === "collision" ? WORK_DETAIL.notes : [] })
+      if (path !== collectionPath(HUB_MEMORY, WORK.id)) return null
+      sourceReads++
+      if (sourceReads === 2 && scenario === "edited") return Response.json({ ...WORK, notes: [note("deploy.md", 22)] })
+      if (sourceReads === 2 && scenario === "new before move") return Response.json({ ...WORK, note_count: 2, notes: [...WORK_DETAIL.notes, note("new.md", 22)] })
+      if (sourceReads > 2 && scenario !== "remaining") return Response.json({ ...WORK, note_count: 0, notes: [] })
+      return Response.json(WORK_DETAIL)
+    },
+    write: ({ method }) => {
+      if (method === "DELETE") return scenario === "final conflict" ? Response.json({ error: "New note", kind: "not_empty" }, { status: 409 }) : new Response(null, { status: 204 })
+      if (scenario === "bulk failure") return Response.json({ error: "offline" }, { status: 503 })
+      return Response.json({ results: scenario === "partial reply" ? [] : [{ collection: WORK.id, name: "deploy.md", outcome: scenario === "bulk conflict" ? "taken" : "moved" }] })
+    },
+  })
+  await click(testId("memory-delete-collection", document.querySelector('[data-collection="work"]')!))
+  await click(testId("memory-delete-move-open"))
+  const select = testId("memory-delete-destination") as HTMLSelectElement
+  expect([...select.options].map((option) => option.textContent)).toEqual(["Choose a destination", `Local: ${LOCAL.project} — ${BILLING_NAME}`])
+  expect((testId("memory-delete-review") as HTMLButtonElement).disabled).toBe(true)
+  await act(async () => { select.value = "0"; select.dispatchEvent(new Event("change", { bubbles: true })) })
+  await click(testId("memory-delete-review"))
+  expect(sent).toHaveLength(0)
+  expect(testId("memory-delete-preview")!.textContent).toContain("nas")
+  if (scenario === "collision") {
+    expect(testId("memory-delete-preview")!.textContent).toContain("deploy.md")
+    expect((testId("memory-delete-confirm") as HTMLButtonElement).disabled).toBe(true)
+    await click([...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((button) => button.textContent === "Cancel") ?? null)
+    expect(testId("memory-delete-preview")).toBeNull()
+    expect(sent).toHaveLength(0)
+    return
+  }
+  await click(testId("memory-delete-confirm"))
+  const writes = sent.map(({ method, ifMatch, path, body }) => [method, ifMatch, path, body])
+  if (scenario === "edited" || scenario === "new before move") expect(writes).toEqual([])
+  else {
+    expect(writes[0]).toEqual(["POST", '"cat-1"', bulkPath(HUB_MEMORY), { action: "move", to: LOCAL.id, review: { project: BILLING, token: "reviewed" }, items: [{ collection: WORK.id, name: "deploy.md", revision: 21 }] }])
+    expect(writes.slice(1)).toEqual(scenario === "success" || scenario === "final conflict" ? [["DELETE", '"1"', collectionPath(HUB_MEMORY, WORK.id), null]] : [])
+  }
+  if (scenario !== "success") expect(document.querySelector('[role="alert"]')!.textContent).toContain("Check the source and destination")
+})
+
 test("a stale save of a collection offers a reload rather than overwrite, which reads it again", async () => {
   const { sent, reads } = await mountCollection(HUB_MEMORY, "work", {
     write: () => Response.json({ error: "changed", kind: "stale_revision", current: WORK }, { status: STALE_STATUS }),
@@ -213,7 +381,43 @@ test.each([HUB_MEMORY, GPU])("a target picks from the saving registry on %p, and
   await click(all("memory-target")[0]!.querySelector<HTMLElement>(`[aria-label="${REMOVE_TARGET}"]`))
   expect(all("memory-target-project").map((trigger) => trigger.textContent)).toEqual([BILLING_NAME])
   await click(testId("memory-settings-save"))
+  expect(sent).toHaveLength(0)
+  expect(testId("memory-audience-impact")!.textContent).toContain(BILLING)
+  await click(testId("memory-audience-apply"))
   expect(sent.map(({ method, body }) => [method, body])).toEqual([["PATCH", { targets: [{ project: BILLING }] }]])
+})
+
+test("clearing sensitive previews the draft without saving it, then requires explicit apply", async () => {
+  const previous = { id: 8, preview: false, status: "completed", total: 14, reviewed: 14, moved: 0, proposed: 2, skipped: 0, failed: 0 }
+  const draftJob = { ...previous, id: 9, preview: true, status: "running", reviewed: 1, proposed: 1 }
+  const poll = `${REVIEW_PATH}?project=${encodeURIComponent(BILLING)}&job=${draftJob.id}`
+  const { sent, reads } = await mountCollection(HUB_MEMORY, WORK.id, {
+    read: (path) => path === REVIEW_PATH ? Response.json({ ...placement, review: previous }) : path === poll ? Response.json({ ...placement, review: draftJob }) : null,
+    write: ({ path }) => Response.json(path === REVIEW_PATH ? { ...placement, review: draftJob } : { ...WORK, sensitive: false, revision: 2 }),
+  })
+  await click(testId("memory-field-sensitive"))
+  await click(testId("memory-settings-save"))
+  expect(testId("memory-audience-impact")!.textContent).toContain("1 note")
+  expect(sent).toHaveLength(0)
+  await click(testId("memory-audience-review"))
+  expect(testId("placement-progress")).toBeNull()
+  await click(testId("placement-start"))
+  expect(reads).toContain(poll)
+  expect(testId("placement-progress")?.textContent).toContain("1 proposed")
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([[REVIEW_PATH, { project: BILLING, draft: { sensitive: false } }]])
+  await click([...testId("memory-placement")!.querySelectorAll("button")].find((b) => b.textContent === "Not now") ?? null)
+  expect(sent).toHaveLength(1)
+  await click(testId("memory-audience-apply"))
+  expect(sent[1]?.method).toBe("PATCH")
+})
+
+test("audience checks compare folder components and only gate changes that expand access", () => {
+  expect(audienceBroadens(WORK, { everywhere: true })).toBe(true)
+  expect(audienceBroadens(WORK, { targets: [{ project: "prj_1" }] })).toBe(true)
+  expect(audienceBroadens(WORK, { targets: [{ project: "prj_1", subpath: "api-next" }] })).toBe(true)
+  expect(audienceBroadens(WORK, { targets: [{ project: "prj_1", subpath: "api/test" }] })).toBe(false)
+  expect(audienceBroadens(WORK, { targets: [] })).toBe(false)
+  expect(audienceBroadens(DEFAULT, { everywhere: false, targets: [{ project: BILLING }] })).toBe(false)
 })
 
 test("a bulk move reviews the names the target holds already, moves the rest at the catalog's revision, and says what it did", async () => {
@@ -269,17 +473,25 @@ test("a move reviews and goes to the target picked last, never to one whose read
 
 test("Manage nodes marks a node without the memory grant ineligible, and saves only what changed", async () => {
   const { sent } = await mount(<HubMemoryPage />, {
-    write: () => Response.json({ revision: "cat-2", results: [{ collection: "work", node: GPU, outcome: "added" }] }),
+    read: (path) => path === REVIEW_PATH ? Response.json(placement) : null,
+    write: ({ path }) => path === REVIEW_PATH ? Response.json(placement) : Response.json({ revision: "cat-2", results: [{ collection: "work", node: GPU, outcome: "added" }] }),
   })
   await click(testId("memory-manage-nodes", document.querySelector('[data-collection="work"]')!))
   const row = (node: string) => document.querySelector<HTMLElement>(`[data-testid="memory-members-row"][data-node="${node}"]`)!
   expect([row(BOX).dataset.eligible, testId("memory-members-detail", row(BOX))!.textContent, row(BOX).querySelector("button")!.disabled]).toEqual(["false", NO_GRANT_DETAIL, true])
   expect(row(NAS).querySelector("button")!.getAttribute("data-state")).toBe("checked")
+  await click(row(NAS).querySelector("button"))
   await click(document.querySelector<HTMLElement>(`[data-testid="memory-members-row"][data-node="${GPU}"] button`))
   await click(testId("memory-members-review-open"))
   expect(testId("memory-members-adds")!.textContent).toContain("gpu")
+  expect(testId("memory-audience-impact")!.textContent).toContain("1 note")
+  expect(sent).toHaveLength(0)
+  await click(testId("memory-members-placement"))
+  await click(testId("placement-start"))
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([[REVIEW_PATH, { project: BILLING, add_nodes: [GPU], remove_nodes: [NAS] }]])
+  await click([...testId("memory-placement")!.querySelectorAll("button")].find((b) => b.textContent === "Not now") ?? null)
   await click(testId("memory-members-save"))
-  expect(sent).toEqual([{ path: HUB_MEMORY_ASSIGNMENTS_PATH, method: "POST", ifMatch: '"cat-1"', ifNoneMatch: null, body: { changes: [{ collection: "work", add: [GPU], remove: [] }] } }])
+  expect(sent.slice(1)).toEqual([{ path: HUB_MEMORY_ASSIGNMENTS_PATH, method: "POST", ifMatch: '"cat-1"', ifNoneMatch: null, body: { changes: [{ collection: "work", add: [GPU], remove: [NAS] }] } }])
   expect(testId("memory-members-result")!.dataset.outcome).toBe("added")
 })
 

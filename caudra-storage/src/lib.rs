@@ -60,6 +60,7 @@ pub mod memory_groups;
 pub mod memory_index;
 pub mod memory_journal;
 pub mod memory_nudges;
+pub mod memory_placement;
 pub mod memory_sync;
 pub mod messages;
 pub mod model;
