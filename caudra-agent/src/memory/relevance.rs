@@ -48,7 +48,8 @@ const ROW_ADDRESS_SUFFIX: &str = "+1 ";
 /// collection's name.
 const ROW_COLLECTION_INFIX: &str = " in collection ";
 const ROW_HEADING_SEPARATOR: &str = ":";
-const COLLECTION_READ_HINT: &str = "A note `in collection` is read by naming that `collection`.";
+pub(crate) const COLLECTION_READ_HINT: &str =
+    "A note `in collection` is read by naming that `collection`.";
 const NAME_BYTES: usize = 160;
 const HEADING_BYTES: usize = 160;
 const EXCERPT_BYTES: usize = 400;
@@ -370,7 +371,7 @@ pub struct Recall {
 }
 
 /// Where a pooled note lives: `None` for the project.
-type Place = Option<Collection>;
+pub type Place = Option<Collection>;
 
 /// The notes a conversation already has: named by a recall reminder, read
 /// whole by name, or zoomed into at their address.
@@ -858,26 +859,9 @@ fn recall_pool(
             .iter()
             .map(|shared| (Some(shared.collection.clone()), shared.store.as_ref())),
     );
-    let current: Vec<(Place, Vec<Entry>, Cues)> = sources
-        .filter_map(|(place, store)| {
-            store
-                .current()
-                .and_then(|entries| Ok((entries, store.cues()?)))
-                .inspect_err(
-                    |error| warn!(scope = store.scope(), %error, "memory recall unreadable"),
-                )
-                .ok()
-                .map(|(entries, cues)| (place, entries, cues))
-        })
-        .collect();
+    let shelves = shelves(sources);
     let mut names: HashSet<&str> = HashSet::new();
-    let documents: Vec<(&Place, Document<'_>)> = current
-        .iter()
-        .flat_map(|(place, entries, cues)| {
-            entries
-                .iter()
-                .map(move |entry| (place, document(entry, cues)))
-        })
+    let documents: Vec<(&Place, Document<'_>)> = documents(&shelves)
         .filter(|(_, document)| names.insert(document.name))
         .filter(|(place, document)| !known.holds(place, document))
         .collect();
@@ -916,16 +900,65 @@ pub(crate) fn fresh_recall_pool(store: &MemoryStore, query: &RecallQuery) -> Vec
     recall_pool(store, &[], &query.words(), &[], &Known::default()).notes
 }
 
-/// The other notes sharing the most words with the note `name` now holds.
-pub fn duplicate_pool(store: &MemoryStore, name: &str, content: &str) -> Vec<Candidate> {
+/// The keyword matches of `query` across `sources`, best first, each with
+/// its collection.
+pub fn search_pool<'a>(
+    sources: impl IntoIterator<Item = (Place, &'a MemoryStore)>,
+    query: &str,
+) -> Vec<(Place, Candidate)> {
+    let shelves = shelves(sources);
+    search::pool_tagged(&search::terms(query), documents(&shelves))
+        .into_iter()
+        .map(|(place, candidate)| (place.clone(), candidate))
+        .collect()
+}
+
+/// The notes of `sources` sharing the most words with the note `name` now
+/// holds in `place`, leaving that note out, each with its collection.
+pub fn duplicate_pool<'a>(
+    sources: impl IntoIterator<Item = (Place, &'a MemoryStore)>,
+    place: &Place,
+    name: &str,
+    content: &str,
+) -> Vec<(Place, Candidate)> {
     let mut words = name_words(name);
     words.extend(significant_words(journal_body(content)));
-    store
-        .related(&words, DUPLICATE_CANDIDATES, |other| other.name == name)
-        .inspect_err(
-            |error| warn!(scope = store.scope(), %error, "memory duplicate check unreadable"),
-        )
-        .unwrap_or_default()
+    let shelves = shelves(sources);
+    let others = documents(&shelves).filter(|(at, other)| *at != place || other.name != name);
+    related_tagged(&words, others, DUPLICATE_CANDIDATES)
+        .into_iter()
+        .map(|(place, candidate)| (place.clone(), candidate))
+        .collect()
+}
+
+/// Each source's current notes and their cue words, with its collection. A
+/// store that cannot be read is logged and left out.
+fn shelves<'a>(
+    sources: impl IntoIterator<Item = (Place, &'a MemoryStore)>,
+) -> Vec<(Place, Vec<Entry>, Cues)> {
+    sources
+        .into_iter()
+        .filter_map(|(place, store)| {
+            store
+                .current()
+                .and_then(|entries| Ok((entries, store.cues()?)))
+                .inspect_err(
+                    |error| warn!(scope = store.scope(), %error, "memory notes unreadable"),
+                )
+                .ok()
+                .map(|(entries, cues)| (place, entries, cues))
+        })
+        .collect()
+}
+
+fn documents(
+    shelves: &[(Place, Vec<Entry>, Cues)],
+) -> impl Iterator<Item = (&Place, Document<'_>)> {
+    shelves.iter().flat_map(|(place, entries, cues)| {
+        entries
+            .iter()
+            .map(move |entry| (place, document(entry, cues)))
+    })
 }
 
 async fn advise(
@@ -1899,10 +1932,38 @@ pub(crate) mod tests {
         let state = tempdir();
         let store = note_store(state.path(), &[(RELEASE, RELEASE_NOTE), (TAGS, TAGS_NOTE)]);
 
-        let pool = duplicate_pool(&store, RELEASE, RELEASE_NOTE);
+        let pool = duplicate_pool([(None, store.as_ref())], &None, RELEASE, RELEASE_NOTE);
 
-        let names: Vec<&str> = pool.iter().map(|note| note.hit.name.as_str()).collect();
+        let names: Vec<&str> = pool
+            .iter()
+            .map(|(_, note)| note.hit.name.as_str())
+            .collect();
         assert_eq!(names, [TAGS]);
+    }
+
+    #[test]
+    fn a_duplicate_pool_reaches_every_visible_collection() {
+        let state = tempdir();
+        let visible = adversarial(&StateDir::from_path(state.path().into()));
+        let store = note_store(state.path(), &[(RELEASE, RELEASE_NOTE)]);
+        let sources = iter::once((None, store.as_ref())).chain(
+            visible
+                .for_decisions()
+                .map(|shared| (Some(shared.collection.clone()), shared.store.as_ref())),
+        );
+
+        let pool = duplicate_pool(sources, &None, RELEASE, RELEASE_NOTE);
+
+        let found: Vec<(Option<&str>, &str)> = pool
+            .iter()
+            .map(|(place, note)| {
+                (
+                    place.as_ref().map(Collection::as_str),
+                    note.hit.name.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(found, [(Some(DEFAULT_COLLECTION), SHARED_NAME)]);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::time::{Duration, Instant};
 
-use caudra_agent::decisions::memory_scope::{NoteScope, ScopeAdvice};
+use caudra_agent::decisions::memory_placement::{Placement, PlacementAdvice};
 use caudra_agent::memory::collections::{LOCAL, SHARED_VIEW};
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::{EntryStatus, MemorySnapshot};
@@ -303,7 +303,7 @@ pub(crate) struct MemoryInspector {
     scope: usize,
     /// The note last asked about, and where the engine would keep it once it
     /// answered with confidence.
-    advice: Option<(String, Option<ScopeAdvice>)>,
+    advice: Option<(String, Option<PlacementAdvice>)>,
 }
 
 impl MemoryInspector {
@@ -373,7 +373,7 @@ impl MemoryInspector {
         self.collections = collections;
     }
 
-    pub(crate) fn fill_advice(&mut self, name: String, advice: Option<ScopeAdvice>) {
+    pub(crate) fn fill_advice(&mut self, name: String, advice: Option<PlacementAdvice>) {
         if self
             .advice
             .as_ref()
@@ -468,10 +468,10 @@ impl MemoryInspector {
         if asked != name {
             return None;
         }
-        let scope = match &advice.scope {
-            NoteScope::Machine => None,
-            NoteScope::Project => Some(0),
-            NoteScope::Collection(collection) => Some(
+        let scope = match &advice.placement {
+            Placement::Machine => None,
+            Placement::Local => Some(0),
+            Placement::Collection(collection) => Some(
                 self.collections
                     .iter()
                     .position(|known| known == collection.as_str())?
@@ -2349,8 +2349,8 @@ pub(super) mod tests {
         let _ = press(&mut inspector, KeyCode::End);
         let name = note_name(selected_part(&inspector).index);
         let _ = press_label(&mut inspector, MOVE_LABEL);
-        let advice = ScopeAdvice {
-            scope: NoteScope::Collection(Collection::new(COLLECTIONS[1]).unwrap()),
+        let advice = PlacementAdvice {
+            placement: Placement::Collection(Collection::new(COLLECTIONS[1]).unwrap()),
             confidence: CONFIDENT,
         };
         inspector.fill_advice(note_name(0), Some(advice.clone()));

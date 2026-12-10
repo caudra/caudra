@@ -59,7 +59,7 @@ const memoryOutput = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("notes"), directory: z.string().optional(), notes: z.array(memoryNote), ...memoryNotice }),
   z.strictObject({ kind: z.literal("index"), directory: z.string().optional(), groups: z.array(z.strictObject({ tag: z.string(), notes: z.array(memoryNote.omit({ tags: true, body: true })) })), ...memoryNotice }),
   z.strictObject({ kind: z.literal("lines"), heading: z.string(), lines: z.array(z.strictObject({ id: count, count, text: z.string(), pending: z.boolean().optional() })), ...memoryNotice }),
-  z.strictObject({ kind: z.literal("hits"), query: z.string(), hits: z.array(z.strictObject({ seq: count, name: z.string(), heading: z.string(), line: z.string().optional(), path: z.string().optional() })), ...memoryNotice }),
+  z.strictObject({ kind: z.literal("hits"), query: z.string(), hits: z.array(z.strictObject({ seq: count, name: z.string(), heading: z.string(), line: z.string().optional(), path: z.string().optional(), collection: z.string().optional() })), ...memoryNotice }),
 ])
 export const shellOutputSchema = z.strictObject({
   model_text: z.string(), relative_workdir: z.string(), timeout_ms: count, duration_ms: count,

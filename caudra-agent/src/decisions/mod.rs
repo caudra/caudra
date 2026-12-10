@@ -9,7 +9,7 @@ pub(crate) mod learning_salience;
 mod lent;
 pub mod memory_dream;
 pub(crate) mod memory_nudge;
-pub mod memory_scope;
+pub mod memory_placement;
 mod note;
 pub(crate) mod output_pointers;
 mod permission;
@@ -135,7 +135,7 @@ pub enum DecisionFeature {
     MemoryRecall,
     MemoryDuplicates,
     MemoryNudge,
-    MemoryScope,
+    MemoryPlacement,
     TodoNudge,
     CompactionRetention,
     OutputPointers,
@@ -165,7 +165,7 @@ impl DecisionFeature {
         Self::MemoryRecall,
         Self::MemoryDuplicates,
         Self::MemoryNudge,
-        Self::MemoryScope,
+        Self::MemoryPlacement,
         Self::TodoNudge,
         Self::CompactionRetention,
         Self::OutputPointers,
@@ -198,7 +198,7 @@ impl DecisionFeature {
             Self::MemoryRecall => "memory_recall",
             Self::MemoryDuplicates => "memory_duplicates",
             Self::MemoryNudge => "memory_nudge",
-            Self::MemoryScope => "memory_scope",
+            Self::MemoryPlacement => "memory_placement",
             Self::TodoNudge => "todo_nudge",
             Self::CompactionRetention => "compaction_retention",
             Self::OutputPointers => "output_pointers",
@@ -232,7 +232,7 @@ impl DecisionFeature {
             Self::MemoryRecall => Some("memory_recall"),
             Self::MemoryDuplicates => Some("memory_duplicates"),
             Self::MemoryNudge => Some("memory_nudge"),
-            Self::MemoryScope => Some("memory_scope"),
+            Self::MemoryPlacement => Some("memory_placement"),
             Self::TodoNudge => Some("todo_nudge"),
             Self::CompactionRetention => Some("compaction_retention"),
             Self::OutputPointers => Some("output_pointers"),
@@ -282,7 +282,7 @@ impl DecisionFeature {
             Self::MemoryRecall => &features.memory_recall,
             Self::MemoryDuplicates => &features.memory_duplicates,
             Self::MemoryNudge => &features.memory_nudge,
-            Self::MemoryScope => &features.memory_scope,
+            Self::MemoryPlacement => &features.memory_placement,
             Self::TodoNudge => &features.todo_nudge,
             Self::CompactionRetention => &features.compaction_retention,
             Self::OutputPointers => &features.output_pointers,
@@ -323,7 +323,7 @@ impl DecisionFeature {
             | Self::LearningSalience
             | Self::MemoryVolatility
             | Self::MemoryStillTrue
-            | Self::MemoryScope
+            | Self::MemoryPlacement
             | Self::SkillCandidate
             | Self::TodoNudge => config.timeout_ms,
             Self::Browser => config.browser_timeout_ms,
@@ -372,7 +372,7 @@ impl DecisionFeature {
             | Self::LearningSalience
             | Self::MemoryVolatility
             | Self::MemoryStillTrue
-            | Self::MemoryScope
+            | Self::MemoryPlacement
             | Self::SkillCandidate
             | Self::TodoNudge
             | Self::Browser => None,

@@ -149,7 +149,7 @@ wire_unit_enum!(WireDecisionFeature from DecisionFeature {
     MemoryRecall,
     MemoryDuplicates,
     MemoryNudge,
-    MemoryScope,
+    MemoryPlacement,
     CompactionRetention,
     OutputPointers,
     SourceCodeContext,

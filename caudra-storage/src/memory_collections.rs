@@ -29,6 +29,9 @@ use crate::sessions::{SessionError, from_i64, from_i64_usize};
 pub const GLOBAL_DIR: &str = "global";
 /// The collection a project sees when no rule maps it to another.
 pub const DEFAULT_COLLECTION: &str = "default";
+/// What the memory tool and the catalog call a project's own collection, so
+/// no shared collection may take the name.
+pub const LOCAL_COLLECTION: &str = "local";
 pub const MAX_COLLECTION_BYTES: usize = 64;
 pub(crate) const SCOPE_SEPARATOR: char = '/';
 pub const DEFAULT_DESCRIPTION: &str = "Your own preferences and habits that hold in every project";
@@ -244,6 +247,8 @@ pub enum CollectionError {
     TooLong(String),
     #[error("collection name `{0}` may hold only lowercase ASCII letters, digits and `-`")]
     Invalid(String),
+    #[error("collection name `{LOCAL_COLLECTION}` names each project's own memory")]
+    Reserved,
 }
 
 /// One collection's name: lowercase ASCII letters, digits and `-`, so never
@@ -265,6 +270,9 @@ impl Collection {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         {
             return Err(CollectionError::Invalid(name.to_owned()));
+        }
+        if name == LOCAL_COLLECTION {
+            return Err(CollectionError::Reserved);
         }
         Ok(Self(name.to_owned()))
     }
@@ -859,6 +867,7 @@ mod tests {
     #[test_case("Work", CollectionError::Invalid("Work".into()) ; "uppercase")]
     #[test_case("my work", CollectionError::Invalid("my work".into()) ; "space")]
     #[test_case("café", CollectionError::Invalid("café".into()) ; "non_ascii")]
+    #[test_case(LOCAL_COLLECTION, CollectionError::Reserved ; "reserved_local")]
     fn invalid_names_are_refused(name: &str, expected: CollectionError) {
         assert_eq!(Collection::new(name), Err(expected));
     }

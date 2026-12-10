@@ -3,7 +3,7 @@ import { useContext, useMemo } from "react"
 
 import { answerSheet } from "@/chat/answered"
 import { NO_ANSWER } from "@/chat/ask-words"
-import { AUTOPILOT, commandLine, memorySearch, NOT_PICKED, NOTE, noteTitle, PICKED } from "@/chat/tools/bodies"
+import { AUTOPILOT, commandLine, hitCollection, memorySearch, NOT_PICKED, NOTE, noteTitle, PICKED } from "@/chat/tools/bodies"
 import { Markdown } from "#web/chat/markdown"
 import { Streaming } from "@/chat/streaming"
 import { FileLink } from "#web/chat/file-link"
@@ -149,6 +149,7 @@ export function MemoryBody({ value }: BodyProps<OutputOf<"Memory">>) {
             {(hit) => (
               <p key={hit.seq}>
                 {hit.path ? <FileLink path={hit.path}>{hit.name}</FileLink> : hit.name} · {hit.heading}
+                {hitCollection(hit.collection)}
                 <br />
                 {hit.line}
               </p>

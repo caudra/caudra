@@ -6,7 +6,7 @@ import { localGroups, refusedOutcome } from "@/headless/use-memory-collections"
 import { memberPlan, memberRows } from "@/headless/use-memory-assignments"
 import { Refused } from "@/lib/api"
 import { HUB_MEMORY, memoryClient, type MemoryCollection, type MemoryNode } from "@/memory/api"
-import { INVALID_PROJECT, INVALID_SUBPATH, noteNameProblem, NOTE_NAME_REQUIRED, projectName, STALE_COLLECTION, whereShown } from "@/memory/text"
+import { collectionNameProblem, INVALID_NAME, INVALID_PROJECT, INVALID_SUBPATH, noteNameProblem, NOTE_NAME_REQUIRED, projectName, RESERVED_NAME, STALE_COLLECTION, whereShown } from "@/memory/text"
 import { testNodeId } from "@/test/ids"
 
 const GPU = testNodeId("gpu")
@@ -123,4 +123,10 @@ test("local collections group by project name, and where a collection shows read
 
 test("a refused write keeps no stale flag for a plain refusal", () => {
   expect(refusedOutcome(new Refused("gone", 404, { error: "gone", kind: "no_collection" }))).toEqual({ done: false, message: "No such collection.", stale: false })
+})
+
+test("a collection name keeps to its alphabet and never takes local, which names a project's own memory", () => {
+  expect(collectionNameProblem("team-notes")).toBeNull()
+  expect(collectionNameProblem("Team")).toBe(INVALID_NAME)
+  expect(collectionNameProblem("local")).toBe(RESERVED_NAME)
 })

@@ -31,7 +31,7 @@ use caudra_agent::memory::store::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
-    Collection, CollectionDraft, CollectionKind, CollectionMeta, CollectionPatch,
+    Collection, CollectionDraft, CollectionError, CollectionKind, CollectionMeta, CollectionPatch,
     CollectionStoreError, CreatedBy,
 };
 use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
@@ -85,6 +85,8 @@ const LOCAL_TEXT_ONLY: &str =
 const INVALID_TARGETS: &str = "A target is {\"project\": \"prj_…\"} with an optional \"subpath\"";
 const INVALID_NAME: &str =
     "A collection name holds lowercase ASCII letters, digits and -, at most 64 bytes";
+pub(crate) const RESERVED_NAME: &str =
+    "local names each project's own memory, so a shared collection takes another name";
 const EVERYWHERE_WITH_TARGETS: &str = "A collection shown everywhere names no targets";
 const TOO_LARGE: &str = "The note is larger than a memory note may be";
 const UNAVAILABLE: &str = "The collection's folder is missing, so its notes cannot change now";
@@ -614,9 +616,13 @@ impl MemoryAdmin {
         asked: NewCollection,
         nodes: &Nodes,
     ) -> Result<CollectionView, AdminError> {
-        let collection = Collection::new(&asked.name).map_err(|_| AdminError::Invalid {
+        let collection = Collection::new(&asked.name).map_err(|error| AdminError::Invalid {
             field: NAME_FIELD,
-            message: INVALID_NAME.to_owned(),
+            message: match error {
+                CollectionError::Reserved => RESERVED_NAME,
+                _ => INVALID_NAME,
+            }
+            .to_owned(),
         })?;
         let draft = CollectionDraft {
             description: asked.description,

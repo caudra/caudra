@@ -40,6 +40,8 @@ const TAG_COUNT_CLOSE: char = ')';
 /// Between an address and the text it addresses, as between a line number
 /// and its code.
 const ADDRESS_GAP: &str = " ";
+/// Before the shared collection a search hit came from.
+const HIT_COLLECTION: &str = "in ";
 
 /// The card's lines, what each of them answers for, and whether a body was
 /// held back.
@@ -247,6 +249,15 @@ impl Card {
                     theme.tool,
                 ));
             }
+            if let Some(collection) = &hit.collection {
+                spans.push(Span::styled(
+                    format!(
+                        "{GAP}{HIT_COLLECTION}{}",
+                        escape_terminal_controls(collection)
+                    ),
+                    theme.tool_dim,
+                ));
+            }
             self.push_hung(gutter.address(&hit.address()), spans, width, target);
             let Some(line) = hit.line.as_deref().filter(|_| room > 0) else {
                 continue;
@@ -427,6 +438,7 @@ mod tests {
         "a summary line long enough that a narrow card has to break it over several rows";
     const EXCERPT: &str = "Retry the FLAKY suite once.";
     const MARKED_WORD: &str = "FLAKY";
+    const COLLECTION: &str = "work";
 
     fn file_note(name: &str) -> MemoryNote {
         MemoryNote {
@@ -490,6 +502,7 @@ mod tests {
             heading: "Gotchas".to_owned(),
             line: Some(EXCERPT.to_owned()),
             path,
+            collection: None,
         }
     }
 
@@ -761,6 +774,18 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(marked, [MARKED_WORD], "{MARK_MSG}");
+    }
+
+    #[test]
+    fn a_hit_from_a_shared_collection_names_it() {
+        let shared = MemoryHit {
+            collection: Some(COLLECTION.to_owned()),
+            ..hit(1, NOTE, None)
+        };
+        let (lines, _, _) = render(&hits(vec![shared]), usize::MAX, WIDTH);
+
+        let named = format!("{HIT_COLLECTION}{COLLECTION}");
+        assert!(lines.iter().any(|line| text(line).contains(&named)));
     }
 
     #[test]

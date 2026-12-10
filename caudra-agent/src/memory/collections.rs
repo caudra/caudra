@@ -11,15 +11,18 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_storage::StateDir;
-use caudra_storage::memory_collections::{Collection, CollectionMeta, LOCAL_DESCRIPTION};
+use caudra_storage::memory_collections::{
+    Collection, CollectionMeta, LOCAL_COLLECTION, LOCAL_DESCRIPTION,
+};
 use tracing::warn;
 
 use super::store::MemoryStore;
 use super::tree::{Block, VIEW};
 use super::visibility;
+use crate::decisions::memory_placement::{Choice, Placement};
 
 /// What the agent calls its project's own collection.
-pub const LOCAL: &str = "local";
+pub const LOCAL: &str = LOCAL_COLLECTION;
 /// Most bytes the catalog's rows take in the view.
 pub const CATALOG: usize = 2 * 1024;
 /// Fewest bytes of the view the local collection's lines keep.
@@ -117,17 +120,45 @@ impl Collections {
         self.shared().filter(|shared| shared.store.available())
     }
 
+    /// The project's store, then each shared one [`Self::for_decisions`]
+    /// yields, with its collection: what a search, a duplicate check and a
+    /// recall read.
+    pub fn tagged(&self) -> impl Iterator<Item = (Option<&Collection>, &Arc<MemoryStore>)> {
+        self.local.iter().map(|store| (None, store)).chain(
+            self.for_decisions()
+                .map(|shared| (Some(&shared.collection), &shared.store)),
+        )
+    }
+
+    /// Each collection a note may be written to, local first, as its
+    /// metadata describes it. Reads the database.
+    pub fn choices(&self) -> Vec<Choice> {
+        let local = self.local.iter().map(|store| {
+            let (description, belongs, excludes) = local_meta(store)
+                .map(|meta| (meta.description, meta.belongs, meta.excludes))
+                .unwrap_or_default();
+            Choice {
+                placement: Placement::Local,
+                description,
+                belongs,
+                excludes,
+            }
+        });
+        let shared = self.visible.iter().map(|visible| Choice {
+            placement: Placement::Collection(visible.shared.collection.clone()),
+            description: visible.meta.description.clone(),
+            belongs: visible.meta.belongs.clone(),
+            excludes: visible.meta.excludes.clone(),
+        });
+        local.chain(shared).collect()
+    }
+
     /// One row per collection, local first, within `cap` bytes: its name,
     /// kind, live notes and the first line of its description. Descriptions
     /// share the room; rows past it are counted instead. Reads the database.
     pub fn catalog(&self, cap: usize) -> Vec<String> {
         let local = self.local.iter().map(|store| {
-            let description = store
-                .journal()
-                .collections()
-                .get(store.scope())
-                .ok()
-                .flatten()
+            let description = local_meta(store)
                 .map_or_else(|| LOCAL_DESCRIPTION.to_owned(), |meta| meta.description);
             (LOCAL, LOCAL_KIND, store, description)
         });
@@ -213,6 +244,17 @@ impl Collections {
             .collect();
         (catalog, sections)
     }
+}
+
+/// The project's own row, `None` before anyone described it or when it is
+/// unreadable.
+fn local_meta(store: &MemoryStore) -> Option<CollectionMeta> {
+    store
+        .journal()
+        .collections()
+        .get(store.scope())
+        .ok()
+        .flatten()
 }
 
 /// A shared collection's lines within `room`, none when they cannot fit.

@@ -1230,13 +1230,19 @@ version = 12
 # Type: string.
 # memory_nudge = "off"
 
-# When you move a note in `/memory`, suggest where it belongs: the project,
-# this machine only (`AGENTS.local.md`), or one of the global collections the
-# project sees. The note never moves without you. Sends the project's directory
-# name, the names of those collections, and the note's name and a redacted
-# excerpt. Modes: off, shadow, advise.
+# On every memory tool write, judge which collection the note belongs in:
+# `local` or a shared collection the session sees, by each one's description,
+# what belongs in it and what it excludes. `advise` names a better fit, picked
+# at `routing_confidence` or above, in the write's receipt. `enforce` also
+# refuses a write to a collection whose excludes rule covers the note, and
+# names where it belongs instead; a collection with no excludes rule never
+# refuses one. When you move a note in `/memory`, the suggestion shows beside
+# the move, with this machine only (`AGENTS.local.md`) as one more choice, and
+# the note never moves without you. Sends the project's directory name, each
+# collection's name, description, belongs and excludes, and the note's name and
+# a redacted excerpt. Modes: off, shadow, advise, enforce.
 # Type: string.
-# memory_scope = "advise"
+# memory_placement = "advise"
 
 # Judge whether a new user message asks for work of several distinct steps.
 # Shadow only records the score. In `advise`, a score at or above

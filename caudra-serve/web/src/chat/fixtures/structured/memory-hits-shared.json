@@ -1,0 +1,16 @@
+{
+  "output": {
+    "Memory": {
+      "kind": "hits",
+      "query": "ssh",
+      "hits": [
+        {
+          "seq": 3,
+          "name": "ssh.md",
+          "heading": "SSH hosts",
+          "collection": "work"
+        }
+      ]
+    }
+  }
+}

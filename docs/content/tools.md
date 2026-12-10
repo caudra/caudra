@@ -339,7 +339,7 @@ Persistent memory across sessions, kept in collections. `local` is this project'
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `command` | string | yes | - `view`: the memory view as it stands now.<br>- `zoom id n`: line id+n opened into the two lines it was made from; n=1 gives the entry whole.<br>- `search query`: the current notes holding the query's words, best first.<br>- `read path`: one note as it stands.<br>- `write path content`: create a note, or rewrite it whole.<br>- `delete path` |
-| `collection` | string | no | The collection to act on, as the system prompt lists it. Defaults to `local`. |
+| `collection` | string | no | The collection to act on, as the system prompt lists it. Defaults to `local`, except that `search` looks in every collection unless this names one. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
 | `content` | string | no | The note's whole text. |
 | `query` | string | no | Words to find in the notes' names and text. |

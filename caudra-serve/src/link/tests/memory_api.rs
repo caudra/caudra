@@ -11,7 +11,7 @@ use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
-    CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION,
+    CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
 };
 use caudra_storage::project_identity::ProjectId;
 use http::header::{ETAG, IF_NONE_MATCH};
@@ -37,12 +37,13 @@ use crate::manage::memory as manage;
 use crate::memory_admin::{
     ANY_REVISION, BulkResult, CAP_REACHED_KIND, CollectionDetail, CollectionView, INVALID_KIND,
     LOCAL_COLLECTION_KIND, LOCAL_PREFIX, NAME_FIELD, NAME_TAKEN_KIND, NoteOrigin, NoteText,
-    Outcome, READ_ONLY_KIND, TARGETS_FIELD,
+    Outcome, READ_ONLY_KIND, RESERVED_NAME, TARGETS_FIELD,
 };
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
 use crate::test_server::Reply;
 
 const DESCRIPTION_FIELD: &str = "description";
+const ERROR_FIELD: &str = "error";
 const SENSITIVE_FIELD: &str = "sensitive";
 const EVERYWHERE_FIELD: &str = "everywhere";
 const PROJECT_FIELD: &str = "project";
@@ -283,6 +284,17 @@ fn an_invalid_collection_is_refused_naming_its_field(field: &str) {
     let refusal = refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
     assert_eq!(refusal[FIELD_FIELD], field);
     assert!(hub_row(&rig, FRESH).is_none());
+}
+
+#[test]
+fn a_collection_named_local_is_refused_as_reserved() {
+    let rig = sharing_hub();
+
+    let reply = create(&rig, json!({ NAME_FIELD: LOCAL_COLLECTION }));
+
+    let refusal = refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
+    assert_eq!(refusal[FIELD_FIELD], NAME_FIELD);
+    assert_eq!(refusal[ERROR_FIELD], RESERVED_NAME);
 }
 
 #[test]

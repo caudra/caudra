@@ -9,7 +9,8 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
 
-use caudra_agent::decisions::memory_scope::{self, NoteScope, ScopeAdvice, ScopedNote};
+use caudra_agent::decisions::memory_placement::{self, PlacedNote, Placement, PlacementAdvice};
+use caudra_agent::memory::collections::Collections;
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::MemorySnapshot;
 use caudra_agent::memory::store::{MemoryStore, collection_dir, note_name};
@@ -67,10 +68,10 @@ impl MemoryPlace {
     }
 
     /// Where the engine would say this note lives now.
-    fn note_scope(&self) -> NoteScope {
+    fn placement(&self) -> Placement {
         match self {
-            Self::Project(..) => NoteScope::Project,
-            Self::Collection(_, collection) => NoteScope::Collection(collection.clone()),
+            Self::Project(..) => Placement::Local,
+            Self::Collection(_, collection) => Placement::Collection(collection.clone()),
         }
     }
 }
@@ -82,7 +83,7 @@ enum MemoryReply {
     Hits(String, Result<Vec<Hit>, String>),
     /// A delete, a forget or a move went to the journal; the words report how.
     Changed(String),
-    Advice(String, Option<ScopeAdvice>),
+    Advice(String, Option<PlacementAdvice>),
 }
 
 /// The channel answers come back through, drained each tick, each with the
@@ -277,7 +278,7 @@ impl App {
                 self.memory_reads.scope = scope;
                 self.read_memory();
             }
-            MemoryAction::Advise(name) => self.advise_scope(name),
+            MemoryAction::Advise(name) => self.advise_placement(name),
             MemoryAction::Move { name, target } => self.move_memory_note(name, target),
         }
         Vec::new()
@@ -300,13 +301,14 @@ impl App {
 
     /// Asks the decision engine where the note belongs. Only advice: the
     /// inspector shows it beside a move and never moves anything itself.
-    fn advise_scope(&mut self, name: String) {
+    fn advise_placement(&mut self, name: String) {
         let (Some(decisions), Some(place)) = (self.permissions.decisions(), self.memory_place())
         else {
             return;
         };
-        let current = place.note_scope();
-        let collections: Vec<Collection> = self.memory_reads.collections().cloned().collect();
+        let current = place.placement();
+        let state = self.storage.clone();
+        let cwd = PathBuf::from(&self.state.session.cwd);
         let project = state_root(&self.permissions.project_cwd())
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -318,16 +320,21 @@ impl App {
         let replies = self.memory_reads.tx.clone();
         smol::spawn(async move {
             let read = name.clone();
-            let text = smol::unblock(move || live_body(&place, &read)).await;
+            let (text, choices) = smol::unblock(move || {
+                let local = MemoryStore::for_cwd(&state, &cwd).ok();
+                let choices = Collections::open(&state, &cwd, local).choices();
+                (live_body(&place, &read), choices)
+            })
+            .await;
             let advice = match text {
                 Some(text) => {
-                    let note = ScopedNote {
+                    let note = PlacedNote {
                         project: &project,
                         current: &current,
                         name: &name,
                         text: &text,
                     };
-                    memory_scope::advise(&decisions, &note, &collections, &context).await
+                    memory_placement::advise(&decisions, &note, &choices, &context).await
                 }
                 None => None,
             };

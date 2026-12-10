@@ -43,6 +43,7 @@ use crate::code::names::HISTORY_MODULE;
 use crate::code::output::{CodeCallStatus, CodeOutcome, CodeOutput};
 use crate::decisions::{DecisionFeature, DecisionNote, NoteOutcome};
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
+use crate::tools::native::memory::SHARED_RULE_OWNER;
 use crate::tools::{
     FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME,
     MEMORY_TOOL_NAME, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
@@ -163,12 +164,17 @@ pub const DREAM: Job = Job {
 /// A session's task host narrowed to what a learner or dreamer may do: the
 /// reads of [`BACKGROUND_TOOLS`] only, held to the session's read roots
 /// whatever the permission mode or rules allow, no MCP server, no recall or
-/// memory nudges, no global notes it could copy into instructions, nobody to
+/// memory nudges, no global notes it could copy into instructions nor rules
+/// granting their folders, nobody to
 /// ask, history held to this project, and a task history of its own that
 /// nothing persists. It works in `root`, whichever checkout or subdirectory
 /// of the project the session is in.
 pub fn learner_host(mut host: TaskHostContext, root: &Path) -> TaskHostContext {
-    host.permissions = Arc::new(host.permissions.fork_at(root));
+    host.permissions = Arc::new(
+        host.permissions
+            .fork_at(root)
+            .withholding_plugin_rules(SHARED_RULE_OWNER),
+    );
     host.task_environment = host.task_environment.at(root);
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
@@ -613,7 +619,9 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use caudra_config::{DefaultEffect, FeatureFlags, PermissionsConfig};
+    use caudra_config::{
+        DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
+    };
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use serde_json::json;
     use test_case::test_case;
@@ -625,8 +633,9 @@ mod tests {
     use crate::history::HistoryProject;
     use crate::learning::targets::canonical_root;
     use crate::permissions::PermissionManager;
+    use crate::permissions::PluginRuleStore;
     use crate::prompt::CHECKOUT_SLOT;
-    use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool};
+    use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool, RULE_OWNER};
     use crate::tools::registry::{Tool, ToolRegistry};
     use crate::tools::test_support::stub_ctx;
     use crate::tools::{
@@ -646,6 +655,8 @@ mod tests {
     const SUBDIR: &str = "docs";
     const LINKED: &str = "linked";
     const CWD_SLOT: &str = "{cwd}";
+    const LOCAL_SCOPE: &str = "/state/notes/**";
+    const SHARED_SCOPE: &str = "/state/global/work/**";
 
     fn host_of(base: &ToolContext) -> TaskHostContext {
         let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
@@ -916,5 +927,42 @@ mod tests {
         assert!(result.is_error);
         let refused = result.output.unwrap_err();
         assert!(refused.contains(GLOBAL_WITHHELD), "{refused}");
+    }
+
+    #[test]
+    fn a_learner_holds_no_rule_for_a_shared_collection_folder() {
+        let store = Arc::new(PluginRuleStore::default());
+        for (owner, scope) in [(RULE_OWNER, LOCAL_SCOPE), (SHARED_RULE_OWNER, SHARED_SCOPE)] {
+            let rule = PermissionRule {
+                tool: ToolKey::native(FILE_WRITE_TOOL_NAME),
+                scope: Some(scope.to_owned()),
+                effect: Effect::Allow,
+            };
+            store.replace(owner, vec![rule]);
+        }
+        let mut session = stub_ctx(&AgentMode::Build);
+        session.permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig::default(),
+            PathBuf::from(PROJECT),
+            store,
+        ));
+        let memory_scopes = |permissions: &PermissionManager| -> Vec<String> {
+            let mut scopes: Vec<String> = permissions
+                .active_policy()
+                .into_iter()
+                .filter_map(|active| active.rule.scope)
+                .filter(|scope| [LOCAL_SCOPE, SHARED_SCOPE].contains(&scope.as_str()))
+                .collect();
+            scopes.sort_unstable();
+            scopes
+        };
+
+        let host = host_of(&session);
+
+        assert_eq!(
+            memory_scopes(&session.permissions),
+            [SHARED_SCOPE, LOCAL_SCOPE]
+        );
+        assert_eq!(memory_scopes(&host.permissions), [LOCAL_SCOPE]);
     }
 }

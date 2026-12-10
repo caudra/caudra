@@ -424,16 +424,16 @@ fn resolve_config(
 }
 
 /// Notes live outside the project, where every effectful tool would otherwise
-/// prompt. Registered under a reserved owner so a plugin reload replaces these
-/// rules rather than stacking duplicates.
+/// prompt. Registered under reserved owners so a plugin reload replaces these
+/// rules rather than stacking duplicates, and a run without global memory can
+/// withhold the shared collections' ones.
 fn install_native_permission_rules(
     plugin_rules: &caudra_agent::permissions::PluginRuleStore,
     cwd: &Path,
 ) {
-    plugin_rules.replace(
-        caudra_agent::tools::native::memory::RULE_OWNER,
-        caudra_agent::tools::native::memory::permission_rules(cwd),
-    );
+    for (owner, rules) in caudra_agent::tools::native::memory::permission_rules(cwd) {
+        plugin_rules.replace(owner, rules);
+    }
 }
 
 /// A linked worktree's one-time import of the notes and plans it kept before

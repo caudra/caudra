@@ -173,13 +173,22 @@ Every `memory` command takes `collection`, which is `local` by default or the na
 
 The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to `default`.
 
-The decision engine reads the notes of the collections the project sees as well as the project's own. Recall, search ranking and duplicate advice cover both, and recall pools the collections' notes with the project's. When a project note and a global note share a name, recall names the project note.
+The decision engine reads the notes of the collections the project sees as well as the project's own. A `search` without `collection` covers the project and every collection the session sees, and a `search` with `collection` stays in that collection. Search hits, duplicate advice and recall rows name the collection of a note that is not the project's. Recall pools the collections' notes with the project's. When a project note and a global note share a name, recall names the project note.
+
+### Where a note belongs
+
+Every `memory` write asks the `memory_placement` decision feature which collection the note belongs in: `local` or one of the shared collections the session sees. The engine reads each collection's description, what belongs in it, and what it excludes. A collection with an empty description gets a built-in one. The feature sends the project's directory name, the collection written to, each collection's name, description, `belongs` and `excludes`, and the note's name and a redacted excerpt. It is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active.
+
+- `advise` writes the note. When the engine picks another collection at `routing_confidence` or above, the receipt names it.
+- `enforce` refuses the write instead when the collection written to has an `excludes` rule and the engine picks another collection at `routing_confidence` or above. The refusal names the collection the engine picked. Otherwise it writes the note and names the pick as `advise` does.
+
+A session with only the `local` collection asks nothing.
 
 ### Moving a note
 
 Only you move a note between the project and a collection, or between two collections, from the [inspector](#the-inspector). The move writes the note into the target and deletes it from the source as one journal step, so a failed move changes neither. A move is refused when the target already holds a note of that name.
 
-When you start a move, the `memory_scope` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. It sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. The feature is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
+When you start a move, the `memory_placement` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
 
 ### Sync through a hub (experimental)
 

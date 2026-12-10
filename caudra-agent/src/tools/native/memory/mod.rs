@@ -22,14 +22,16 @@ use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
     EntryKind, EntryMeta, EntryOrigin, MemoryJournalError, Provenance,
 };
+use caudra_storage::projects::state_root;
 use caudra_workspace::RecordScope;
 use serde_json::{Value, json};
 use tracing::warn;
 
+use crate::decisions::memory_placement::{self, PlacedNote, Placement, PlacementAdvice, Verdict};
 use crate::decisions::{DecisionFeature, NoteSink, PendingNote, counted};
 use crate::memory::collections::{CATALOG, Collections, LOCAL};
-use crate::memory::relevance::{self, Judge};
-use crate::memory::search::{Hit, MAX_HITS, terms};
+use crate::memory::relevance::{self, COLLECTION_READ_HINT, Judge};
+use crate::memory::search::{Candidate, Hit, MAX_HITS, terms};
 use crate::memory::snapshot::EntryStatus;
 use crate::memory::store::{
     MemoryError, MemoryStore, collection_dir, leaf_kind, local_dir, note_name,
@@ -66,16 +68,26 @@ const POLICY_TOOLS: &[&str] = &[
     crate::tools::FILE_APPLY_PATCH_TOOL_NAME,
 ];
 
-/// Key the rules are stored under, so a reload replaces them rather than
-/// stacking duplicates.
+/// Key the project's own folder rules are stored under, so a reload replaces
+/// them rather than stacking duplicates.
 pub const RULE_OWNER: &str = "native:memory";
+/// Key the shared collections' folder rules are stored under, apart from the
+/// project's, so a run without global memory can withhold them.
+pub const SHARED_RULE_OWNER: &str = "native:memory-shared";
 
-/// Every folder the notes of a session at `cwd` can live in: its project's
-/// own, then the shared collections it sees.
-pub fn permission_rules(cwd: &Path) -> Vec<caudra_config::PermissionRule> {
-    local_dir(cwd)
-        .into_iter()
-        .chain(shared_dirs(cwd).into_iter().map(|(_, dir)| dir))
+/// The rules for every folder the notes of a session at `cwd` can live in,
+/// each set with its owner: its project's own, then the shared collections it
+/// sees.
+pub fn permission_rules(cwd: &Path) -> [(&'static str, Vec<caudra_config::PermissionRule>); 2] {
+    let shared = shared_dirs(cwd).into_iter().map(|(_, dir)| dir);
+    [
+        (RULE_OWNER, folder_rules(local_dir(cwd))),
+        (SHARED_RULE_OWNER, folder_rules(shared)),
+    ]
+}
+
+fn folder_rules(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<caudra_config::PermissionRule> {
+    dirs.into_iter()
         .flat_map(|dir| {
             let scope = format!("{}/**", dir.display());
             POLICY_TOOLS
@@ -142,6 +154,12 @@ const OMITTED_MANY: &str = "keyword matches the decision engine judged unrelated
 const OMITTED_HINT: &str = "`read` opens any of them by name.";
 const DUPLICATE_ADVICE: &str =
     "may cover the same topic: rewrite it under its name instead of keeping a near-duplicate.";
+const IN_COLLECTION: &str = " in collection";
+const PLACEMENT_LEAD: &str = "The decision engine places this note in";
+const PLACEMENT_ADVICE: &str =
+    "if that collection's description fits it better, write it there and delete it here.";
+const PLACEMENT_REFUSED: &str = "was not written: its collection excludes notes like this one, and the decision engine places it in";
+const PLACEMENT_REDIRECT: &str = "Write it there instead.";
 
 static COMMAND_PARAM: ParamSchema = ParamSchema::Enum {
     variants: COMMANDS,
@@ -174,7 +192,7 @@ static N_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static COLLECTION_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "The collection to act on, as the system prompt lists it. Defaults to `local`.",
+    description: "The collection to act on, as the system prompt lists it. Defaults to `local`, except that `search` looks in every collection unless this names one.",
 };
 static PROPERTIES: &[Property] = &[
     ("command", &COMMAND_PARAM, true, &[]),
@@ -343,6 +361,43 @@ enum Place {
     Shared(Collection),
 }
 
+impl Place {
+    fn collection(&self) -> relevance::Place {
+        match self {
+            Self::Local => None,
+            Self::Shared(collection) => Some(collection.clone()),
+        }
+    }
+
+    fn placement(&self) -> Placement {
+        match self {
+            Self::Local => Placement::Local,
+            Self::Shared(collection) => Placement::Collection(collection.clone()),
+        }
+    }
+}
+
+/// Where a call acts and what else it reads: a search and a duplicate check
+/// look across every collection the session sees, and a write asks which of
+/// them its note belongs in.
+struct Reach {
+    place: Place,
+    store: Arc<MemoryStore>,
+    /// Empty for a command that reads only its own collection.
+    visible: Collections,
+    /// The project's directory name, as the decision engine reads it.
+    project: String,
+}
+
+impl Reach {
+    /// Every visible collection's store, `local` first.
+    fn sources(&self) -> impl Iterator<Item = (relevance::Place, &MemoryStore)> {
+        self.visible
+            .tagged()
+            .map(|(collection, store)| (collection.cloned(), store.as_ref()))
+    }
+}
+
 struct MemoryCall {
     command: Command,
     /// The visible collection the call names; `local` when unset.
@@ -442,13 +497,43 @@ impl MemoryCall {
         self.cwd.get_or_init(|| ctx.permissions.project_cwd())
     }
 
-    fn store(&self, ctx: &ToolContext) -> Result<Arc<MemoryStore>, ToolError> {
-        match self.place(ctx)? {
+    fn store(&self, ctx: &ToolContext, place: &Place) -> Result<Arc<MemoryStore>, ToolError> {
+        match place {
             Place::Local => open_store(self.cwd(ctx)),
             Place::Shared(collection) => {
                 let state = StateDir::resolve().map_err(MemoryError::from)?;
-                Ok(MemoryStore::global(&state, &collection)?)
+                Ok(MemoryStore::global(&state, collection)?)
             }
+        }
+    }
+
+    /// What the call reads besides `place`: every collection the session
+    /// sees for a search and a write, none for the rest. A run without
+    /// shared memory sees only `local`.
+    fn reach(&self, ctx: &ToolContext, place: Place, store: Arc<MemoryStore>) -> Reach {
+        let cwd = self.cwd(ctx);
+        let visible = match self.command {
+            Command::Search | Command::Write => {
+                let local = open_store(cwd).ok();
+                match StateDir::resolve() {
+                    Ok(state) if !ctx.config.no_global_memory => {
+                        Collections::open(&state, cwd, local)
+                    }
+                    _ => Collections::local_only(local),
+                }
+            }
+            Command::View | Command::Zoom | Command::Read | Command::Delete => {
+                Collections::default()
+            }
+        };
+        Reach {
+            place,
+            store,
+            visible,
+            project: state_root(cwd)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         }
     }
 
@@ -515,12 +600,13 @@ impl MemoryCall {
     /// are on.
     async fn answer(
         &self,
-        store: &MemoryStore,
+        reach: &Reach,
         request: Request<'_>,
         caller: &Caller,
         judge: Option<&Judge>,
         rows: Option<&NoteSink>,
     ) -> Result<Answer, ToolError> {
+        let store = reach.store.as_ref();
         if let Err(error) = store.reconcile() {
             warn!(
                 scope = store.scope(),
@@ -532,10 +618,16 @@ impl MemoryCall {
         match request {
             Request::View => view(store).map(Answer::Found),
             Request::Zoom { id, n } => zoom(store, id, n, caller).map(Answer::Found),
-            Request::Search(query) => search(store, query, judge, rows).await.map(Answer::Found),
+            Request::Search(query) => {
+                let sources: Vec<(relevance::Place, &MemoryStore)> = match self.collection {
+                    Some(_) => Vec::from([(reach.place.collection(), store)]),
+                    None => reach.sources().collect(),
+                };
+                Ok(Answer::Found(search(&sources, query, judge, rows).await))
+            }
             Request::Read(path) => read(store, path, caller).map(Answer::Found),
             Request::Write { path, content } => {
-                write(store, path, content, caller, judge, rows).await
+                write(reach, path, content, caller, judge, rows).await
             }
             Request::Delete(path) => delete(store, path, &caller.origin),
         }
@@ -648,15 +740,16 @@ impl ToolInvocation for MemoryCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let answer = match self
-                .request()
-                .and_then(|request| Ok((request, self.store(ctx)?)))
-            {
-                Ok((request, store)) => {
+            let answer = match self.request().and_then(|request| {
+                let place = self.place(ctx)?;
+                let store = self.store(ctx, &place)?;
+                Ok((request, self.reach(ctx, place, store)))
+            }) {
+                Ok((request, reach)) => {
                     let judge = judge(ctx);
                     let rows = ctx.note_sink();
                     self.answer(
-                        &store,
+                        &reach,
                         request,
                         &Caller::of(ctx),
                         judge.as_ref(),
@@ -851,75 +944,94 @@ fn status_notice(meta: &EntryMeta, status: EntryStatus) -> String {
     )
 }
 
-/// The keyword matches, or with search ranking on, those the decision
-/// engine judged relevant, best first, naming the ones it left out.
+/// The keyword matches across `sources`, or with search ranking on, those
+/// the decision engine judged relevant, best first, naming the ones it left
+/// out. A shared collection's hit names its collection.
 async fn search(
-    store: &MemoryStore,
+    sources: &[(relevance::Place, &MemoryStore)],
     query: &str,
     judge: Option<&Judge>,
     rows: Option<&NoteSink>,
-) -> Result<MemoryOutput, ToolError> {
-    let (found, omitted) = match judge.filter(|judge| judge.enabled(&DecisionFeature::MemorySearch))
+) -> MemoryOutput {
+    let (places, pool): (Vec<relevance::Place>, Vec<Candidate>) =
+        relevance::search_pool(sources.iter().cloned(), query)
+            .into_iter()
+            .unzip();
+    let (shown, omitted) = match judge.filter(|judge| judge.enabled(&DecisionFeature::MemorySearch))
     {
-        Some(judge) => ranked_search(store, query, judge, rows).await?,
-        None => (store.search(query)?, Vec::new()),
+        Some(judge) => ranked_search(&pool, query, judge, rows).await,
+        None => ((0..pool.len().min(MAX_HITS)).collect(), Vec::new()),
     };
-    let hits: Vec<MemoryHit> = found
+    let hits: Vec<MemoryHit> = shown
         .into_iter()
-        .map(|hit| MemoryHit {
-            seq: hit.seq,
-            path: Some(local_file(store, &hit.name).to_string_lossy().into_owned()),
-            name: hit.name,
-            heading: hit.heading,
-            line: hit.line,
-        })
+        .map(|index| memory_hit(sources, &places[index], &pool[index].hit))
         .collect();
-    let notices = match (omitted.is_empty(), hits.is_empty()) {
+    let omitted: Vec<String> = omitted
+        .into_iter()
+        .map(|index| format!("{}{}", pool[index].hit.name, in_collection(&places[index])))
+        .collect();
+    let mut notices = match (omitted.is_empty(), hits.is_empty()) {
         (false, _) => Vec::from([omitted_notice(&omitted)]),
         (true, true) => Vec::from([NO_HITS.to_owned()]),
         (true, false) => Vec::new(),
     };
-    Ok(MemoryOutput::Hits {
+    if hits.iter().any(|hit| hit.collection.is_some()) {
+        notices.push(COLLECTION_READ_HINT.to_owned());
+    }
+    MemoryOutput::Hits {
         query: query.to_owned(),
         hits,
         notices,
-    })
+    }
 }
 
-/// The hits to show and the names of the keyword matches judged unrelated.
-/// Without an answer, the keyword order's first hits and no omissions.
+/// Where in `pool` the hits to show are, and the keyword matches judged
+/// unrelated. Without an answer, the keyword order's first hits and no
+/// omissions.
 async fn ranked_search(
-    store: &MemoryStore,
+    pool: &[Candidate],
     query: &str,
     judge: &Judge,
     rows: Option<&NoteSink>,
-) -> Result<(Vec<Hit>, Vec<String>), ToolError> {
-    let pool = store.search_pool(query)?;
+) -> (Vec<usize>, Vec<usize>) {
     let pending = begin(rows, judge, DecisionFeature::MemorySearch);
-    let (ranking, note) = relevance::rank_search(judge, query, &pool).await;
+    let (ranking, note) = relevance::rank_search(judge, query, pool).await;
     pending.settle(note);
-    let Some(ranking) = ranking else {
-        return Ok((
-            pool.into_iter()
-                .take(MAX_HITS)
-                .map(|candidate| candidate.hit)
-                .collect(),
-            Vec::new(),
-        ));
-    };
-    Ok((
-        ranking
-            .kept
-            .iter()
-            .take(MAX_HITS)
-            .map(|index| pool[*index].hit.clone())
-            .collect(),
-        ranking
-            .omitted
-            .iter()
-            .map(|index| pool[*index].hit.name.clone())
-            .collect(),
-    ))
+    match ranking {
+        Some(ranking) => (
+            ranking.kept.into_iter().take(MAX_HITS).collect(),
+            ranking.omitted,
+        ),
+        None => ((0..pool.len().min(MAX_HITS)).collect(), Vec::new()),
+    }
+}
+
+fn memory_hit(
+    sources: &[(relevance::Place, &MemoryStore)],
+    place: &relevance::Place,
+    hit: &Hit,
+) -> MemoryHit {
+    let path = sources
+        .iter()
+        .find(|(source, _)| source == place)
+        .map(|(_, store)| local_file(store, &hit.name).to_string_lossy().into_owned());
+    MemoryHit {
+        seq: hit.seq,
+        name: hit.name.clone(),
+        heading: hit.heading.clone(),
+        line: hit.line.clone(),
+        path,
+        collection: place.as_ref().map(Collection::to_string),
+    }
+}
+
+/// ` in collection `work`` for a shared collection's note, nothing for the
+/// project's.
+fn in_collection(place: &relevance::Place) -> String {
+    place
+        .as_ref()
+        .map(|collection| format!("{IN_COLLECTION} `{collection}`"))
+        .unwrap_or_default()
 }
 
 /// `3 keyword matches … were left out: a.md, b.md, c.md.`, naming at most
@@ -957,21 +1069,35 @@ fn read(store: &MemoryStore, path: &str, caller: &Caller) -> Result<MemoryOutput
     })
 }
 
-/// Writes the note. A note under a new name, with duplicate advice on, has
-/// the existing notes the decision engine judged to cover its topic named
-/// after the receipt; the write itself never waits on or changes for that.
+/// Writes the note into `reach`'s collection. With placement on, the
+/// decision engine judges which visible collection the note belongs in: a
+/// better fit is named after the receipt, or under `enforce`, a write the
+/// collection's `excludes` covers is refused. A note under a new name, with
+/// duplicate advice on, has the existing notes of every visible collection
+/// the engine judged to cover its topic named after the receipt.
 async fn write(
-    store: &MemoryStore,
+    reach: &Reach,
     path: &str,
     content: &str,
     caller: &Caller,
     judge: Option<&Judge>,
     rows: Option<&NoteSink>,
 ) -> Result<Answer, ToolError> {
+    let store = reach.store.as_ref();
     if let Some(error) = notes::write_size_error(content) {
         return Err(invalid(error));
     }
     let name = note_name(path)?;
+    let verdict = match judge.filter(|judge| judge.enabled(&DecisionFeature::MemoryPlacement)) {
+        Some(judge) => placement(reach, judge, &name, content).await,
+        None => None,
+    };
+    if let Some(Verdict::Refuse(advice)) = &verdict {
+        return Err(invalid(format!(
+            "{name} {PLACEMENT_REFUSED} {}. {PLACEMENT_REDIRECT}",
+            placed(advice)
+        )));
+    }
     let judge = judge.filter(|judge| {
         judge.enabled(&DecisionFeature::MemoryDuplicates)
             && matches!(store.journal().live(store.scope(), &name), Ok(None))
@@ -981,8 +1107,14 @@ async fn write(
         Some(seq) => format!("wrote {name} (entry {seq})"),
         None => format!("{name} {UNCHANGED}"),
     };
+    if let Some(Verdict::Suggest(advice)) = &verdict {
+        receipt.push_str(&format!(
+            "\n{PLACEMENT_LEAD} {}: {PLACEMENT_ADVICE}",
+            placed(advice)
+        ));
+    }
     if let Some(judge) = judge {
-        receipt.push_str(&duplicates(store, judge, &name, content, rows).await);
+        receipt.push_str(&duplicates(reach, judge, &name, content, rows).await);
     }
     Ok(Answer::Changed {
         receipt,
@@ -990,16 +1122,37 @@ async fn write(
     })
 }
 
-/// One line per existing note the engine judged to cover the same topic,
-/// and a row naming them.
+async fn placement(reach: &Reach, judge: &Judge, name: &str, content: &str) -> Option<Verdict> {
+    let current = reach.place.placement();
+    let note = PlacedNote {
+        project: &reach.project,
+        current: &current,
+        name,
+        text: content,
+    };
+    let choices = reach.visible.choices();
+    memory_placement::judge_write(&judge.decisions, &note, &choices, &judge.context).await
+}
+
+/// `collection `local` (0.93)`.
+fn placed(advice: &PlacementAdvice) -> String {
+    format!("{} ({:.2})", advice.placement.label(), advice.confidence)
+}
+
+/// One line per existing note the engine judged to cover the same topic, in
+/// any visible collection, and a row naming them.
 async fn duplicates(
-    store: &MemoryStore,
+    reach: &Reach,
     judge: &Judge,
     name: &str,
     content: &str,
     rows: Option<&NoteSink>,
 ) -> String {
-    let notes = relevance::duplicate_pool(store, name, content);
+    let here = reach.place.collection();
+    let (places, notes): (Vec<relevance::Place>, Vec<Candidate>) =
+        relevance::duplicate_pool(reach.sources(), &here, name, content)
+            .into_iter()
+            .unzip();
     let pending = begin(rows, judge, DecisionFeature::MemoryDuplicates);
     let advice = match relevance::duplicate_advice(judge, name, content, &notes).await {
         Ok(advice) => advice,
@@ -1022,7 +1175,17 @@ async fn duplicates(
     let advised = advice
         .advised
         .iter()
-        .map(|index| format!("\n`{}` {DUPLICATE_ADVICE}", notes[*index].hit.name))
+        .map(|index| {
+            let elsewhere = match &places[*index] {
+                place if *place == here => String::new(),
+                None => format!("{IN_COLLECTION} `{LOCAL}`"),
+                place => in_collection(place),
+            };
+            format!(
+                "\n`{}`{elsewhere} {DUPLICATE_ADVICE}",
+                notes[*index].hit.name
+            )
+        })
         .collect();
     advice.record();
     advised
@@ -1148,6 +1311,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::decisions::memory_placement::tests::{PlacementEngine, SURE, UNSURE};
     use crate::decisions::{DecisionNote, ENGINE_UNREACHABLE, NoteAnchor, NoteOutcome};
     use crate::memory::relevance::tests::{
         NoteEngine, RELATED, RELEVANT, assert_effects, note_judge,
@@ -1198,14 +1362,20 @@ mod tests {
     const HIDDEN_COLLECTION: &str = "hidden";
     const SENSITIVE_COLLECTION: &str = "sensitive";
     const INVISIBLE_MSG: &str = "a collection the project cannot see must get no rule";
+    const SHARED_APART_MSG: &str = "a shared folder's rules live under their own owner";
     const AUTHOR_MODEL: &str = "anthropic/claude-test";
     const CALL_REF: &str = "session-a/call-item";
     const READ_ONCE_MSG: &str = "a session's reads of one note count once";
+    const PROJECT: &str = "caudra";
+    const CWD: &str = "/checkout";
+    const WORK_EXCLUDES: &str = "Anything about one project's code";
+    const SHARED_FLAKY: &str = "flaky-hosts.md";
+    const SHARED_FLAKY_NOTE: &str = "# Flaky hosts\nThe flaky runner reboots nightly.";
 
     struct Fixture {
-        _state: TempDir,
+        state: TempDir,
         dir: PathBuf,
-        store: MemoryStore,
+        store: Arc<MemoryStore>,
     }
 
     /// A store on a temporary state directory, which is the only way to run a
@@ -1220,13 +1390,59 @@ mod tests {
         )
         .unwrap();
         Fixture {
-            _state: state,
+            state,
             dir,
-            store,
+            store: Arc::new(store),
         }
     }
 
     impl Fixture {
+        fn state_dir(&self) -> StateDir {
+            StateDir::from_path(self.state.path().to_path_buf())
+        }
+
+        /// The project's own collection, seeing nothing else.
+        fn reach(&self) -> Reach {
+            Reach {
+                place: Place::Local,
+                store: Arc::clone(&self.store),
+                visible: Collections::local_only(Some(Arc::clone(&self.store))),
+                project: PROJECT.to_owned(),
+            }
+        }
+
+        /// `place` in this state, seeing the shared collections every project
+        /// sees beside `local`.
+        fn shared_reach(&self, place: Place) -> Reach {
+            let state = self.state_dir();
+            let store = match &place {
+                Place::Local => Arc::clone(&self.store),
+                Place::Shared(collection) => MemoryStore::global(&state, collection).unwrap(),
+            };
+            Reach {
+                place,
+                store,
+                visible: Collections::open(&state, Path::new(CWD), Some(Arc::clone(&self.store))),
+                project: PROJECT.to_owned(),
+            }
+        }
+
+        fn shared_store(&self, name: &str) -> Arc<MemoryStore> {
+            MemoryStore::global(&self.state_dir(), &Collection::new(name).unwrap()).unwrap()
+        }
+
+        fn reached(
+            &self,
+            reach: &Reach,
+            input: Value,
+            judge: Option<&Judge>,
+        ) -> Result<Answer, ToolError> {
+            let call = call(input);
+            call.request().and_then(|request| {
+                smol::block_on(call.answer(reach, request, &caller(), judge, None))
+            })
+        }
+
         fn answer(&self, input: Value) -> Result<Answer, ToolError> {
             self.judged(input, None)
         }
@@ -1245,7 +1461,7 @@ mod tests {
             let rows = NoteSink::new(EventSender::new(tx, 0), NoteAnchor::Tool(CALL_ID.into()));
             let call = call(input);
             let answer = call.request().and_then(|request| {
-                smol::block_on(call.answer(&self.store, request, &caller(), judge, Some(&rows)))
+                smol::block_on(call.answer(&self.reach(), request, &caller(), judge, Some(&rows)))
             });
             let notes = rx
                 .try_iter()
@@ -1277,7 +1493,7 @@ mod tests {
         fn execute(&self, input: Value) -> ToolExecResult {
             let call = call(input);
             call.reply(call.request().and_then(|request| {
-                smol::block_on(call.answer(&self.store, request, &caller(), None, None))
+                smol::block_on(call.answer(&self.reach(), request, &caller(), None, None))
             }))
         }
 
@@ -2166,14 +2382,16 @@ mod tests {
         collection(HIDDEN_COLLECTION, CollectionDraft::default());
         collection(SENSITIVE_COLLECTION, everywhere(true));
 
-        let rules = permission_rules(cwd.path());
+        let [(_, local), (owner, shared)] = permission_rules(cwd.path());
 
-        let scopes: Vec<&str> = rules
-            .iter()
-            .filter_map(|rule| rule.scope.as_deref())
-            .collect();
+        let scopes = |rules: &[caudra_config::PermissionRule]| -> Vec<String> {
+            rules.iter().filter_map(|rule| rule.scope.clone()).collect()
+        };
         let scope = format!("{}/**", shared_dir(DEFAULT_COLLECTION).display());
-        assert!(scopes.contains(&scope.as_str()), "{scope}");
+        assert_eq!(owner, SHARED_RULE_OWNER);
+        assert!(scopes(&shared).contains(&scope), "{scope}");
+        assert!(!scopes(&local).contains(&scope), "{SHARED_APART_MSG}");
+        let scopes = scopes(&shared);
         for hidden in [HIDDEN_COLLECTION, SENSITIVE_COLLECTION] {
             assert!(
                 scopes.iter().all(|scope| !scope.contains(hidden)),
@@ -2310,7 +2528,8 @@ mod tests {
     #[test]
     fn permission_rules_cover_each_policy_tool() {
         let temp = tempdir();
-        let rules = permission_rules(temp.path());
+        let [(owner, rules), _] = permission_rules(temp.path());
+        assert_eq!(owner, RULE_OWNER);
         assert!(!rules.is_empty(), "the state directory always resolves");
         for tool in POLICY_TOOLS {
             assert!(
@@ -2352,6 +2571,150 @@ mod tests {
                 on_load_tokens: estimate_tokens(INVENTORY_BODY),
             }]
         );
+    }
+
+    fn shared_flaky_notes() -> Fixture {
+        let notes = flaky_notes();
+        notes
+            .shared_store(DEFAULT_COLLECTION)
+            .write(SHARED_FLAKY, SHARED_FLAKY_NOTE, &EntryOrigin::External)
+            .unwrap();
+        notes
+    }
+
+    fn search_hits(notes: &Fixture, input: Value) -> MemoryOutput {
+        let reach = notes.shared_reach(Place::Local);
+        match notes.reached(&reach, input, None) {
+            Ok(Answer::Found(output)) => output,
+            _ => panic!("{FOUND_MSG}"),
+        }
+    }
+
+    #[test]
+    fn a_search_reaches_every_visible_collection_and_names_it() {
+        let notes = shared_flaky_notes();
+
+        let output = search_hits(&notes, json!({ "command": "search", "query": FLAKY_QUERY }));
+
+        let MemoryOutput::Hits { hits, notices, .. } = &output else {
+            panic!("{FOUND_MSG}");
+        };
+        let named: Vec<(&str, Option<&str>)> = hits
+            .iter()
+            .map(|hit| (hit.name.as_str(), hit.collection.as_deref()))
+            .collect();
+        assert!(
+            named.contains(&(SHARED_FLAKY, Some(DEFAULT_COLLECTION))),
+            "{named:?}"
+        );
+        assert!(named.contains(&(FLAKY_TESTS, None)), "{named:?}");
+        assert!(notices.contains(&COLLECTION_READ_HINT.to_owned()));
+        assert!(output.as_display_text().contains(&format!(
+            "{SHARED_FLAKY} in collection \"{DEFAULT_COLLECTION}\""
+        )),);
+    }
+
+    #[test]
+    fn a_search_naming_a_collection_stays_in_it() {
+        let notes = shared_flaky_notes();
+
+        let output = search_hits(
+            &notes,
+            json!({ "command": "search", "query": FLAKY_QUERY, "collection": LOCAL }),
+        );
+
+        let MemoryOutput::Hits { hits, .. } = &output else {
+            panic!("{FOUND_MSG}");
+        };
+        assert!(!hits.is_empty());
+        assert!(hits.iter().all(|hit| hit.collection.is_none()));
+    }
+
+    #[test]
+    fn a_new_note_names_a_near_duplicate_in_another_collection() {
+        let notes = fixture();
+        notes
+            .shared_store(DEFAULT_COLLECTION)
+            .write(RELEASE, RELEASE_NOTE, &EntryOrigin::External)
+            .unwrap();
+        let state = tempdir();
+        let judge = note_judge(
+            state.path(),
+            |features| features.memory_duplicates = FeatureMode::Advise,
+            NoteEngine::scoring(&[(RELEASE, RELEVANT)]),
+        );
+        let reach = notes.shared_reach(Place::Local);
+
+        let Ok(Answer::Changed { receipt, .. }) =
+            notes.reached(&reach, write_input(TAGS, TAGS_NOTE), Some(&judge))
+        else {
+            panic!("{RECEIPT_MSG}");
+        };
+
+        assert_eq!(
+            receipt,
+            format!(
+                "wrote {TAGS} (entry 0)\n`{RELEASE}`{IN_COLLECTION} `{DEFAULT_COLLECTION}` {DUPLICATE_ADVICE}"
+            )
+        );
+    }
+
+    /// Writes [`TAGS`] into a `work` collection that excludes [`WORK_EXCLUDES`],
+    /// with an engine that places it in `local` at `confidence`: whether the
+    /// note was written, and what the call answered.
+    fn placed_write(mode: FeatureMode, confidence: f64) -> (bool, String) {
+        let notes = fixture();
+        let work = Collection::new(WORK_COLLECTION).unwrap();
+        let draft = CollectionDraft {
+            everywhere: true,
+            excludes: WORK_EXCLUDES.to_owned(),
+            ..CollectionDraft::default()
+        };
+        MemoryJournal::open(&notes.state_dir())
+            .unwrap()
+            .collections()
+            .create(&work, &draft, CreatedBy::Operator, None)
+            .unwrap();
+        let reach = notes.shared_reach(Place::Shared(work));
+        let state = tempdir();
+        let judge = note_judge(
+            state.path(),
+            |features| features.memory_placement = mode,
+            PlacementEngine::picking(&Placement::Local, confidence),
+        );
+
+        let answer = notes.reached(&reach, write_input(TAGS, TAGS_NOTE), Some(&judge));
+
+        let written = reach
+            .store
+            .journal()
+            .live(reach.store.scope(), TAGS)
+            .unwrap()
+            .is_some();
+        let said = match answer {
+            Ok(Answer::Changed { receipt, .. }) => receipt,
+            Ok(Answer::Found(_)) => panic!("{RECEIPT_MSG}"),
+            Err(error) => error.to_string(),
+        };
+        (written, said)
+    }
+
+    #[test_case(FeatureMode::Advise, SURE, true, true ; "advise_writes_and_names_the_pick")]
+    #[test_case(FeatureMode::Enforce, SURE, false, true ; "enforce_refuses_and_names_the_pick")]
+    #[test_case(FeatureMode::Enforce, UNSURE, true, false ; "enforce_unsure_writes_quietly")]
+    #[test_case(FeatureMode::Shadow, SURE, true, false ; "shadow_writes_quietly")]
+    fn a_write_hears_where_its_note_belongs(
+        mode: FeatureMode,
+        confidence: f64,
+        written: bool,
+        named: bool,
+    ) {
+        let (was_written, said) = placed_write(mode, confidence);
+
+        assert_eq!(was_written, written, "{said}");
+        let pick = format!("collection `{LOCAL}` ({confidence:.2})");
+        assert_eq!(said.contains(&pick), named, "{said}");
+        assert_eq!(said.contains(PLACEMENT_REFUSED), !written, "{said}");
     }
 
     #[test]
