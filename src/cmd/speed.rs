@@ -270,6 +270,7 @@ mod tests {
                 cached: 0.0,
                 decode: 0.02,
                 decode_context: 0.0,
+                reasoning: 0.02,
             }),
             confidence: 1.0,
             effective_samples: 8.0,
@@ -279,6 +280,7 @@ mod tests {
             covariance,
             newest_age: None,
             reference_context: TOKENS,
+            reference_reasoning: 0,
         };
         SpeedRow::new(stored, speed)
     }
@@ -312,7 +314,7 @@ mod tests {
 
     #[test]
     fn speed_row_brackets_the_estimates_its_covariance_leaves_uncertain() {
-        let mut covariance = [[0.0; 6]; 6];
+        let mut covariance = Covariance::default();
         covariance[0][0] = OVERHEAD_VARIANCE;
         let cells = speed_row(EndpointKind::Chat, false, Some(covariance)).cells(NOW);
         assert_eq!(

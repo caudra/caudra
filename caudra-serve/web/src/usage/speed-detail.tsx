@@ -161,6 +161,7 @@ function Charts({ endpoint: e, points }: SpeedDetailReport) {
   const spread = e.spread
   const equal = total.length ? [0, maxTime].map((x) => ({ x, y: x, band: spread && [x * spread.p10, x * spread.p90] as [number, number] })) : []
   const cached = median(points.map((p) => p.cached)) ?? 0
+  const hidden = e.reference_reasoning
   const trend = dailyMedians(points).filter((d) => d.ttft !== null || d.decode !== null)
   const time = e.decodes ? FIRST : LATENCY
   return <>
@@ -169,8 +170,8 @@ function Charts({ endpoint: e, points }: SpeedDetailReport) {
       note="Tokens per second by context length. The line shows the estimate, the shading its 80% confidence interval."
       line={curve(Math.max(e.reference_context, ...decode.map((p) => p.x)), (x) => decodeTps(e.theta, x), (x) => decodeBand(e.theta, e.covariance, x))} />}
     <ScatterPlot title={e.decodes ? "Time to first token" : "Latency vs prompt tokens"} x="Uncached input (tokens)" y={time} points={first} table={table}
-      note={`Seconds by uncached input length. The line assumes ${cached.toLocaleString()} cached tokens, the shading is its 80% confidence interval.`}
-      line={curve(Math.max(e.reference_context, ...first.map((p) => p.x)), (x) => ttft(e.theta, x, cached), (x) => ttftBand(e.theta, e.covariance, x, cached))} />
+      note={`Seconds by uncached input length. The line assumes ${cached.toLocaleString()} cached tokens${hidden ? ` and ${hidden.toLocaleString()} hidden reasoning tokens` : ""}, the shading is its 80% confidence interval.`}
+      line={curve(Math.max(e.reference_context, ...first.map((p) => p.x)), (x) => ttft(e.theta, x, cached, hidden), (x) => ttftBand(e.theta, e.covariance, x, cached, hidden))} />
     <Plot title="Daily medians" note={e.decodes ? "Decode speed (tok/s, left) and time to first token (seconds, right), by local day." : "Latency in seconds, by local day."} table={table}
       columns={e.decodes ? ["Day", DECODE, FIRST] : ["Day", LATENCY]} rows={trend.map((d) => e.decodes ? [date(d.day), d.decode, d.ttft] : [date(d.day), d.ttft])}>
       <LineChart data={trend}>

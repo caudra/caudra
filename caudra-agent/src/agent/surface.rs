@@ -7,7 +7,8 @@
 //! configuration differs from them reaches the model as a standing reminder.
 //! They are rebuilt only where the cache is cold anyway: when the conversation
 //! was replaced, when what the prefix is keyed on changed, and once the
-//! provider's cache has expired.
+//! provider's cache has expired, unless Anthropic thinking in the history is
+//! signed over the prefix.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

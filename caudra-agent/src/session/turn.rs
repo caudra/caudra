@@ -5,12 +5,15 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
-use caudra_providers::{AgentError, Message, Model, ModelPurpose, RequestOptions, ThinkingConfig};
+use caudra_providers::{
+    AgentError, ContentBlock, Message, Model, ModelPurpose, ReasoningTransport, RequestOptions,
+    ThinkingConfig,
+};
 use caudra_storage::id::SessionRef;
 use caudra_storage::media::MediaStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -28,7 +31,7 @@ use crate::cancel::CancelToken;
 use crate::code::CodeSession;
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
-    ContextReadiness, ContextSnapshot, MainPrefix,
+    ContextReadiness, ContextSnapshot, MainPrefix, RequestPrefix,
 };
 use crate::mcp::config::McpServerStatus;
 use crate::mcp::elicitor::ElicitorFactory;
@@ -423,6 +426,11 @@ impl TurnAssembler {
         &self.context_options
     }
 
+    /// What the session's last main request sent, while a run has bound one.
+    pub fn last_request(&self) -> Option<Arc<RequestPrefix>> {
+        self.main_prefix.as_ref().and_then(|slot| slot.load_full())
+    }
+
     pub fn loaded_instructions(&self) -> &agent::LoadedInstructions {
         self.instructions.loaded()
     }
@@ -714,10 +722,13 @@ impl TurnAssembler {
         let rebuild = self.surface.stale(
             &key,
             epoch,
-            route
-                .effective
-                .provider
-                .prompt_cache_ttl(&route.effective.model),
+            rebuild_after(
+                history.as_slice(),
+                route
+                    .effective
+                    .provider
+                    .prompt_cache_ttl(&route.effective.model),
+            ),
             Instant::now(),
         );
         let instructions = if rebuild {
@@ -1338,15 +1349,39 @@ fn config_error(message: String) -> AgentError {
     AgentError::Config { message }
 }
 
+/// How long the prefix may sit unused before the next turn rebuilds it, as
+/// the cache is cold by then. Not while `history` holds Anthropic thinking:
+/// Anthropic signs each block over the prefix before it, so a rebuilt system
+/// prompt would cost the model every earlier block, while a kept one only
+/// costs the cache that expired anyway.
+fn rebuild_after(history: &[Message], cache_ttl: Option<Duration>) -> Option<Duration> {
+    cache_ttl.filter(|_| !binds_thinking(history))
+}
+
+fn binds_thinking(history: &[Message]) -> bool {
+    history.iter().any(|message| {
+        message
+            .reasoning_source
+            .as_ref()
+            .is_some_and(|source| source.transport == ReasoningTransport::AnthropicMessages)
+            && message.content.iter().any(ContentBlock::is_thinking)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use caudra_providers::ModelPurpose;
+    use caudra_providers::{
+        ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, Role,
+    };
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{framed_system, model_purpose, refreshed_environment, restored_notice, tool_names};
+    use super::{
+        Duration, framed_system, model_purpose, rebuild_after, refreshed_environment,
+        restored_notice, tool_names,
+    };
     use crate::template::{self, Vars};
     use crate::{AgentMode, History, Message};
 
@@ -1356,6 +1391,41 @@ mod tests {
     const SESSION_PLATFORM: &str = "session-os";
     const SCRATCH: &str = "session-specific scratch";
     const PLAN_FILE: &str = "plan.md";
+    const CACHE_TTL: Duration = Duration::from_secs(300);
+    const REASONING_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const THOUGHT: &str = "thought";
+    const SIGNATURE: &str = "signature";
+    const REPLY: &str = "reply";
+
+    fn reply(transport: ReasoningTransport, thought: bool) -> Message {
+        let mut content = vec![ContentBlock::Text { text: REPLY.into() }];
+        if thought {
+            content.insert(
+                0,
+                ContentBlock::thinking(THOUGHT.into(), Some(SIGNATURE.into())),
+            );
+        }
+        Message {
+            role: Role::Assistant,
+            content,
+            reasoning_source: Some(ReasoningSource::new(
+                &Model::from_spec(REASONING_MODEL).unwrap(),
+                transport,
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test_case(vec![], Some(CACHE_TTL) ; "no_replies")]
+    #[test_case(vec![reply(ReasoningTransport::AnthropicMessages, false)], Some(CACHE_TTL) ; "anthropic_reply_without_thinking")]
+    #[test_case(vec![reply(ReasoningTransport::OpenAiResponses, true)], Some(CACHE_TTL) ; "openai_reasoning")]
+    #[test_case(vec![reply(ReasoningTransport::AnthropicMessages, true)], None ; "signed_anthropic_thinking")]
+    fn an_expired_cache_rebuilds_the_prefix_unless_thinking_is_bound_to_it(
+        history: Vec<Message>,
+        expected: Option<Duration>,
+    ) {
+        assert_eq!(rebuild_after(&history, Some(CACHE_TTL)), expected);
+    }
 
     #[test_case(None, None, "built"; "built_prompt")]
     #[test_case(Some("override"), None, "override"; "override_is_exact")]

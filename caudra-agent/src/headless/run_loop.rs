@@ -10535,6 +10535,50 @@ mod tests {
     }
 
     #[test]
+    fn a_compaction_between_runs_repeats_the_last_request() {
+        const CACHE_READ_RATE: f64 = 0.1;
+        const NO_CACHED_COMPACTION: &str =
+            "the compaction must append its instruction to the last request";
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            session.model.pricing = ModelPricing {
+                cache_read: CACHE_READ_RATE,
+                ..ModelPricing::default()
+            };
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.compact(None, None).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let requests = session.provider.requests.lock().unwrap().clone();
+            let systems = session.provider.systems.lock().unwrap().clone();
+            let tools = session.provider.tools.lock().unwrap().clone();
+            let compaction = requests
+                .iter()
+                .position(|messages| {
+                    messages
+                        .last()
+                        .and_then(Message::first_text_content)
+                        .is_some_and(|text| text.contains(crate::agent::CACHED_SUMMARY_TEXT_ONLY))
+                })
+                .expect(NO_CACHED_COMPACTION);
+            let chat = systems[..compaction]
+                .iter()
+                .rposition(|system| system != crate::prompt::TITLE_SYSTEM)
+                .unwrap();
+            assert_eq!(systems[compaction], systems[chat]);
+            assert_eq!(tools[compaction], tools[chat]);
+            let sent = &requests[chat];
+            assert_eq!(
+                serde_json::to_value(&requests[compaction][..sent.len()]).unwrap(),
+                serde_json::to_value(sent).unwrap()
+            );
+        });
+    }
+
+    #[test]
     fn a_compaction_republishes_the_aside_prefix_and_the_context_snapshot() {
         smol::block_on(async {
             let session = TestSession::new(false);

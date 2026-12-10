@@ -1195,7 +1195,7 @@ Caudra rebuilds at these moments, where the request changes or the cache is gone
 | Switching the system prompt profile | The system prompt changes with it. |
 | Changing the thinking level | Claude's cache of the conversation does not survive a change to the thinking settings. |
 | Switching mode | The first switch to plan adds the `plan` tool. Later switches rebuild the same definitions, so the cache holds unless an edit is pending. |
-| The cache expires | Claude keeps a cache for five minutes after the last request that used it. Caudra counts from the end of the turn, so it rebuilds a little late rather than too early. Other APIs give no fixed lifetime, so Caudra never rebuilds on a timer for them. |
+| The cache expires | Claude keeps a cache for five minutes after the last request that used it. Caudra counts from the end of the turn, so it rebuilds a little late rather than too early. Other APIs give no fixed lifetime, so Caudra never rebuilds on a timer for them. Nor does it while the conversation holds Claude thinking, which is signed over the system prompt, so a rebuild would make Claude drop it. |
 
 It also rebuilds at moments you choose, where the cached conversation can still be warm:
 

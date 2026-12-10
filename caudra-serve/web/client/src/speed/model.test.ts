@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test"
 
+import { SPEED_PARAMETERS } from "@/speed/api"
 import { speedPoint } from "@/speed/fixture"
 import { confidenceLevel, dailyMedians, decodeBand, decodeTps, precision, spreadCoverage, ttft, ttftBand } from "@/speed/model"
 
-const t = { overhead: 1, prefill: 0.001, prefill_context: 0.002, cached: 0.0001, decode: 0.1, decode_context: 0.05 }
+const t = { overhead: 1, prefill: 0.001, prefill_context: 0.002, cached: 0.0001, decode: 0.1, decode_context: 0.05, reasoning: 0.2 }
 
-test("prefill uses the average context across uncached input; cached reads and overhead affect only first token time", () => {
+test("prefill uses the average context across uncached input; cached reads, overhead and hidden reasoning affect only first token time", () => {
   expect(ttft(t, 1000, 500)).toBeCloseTo(4.05)
+  expect(ttft(t, 1000, 500, 100)).toBeCloseTo(31.8)
   expect(decodeTps(t, 2000)).toBeCloseTo(5)
 })
 
@@ -27,7 +29,7 @@ test("daily medians use local dates and ignore missing measurements separately",
 })
 
 test("bands follow the covariance of the rates a time adds up from, as the server's do", () => {
-  const covariance = Array.from({ length: 6 }, () => Array.from({ length: 6 }, () => 0))
+  const covariance = Array.from({ length: SPEED_PARAMETERS }, () => Array.from({ length: SPEED_PARAMETERS }, () => 0))
   covariance[0]![0] = 0.01
   expect(ttftBand(t, covariance, 0, 0)!.high).toBeCloseTo(Math.exp(0.12815515655446004))
   expect(ttftBand(t, null, 0, 0)).toBeNull()
