@@ -996,6 +996,7 @@ const SUB_TOKENS: TokenUsage = TokenUsage {
     output: 200,
     cache_creation: 300,
     cache_read: 400,
+    reasoning: 0,
 };
 
 const SUB_COST: Option<f64> = Some(0.007);
@@ -1005,6 +1006,7 @@ const MAIN_TOKENS: TokenUsage = TokenUsage {
     output: 100,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 
 const MAIN_COST: Option<f64> = Some(0.002);

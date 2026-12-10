@@ -536,6 +536,7 @@ pub(crate) async fn send_catalog_request(
             debug!(model = %model.id, "sending Anthropic-format request via catalog");
             let response = chat_compat.client().send(request).await?;
             if response.status().as_u16() == 200 {
+                event_tx.send_async(ProviderEvent::ResponseHead).await?;
                 anthropic::parse_sse(response, event_tx, chat_compat.stream_timeout()).await
             } else {
                 Err(AgentError::from_response(response).await)

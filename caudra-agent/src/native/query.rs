@@ -361,6 +361,7 @@ impl WirePrefix {
                 thinking: thinking(&setting),
                 fast,
                 cross: None,
+                purpose: None,
             },
             cache_key: None,
             plan,

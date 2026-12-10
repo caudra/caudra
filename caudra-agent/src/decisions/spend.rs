@@ -5,15 +5,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
+use caudra_config::decisions::{DECISION_PRESETS, DecisionEndpoint};
 use caudra_decision::{
     Billed, Deadlines, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, Meter,
 };
 use caudra_providers::TokenUsage;
+use caudra_storage::speed_samples::{
+    EndpointKind, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample,
+};
 use futures_lite::future;
 use smol::Task;
+use url::{Origin, Url};
 
-use super::Decisions;
 use super::admission::Hold;
+use super::{Decisions, token_usage};
+use crate::speed::{SpeedModels, micros, now_ms};
 
 /// How long a call whose caller stopped waiting may still read its reply, so
 /// what the endpoint billed for it is booked.
@@ -21,6 +27,8 @@ pub(super) const DECISION_LINGER: Duration = Duration::from_secs(30);
 /// Abandoned calls one engine lets read on at once. Past it an abandoned call
 /// is cancelled and books only what already arrived.
 pub(super) const MAX_LINGERING_CALLS: usize = 16;
+/// The purpose a decision reply's speed sample is filed under.
+const DECISION_PURPOSE: &str = "decision";
 
 /// What a session's decision calls spent since the agent last booked it
 /// against the session, its goal and autopilot, per model.
@@ -57,18 +65,93 @@ impl DecisionSpend {
     }
 }
 
-#[derive(Default)]
-struct Collected(Mutex<Vec<Billed>>);
+/// What a call's replies billed, each timed into `speed` as it arrives.
+struct Collected {
+    billed: Mutex<Vec<Billed>>,
+    speed: Option<(&'static SpeedModels, SpeedTarget)>,
+}
 
 impl Meter for Collected {
     fn billed(&self, billed: Billed) {
-        lock(&self.0).push(billed);
+        if let Some((models, target)) = &self.speed {
+            models.record(target.sample(&billed));
+        }
+        lock(&self.billed).push(billed);
     }
 }
 
 impl Collected {
     fn take(&self) -> Vec<Billed> {
-        mem::take(&mut *lock(&self.0))
+        mem::take(&mut *lock(&self.billed))
+    }
+}
+
+/// The decision endpoint a call's replies are timed for, named as the usage
+/// ledger names its spend.
+struct SpeedTarget {
+    provider: String,
+    origin: String,
+}
+
+impl SpeedTarget {
+    fn of(endpoint: &DecisionEndpoint) -> Self {
+        Self {
+            provider: endpoint.name.clone(),
+            origin: speed_origin(endpoint),
+        }
+    }
+
+    /// A reply read whole: its total is its first content, and its
+    /// prompt tokens are split as the usage ledger splits them.
+    fn sample(&self, billed: &Billed) -> SpeedSample {
+        let usage = token_usage(&billed.usage);
+        let done = micros(billed.latency.done);
+        SpeedSample {
+            endpoint: SpeedEndpoint {
+                kind: EndpointKind::Decision,
+                provider: self.provider.clone(),
+                origin: self.origin.clone(),
+                tier: String::new(),
+                model: billed.model.clone(),
+                fast: false,
+            },
+            recorded_at_ms: now_ms(),
+            purpose: Some(DECISION_PURPOSE.into()),
+            effort: None,
+            outcome: SampleOutcome::Completed,
+            flags: SAMPLE_UNSTREAMED,
+            in_flight: billed.latency.in_flight,
+            head_us: Some(micros(billed.latency.head)),
+            first_event_us: None,
+            first_content_us: Some(done),
+            first_visible_us: Some(done),
+            last_content_us: Some(done),
+            done_us: done,
+            content_events: 1,
+            thinking_bytes: 0,
+            input: usage.input,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_creation,
+            output: usage.output,
+            reasoning: 0,
+            predicted_ttft_us: None,
+            predicted_total_us: None,
+        }
+    }
+}
+
+/// `scheme://host[:port]` of an endpoint the user or the hub pointed Caudra
+/// at, empty for a preset's hosted API.
+fn speed_origin(endpoint: &DecisionEndpoint) -> String {
+    let origin = endpoint.base_url.origin();
+    let hosted = DECISION_PRESETS.iter().any(|preset| {
+        Url::parse(preset.base_url)
+            .as_ref()
+            .is_ok_and(|url| url.origin() == origin)
+    });
+    match origin {
+        Origin::Tuple(..) if !hosted => origin.ascii_serialization(),
+        _ => String::new(),
     }
 }
 
@@ -93,7 +176,10 @@ impl MeteredCall {
         cwd: String,
         hold: Hold,
     ) -> Self {
-        let meter = Arc::new(Collected::default());
+        let meter = Arc::new(Collected {
+            billed: Mutex::default(),
+            speed: SpeedModels::installed().zip(service.endpoint().map(SpeedTarget::of)),
+        });
         let model = request.model.clone();
         let task = smol::spawn({
             let meter = Arc::clone(&meter);
@@ -157,7 +243,7 @@ impl Drop for MeteredCall {
         let lingering = self.task.take().and_then(|task| {
             LingerSlot::claim(&service.0.limits.lingering).map(|slot| (task, slot))
         });
-        if lingering.is_none() && lock(&meter.0).is_empty() {
+        if lingering.is_none() && lock(&meter.billed).is_empty() {
             return;
         }
         smol::spawn(async move {
@@ -199,15 +285,22 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
+    use std::time::Duration;
+
+    use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
+    use caudra_decision::{Billed, ReplyLatency, Usage};
     use caudra_providers::TokenUsage;
+    use caudra_storage::speed_samples::{EndpointKind, SAMPLE_UNSTREAMED};
     use test_case::test_case;
 
-    use super::{DecisionSpend, LingerSlot, MAX_LINGERING_CALLS, Spent};
+    use super::{DecisionSpend, LingerSlot, MAX_LINGERING_CALLS, SpeedTarget, Spent};
 
     const MODEL: &str = "jev-1.14.0";
     const OTHER_MODEL: &str = "decision-1";
     const PROVIDER: &str = "typesafe";
     const OTHER_PROVIDER: &str = "custom";
+    const LOCAL_URL: &str = "http://127.0.0.1:8080/api";
+    const LOCAL_ORIGIN: &str = "http://127.0.0.1:8080";
 
     fn usage(input: u64) -> TokenUsage {
         TokenUsage {
@@ -250,6 +343,69 @@ mod tests {
             }
         );
         assert!(spend.take().is_empty());
+    }
+
+    #[test_case("https://api.typesafe.ai", ""; "typesafe_preset")]
+    #[test_case("https://api.openai.com/v1", ""; "openai_preset")]
+    #[test_case(LOCAL_URL, LOCAL_ORIGIN; "local_server")]
+    #[test_case("https://decide.example.test/v2", "https://decide.example.test"; "custom_host")]
+    fn speed_origins_name_only_servers_set_by_hand(base_url: &str, origin: &str) {
+        let endpoint = DecisionEndpoint::new(
+            OTHER_PROVIDER,
+            DecisionProtocol::TypeSafe,
+            base_url.parse().unwrap(),
+        );
+        assert_eq!(SpeedTarget::of(&endpoint).origin, origin);
+    }
+
+    #[test]
+    fn a_decision_sample_times_its_reply_whole_with_uncached_input_alone() {
+        let endpoint = DecisionEndpoint::new(
+            PROVIDER,
+            DecisionProtocol::TypeSafe,
+            LOCAL_URL.parse().unwrap(),
+        );
+        let billed = Billed {
+            model: MODEL.into(),
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 3,
+                cache_read_tokens: 60,
+                cache_write_tokens: 10,
+            },
+            latency: ReplyLatency {
+                head: Duration::from_millis(40),
+                done: Duration::from_millis(50),
+                in_flight: 2,
+            },
+        };
+
+        let sample = SpeedTarget::of(&endpoint).sample(&billed);
+        assert_eq!(sample.endpoint.kind, EndpointKind::Decision);
+        assert_eq!(
+            (
+                sample.endpoint.provider.as_str(),
+                sample.endpoint.origin.as_str()
+            ),
+            (PROVIDER, LOCAL_ORIGIN)
+        );
+        assert_eq!(sample.endpoint.model, MODEL);
+        assert_eq!(
+            (
+                sample.input,
+                sample.cache_read,
+                sample.cache_write,
+                sample.output
+            ),
+            (30, 60, 10, 3)
+        );
+        assert_eq!(sample.flags, SAMPLE_UNSTREAMED);
+        assert_eq!(sample.in_flight, 2);
+        assert_eq!(sample.head_us, Some(40_000));
+        assert_eq!(
+            (sample.first_content_us, sample.done_us),
+            (Some(50_000), 50_000)
+        );
     }
 
     #[test]

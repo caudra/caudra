@@ -636,10 +636,12 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 
 ### `models`
 
-| Field | Type | Default | Env | Description |
-|-------|------|---------|-----|-------------|
-| `refresh` | bool | `true` | `CAUDRA_MODELS_REFRESH` | Check for signed model updates daily in long-running sessions. A project may only disable refresh. The environment variable accepts 0/1, false/true, no/yes or off/on. Cached models remain usable when disabled |
-| `url` | String | unset | - | Global-only signed model file URL. Project values are ignored. Requires HTTPS, or HTTP to loopback. The signature is fetched from the same URL with .sig appended. Takes effect after a restart |
+| Field | Type | Default | Env | Min | Description |
+|-------|------|---------|-----|-----|-------------|
+| `refresh` | bool | `true` | `CAUDRA_MODELS_REFRESH` | - | Check for signed model updates daily in long-running sessions. A project may only disable refresh. The environment variable accepts 0/1, false/true, no/yes or off/on. Cached models remain usable when disabled |
+| `url` | String | unset | - | - | Global-only signed model file URL. Project values are ignored. Requires HTTPS, or HTTP to loopback. The signature is fetched from the same URL with .sig appended. Takes effect after a restart |
+| `measure_speed` | bool | `true` | - | - | Time every model response to learn how fast each model answers on each server. Caudra keeps the timings and token counts, never the text, in the state database. When off, nothing is timed or recorded. Takes effect after a restart |
+| `speed_half_life_days` | u32 | `3` | - | 1 | Days until a timed response counts half as much toward a model's measured speed. A shorter half-life follows a server that got faster or slower sooner. Takes effect after a restart |
 
 ### `storage`
 

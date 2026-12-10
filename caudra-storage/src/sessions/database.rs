@@ -41,6 +41,7 @@ use crate::permission_state::{
     PermissionHistoryScan, RawPermissionSession, RawPermissionSnapshot,
     validate_conversation_record, validate_review_only_change,
 };
+use crate::speed_samples::TABLES as SPEED_SAMPLES_TABLES;
 use rusqlite::backup::{Backup, Progress as BackupProgress};
 use rusqlite::ffi::{self, Error as SqliteErrorCode};
 use rusqlite::limits::Limit;
@@ -181,7 +182,7 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 76.
+/// Undoes schema 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -194,6 +195,14 @@ macro_rules! memory_collections_downgrade {
              collection TEXT NOT NULL,\n    \
              PRIMARY KEY(hub, collection)\n\
          ) STRICT, WITHOUT ROWID;\n"
+    };
+}
+
+/// Undoes schema 76.
+#[cfg(test)]
+macro_rules! speed_samples_downgrade {
+    () => {
+        "DROP TABLE speed_resets; DROP TABLE speed_samples; DROP TABLE speed_endpoints;\n"
     };
 }
 
@@ -239,10 +248,11 @@ macro_rules! apps_downgrade {
     };
 }
 
-/// Undoes schemas 76, 75, 74, 72, 71 and 70, for tests outside this module.
+/// Undoes schemas 77, 76, 75, 74, 72, 71 and 70, for tests outside this module.
 #[cfg(test)]
 pub(crate) const APPS_DOWNGRADE: &str = concat!(
     memory_collections_downgrade!(),
+    speed_samples_downgrade!(),
     project_registry_downgrade!(),
     app_session_uses_downgrade!(),
     app_activity_downgrade!(),
@@ -404,10 +414,11 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 76 to 60.
+/// Undoes schemas 77 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
     memory_collections_downgrade!(),
+    speed_samples_downgrade!(),
     project_registry_downgrade!(),
     app_session_uses_downgrade!(),
     app_activity_downgrade!(),
@@ -507,6 +518,7 @@ macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
             memory_collections_downgrade!(),
+            speed_samples_downgrade!(),
             project_registry_downgrade!(),
             app_session_uses_downgrade!(),
             app_activity_downgrade!(),
@@ -623,7 +635,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, pu
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 76;
+const SCHEMA_VERSION: i64 = 77;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1623,6 +1635,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 75,
         to: 76,
+        sql: SPEED_SAMPLES_TABLES,
+    },
+    Migration {
+        from: 76,
+        to: 77,
         sql: crate::memory_collections::TABLES,
     },
 ];
@@ -2037,7 +2054,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}{}{}{SPEED_SAMPLES_TABLES}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -7503,7 +7520,7 @@ fn migrate_to_current(
         if step.to == node_ids::VERSION {
             node_ids::rename_stored(&transaction)?;
         }
-        if step.to == 76 {
+        if step.to == 77 {
             if transaction.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('memory_sync_forgotten') WHERE name = 'folder')", [], |row| row.get::<_,bool>(0))? {
                 transaction.execute_batch("ALTER TABLE memory_sync_forgotten DROP COLUMN folder")?;
             }
@@ -9382,9 +9399,12 @@ mod tests {
     const HOOKS_PREVIOUS_SCHEMA: i64 = 70;
     const APP_ACTIVITY_PREVIOUS_SCHEMA: i64 = 71;
     const NODE_IDS_PREVIOUS_SCHEMA: i64 = 72;
+    const SPEED_SAMPLES_DOWNGRADE: &str =
+        concat!(memory_collections_downgrade!(), speed_samples_downgrade!());
+    const SPEED_SAMPLES_PREVIOUS_SCHEMA: i64 = 75;
     const APP_SESSION_USES_PREVIOUS_SCHEMA: i64 = 73;
     const MEMORY_COLLECTIONS_DOWNGRADE: &str = memory_collections_downgrade!();
-    const MEMORY_COLLECTIONS_PREVIOUS_SCHEMA: i64 = 75;
+    const MEMORY_COLLECTIONS_PREVIOUS_SCHEMA: i64 = 76;
     const PROJECT_SCOPE: &str = "projects/abc";
     const WRITTEN_COLLECTION: &str = "work";
     const SHARED_COLLECTION: &str = "team";
@@ -9435,6 +9455,7 @@ mod tests {
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9455,6 +9476,7 @@ mod tests {
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
     const MAIL_REQUESTS_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9470,6 +9492,7 @@ mod tests {
     const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
     const BROWSER_PROFILES_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9486,6 +9509,7 @@ mod tests {
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
     const CALL_STATE_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9551,6 +9575,7 @@ mod tests {
         "a call journaled before schema 65 must load as it was, uncharged and not started";
     const MEMORY_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9574,6 +9599,7 @@ mod tests {
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9601,6 +9627,7 @@ mod tests {
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9624,6 +9651,7 @@ mod tests {
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -9648,6 +9676,7 @@ mod tests {
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
         memory_collections_downgrade!(),
+        speed_samples_downgrade!(),
         project_registry_downgrade!(),
         app_session_uses_downgrade!(),
         app_activity_downgrade!(),
@@ -16192,6 +16221,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(SAVED_TOOL_OUTPUTS_DOWNGRADE, SAVED_TOOL_OUTPUTS_PREVIOUS_SCHEMA; "saved_tool_outputs_from_forty")]
     #[test_case(SHELL_HOST_DOWNGRADE, SHELL_HOST_PREVIOUS_SCHEMA; "shell_host_from_forty_two")]
     #[test_case(USAGE_NO_COST_ESTIMATE_DOWNGRADE, USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA; "usage_cost_estimates_from_forty_one")]
+    #[test_case(SPEED_SAMPLES_DOWNGRADE, SPEED_SAMPLES_PREVIOUS_SCHEMA; "speed_samples_from_seventy_five")]
     fn added_tables_migrate_from_the_schema_before_them(downgrade: &str, previous: i64) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -17182,6 +17212,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!()
             ))
@@ -17335,6 +17366,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!()
             ))
             .unwrap();
@@ -17375,6 +17407,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!()
             ))
@@ -17419,6 +17452,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!(),
                 app_activity_downgrade!()
@@ -17457,6 +17491,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
@@ -17702,6 +17737,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
@@ -18100,6 +18136,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
@@ -18391,6 +18428,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
@@ -19193,6 +19231,7 @@ CREATE TABLE subagent_history_items (
             .execute_batch(
                 &full_schema()
                     .replace(crate::memory_collections::TABLES, "")
+                    .replace(SPEED_SAMPLES_TABLES, "")
                     .replace(crate::project_registry::TABLES, "")
                     .replace(crate::apps::SESSION_USES_SCHEMA, "")
                     .replace(crate::apps::ACTIVITY_SCHEMA, "")
@@ -19338,6 +19377,7 @@ CREATE TABLE subagents (
             .execute_batch(
                 &full_schema()
                     .replace(crate::memory_collections::TABLES, "")
+                    .replace(SPEED_SAMPLES_TABLES, "")
                     .replace(crate::project_registry::TABLES, "")
                     .replace(crate::apps::SESSION_USES_SCHEMA, "")
                     .replace(crate::apps::ACTIVITY_SCHEMA, "")
@@ -20389,6 +20429,7 @@ CREATE TABLE subagents (
             .connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!(),
                 app_activity_downgrade!(),
@@ -20455,6 +20496,7 @@ CREATE TABLE subagents (
             .connection
             .execute_batch(concat!(
                 memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!(),
                 app_activity_downgrade!(),

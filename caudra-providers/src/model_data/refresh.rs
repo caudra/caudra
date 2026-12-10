@@ -798,7 +798,7 @@ mod tests {
         fn config(&self) -> ModelsConfig {
             ModelsConfig {
                 url: format!("http://{}/models.json", self.address),
-                refresh: true,
+                ..ModelsConfig::default()
             }
         }
 
@@ -1531,7 +1531,10 @@ mod tests {
         let cache = cache(&dir, &[]);
         assert!(matches!(
             cache.refresh(
-                &ModelsConfig { url, refresh: true },
+                &ModelsConfig {
+                    url,
+                    ..ModelsConfig::default()
+                },
                 false,
                 NOW.parse().unwrap()
             ),

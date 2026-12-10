@@ -251,6 +251,7 @@ impl Copilot {
             .body(serde_json::to_vec(&wire.body)?)?;
         let response = self.client.send(request).await?;
         if response.status().is_success() {
+            event_tx.send_async(ProviderEvent::ResponseHead).await?;
             openai_compat::parse_sse(
                 BufReader::new(response.into_body()),
                 event_tx,
@@ -296,6 +297,7 @@ impl Copilot {
             .body(serde_json::to_vec(&wire.body)?)?;
         let response = self.client.send(request).await?;
         if response.status().is_success() {
+            event_tx.send_async(ProviderEvent::ResponseHead).await?;
             anthropic::parse_sse(response, event_tx, self.stream_timeout).await
         } else {
             Err(AgentError::from_response(response).await)
@@ -1145,6 +1147,7 @@ mod tests {
             output,
             cache_creation: 0,
             cache_read: 0,
+            reasoning: 0,
         };
         let cost = Model::from_spec(spec)
             .unwrap()

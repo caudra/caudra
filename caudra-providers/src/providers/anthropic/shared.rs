@@ -960,18 +960,21 @@ mod tests {
         output: 1,
         cache_creation: 0,
         cache_read: 30,
+        reasoning: 0,
     };
     const CACHED_USAGE: TokenUsage = TokenUsage {
         input: 10,
         output: 2,
         cache_creation: 20,
         cache_read: 70,
+        reasoning: 0,
     };
     const REVISED_USAGE: TokenUsage = TokenUsage {
         input: 20,
         output: 10,
         cache_creation: 30,
         cache_read: 150,
+        reasoning: 0,
     };
     const REVISED_PROMPT_TOKENS: u64 = 200;
     const REVISED_TOTAL_TOKENS: u64 = 210;

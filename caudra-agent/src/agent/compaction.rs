@@ -337,7 +337,7 @@ pub async fn prepare_compaction(
                 event_tx,
                 cancel,
                 retry_now,
-                RequestOptions::default(),
+                RequestOptions::for_purpose(LedgerPurpose::Compaction.storage_name()),
                 None,
                 None,
                 CallIds::default(),
@@ -1940,6 +1940,7 @@ mod tests {
             output,
             cache_read,
             cache_creation,
+            reasoning: 0,
         };
         assert_eq!(
             is_overflow(&usage, &model, AgentConfig::default().compaction_buffer),

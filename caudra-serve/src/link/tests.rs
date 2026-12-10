@@ -537,6 +537,7 @@ impl TestNode {
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
                 limits: None,
                 model_tests: Arc::default(),
+                speed_fits: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
                 hub_links: None,

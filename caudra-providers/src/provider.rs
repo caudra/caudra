@@ -43,6 +43,7 @@ use crate::providers::synthetic::Synthetic;
 use crate::providers::tensorx::TensorX;
 use crate::providers::xai::{self, Xai};
 use crate::providers::zai::{self, Zai};
+use crate::timing::timed;
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport,
     RequestOptions, StreamResponse, UsageLimit,
@@ -631,7 +632,7 @@ pub fn provider_for_slug(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provi
 }
 
 fn build_provider(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
-    Ok(Box::new(RoutedProvider::new(slug, timeouts)?))
+    Ok(timed(slug, Box::new(RoutedProvider::new(slug, timeouts)?)))
 }
 
 pub fn provider_available(slug: &str) -> bool {

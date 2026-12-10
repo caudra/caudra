@@ -1,4 +1,5 @@
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_io::Timer;
@@ -13,7 +14,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::engine::{
-    Billed, Capabilities, Deadlines, DecisionEngine, DecisionError, Meter, Unmetered,
+    Billed, Capabilities, Deadlines, DecisionEngine, DecisionError, Meter, ReplyLatency, Unmetered,
     check_deadline,
 };
 use crate::question_set::bounded_json;
@@ -40,6 +41,24 @@ pub struct HttpDecisionClient {
     headers: HeaderMap,
     protocol: Protocol,
     images: bool,
+    in_flight: AtomicU32,
+}
+
+/// One request counted in flight until it drops.
+struct InFlight<'a>(&'a AtomicU32);
+
+impl<'a> InFlight<'a> {
+    /// The guard and the requests in flight with it, itself included.
+    fn enter(counter: &'a AtomicU32) -> (Self, u32) {
+        let count = counter.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        (Self(counter), count)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 enum Protocol {
@@ -130,6 +149,7 @@ impl HttpDecisionClient {
             headers: HeaderMap::new(),
             images: protocol.takes_images(),
             protocol,
+            in_flight: AtomicU32::new(0),
         })
     }
 
@@ -182,6 +202,8 @@ impl HttpDecisionClient {
             let http_request = builder
                 .body(body.clone())
                 .map_err(|_| DecisionError::Rejected("request cannot be constructed"))?;
+            let (attempt, in_flight) = InFlight::enter(&self.in_flight);
+            let sent = Instant::now();
             let response = self.client.send(http_request).await.map_err(|error| {
                 if error.is_timeout() {
                     DecisionError::Timeout
@@ -189,6 +211,7 @@ impl HttpDecisionClient {
                     DecisionError::Unreachable
                 }
             })?;
+            let head = sent.elapsed();
             let status = response.status();
             if !status.is_success() {
                 let asked = server_delay(response.headers(), SystemTime::now());
@@ -212,13 +235,23 @@ impl HttpDecisionClient {
                     .filter(|at| *at < deadline)
                     .ok_or_else(|| failure(None))?;
                 drop(response);
+                drop(attempt);
                 Timer::at(retry_at).await;
                 retries += 1;
                 continue;
             }
             let bytes = read_body(response, deadline).await?;
-            if let Some(billed) = self.billed(&bytes, request) {
-                meter.billed(billed);
+            let latency = ReplyLatency {
+                head,
+                done: sent.elapsed(),
+                in_flight,
+            };
+            if let Some((model, usage)) = self.billed(&bytes, request) {
+                meter.billed(Billed {
+                    model,
+                    usage,
+                    latency,
+                });
             }
             check_deadline(deadline)?;
             let response = match self.protocol {
@@ -246,14 +279,11 @@ impl HttpDecisionClient {
     }
 
     /// Only the model and usage of a reply, whatever its answers say.
-    fn billed(&self, bytes: &[u8], request: &DecisionRequest) -> Option<Billed> {
+    fn billed(&self, bytes: &[u8], request: &DecisionRequest) -> Option<(String, Usage)> {
         match self.protocol {
             Protocol::TypeSafe => serde_json::from_slice::<BilledReply>(bytes)
                 .ok()
-                .map(|reply| Billed {
-                    model: reply.model,
-                    usage: reply.usage,
-                }),
+                .map(|reply| (reply.model, reply.usage)),
             Protocol::OpenAi => openai::billed(bytes),
             Protocol::Gemini => gemini::billed(bytes, &request.model),
         }
@@ -407,7 +437,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        BACKOFF_INITIAL, BACKOFF_MAX, HttpDecisionClient, backoff, retry_delay, server_delay,
+        BACKOFF_INITIAL, BACKOFF_MAX, HttpDecisionClient, RETRY_AFTER_MS, backoff, retry_delay,
+        server_delay,
     };
     use crate::engine::{
         Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError, Meter,
@@ -429,6 +460,8 @@ mod tests {
     const STATUS_REDIRECT: u16 = 307;
     const STATUS_UNAUTHORIZED: u16 = 401;
     const STATUS_UNAVAILABLE: u16 = 503;
+    const STATUS_TOO_MANY: u16 = 429;
+    const BACKOFF_MS: u64 = 500;
     const RETRY_NOW: &str = "Retry-After: 0\r\n";
     const NOW_UNIX_SECS: u64 = 1_445_412_477;
     const LATER_HTTP_DATE: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
@@ -1190,13 +1223,81 @@ mod tests {
         task.join().unwrap();
         assert_eq!(result, Err(expected));
         let normalized = openai_fixture::normalized();
-        assert_eq!(
-            *meter.0.lock().unwrap(),
-            [Billed {
-                model: normalized.model,
-                usage: normalized.usage,
-            }]
-        );
+        let billed = meter.0.lock().unwrap();
+        let [
+            Billed {
+                model,
+                usage,
+                latency,
+            },
+        ] = billed.as_slice()
+        else {
+            panic!("expected one billed reply, got {billed:?}");
+        };
+        assert_eq!((model, usage), (&normalized.model, &normalized.usage));
+        assert!(latency.head <= latency.done);
+        assert_eq!(latency.in_flight, 1);
+    }
+
+    #[test]
+    fn latency_times_the_answering_attempt_without_the_backoff() {
+        let backoff = Duration::from_millis(BACKOFF_MS);
+        let server = server(vec![
+            http_response(
+                STATUS_TOO_MANY,
+                "",
+                &format!("{RETRY_AFTER_MS}: {BACKOFF_MS}\r\n"),
+            ),
+            success(),
+        ]);
+        let meter = Recorded::default();
+        let started = Instant::now();
+        let result = future::block_on(client(&server.endpoint).decide_metered(
+            &request(),
+            Deadlines::at(started + TEST_TIMEOUT),
+            &meter,
+        ));
+        let elapsed = started.elapsed();
+        server.task.join().unwrap();
+        assert_eq!(result, Ok(response()));
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        let billed = meter.0.lock().unwrap();
+        let [Billed { latency, .. }] = billed.as_slice() else {
+            panic!("expected one billed reply, got {billed:?}");
+        };
+        assert!(elapsed >= backoff);
+        assert!(latency.head <= latency.done);
+        assert!(latency.done < elapsed - backoff, "{latency:?} {elapsed:?}");
+        assert_eq!(latency.in_flight, 1);
+    }
+
+    #[test]
+    fn in_flight_counts_concurrent_requests_to_one_client() {
+        let server = server(vec![success(); 3]);
+        let client = client(&server.endpoint);
+        let meter = Recorded::default();
+        let request = request();
+        let decide = || {
+            client.decide_metered(
+                &request,
+                Deadlines::at(Instant::now() + TEST_TIMEOUT),
+                &meter,
+            )
+        };
+        let (first, second) = future::block_on(future::zip(decide(), decide()));
+        let third = future::block_on(decide());
+        server.task.join().unwrap();
+        assert!(first.is_ok() && second.is_ok() && third.is_ok());
+        let mut in_flight: Vec<u32> = meter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|billed| billed.latency.in_flight)
+            .collect();
+        let last = in_flight.pop();
+        in_flight.sort_unstable();
+        assert_eq!((in_flight, last), (vec![1, 2], Some(1)));
     }
 
     #[test]

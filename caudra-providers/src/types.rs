@@ -1466,11 +1466,17 @@ pub enum ProviderEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         switch: Option<CredentialSwitch>,
     },
+    /// The server answered the request with a success status and the body is
+    /// about to stream. Sent again when a provider resends internally.
+    ResponseHead,
 }
 
 impl ProviderEvent {
     pub fn is_content(&self) -> bool {
-        !matches!(self, Self::ToolAliases { .. } | Self::PromptProgress { .. })
+        !matches!(
+            self,
+            Self::ToolAliases { .. } | Self::PromptProgress { .. } | Self::ResponseHead
+        )
     }
 }
 
@@ -2014,9 +2020,19 @@ pub struct RequestOptions {
     /// Where the conversation may go once its provider's subscriptions run
     /// low, when `providers.toml` lists a provider order.
     pub cross: Option<Arc<CrossRoute>>,
+    /// What the request is for, such as `chat` or `title`, so timings and
+    /// usage can tell a conversation turn from side work.
+    pub purpose: Option<&'static str>,
 }
 
 impl RequestOptions {
+    pub fn for_purpose(purpose: &'static str) -> Self {
+        Self {
+            purpose: Some(purpose),
+            ..Self::default()
+        }
+    }
+
     /// Reconciles options with the model's capabilities. Called once before
     /// every request so UI state, restored sessions, and subagent flags all go
     /// through the same gate. A model that reasons unconditionally is handled
@@ -2030,6 +2046,7 @@ impl RequestOptions {
             },
             fast: self.fast && model.supports_fast(),
             cross: self.cross.clone(),
+            purpose: self.purpose,
         }
     }
 }
@@ -2341,6 +2358,7 @@ mod tests {
 
     #[test_case(ProviderEvent::ToolAliases { aliases: None }, false ; "aliases_are_metadata")]
     #[test_case(ProviderEvent::PromptProgress { processed: 1, total: 2, cache: 0 }, false ; "prefill_is_metadata")]
+    #[test_case(ProviderEvent::ResponseHead, false ; "the_response_head_is_metadata")]
     #[test_case(ProviderEvent::ToolInputReady { id: "call".into(), name: "read".into(), input: json!({}), invalid_input: None }, true ; "completed_tool_is_content")]
     fn oauth_retry_content_classification(event: ProviderEvent, expected: bool) {
         assert_eq!(event.is_content(), expected);

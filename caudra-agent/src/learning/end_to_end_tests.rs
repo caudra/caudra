@@ -93,6 +93,7 @@ const TURN: TokenUsage = TokenUsage {
     output: 20,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 
 /// What the learner's model answers: `responses` in order, and `report_turn` in order once

@@ -897,6 +897,7 @@ impl Server {
             managers: None,
             limits: None,
             model_tests: Arc::default(),
+            speed_fits: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: links
                 .as_ref()

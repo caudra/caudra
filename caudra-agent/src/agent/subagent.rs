@@ -107,6 +107,9 @@ const LIVE_MODEL_LISTING_DEADLINE: Duration = Duration::from_secs(15);
 /// text counts them all.
 const MAX_CODE_CALL_ROWS: usize = 8;
 const CALL_NOUN: &str = "call";
+/// What a subagent's requests are for, so their timings stay apart from the
+/// main conversation's.
+const SUBAGENT_PURPOSE: &str = "subagent";
 
 /// Forwards subagent events to the parent, stamped with the subagent identity.
 /// Usage takes two paths: live on the tool header while the run goes on (last
@@ -996,6 +999,7 @@ impl Subagent {
         .with_retry_now(self.control.retry_now.clone())
         .with_local_tools(Arc::clone(&self.local_tools))
         .with_steering(Arc::clone(&self.steering))
+        .with_purpose(SUBAGENT_PURPOSE)
         .with_cache_warmer(CacheWarmer::new(
             subagent_mode(self.params.config.cache_warming),
             WarmerContext {
@@ -2803,6 +2807,7 @@ mod tests {
             output,
             cache_creation: 0,
             cache_read: 0,
+            reasoning: 0,
         }
     }
 
