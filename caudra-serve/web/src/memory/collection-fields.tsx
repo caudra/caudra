@@ -6,16 +6,18 @@ import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Switch } from "#web/components/ui/switch"
 import { Textarea } from "#web/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
-import { EMPTY_FIELDS, fieldsOf, useFieldsForm, type FieldsForm } from "@/headless/use-memory-collection"
+import { EMPTY_FIELDS, fieldsOf, useFieldsForm, useProjectChoices, type FieldsForm } from "@/headless/use-memory-collection"
 import type { MemoryCollections } from "@/headless/use-memory-collections"
 import {
   ADD_TARGET,
   BELONGS,
   CANCEL,
+  CHOOSE_PROJECT,
   collectionNameProblem,
   CREATE,
   DESCRIPTION,
@@ -25,6 +27,7 @@ import {
   NAME_HINT,
   NEW_COLLECTION,
   NEW_COLLECTION_DETAIL,
+  PROJECT,
   PROJECT_ID,
   REMOVE_TARGET,
   SAVING,
@@ -38,16 +41,31 @@ import {
 
 const WHERE = { everywhere: "everywhere", targets: "targets" } as const
 
-/** The projects a collection shows to: each a `prj_` id and an optional folder, checked as typed. */
+/** The projects a collection shows to: each one of the hub's projects, or a `prj_` id typed while the hub cannot
+ * list them, and an optional folder, checked as typed. */
 function TargetRows({ form, readOnly, id }: { form: FieldsForm; readOnly: boolean; id: string }) {
+  const choices = useProjectChoices(form.draft.targets)
   return (
     <div className="flex flex-col gap-2" data-testid="memory-targets">
       {form.draft.targets.map((target, index) => (
         <div key={index} className="flex flex-col gap-1" data-testid="memory-target">
           <div className="flex flex-wrap items-end gap-2">
             <div className="flex min-w-40 flex-1 flex-col gap-1 text-sm">
-              <Label htmlFor={`${id}-project-${index}`}>{PROJECT_ID}</Label>
-              <Input id={`${id}-project-${index}`} value={target.project} readOnly={readOnly} spellCheck={false} autoComplete="off" placeholder="prj_…" aria-invalid={form.rowProblems[index] != null} onChange={(event) => form.setTarget(index, { ...target, project: event.target.value })} className="font-mono pointer-coarse:min-h-11" data-testid="memory-target-project" />
+              <Label htmlFor={`${id}-project-${index}`}>{choices === null ? PROJECT_ID : PROJECT}</Label>
+              {choices === null ? (
+                <Input id={`${id}-project-${index}`} value={target.project} readOnly={readOnly} spellCheck={false} autoComplete="off" placeholder="prj_…" aria-invalid={form.rowProblems[index] != null} onChange={(event) => form.setTarget(index, { ...target, project: event.target.value })} className="font-mono pointer-coarse:min-h-11" data-testid="memory-target-project" />
+              ) : (
+                <Select value={target.project} disabled={readOnly} onValueChange={(project) => form.setTarget(index, { ...target, project })}>
+                  <SelectTrigger id={`${id}-project-${index}`} aria-invalid={form.rowProblems[index] != null} className="w-full pointer-coarse:min-h-11" data-testid="memory-target-project">
+                    <SelectValue placeholder={CHOOSE_PROJECT} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {choices.map((choice) => (
+                      <SelectItem key={choice.id} value={choice.id} className={choice.known ? undefined : "font-mono text-muted-foreground"} data-known={choice.known}>{choice.label}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
             </div>
             <div className="flex min-w-40 flex-1 flex-col gap-1 text-sm">
               <Label htmlFor={`${id}-subpath-${index}`}>{SUBPATH}</Label>

@@ -1,8 +1,10 @@
-import { useCallback, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { refusedOutcome, useMemoryRead } from "@/headless/use-memory-collections"
+import type { HubProject } from "@/hub-projects/api"
+import { shortProjectId } from "@/hub-projects/model"
 import type { CollectionFields, CollectionPatch, MemoryCollection, MemoryNote, MemoryOwner, MemoryTarget } from "@/memory/api"
-import { projectProblem, saved, STALE_COLLECTION, subpathProblem } from "@/memory/text"
+import { missingProject, projectProblem, saved, STALE_COLLECTION, subpathProblem } from "@/memory/text"
 import { useApp } from "@/store"
 
 /** One target row while it is edited, its folder empty for the whole project. */
@@ -52,6 +54,41 @@ export function patchOf(collection: MemoryCollection, draft: FieldsDraft): Colle
   if (next.everywhere !== collection.everywhere) patch.everywhere = next.everywhere
   if (JSON.stringify(next.targets) !== JSON.stringify(collection.targets)) patch.targets = next.targets
   return patch
+}
+
+/** A project a target may name: `known` while the hub lists it, by its own id or one merged into it. */
+export interface ProjectChoice {
+  id: string
+  label: string
+  known: boolean
+}
+
+/** The hub's projects by name, a shared name told apart by its id's end, then each id `targets` names that the hub
+ * no longer lists, so a stored target still shows and can be removed. */
+export function projectChoices(projects: readonly Pick<HubProject, "id" | "name" | "aliases">[], targets: readonly TargetDraft[]): ProjectChoice[] {
+  const named = new Map<string, number>()
+  for (const project of projects) named.set(project.name, (named.get(project.name) ?? 0) + 1)
+  const label = (project: Pick<HubProject, "id" | "name">) => ((named.get(project.name) ?? 0) > 1 ? `${project.name} ${shortProjectId(project.id)}` : project.name)
+  const choices = [...projects].sort((left, right) => left.name.localeCompare(right.name)).map((project) => ({ id: project.id, label: label(project), known: true }))
+  const listed = new Set(choices.map((choice) => choice.id))
+  for (const { project: id } of targets) {
+    if (id === "" || listed.has(id)) continue
+    listed.add(id)
+    const merged = projects.find((project) => project.aliases.includes(id))
+    choices.push(merged ? { id, label: label(merged), known: true } : { id, label: missingProject(id), known: false })
+  }
+  return choices
+}
+
+/** What a target row may pick, listing the hub's projects on first use; null until they are listed or when they
+ * cannot be. */
+export function useProjectChoices(targets: readonly TargetDraft[]): ProjectChoice[] | null {
+  const projects = useApp((state) => state.hubProjects)
+  const refresh = useApp((state) => state.refreshHubProjects)
+  useEffect(() => {
+    if (projects === null) void refresh()
+  }, [projects, refresh])
+  return useMemo(() => (projects === null ? null : projectChoices(projects.projects, targets)), [projects, targets])
 }
 
 /** The notes whose name holds every word of `query`, by name. */

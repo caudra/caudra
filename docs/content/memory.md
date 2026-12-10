@@ -217,6 +217,8 @@ When you start a move in the inspector, the `memory_placement` decision feature 
 
 The [web UI](/docs/serve/#server-pages) of `caudra serve`, which is experimental, has a **Memory** page at `/hub/memory`. Use it to check what the learner and dreams filed and to correct it. It lists the shared collections with their notes, size, where each one shows, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name. A collection's page edits what it says and lists its notes, and a note's page edits the note.
 
+You pick a collection's targets from the hub's [projects](/docs/projects/), each with an optional folder. Caudra refuses a target whose project this machine does not know. A saved target stays when its project goes away, and the page marks it as not found so you can remove it.
+
 On the hub's page you can also:
 
 - Create a shared collection, or delete one. `default` cannot be deleted, and a collection with notes is deleted only after you confirm that its notes go too.

@@ -29,7 +29,6 @@ use caudra_agent::memory::store::{
     MemoryError, MemoryStore, journal_body, listing_of, note_name, now_ms, project_ids,
     project_of_scope, project_scope,
 };
-use caudra_storage::StateDir;
 use caudra_storage::fault::{self, Fault};
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionError, CollectionKind, CollectionMeta, CollectionPatch,
@@ -39,7 +38,9 @@ use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Le
 use caudra_storage::memory_journal::{
     EntryMeta, EntryOrigin, MemoryJournal, MemoryJournalError, Provenance, body_hash,
 };
-use caudra_storage::project_identity::Target;
+use caudra_storage::project_identity::{ProjectId, Target};
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::{StateClass, StateDir};
 use http::header::IF_NONE_MATCH;
 use http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
@@ -632,7 +633,7 @@ impl MemoryAdmin {
             excludes: asked.excludes,
             sensitive: asked.sensitive,
             everywhere: asked.everywhere,
-            targets: targets(asked.targets)?,
+            targets: self.known(targets(asked.targets)?, asked.everywhere, &[])?,
         };
         let journal = self.journal()?;
         let meta = journal
@@ -677,7 +678,13 @@ impl MemoryAdmin {
             excludes: changed.excludes,
             sensitive: changed.sensitive,
             everywhere: changed.everywhere,
-            targets: changed.targets.map(targets).transpose()?,
+            targets: changed
+                .targets
+                .map(|asked| {
+                    let everywhere = changed.everywhere.unwrap_or(row.everywhere);
+                    self.known(targets(asked)?, everywhere, &row.targets)
+                })
+                .transpose()?,
         };
         match journal
             .collections()
@@ -687,6 +694,41 @@ impl MemoryAdmin {
             Err(CollectionStoreError::Stale { .. }) => Err(self.stale(address, nodes)),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// `targets` once each names a project this machine's registry holds,
+    /// under its own id or one merged into another. A target `kept` holds
+    /// already passes, so a project gone since does not block other changes,
+    /// and a collection shown `everywhere` is left to refuse targets itself.
+    fn known(
+        &self,
+        targets: Vec<Target>,
+        everywhere: bool,
+        kept: &[Target],
+    ) -> Result<Vec<Target>, AdminError> {
+        let mut asked = targets
+            .iter()
+            .filter(|target| !kept.contains(target))
+            .peekable();
+        if everywhere || asked.peek().is_none() {
+            return Ok(targets);
+        }
+        let database = SessionDatabase::open_state(&self.state.for_class(StateClass::Persistent))
+            .map_err(|error| AdminError::Storage(error.to_string()))?;
+        let registry = database.project_registry();
+        for target in asked {
+            if registry
+                .get(target.project)
+                .map_err(|error| AdminError::Storage(error.to_string()))?
+                .is_none()
+            {
+                return Err(AdminError::Invalid {
+                    field: TARGETS_FIELD,
+                    message: unknown_project(target.project),
+                });
+            }
+        }
+        Ok(targets)
     }
 
     /// Collection `address` as it stands, without its notes.
@@ -1030,6 +1072,10 @@ fn note_view(meta: &EntryMeta) -> NoteView {
         origin: NoteOrigin::from(&meta.origin),
         model: meta.provenance.model.clone(),
     }
+}
+
+pub(crate) fn unknown_project(project: ProjectId) -> String {
+    format!("No project `{project}` on this machine")
 }
 
 fn targets(values: Vec<Value>) -> Result<Vec<Target>, AdminError> {
