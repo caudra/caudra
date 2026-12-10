@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useState, type ReactElement, type ReactNode 
 import { Area, Bar, CartesianGrid, ComposedChart, Line, LineChart, Scatter, XAxis, YAxis } from "recharts"
 
 import { Button } from "#web/components/ui/button"
-import { ChartContainer, ChartTooltip, ChartTooltipContent } from "#web/components/ui/chart"
+import { ChartContainer, ChartTooltip, ChartTooltipContent, chartNumber } from "#web/components/ui/chart"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { Notice } from "#web/components/surfaces/notice"
 import { Refused } from "@/lib/api"
@@ -20,7 +20,6 @@ const FIRST = "First token (s)"
 const LATENCY = "Latency (s)"
 const CURVE_STEPS = 32
 const compact = new Intl.NumberFormat(undefined, { notation: "compact" }).format
-const display = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 }).format
 const date = (day: number) => new Date(day).toLocaleDateString()
 
 interface XY { x: number; y: number }
@@ -50,7 +49,7 @@ function Plot({ title, note, table, columns, rows, children }: PlotProps) {
       <div role="region" aria-label={`${title} data`} tabIndex={0} className="max-h-60 max-w-full overflow-auto">
         <table aria-label={title} className="w-full text-left text-xs tabular-nums">
           <thead><tr>{columns.map((col) => <th scope="col" key={col}>{col}</th>)}</tr></thead>
-          <tbody>{rows.map((row, i) => <tr key={i}>{row.map((v, j) => <td key={j}>{typeof v === "number" ? display(v) : v ?? "—"}</td>)}</tr>)}</tbody>
+          <tbody>{rows.map((row, i) => <tr key={i}>{row.map((v, j) => <td key={j}>{typeof v === "number" ? chartNumber(v) : v ?? "—"}</td>)}</tr>)}</tbody>
         </table>
       </div>
     ) : <ChartContainer aria-label={title} className="h-44 w-full" config={CHART}>{children}</ChartContainer>}
