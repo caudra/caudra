@@ -602,7 +602,7 @@ fn made_by_run(row: &CollectionMeta, after: Option<&str>) -> bool {
     };
     row.created_by == CreatedBy::Dreamer
         && row.revision == made.revision
-        && row.created_ms >= made.since_ms
+        && row.created_ms == made.since_ms
         && row.operator_edited_ms.is_none()
 }
 

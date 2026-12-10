@@ -1797,9 +1797,6 @@ mod tests {
     }
 
     fn notes_dir(fixture: &Fixture) -> PathBuf {
-        let Source::Local(dir) = fixture.memory.source() else {
-            panic!("{PROJECT} keeps its notes on this machine");
-        };
-        dir.clone()
+        fixture.memory.source().dir()
     }
 }

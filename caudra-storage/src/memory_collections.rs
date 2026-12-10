@@ -471,7 +471,14 @@ impl CollectionStore<'_> {
         origin_node: Option<&str>,
     ) -> Result<CollectionMeta, CollectionStoreError> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
-        let created = insert_created(&transaction, collection, draft, created_by, origin_node)?;
+        let created = insert_created(
+            &transaction,
+            collection,
+            draft,
+            created_by,
+            origin_node,
+            now_ms(),
+        )?;
         transaction.commit()?;
         changed();
         Ok(created)
@@ -500,7 +507,14 @@ impl CollectionStore<'_> {
         {
             return Ok(from_i64(epoch, REVISION_FIELD)?);
         }
-        insert_created(&transaction, collection, draft, created_by, Some(node))?;
+        insert_created(
+            &transaction,
+            collection,
+            draft,
+            created_by,
+            Some(node),
+            now_ms(),
+        )?;
         let epoch: i64 = transaction.query_row(
             "INSERT INTO memory_sync_members (collection, node) VALUES (?1, ?2) \
              RETURNING epoch",
@@ -521,7 +535,7 @@ impl CollectionStore<'_> {
         created_by: CreatedBy,
     ) -> Result<CollectionMeta, CollectionStoreError> {
         let transaction = self.journal.begin_write(CREATE_OPERATION)?;
-        let created = insert_created(&transaction, collection, draft, created_by, None)?;
+        let created = insert_created(&transaction, collection, draft, created_by, None, now_ms())?;
         queue_request(&transaction, collection, created.created_ms)?;
         transaction.commit()?;
         Ok(created)
@@ -541,7 +555,14 @@ impl CollectionStore<'_> {
         if !run.record(&transaction, None)? {
             return Ok(None);
         }
-        let created = insert_created(&transaction, collection, draft, created_by, None)?;
+        let created = insert_created(
+            &transaction,
+            collection,
+            draft,
+            created_by,
+            None,
+            run.now_ms,
+        )?;
         if request {
             queue_request(&transaction, collection, created.created_ms)?;
         }
@@ -770,6 +791,7 @@ fn insert_created(
     draft: &CollectionDraft,
     created_by: CreatedBy,
     origin_node: Option<&str>,
+    created_ms: i64,
 ) -> Result<CollectionMeta, CollectionStoreError> {
     check(CollectionKind::Shared, draft)?;
     let scope = collection.scope();
@@ -801,7 +823,7 @@ fn insert_created(
             targets_json(&draft.targets)?,
             created_by.as_str(),
             origin_node,
-            now_ms()
+            created_ms
         ],
         meta,
     )
