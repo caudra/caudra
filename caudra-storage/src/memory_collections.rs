@@ -216,13 +216,13 @@ pub enum CollectionStoreError {
     CapReached,
     #[error("memory collection `{0}` does not exist")]
     NotFound(String),
-    #[error("memory collection changed meanwhile; it is at revision {current}")]
+    #[error("memory collection changed since it was read and is now at revision {current}")]
     Stale { current: u64 },
     #[error("`{0}` is not a project's own memory scope")]
     NotLocal(String),
     #[error("a project's own memory is never sensitive, shown everywhere or given targets")]
     LocalShared,
-    #[error("a memory collection shown everywhere names no targets")]
+    #[error("a memory collection shown everywhere takes no targets")]
     EverywhereWithTargets,
     #[error("memory collection {field} is {bytes} bytes, maximum is {maximum}")]
     TooLong {

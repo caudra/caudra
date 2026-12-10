@@ -85,8 +85,8 @@ and a fact tied to this machine, such as a path, an installed tool or a local qu
   collection, when at least three notes you were shown belong together and no listed collection
   fits them. Move each of them into it in the same report. Give a `name` of lowercase letters,
   digits and dashes, a one-line `description`, what `belongs` in it and, optionally, what it
-  `excludes`. Set `sensitive` when its notes should not leave this machine's view lightly. Leave
-  `everywhere` on unless the notes hold only in this project.
+  `excludes`. Set `sensitive` when its notes should reach only folders the user bound to their
+  project themselves. Leave `everywhere` on unless the notes hold only in this project.
 - `edit_collection {name, description, belongs, excludes, sensitive}`: say better what a collection
   is for, from the notes it holds. Give only the fields you change. `sensitive` can only be set.
 - `retire_collection {name}`: retire a collection your other operations leave empty, such as one

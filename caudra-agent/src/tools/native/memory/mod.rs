@@ -47,7 +47,7 @@ use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, val
 use crate::tools::{DescriptionContext, ToolContext};
 use crate::types::{MemoryHit, MemoryLine, MemoryNote, MemoryOrigin, MemoryOutput, ToolOutput};
 
-pub const DESCRIPTION: &str = "Persistent memory across sessions, kept in collections. `local` is this project's own memory and stays on this machine. A shared collection reaches every project and machine it is shared with. The main session's system prompt lists the collections this session sees, then carries their notes as one-line summaries, oldest first. `view` shows that list and one collection's view as it stands now.
+pub const DESCRIPTION: &str = "Persistent memory across sessions, kept in collections. `local` is this project's own memory and stays on this machine. A shared collection reaches the projects it shows in and every machine that syncs it. The main session's system prompt lists the collections this session sees, then carries their notes as one-line summaries, oldest first. `view` shows that list and one collection's view as it stands now.
 
 - Save non-obvious knowledge: gotchas and their fixes, decisions and why, where things live, commands that work.
 - Name the `collection` whose description fits the note. Facts true only on this machine stay in `local`, the default.

@@ -19,6 +19,7 @@ import { DEFAULT_COLLECTION, HUB_MEMORY, type MemoryCollection, type MemoryNode,
 import {
   byteSize,
   CANCEL,
+  CONTINUE,
   createdBy,
   DELETE,
   deleteCollectionDetail,
@@ -42,6 +43,8 @@ import {
   OFFLINE_MEMBER,
   REFRESH,
   SENSITIVE,
+  SHARE_DEFAULT_DETAIL,
+  SHARE_DEFAULT_TITLE,
   SHARED_DETAIL,
   SHARED_SECTION,
   SYNCED_DETAIL,
@@ -127,11 +130,30 @@ function DeleteCollection({ collection, onDelete, onClose }: { collection: Memor
   )
 }
 
+/** Asks before managing the nodes of `default`, since each node added merges its own default notes into it. */
+function ShareDefault({ onContinue, onClose }: { onContinue: () => void; onClose: () => void }) {
+  return (
+    <AlertDialog open onOpenChange={(open) => { if (!open) onClose() }}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{SHARE_DEFAULT_TITLE}</AlertDialogTitle>
+          <AlertDialogDescription>{SHARE_DEFAULT_DETAIL}</AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{CANCEL}</AlertDialogCancel>
+          <AlertDialogAction onClick={onContinue} data-testid="memory-share-default-confirm">{CONTINUE}</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  )
+}
+
 /** Every collection of one machine's memory: the shared ones, then each project's own by project. On the hub, shared
  * ones are created, deleted, and given to nodes here. */
 function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
   const hub = memory.owner === HUB_MEMORY
   const [managing, setManaging] = useState<string | null>(null)
+  const [confirmingDefault, setConfirmingDefault] = useState(false)
   const [deleting, setDeleting] = useState<MemoryCollection | null>(null)
   const { view } = memory
   const manageable = (collection: MemoryCollection) => hub && collection.mirrored_from === undefined
@@ -154,7 +176,7 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
                     memory={memory}
                     collection={collection}
                     title={collection.id}
-                    {...(manageable(collection) ? { onManage: () => setManaging(collection.id), onDelete: () => setDeleting(collection) } : {})}
+                    {...(manageable(collection) ? { onManage: () => (collection.id === DEFAULT_COLLECTION ? setConfirmingDefault(true) : setManaging(collection.id)), onDelete: () => setDeleting(collection) } : {})}
                   />
                 ))}
               </ul>
@@ -172,6 +194,7 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
           </Section>
         </div>
       )}
+      {confirmingDefault && <ShareDefault onClose={() => setConfirmingDefault(false)} onContinue={() => { setConfirmingDefault(false); setManaging(DEFAULT_COLLECTION) }} />}
       {managing !== null && <MembersDialog collection={managing} onClose={() => setManaging(null)} onChanged={memory.reload} />}
       {deleting !== null && <DeleteCollection collection={deleting} onClose={() => setDeleting(null)} onDelete={(withNotes) => void memory.remove(deleting, withNotes)} />}
     </>

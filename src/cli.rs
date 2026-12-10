@@ -697,7 +697,7 @@ pub enum Command {
         #[command(subcommand)]
         action: CommissionAction,
     },
-    /// List the global memory collections this machine syncs with its hub or nodes (experimental)
+    /// List the shared memory collections this machine syncs with its hub or nodes (experimental)
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
@@ -1668,7 +1668,8 @@ pub enum ProjectAction {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum MemoryAction {
     /// List the collections this machine shares with nodes, with each
-    /// node, and the collections it mirrors from hubs, with each hub
+    /// node, the collections it mirrors from hubs, with each hub, and the
+    /// collections its hub refused to create, with the reason
     Collections,
 }
 

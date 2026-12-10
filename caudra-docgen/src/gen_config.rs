@@ -692,7 +692,7 @@ fn write_memory_section(out: &mut String) {
     out.push_str(
         "Only the global `caudra.toml` may hold this table. Caudra rejects a project \
          `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the \
-         `default` [global memory](/docs/memory/#global-memory) collection.\n\n\
+         `default` [shared memory collection](/docs/memory/#global-memory).\n\n\
          ```toml\n\
          [memory]\n\
          index = true\n\

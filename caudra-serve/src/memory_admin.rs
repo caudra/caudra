@@ -78,7 +78,7 @@ const INTERNAL_KIND: &str = "internal";
 const NO_COLLECTION: &str = "No memory collection has this id";
 const NO_NOTE: &str = "The collection has no note of this name";
 const NAME_TAKEN: &str = "A memory collection of this name exists already";
-const CAP_REACHED: &str = "This machine keeps as many shared memory collections as it may";
+const CAP_REACHED: &str = "This machine keeps the most shared memory collections it may";
 const READ_ONLY: &str = "This machine mirrors the collection from its hub, so only the hub changes what the collection says";
 const LOCAL_TEXT_ONLY: &str =
     "A project's own memory takes only a description, what belongs and what stays out";
@@ -87,7 +87,7 @@ const INVALID_NAME: &str =
     "A collection name holds lowercase ASCII letters, digits and -, at most 64 bytes";
 pub(crate) const RESERVED_NAME: &str =
     "local names each project's own memory, so a shared collection takes another name";
-const EVERYWHERE_WITH_TARGETS: &str = "A collection shown everywhere names no targets";
+const EVERYWHERE_WITH_TARGETS: &str = "A collection shown everywhere takes no targets";
 const TOO_LARGE: &str = "The note is larger than a memory note may be";
 const UNAVAILABLE: &str = "The collection's folder is missing, so its notes cannot change now";
 const INVALID_BODY: &str = "Send the fields this route takes, as JSON";
@@ -104,9 +104,9 @@ const STALE_NOTE: &str =
     "The note changed since it was read. Read it again and make the change again";
 const STALE_CATALOG: &str =
     "The memory collections changed since they were read, so nothing changed. Read them again";
-const NOT_READ: &str = "This machine could not read its memory; see its log";
+const NOT_READ: &str = "This machine could not read its memory. Its log says why";
 const SAME_COLLECTION: &str = "The note is in this collection already";
-const NOT_CHANGED: &str = "This machine could not change the note; see its log";
+const NOT_CHANGED: &str = "This machine could not change the note. Its log says why";
 /// Why a local collection is never deleted.
 pub(crate) const LOCAL_NOT_DELETED: &str =
     "A project's own memory is never deleted, though its notes may be";

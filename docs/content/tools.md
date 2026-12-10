@@ -334,7 +334,7 @@ Read or replace this session's plan. Use action='read' to inspect it or action='
 
 ### `memory` {#memory}
 
-Persistent memory across sessions, kept in collections. `local` is this project's own memory and stays on this machine. A shared collection reaches every project and machine it is shared with. The main session's system prompt lists the collections this session sees, then carries their notes as one-line summaries, oldest first. `view` shows that list and one collection's view as it stands now.
+Persistent memory across sessions, kept in collections. `local` is this project's own memory and stays on this machine. A shared collection reaches the projects it shows in and every machine that syncs it. The main session's system prompt lists the collections this session sees, then carries their notes as one-line summaries, oldest first. `view` shows that list and one collection's view as it stands now.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

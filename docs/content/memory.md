@@ -1,6 +1,6 @@
 ---
 title: "Memory"
-description: "Notes the agent keeps across sessions, global collections shared across projects, the summary view of them in the system prompt, and the /memory inspector."
+description: "Notes the agent keeps across sessions, the collections that hold them in one project or across many, the summary view of them in the system prompt, the /memory inspector, and the Memory page."
 ---
 
 The agent saves what it learns about a project as notes through the `memory` tool. Later sessions in the project start with a summary view of those notes. A project can collect hundreds of notes, so the view is limited to 32 KiB. Recent notes have one line each. Older notes share summary lines, with each line covering more notes as they age. When a line is relevant to its task, the model opens it to read what it summarizes.
@@ -161,38 +161,73 @@ Subagents get the `memory` tool without the view.
 
 ## Global memory
 
-Some notes hold beyond one project, such as your own habits or the conventions of every repository at work. Global collections keep these notes. A collection is a folder of notes with a journal and summary tree of its own, at `global/<collection>/memories/` in the state directory.
+Some notes hold beyond one project, such as your own habits or the conventions of every repository at work. Caudra keeps every note in a collection. A project's own notes, which the sections above describe, form its `local` collection, which stays on this machine and never syncs. Shared collections hold the notes that reach further. Each one is a folder of notes with a journal and summary tree of its own, at `global/<name>/memories/` in the state directory.
 
-A session sees the `default` collection and every other collection shown everywhere. Its project's own notes form the `local` collection, which never leaves this machine. The agent may write to every collection the session sees.
+The `default` shared collection always exists and shows in every project. Its description is "Your own preferences and habits that hold in every project". A shared collection's name has 1 to 64 lowercase letters, digits and `-`, and `local` is reserved. A machine keeps at most 32 shared collections. A folder you create under `global/` with a valid name becomes a collection shown everywhere.
 
 The collections live in the state directory, and Caudra reads and writes their notes through no symbolic link: a note file that is a link counts as deleted, and a collection folder reached through a link counts as missing. While a collection's folder is missing, its notes stay out of the view and recall, the view says that the folder is missing, and the journal keeps every entry. The notes come back with the folder.
 
-The view opens with a catalog of the collections the session sees, in at most 2 KiB. Each row gives a collection's name, its kind (`local` or `shared`), how many notes it holds, and the first line of its description. The model picks the collection whose description fits a note. The project's lines follow and keep at least 20 KiB of the 32 KiB. The shared collections' lines come last, each inside `<memory collection="<name>">` tags, and split the rest in the order the session sees them. A collection passes the room it does not use to the next one, and the room the last one leaves goes to the project's lines. A collection that does not fit in its room shows no lines.
+### What a collection says
 
-Every `memory` command takes `collection`, which is `local` by default or the name of a collection the session sees. `view` also lists the catalog. The tool refuses a collection the session does not see and lists the ones it does. Entries that other sessions add to a shared collection reach the model through the `# Memory updated` reminder, as rows that start with `[<name>]`.
+Each collection describes itself, so the agent, the learner and dreams can tell where a note belongs:
 
-The [learner](/docs/learning/#where-it-writes) cannot read any collection, but it can add notes to `default`.
+| Field | Meaning |
+|-------|---------|
+| `description` | What the collection is for, up to 1 KiB. The catalog in the view shows its first line |
+| `belongs` | What belongs in it, up to 2 KiB |
+| `excludes` | What stays out of it, up to 2 KiB |
+| `sensitive` | Shows the collection only in folders whose project you bound yourself |
+| `everywhere` | Shows the collection in every project. Otherwise `targets` says where |
+| `targets` | Up to 64 [projects](/docs/projects/) the collection shows in, each a project id such as `prj_…` with an optional folder inside the project |
 
-The decision engine reads the notes of the collections the project sees as well as the project's own. A `search` without `collection` covers the project and every collection the session sees, and a `search` with `collection` stays in that collection. Search hits, duplicate advice and recall rows name the collection of a note that is not the project's. Recall pools the collections' notes with the project's. When a project note and a global note share a name, recall names the project note.
+A `local` collection takes only a description, `belongs` and `excludes`. The learner and dreams fill these fields in when they create or refine a collection. You edit them on the [Memory page](#the-memory-page), and only you can clear `sensitive`.
+
+### Which collections a session sees
+
+A session sees its project's `local` collection first. Then come the shared collections with a target that covers its folder, the most specific target first, then those shown everywhere. A target with a folder covers that folder and every folder inside it, matched by whole folder names, so `services/` covers `services/billing/` and leaves out `services-old/`. A sensitive collection shows only in a folder you bound to its project yourself, with `caudra project bind` or on the Projects page, as [Projects](/docs/projects/) describes. A binding that Caudra made on its own is not enough.
+
+For now, sessions do not look up a folder's project when they choose collections. A session sees `local` and every shared collection that is shown everywhere and not sensitive. Collections with targets and sensitive collections keep their notes, and the Memory page and hub sync handle them as usual, but no session sees them yet.
+
+The view opens with a catalog of the collections the session sees, in at most 2 KiB. Each row gives a collection's name, its kind (`local` or `shared`), how many notes it holds, and the first line of its description. The project's lines follow and keep at least 20 KiB of the 32 KiB. The shared collections' lines come last, each inside `<memory collection="<name>">` tags, and split the remaining 10 KiB in the order the session sees them. A collection passes the room it does not use to the next one, and the room the last one leaves goes to the project's lines. A collection that does not fit in its room shows no lines.
+
+Every `memory` command takes `collection`, which is `local` by default or the name of a collection the session sees. The agent may write to and delete from every collection the session sees. `view` also lists the catalog. The tool refuses a collection the session does not see and lists the ones it does. Entries that other sessions add to a shared collection reach the model through the `# Memory updated` reminder, as rows that start with `[<name>]`.
+
+The decision engine reads the notes of every collection the session sees. A `search` without `collection` covers all of them, and a `search` with `collection` stays in that collection. Search hits, duplicate advice and recall rows name the collection of a note outside `local`. Recall pools the notes of every collection the session sees. When a local note and a shared note have the same name, recall names the local note.
 
 ### Where a note belongs
 
-Every `memory` write asks the `memory_placement` decision feature which collection the note belongs in: `local` or one of the shared collections the session sees. The engine reads each collection's description, what belongs in it, and what it excludes. A collection with an empty description gets a built-in one. The feature sends the project's directory name, the collection written to, each collection's name, description, `belongs` and `excludes`, and the note's name and a redacted excerpt. It is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active.
+Every `memory` write asks the `memory_placement` decision feature which collection the note belongs in: `local` or one of the shared collections the session sees. The engine reads each collection's description, `belongs` and `excludes`. A collection with an empty description gets a built-in one. The feature sends the project's directory name, the collection written to, each collection's name, description, `belongs` and `excludes`, and the note's name and a redacted excerpt. It is on in `advise` by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active.
 
 - `advise` writes the note. When the engine picks another collection at `routing_confidence` or above, the receipt names it.
 - `enforce` refuses the write instead when the collection written to has an `excludes` rule and the engine picks another collection at `routing_confidence` or above. The refusal names the collection the engine picked. Otherwise it writes the note and names the pick as `advise` does.
 
 A session with only the `local` collection asks nothing.
 
+### How the learner and dreams organise collections
+
+The [learner](/docs/learning/#where-it-writes) files each note it writes in the collection whose description and rules fit it, and it can create a shared collection for at least 3 notes of one run. A [dream](/docs/learning/#collections) rereads shared collections beside the project's notes. It can move notes between collections, create a collection for notes it moves together, describe a collection better, and retire one it emptied. For now, a collection that either one creates is shown everywhere. Each collection records who created it, and the Memory page shows it.
+
 ### Moving a note
 
-Only you move a note between the project and a collection, or between two collections, from the [inspector](#the-inspector). The move writes the note into the target and deletes it from the source as one journal step, so a failed move changes neither. A move is refused when the target already holds a note of that name.
+You move a note between `local` and a shared collection, or between two shared collections, from the [inspector](#the-inspector) or the [Memory page](#the-memory-page). Dreams move notes too. A move writes the note into the target and deletes it from the source as one journal step, so a failed move changes neither. A move is refused when the target already holds a note of that name.
 
-When you start a move, the `memory_placement` decision feature suggests where the note belongs: the project, this machine only, or one of the collections the project sees. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
+When you start a move in the inspector, the `memory_placement` decision feature suggests where the note belongs: `local`, this machine only, or one of the collections the session sees. The suggestion and its confidence show beside the move, and only your second press moves the note. "This machine only" means the note belongs in `AGENTS.local.md`, which you edit yourself.
+
+### The Memory page
+
+The [web UI](/docs/serve/#server-pages) of `caudra serve`, which is experimental, has a **Memory** page at `/hub/memory`. Use it to check what the learner and dreams filed and to correct it. It lists the shared collections with their notes, size, where each one shows, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name. A collection's page edits what it says and lists its notes, and a note's page edits the note.
+
+On the hub's page you can also:
+
+- Create a shared collection, or delete one. `default` cannot be deleted, and a collection with notes is deleted only after you confirm that its notes go too.
+- Select notes and move or delete them together. Before a move, a review lists the notes the target already holds, which stay where they are, and the nodes that gain or lose the notes.
+- Choose the nodes that sync a shared collection with **Manage nodes**, as [Sync through a hub](#sync-through-a-hub-experimental) describes. For `default`, the page first asks you to confirm, because each node you add sends the notes of its own `default` to the hub.
+
+A node that the server [manages](/docs/serve/#manage-a-node) has a Memory tab at `/nodes/<id>/memory`. It edits the node's collections and notes, but does not create, delete or share collections. A collection that the node mirrors from its hub is marked **Synced from hub**: its notes can change there and sync, and only the hub changes what the collection says.
 
 ### Sync through a hub (experimental)
 
-A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental, runs on Linux and macOS, and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/#api) or the web UI, the node mirrors it the next time it links, without asking first. To list what syncs, run:
+A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental, runs on Linux and macOS, and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/#api) or the [Memory page](#the-memory-page), the node mirrors it the next time it links, without asking first. To list what syncs, run:
 
 ```bash
 caudra memory collections
@@ -200,7 +235,7 @@ caudra memory collections
 
 On the hub, it lists each shared collection with the nodes it is shared with. On a node, it lists each mirrored collection with its hub.
 
-The hub sends each node the description, rules and targets of every collection it shares with that node, and sends them again whenever they change on the hub. A node takes them as they are and never sends changes to them back.
+The hub sends each node the [fields](#what-a-collection-says) of every collection it shares with that node, and sends them again whenever they change on the hub. A node takes them as they are and never sends changes to them back.
 
 When the hub shares a collection that already holds notes on the node, such as `default`, the node sends those notes to the hub, which passes them to its other nodes. Leave a collection's name unused on the node, or move its notes away, when they should stay local.
 
@@ -344,6 +379,6 @@ A click selects a row, and a click on a chevron expands or collapses it. The whe
 
 `x` in the inspector forgets a note, after a warning and a second press. The model has no command for it.
 
-Forgetting blanks the text of every version of the note in the journal and removes the note file. It also drops every summary line that covers the note's first version or any later entry, because the model could have read the note while writing any of them. The summarizer then writes those lines again without it.
+Forgetting blanks the text of every version of the note in the journal and removes the note file. A note that moved between collections is forgotten in each collection it passed through. It also drops every summary line that covers the note's first version or any later entry, because the model could have read the note while writing any of them. The summarizer then writes those lines again without it.
 
 The journal otherwise keeps every version of every note, so forgetting removes a secret from the notes and journal. It also drops what `/learn` keeps of the note: the learned changes to it, which could bring it back, and the transcripts of the runs that wrote it and of every dream over its project or collection. A dream still running over that project or collection saves no transcript and changes nothing. A session transcript that read the note keeps its copy, and so does a view that a running session captured earlier.

@@ -1021,7 +1021,7 @@ allow_private_endpoints = true
 |-------|------|---------|-------------|
 | `index` | bool | `false` | Keeps a topic index at the head of the memory view once a project's notes no longer fit a line each. Dreams write its rows, each naming a kind of task and up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for candidates. A row whose note changed stays out until the next dream rewrites the index |
 
-Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the `default` [global memory](/docs/memory/#global-memory) collection.
+Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the `default` [shared memory collection](/docs/memory/#global-memory).
 
 ```toml
 [memory]

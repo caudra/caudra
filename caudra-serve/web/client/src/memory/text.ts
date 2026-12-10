@@ -1,7 +1,7 @@
 import type { BulkOutcome, MemberOutcome, MemoryCollection, MemoryTarget, NoteOrigin } from "@/memory/api"
 
 export const MEMORY_TITLE = "Memory"
-export const HUB_MEMORY_DETAIL = "Learners and dreamers file notes into these collections on their own. Use this page to check what they kept, correct notes, and choose which nodes each shared collection syncs to."
+export const HUB_MEMORY_DETAIL = "The learner and dreams file notes into these collections on their own. Use this page to check what they kept, correct notes, and choose which nodes sync each shared collection."
 export const NODE_MEMORY_DETAIL = "This node's memory: the shared collections it keeps or mirrors from the hub, and each project's own."
 export const LOADING_MEMORY = "Loading memory…"
 export const LOADING_COLLECTION = "Loading the collection…"
@@ -10,7 +10,7 @@ export const MEMORY_UNSUPPORTED = "This node runs a Caudra too old to manage its
 export const MEMORY_READ_ONLY = "This node lets this page read its memory but not change it."
 
 export const SHARED_SECTION = "Shared"
-export const SHARED_DETAIL = "Global collections. A session sees each one that shows everywhere or targets its project."
+export const SHARED_DETAIL = "Collections that hold beyond one project. A session sees each one shown everywhere or targeting its project."
 export const LOCAL_SECTION = "Local"
 export const LOCAL_DETAIL = "Each project's own memory. It never leaves its machine."
 export const NO_SHARED = "No shared collection yet."
@@ -31,7 +31,7 @@ export const byteSize = (bytes: number) => (bytes < 1024 ? `${bytes} B` : bytes 
 export const targetText = (target: MemoryTarget) => (target.subpath ? `${target.project}/${target.subpath}` : target.project)
 export const whereShown = (collection: Pick<MemoryCollection, "everywhere" | "targets">) =>
   collection.everywhere ? EVERYWHERE : collection.targets.length === 0 ? NOWHERE : collection.targets.map(targetText).join(", ")
-const CREATORS: Record<string, string> = { learner: "learner", dreamer: "dreamer", operator: "operator", agent: "agent", system: "Caudra" }
+const CREATORS: Record<string, string> = { learner: "the learner", dreamer: "a dream", operator: "you", agent: "a session", system: "Caudra" }
 export const createdBy = (collection: Pick<MemoryCollection, "created_by" | "origin_node">, node: (id: string) => string) =>
   `Created by ${CREATORS[collection.created_by] ?? collection.created_by}${collection.origin_node ? ` on ${node(collection.origin_node)}` : ""}`
 /** A project's display name from its state directory name, `<folder>-<hash>`. */
@@ -52,6 +52,9 @@ export const NEW_COLLECTION = "New collection"
 export const NEW_COLLECTION_DETAIL = "A shared collection lives on this hub. Choose which nodes sync it once it exists."
 export const NEW_NOTE = "New note"
 export const MANAGE_NODES = "Manage nodes"
+export const SHARE_DEFAULT_TITLE = "Share default with nodes?"
+export const SHARE_DEFAULT_DETAIL = "Every node keeps a default collection of its own. A node you add sends the notes in its default to this hub, which passes them to every other node that syncs default. Move notes out of default on a node first if they should stay on that machine."
+export const CONTINUE = "Continue"
 export const REFRESH = "Refresh"
 export const SAVE = "Save"
 export const SAVING = "Saving…"
@@ -75,7 +78,7 @@ export const NAME_HINT = "Lowercase letters, digits and -, at most 64 bytes."
 export const DESCRIPTION = "Description"
 export const BELONGS = "What belongs"
 export const EXCLUDES = "What stays out"
-export const SENSITIVE_HINT = "Sessions treat its notes as private. Only an operator may clear it."
+export const SENSITIVE_HINT = "Sessions see it only in folders you bound to their project yourself. Only you can clear it."
 export const SHOWN = "Shown to"
 export const SHOWN_EVERYWHERE = "Every project"
 export const SHOWN_TARGETS = "Chosen projects"
@@ -124,7 +127,7 @@ export const deleteCollectionDetail = (members: readonly string[]) =>
   members.length === 0 ? "No node syncs it." : `${members.join(", ")} drop${members.length === 1 ? "s" : ""} their copy.`
 export const deleteNotesToo = (count: number) => (count === 1 ? "Delete its 1 note too" : `Delete its ${count} notes too`)
 export const NOTES_TOO_REQUIRED = "It holds notes. Confirm that they go too."
-export const UNDELETABLE = "Every project falls back to default, so it stays."
+export const UNDELETABLE = "Every project sees default, so it cannot be deleted."
 export const DELETE_NOTE_DETAIL = "The delete syncs to every node that keeps the collection."
 export const deleteNotesTitle = (count: number) => (count === 1 ? "Delete 1 note?" : `Delete ${count} notes?`)
 
@@ -168,7 +171,7 @@ export const memberReason = (reason: string | undefined) => (reason === undefine
 const REFUSALS: Record<string, string> = {
   memory_off: "This server shares no memory collections.",
   name_taken: "A collection of this name exists already.",
-  cap_reached: "This server keeps as many shared collections as it may.",
+  cap_reached: "This server keeps the most shared collections it may.",
   read_only: "The hub owns what this collection says.",
   undeletable: UNDELETABLE,
   not_empty: NOTES_TOO_REQUIRED,

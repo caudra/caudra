@@ -9,7 +9,7 @@ import { HubMemoryPage, NodeMemoryPage } from "#web/memory/collections-page"
 import { NoteView } from "#web/memory/note-page"
 import { appRouter } from "#web/router"
 import { HUB_MEMORY_ASSIGNMENTS_PATH, HUB_MEMORY, bulkPath, collectionPath, collectionsPath, MEMORY_READ_OPERATION, notePath, type MemoryAssignments, type MemoryCatalog, type MemoryCollection, type MemoryCollectionDetail, type MemoryNode, type MemoryOwner } from "@/memory/api"
-import { COLLISIONS, MEMORY_UNSUPPORTED, NO_GRANT_DETAIL, STALE_COLLECTION, STALE_NOTE, SYNCED_DETAIL } from "@/memory/text"
+import { COLLISIONS, MEMORY_UNSUPPORTED, NO_GRANT_DETAIL, SHARE_DEFAULT_DETAIL, STALE_COLLECTION, STALE_NOTE, SYNCED_DETAIL } from "@/memory/text"
 import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -222,6 +222,14 @@ test("Manage nodes marks a node without the memory grant ineligible, and saves o
   await click(testId("memory-members-save"))
   expect(sent).toEqual([{ path: HUB_MEMORY_ASSIGNMENTS_PATH, method: "POST", ifMatch: '"cat-1"', ifNoneMatch: null, body: { changes: [{ collection: "work", add: [GPU], remove: [] }] } }])
   expect(testId("memory-members-result")!.dataset.outcome).toBe("added")
+})
+
+test("Manage nodes on default asks first, since each node added merges its own default notes", async () => {
+  await mount(<HubMemoryPage />)
+  await click(testId("memory-manage-nodes", document.querySelector('[data-collection="default"]')!))
+  expect([document.body.textContent?.includes(SHARE_DEFAULT_DETAIL), testId("memory-members")]).toEqual([true, null])
+  await click(testId("memory-share-default-confirm"))
+  expect(testId("memory-members")).not.toBeNull()
 })
 
 test("a stale note save keeps the edit and offers a reload", async () => {

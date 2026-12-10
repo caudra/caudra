@@ -248,9 +248,11 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/nodes/<id>/settings/<section>` | One machine's [settings](#node-settings). `/nodes/<id>/settings` opens the first section, and **Server settings** opens `/nodes/self/settings` |
 | `/nodes/<id>/mcp` | One machine's [MCP servers](#node-mcp-servers), and on a paired node, the servers its managing hub lends it |
 | `/nodes/<id>/env` | One machine's [variables and secrets](#node-env-and-secrets), and on a paired node, the entries its managing hub lends it |
+| `/nodes/<id>/memory` | One machine's [memory collections](/docs/memory/#the-memory-page) and notes |
 | `/hub/credentials` | The server's [hub credentials](#hub-credentials) and **Sign in** |
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](#hub-mcp-servers), and the nodes each one is assigned to |
 | `/hub/env` | The server's own variables and secrets, and the [entries it lends](#hub-env-and-secrets) to nodes |
+| `/hub/memory` | The server's [memory collections](/docs/memory/#the-memory-page) and their notes, and the nodes that sync each shared collection. `/hub/memory/<collection>` opens one collection, and `/hub/memory/<collection>/notes/<name>` one note |
 | `/hub/projects` | The [projects](/docs/projects/#hubs-and-nodes) of the server and the nodes it manages, each machine's folders, and the folders and merges that wait for a decision |
 | `/hub/devices` | The signed-in [devices](#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
@@ -1297,7 +1299,7 @@ Before the server forwards a request, a socket, or a channel to a node, it check
 | `browser` | View and drive its built-in browser |
 | `mail` | Carry [mail](/docs/messaging/) between the node's sessions and this server |
 | `mail:wake` | Start the node's [persistent agents](/docs/messaging/#persistent-agents) when mail waits for them |
-| `memory` | Sync the [global memory collections](/docs/memory/#sync-through-a-hub-experimental) it shares with the node, which is experimental |
+| `memory` | Sync the [shared memory collections](/docs/memory/#sync-through-a-hub-experimental) the server shares with the node, which is experimental |
 
 `caudra serve nodes grant <id> <scope>...` grants the node exactly the scopes named, such as `caudra serve nodes grant <id> sessions workbench mail`, which leaves out terminals, the browser, and agent wakes. `caudra serve nodes grant <id> --none` takes every scope away, and the node stays paired. **Grants** in the node's **Details…** changes them one at a time. The server saves the change in `serve/nodes.json` and applies it to the next request, socket, or channel. A change that only adds scopes leaves open sockets and channels alone. A change that takes any scope away closes the node's links, and every socket and channel open through them, such as a terminal or a chat. The node then links again under the new scopes, as after a lost connection. The node's [link limits](#link-limits) still apply, so a scope never opens a service they leave out or a directory outside their roots.
 

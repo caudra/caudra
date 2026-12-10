@@ -34,8 +34,8 @@ hand-written part of an instruction file or the memory view already says; or gue
 - `collections`: a new shared collection, when at least three notes of this report belong
   together and no listed collection fits them. Give its `name` (lowercase letters, digits and
   dashes), a one-line `description`, what `belongs` in it and, optionally, what it `excludes`.
-  Set `sensitive` when its notes should not leave this machine's view lightly; leave `everywhere`
-  on unless the notes hold only in this project. Name the new collection in each note's
+  Set `sensitive` when its notes should reach only folders the user bound to their project
+  themselves; leave `everywhere` on unless the notes hold only in this project. Name the new collection in each note's
   `collection`. When Caudra cannot create it, its notes go to `local`.
 
 Each instruction file holds one block of at most 12 bullets, one line of at most 240 bytes each.
