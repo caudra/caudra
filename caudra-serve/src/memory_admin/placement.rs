@@ -5,7 +5,7 @@ use caudra_agent::memory::{store::project_scope, visibility::select};
 use caudra_agent::projects::binding_location;
 use caudra_storage::memory_collections::{Collection, CollectionPatch, check};
 use caudra_storage::memory_journal::MemoryJournal;
-use caudra_storage::memory_placement::{ReviewSpec, StartError};
+use caudra_storage::memory_placement::{ReviewSpec, StartError, UNATTENDED_POLICY};
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{BindingState, DecidedBy, Decision};
 use caudra_storage::projects::local_project_id;
@@ -30,11 +30,19 @@ pub(crate) struct QueryProject {
 #[serde(deny_unknown_fields)]
 struct Start {
     project: String,
+    #[serde(default)]
+    policy: Value,
     draft: Option<ChangedCollection>,
     #[serde(default)]
     add_nodes: Vec<String>,
     #[serde(default)]
     remove_nodes: Vec<String>,
+}
+
+impl Start {
+    fn preview(&self) -> bool {
+        self.draft.is_some() || !self.add_nodes.is_empty() || !self.remove_nodes.is_empty()
+    }
 }
 
 fn invalid(field: &'static str, message: &str) -> AdminError {
@@ -216,9 +224,7 @@ impl MemoryAdmin {
             if expected != focus.meta.revision {
                 return Err(self.stale(&address, nodes));
             }
-            let preview = start.draft.is_some()
-                || !start.add_nodes.is_empty()
-                || !start.remove_nodes.is_empty();
+            let preview = start.preview();
             if preview && focus.mirrored {
                 return Err(AdminError::ReadOnly);
             }
@@ -369,13 +375,16 @@ pub(crate) async fn start(
 ) -> Response {
     answered(
         blocking(guard, move || {
-            admin.placement(
-                address(&id)?,
-                None,
-                None,
-                Some((collection_match(&headers)?, parsed(&body)?)),
-                &nodes,
-            )
+            let revision = collection_match(&headers)?;
+            let start: Start = parsed(&body)?;
+            if !start.preview() && start.policy.as_str() != Some(UNATTENDED_POLICY) {
+                return Err(AdminError::Refused(
+                    "Reload this page to review the current automatic move policy before starting.",
+                    "placement_policy_changed",
+                    StatusCode::CONFLICT,
+                ));
+            }
+            admin.placement(address(&id)?, None, None, Some((revision, start)), &nodes)
         })
         .await,
     )

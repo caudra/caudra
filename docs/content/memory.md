@@ -221,9 +221,9 @@ The hub's Memory page lists the hub's [projects](/docs/projects/). A node's Memo
 
 Choose **Review note placement** to check whether existing notes belong in this collection or should move out of it. Creating a collection or saving changes to its rules offers the same review. **Not now** leaves the saved collection alone. When several local checkouts can see a shared collection, choose the one whose notes you want to review. A queued review waits for a session in that checkout with learning enabled.
 
-The dreamer reads notes in batches alongside the descriptions and rules of that project's visible collections. A new collection comes with its initial rules. For an edited collection the dreamer sees what changed since the last completed review. This review only considers moves: it does not rewrite or delete notes. The page shows progress, moves and proposals separately. Moves that widen access need approval in `/learn`.
+The dreamer reads notes in batches alongside the descriptions and rules of that project's visible collections. A new collection comes with its initial rules. For an edited collection the dreamer sees what changed since the last completed review. The review moves notes automatically without rewriting or deleting them. You own the nodes and choose which projects and nodes can see each collection. A move uses the destination's saved audience without asking for approval on each note, even when more nodes or projects can see it.
 
-Before a change makes existing notes visible to more projects or nodes, **Review first** lets you review the proposed audience without applying the change. The review does not save the draft or share the collection.
+Before a change makes existing notes visible to more projects or nodes, **Review first** previews placement under the proposed settings. It only proposes moves and leaves the saved settings and notes unchanged. For previews and older reviews, the **proposed** count shows moves the review suggested without applying them.
 
 On the hub's page you can also:
 

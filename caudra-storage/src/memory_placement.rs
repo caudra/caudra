@@ -46,6 +46,9 @@ const WRITE: &str = "memory placement review";
 pub const BATCH: i64 = 6;
 const ACTIVE: &str = "status IN ('queued','running')";
 const PINNED_PREVIEWS: i64 = 8;
+// Persist the consent policy on new real jobs only. Old proposals and their
+// inspection/undo guards remain valid; old worklists confer no new authority.
+pub const UNATTENDED_POLICY: &str = "configured-audience-v1";
 
 /// A fingerprint of exactly the visible rows (not their housekeeping counters),
 /// sharing grants and project bindings. Also checked *inside* the move transaction.
@@ -286,7 +289,9 @@ impl MemoryJournal {
         project: &str,
         job: Option<i64>,
     ) -> Result<Option<Progress>, MemoryJournalError> {
-        Ok(self.connection().query_row("SELECT id,preview,status,count(i.name) FILTER(WHERE result IS NOT 'inherited'),count(result) FILTER(WHERE result IS NOT 'inherited'),count(*) FILTER(WHERE result='moved'),count(*) FILTER(WHERE result='proposed'),count(*) FILTER(WHERE result='skipped'),count(*) FILTER(WHERE result='failed'),spec FROM memory_placement_jobs j LEFT JOIN memory_placement_items i ON job=id WHERE scope=?1 AND project=?2 AND ((?3 IS NULL AND preview=0) OR id=?3) GROUP BY id ORDER BY id DESC LIMIT 1",params![scope,project,job],|r|Ok(Progress{id:r.get(0)?,preview:r.get(1)?,status:r.get(2)?,total:r.get(3)?,reviewed:r.get(4)?,moved:r.get(5)?,proposed:r.get(6)?,skipped:r.get(7)?,failed:r.get(8)?,spec:serde_json::from_str(&r.get::<_,String>(9)?).ok()})).optional()?)
+        Ok(self.connection().query_row(&format!("SELECT id,preview,
+            CASE WHEN {ACTIVE} AND preview=0 AND json_extract(spec,'$.policy') IS NOT ?4 THEN 'stale' ELSE status END,
+            count(i.name) FILTER(WHERE result IS NOT 'inherited'),count(result) FILTER(WHERE result IS NOT 'inherited'),count(*) FILTER(WHERE result='moved'),count(*) FILTER(WHERE result='proposed'),count(*) FILTER(WHERE result='skipped'),count(*) FILTER(WHERE result='failed'),spec FROM memory_placement_jobs j LEFT JOIN memory_placement_items i ON job=id WHERE scope=?1 AND project=?2 AND ((?3 IS NULL AND preview=0) OR id=?3) GROUP BY id ORDER BY id DESC LIMIT 1"),params![scope,project,job,UNATTENDED_POLICY],|r|Ok(Progress{id:r.get(0)?,preview:r.get(1)?,status:r.get(2)?,total:r.get(3)?,reviewed:r.get(4)?,moved:r.get(5)?,proposed:r.get(6)?,skipped:r.get(7)?,failed:r.get(8)?,spec:serde_json::from_str(&r.get::<_,String>(9)?).ok()})).optional()?)
     }
 
     pub fn placement_dirty(
@@ -296,7 +301,7 @@ impl MemoryJournal {
         scopes: &[String],
         authority: &str,
     ) -> Result<bool, MemoryJournalError> {
-        Ok(self.connection().query_row(&format!("SELECT NOT EXISTS(SELECT 1 FROM memory_placement_jobs j WHERE j.id=(SELECT MAX(id) FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND preview=0 AND status='completed') AND authority=?3 AND scopes=?4 AND NOT EXISTS(SELECT 1 FROM memory_entries WHERE scope IN (SELECT value FROM json_each(?4)) AND {LIVE} AND NOT EXISTS(SELECT 1 FROM memory_placement_items p WHERE p.job=j.id AND p.source=memory_entries.scope AND p.name=memory_entries.name AND p.seq=memory_entries.seq AND p.result IN ('kept','proposed','inherited'))))"),params![scope,project,authority,json!(scopes).to_string()],|r|r.get(0))?)
+        Ok(self.connection().query_row(&format!("SELECT NOT EXISTS(SELECT 1 FROM memory_placement_jobs j WHERE j.id=(SELECT MAX(id) FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND preview=0 AND status='completed') AND json_extract(spec,'$.policy')=?5 AND authority=?3 AND scopes=?4 AND NOT EXISTS(SELECT 1 FROM memory_entries WHERE scope IN (SELECT value FROM json_each(?4)) AND {LIVE} AND NOT EXISTS(SELECT 1 FROM memory_placement_items p WHERE p.job=j.id AND p.source=memory_entries.scope AND p.name=memory_entries.name AND p.seq=memory_entries.seq AND p.result IN ('kept','inherited'))))"),params![scope,project,authority,json!(scopes).to_string(),UNATTENDED_POLICY],|r|r.get(0))?)
     }
 
     pub fn start_placement(
@@ -311,8 +316,13 @@ impl MemoryJournal {
         let tx = self.begin_write(WRITE)?;
         let scopes = json!(scopes).to_string();
         if authority(&tx,&scopes,Some(binding))?!=expected_authority || !tx.query_row("SELECT EXISTS(SELECT 1 FROM memory_collections WHERE scope=?1 AND revision=?2 AND deleting=0)",params![row.scope,i64::try_from(row.revision).unwrap_or(-1)],|r|r.get::<_,bool>(0))? { return Ok(None); }
-        let previous=tx.query_row("SELECT id FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND preview=0 AND status='completed' ORDER BY id DESC LIMIT 1",params![row.scope,project],|r|r.get::<_,i64>(0)).optional()?;
-        let spec_json = json!(spec).to_string();
+        let previous=tx.query_row("SELECT id,json_extract(spec,'$.policy') IS ?3 FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND preview=0 AND status='completed' ORDER BY id DESC LIMIT 1",params![row.scope,project,UNATTENDED_POLICY],|r|Ok((r.get::<_,i64>(0)?, r.get::<_,bool>(1)?))).optional()?;
+        let mut stored = json!(spec);
+        if !spec.preview {
+            stored["policy"] = json!(UNATTENDED_POLICY);
+        }
+        let spec_json = stored.to_string();
+        tx.execute(&format!("UPDATE memory_placement_jobs SET status='stale' WHERE scope=?1 AND project=?2 AND {ACTIVE} AND preview=0 AND json_extract(spec,'$.policy') IS NOT ?3"), params![row.scope, project, UNATTENDED_POLICY])?;
         let active = tx.query_row(
             &format!("SELECT spec,authority,id,status,preview,scopes FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND {ACTIVE}"),
             params![row.scope,project],
@@ -334,22 +344,29 @@ impl MemoryJournal {
         // preserve counts, but must never contribute to a real job's baseline.
         tx.execute(
             "DELETE FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND id IS NOT ?3
+             AND (preview=1 OR json_extract(spec,'$.policy')=?5)
              AND status NOT IN ('running','queued') AND id NOT IN (
                  SELECT id FROM memory_placement_jobs WHERE scope=?1 AND project=?2
                  AND preview=1 AND status NOT IN ('running','queued') ORDER BY id DESC LIMIT ?4)",
-            params![row.scope, project, previous, PINNED_PREVIEWS],
+            params![
+                row.scope,
+                project,
+                previous.map(|(id, _)| id),
+                PINNED_PREVIEWS,
+                UNATTENDED_POLICY
+            ],
         )?;
         tx.execute("INSERT INTO memory_placement_jobs(scope,project,scopes,authority,spec,preview,status) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![row.scope,project,scopes,expected_authority,spec_json,spec.preview])?;
         let job = tx.last_insert_rowid();
         // Only a completed real review with identical rules/catalog can pay for
         // this version. Never inherit skipped, failed or changed versions.
-        tx.execute(&format!("INSERT INTO memory_placement_items(job,source,name,seq) SELECT ?1,e.scope,e.name,e.seq FROM memory_entries e WHERE e.scope IN (SELECT value FROM json_each(?2)) AND {} AND NOT EXISTS(SELECT 1 FROM memory_placement_items p JOIN memory_placement_jobs j ON j.id=p.job WHERE j.id=?3 AND j.authority=?4 AND p.source=e.scope AND p.name=e.name AND p.seq=e.seq AND p.result IN ('kept','proposed','inherited'))", LIVE.replace("memory_entries.scope","e.scope").replace("memory_entries.name","e.name")),params![job,scopes,previous.filter(|_|!spec.preview && spec.reason=="unchanged"),expected_authority])?;
+        let baseline = previous.and_then(|(id, current)| {
+            (current && !spec.preview && spec.reason == "unchanged").then_some(id)
+        });
+        tx.execute(&format!("INSERT INTO memory_placement_items(job,source,name,seq) SELECT ?1,e.scope,e.name,e.seq FROM memory_entries e WHERE e.scope IN (SELECT value FROM json_each(?2)) AND {} AND NOT EXISTS(SELECT 1 FROM memory_placement_items p JOIN memory_placement_jobs j ON j.id=p.job WHERE j.id=?3 AND j.authority=?4 AND p.source=e.scope AND p.name=e.name AND p.seq=e.seq AND p.result IN ('kept','inherited'))", LIVE.replace("memory_entries.scope","e.scope").replace("memory_entries.name","e.name")),params![job,scopes,baseline,expected_authority])?;
         // Carry paid-for versions forward without counting them in the progress bar.
-        if !spec.preview
-            && spec.reason == "unchanged"
-            && let Some(previous) = previous
-        {
-            tx.execute(&format!("INSERT OR IGNORE INTO memory_placement_items(job,source,name,seq,result) SELECT ?1,p.source,p.name,p.seq,'inherited' FROM memory_placement_items p JOIN memory_placement_jobs j ON j.id=p.job WHERE j.id=?2 AND j.authority=?3 AND p.result IN ('kept','proposed','inherited') AND EXISTS(SELECT 1 FROM memory_entries WHERE scope=p.source AND seq=p.seq AND {LIVE})"),params![job,previous,expected_authority])?;
+        if let Some(baseline) = baseline {
+            tx.execute(&format!("INSERT OR IGNORE INTO memory_placement_items(job,source,name,seq,result) SELECT ?1,p.source,p.name,p.seq,'inherited' FROM memory_placement_items p JOIN memory_placement_jobs j ON j.id=p.job WHERE j.id=?2 AND j.authority=?3 AND p.result IN ('kept','inherited') AND EXISTS(SELECT 1 FROM memory_entries WHERE scope=p.source AND seq=p.seq AND {LIVE})"),params![job,baseline,expected_authority])?;
         }
         tx.commit()?;
         Ok(Some(job))
@@ -380,7 +397,7 @@ impl MemoryJournal {
         let tx = self.begin_write(WRITE)?;
         let scopes = json!(scopes).to_string();
         let auth = authority(&tx, &scopes, Some(binding))?;
-        let ok=tx.execute(&format!("UPDATE memory_placement_jobs SET status='running' WHERE id=?1 AND scopes=?2 AND authority=?3 AND {ACTIVE}"),params![id,scopes,auth])?;
+        let ok=tx.execute(&format!("UPDATE memory_placement_jobs SET status='running' WHERE id=?1 AND scopes=?2 AND authority=?3 AND {ACTIVE} AND (preview=1 OR json_extract(spec,'$.policy')=?4)"),params![id,scopes,auth,UNATTENDED_POLICY])?;
         if ok == 0 {
             tx.execute("UPDATE memory_placement_jobs SET status='stale' WHERE id=?1 AND status IN ('queued','running')",[id])?;
             tx.commit()?;
@@ -434,6 +451,7 @@ mod tests {
     };
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     const SCOPE: &str = "projects/example";
     const PROJECT: &str = "/example";
@@ -451,6 +469,106 @@ mod tests {
             || Ok(()),
         )
         .unwrap();
+    }
+
+    #[test_case("queued", true ; "old_queue_cannot_resume")]
+    #[test_case("running", true ; "partially_proposed_job_cannot_resume")]
+    #[test_case("running", false ; "fresh_start_can_replace_old_running_job")]
+    #[test_case("completed", false ; "legacy_proposals_and_inherited_outcomes_need_fresh_review")]
+    fn placement_review_does_not_upgrade_old_consent(status: &str, resume: bool) {
+        use crate::learning::Proposal;
+        use rusqlite::params;
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().into());
+        let j = MemoryJournal::open(&state).unwrap();
+        j.collections().ensure_local(SCOPE).unwrap();
+        let row = j.collections().get(SCOPE).unwrap().unwrap();
+        let scopes = vec![SCOPE.to_owned()];
+        let auth = j.checkout_authority(&scopes, PROJECT).unwrap();
+        let learning = LearningStore::open(&state).unwrap();
+        let run = learning
+            .begin_placement(PROJECT, "worker", 1, 10000, 0, PROJECT)
+            .unwrap()
+            .unwrap()
+            .id;
+        for name in ["offer.md", "another.md"] {
+            write(&j, name, "original");
+        }
+        // The serialized spec written by a pre-policy server had no policy field.
+        let old =
+            r#"{"metadata":{},"reason":"unchanged","changes":[],"preview":false,"add_nodes":[]}"#;
+        let db = j.connection();
+        db.execute("INSERT INTO memory_placement_jobs(scope,project,scopes,authority,spec,preview,status) VALUES (?1,?2,?3,?4,?5,0,?6)", params![SCOPE,PROJECT,json!(scopes).to_string(),auth,old,status]).unwrap();
+        let legacy = db.last_insert_rowid();
+        db.execute("INSERT INTO memory_placement_items(job,source,name,seq,result) SELECT ?1,scope,name,seq,CASE WHEN ?2='queued' THEN NULL WHEN name='offer.md' THEN 'proposed' WHEN ?2='completed' THEN 'inherited' END FROM memory_entries", params![legacy,status]).unwrap();
+        if status != "queued" {
+            db.execute("INSERT INTO learning_edits(run_id,seq,op,target,path,before,evidence,proposal) VALUES (?1,0,0,'memory','offer.md','original','[]','open')", [run]).unwrap();
+        }
+        let history = || {
+            j.placement_progress(SCOPE, PROJECT, Some(legacy))
+                .unwrap()
+                .unwrap()
+        };
+        let visible = if status == "completed" {
+            status
+        } else {
+            "stale"
+        };
+        let counts = |p: &super::Progress| (p.total, p.reviewed, p.proposed, p.moved);
+        let before = history();
+        assert_eq!(before.status, visible);
+        assert_eq!(before.proposed, i64::from(status != "queued"));
+        assert_eq!(
+            j.placement_progress(SCOPE, PROJECT, None)
+                .unwrap()
+                .unwrap()
+                .status,
+            visible
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT status FROM memory_placement_jobs WHERE id=?1",
+                [legacy],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            status
+        );
+        if resume {
+            assert!(
+                j.placement_batch(legacy, run, &scopes, PROJECT)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                j.placement_progress(SCOPE, PROJECT, Some(legacy))
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "stale"
+            );
+        }
+        assert!(j.placement_dirty(SCOPE, PROJECT, &scopes, &auth).unwrap());
+        let spec = serde_json::from_str(old).unwrap();
+        let fresh = j
+            .start_placement(&row, PROJECT, &scopes, &auth, PROJECT, &spec)
+            .unwrap()
+            .unwrap();
+        assert_ne!(fresh, legacy);
+        assert_eq!(history().status, visible);
+        assert_eq!(counts(&history()), counts(&before));
+        assert_eq!(
+            j.placement_batch(fresh, run, &scopes, PROJECT)
+                .unwrap()
+                .len(),
+            2
+        );
+        if status != "queued" {
+            assert_eq!(
+                learning.edits(run).unwrap()[0].proposal,
+                Some(Proposal::Open)
+            );
+        }
     }
 
     #[test]

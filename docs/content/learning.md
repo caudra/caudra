@@ -159,7 +159,9 @@ The dreamer has the learner's read-only tools. A dream may make 18 calls, counti
 
 A dream checks that each note it rereads sits in the collection whose description and rules fit it, and keeps facts about this machine in `local`. It moves only notes it reread. When at least 3 of them belong together and no collection fits them, it can create a shared collection and move them into it in the same run, under the rules the learner follows. A dream can rewrite a collection's description, `belongs` and `excludes`, and mark it sensitive. It never clears `sensitive` or changes where a collection shows. It retires a collection only when its own moves left it empty, and never `default`.
 
-A move or collection change waits in `/learn` as `proposed` when you edited one of its collections on the [Memory page](/docs/memory/#the-memory-page) since a dream last took that collection. So does a move from a sensitive collection into one that is not. Reverting a dream moves its notes back and restores its collections: a collection the dream created goes once it is empty again, an edited one gets its earlier text back and stays sensitive, and a retired one comes back empty.
+In a regular dream, a move or collection change waits in `/learn` as `proposed` when you edited one of its collections on the [Memory page](/docs/memory/#the-memory-page) since a dream last took that collection. So does a move from a sensitive collection into one that is not. A placement review you start on the Memory page moves notes automatically within the audience configured for each destination. A preview only proposes moves.
+
+Reverting a dream moves its notes back and restores its collections: a collection the dream created goes once it is empty again, an edited one gets its earlier text back and stays sensitive, and a retired one comes back empty.
 
 ## Skill drafts
 

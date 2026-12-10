@@ -120,6 +120,20 @@ pub(super) fn intact(
                     if e.target != "memory" || e.path != path {
                         return Ok(false);
                     }
+                    // The worker cannot turn a preview into an unattended write,
+                    // or transfer a mirror's files as if it were the owning hub.
+                    let allowed: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM memory_placement_items p
+                         JOIN memory_placement_jobs j ON j.id=p.job
+                         WHERE p.run=?1 AND p.op=?2 AND j.preview=0 AND json_extract(j.spec,'$.policy')=?4)
+                         AND NOT EXISTS(SELECT 1 FROM memory_sync_accepted
+                         WHERE active=1 AND 'global/'||collection=?3)",
+                        params![run, op, part.scope, crate::memory_placement::UNATTENDED_POLICY],
+                        |r| r.get(0),
+                    )?;
+                    if !allowed {
+                        return Ok(false);
+                    }
                     (*op, e.before.clone(), e.after.clone())
                 }
                 Ledger::Accepted { edits } | Ledger::Reverted { edits, .. } => {

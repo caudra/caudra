@@ -6,7 +6,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Label } from "#web/components/ui/label"
 import { memoryRefusal } from "@/headless/use-memory-collections"
 import { Refused } from "@/lib/api"
-import type { CollectionPatch, MemoryCollection, MemoryOwner, PlacementStatus } from "@/memory/api"
+import { UNATTENDED_POLICY, type CollectionPatch, type MemoryCollection, type MemoryOwner, type PlacementStatus } from "@/memory/api"
 import { BELONGS, DESCRIPTION, EXCLUDES, PROJECT, SENSITIVE, SHOWN_EVERYWHERE, SHOWN_TARGETS, STALE_COLLECTION } from "@/memory/text"
 import { useApp } from "@/store"
 
@@ -14,7 +14,7 @@ export const REVIEW_PLACEMENT = "Review note placement"
 const REFRESH_MS = 4000
 const FIELDS: Record<string, string> = { description: DESCRIPTION, belongs: BELONGS, excludes: EXCLUDES, sensitive: SENSITIVE, everywhere: SHOWN_EVERYWHERE, targets: SHOWN_TARGETS, members: "Nodes" }
 const REASONS = { new: "New collection", edited: "Changes since the last review", manual: "On-demand review", unchanged: "No rule changes" }
-const STATES = { queued: "Queued", running: "Review in progress", completed: "Review complete", stale: "Collection changed. Review again.", superseded: "Replaced by another review" }
+const STATES = { queued: "Queued", running: "Review in progress", completed: "Review complete", stale: "Review is stale. Start a new review.", superseded: "Replaced by another review" }
 
 function valueText(value: unknown): string {
   if (value === null || value === "") return "None"
@@ -76,7 +76,7 @@ export function PlacementReviewDialog({ owner, collection, draft, addNodes, remo
     setExpired(false)
     setError(null)
     try {
-      const result = await client.startPlacement(owner, collection.id, collection.revision, { project, ...(draft ? { draft } : {}), ...(addNodes?.length ? { add_nodes: addNodes } : {}), ...(removeNodes?.length ? { remove_nodes: removeNodes } : {}) })
+      const result = await client.startPlacement(owner, collection.id, collection.revision, { project, ...(!preview ? { policy: UNATTENDED_POLICY } : {}), ...(draft ? { draft } : {}), ...(addNodes?.length ? { add_nodes: addNodes } : {}), ...(removeNodes?.length ? { remove_nodes: removeNodes } : {}) })
       setPicked(project)
       setSubmitted(result.review?.id)
       setBlockingJob(undefined)
@@ -95,13 +95,13 @@ export function PlacementReviewDialog({ owner, collection, draft, addNodes, remo
     ...(addNodes?.length || removeNodes?.length ? [{ field: "members", before: collection.members.map((node) => node.id), after: [...collection.members.filter((node) => !removeNodes?.includes(node.id)).map((node) => node.id), ...(addNodes ?? [])] }] : []),
   ] : (active && !watchingOther ? status?.changes : status?.current_changes) ?? []
   const reason = active && !watchingOther ? status?.reason : status?.current_reason
-  const upToDate = !preview && status?.up_to_date
+  const upToDate = !preview && review?.status !== "stale" && status?.up_to_date
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent data-testid="memory-placement" className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{REVIEW_PLACEMENT}: {collection.kind === "local" ? "local" : collection.id}</DialogTitle>
-          <DialogDescription>{preview ? "Review these changes before applying them. Moves are proposals. This does not save the changes or share any notes." : "Check notes in this collection and the project's other visible collections. The dreamer can move notes in or out. Moves that widen access need approval in /learn."}</DialogDescription>
+          <DialogDescription>{preview ? "This preview only proposes moves. It does not save your changes or share any notes." : "The dreamer moves notes automatically between this collection and others visible to the project. Each note goes to the projects and nodes configured for its destination, without per-note approval."}</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-3">
           {expired && <Notice tone="info">The earlier review is no longer available. Showing the current collection instead.</Notice>}
@@ -124,8 +124,8 @@ export function PlacementReviewDialog({ owner, collection, draft, addNodes, remo
             {review && <div role="status" data-testid="placement-progress">
               {watchingOther && <p>{active ? "Another review is active. Its progress is shown below. This request has not started." : "The other review has ended."}</p>}
               <p>{upToDate ? "Up to date" : STATES[review.status]}</p>
-              {review.status === "queued" && <p>The review waits for a session in this project with learning enabled.</p>}
-              <p>{review.reviewed} of {review.total} reviewed · {review.moved} moved · {review.proposed} proposed</p>
+              {review.status === "queued" && <p>The review waits for an idle session in the selected checkout with learning and shared memory enabled.</p>}
+              <p>{review.preview && "Preview: "}{review.reviewed} of {review.total} reviewed · {review.moved} moved{(review.preview || review.proposed > 0) && ` · ${review.proposed} proposed`}</p>
               {(review.skipped > 0 || review.failed > 0) && <p>{review.skipped} skipped · {review.failed} failed</p>}
             </div>}
           </>}

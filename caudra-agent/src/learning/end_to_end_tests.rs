@@ -1018,15 +1018,15 @@ fn dreams_only_script(_: &[String]) -> Script {
 }
 
 /// No forced wake, worklist candidate, or live provider: the idle dream pump
-/// must discover the operator's durable request and make an ordinary proposal.
+/// must discover the operator's durable request and apply the reviewed move.
 #[test]
-fn placement_review_wakes_an_idle_pump_and_proposes_local_to_shared() {
+fn placement_review_wakes_an_idle_pump_and_moves_local_to_shared() {
     use caudra_storage::memory_collections::Collection;
     use caudra_storage::memory_journal::MemoryJournal;
     use caudra_storage::memory_placement::ReviewSpec;
     if env::var_os(ISOLATED_ENV).is_none() {
         run_isolated(
-            "placement_review_wakes_an_idle_pump_and_proposes_local_to_shared",
+            "placement_review_wakes_an_idle_pump_and_moves_local_to_shared",
             TempDir::new().unwrap().path(),
         );
         return;
@@ -1040,7 +1040,7 @@ fn placement_review_wakes_an_idle_pump_and_proposes_local_to_shared() {
     );
     let exact = format!("---\r\ntags: [private]\r\n---\r\n{NOTE_BODY}");
     f.memory
-        .write(NOTE, &exact, &EntryOrigin::Session("test".into()))
+        .write(NOTE, &exact, &EntryOrigin::External)
         .unwrap();
     let catalog = dream::placement::catalog(&f.state, &f.project).unwrap();
     let row = &catalog[f.memory.scope()];
@@ -1081,7 +1081,7 @@ fn placement_review_wakes_an_idle_pump_and_proposes_local_to_shared() {
                     progress.moved,
                     progress.failed
                 ),
-                (1, 1, 0, 0)
+                (1, 0, 1, 0)
             );
             break;
         }
@@ -1093,15 +1093,7 @@ fn placement_review_wakes_an_idle_pump_and_proposes_local_to_shared() {
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .unwrap();
     }
-    assert!(
-        j.live(&Collection::fallback().scope(), NOTE)
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        j.live(f.memory.scope(), NOTE).unwrap().unwrap().body,
-        NOTE_BODY
-    );
+    assert!(j.live(f.memory.scope(), NOTE).unwrap().is_none());
     let learning = LearningStore::open(&f.state).unwrap();
     let run = learning
         .runs(f.learner.handle().project(), 4)
@@ -1120,15 +1112,6 @@ fn placement_review_wakes_an_idle_pump_and_proposes_local_to_shared() {
     ));
     assert!(learning.transcript(run.id).unwrap().is_none());
     let at = |place: &Place| place.store(&f.state, &f.project);
-    // A frontmatter-only change has the same journal hash. Approval still
-    // refuses the file until its exact reviewed image is back.
-    let note = crate::memory::store::local_dir(&f.project)
-        .unwrap()
-        .join(NOTE);
-    fs::write(&note, NOTE_BODY).unwrap();
-    assert!(!dream::accept_op(&learning, run.id, 0, &at).unwrap());
-    fs::write(&note, &exact).unwrap();
-    assert!(dream::accept_op(&learning, run.id, 0, &at).unwrap());
     let shared = at(&Place::Collection(Collection::fallback())).unwrap();
     assert_eq!(shared.file(NOTE).unwrap().as_ref(), Some(&exact));
     assert_eq!(
@@ -1140,6 +1123,15 @@ fn placement_review_wakes_an_idle_pump_and_proposes_local_to_shared() {
             .body,
         NOTE_BODY
     );
+    // Frontmatter alone doesn't affect the journal hash. Undo still requires
+    // the exact image that the unattended move left on disk.
+    let note = shared.source().dir().join(NOTE);
+    fs::write(&note, NOTE_BODY).unwrap();
+    assert_eq!(
+        dream::revert_op(&learning, run.id, 0, &at).unwrap(),
+        Reverted::Changed
+    );
+    fs::write(&note, &exact).unwrap();
     assert_eq!(
         dream::revert_op(&learning, run.id, 0, &at).unwrap(),
         Reverted::Reverted
