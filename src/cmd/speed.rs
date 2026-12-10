@@ -1,7 +1,9 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use caudra_agent::speed::{EndpointSpeed, SpeedEstimate, fit_stored, stored_speeds};
+use caudra_agent::speed::{
+    Bands, EndpointSpeed, Interval, SpeedEstimate, fit_stored, stored_speeds,
+};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::speed_samples::{EndpointKind, SpeedSamples, StoredEndpoint};
@@ -47,6 +49,8 @@ struct SpeedRow {
     speed: EndpointSpeed,
     rates: Option<SpeedEstimate>,
     ttft_s: Option<f64>,
+    /// 80% confidence intervals of `rates`, the overhead and `ttft_s`.
+    bands: Option<Bands>,
 }
 
 impl SpeedRow {
@@ -63,6 +67,7 @@ impl SpeedRow {
             samples: stored.samples,
             rates: speed.reference_rates(),
             ttft_s: speed.reference_ttft().map(|ttft| ttft.as_secs_f64()),
+            bands: speed.reference_bands(),
             speed,
         }
     }
@@ -82,22 +87,35 @@ impl SpeedRow {
         if self.speed.buffered {
             status.push_str(" (buffered)");
         }
-        let seconds = |value: f64| format!("{value:.2}s");
+        let bands = self.bands.as_ref();
+        let rate = |value: Option<f64>, band: Option<&Interval>| {
+            value.map_or_else(
+                || MISSING.into(),
+                |value| with_band(format!("{value:.1}"), band, |end| format!("{end:.0}")),
+            )
+        };
+        let seconds = |value: Option<f64>, band: Option<&Interval>| {
+            value.map_or_else(
+                || MISSING.into(),
+                |value| with_band(format!("{value:.2}s"), band, |end| format!("{end:.2}")),
+            )
+        };
         [
             self.id.to_string(),
             model,
-            self.rates
-                .as_ref()
-                .map_or_else(|| MISSING.into(), |r| format!("{:.1}", r.prefill_tps)),
-            self.rates
-                .as_ref()
-                .and_then(|r| r.decode_tps)
-                .map_or_else(|| MISSING.into(), |tps| format!("{tps:.1}")),
-            self.speed
-                .theta
-                .as_ref()
-                .map_or_else(|| MISSING.into(), |t| seconds(t.overhead)),
-            self.ttft_s.map_or_else(|| MISSING.into(), seconds),
+            rate(
+                self.rates.as_ref().map(|r| r.prefill_tps),
+                bands.map(|b| &b.prefill_tps),
+            ),
+            rate(
+                self.rates.as_ref().and_then(|r| r.decode_tps),
+                bands.and_then(|b| b.decode_tps.as_ref()),
+            ),
+            seconds(
+                self.speed.theta.as_ref().map(|t| t.overhead),
+                bands.map(|b| &b.overhead_s),
+            ),
+            seconds(self.ttft_s, bands.map(|b| &b.ttft_s)),
             self.speed.spread.as_ref().map_or_else(
                 || MISSING.into(),
                 |s| format!("{:.1}x–{:.1}x", s.p10, s.p90),
@@ -106,6 +124,13 @@ impl SpeedRow {
             self.samples.to_string(),
             relative_age(now.saturating_sub(self.last_used_ms)),
         ]
+    }
+}
+
+fn with_band(value: String, band: Option<&Interval>, end: impl Fn(f64) -> String) -> String {
+    match band {
+        Some(band) => format!("{value} ({}–{})", end(band.low), end(band.high)),
+        None => value,
     }
 }
 
@@ -188,7 +213,7 @@ pub(super) fn run(startup: &Startup, json: bool, action: Option<SpeedAction>) ->
 #[cfg(test)]
 mod tests {
     use super::{EMPTY, LIST_HINT, SpeedRow, list, reset};
-    use caudra_agent::speed::{EndpointSpeed, SpeedStatus, Spread, Theta};
+    use caudra_agent::speed::{Covariance, EndpointSpeed, SpeedStatus, Spread, Theta};
     use caudra_storage::StateDir;
     use caudra_storage::speed_samples::{
         EndpointKind, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample, SpeedSamples,
@@ -206,6 +231,9 @@ mod tests {
     const MODEL: &str = "alpha";
     const OTHER_MODEL: &str = "beta";
     const TOKENS: u64 = 100;
+    /// Only the overhead is uncertain, so only it and the first token, which
+    /// includes it, get a band wider than their estimate.
+    const OVERHEAD_VARIANCE: f64 = 0.01;
     const FIRST_US: u64 = 200_000;
     const DONE_US: u64 = 300_000;
     const MODEL_CELL: &str = "local/alpha (fast) @ http://localhost";
@@ -222,16 +250,7 @@ mod tests {
         }
     }
 
-    #[test_case(EndpointKind::Chat, true, "measured (buffered)", MODEL_CELL, "50.0"; "buffered")]
-    #[test_case(EndpointKind::Chat, false, "measured", MODEL_CELL, "50.0"; "streaming")]
-    #[test_case(EndpointKind::Decision, false, "measured", DECISION_MODEL_CELL, "-"; "decision")]
-    fn speed_row_formats_reference_request(
-        kind: EndpointKind,
-        buffered: bool,
-        status: &str,
-        model: &str,
-        decode: &str,
-    ) {
+    fn speed_row(kind: EndpointKind, buffered: bool, covariance: Option<Covariance>) -> SpeedRow {
         let stored = StoredEndpoint {
             id: 3,
             endpoint: SpeedEndpoint {
@@ -257,11 +276,25 @@ mod tests {
             buffered,
             decodes: kind == EndpointKind::Chat,
             spread: Some(Spread { p10: 0.8, p90: 1.4 }),
+            covariance,
             newest_age: None,
             reference_context: TOKENS,
         };
+        SpeedRow::new(stored, speed)
+    }
+
+    #[test_case(EndpointKind::Chat, true, "measured (buffered)", MODEL_CELL, "50.0"; "buffered")]
+    #[test_case(EndpointKind::Chat, false, "measured", MODEL_CELL, "50.0"; "streaming")]
+    #[test_case(EndpointKind::Decision, false, "measured", DECISION_MODEL_CELL, "-"; "decision")]
+    fn speed_row_formats_reference_request(
+        kind: EndpointKind,
+        buffered: bool,
+        status: &str,
+        model: &str,
+        decode: &str,
+    ) {
         assert_eq!(
-            SpeedRow::new(stored, speed).cells(NOW),
+            speed_row(kind, buffered, None).cells(NOW),
             [
                 "3",
                 model,
@@ -273,6 +306,22 @@ mod tests {
                 status,
                 "8",
                 "1m ago"
+            ]
+        );
+    }
+
+    #[test]
+    fn speed_row_brackets_the_estimates_its_covariance_leaves_uncertain() {
+        let mut covariance = [[0.0; 6]; 6];
+        covariance[0][0] = OVERHEAD_VARIANCE;
+        let cells = speed_row(EndpointKind::Chat, false, Some(covariance)).cells(NOW);
+        assert_eq!(
+            cells[2..6],
+            [
+                "1000.0 (1000–1000)",
+                "50.0 (50–50)",
+                "0.20s (0.11–0.38)",
+                "0.30s (0.20–0.46)"
             ]
         );
     }

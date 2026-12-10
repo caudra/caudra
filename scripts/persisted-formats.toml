@@ -197,9 +197,9 @@ name = "serve-manage-speed"
 path = "caudra-serve/src/manage/speed.rs"
 const = "SPEED_VERSION"
 # v1 is the shape of the `manage/speed` answers a managing hub's browser reads:
-# the half-life and each model endpoint's fit, status, spread and reference
-# rates, and under `manage/speed/endpoints/{id}` one endpoint's newest timed
-# responses.
+# the half-life and each model endpoint's fit and its covariance, status,
+# spread, and reference rates with their 80% intervals, and under
+# `manage/speed/endpoints/{id}` one endpoint's newest timed responses.
 kind = "protocol"
 
 [[tracked]]

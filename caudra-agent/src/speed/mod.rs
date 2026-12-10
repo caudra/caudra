@@ -34,8 +34,8 @@ use caudra_storage::speed_samples::{
 use flume::{Selector, Sender};
 
 pub use fit::{
-    EndpointSpeed, MAX_FIT_SAMPLES, Prediction, Request, SamplePoint, SpeedEstimate, SpeedStatus,
-    Spread, Theta, prior_for, sample_point, summarize,
+    Bands, Covariance, EndpointSpeed, Interval, MAX_FIT_SAMPLES, Prediction, Request, SamplePoint,
+    SpeedEstimate, SpeedStatus, Spread, Theta, prior_for, sample_point, summarize,
 };
 
 const THREAD_NAME: &str = "speed-models";
