@@ -1054,17 +1054,22 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    use caudra_storage::StateClass;
     use caudra_storage::history_search::HistoryStream;
     use caudra_storage::id::ItemId;
     use caudra_storage::memory_collections::{DEFAULT_COLLECTION, MAX_SHARED_COLLECTIONS};
     use caudra_storage::memory_journal::MemoryJournal;
     use caudra_storage::project_identity::{ProjectId, Subpath};
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::sessions::SessionDatabase;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::learning::targets::target_path;
     use crate::memory::store::collection_dir;
+    use crate::memory::visibility;
+    use crate::projects;
 
     const RULE: &str = "Run cargo nextest, never cargo test";
     const OTHER_RULE: &str = "Regenerate docs with make gen-docs";
@@ -1087,6 +1092,8 @@ mod tests {
     const GLOBAL_SCOPE: &str = "global/work";
     const GLOBAL_LOOKALIKE: &str = "global/work/testing.md";
     const PROJECT: &str = "/work/project";
+    const HERE: &str = "billing";
+    const ELSEWHERE: &str = "payroll";
     const MODEL: &str = "anthropic/claude-learner";
     const PROBLEM: &str = "# Problem: the proxy test hangs\nCurrent recommendation: unset NO_PROXY.\nHypothesis: NO_PROXY is read once.\n\n## Attempts\n- 2026-11-01 · ses_a/main/itm_1 · set NO_PROXY · cached · passes · hangs · CI";
     const BROKEN_PROBLEM: &str = "# Problem: the proxy test hangs\nNobody knows why.";
@@ -1526,6 +1533,10 @@ mod tests {
     }
 
     fn new_collection_report(refs: &[String], sensitive: bool) -> Report {
+        targeted_collection_report(refs, sensitive, true)
+    }
+
+    fn targeted_collection_report(refs: &[String], sensitive: bool, everywhere: bool) -> Report {
         Report {
             memory: NEW_NOTES
                 .iter()
@@ -1533,10 +1544,69 @@ mod tests {
                 .collect(),
             collections: vec![CollectionItem {
                 sensitive,
-                ..collection_item(NEW_COLLECTION, true)
+                ..collection_item(NEW_COLLECTION, everywhere)
             }],
             ..Report::default()
         }
+    }
+
+    /// A folder under `root` an operator bound to a new project of its own.
+    fn bound_folder(state: &StateDir, root: &TempDir, name: &str) -> (PathBuf, ProjectId) {
+        let folder = root.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        let project = SessionDatabase::open_state(&state.for_class(StateClass::Persistent))
+            .unwrap()
+            .project_registry()
+            .create(name, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        projects::bind(state, &folder, project, DecidedBy::Operator).unwrap();
+        (folder, project)
+    }
+
+    #[test]
+    fn a_learned_collection_targets_the_resolved_project_and_shows_only_there() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let folders = TempDir::new().unwrap();
+        let (here, project) = bound_folder(&state, &folders, HERE);
+        let (elsewhere, _) = bound_folder(&state, &folders, ELSEWHERE);
+        let resolver = visibility::session_resolver(&state);
+        let memory = MemoryStore::for_cwd(&state, &here).unwrap();
+        let shared = ground(&state, &[], resolver.project_for(&here));
+        let (evidence, refs) = evidence();
+        let plan = validate(
+            &targeted_collection_report(&refs, false, false),
+            &[],
+            Some(&HashSet::new()),
+            Some(&shared),
+            &evidence,
+        );
+
+        apply(&plan, &[], Some(&memory), Some(&shared), 7, MODEL).unwrap();
+
+        assert!(reasons(&plan).is_empty(), "{:?}", plan.dropped);
+        let rows = MemoryJournal::open(&state)
+            .unwrap()
+            .collections()
+            .list_shared()
+            .unwrap();
+        let created = Collection::new(NEW_COLLECTION).unwrap().scope();
+        let row = rows.iter().find(|row| row.scope == created).unwrap();
+        assert!(!row.everywhere);
+        assert_eq!(
+            row.targets,
+            [Target {
+                project,
+                subpath: None,
+            }]
+        );
+        let seen = |cwd: &Path| {
+            visibility::select(&*resolver, cwd, rows.clone(), &HashMap::new())
+                .iter()
+                .any(|row| row.scope == created)
+        };
+        assert_eq!((seen(&here), seen(&elsewhere)), (true, false));
     }
 
     #[test]

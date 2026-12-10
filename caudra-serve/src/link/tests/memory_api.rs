@@ -9,11 +9,13 @@ use std::sync::Arc;
 
 use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
-use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
     CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
 };
-use caudra_storage::project_identity::ProjectId;
+use caudra_storage::project_identity::{ProjectId, Target};
+use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -37,7 +39,7 @@ use crate::manage::memory as manage;
 use crate::memory_admin::{
     ANY_REVISION, BulkResult, CAP_REACHED_KIND, CollectionDetail, CollectionView, INVALID_KIND,
     LOCAL_COLLECTION_KIND, LOCAL_PREFIX, NAME_FIELD, NAME_TAKEN_KIND, NoteOrigin, NoteText,
-    Outcome, READ_ONLY_KIND, RESERVED_NAME, TARGETS_FIELD,
+    Outcome, READ_ONLY_KIND, RESERVED_NAME, TARGETS_FIELD, unknown_project,
 };
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
 use crate::test_server::Reply;
@@ -77,6 +79,7 @@ const NO_SUCH_COLLECTION: &str = "nowhere";
 /// A project's state directory under the hub's `projects/`.
 const PROJECT: &str = "billing-0123456789abcdef";
 const PROJECTS_DIR: &str = "projects";
+const PROJECT_NAME: &str = "billing";
 const MEMORIES_DIR: &str = "memories";
 /// The hub a managed node mirrors a collection from, other than the hub
 /// that manages it.
@@ -284,6 +287,99 @@ fn an_invalid_collection_is_refused_naming_its_field(field: &str) {
     let refusal = refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
     assert_eq!(refusal[FIELD_FIELD], field);
     assert!(hub_row(&rig, FRESH).is_none());
+}
+
+/// A project in the hub's own registry.
+fn registered(rig: &Rig) -> ProjectId {
+    registry_database(rig)
+        .project_registry()
+        .create(PROJECT_NAME, ProjectKind::Git, LOCAL_NODE, false)
+        .unwrap()
+        .id
+}
+
+fn registry_database(rig: &Rig) -> SessionDatabase {
+    let links = rig.hub.server.links().unwrap();
+    SessionDatabase::open_state(&links.store.for_class(StateClass::Persistent)).unwrap()
+}
+
+fn targeting(projects: &[ProjectId]) -> Value {
+    projects
+        .iter()
+        .map(|project| json!({ PROJECT_FIELD: project.to_string() }))
+        .collect()
+}
+
+#[test]
+fn a_target_names_a_project_this_machine_knows() {
+    let rig = sharing_hub();
+    let known = registered(&rig);
+    let unknown = ProjectId::generate();
+
+    let refused_create = create(
+        &rig,
+        json!({ NAME_FIELD: FRESH, TARGETS_FIELD: targeting(&[unknown]) }),
+    );
+    let created = create(
+        &rig,
+        json!({ NAME_FIELD: FRESH, TARGETS_FIELD: targeting(&[known]) }),
+    );
+    let view: CollectionView = parsed(&created);
+    let refused_change = rig.matching(
+        Method::PATCH,
+        &collection_path(FRESH),
+        &view.meta.revision.to_string(),
+        Some(json!({ TARGETS_FIELD: targeting(&[known, unknown]) })),
+    );
+
+    for reply in [&refused_create, &refused_change] {
+        let refusal = refused(reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
+        assert_eq!(refusal[FIELD_FIELD], TARGETS_FIELD);
+        assert_eq!(refusal[ERROR_FIELD], unknown_project(unknown));
+    }
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let only_known = vec![Target {
+        project: known,
+        subpath: None,
+    }];
+    assert_eq!(view.meta.targets, only_known);
+    assert_eq!(hub_row(&rig, FRESH).unwrap().targets, only_known);
+}
+
+#[test]
+fn a_target_outlives_its_project_and_keeps_the_collection_changeable() {
+    let rig = sharing_hub();
+    let gone = registered(&rig);
+    let created: CollectionView = parsed(&create(
+        &rig,
+        json!({ NAME_FIELD: FRESH, TARGETS_FIELD: targeting(&[gone]) }),
+    ));
+    assert!(
+        registry_database(&rig)
+            .project_registry()
+            .delete(gone)
+            .unwrap()
+    );
+
+    let read = rig.send(Method::GET, &collection_path(FRESH), None);
+    let changed = rig.matching(
+        Method::PATCH,
+        &collection_path(FRESH),
+        &created.meta.revision.to_string(),
+        Some(json!({ DESCRIPTION_FIELD: OTHER_DESCRIPTION, TARGETS_FIELD: targeting(&[gone]) })),
+    );
+
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(
+        parsed::<CollectionDetail>(&read).collection.meta.targets,
+        created.meta.targets
+    );
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    let changed: CollectionView = parsed(&changed);
+    assert_eq!(
+        (changed.meta.description.as_str(), changed.meta.targets),
+        (OTHER_DESCRIPTION, created.meta.targets)
+    );
 }
 
 #[test]

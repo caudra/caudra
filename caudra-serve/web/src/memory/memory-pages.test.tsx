@@ -9,8 +9,9 @@ import { HubMemoryPage, NodeMemoryPage } from "#web/memory/collections-page"
 import { collectionTitle } from "#web/memory/move-dialog"
 import { NoteView } from "#web/memory/note-page"
 import { appRouter } from "#web/router"
+import { HUB_PROJECTS_PATH, HUB_PROJECTS_REVIEW_PATH, type HubProject } from "@/hub-projects/api"
 import { HUB_MEMORY_ASSIGNMENTS_PATH, HUB_MEMORY, bulkPath, collectionPath, collectionsPath, MEMORY_READ_OPERATION, notePath, type MemoryAssignments, type MemoryCatalog, type MemoryCollection, type MemoryCollectionDetail, type MemoryNode, type MemoryOwner } from "@/memory/api"
-import { COLLISIONS, MEMORY_UNSUPPORTED, NO_GRANT_DETAIL, SHARE_DEFAULT_DETAIL, STALE_COLLECTION, STALE_NOTE, SYNCED_DETAIL } from "@/memory/text"
+import { COLLISIONS, MEMORY_UNSUPPORTED, missingProject, NO_GRANT_DETAIL, REMOVE_TARGET, SHARE_DEFAULT_DETAIL, STALE_COLLECTION, STALE_NOTE, SYNCED_DETAIL } from "@/memory/text"
 import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -35,6 +36,11 @@ const CATALOG: MemoryCatalog = { revision: "cat-1", collections: [DEFAULT, WORK,
 const DEFAULT_DETAIL: MemoryCollectionDetail = { ...DEFAULT, notes: [note("deploy.md", 11), note("habits.md", 12)] }
 const WORK_DETAIL: MemoryCollectionDetail = { ...WORK, notes: [note("deploy.md", 21)] }
 const ASSIGNMENTS: MemoryAssignments = { revision: "cat-1", assignments: [{ collection: "work", nodes: [NAS] }], nodes: [member(GPU, "gpu", true), member(NAS, "nas", false), member(BOX, "box", true, false)] }
+const BILLING = "prj_billing"
+const BILLING_NAME = "billing"
+const hubProject = (id: string, name: string): HubProject => ({
+  id, name, description: "", kind: "git", issued_by: "self", revision: 1, created_ms: 0, aliases: [], evidence: { remotes: [], roots: 0, names: [], packages: [] }, folders: [],
+})
 const linked = (id: string, label: string) => ({
   id, label, kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
 })
@@ -184,6 +190,25 @@ test("a stale save of a collection offers a reload rather than overwrite, which 
   const before = reads.filter((path) => path === collectionPath(HUB_MEMORY, "work")).length
   await click(testId("memory-settings-reload"))
   expect(reads.filter((path) => path === collectionPath(HUB_MEMORY, "work")).length).toBe(before + 1)
+})
+
+test("a target picks one of the hub's projects by name, and a stored one the hub no longer lists shows its id and can go", async () => {
+  const { sent } = await mountCollection(HUB_MEMORY, "work", {
+    read: (path) => {
+      if (path === HUB_PROJECTS_PATH) return Response.json({ projects: [hubProject(BILLING, BILLING_NAME)], unbound: [] })
+      if (path === HUB_PROJECTS_REVIEW_PATH) return Response.json({ folders: [], merges: [] })
+      return null
+    },
+    write: () => Response.json(WORK),
+  })
+  expect(testId("memory-target-project")!.textContent).toBe(missingProject("prj_1"))
+  await click(testId("memory-target-add"))
+  await key(all("memory-target-project")[1]!, "Enter")
+  await key([...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent === BILLING_NAME)!, "Enter")
+  await click(all("memory-target")[0]!.querySelector<HTMLElement>(`[aria-label="${REMOVE_TARGET}"]`))
+  expect(all("memory-target-project").map((trigger) => trigger.textContent)).toEqual([BILLING_NAME])
+  await click(testId("memory-settings-save"))
+  expect(sent.map(({ method, body }) => [method, body])).toEqual([["PATCH", { targets: [{ project: BILLING }] }]])
 })
 
 test("a bulk move reviews the names the target holds already, moves the rest at the catalog's revision, and says what it did", async () => {

@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test"
 
 import { accessChange, collisionsOf } from "@/headless/use-memory-bulk"
-import { draftOf, patchOf, targetProblems, targetsOf } from "@/headless/use-memory-collection"
+import { draftOf, patchOf, projectChoices, targetProblems, targetsOf } from "@/headless/use-memory-collection"
 import { localGroups, refusedOutcome } from "@/headless/use-memory-collections"
 import { memberPlan, memberRows } from "@/headless/use-memory-assignments"
+import { shortProjectId } from "@/hub-projects/model"
 import { Refused } from "@/lib/api"
 import { HUB_MEMORY, memoryClient, type MemoryCollection, type MemoryNode } from "@/memory/api"
-import { collectionNameProblem, INVALID_NAME, INVALID_PROJECT, INVALID_SUBPATH, noteNameProblem, NOTE_NAME_REQUIRED, projectName, RESERVED_NAME, STALE_COLLECTION, whereShown } from "@/memory/text"
+import { collectionNameProblem, INVALID_NAME, INVALID_PROJECT, INVALID_SUBPATH, missingProject, noteNameProblem, NOTE_NAME_REQUIRED, PROJECT_REQUIRED, projectName, RESERVED_NAME, STALE_COLLECTION, whereShown } from "@/memory/text"
 import { testNodeId } from "@/test/ids"
 
 const GPU = testNodeId("gpu")
@@ -81,6 +82,7 @@ test("a save sends only what changed, and only text for a project's own memory",
 test.each([
   ["prj_1", "", null],
   ["prj_1", "services/api/", null],
+  ["", "", PROJECT_REQUIRED],
   ["project", "", INVALID_PROJECT],
   ["prj_", "", INVALID_PROJECT],
   ["prj_1", "/abs", INVALID_SUBPATH],
@@ -88,6 +90,19 @@ test.each([
   ["prj_1", "a//b", INVALID_SUBPATH],
 ] as const)("a target %p with folder %p reads %p", (project, subpath, problem) => {
   expect(targetProblems({ ...draftOf(collection("work")), targets: [{ project, subpath }] })).toEqual([problem])
+})
+
+test("project choices list the hub's projects by name, tell a shared name apart, and keep a stored id the hub lost", () => {
+  const project = (id: string, name: string, aliases: string[] = []) => ({ id, name, aliases })
+  const projects = [project("prj_web000001", "web"), project("prj_api000001", "api", ["prj_merged"]), project("prj_web000002", "web")]
+  const targets = [{ project: "prj_merged", subpath: "" }, { project: "prj_gone", subpath: "" }, { project: "", subpath: "" }]
+  expect(projectChoices(projects, targets)).toEqual([
+    { id: "prj_api000001", label: "api", known: true },
+    { id: "prj_web000001", label: `web ${shortProjectId("prj_web000001")}`, known: true },
+    { id: "prj_web000002", label: `web ${shortProjectId("prj_web000002")}`, known: true },
+    { id: "prj_merged", label: "api", known: true },
+    { id: "prj_gone", label: missingProject("prj_gone"), known: false },
+  ])
 })
 
 test.each([

@@ -83,6 +83,10 @@ export const SHOWN = "Shown to"
 export const SHOWN_EVERYWHERE = "Every project"
 export const SHOWN_TARGETS = "Chosen projects"
 export const PROJECT_ID = "Project id"
+export const PROJECT = "Project"
+export const CHOOSE_PROJECT = "Choose a project"
+/** A stored target whose project this hub no longer lists. */
+export const missingProject = (id: string) => `${id} (not found)`
 export const SUBPATH = "Folder (optional)"
 export const ADD_TARGET = "Add project"
 export const REMOVE_TARGET = "Remove"
@@ -100,10 +104,12 @@ const PROJECT_ID_PREFIX = "prj_"
 export const INVALID_NAME = "Use 1 to 64 lowercase letters, digits or -."
 export const RESERVED_NAME = "local names each project's own memory. Choose another name."
 export const INVALID_PROJECT = "A project id starts with prj_."
+export const PROJECT_REQUIRED = "Choose a project."
 export const INVALID_SUBPATH = "Use a folder relative to the checkout, with / between parts, and no . or .. parts."
 export const NOTE_NAME_REQUIRED = "Enter a relative name without empty, .. or hidden parts."
 export const collectionNameProblem = (name: string) => (name === LOCAL_COLLECTION ? RESERVED_NAME : COLLECTION_NAME.test(name) ? null : INVALID_NAME)
-export const projectProblem = (project: string) => (project.startsWith(PROJECT_ID_PREFIX) && project.length > PROJECT_ID_PREFIX.length ? null : INVALID_PROJECT)
+export const projectProblem = (project: string) =>
+  project === "" ? PROJECT_REQUIRED : project.startsWith(PROJECT_ID_PREFIX) && project.length > PROJECT_ID_PREFIX.length ? null : INVALID_PROJECT
 export function subpathProblem(subpath: string): string | null {
   if (subpath === "") return null
   const parts = subpath.replace(/\/$/, "").split("/")
