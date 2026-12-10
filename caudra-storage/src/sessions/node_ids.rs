@@ -222,6 +222,7 @@ mod tests {
         database
             .connection
             .execute_batch(concat!(
+                speed_samples_downgrade!(),
                 project_registry_downgrade!(),
                 app_session_uses_downgrade!()
             ))

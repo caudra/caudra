@@ -461,6 +461,7 @@ pub(crate) mod tests {
                 output: REQUEST_TOKENS,
                 cache_creation: REQUEST_TOKENS,
                 cache_read: REQUEST_TOKENS,
+                reasoning: 0,
             },
             model: model.into(),
             provider: REQUEST_PROVIDER.into(),

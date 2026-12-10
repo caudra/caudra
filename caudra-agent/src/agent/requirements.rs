@@ -14,6 +14,7 @@ use caudra_providers::{
     AgentError, ContentBlock, HistoryItem, HistoryItemKind, MIN_THINKING_BUDGET, Message, Model,
     ProviderEvent, RequestOptions, TokenUsage, UserOrigin,
 };
+use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::Sender;
 use serde_json::json;
 use tracing::warn;
@@ -402,7 +403,7 @@ pub async fn extract(
         .replace(crate::prompt::TRANSCRIPT_SLOT, &input.transcript(model));
     let messages = [Message::user(prompt)];
     let tools = json!([]);
-    let opts = RequestOptions::default().clamped(model);
+    let opts = RequestOptions::for_purpose(LedgerPurpose::Extract.storage_name()).clamped(model);
     let (event_tx, event_rx) = flume::unbounded();
     let forwarder = smol::spawn({
         let events = events.cloned();

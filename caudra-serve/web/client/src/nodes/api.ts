@@ -96,7 +96,7 @@ export function invitationChoices(invitation: Invitation) {
 export class LinkingUnavailable extends Error {}
 
 export interface NodesApi {
-  list: () => Promise<LinkedNode[]>
+  list: (signal?: AbortSignal) => Promise<LinkedNode[]>
   invite: () => Promise<Invitation>
   rename: (id: NodeId, label: string) => Promise<LinkedNode>
   grant: (id: NodeId, scopes: string[]) => Promise<LinkedNode>
@@ -137,7 +137,7 @@ export function nodesApi(fetch: Fetch, storage: TokenStorage): NodesApi {
     return nodeSchema.parse(await changed.json())
   }
   return {
-    list: async () => z.array(nodeSchema).parse(await (await send(NODES_PATH)).json()),
+    list: async (signal) => z.array(nodeSchema).parse(await (await send(NODES_PATH, { signal })).json()),
     invite: async () => invitationSchema.parse(await (await send(INVITATIONS_PATH, { method: "POST" })).json()),
     rename: (id, label) => change(id, { label }),
     grant: (id, scopes) => change(id, { scopes }),

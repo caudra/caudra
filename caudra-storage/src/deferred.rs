@@ -24,6 +24,7 @@ use tracing::warn;
 
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::shell_runs::{self, Prediction, ShellRun};
+use crate::speed_samples::{self, SpeedSample};
 use crate::token_calibration::{self, StoredCalibration};
 use crate::tool_ledger::{self, ToolCall};
 use crate::{StateClass, StateDir, StorageError};
@@ -46,6 +47,7 @@ pub enum DeferredRow {
         at: u64,
     },
     Calibration(StoredCalibration),
+    SpeedSample(SpeedSample),
     ShellRun {
         run: ShellRun,
         prediction: Option<Prediction>,
@@ -315,6 +317,7 @@ fn commit(
 fn write_rows(connection: &Connection, rows: &[DeferredRow]) -> Result<(), SessionError> {
     for row in rows {
         match row {
+            DeferredRow::SpeedSample(sample) => speed_samples::insert(connection, sample)?,
             DeferredRow::ToolCall { call, at } => tool_ledger::merge_call(connection, call, *at)?,
             DeferredRow::Calibration(calibration) => {
                 token_calibration::upsert(connection, calibration)?;

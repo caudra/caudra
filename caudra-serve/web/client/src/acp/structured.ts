@@ -230,7 +230,7 @@ export const outputPageSchema = z.strictObject({
   handle: z.string(), bytes: count, offset: count, nextOffset: count.nullable(), text: z.string(),
 })
 
-const tokenUsage = z.strictObject({ input_tokens: count, output_tokens: count, cache_creation_input_tokens: count, cache_read_input_tokens: count })
+const tokenUsage = z.strictObject({ input_tokens: count, output_tokens: count, reasoning_output_tokens: count.optional(), cache_creation_input_tokens: count, cache_read_input_tokens: count })
 const decisionAnchor = z.union([z.strictObject({ history: count }), z.strictObject({ tool: z.string() })])
 const decisionFields = { feature: z.string(), anchor: decisionAnchor, label: z.string().optional(), chip: z.string().optional() }
 const screening = z.enum(["flagged", "timed_out", "unreachable", "busy", "out_of_time", "failed", "partial", "too_large", "interrupted", "unreadable"])

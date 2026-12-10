@@ -344,6 +344,9 @@ async fn forward_provider_events(
     let mut pending_inputs: HashMap<String, PendingInput> = HashMap::new();
     let mut aliases = None;
     while let Ok(mut pe) = prx.recv_async().await {
+        if matches!(pe, ProviderEvent::ResponseHead) {
+            continue;
+        }
         call_ids.translate(&mut pe);
         if let ProviderEvent::ToolAliases { aliases: current } = pe {
             if let Some(runs) = &speculative {
@@ -401,7 +404,9 @@ async fn forward_provider_events(
         let mut ready = (String::new(), Vec::new());
         let mut top_ready = None;
         let ae = match pe {
-            ProviderEvent::ToolAliases { .. } | ProviderEvent::CredentialRouted { .. } => continue,
+            ProviderEvent::ToolAliases { .. }
+            | ProviderEvent::CredentialRouted { .. }
+            | ProviderEvent::ResponseHead => continue,
             ProviderEvent::ToolInputReady {
                 id,
                 name,

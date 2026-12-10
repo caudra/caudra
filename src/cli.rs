@@ -435,10 +435,32 @@ fn parse_bind(value: &str) -> Result<IpAddr, String> {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum ModelsAction {
     /// Fetch and verify model updates now, even when automatic refresh is disabled
     Refresh,
+    /// Show measured inference speeds by endpoint
+    #[command(args_conflicts_with_subcommands = true)]
+    Speed {
+        /// Print the estimates and fitted parameters as JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<SpeedAction>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub enum SpeedAction {
+    /// Delete speed measurements for one endpoint or all endpoints
+    #[command(group(ArgGroup::new("target").required(true).args(["endpoint_id", "all"])))]
+    Reset {
+        /// ID shown by `caudra models speed`
+        endpoint_id: Option<i64>,
+        /// Delete measurements for all endpoints
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -448,7 +470,7 @@ pub enum Command {
         #[command(subcommand)]
         action: AuthAction,
     },
-    /// List available models or refresh the signed model file
+    /// List models, refresh the model file, or inspect inference speeds
     Models {
         #[command(subcommand)]
         action: Option<ModelsAction>,
@@ -2955,6 +2977,38 @@ mod tests {
 
         assert_eq!(jobs, expected_jobs);
         assert_eq!(cli.model.as_deref(), expected_model);
+    }
+
+    #[test_case(&[], None; "list_models")]
+    #[test_case(&["refresh"], Some(ModelsAction::Refresh); "refresh_models")]
+    #[test_case(&["speed"], Some(ModelsAction::Speed { json: false, action: None }); "list_speeds")]
+    #[test_case(&["speed", "--json"], Some(ModelsAction::Speed { json: true, action: None }); "list_speeds_json")]
+    #[test_case(&["speed", "reset", "3"], Some(ModelsAction::Speed { json: false, action: Some(SpeedAction::Reset {endpoint_id: Some(3), all: false}) }); "reset_endpoint")]
+    #[test_case(&["speed", "reset", "--all"], Some(ModelsAction::Speed { json: false, action: Some(SpeedAction::Reset {endpoint_id: None, all: true}) }); "reset_all")]
+    fn models_action(args: &[&str], expected: Option<ModelsAction>) {
+        let cli = Cli::try_parse_from(["caudra", "models"].into_iter().chain(args.iter().copied()))
+            .unwrap();
+        let Some(Command::Models {
+            jobs: false,
+            action,
+        }) = cli.command
+        else {
+            panic!("{MODELS_NOT_PARSED}")
+        };
+        assert_eq!(action, expected);
+    }
+
+    #[test_case(&[], ErrorKind::MissingRequiredArgument; "neither")]
+    #[test_case(&["3", "--all"], ErrorKind::ArgumentConflict; "both")]
+    fn models_speed_reset_requires_one_target(args: &[&str], expected: ErrorKind) {
+        let error = Cli::try_parse_from(
+            ["caudra", "models", "speed", "reset"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), expected);
     }
 
     #[test]

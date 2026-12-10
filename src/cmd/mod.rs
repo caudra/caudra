@@ -24,6 +24,7 @@ mod prompt;
 mod restart;
 mod serve;
 mod service;
+mod speed;
 mod storage;
 mod subcmd;
 mod tui;
@@ -36,10 +37,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::browser;
 use caudra_agent::tools::native::skill::{
@@ -60,7 +63,7 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ServeAction,
+    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, ServeAction,
     normalize_tool_name,
 };
 use crate::docs;
@@ -116,6 +119,28 @@ fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result
         set_process_selection(&provider, Some(selection));
     }
     Ok(())
+}
+
+fn speed_settings(startup: &Startup) -> Result<(bool, Duration)> {
+    let models = layer_global_settings(startup, |_| Ok(None))?
+        .models
+        .resolve()?;
+    Ok((models.measure_speed, models.speed_half_life()))
+}
+
+/// Times every model response this process streams, unless the global
+/// `[models] measure_speed` is off.
+fn install_speed_models(startup: &Startup, storage: StateDir) {
+    let (enabled, half_life) = match speed_settings(startup) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(%error, "model speeds not measured: global settings unreadable");
+            return;
+        }
+    };
+    if let Err(error) = SpeedModels::new(storage, half_life, enabled).install() {
+        tracing::warn!(%error, "model speeds not measured: no thread to fit them");
+    }
 }
 
 fn run_storage(persistent: StateDir, ephemeral: bool) -> Result<(StateDir, Option<EphemeralRoot>)> {
@@ -670,6 +695,9 @@ pub fn dispatch(
         if let Err(error) = install_hub_choices(&storage) {
             tracing::warn!(%error, "shell commands ignore the hub's own choice of entry per name");
         }
+        if !cli.ephemeral {
+            install_speed_models(&cli.startup, storage);
+        }
     }
     apply_credential_overrides(&cli.credentials)?;
     match cli.command.take() {
@@ -755,7 +783,11 @@ pub fn dispatch(
         Some(Command::Index { path }) => {
             subcmd::index(&cli, &path)?;
         }
-        Some(Command::Models { jobs, action }) => subcmd::models(&cli, jobs, action.is_some())?,
+        Some(Command::Models { jobs, action }) => match action {
+            None => subcmd::models(&cli, jobs)?,
+            Some(ModelsAction::Refresh) => subcmd::refresh_models(&cli)?,
+            Some(ModelsAction::Speed { json, action }) => speed::run(&cli.startup, json, action)?,
+        },
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {

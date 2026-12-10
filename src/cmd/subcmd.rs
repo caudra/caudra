@@ -1191,18 +1191,19 @@ fn print_model_jobs(model_arg: Option<&str>, config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
-    if refresh {
-        let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-        let config = super::load_config(&PluginHost::disabled(), cli, &cwd)?;
-        let result = caudra_providers::model_data::refresh(&config.models, true)
-            .context("could not fetch a verified model update")?;
-        println!(
-            "Previous updated_at: {}\nCurrent updated_at: {}\nSwapped: {}",
-            result.old_updated_at, result.new_updated_at, result.swapped
-        );
-        return Ok(());
-    }
+pub fn refresh_models(cli: &Cli) -> Result<()> {
+    let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
+    let config = super::load_config(&PluginHost::disabled(), cli, &cwd)?;
+    let result = caudra_providers::model_data::refresh(&config.models, true)
+        .context("could not fetch a verified model update")?;
+    println!(
+        "Previous updated_at: {}\nCurrent updated_at: {}\nSwapped: {}",
+        result.old_updated_at, result.new_updated_at, result.swapped
+    );
+    Ok(())
+}
+
+pub fn models(cli: &Cli, jobs: bool) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,

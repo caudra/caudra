@@ -43,6 +43,7 @@ const optional = <T extends z.ZodType>(schema: T) => schema.optional().catch(und
 /** What a usage page's address holds. A field left out takes its default, so the address holds only what was
  * changed, and an unreadable field reads as left out. */
 export const usageSearchSchema = z.object({
+  view: optional(z.enum(["spend", "speed"])),
   range: optional(z.enum(RANGES)),
   measure: optional(z.enum(MEASURES)),
   payer: optional(z.enum(PAYERS)),

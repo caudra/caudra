@@ -15,6 +15,7 @@ import { limitsClient, type LimitsClient } from "@/limits/api"
 import { mcpClient, type McpClient } from "@/mcp-servers/api"
 import { modelsClient, type ModelsClient } from "@/models/api"
 import { usageClient, type UsageClient } from "@/usage/api"
+import { speedClient } from "@/speed/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
@@ -131,6 +132,7 @@ export type AppState = ShellState &
     libraryClient: LibraryClient
     providersClient: ReturnType<typeof providersClient>
     usageClient: UsageClient
+    speedClient: ReturnType<typeof speedClient>
   }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
@@ -173,6 +175,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     libraryClient: libraryClient(deps.fetch, deps.storage),
     providersClient: providersClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
+    speedClient: speedClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
     ...createAppsSlice(deps.fetch, deps.storage)(...slice),

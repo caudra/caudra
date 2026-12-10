@@ -797,6 +797,7 @@ impl LinkedProcess {
             managers: Some(store.managers()),
             limits,
             model_tests: Arc::default(),
+            speed_fits: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: None,
             hub_links: None,

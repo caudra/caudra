@@ -4698,6 +4698,7 @@ impl PluginsConfig {
 impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.models.validate_url()?;
+        self.models.validate()?;
         self.decisions.validate()?;
         self.ui.validate_all()?;
         self.agent.validate()?;

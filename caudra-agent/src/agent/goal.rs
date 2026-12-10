@@ -20,6 +20,7 @@ use caudra_storage::sessions::{
     SessionMeta, StoredActiveGoal, StoredGoalResult, StoredGoalVerdict, StoredGoalWait,
     StoredTokenUsage,
 };
+use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender, TrySendError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -1353,7 +1354,7 @@ pub(crate) async fn evaluator_request(
         &tools,
         Some(event_tx),
         cancel,
-        RequestOptions::default(),
+        RequestOptions::for_purpose(LedgerPurpose::Goal.storage_name()),
         None,
     )
     .await
