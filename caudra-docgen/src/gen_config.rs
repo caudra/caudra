@@ -689,24 +689,13 @@ fn write_push_section(out: &mut String) {
 
 fn write_memory_section(out: &mut String) {
     write_section(out, "[memory]", MemoryConfig::FIELDS);
-    write_section(
-        out,
-        "[[memory.collections]]",
-        MemoryConfig::COLLECTION_FIELDS,
-    );
     out.push_str(
-        "[Global memory](/docs/memory/#global-memory) keeps notes that every project a rule \
-         maps to can read. A project sees each collection whose rule matches its root, in file \
-         order, and writes to the first. A project no rule matches sees `default`. Only the \
-         global `caudra.toml` may hold this table. Caudra rejects a project \
-         `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot read \
-         another project's collection or move its notes into one.\n\n\
+        "Only the global `caudra.toml` may hold this table. Caudra rejects a project \
+         `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the \
+         `default` [shared memory collection](/docs/memory/#global-memory).\n\n\
          ```toml\n\
          [memory]\n\
-         global_dir = \"~/Sync/caudra-memory\"\n\n\
-         [[memory.collections]]\n\
-         name = \"work\"\n\
-         projects = [\"~/work/**\"]\n\
+         index = true\n\
          ```\n\n",
     );
 }

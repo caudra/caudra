@@ -1,0 +1,711 @@
+//! The memory a signed-in device reads and changes through the hub: its
+//! collections, their notes, bulk moves and deletes, and which nodes each
+//! shared collection goes to; and a node's own memory, which only the hub
+//! that manages the node reaches, through `/manage/memory`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+
+use caudra_agent::memory::store::MemoryStore;
+use caudra_agent::memory::sync::{NodeSync, SharedMeta};
+use caudra_storage::StateDir;
+use caudra_storage::memory_collections::{
+    CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
+};
+use caudra_storage::project_identity::ProjectId;
+use http::header::{ETAG, IF_NONE_MATCH};
+use http::{Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use test_case::test_case;
+
+use super::hub_credentials::managed;
+use super::memory::{
+    BODY, DESCRIPTION, FIRST_EDIT, FRESH, FULL, NAME, NEVER_MIRRORED, NEVER_REMOVED, Node, OTHER,
+    OTHER_DESCRIPTION, SETTLED, TEAM, TRAIL, asked, collection, holds, hub_row, joined,
+    sharing_hub, written,
+};
+use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
+use crate::access::Scope;
+use crate::link::api::node_path;
+use crate::link::memory_api::{
+    ASSIGNMENTS_PATH, Assigned, Assignments, BULK_PATH, COLLECTIONS_PATH, MemberOutcome,
+    MemberRefusal, NOT_EMPTY_KIND, UNDELETABLE_KIND,
+};
+use crate::manage::memory as manage;
+use crate::memory_admin::{
+    ANY_REVISION, BulkResult, CAP_REACHED_KIND, CollectionDetail, CollectionView, INVALID_KIND,
+    LOCAL_COLLECTION_KIND, LOCAL_PREFIX, NAME_FIELD, NAME_TAKEN_KIND, NoteOrigin, NoteText,
+    Outcome, READ_ONLY_KIND, RESERVED_NAME, TARGETS_FIELD,
+};
+use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
+use crate::test_server::Reply;
+
+const DESCRIPTION_FIELD: &str = "description";
+const ERROR_FIELD: &str = "error";
+const SENSITIVE_FIELD: &str = "sensitive";
+const EVERYWHERE_FIELD: &str = "everywhere";
+const PROJECT_FIELD: &str = "project";
+const SCOPES_FIELD: &str = "scopes";
+const BODY_FIELD: &str = "body";
+const FIELD_FIELD: &str = "field";
+const CURRENT_FIELD: &str = "current";
+const REVISION_FIELD: &str = "revision";
+const COLLECTIONS_FIELD: &str = "collections";
+const ID_FIELD: &str = "id";
+const ACTION_FIELD: &str = "action";
+const TO_FIELD: &str = "to";
+const ITEMS_FIELD: &str = "items";
+const RESULTS_FIELD: &str = "results";
+const COLLECTION_FIELD: &str = "collection";
+const CHANGES_FIELD: &str = "changes";
+const ADD_FIELD: &str = "add";
+const MOVE: &str = "move";
+const DELETE: &str = "delete";
+const WITH_NOTES: &str = "?with_notes=true";
+const COLLECTION_PARAMETER: &str = "{collection}";
+const NAME_PARAMETER: &str = "{name}";
+const QUOTE: char = '"';
+const BAD_NAME: &str = "Team Notes";
+const BAD_PROJECT: &str = "not-a-project";
+/// A catalog revision no catalog has.
+const STALE_REVISION: &str = "0000000000000000";
+const MISSING: &str = "missing.md";
+const UNKNOWN_NODE: &str = "unknown";
+const NO_SUCH_COLLECTION: &str = "nowhere";
+/// A project's state directory under the hub's `projects/`.
+const PROJECT: &str = "billing-0123456789abcdef";
+const PROJECTS_DIR: &str = "projects";
+const MEMORIES_DIR: &str = "memories";
+/// The hub a managed node mirrors a collection from, other than the hub
+/// that manages it.
+const MIRRORED_FROM: &str = "hub-elsewhere";
+const NOT_MANAGING_KIND: &str = "not_managing";
+/// The first revision a collection's row has.
+const FIRST_REVISION: u64 = 1;
+
+fn collection_path(id: &str) -> String {
+    format!("{COLLECTIONS_PATH}/{id}")
+}
+
+fn note_path(id: &str, name: &str) -> String {
+    format!("{COLLECTIONS_PATH}/{id}/notes/{name}")
+}
+
+fn parsed<T: DeserializeOwned>(reply: &Reply) -> T {
+    serde_json::from_str(&reply.body).unwrap_or_else(|error| panic!("{error}: {}", reply.body))
+}
+
+fn etag(reply: &Reply) -> String {
+    reply.headers[ETAG]
+        .to_str()
+        .unwrap()
+        .trim_matches(QUOTE)
+        .to_owned()
+}
+
+/// Sends `method` for `path` with `If-None-Match: *`.
+fn creating(rig: &Rig, method: Method, path: &str, body: Value) -> Reply {
+    rig.hub.send(method, path, |request| {
+        request
+            .bearer_auth(&rig.token)
+            .header(IF_NONE_MATCH, ANY_REVISION)
+            .json(&body)
+    })
+}
+
+fn create(rig: &Rig, draft: Value) -> Reply {
+    creating(rig, Method::POST, COLLECTIONS_PATH, draft)
+}
+
+/// Asserts `reply` refused with `status` and `kind`, and answers its body.
+fn refused(reply: &Reply, status: StatusCode, kind: &str) -> Value {
+    assert_eq!(reply.status, status, "{}", reply.body);
+    let body: Value = parsed(reply);
+    assert_eq!(body[KIND_FIELD], kind, "{body}");
+    body
+}
+
+/// Collection `matches` as the hub lists it.
+fn listed(rig: &Rig, field: &str, matches: &str) -> CollectionView {
+    let catalog: Value = parsed(&rig.send(Method::GET, COLLECTIONS_PATH, None));
+    let view = catalog[COLLECTIONS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|view| view[field] == matches)
+        .unwrap_or_else(|| panic!("{catalog}"));
+    serde_json::from_value(view.clone()).unwrap()
+}
+
+/// Each note of collection `id` on the hub, with its revision.
+fn revisions(rig: &Rig, id: &str) -> BTreeMap<String, u64> {
+    let reply = rig.send(Method::GET, &collection_path(id), None);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    parsed::<CollectionDetail>(&reply)
+        .notes
+        .into_iter()
+        .map(|note| (note.name, note.revision))
+        .collect()
+}
+
+fn bulk(rig: &Rig, revision: &str, mut action: Value, items: &[(&str, &str, u64)]) -> Reply {
+    action[ITEMS_FIELD] = items
+        .iter()
+        .map(|(id, name, revision)| {
+            json!({ COLLECTION_FIELD: id, NAME_FIELD: name, REVISION_FIELD: revision })
+        })
+        .collect();
+    rig.matching(Method::POST, BULK_PATH, revision, Some(action))
+}
+
+/// The hub's path to the [`TEAM`] route `route` of the node `linked` links,
+/// naming [`NAME`] for a note.
+fn on_node(linked: &Linked, route: &str) -> String {
+    linked.path(
+        &route
+            .replace(COLLECTION_PARAMETER, TEAM)
+            .replace(NAME_PARAMETER, NAME),
+    )
+}
+
+#[test]
+fn the_api_needs_a_device_and_reads_the_hubs_files() {
+    let rig = sharing_hub();
+    let node = Node::paired(&rig);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    joined(&rig, &node, &[TEAM]);
+
+    let anonymous = rig
+        .hub
+        .send(Method::GET, COLLECTIONS_PATH, |request| request);
+    let catalog = rig.send(Method::GET, COLLECTIONS_PATH, None);
+    let note: NoteText = parsed(&rig.send(Method::GET, &note_path(TEAM, NAME), None));
+
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        etag(&catalog),
+        parsed::<Value>(&catalog)[REVISION_FIELD].as_str().unwrap()
+    );
+    let team = listed(&rig, ID_FIELD, TEAM);
+    assert_eq!((team.note_count, team.bytes), (1, BODY.len() as u64));
+    let members: Vec<&str> = team
+        .members
+        .iter()
+        .map(|member| member.id.as_str())
+        .collect();
+    assert_eq!(members, [node.id.as_str()]);
+    assert_eq!(note.body, BODY);
+}
+
+#[test]
+fn a_collection_is_created_changed_and_deleted_at_its_revision() {
+    let rig = sharing_hub();
+
+    let created = create(
+        &rig,
+        json!({ NAME_FIELD: FRESH, DESCRIPTION_FIELD: DESCRIPTION }),
+    );
+    let again = create(&rig, json!({ NAME_FIELD: FRESH }));
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let view: CollectionView = parsed(&created);
+    assert_eq!(view.id, FRESH);
+    assert_eq!(view.meta.created_by, CreatedBy::Operator);
+    let first = view.meta.revision.to_string();
+    assert_eq!(etag(&created), first);
+    refused(&again, StatusCode::CONFLICT, NAME_TAKEN_KIND);
+    let path = collection_path(FRESH);
+    let described = json!({ DESCRIPTION_FIELD: OTHER_DESCRIPTION });
+
+    let stale = rig.matching(
+        Method::PATCH,
+        &path,
+        &(view.meta.revision + 1).to_string(),
+        Some(described.clone()),
+    );
+    let changed = rig.matching(Method::PATCH, &path, &first, Some(described));
+
+    let stale = refused(&stale, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert_eq!(stale[CURRENT_FIELD][REVISION_FIELD], view.meta.revision);
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    let changed: CollectionView = parsed(&changed);
+    assert_eq!(changed.meta.description, OTHER_DESCRIPTION);
+    assert_ne!(changed.meta.revision, view.meta.revision);
+
+    let stale = rig.matching(Method::DELETE, &path, &first, None);
+    let deleted = rig.matching(
+        Method::DELETE,
+        &path,
+        &changed.meta.revision.to_string(),
+        None,
+    );
+
+    refused(&stale, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert!(hub_row(&rig, FRESH).is_none());
+}
+
+#[test]
+fn a_collection_is_created_only_with_if_none_match() {
+    let rig = sharing_hub();
+
+    let reply = rig.send(
+        Method::POST,
+        COLLECTIONS_PATH,
+        Some(json!({ NAME_FIELD: FRESH })),
+    );
+
+    refused(
+        &reply,
+        StatusCode::PRECONDITION_REQUIRED,
+        REVISION_REQUIRED_KIND,
+    );
+    assert!(hub_row(&rig, FRESH).is_none());
+}
+
+#[test_case(NAME_FIELD ; "a_name_out_of_its_alphabet")]
+#[test_case(TARGETS_FIELD ; "a_target_naming_no_project")]
+#[test_case(EVERYWHERE_FIELD ; "targets_on_a_collection_seen_everywhere")]
+fn an_invalid_collection_is_refused_naming_its_field(field: &str) {
+    let rig = sharing_hub();
+    let target = json!({ PROJECT_FIELD: ProjectId::generate().to_string() });
+    let draft = match field {
+        NAME_FIELD => json!({ NAME_FIELD: BAD_NAME }),
+        TARGETS_FIELD => {
+            json!({ NAME_FIELD: FRESH, TARGETS_FIELD: [{ PROJECT_FIELD: BAD_PROJECT }] })
+        }
+        _ => json!({ NAME_FIELD: FRESH, EVERYWHERE_FIELD: true, TARGETS_FIELD: [target] }),
+    };
+
+    let reply = create(&rig, draft);
+
+    let refusal = refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
+    assert_eq!(refusal[FIELD_FIELD], field);
+    assert!(hub_row(&rig, FRESH).is_none());
+}
+
+#[test]
+fn a_collection_named_local_is_refused_as_reserved() {
+    let rig = sharing_hub();
+
+    let reply = create(&rig, json!({ NAME_FIELD: LOCAL_COLLECTION }));
+
+    let refusal = refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
+    assert_eq!(refusal[FIELD_FIELD], NAME_FIELD);
+    assert_eq!(refusal[ERROR_FIELD], RESERVED_NAME);
+}
+
+#[test]
+fn a_collection_past_the_cap_is_refused() {
+    let rig = sharing_hub();
+    let journal = rig.hub_journal();
+    for made in 0.. {
+        match journal.collections().create(
+            &collection(&format!("{FULL}{made}")),
+            &CollectionDraft::default(),
+            CreatedBy::Operator,
+            None,
+        ) {
+            Ok(_) => {}
+            Err(CollectionStoreError::CapReached) => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    let reply = create(&rig, json!({ NAME_FIELD: FRESH }));
+
+    refused(&reply, StatusCode::CONFLICT, CAP_REACHED_KIND);
+}
+
+#[test]
+fn the_operator_clears_what_an_agent_marked_sensitive() {
+    let rig = sharing_hub();
+    let made = rig
+        .hub_journal()
+        .collections()
+        .create(
+            &collection(TEAM),
+            &CollectionDraft {
+                sensitive: true,
+                ..CollectionDraft::default()
+            },
+            CreatedBy::Agent,
+            None,
+        )
+        .unwrap();
+
+    let reply = rig.matching(
+        Method::PATCH,
+        &collection_path(TEAM),
+        &made.revision.to_string(),
+        Some(json!({ SENSITIVE_FIELD: false })),
+    );
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(!hub_row(&rig, TEAM).unwrap().sensitive);
+}
+
+#[test]
+fn a_collection_with_notes_goes_only_with_them_and_leaves_every_node() {
+    let rig = sharing_hub();
+    let node = Node::paired(&rig);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    joined(&rig, &node, &[TEAM]);
+    holds(&node, TEAM, NAME, Some(BODY));
+    let revision = hub_row(&rig, TEAM).unwrap().revision.to_string();
+
+    let kept = rig.matching(Method::DELETE, &collection_path(TEAM), &revision, None);
+    let deleted = rig.matching(
+        Method::DELETE,
+        &format!("{}{WITH_NOTES}", collection_path(TEAM)),
+        &revision,
+        None,
+    );
+
+    refused(&kept, StatusCode::CONFLICT, NOT_EMPTY_KIND);
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    eventually(NEVER_REMOVED, || !node.mirrors(TEAM));
+    assert!(hub_row(&rig, TEAM).is_none());
+    assert!(rig.hub_journal().sync_members(TEAM).unwrap().is_empty());
+}
+
+#[test]
+fn the_catalog_lists_the_default_collection_before_any_session_wrote_to_it() {
+    let rig = sharing_hub();
+    assert!(hub_row(&rig, DEFAULT_COLLECTION).is_none());
+
+    let fallback = listed(&rig, ID_FIELD, DEFAULT_COLLECTION);
+
+    assert_eq!(
+        (fallback.meta.created_by, fallback.note_count),
+        (CreatedBy::System, 0)
+    );
+    assert!(fallback.meta.everywhere);
+}
+
+#[test]
+fn the_default_collection_is_never_deleted() {
+    let rig = sharing_hub();
+    rig.hub_store(DEFAULT_COLLECTION);
+    let revision = hub_row(&rig, DEFAULT_COLLECTION).unwrap().revision;
+
+    let reply = rig.matching(
+        Method::DELETE,
+        &collection_path(DEFAULT_COLLECTION),
+        &revision.to_string(),
+        None,
+    );
+
+    refused(&reply, StatusCode::CONFLICT, UNDELETABLE_KIND);
+    assert!(hub_row(&rig, DEFAULT_COLLECTION).is_some());
+}
+
+#[test]
+fn a_note_changes_only_at_the_revision_it_was_read_at() {
+    let rig = sharing_hub();
+    rig.hub_store(TEAM);
+    let path = note_path(TEAM, NAME);
+
+    let created = creating(&rig, Method::PUT, &path, json!({ BODY_FIELD: BODY }));
+    let again = creating(&rig, Method::PUT, &path, json!({ BODY_FIELD: BODY }));
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    refused(&again, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    let first = etag(&created);
+
+    let edited = rig.matching(
+        Method::PUT,
+        &path,
+        &first,
+        Some(json!({ BODY_FIELD: FIRST_EDIT })),
+    );
+    let stale = rig.matching(
+        Method::PUT,
+        &path,
+        &first,
+        Some(json!({ BODY_FIELD: BODY })),
+    );
+    let stale_delete = rig.matching(Method::DELETE, &path, &first, None);
+
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+    let second = etag(&edited);
+    assert_ne!(second, first);
+    let stale = refused(&stale, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert_eq!(stale[CURRENT_FIELD].to_string(), second);
+    refused(&stale_delete, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    let read: NoteText = parsed(&rig.send(Method::GET, &path, None));
+    assert_eq!(read.body, FIRST_EDIT);
+    assert_eq!(read.note.origin, NoteOrigin::External);
+
+    let deleted = rig.matching(Method::DELETE, &path, &second, None);
+
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(
+        rig.send(Method::GET, &path, None).status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(rig.hub_store(TEAM).file(NAME).unwrap(), None);
+}
+
+#[test]
+fn a_bulk_change_at_a_stale_catalog_changes_nothing() {
+    let rig = sharing_hub();
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    let revision = revisions(&rig, TEAM)[NAME];
+
+    let reply = bulk(
+        &rig,
+        STALE_REVISION,
+        json!({ ACTION_FIELD: DELETE }),
+        &[(TEAM, NAME, revision)],
+    );
+
+    refused(&reply, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert_eq!(
+        rig.hub_store(TEAM).file(NAME).unwrap().as_deref(),
+        Some(BODY)
+    );
+}
+
+#[test]
+fn a_bulk_move_answers_what_became_of_each_note() {
+    let rig = sharing_hub();
+    for note in [NAME, OTHER, SETTLED] {
+        written(&rig.hub_store(TEAM), note, BODY);
+    }
+    written(&rig.hub_store(TRAIL), OTHER, FIRST_EDIT);
+    let held = revisions(&rig, TEAM);
+
+    let reply = bulk(
+        &rig,
+        &rig.catalog_revision(),
+        json!({ ACTION_FIELD: MOVE, TO_FIELD: TRAIL }),
+        &[
+            (TEAM, NAME, held[NAME]),
+            (TEAM, OTHER, held[OTHER]),
+            (TEAM, SETTLED, held[SETTLED] + 1),
+            (TEAM, MISSING, held[NAME]),
+        ],
+    );
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let results: Vec<BulkResult> =
+        serde_json::from_value(parsed::<Value>(&reply)[RESULTS_FIELD].clone()).unwrap();
+    let outcomes: Vec<Outcome> = results.iter().map(|result| result.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [
+            Outcome::Moved,
+            Outcome::Taken,
+            Outcome::Stale,
+            Outcome::Missing
+        ]
+    );
+    let (team, trail) = (rig.hub_store(TEAM), rig.hub_store(TRAIL));
+    assert_eq!(team.file(NAME).unwrap(), None);
+    assert_eq!(trail.file(NAME).unwrap().as_deref(), Some(BODY));
+    assert_eq!(team.file(OTHER).unwrap().as_deref(), Some(BODY));
+    assert_eq!(trail.file(OTHER).unwrap().as_deref(), Some(FIRST_EDIT));
+    assert_eq!(team.file(SETTLED).unwrap().as_deref(), Some(BODY));
+}
+
+#[test]
+fn a_bulk_move_on_the_hub_reaches_its_nodes() {
+    let rig = sharing_hub();
+    let node = Node::paired(&rig);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+    joined(&rig, &node, &[TEAM, TRAIL]);
+    holds(&node, TEAM, NAME, Some(BODY));
+    let revision = revisions(&rig, TEAM)[NAME];
+
+    let reply = bulk(
+        &rig,
+        &rig.catalog_revision(),
+        json!({ ACTION_FIELD: MOVE, TO_FIELD: TRAIL }),
+        &[(TEAM, NAME, revision)],
+    );
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    holds(&node, TRAIL, NAME, Some(BODY));
+    holds(&node, TEAM, NAME, None);
+}
+
+#[test]
+fn assignments_add_and_remove_nodes_and_refuse_what_they_cannot_name() {
+    let rig = sharing_hub();
+    let node = Node::paired(&rig);
+    let ungranted = Node::paired(&rig);
+    let narrowed = rig.send(
+        Method::PATCH,
+        &node_path(&ungranted.id),
+        Some(json!({ SCOPES_FIELD: [Scope::Sessions.name()] })),
+    );
+    assert_eq!(narrowed.status, StatusCode::OK, "{}", narrowed.body);
+    rig.hub_store(TEAM);
+    let changes = json!({ CHANGES_FIELD: [
+        { COLLECTION_FIELD: TEAM, ADD_FIELD: [&node.id, UNKNOWN_NODE, &ungranted.id] },
+        { COLLECTION_FIELD: NO_SUCH_COLLECTION, ADD_FIELD: [&node.id] },
+    ] });
+
+    let stale = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        STALE_REVISION,
+        Some(changes.clone()),
+    );
+    let assigned = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        &rig.catalog_revision(),
+        Some(changes),
+    );
+
+    refused(&stale, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert_eq!(assigned.status, StatusCode::OK, "{}", assigned.body);
+    let assigned: Assigned = parsed(&assigned);
+    let answers: Vec<_> = assigned
+        .results
+        .iter()
+        .map(|result| (result.outcome, result.reason))
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (MemberOutcome::Added, None),
+            (MemberOutcome::Refused, Some(MemberRefusal::UnknownNode)),
+            (MemberOutcome::Refused, Some(MemberRefusal::NoMemoryGrant)),
+            (
+                MemberOutcome::Refused,
+                Some(MemberRefusal::UnknownCollection)
+            ),
+        ]
+    );
+    eventually(NEVER_MIRRORED, || node.mirrors(TEAM));
+    let listed: Assignments = parsed(&rig.send(Method::GET, ASSIGNMENTS_PATH, None));
+    assert_eq!(listed.revision, assigned.revision);
+    let team = listed
+        .assignments
+        .iter()
+        .find(|assignment| assignment.collection == TEAM)
+        .unwrap();
+    assert!(team.nodes.contains(&node.id), "{listed:?}");
+    let allowed: BTreeMap<&str, bool> = listed
+        .nodes
+        .iter()
+        .map(|listed| (listed.id.as_str(), listed.memory_allowed))
+        .collect();
+    assert_eq!(
+        (allowed[node.id.as_str()], allowed[ungranted.id.as_str()]),
+        (true, false)
+    );
+
+    assert_eq!(rig.assign(TEAM, &node.id, false), MemberOutcome::Removed);
+    eventually(NEVER_REMOVED, || !node.mirrors(TEAM));
+}
+
+#[test]
+fn a_projects_own_memory_takes_notes_and_text_but_is_never_deleted() {
+    let rig = sharing_hub();
+    fs::create_dir_all(
+        rig.hub_state()
+            .persistent_path()
+            .join(PROJECTS_DIR)
+            .join(PROJECT)
+            .join(MEMORIES_DIR),
+    )
+    .unwrap();
+    let local = listed(&rig, PROJECT_FIELD, PROJECT);
+    assert!(local.id.starts_with(LOCAL_PREFIX), "{}", local.id);
+    let revision = local.meta.revision.to_string();
+    let path = collection_path(&local.id);
+
+    let note = creating(
+        &rig,
+        Method::PUT,
+        &note_path(&local.id, NAME),
+        json!({ BODY_FIELD: BODY }),
+    );
+    let sensitive = rig.matching(
+        Method::PATCH,
+        &path,
+        &revision,
+        Some(json!({ SENSITIVE_FIELD: true })),
+    );
+    let described = rig.matching(
+        Method::PATCH,
+        &path,
+        &revision,
+        Some(json!({ DESCRIPTION_FIELD: DESCRIPTION })),
+    );
+    let deleted = rig.matching(Method::DELETE, &path, &revision, None);
+
+    assert_eq!(note.status, StatusCode::CREATED, "{}", note.body);
+    let refusal = refused(&sensitive, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
+    assert_eq!(refusal[FIELD_FIELD], SENSITIVE_FIELD);
+    assert_eq!(described.status, StatusCode::OK, "{}", described.body);
+    refused(&deleted, StatusCode::CONFLICT, LOCAL_COLLECTION_KIND);
+    let detail: CollectionDetail = parsed(&rig.send(Method::GET, &path, None));
+    assert_eq!(detail.collection.meta.description, DESCRIPTION);
+    assert_eq!(detail.notes.len(), 1);
+}
+
+#[test]
+fn the_managing_hub_edits_a_nodes_notes_but_not_what_a_mirrored_collection_says() {
+    let linked = managed(TestNode::local(Arc::default()));
+    let state = StateDir::from_path(linked.node.root().canonicalize().unwrap());
+    NodeSync::open(state.clone(), MIRRORED_FROM.to_owned())
+        .unwrap()
+        .adopt(&SharedMeta {
+            revision: FIRST_REVISION,
+            ..asked(TEAM)
+        })
+        .unwrap();
+    let detail_path = on_node(&linked, manage::COLLECTION_PATH);
+
+    let detail = linked.rig.send(Method::GET, &detail_path, None);
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.body);
+    let detail: CollectionDetail = parsed(&detail);
+    let changed = linked.rig.matching(
+        Method::PATCH,
+        &detail_path,
+        &detail.collection.meta.revision.to_string(),
+        Some(json!({ DESCRIPTION_FIELD: OTHER_DESCRIPTION })),
+    );
+    let note = creating(
+        &linked.rig,
+        Method::PUT,
+        &on_node(&linked, manage::NOTE_PATH),
+        json!({ BODY_FIELD: BODY }),
+    );
+
+    assert_eq!(
+        detail.collection.mirrored_from.as_deref(),
+        Some(MIRRORED_FROM)
+    );
+    refused(&changed, StatusCode::CONFLICT, READ_ONLY_KIND);
+    assert_eq!(note.status, StatusCode::CREATED, "{}", note.body);
+    let store = MemoryStore::global(&state, &collection(TEAM)).unwrap();
+    assert_eq!(store.file(NAME).unwrap().as_deref(), Some(BODY));
+}
+
+#[test_case(true ; "write")]
+#[test_case(false ; "read")]
+fn a_hub_that_does_not_manage_the_node_never_reaches_its_memory(write: bool) {
+    let linked = Linked::start(Arc::default());
+
+    let reply = match write {
+        true => creating(
+            &linked.rig,
+            Method::PUT,
+            &on_node(&linked, manage::NOTE_PATH),
+            json!({ BODY_FIELD: BODY }),
+        ),
+        false => linked
+            .rig
+            .send(Method::GET, &linked.path(manage::COLLECTIONS_PATH), None),
+    };
+
+    refused(&reply, StatusCode::FORBIDDEN, NOT_MANAGING_KIND);
+}

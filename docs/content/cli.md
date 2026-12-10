@@ -41,7 +41,7 @@ caudra decisions purge --yes
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
-`stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_scope`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral`.
+`stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_placement`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral`.
 
 Labels are partial evidence, not a complete evaluation dataset. Tool-search actual-use labels and shell-effect observed-filesystem labels are not collected. Effect fields are a partial action record. A value of `none` does not prove that no advice or routing was applied. Redaction is best effort. Review exported states and question text before sharing them. See [decision engine advice](/docs/permissions/#decision-engine-advice) and [configuration](/docs/configuration/#decisions).
 
@@ -724,6 +724,14 @@ caudra project merge <from> <into> [--yes]
 ```
 
 Works on the [project](/docs/projects/) of the working directory, or of `--path <dir>`. `--json` prints JSON. `caudra project`, or `show`, prints the folder's project, how it was bound, and whether that is confirmed, or the projects Caudra suggests. `list` prints every project with its local folders, then the folders that wait for a project. `bind` binds the folder to a project named by id or by a name only one project has, and that binding is confirmed. `--marker` also writes [`.caudra/project.toml`](/docs/projects/#the-project-marker), and `--force` replaces a marker that names another project. `unbind` refuses every project for the folder until the next `bind`. `rename` changes the name or description of the folder's project. `merge` folds `<from>` into `<into>`, and the old id keeps working as another name for `<into>`. It asks first unless you add `--yes`.
+
+### `caudra memory`
+
+```bash
+caudra memory collections
+```
+
+Lists the shared memory collections this machine syncs. [Sync through a hub](/docs/memory/#sync-through-a-hub-experimental) is experimental. On a hub, it prints each collection it shares with the nodes that sync it. On a node, it prints each collection it mirrors with its hub, then each collection its hub refused to create, with the reason.
 
 ### `caudra index`
 

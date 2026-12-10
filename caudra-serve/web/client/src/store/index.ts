@@ -13,6 +13,7 @@ import type { CredentialsClient } from "@/credentials/fleet"
 import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
 import { mcpClient, type McpClient } from "@/mcp-servers/api"
+import { memoryClient, type MemoryClient } from "@/memory/api"
 import { modelsClient, type ModelsClient } from "@/models/api"
 import { usageClient, type UsageClient } from "@/usage/api"
 import { speedClient } from "@/speed/api"
@@ -130,6 +131,7 @@ export type AppState = ShellState &
     mcpClient: McpClient
     envClient: EnvClient
     libraryClient: LibraryClient
+    memoryClient: MemoryClient
     providersClient: ReturnType<typeof providersClient>
     usageClient: UsageClient
     speedClient: ReturnType<typeof speedClient>
@@ -173,6 +175,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     mcpClient: mcpClient(deps.fetch, deps.storage),
     envClient: envClient(deps.fetch, deps.storage),
     libraryClient: libraryClient(deps.fetch, deps.storage),
+    memoryClient: memoryClient(deps.fetch, deps.storage),
     providersClient: providersClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
     speedClient: speedClient(deps.fetch, deps.storage),

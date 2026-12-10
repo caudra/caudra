@@ -327,16 +327,10 @@ impl SessionSidecars {
             self.memory_pumps.clear();
             return;
         }
-        let collections = assembler
-            .memory_global()
-            .collections()
-            .iter()
-            .map(|global| &global.store);
         let mut kept = mem::take(&mut self.memory_pumps);
         self.memory_pumps = assembler
-            .memory_store()
-            .into_iter()
-            .chain(collections)
+            .memory_collections()
+            .stores()
             .map(|store| {
                 match kept
                     .iter()

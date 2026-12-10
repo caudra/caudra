@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use caudra_config::{AgentConfig, CompactionBuffer, MemoryConfig, ProfileToolPolicy};
+use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{AgentError, Message, Model, ModelPurpose, RequestOptions, ThinkingConfig};
 use caudra_storage::id::SessionRef;
@@ -34,7 +34,7 @@ use crate::mcp::config::McpServerStatus;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::prompt_preamble;
 use crate::memory::baseline::MemoryBaseline;
-use crate::memory::global::GlobalMemory;
+use crate::memory::collections::Collections;
 use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
@@ -42,6 +42,7 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile, TaskProf
 use crate::session::control::SessionSettings;
 use crate::template::{self, Vars};
 use crate::tools::execution::{configure_declared, execution_slots};
+use crate::tools::native::memory::{SHARED_RULE_OWNER, folder_rules};
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{
     DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolDefinitions, ToolFilter,
@@ -68,7 +69,6 @@ pub struct PreparedContext<'a> {
     tools: Cow<'a, Value>,
     messages: Cow<'a, [Message]>,
     cwd: PathBuf,
-    memory: MemoryConfig,
     inventory: ContextInventory,
 }
 
@@ -83,7 +83,6 @@ impl PreparedContext<'_> {
             tools: Cow::Owned(self.tools.into_owned()),
             messages: Cow::Owned(self.messages.into_owned()),
             cwd: self.cwd,
-            memory: self.memory,
             inventory: self.inventory,
         }
     }
@@ -103,7 +102,7 @@ impl PreparedContext<'_> {
     /// Reads the project's memory and counts the request.
     fn counted(self) -> (ContextPublisher, ContextSnapshot) {
         let mut inventory = self.inventory;
-        inventory.memory = ContextMemoryInventory::at(&self.cwd, &self.memory);
+        inventory.memory = ContextMemoryInventory::at(&self.cwd);
         let snapshot = ContextSnapshot::capture(ContextCapture {
             readiness: ContextReadiness::PreparedNextRequest,
             mode: &self.mode,
@@ -431,8 +430,20 @@ impl TurnAssembler {
         self.memory.store()
     }
 
-    pub fn memory_global(&self) -> &GlobalMemory {
-        self.memory.global()
+    pub fn memory_collections(&self) -> &Collections {
+        self.memory.collections()
+    }
+
+    /// Lets the tools work without asking in the folders of the shared
+    /// collections the session sees now, once they are no longer `before`:
+    /// a collection it stopped seeing loses its grant.
+    fn regrant_memory_folders(&self, before: &[PathBuf]) {
+        let now = self.memory.collections().shared_dirs();
+        if now != before {
+            self.base
+                .permissions
+                .replace_plugin_rules(SHARED_RULE_OWNER, folder_rules(now));
+        }
     }
 
     pub fn mode(&self) -> Arc<AgentMode> {
@@ -713,10 +724,12 @@ impl TurnAssembler {
             self.instructions.drift(current, epoch)
         };
         let origin = self.base.session_id.clone();
+        let shared_dirs = self.memory.collections().shared_dirs();
         let memory = self
             .memory
             .refresh(history, origin.as_ref().map(SessionRef::as_str), rebuild)
             .await;
+        self.regrant_memory_folders(&shared_dirs);
         self.install(mode, plan, &thinking, &route);
         for input in inputs.iter_mut() {
             if let Some(prompt) = &input.prompt {
@@ -791,7 +804,7 @@ impl TurnAssembler {
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();
         let memory_store = self.memory.store().cloned();
-        let recall_collections = self.memory.global().for_decisions().cloned().collect();
+        let recall_collections = self.memory.collections().for_decisions().cloned().collect();
         let mcp = self.mcp.clone();
         let local_tools = Arc::clone(&self.local_tools);
         let main_prefix = self.main_prefix.clone();
@@ -976,7 +989,6 @@ impl TurnAssembler {
             tools: Cow::Borrowed(&self.tools),
             messages,
             cwd: PathBuf::from(self.cwd()),
-            memory: self.base.config.memory.clone(),
             inventory,
         })
     }
@@ -1043,6 +1055,7 @@ impl ContextRefresh for TurnAssembler {
                 crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
                 crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
             );
+            let shared_dirs = self.memory.collections().shared_dirs();
             let mut memory = self.memory.clone();
             let origin = self.base.session_id.clone();
             let memory_notice = memory
@@ -1129,11 +1142,12 @@ impl ContextRefresh for TurnAssembler {
                 loaded_instructions: instructions.loaded().clone(),
                 task_environment: vars.clone(),
                 memory_store: memory.store().cloned(),
-                recall_collections: memory.global().for_decisions().cloned().collect(),
+                recall_collections: memory.collections().for_decisions().cloned().collect(),
             };
             self.base.task_environment = vars;
             self.instructions = instructions;
             self.memory = memory;
+            self.regrant_memory_folders(&shared_dirs);
             self.tools = tools;
             self.hosted = definitions.hosted;
             self.mcp = self

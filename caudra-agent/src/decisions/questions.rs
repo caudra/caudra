@@ -41,12 +41,12 @@ pub(crate) static LEARNING_SALIENCE: LazyLock<Option<QuestionSet>> = LazyLock::n
     )
 });
 
-/// The choices every note has; [`super::memory_scope::questions`] adds one per
-/// visible collection.
-pub(crate) static MEMORY_SCOPE: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+/// The choices every note has; [`super::memory_placement::questions`]
+/// describes them and adds one per visible shared collection.
+pub(crate) static MEMORY_PLACEMENT: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
     embedded(
-        "memory_scope.v1",
-        include_str!("questions/memory_scope.json"),
+        "memory_placement.v1",
+        include_str!("questions/memory_placement.json"),
     )
 });
 
@@ -94,9 +94,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_DUPLICATES, MEMORY_NUDGE, MEMORY_SCOPE,
-        MEMORY_STILL_TRUE, MEMORY_VOLATILITY, PERMISSION, QUESTION_TOOL_NUDGE, QuestionSet,
-        SHELL_EFFECT, SKILL_CANDIDATE, SUBAGENT, TODO_NUDGE,
+        CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_DUPLICATES, MEMORY_NUDGE,
+        MEMORY_PLACEMENT, MEMORY_STILL_TRUE, MEMORY_VOLATILITY, PERMISSION, QUESTION_TOOL_NUDGE,
+        QuestionSet, SHELL_EFFECT, SKILL_CANDIDATE, SUBAGENT, TODO_NUDGE,
     };
     use crate::agent::GOAL_MET_QUESTION;
     use crate::agent::subagent::DIFFICULTY_QUESTION;
@@ -104,7 +104,7 @@ mod tests {
     use crate::decisions::learning_salience::QUESTION as SALIENCE;
     use crate::decisions::memory_dream::{RELATION, STILL_TRUE, VOLATILE};
     use crate::decisions::memory_nudge::QUESTION as CORRECTION;
-    use crate::decisions::memory_scope::QUESTION as SCOPE;
+    use crate::decisions::memory_placement::QUESTION as PLACEMENT;
     use crate::decisions::permission::FLAGS;
     use crate::decisions::question_tool_nudge::QUESTION;
     use crate::decisions::shell_effect::{CHANGES_SYSTEM, WRITES};
@@ -121,7 +121,7 @@ mod tests {
     #[test_case(&QUESTION_TOOL_NUDGE, &[(QUESTION, QuestionType::Noul)]; "question_tool_nudge")]
     #[test_case(&MEMORY_NUDGE, &[(CORRECTION, QuestionType::Noul)]; "memory_nudge")]
     #[test_case(&LEARNING_SALIENCE, &[(SALIENCE, QuestionType::Score)]; "learning_salience")]
-    #[test_case(&MEMORY_SCOPE, &[(SCOPE, QuestionType::Choice)]; "memory_scope")]
+    #[test_case(&MEMORY_PLACEMENT, &[(PLACEMENT, QuestionType::Choice)]; "memory_placement")]
     #[test_case(&MEMORY_VOLATILITY, &[(VOLATILE, QuestionType::Noul)]; "memory_volatility")]
     #[test_case(&MEMORY_STILL_TRUE, &[(STILL_TRUE, QuestionType::Choice)]; "memory_still_true")]
     #[test_case(&MEMORY_DUPLICATES, &[(RELATION, QuestionType::Choice)]; "memory_duplicates")]

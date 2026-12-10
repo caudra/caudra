@@ -15,7 +15,6 @@ use std::ops::Range;
 
 use thiserror::Error;
 
-use super::global;
 use super::index::{ROW_PREFIX, row_size};
 
 /// Most bytes a line of the tree holds.
@@ -589,13 +588,6 @@ impl Block {
         let start = DOCS.into_iter().filter_map(|doc| system.find(doc)).min()?;
         let close = start + system[start..].find(CLOSE_LINE)?;
         Some(start..close + CLOSE_LINE.len())
-    }
-
-    /// Where the whole memory view sits in a system prompt: the block and
-    /// the global part after it.
-    pub fn view_range(system: &str) -> Option<Range<usize>> {
-        let block = Self::range(system)?;
-        Some(block.start..block.end + global::extent(&system[block.end..]))
     }
 }
 

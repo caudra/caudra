@@ -31,6 +31,11 @@ impl AnchoredDir {
         self.root.join(&self.below)
     }
 
+    /// The directory the folder is anchored at.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Whether the folder exists, reached through no link.
     pub fn exists(&self) -> io::Result<bool> {
         match imp::open_dir(self, false) {

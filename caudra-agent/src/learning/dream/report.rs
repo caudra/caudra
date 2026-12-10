@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use caudra_config::LearningTarget;
 use caudra_storage::learning::LearningEdit;
+use caudra_storage::memory_collections::{Collection, LOCAL_COLLECTION};
 use caudra_storage::memory_groups::{BodyChange, Expected, Holds, NoteChange};
 use caudra_storage::memory_journal::EntryOrigin;
 use regex::Regex;
@@ -15,10 +16,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::anchors::{LINE_SUFFIX, git_status, volatile};
+use super::collections::{self, CollectionChange, CollectionGround};
 use super::index::{PlannedIndex, is_index};
 use super::{MARKDOWN_SUFFIX, Place, ShownNote};
 use crate::learning::apply::{
-    BAD_NAME, Dropped, EMPTY, Evidence, MAX_NOTE_BYTES, NO_EVIDENCE, SECRET, TOO_LONG,
+    BAD_NAME, COLLECTION_TARGET, CollectionItem, Dropped, EMPTY, Evidence, MAX_NOTE_BYTES,
+    NO_EVIDENCE, NOT_VISIBLE, SECRET, TOO_LONG,
 };
 use crate::learning::problem;
 use crate::learning::skills::{self, SkillItem, SkillRemoval};
@@ -41,6 +44,9 @@ pub const TOUCHED: &str = "names a note an earlier operation changed";
 pub const OVER_CAP: &str = "over the operation cap";
 pub const MALFORMED: &str = "not a valid operation";
 pub const TWO_PLACES: &str = "merges notes from different places";
+pub const SAME_PLACE: &str = "moves a note to where it is";
+pub const MIRRORED_TARGET: &str =
+    "only a project's own note may move into a collection mirrored from a hub";
 pub const EXISTS: &str = "would overwrite a note the dream was not shown";
 pub const BAD_CUES: &str = "cue words must be 1 to 8 short single-line words";
 pub const UNSUPPORTED: &str = "cites no history that bears on it";
@@ -86,11 +92,21 @@ pub static OUTPUT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                     "properties": {
                         "op": {
                             "type": "string",
-                            "enum": ["revise", "merge", "retire", "confirm", "keywords", "index"],
+                            "enum": [
+                                "revise", "merge", "retire", "confirm", "keywords", "index",
+                                "move", "create_collection", "edit_collection",
+                                "retire_collection",
+                            ],
                         },
                         "name": {"type": "string"},
-                        "from": strings,
+                        "from": {"type": ["array", "string"], "items": {"type": "string"}},
+                        "to": {"type": "string"},
                         "into": {"type": "string"},
+                        "description": {"type": "string"},
+                        "belongs": {"type": "string"},
+                        "excludes": {"type": "string"},
+                        "sensitive": {"type": "boolean"},
+                        "everywhere": {"type": "boolean"},
                         "content": {"type": "string"},
                         "cues": strings,
                         "evidence": strings,
@@ -152,7 +168,7 @@ pub struct Unresolved {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "op", rename_all = "lowercase")]
+#[serde(tag = "op", rename_all = "snake_case")]
 enum Op {
     Revise {
         name: String,
@@ -181,6 +197,31 @@ enum Op {
         name: String,
         cues: Vec<String>,
     },
+    /// Moves note `name` from collection `from` to collection `to`, either
+    /// of them `local` for the project's own memory.
+    Move {
+        name: String,
+        from: String,
+        to: String,
+        #[serde(default)]
+        evidence: Vec<String>,
+    },
+    CreateCollection(CollectionItem),
+    EditCollection {
+        name: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        belongs: Option<String>,
+        #[serde(default)]
+        excludes: Option<String>,
+        /// Only ever marks the collection sensitive.
+        #[serde(default)]
+        sensitive: bool,
+    },
+    RetireCollection {
+        name: String,
+    },
 }
 
 impl Op {
@@ -189,8 +230,22 @@ impl Op {
             Self::Revise { name, .. }
             | Self::Retire { name, .. }
             | Self::Confirm { name, .. }
-            | Self::Keywords { name, .. } => name.clone(),
+            | Self::Keywords { name, .. }
+            | Self::Move { name, .. }
+            | Self::EditCollection { name, .. }
+            | Self::RetireCollection { name } => name.clone(),
             Self::Merge { into, .. } => into.clone(),
+            Self::CreateCollection(item) => item.name.clone(),
+        }
+    }
+
+    /// What a dropped operation is filed under.
+    fn target(&self) -> &'static str {
+        match self {
+            Self::CreateCollection(_)
+            | Self::EditCollection { .. }
+            | Self::RetireCollection { .. } => COLLECTION_TARGET,
+            _ => LearningTarget::Memory.as_str(),
         }
     }
 }
@@ -235,6 +290,22 @@ pub enum OpKind {
     Retire,
     Confirm,
     Keywords,
+    Move,
+    CreateCollection,
+    EditCollection,
+    RetireCollection,
+}
+
+impl OpKind {
+    /// When an operation of this kind applies: a collection is created
+    /// before notes move into it, and retired once they moved out.
+    fn order(self) -> u8 {
+        match self {
+            Self::CreateCollection => 0,
+            Self::RetireCollection => 2,
+            _ => 1,
+        }
+    }
 }
 
 /// One checked operation: the notes it changes in one place, as one group,
@@ -247,8 +318,13 @@ pub struct PlannedOp {
     pub edits: Vec<LearningEdit>,
     pub evidence: Vec<String>,
     /// It changes a note edited outside Caudra or brought back by a revert,
-    /// so it waits for the user to accept it rather than applying.
+    /// or a collection an operator changed since a dream last took it, so
+    /// it waits for the user to accept it rather than applying.
     pub proposal: bool,
+    /// Where a move writes its note, and the change it makes there.
+    pub arrival: Option<(Place, NoteChange)>,
+    /// What a collection operation changes in the collection's row.
+    pub collection: Option<CollectionChange>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -261,8 +337,12 @@ pub struct DreamPlan {
 }
 
 /// Checks each operation against `shown`, the notes the run was given by
-/// address, and `exists`, every live address in the places it dreams over.
-/// An operation that fails a check is dropped whole and the rest stand. The
+/// address, `exists`, every live address in the places it dreams over, and
+/// `collections`, the collections it sees. An operation that fails a check
+/// is dropped whole and the rest stand. A new collection stands only when
+/// at least [`MIN_COLLECTION_NOTES`](crate::learning::apply::MIN_COLLECTION_NOTES)
+/// notes move into it, and a retired one only when the run's operations
+/// leave it empty. Collections are created first and retired last. The
 /// `index` operation is counted and left to [`super::index::validate`].
 pub fn validate(
     report: &DreamReport,
@@ -270,6 +350,7 @@ pub fn validate(
     exists: &HashSet<String>,
     evidence: &Evidence,
     files: &HashSet<String>,
+    collections: &CollectionGround,
 ) -> DreamPlan {
     let mut plan = DreamPlan::default();
     let unresolved: HashSet<&str> = report
@@ -277,23 +358,41 @@ pub fn validate(
         .iter()
         .map(|unresolved| unresolved.name.as_str())
         .collect();
+    let ops: Vec<Result<Op, String>> = report
+        .ops
+        .iter()
+        .filter(|raw| !is_index(raw))
+        .map(|raw| serde_json::from_value::<Op>(raw.clone()).map_err(|_| raw.to_string()))
+        .collect();
+    let creating: HashSet<String> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Ok(Op::CreateCollection(item)) => Some(item.name.trim().to_owned()),
+            _ => None,
+        })
+        .collect();
+    let ground = Ground {
+        shown,
+        exists,
+        evidence,
+        files,
+        collections,
+        creating: &creating,
+    };
+    plan.proposed = report.ops.len();
     let mut touched: HashSet<String> = HashSet::new();
-    for raw in &report.ops {
-        plan.proposed += 1;
-        if is_index(raw) {
-            continue;
-        }
-        let op = match serde_json::from_value::<Op>(raw.clone()) {
+    for op in ops {
+        let op = match op {
             Ok(op) => op,
-            Err(_) => {
-                plan.dropped.push(dropped(&raw.to_string(), MALFORMED));
+            Err(raw) => {
+                plan.dropped.push(dropped(&raw, MALFORMED));
                 continue;
             }
         };
         let checked =
             match plan.ops.len() >= MAX_OPS {
                 true => Err(OVER_CAP),
-                false => check(&op, shown, exists, evidence, files, &touched).and_then(|planned| {
+                false => check(&op, &ground, &touched).and_then(|planned| {
                     match planned.changes.iter().any(|change| {
                         unresolved.contains(planned.place.address(&change.name).as_str())
                     }) {
@@ -317,7 +416,7 @@ pub fn validate(
                 }
                 let foreign = matches!(
                     planned.kind,
-                    OpKind::Revise | OpKind::Merge | OpKind::Retire
+                    OpKind::Revise | OpKind::Merge | OpKind::Retire | OpKind::Move
                 ) && planned.changes.iter().any(|change| {
                     shown
                         .get(&planned.place.address(&change.name))
@@ -330,7 +429,7 @@ pub fn validate(
                             )
                         })
                 });
-                planned.proposal = lossy || foreign || status_from_files;
+                planned.proposal |= lossy || foreign || status_from_files;
                 touched.extend(planned.edits.iter().map(|edit| edit.path.clone()));
                 touched.extend(
                     planned
@@ -340,10 +439,25 @@ pub fn validate(
                 );
                 plan.ops.push(planned);
             }
-            Err(reason) => plan.dropped.push(dropped(&op.label(), reason)),
+            Err(reason) => plan
+                .dropped
+                .push(Dropped::filed(op.target(), &op.label(), reason)),
         }
     }
+    collections::settle(&mut plan, exists, collections);
+    plan.ops.sort_by_key(|op| op.kind.order());
     plan
+}
+
+/// What one operation is checked against.
+struct Ground<'a> {
+    shown: &'a HashMap<String, ShownNote>,
+    exists: &'a HashSet<String>,
+    evidence: &'a Evidence,
+    files: &'a HashSet<String>,
+    collections: &'a CollectionGround,
+    /// The names the report's `create_collection` operations give.
+    creating: &'a HashSet<String>,
 }
 
 /// Whether the note `edits` write drops much of what the notes they replace
@@ -403,12 +517,17 @@ fn dropped(item: &str, reason: &str) -> Dropped {
 /// `confirm` as history does.
 fn check(
     op: &Op,
-    shown: &HashMap<String, ShownNote>,
-    exists: &HashSet<String>,
-    evidence: &Evidence,
-    files: &HashSet<String>,
+    ground: &Ground<'_>,
     touched: &HashSet<String>,
 ) -> Result<PlannedOp, &'static str> {
+    let Ground {
+        shown,
+        exists,
+        evidence,
+        files,
+        collections,
+        creating,
+    } = ground;
     let note = |address: &String| -> Result<&ShownNote, &'static str> {
         if touched.contains(address) {
             return Err(TOUCHED);
@@ -445,6 +564,8 @@ fn check(
                 edits: vec![edit(note, Some(content), &cited)],
                 evidence: cited,
                 proposal: false,
+                arrival: None,
+                collection: None,
             })
         }
         Op::Merge {
@@ -514,6 +635,8 @@ fn check(
                 edits,
                 evidence: cited,
                 proposal: false,
+                arrival: None,
+                collection: None,
             })
         }
         Op::Retire { name, evidence } => {
@@ -529,6 +652,8 @@ fn check(
                 edits: vec![edit(note, None, &cited)],
                 evidence: cited,
                 proposal: false,
+                arrival: None,
+                collection: None,
             })
         }
         Op::Confirm { name, evidence } => {
@@ -553,6 +678,8 @@ fn check(
                 edits: Vec::new(),
                 evidence: cited,
                 proposal: false,
+                arrival: None,
+                collection: None,
             })
         }
         Op::Keywords { name, cues } => {
@@ -580,8 +707,89 @@ fn check(
                 }],
                 evidence: Vec::new(),
                 proposal: false,
+                arrival: None,
+                collection: None,
             })
         }
+        Op::Move {
+            name,
+            from,
+            to,
+            evidence,
+        } => {
+            let from = place_named(from)?;
+            let note = note(&from.address(name))?;
+            let to = place_named(to)?;
+            if to == from {
+                return Err(SAME_PLACE);
+            }
+            if let Place::Collection(collection) = &to {
+                match collections.rows.get(collection) {
+                    Some(seen) if seen.mirrored && from != Place::Project => {
+                        return Err(MIRRORED_TARGET);
+                    }
+                    Some(_) => {}
+                    None if creating.contains(collection.as_str()) => {}
+                    None => return Err(NOT_VISIBLE),
+                }
+            }
+            if exists.contains(&to.address(&note.name)) {
+                return Err(EXISTS);
+            }
+            let cited = cited(evidence);
+            let mut edits = vec![edit(note, None, &cited)];
+            edits.push(LearningEdit {
+                target: LearningTarget::Memory.as_str().to_owned(),
+                path: to.address(&note.name),
+                before: None,
+                after: Some(note.body.clone()),
+                evidence: evidence_json(&cited),
+            });
+            let arrival = NoteChange {
+                name: note.name.clone(),
+                expected: Expected {
+                    body: Holds::Absent,
+                    cues: None,
+                },
+                body: BodyChange::Write(note.body.clone()),
+                cues: None,
+                verified: None,
+            };
+            Ok(PlannedOp {
+                kind: OpKind::Move,
+                proposal: collections.held(&from, &to),
+                place: from,
+                changes: vec![remove(note)],
+                edits,
+                evidence: cited,
+                arrival: Some((to, arrival)),
+                collection: None,
+            })
+        }
+        Op::CreateCollection(item) => collections::check_create(item, collections),
+        Op::EditCollection {
+            name,
+            description,
+            belongs,
+            excludes,
+            sensitive,
+        } => collections::check_edit(
+            name,
+            [description, belongs, excludes].map(Option::as_deref),
+            *sensitive,
+            collections,
+        ),
+        Op::RetireCollection { name } => collections::check_retire(name, collections),
+    }
+}
+
+/// The place a move names as `local` or a collection's name.
+fn place_named(name: &str) -> Result<Place, &'static str> {
+    match name.trim() {
+        LOCAL_COLLECTION => Ok(Place::Project),
+        name => Collection::new(name)
+            .map(Place::Collection)
+            .map_err(|_| NOT_VISIBLE),
     }
 }
 

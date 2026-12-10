@@ -121,21 +121,6 @@ const UPDATE_SUBS: &[Subcommand] = &[Subcommand::new(
     LEAF,
 )];
 
-const COLLECTION_NAME: &[Arg] =
-    &[Arg::value("collection", "A global memory collection's name", None).required()];
-const MEMORY_SUBS: &[Subcommand] = &[
-    Subcommand::new(
-        words::ACCEPT_ARG,
-        "Sync a collection the hub shares into this machine's",
-        Node::args(COLLECTION_NAME),
-    ),
-    Subcommand::new(
-        words::LEAVE_ARG,
-        "Stop syncing a collection. Its notes stay",
-        Node::args(COLLECTION_NAME),
-    ),
-];
-
 const TASK_ID: &[Arg] = &[Arg::value("id", "A task id", Some(Source::Tasks)).required()];
 const TASK_OR_SHELL_ID: &[Arg] =
     &[Arg::value("id", "A task or shell id", Some(Source::TasksOrShells)).required()];
@@ -517,7 +502,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand::new(
         "/memory",
         "Inspect project memory: the view, its summary tree, and the notes",
-        Node::with(MEMORY_SUBS, &[]),
+        LEAF,
     ),
     BuiltinCommand::new(
         "/learn",

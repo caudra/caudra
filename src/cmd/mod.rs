@@ -449,17 +449,16 @@ fn resolve_config(
 }
 
 /// Notes live outside the project, where every effectful tool would otherwise
-/// prompt. Registered under a reserved owner so a plugin reload replaces these
-/// rules rather than stacking duplicates.
+/// prompt. Registered under reserved owners so a plugin reload replaces these
+/// rules rather than stacking duplicates, and a run without global memory can
+/// withhold the shared collections' ones.
 fn install_native_permission_rules(
     plugin_rules: &caudra_agent::permissions::PluginRuleStore,
     cwd: &Path,
-    memory: &caudra_config::MemoryConfig,
 ) {
-    plugin_rules.replace(
-        caudra_agent::tools::native::memory::RULE_OWNER,
-        caudra_agent::tools::native::memory::permission_rules(cwd, memory),
-    );
+    for (owner, rules) in caudra_agent::tools::native::memory::permission_rules(cwd) {
+        plugin_rules.replace(owner, rules);
+    }
 }
 
 /// A linked worktree's one-time import of the notes and plans it kept before
@@ -716,7 +715,7 @@ pub fn dispatch(
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
-        Some(Command::Memory { action }) => return memory::run(action, &cli).map(Finish::Exit),
+        Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
         Some(Command::Auth { action }) => {

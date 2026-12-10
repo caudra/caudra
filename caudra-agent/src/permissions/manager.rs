@@ -247,6 +247,8 @@ pub struct PermissionManager {
     pub(super) project: Mutex<ProjectContext>,
     pub(super) policy: Option<Arc<SharedPermissionState>>,
     pub(super) plugin_rules: Arc<PluginRuleStore>,
+    /// Owners in `plugin_rules` whose rules this manager leaves out.
+    pub(super) withheld_plugin_rules: Vec<&'static str>,
     patterns: Arc<Mutex<BTreeMap<PathBuf, PatternDiscovery>>>,
     pattern_dismissals: Arc<Mutex<PatternDismissals>>,
     /// The session's autopilot, which every agent sharing this manager asks.
@@ -440,6 +442,7 @@ impl PermissionManager {
             project: Mutex::new(project),
             policy,
             plugin_rules,
+            withheld_plugin_rules: Vec::new(),
             patterns: Arc::default(),
             pattern_dismissals: Arc::new(Mutex::new(pattern_dismissals)),
             autopilot: RwLock::new(None),
@@ -555,6 +558,7 @@ impl PermissionManager {
             project: Mutex::new(project),
             policy: self.policy.clone(),
             plugin_rules: Arc::clone(&self.plugin_rules),
+            withheld_plugin_rules: self.withheld_plugin_rules.clone(),
             patterns: Arc::clone(&self.patterns),
             pattern_dismissals: Arc::clone(&self.pattern_dismissals),
             autopilot: RwLock::new(None),
@@ -588,6 +592,19 @@ impl PermissionManager {
             manager.state_dir(),
         );
         manager
+    }
+
+    /// This manager, and every fork of it, without the rules `owner`
+    /// registered in the plugin rule store.
+    pub fn withholding_plugin_rules(mut self, owner: &'static str) -> Self {
+        self.withheld_plugin_rules.push(owner);
+        self
+    }
+
+    /// Replaces the rules `owner` registered in the plugin rule store, which
+    /// every manager sharing that store sees.
+    pub fn replace_plugin_rules(&self, owner: &str, rules: Vec<PermissionRule>) {
+        self.plugin_rules.replace(owner, rules);
     }
 
     /// Every decision a call site asks for names the canonical project, which
@@ -1551,6 +1568,24 @@ mod tests {
         for manager in [&mgr, &fork] {
             let request = legacy_request(manager, ToolKey::native("edit"), &[PLUGIN_EDIT_PATH]);
             assert!(allows_without_prompt(manager, &request));
+        }
+    }
+
+    #[test]
+    fn withheld_plugin_rules_stay_out_of_the_manager_and_its_forks() {
+        const WITHHELD: &str = "memory-shared";
+        let store = Arc::new(PluginRuleStore::default());
+        let mgr = PermissionManager::new_nonpersistent(
+            PermissionsConfig::default(),
+            PathBuf::from("/tmp"),
+            Arc::clone(&store),
+        )
+        .withholding_plugin_rules(WITHHELD);
+        let fork = mgr.fork();
+        store.replace(WITHHELD, vec![plugin_edit_rule("/x/**", Effect::Allow)]);
+        for manager in [&mgr, &fork] {
+            let request = legacy_request(manager, ToolKey::native("edit"), &[PLUGIN_EDIT_PATH]);
+            assert!(!allows_without_prompt(manager, &request));
         }
     }
 

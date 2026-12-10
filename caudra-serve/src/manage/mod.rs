@@ -14,6 +14,7 @@ pub(crate) mod library;
 pub(crate) mod limits;
 pub(crate) mod logins;
 pub(crate) mod mcp;
+pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod providers;
 pub(crate) mod settings;
@@ -42,7 +43,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 28] = [
+const OPERATIONS: [&str; 30] = [
     credentials::READ_OPERATION,
     credentials::REFRESH_OPERATION,
     credentials::WRITE_OPERATION,
@@ -69,6 +70,8 @@ const OPERATIONS: [&str; 28] = [
     env::REVEAL_OPERATION,
     library::READ_OPERATION,
     library::WRITE_OPERATION,
+    memory::READ_OPERATION,
+    memory::WRITE_OPERATION,
     providers::READ_OPERATION,
     providers::WRITE_OPERATION,
 ];
@@ -76,7 +79,7 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 51] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 58] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
@@ -163,6 +166,21 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 51] = [
         library::ENTRY_PATH,
         library::WRITE_OPERATION,
     ),
+    (
+        Method::GET,
+        memory::COLLECTIONS_PATH,
+        memory::READ_OPERATION,
+    ),
+    (Method::GET, memory::COLLECTION_PATH, memory::READ_OPERATION),
+    (
+        Method::PATCH,
+        memory::COLLECTION_PATH,
+        memory::WRITE_OPERATION,
+    ),
+    (Method::GET, memory::NOTE_PATH, memory::READ_OPERATION),
+    (Method::PUT, memory::NOTE_PATH, memory::WRITE_OPERATION),
+    (Method::DELETE, memory::NOTE_PATH, memory::WRITE_OPERATION),
+    (Method::POST, memory::BULK_PATH, memory::WRITE_OPERATION),
     (
         Method::GET,
         providers::PROVIDERS_PATH,
@@ -339,6 +357,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(mcp::routes())
         .merge(env::routes())
         .merge(library::routes())
+        .merge(memory::routes())
         .merge(providers::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
@@ -449,7 +468,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 28] = [
+    const OPERATIONS: [&str; 30] = [
         "credentials.read",
         "credentials.refresh",
         "credentials.write",
@@ -476,6 +495,8 @@ mod tests {
         "env.reveal",
         "library.read",
         "library.write",
+        "memory.read",
+        "memory.write",
         "providers.read",
         "providers.write",
     ];
@@ -571,6 +592,14 @@ mod tests {
     #[test_case(Method::GET, "manage/library/skills/review", "library.read" ; "library_read")]
     #[test_case(Method::PUT, "manage/library/profiles/review", "library.write" ; "library_save")]
     #[test_case(Method::DELETE, "manage/library/commands/review", "library.write" ; "library_delete")]
+    #[test_case(Method::GET, "manage/memory/collections", "memory.read" ; "memory_list")]
+    #[test_case(Method::GET, "manage/memory/collections/team", "memory.read" ; "memory_read")]
+    #[test_case(Method::PATCH, "manage/memory/collections/team", "memory.write" ; "memory_describe")]
+    #[test_case(Method::GET, "manage/memory/collections/team/notes/release.md", "memory.read" ; "memory_note_read")]
+    #[test_case(Method::PUT, "manage/memory/collections/team/notes/release.md", "memory.write" ; "memory_note_write")]
+    #[test_case(Method::DELETE, "manage/memory/collections/team/notes/release.md", "memory.write" ; "memory_note_delete")]
+    #[test_case(Method::POST, "manage/memory/bulk", "memory.write" ; "memory_bulk")]
+    #[test_case(Method::DELETE, "manage/memory/collections/team", UNKNOWN ; "memory_collection_delete_is_the_hubs")]
     #[test_case(Method::GET, "manage/providers", "providers.read" ; "providers_list")]
     #[test_case(Method::GET, "manage/provider-schema", "providers.read" ; "providers_schema")]
     #[test_case(Method::PUT, "manage/providers/schema", "providers.write" ; "a_provider_named_schema")]

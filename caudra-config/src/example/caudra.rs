@@ -8,7 +8,7 @@ use crate::experimental::{Feature, FeatureFlags};
 use crate::files::{self, CONFIG_FILES};
 use crate::images::{IMAGES_TABLE, ImagesConfig};
 use crate::link::LINK_TABLE;
-use crate::memory::{COLLECTIONS_TABLE, MEMORY_TABLE, MemoryConfig};
+use crate::memory::{MEMORY_TABLE, MemoryConfig};
 use crate::models::ModelsConfig;
 use crate::projects::{PROJECTS_TABLE, ProjectsConfig};
 use crate::push::{PUSH_TABLE, PushConfig};
@@ -89,11 +89,8 @@ const CONNECT_ABOUT: &str = "Whether `caudra serve` keeps a tunnel to a relay op
 const PUSH_ABOUT: &str = "Where `caudra serve` may send push notifications to the mobile apps. \
      It needs `push = true` under [experimental]. Only the global caudra.toml may hold this \
      table, and a change applies when the server starts.";
-const MEMORY_ABOUT: &str = "Global memory: where its collections live, and whether the \
-     decision engine may read them. Only the global caudra.toml may hold this table.";
-const COLLECTIONS_ABOUT: &str = "One rule per element. A project sees every collection whose \
-     rule matches its root, in file order, and writes to the first; a project no rule matches \
-     sees `default`.";
+const MEMORY_ABOUT: &str = "The topic index at the head of a project's memory view. Only the \
+     global caudra.toml may hold this table.";
 const PROJECTS_ABOUT: &str = "How this machine ties its folders to projects that hold across \
      checkouts and machines. Only the global caudra.toml may hold this table.";
 const CODE_INTEL_ABOUT: &str = "Syntax diagnostics and name-based navigation, built in and \
@@ -212,11 +209,6 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed(CONNECT_TABLE.into()), ConnectConfig::FIELDS).about(CONNECT_ABOUT),
         Table::of(Header::Fixed(PUSH_TABLE.into()), PushConfig::FIELDS).about(PUSH_ABOUT),
         Table::of(Header::Fixed(MEMORY_TABLE.into()), MemoryConfig::FIELDS).about(MEMORY_ABOUT),
-        Table::of(
-            Header::RecordArray(COLLECTIONS_TABLE.into()),
-            MemoryConfig::COLLECTION_FIELDS,
-        )
-        .about(COLLECTIONS_ABOUT),
         Table::of(Header::Fixed(PROJECTS_TABLE.into()), ProjectsConfig::FIELDS)
             .about(PROJECTS_ABOUT),
         Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),

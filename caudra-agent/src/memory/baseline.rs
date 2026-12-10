@@ -7,6 +7,7 @@
 //! where the prompt is cold anyway: at runtime start, on a change of
 //! directory, and when a new compaction summary heads the conversation.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -19,9 +20,9 @@ use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{EntryMeta, EntryOrigin};
 use tracing::warn;
 
-use super::global::{self, GlobalMemory, Section};
+use super::collections::Collections;
 use super::store::{MemoryStore, leaf_kind};
-use super::tree::{Block, Part, VIEW};
+use super::tree::{Block, Part};
 use crate::agent::{History, last_announced};
 use crate::prompt::{
     ENTRIES_SLOT, MEMORY_REFRESHED_PROMPT, MEMORY_UPDATED_MARKER, MEMORY_UPDATED_PROMPT,
@@ -29,68 +30,37 @@ use crate::prompt::{
 
 const MAX_ROWS: usize = 20;
 const MAX_ROWS_BYTES: usize = 4 * 1024;
-const GLOBAL_ROW_PREFIX: &str = "[global ";
+const COLLECTION_ROW_PREFIX: &str = "[";
 
 #[derive(Clone, Default)]
 pub struct MemoryBaseline {
-    store: Option<Arc<MemoryStore>>,
-    global: GlobalMemory,
+    collections: Collections,
     view: Option<String>,
-    /// How many entries the view accounts for.
+    /// How many of the project's entries the view accounts for.
     through: u64,
-    /// The same for each visible collection, in [`GlobalMemory`] order.
-    global_through: Vec<u64>,
+    /// The same for each shared collection.
+    shared_through: HashMap<Collection, u64>,
     key: Option<ItemId>,
     /// Whether the view opens with the project's topic index.
     index: bool,
 }
 
-/// The bytes of the view the project's lines get once the collections'
-/// `sections` took theirs.
-pub fn project_room(sections: &[Section]) -> usize {
-    let global_size: usize = sections
-        .iter()
-        .filter_map(|section| section.block.as_ref())
-        .map(Block::size)
-        .sum();
-    VIEW.saturating_sub(global_size)
-}
-
 impl MemoryBaseline {
-    /// Takes the view as it is now: the collections' lines first, then the
-    /// project's in the room they leave, headed by its topic index when
-    /// `index`. Reads the disk and the database. The index changes only
-    /// here, where the prompt is rebuilt anyway, and never in a reminder.
-    pub fn adopt(
-        store: Option<Arc<MemoryStore>>,
-        global: GlobalMemory,
-        key: Option<ItemId>,
-        index: bool,
-    ) -> Self {
-        let sections = global.view();
-        let room = project_room(&sections);
-        let block = store.as_deref().and_then(|store| {
-            if let Err(error) = store.reconcile() {
-                warn!(scope = store.scope(), %error, "memory notes not reconciled");
-            }
-            match index {
-                true => store.view_indexed(room),
-                false => store.view_within(room),
-            }
-            .inspect_err(|error| warn!(scope = store.scope(), %error, "memory view unavailable"))
-            .ok()
-        });
-        let view = block.as_ref().map(|block| {
-            let mut view = block.render();
-            view.extend(global::render(&sections));
-            view
-        });
+    /// Takes the view as it is now, the project's lines headed by its topic
+    /// index when `index`. Reads the disk and the database. The index
+    /// changes only here, where the prompt is rebuilt anyway, and never in a
+    /// reminder.
+    pub fn adopt(collections: Collections, key: Option<ItemId>, index: bool) -> Self {
+        let view = collections.view(index);
         Self {
-            through: block.as_ref().map_or(0, Block::through),
-            global_through: sections.iter().map(|section| section.through).collect(),
-            view,
-            store,
-            global,
+            through: view.local.as_ref().map_or(0, Block::through),
+            shared_through: view
+                .sections
+                .iter()
+                .map(|section| (section.collection.clone(), section.through))
+                .collect(),
+            view: view.render(),
+            collections,
             key,
             index,
         }
@@ -101,18 +71,20 @@ impl MemoryBaseline {
     }
 
     pub fn store(&self) -> Option<&Arc<MemoryStore>> {
-        self.store.as_ref()
+        self.collections.local()
     }
 
-    pub fn global(&self) -> &GlobalMemory {
-        &self.global
+    pub fn collections(&self) -> &Collections {
+        &self.collections
     }
 
     /// The `# Memory updated` reminder this turn carries: the entries other
     /// sessions wrote since the view was taken, the withdrawal of an earlier
-    /// reminder once the view covers it, or `None`. Takes the view again
-    /// first when `key` moved. `announced` is the transcript's last memory
-    /// reminder. Reads the disk and the database.
+    /// reminder once the view covers it, or `None`. Takes the view again,
+    /// of the collections opened again, first when `key` moved, and
+    /// otherwise first drops each shared collection the session no longer
+    /// sees. `announced` is the transcript's last memory reminder. Reads the
+    /// disk and the database.
     pub fn drift(
         &mut self,
         key: Option<ItemId>,
@@ -120,35 +92,33 @@ impl MemoryBaseline {
         announced: Option<&str>,
     ) -> Option<String> {
         if key != self.key {
-            *self = Self::adopt(
-                self.store.take(),
-                mem::take(&mut self.global),
-                key,
-                self.index,
-            );
+            *self = Self::adopt(mem::take(&mut self.collections).reopened(), key, self.index);
         } else {
-            let collections = self.global.collections().iter().map(|global| &global.store);
-            for store in self.store.iter().chain(collections) {
+            self.collections.revisit();
+            for store in self.collections.stores() {
                 if let Err(error) = store.reconcile() {
                     warn!(scope = store.scope(), %error, "memory notes not reconciled");
                 }
             }
         }
-        let store = self.store.as_deref()?;
+        let store = self.collections.local()?;
         let mut foreign: Vec<(Option<&Collection>, EntryMeta)> =
             foreign_entries(store, self.through, session)?
                 .into_iter()
                 .map(|meta| (None, meta))
                 .collect();
-        for (global, through) in self.global.collections().iter().zip(&self.global_through) {
-            if !global.store.available() {
+        for shared in self.collections.shared() {
+            let Some(through) = self.shared_through.get(&shared.collection) else {
+                continue;
+            };
+            if !shared.store.available() {
                 continue;
             }
-            let entries = foreign_entries(&global.store, *through, session).unwrap_or_default();
+            let entries = foreign_entries(&shared.store, *through, session).unwrap_or_default();
             foreign.extend(
                 entries
                     .into_iter()
-                    .map(|meta| (Some(&global.collection), meta)),
+                    .map(|meta| (Some(&shared.collection), meta)),
             );
         }
         if foreign.is_empty() {
@@ -160,8 +130,8 @@ impl MemoryBaseline {
     }
 
     /// Opens a runtime's memory and takes its view, off the executor. A
-    /// runtime with a state directory also sees the global collections
-    /// `config` maps its project to.
+    /// runtime with a state directory also sees the shared collections
+    /// visible at `cwd`.
     pub async fn open(
         state: Option<StateDir>,
         cwd: PathBuf,
@@ -171,19 +141,20 @@ impl MemoryBaseline {
         let key = compaction_key(history.active_items());
         let config = config.clone();
         smol::unblock(move || {
-            let global = match &state {
-                Some(state) => GlobalMemory::open(state, &config, &cwd),
-                None => GlobalMemory::default(),
+            let local = open_store(state.as_ref(), &cwd);
+            let collections = match &state {
+                Some(state) => Collections::open(state, &cwd, local),
+                None => Collections::local_only(local),
             };
-            Self::adopt(open_store(state.as_ref(), &cwd), global, key, config.index)
+            Self::adopt(collections, key, config.index)
         })
         .await
     }
 
     /// [`Self::drift`] for the turn about to run on `history`, off the
-    /// executor, taking the view again first when `retake`, for a turn whose
-    /// request rebuilds the cached prefix anyway. A turn dropped while it
-    /// runs keeps the baseline it had.
+    /// executor, taking the view again of the collections opened again first
+    /// when `retake`, for a turn whose request rebuilds the cached prefix
+    /// anyway. A turn dropped while it runs keeps the baseline it had.
     pub async fn refresh(
         &mut self,
         history: &History,
@@ -198,7 +169,7 @@ impl MemoryBaseline {
         let (next, notice) = smol::unblock(move || {
             if retake {
                 let index = next.index;
-                next = Self::adopt(next.store.take(), mem::take(&mut next.global), key, index);
+                next = Self::adopt(mem::take(&mut next.collections).reopened(), key, index);
             }
             let notice = next.drift(key, session.as_deref(), announced.as_deref());
             (next, notice)
@@ -259,7 +230,7 @@ fn rows(entries: &[(Option<&Collection>, EntryMeta)]) -> String {
     for (collection, meta) in entries.iter().rev().take(MAX_ROWS) {
         let mut row = String::from("- ");
         if let Some(collection) = collection {
-            let _ = write!(row, "{GLOBAL_ROW_PREFIX}{collection}] ");
+            let _ = write!(row, "{COLLECTION_ROW_PREFIX}{collection}] ");
         }
         let _ = write!(
             row,
@@ -293,14 +264,19 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use std::fs;
+
+    use caudra_storage::memory_collections::{
+        CollectionDraft, CollectionPatch, CreatedBy, DEFAULT_COLLECTION,
+    };
     use caudra_storage::memory_index::IndexRow;
+    use caudra_storage::memory_journal::MemoryJournal;
 
     use super::*;
-    use crate::memory::global::tests::{
+    use crate::memory::collections::tests::{
         PRIVATE, PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial,
     };
-    use crate::memory::store::Source;
+    use crate::memory::store::{Source, collection_dir};
 
     const SCOPE: &str = "projects/test";
     const OWN: &str = "own-session";
@@ -317,10 +293,11 @@ mod tests {
     const LATER_TOPIC: &str = "later-topic";
     const INDEX_CUE: &str = "a task that needs the first note";
     const INDEXED_NOTE: &str = "note-0.md";
+    const TEAM: &str = "team";
+    const TEAM_DESCRIPTION: &str = "What the team agreed";
 
     struct Fixture {
         state: TempDir,
-        project: TempDir,
         store: Arc<MemoryStore>,
     }
 
@@ -334,7 +311,6 @@ mod tests {
         .unwrap();
         Fixture {
             state,
-            project: TempDir::new().unwrap(),
             store: Arc::new(store),
         }
     }
@@ -344,11 +320,16 @@ mod tests {
             StateDir::from_path(self.state.path().to_path_buf())
         }
 
-        fn global(&self) -> GlobalMemory {
-            GlobalMemory::open(
+        fn local(&self) -> Collections {
+            Collections::local_only(Some(Arc::clone(&self.store)))
+        }
+
+        /// The project's store beside the shared collections it sees.
+        fn with_shared(&self) -> Collections {
+            Collections::open(
                 &self.state_dir(),
-                &MemoryConfig::default(),
-                self.project.path(),
+                Path::new(SCOPE),
+                Some(Arc::clone(&self.store)),
             )
         }
 
@@ -370,12 +351,7 @@ mod tests {
     fn the_view_stays_while_sessions_write_notes() {
         let fixture = fixture();
         fixture.write("old.md", OTHER);
-        let mut baseline = MemoryBaseline::adopt(
-            Some(Arc::clone(&fixture.store)),
-            GlobalMemory::default(),
-            None,
-            false,
-        );
+        let mut baseline = MemoryBaseline::adopt(fixture.local(), None, false);
         let view = baseline.view().unwrap().to_owned();
 
         fixture.write("mine.md", OWN);
@@ -416,12 +392,7 @@ mod tests {
                 .unwrap();
         };
         index(FIRST_TOPIC);
-        let mut baseline = MemoryBaseline::adopt(
-            Some(Arc::clone(&fixture.store)),
-            GlobalMemory::default(),
-            None,
-            true,
-        );
+        let mut baseline = MemoryBaseline::adopt(fixture.local(), None, true);
         let view = baseline.view().unwrap().to_owned();
 
         index(LATER_TOPIC);
@@ -436,12 +407,7 @@ mod tests {
     #[test]
     fn own_notes_alone_need_no_reminder() {
         let fixture = fixture();
-        let mut baseline = MemoryBaseline::adopt(
-            Some(Arc::clone(&fixture.store)),
-            GlobalMemory::default(),
-            None,
-            false,
-        );
+        let mut baseline = MemoryBaseline::adopt(fixture.local(), None, false);
 
         fixture.write("mine.md", OWN);
 
@@ -451,12 +417,7 @@ mod tests {
     #[test]
     fn a_new_compaction_takes_the_view_again_and_withdraws_the_reminder() {
         let fixture = fixture();
-        let mut baseline = MemoryBaseline::adopt(
-            Some(Arc::clone(&fixture.store)),
-            GlobalMemory::default(),
-            None,
-            false,
-        );
+        let mut baseline = MemoryBaseline::adopt(fixture.local(), None, false);
         fixture.write("theirs.md", OTHER);
         let notice = baseline.drift(None, Some(OWN), None).unwrap();
 
@@ -474,7 +435,7 @@ mod tests {
 
     #[test]
     fn without_a_store_there_is_no_view_or_reminder() {
-        let mut baseline = MemoryBaseline::adopt(None, GlobalMemory::default(), None, false);
+        let mut baseline = MemoryBaseline::adopt(Collections::default(), None, false);
 
         assert_eq!(baseline.view(), None);
         assert_eq!(baseline.drift(compacted(), None, None), None);
@@ -484,12 +445,7 @@ mod tests {
     #[test_case(MAX_ROWS + 5, MAX_ROWS, true ; "newest_listed")]
     fn rows_are_capped(entries: usize, listed: usize, omitted: bool) {
         let fixture = fixture();
-        let mut baseline = MemoryBaseline::adopt(
-            Some(Arc::clone(&fixture.store)),
-            GlobalMemory::default(),
-            None,
-            false,
-        );
+        let mut baseline = MemoryBaseline::adopt(fixture.local(), None, false);
         for index in 0..entries {
             fixture.write(&format!("note-{index}.md"), OTHER);
         }
@@ -508,13 +464,12 @@ mod tests {
     #[test]
     fn a_collection_note_keeps_the_view_and_arrives_marked() {
         let fixture = fixture();
-        let global = fixture.global();
-        let target = global.target().unwrap().store.clone();
+        let collections = fixture.with_shared();
+        let target = collections.shared().next().unwrap().store.clone();
         target
             .write(FIRST_GLOBAL, BODY, &EntryOrigin::Session(OTHER.to_owned()))
             .unwrap();
-        let mut baseline =
-            MemoryBaseline::adopt(Some(Arc::clone(&fixture.store)), global, None, false);
+        let mut baseline = MemoryBaseline::adopt(collections, None, false);
         let view = baseline.view().unwrap().to_owned();
 
         target
@@ -525,7 +480,7 @@ mod tests {
         assert!(view.contains(FIRST_GLOBAL));
         assert_eq!(baseline.view(), Some(view.as_str()));
         assert!(notice.contains(&format!(
-            "- {GLOBAL_ROW_PREFIX}{DEFAULT_COLLECTION}] 1+1 note {LATER_GLOBAL}: Heading"
+            "- {COLLECTION_ROW_PREFIX}{DEFAULT_COLLECTION}] 1+1 note {LATER_GLOBAL}: Heading"
         )));
         assert!(!notice.contains(&format!("note {FIRST_GLOBAL}")));
     }
@@ -534,16 +489,11 @@ mod tests {
     fn a_collection_the_project_cannot_see_never_reaches_the_view() {
         let fixture = fixture();
         fixture.write("project.md", OTHER);
-        let global = adversarial(&fixture.state_dir(), fixture.project.path(), true);
-        let mut baseline =
-            MemoryBaseline::adopt(Some(Arc::clone(&fixture.store)), global, None, false);
+        adversarial(&fixture.state_dir());
+        let mut baseline = MemoryBaseline::adopt(fixture.with_shared(), None, false);
 
-        let private = MemoryStore::global(
-            &fixture.state_dir(),
-            &Collection::new(PRIVATE).unwrap(),
-            None,
-        )
-        .unwrap();
+        let private =
+            MemoryStore::global(&fixture.state_dir(), &Collection::new(PRIVATE).unwrap()).unwrap();
         private
             .write(LATER_GLOBAL, BODY, &EntryOrigin::Session(OTHER.to_owned()))
             .unwrap();
@@ -555,5 +505,51 @@ mod tests {
             assert!(!view.contains(leaked), "{leaked}");
         }
         assert_eq!(notice, None);
+    }
+
+    #[test]
+    fn a_collection_made_sensitive_leaves_a_running_session() {
+        let fixture = fixture();
+        let state = fixture.state_dir();
+        let collection = Collection::new(TEAM).unwrap();
+        let journal = MemoryJournal::open(&state).unwrap();
+        let draft = CollectionDraft {
+            description: TEAM_DESCRIPTION.to_owned(),
+            belongs: TEAM_DESCRIPTION.to_owned(),
+            everywhere: true,
+            ..CollectionDraft::default()
+        };
+        let row = journal
+            .collections()
+            .create(&collection, &draft, CreatedBy::Operator, None)
+            .unwrap();
+        fs::create_dir_all(collection_dir(&state, &collection)).unwrap();
+        let team = MemoryStore::global(&state, &collection).unwrap();
+        let mut baseline = MemoryBaseline::adopt(fixture.with_shared(), None, false);
+        let sees_team = |baseline: &MemoryBaseline| {
+            baseline
+                .collections()
+                .shared()
+                .any(|shared| shared.collection == collection)
+        };
+        assert!(sees_team(&baseline));
+        let sensitive = CollectionPatch {
+            sensitive: Some(true),
+            ..CollectionPatch::default()
+        };
+        journal
+            .collections()
+            .update(&row.scope, row.revision, &sensitive, true)
+            .unwrap();
+        team.write(LATER_GLOBAL, BODY, &EntryOrigin::Session(OTHER.to_owned()))
+            .unwrap();
+
+        let notice = baseline.drift(None, Some(OWN), None);
+
+        assert_eq!(notice, None);
+        assert!(!sees_team(&baseline));
+        baseline.drift(compacted(), Some(OWN), None);
+        assert!(!sees_team(&baseline));
+        assert!(!baseline.view().unwrap().contains(LATER_GLOBAL));
     }
 }

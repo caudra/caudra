@@ -1231,14 +1231,19 @@ version = 12
 # Type: string.
 # memory_nudge = "off"
 
-# When you move a note in `/memory`, suggest where it belongs: the project,
-# this machine only (`AGENTS.local.md`), or one of the global collections the
-# project sees. The note never moves without you. Sends the project's directory
-# name, the names of those collections, and the note's name and a redacted
-# excerpt. Leaves a global note out unless `[memory] global_decisions` is on.
-# Modes: off, shadow, advise.
+# On every memory tool write, judge which collection the note belongs in:
+# `local` or a shared collection the session sees, by each one's description,
+# what belongs in it and what it excludes. `advise` names a better fit, picked
+# at `routing_confidence` or above, in the write's receipt. `enforce` also
+# refuses a write to a collection whose excludes rule covers the note, and
+# names where it belongs instead; a collection with no excludes rule never
+# refuses one. When you move a note in `/memory`, the suggestion shows beside
+# the move, with this machine only (`AGENTS.local.md`) as one more choice, and
+# the note never moves without you. Sends the project's directory name, each
+# collection's name, description, belongs and excludes, and the note's name and
+# a redacted excerpt. Modes: off, shadow, advise, enforce.
 # Type: string.
-# memory_scope = "advise"
+# memory_placement = "advise"
 
 # Judge whether a new user message asks for work of several distinct steps.
 # Shadow only records the score. In `advise`, a score at or above
@@ -1595,23 +1600,8 @@ version = 12
 # allow_private_endpoints = false
 
 [memory]
-# Global memory: where its collections live, and whether the decision engine
-# may read them. Only the global caudra.toml may hold this table.
-
-# A folder that holds the global memory collections instead, such as one a file
-# sync tool keeps in step between machines. Each collection is a
-# `<collection>/memories/` folder in it. While the folder is missing, global
-# notes stay out of the view and recall, and nothing is deleted. Dreams never
-# change the collections in this folder.
-# Type: string. Default: `global/` in the state directory.
-# global_dir = <string>
-
-# Lets the decision engine read global notes: recall, search ranking and
-# duplicate advice then cover the collections a project sees, and
-# `memory_scope` and a dream's decision features may judge them. When off, the
-# engine reads only project notes.
-# Type: bool.
-# global_decisions = false
+# The topic index at the head of a project's memory view. Only the global
+# caudra.toml may hold this table.
 
 # Keeps a topic index at the head of the memory view once a project's notes no
 # longer fit a line each. Dreams write its rows, each naming a kind of task and
@@ -1620,20 +1610,6 @@ version = 12
 # the index.
 # Type: bool.
 # index = false
-
-# [[memory.collections]]
-# One rule per element. A project sees every collection whose rule matches its
-# root, in file order, and writes to the first; a project no rule matches sees
-# `default`.
-
-# The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes.
-# Type: string. Required.
-# name = "work"
-
-# Globs over project roots that see this collection, such as `~/work/**`. A
-# linked worktree matches as its main checkout. `**` matches every project.
-# Type: string[]. Required.
-# projects = ["~/work/**"]
 
 [projects]
 # How this machine ties its folders to projects that hold across checkouts and

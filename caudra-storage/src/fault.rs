@@ -17,6 +17,8 @@ pub enum Fault {
     CollectRead,
     /// The hub's sync read a note it is about to record as a version.
     RefreshRead,
+    /// The note editor read the file but has not rechecked its revision.
+    EditorRead,
     /// A reconcile read the notes it is about to record in the journal.
     ReconcileRead,
 }

@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::memory_dream::{self, NoteText};
-use super::memory_scope::{NoteScope, ScopedNote};
+use super::memory_placement::{Choice, PlacedNote, Placement};
 use super::output_pointers::{
     MAX_WINDOWS, MIN_WINDOW_LINES, OmittedOutput, advise_pointers, output_focus,
 };
@@ -49,7 +49,7 @@ use super::state::MAX_STATE_BYTES;
 use super::{
     CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
     NoteAnchor, NoteOutcome, NoteSink, PermissionAction, Relevance, Rerank, Screening, Withholding,
-    learning_salience, memory_nudge, memory_scope, permission, question_tool_nudge, questions,
+    learning_salience, memory_nudge, memory_placement, permission, question_tool_nudge, questions,
     rerank_source_code_context, shell_effect, todo_nudge,
 };
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
@@ -113,7 +113,7 @@ const RANK_CASE_EMPTY: &str = "a case needs a query and candidates";
 const RANK_RELEVANT_OUT_OF_RANGE: &str = "a relevant index is not a candidate";
 const RANK_CANDIDATE_UNBOUNDED: &str = "a candidate exceeds the bounded decision context";
 const NOTE_INVALID: &str = "a memory candidate needs a name, a heading and a body";
-const SCOPE_INVALID: &str = "a memory_scope case names an invalid scope or collection";
+const PLACEMENT_INVALID: &str = "a memory_placement case names an invalid placement or collection";
 const POOL_OUTSIDE_FIXTURE: &str = "the recall pool named a note the case never wrote";
 const NAME_FIELD: &str = "name";
 /// The recall case whose note only its cue words match.
@@ -311,9 +311,10 @@ struct MemoryNudgeCase {
     needed: bool,
 }
 
-/// Scopes are written as the question's choice keys.
+/// Placements are written as the question's choice keys, and the shared
+/// collections by name alone, as `/memory` offers them with `machine`.
 #[derive(Deserialize)]
-struct MemoryScopeCase {
+struct MemoryPlacementCase {
     label: String,
     project: String,
     current: String,
@@ -323,20 +324,24 @@ struct MemoryScopeCase {
     expect: String,
 }
 
-impl MemoryScopeCase {
-    fn collections(&self) -> Vec<Collection> {
-        self.collections
+impl MemoryPlacementCase {
+    fn choices(&self) -> Vec<Choice> {
+        let shared = self
+            .collections
             .iter()
-            .map(|name| Collection::new(name).expect(SCOPE_INVALID))
+            .map(|name| Placement::Collection(Collection::new(name).expect(PLACEMENT_INVALID)));
+        iter::once(Placement::Local)
+            .chain(shared)
+            .map(Choice::named)
             .collect()
     }
 
-    fn current(&self) -> NoteScope {
-        NoteScope::from_key(&self.current).expect(SCOPE_INVALID)
+    fn current(&self) -> Placement {
+        Placement::from_key(&self.current).expect(PLACEMENT_INVALID)
     }
 
-    fn note<'a>(&'a self, current: &'a NoteScope) -> ScopedNote<'a> {
-        ScopedNote {
+    fn note<'a>(&'a self, current: &'a Placement) -> PlacedNote<'a> {
+        PlacedNote {
             project: &self.project,
             current,
             name: &self.name,
@@ -650,9 +655,9 @@ fn decision_eval() {
             ),
             suite!(
                 run,
-                "memory_scope",
-                include_str!("eval/memory_scope.json"),
-                |case| memory_scope_case(decisions, case),
+                "memory_placement",
+                include_str!("eval/memory_placement.json"),
+                |case| memory_placement_case(decisions, case),
             ),
             suite!(
                 run,
@@ -829,7 +834,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     features.question_tool_nudge = FeatureMode::Advise;
     features.memory_nudge = FeatureMode::Advise;
     features.learning_salience = FeatureMode::Enforce;
-    features.memory_scope = FeatureMode::Advise;
+    features.memory_placement = FeatureMode::Advise;
     features.todo_nudge = FeatureMode::Advise;
     features.memory_search = FeatureMode::Enforce;
     features.history_search = FeatureMode::Enforce;
@@ -1388,57 +1393,57 @@ fn learning_salience_fixture_states_fit_and_labels_are_unique() {
 
 #[test]
 #[ignore = "needs CAUDRA_DECISION_EVAL_URL"]
-fn memory_scope_eval() {
+fn memory_placement_eval() {
     let url = env::var(URL_ENV).expect(URL_MISSING);
     let temp = tempfile::tempdir().unwrap();
     let decisions = service(&url, StateDir::from_path(temp.path().into()));
     let passed = smol::block_on(run(
-        "memory_scope",
-        include_str!("eval/memory_scope.json"),
-        |case| memory_scope_case(&decisions, case),
+        "memory_placement",
+        include_str!("eval/memory_placement.json"),
+        |case| memory_placement_case(&decisions, case),
     ));
     assert!(passed, "{REGRESSED}");
 }
 
-async fn memory_scope_case(decisions: &Decisions, case: MemoryScopeCase) -> Scored {
-    let questions = memory_scope::questions(&case.collections()).expect(SET_INVALID);
+async fn memory_placement_case(decisions: &Decisions, case: MemoryPlacementCase) -> Scored {
+    let questions = memory_placement::questions(&case.choices(), true).expect(SET_INVALID);
     let current = case.current();
-    let state = memory_scope::state(&case.note(&current)).expect(UNREACHED);
+    let state = memory_placement::state(&case.note(&current)).expect(UNREACHED);
     let outcome = evaluate(
         decisions,
-        DecisionFeature::MemoryScope,
+        DecisionFeature::MemoryPlacement,
         state.value(),
         &questions,
     )
     .await;
-    let answered = memory_scope::advice(&outcome, 0.0);
+    let answered = memory_placement::advice(&outcome, 0.0);
     let threshold = decisions.config().thresholds.routing_confidence;
-    let chosen = memory_scope::advice(&outcome, threshold).map(|advice| advice.scope);
+    let chosen = memory_placement::advice(&outcome, threshold).map(|advice| advice.placement);
     let verdict = matched(
         answered.is_some(),
         chosen,
-        NoteScope::from_key(&case.expect),
+        Placement::from_key(&case.expect),
     );
     scored(
         case.label,
-        answered.map(|advice| (advice.scope, advice.confidence)),
+        answered.map(|advice| (advice.placement, advice.confidence)),
         vec![verdict],
         outcome.latency_ms,
     )
 }
 
 #[test]
-fn memory_scope_fixture_states_fit_and_expectations_are_choices() {
-    let fixture: Fixture<MemoryScopeCase> =
-        serde_json::from_str(include_str!("eval/memory_scope.json")).unwrap();
+fn memory_placement_fixture_states_fit_and_expectations_are_choices() {
+    let fixture: Fixture<MemoryPlacementCase> =
+        serde_json::from_str(include_str!("eval/memory_placement.json")).unwrap();
     let labels: BTreeSet<_> = fixture.cases.iter().map(|case| &case.label).collect();
     assert_eq!(labels.len(), fixture.cases.len());
     for case in &fixture.cases {
         let current = case.current();
-        let state = memory_scope::state(&case.note(&current)).unwrap();
+        let state = memory_placement::state(&case.note(&current)).unwrap();
         assert!(state.value().to_string().len() <= MAX_STATE_BYTES);
-        let questions = memory_scope::questions(&case.collections()).unwrap();
-        let choices = questions.questions()[memory_scope::QUESTION]
+        let questions = memory_placement::questions(&case.choices(), true).unwrap();
+        let choices = questions.questions()[memory_placement::QUESTION]
             .criteria
             .as_ref()
             .and_then(Value::as_object)
@@ -2403,7 +2408,7 @@ fn index_dream_writes_the_bench_rows() {
     let nonce = dream_prompt::nonce();
     let prompt = format!(
         "{}{}{DREAM_REPLAY_NOTE}{}",
-        dream_prompt::prompt(&[], &HashMap::new(), &nonce),
+        dream_prompt::prompt(&[], &HashMap::new(), "", &nonce),
         ground.section(&nonce),
         *DREAM_OUTPUT_SCHEMA
     );

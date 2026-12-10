@@ -121,7 +121,7 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "decisions.features.memory_recall" => "Memory recall",
         "decisions.features.memory_duplicates" => "Duplicate note hints",
         "decisions.features.memory_nudge" => "Memory save reminder",
-        "decisions.features.memory_scope" => "Note placement suggestions",
+        "decisions.features.memory_placement" => "Note placement",
         "decisions.features.todo_nudge" => "Todo list reminder",
         "decisions.features.compaction_retention" => "Compaction retention",
         "decisions.features.output_pointers" => "Truncated output pointers",

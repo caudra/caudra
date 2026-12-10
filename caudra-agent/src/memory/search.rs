@@ -97,8 +97,8 @@ pub fn name_words(name: &str) -> BTreeSet<String> {
 /// note's name counts more than one in its body, and the more recent note
 /// wins a tie.
 pub fn search<'a>(terms: &[String], documents: impl IntoIterator<Item = Document<'a>>) -> Vec<Hit> {
-    best(matching(terms, documents), MAX_HITS)
-        .map(|document| hit(&document, terms))
+    best(matching(terms, untagged(documents)), MAX_HITS)
+        .map(|((), document)| hit(&document, terms))
         .collect()
 }
 
@@ -108,12 +108,33 @@ pub fn pool<'a>(
     terms: &[String],
     documents: impl IntoIterator<Item = Document<'a>>,
 ) -> Vec<Candidate> {
+    pool_tagged(terms, untagged(documents))
+        .into_iter()
+        .map(|((), candidate)| candidate)
+        .collect()
+}
+
+/// [`pool`] over documents from several places, each candidate with the tag
+/// of the place its document came from.
+pub fn pool_tagged<'a, T>(
+    terms: &[String],
+    documents: impl IntoIterator<Item = (T, Document<'a>)>,
+) -> Vec<(T, Candidate)> {
     best(matching(terms, documents), POOL_HITS)
-        .map(|document| Candidate {
-            hit: hit(&document, terms),
-            excerpt: excerpt(document.body),
+        .map(|(tag, document)| {
+            let candidate = Candidate {
+                hit: hit(&document, terms),
+                excerpt: excerpt(document.body),
+            };
+            (tag, candidate)
         })
         .collect()
+}
+
+fn untagged<'a>(
+    documents: impl IntoIterator<Item = Document<'a>>,
+) -> impl Iterator<Item = ((), Document<'a>)> {
+    documents.into_iter().map(|document| ((), document))
 }
 
 /// The notes sharing the most of `words`, at most `limit`: whole words, plural
@@ -256,13 +277,13 @@ impl Rarity {
     }
 }
 
-fn matching<'a>(
+fn matching<'a, T>(
     terms: &[String],
-    documents: impl IntoIterator<Item = Document<'a>>,
-) -> Vec<(usize, Document<'a>)> {
+    documents: impl IntoIterator<Item = (T, Document<'a>)>,
+) -> Vec<(usize, T, Document<'a>)> {
     documents
         .into_iter()
-        .filter_map(|document| {
+        .filter_map(|(tag, document)| {
             let name = document.name.to_lowercase();
             let body = document.body.to_lowercase();
             let score: usize = terms
@@ -274,17 +295,20 @@ fn matching<'a>(
                         + BODY_WEIGHT * usize::from(body.contains(term.as_str()))
                 })
                 .sum();
-            (score > 0).then_some((score, document))
+            (score > 0).then_some((score, tag, document))
         })
         .collect()
 }
 
-fn best<'a>(
-    mut scored: Vec<(usize, Document<'a>)>,
+fn best<'a, T>(
+    mut scored: Vec<(usize, T, Document<'a>)>,
     limit: usize,
-) -> impl Iterator<Item = Document<'a>> {
-    scored.sort_by(|(a_score, a), (b_score, b)| b_score.cmp(a_score).then(b.seq.cmp(&a.seq)));
-    scored.into_iter().take(limit).map(|(_, document)| document)
+) -> impl Iterator<Item = (T, Document<'a>)> {
+    scored.sort_by(|(a_score, _, a), (b_score, _, b)| b_score.cmp(a_score).then(b.seq.cmp(&a.seq)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, tag, document)| (tag, document))
 }
 
 fn hit(document: &Document<'_>, terms: &[String]) -> Hit {

@@ -54,6 +54,8 @@ const OPERATION: &str = " operation";
 const OPERATIONS: &str = " operations";
 const RUN_LEFT_ALONE: &str =
     "Nothing reverted: a note the run changed was changed since, so the whole run was left alone";
+const PARTLY_LEFT: &str = "; ";
+const PARTLY_LEFT_END: &str = " left alone: a collection the run changed was changed since";
 const PAUSED: &str = "Learning paused for this project";
 const RESUMED: &str = "Learning resumed for this project";
 const PAUSE_FAILED: &str = "Could not pause learning: ";
@@ -99,7 +101,6 @@ struct LearnPlace {
     cwd: PathBuf,
     /// The learner's own key, when one runs: it already resolved the project.
     project: Option<String>,
-    global_dir: Option<PathBuf>,
 }
 
 impl LearnPlace {
@@ -111,13 +112,13 @@ impl LearnPlace {
 
     /// The project's memory, or the global collection, holding the note at `path`.
     fn memory(&self, path: &str) -> Option<Arc<MemoryStore>> {
-        apply::note_store(path, &self.state, &self.cwd, self.global_dir.as_deref())
+        apply::note_store(path, &self.state, &self.cwd)
             .inspect_err(|error| warn!(%error, "memory not opened to revert a learned note"))
             .ok()
     }
 
     fn store(&self, place: &Place) -> Result<Arc<MemoryStore>, MemoryError> {
-        place.store(&self.state, &self.cwd, self.global_dir.as_deref())
+        place.store(&self.state, &self.cwd)
     }
 }
 
@@ -139,7 +140,6 @@ impl App {
             project: self
                 .learner_handle()
                 .map(|handle| handle.project().to_owned()),
-            global_dir: self.memory_config.global_dir.clone(),
         }
     }
 
@@ -440,10 +440,14 @@ fn accept_op(place: &LearnPlace, store: &LearningStore, run_id: i64, op: i64) ->
 /// note one changed was changed since.
 fn revert_run(place: &LearnPlace, store: &LearningStore, run_id: i64) -> String {
     match dream::revert_run(store, run_id, &|at| place.store(at)) {
-        Ok((_, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
-        Ok((reverted, _)) => {
+        Ok((0, changed)) if changed > 0 => RUN_LEFT_ALONE.to_owned(),
+        Ok((reverted, changed)) => {
             let unit = if reverted == 1 { OPERATION } else { OPERATIONS };
-            format!("{REVERTED}{reverted}{unit}")
+            let mut status = format!("{REVERTED}{reverted}{unit}");
+            if changed > 0 {
+                status.push_str(&format!("{PARTLY_LEFT}{changed}{PARTLY_LEFT_END}"));
+            }
+            status
         }
         Err(error) => format!("{REVERT_FAILED}{error}"),
     }
@@ -591,7 +595,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let state = StateDir::from_path(root.path().join("state"));
         let collection = Collection::fallback();
-        let global = MemoryStore::global(&state, &collection, None).expect("collection");
+        let global = MemoryStore::global(&state, &collection).expect("collection");
         global
             .write(NOTE, LEARNED_NOTE, &EntryOrigin::Learner(1))
             .expect("learned note");
@@ -619,7 +623,7 @@ mod tests {
 
         let flash = app.status_bar.flash_text().unwrap_or_default().to_owned();
         assert_eq!(flash, format!("{REVERTED}{path}"));
-        let file = collection_dir(&state, &collection, None).join(NOTE);
+        let file = collection_dir(&state, &collection).join(NOTE);
         assert_eq!(fs::read_to_string(file).expect("note"), ORIGINAL);
         let project_notes = MemoryStore::for_cwd(&state, root.path()).expect("project memory");
         assert_eq!(project_notes.live_count().expect("count"), 0);

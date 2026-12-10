@@ -386,8 +386,8 @@ features! {
         "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Before a dream, also judge whether two notes a dream rereads together are duplicates, whether one supersedes or refines the other, or whether they are unrelated, as a hint to the dream. Sends redacted excerpts of the new note and of keyword-matched notes, or of both notes.";
     memory_nudge: [Advise],
         "Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it.";
-    memory_scope: [Advise] = Advise,
-        "When you move a note in `/memory`, suggest where it belongs: the project, this machine only (`AGENTS.local.md`), or one of the global collections the project sees. The note never moves without you. Sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. Leaves a global note out unless `[memory] global_decisions` is on.";
+    memory_placement: [Advise, Enforce] = Advise,
+        "On every memory tool write, judge which collection the note belongs in: `local` or a shared collection the session sees, by each one's description, what belongs in it and what it excludes. `advise` names a better fit, picked at `routing_confidence` or above, in the write's receipt. `enforce` also refuses a write to a collection whose excludes rule covers the note, and names where it belongs instead; a collection with no excludes rule never refuses one. When you move a note in `/memory`, the suggestion shows beside the move, with this machine only (`AGENTS.local.md`) as one more choice, and the note never moves without you. Sends the project's directory name, each collection's name, description, belongs and excludes, and the note's name and a redacted excerpt.";
     todo_nudge: [Advise] = Shadow,
         "Judge whether a new user message asks for work of several distinct steps. Shadow only records the score. In `advise`, a score at or above `thresholds.todo_nudge` lets the todo-list reminder (`agent.todo_nudge_edits`) go in after one successful edit instead of the configured count across two files. Sends redacted excerpts of the message and, when it is short, of the request before it.";
     compaction_retention: [Enforce] = Enforce,
@@ -1859,7 +1859,7 @@ mod tests {
     #[test_case("subagent_routing", false, true)]
     #[test_case("question_tool_nudge", true, false)]
     #[test_case("memory_nudge", true, false)]
-    #[test_case("memory_scope", true, false)]
+    #[test_case("memory_placement", true, true)]
     #[test_case("todo_nudge", true, false)]
     #[test_case("memory_search", false, true)]
     #[test_case("memory_recall", true, false)]

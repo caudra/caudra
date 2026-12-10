@@ -57,9 +57,11 @@ The learner reports its findings, and Caudra checks every item before it writes 
 | `project` | The project's instruction file, `AGENTS.md` unless another one is already loaded | Conventions and facts true for anyone working on the project |
 | `local` | `AGENTS.local.md` beside it | Facts about your machine or setup in this project |
 | `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project |
-| `memory` | Project memory notes | Detail too long or narrow for an always-loaded file |
+| `memory` | [Memory](/docs/memory/) notes | Detail too long or narrow for an always-loaded file |
 
-With both `global` and `memory` on, the learner can also add a note to your [global memory](/docs/memory/#global-memory), in the collection the project writes to. Such a note holds in every project, such as how you work or which tools your machine has. The learner cannot read global memory, so Caudra drops a global note whose name the collection already holds. It writes no global note while the collection's folder is missing.
+Each memory note names its [collection](/docs/memory/#global-memory): `local`, the project's own memory and the default, or a shared collection the session sees. The learner picks the collection whose description and rules fit the note, and keeps facts about this machine in `local`. It writes to shared collections only while both `global` and `memory` are on. It cannot read a shared collection's notes, so it only adds notes there, and Caudra drops a note whose name the collection already holds. It writes nothing to a collection whose folder is missing.
+
+When at least 3 notes of one run belong together and no collection fits them, the learner can create a shared collection for them. It gives the collection a name, a description, what belongs in it, and optionally what it excludes and whether it is sensitive. Caudra drops a new collection that fewer than 3 of the run's notes go to, that lacks a description or `belongs`, or that holds text that looks like a secret. For now, a new collection is shown everywhere. When Caudra cannot create it, for example because the name is taken or the machine already keeps 32 shared collections, its notes go to `local`, and Caudra drops a note whose name `local` already holds. On a node that [syncs memory with a hub](/docs/memory/#sync-through-a-hub-experimental), the hub creates the collection too.
 
 In a linked git worktree, the project and local files are the worktree's own, which its sessions load.
 
@@ -107,7 +109,7 @@ Each attempt line has seven fields separated by ` · `: date, history reference,
 
 ## Dreams
 
-A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It reads the project's notes and, at most once a day across all projects, the [global collection](/docs/memory/#global-memory) the project writes to. It leaves the collection alone when the session turns global memory off, when `[memory] global_dir` is set, because other machines may share the collection then, and when the project's notes live in a document store. A node also leaves alone a collection it [syncs from a hub](/docs/memory/#sync-through-a-hub-experimental), since only the hub dreams over it. The decision features below read a collection's notes only with `[memory] global_decisions`.
+A dream is a learning run that rereads a few existing memory notes beside the history that bears on them, and repairs the notes that no longer hold. It rereads the project's notes and the notes of each [shared collection](/docs/memory/#global-memory) the session sees, at most once a day per collection across all projects. Notes can still move into a collection that another dream took in the last day. A node leaves a collection it [syncs from a hub](/docs/memory/#sync-through-a-hub-experimental) to the hub, which alone dreams over it, and only moves the project's own notes into it.
 
 ### When a dream runs
 
@@ -140,6 +142,10 @@ The dreamer runs on the **Dream** model job. It reports at most 12 operations, a
 | `confirm` | Records that the note still holds, without changing it |
 | `keywords` | Gives a note up to 8 [cue words](/docs/memory/#dreams-and-cue-words) |
 | `index` | Rewrites the project's [topic index](/docs/memory/#the-topic-index) |
+| `move` | Moves a note to another collection, keeping its text and history |
+| `create_collection` | Creates a shared collection for at least 3 notes the same dream moves into it |
+| `edit_collection` | Rewrites what a collection says it is for, or marks it sensitive |
+| `retire_collection` | Deletes a collection the dream's moves left empty |
 
 `retire` and `confirm` cite history references from this project. `revise` cites them too, unless a check of what the note names failed. A `revise` or `confirm` may cite a file instead, as `file:<path>` or `file:<path>:<line>`, but a `retire` never rests on a file. In a git repository the file must be one git tracks. In another folder it must be a file inside the project that the dreamer may read, so never a protected file such as `.env` or a link out of the folder. `merge` joins only notes the worklist found as one group of possible duplicates, and none that `memory_duplicates` judged distinct. Caudra applies each operation whole, as one journal step, so a merge writes the kept note and deletes the others together or changes nothing. If a note changed after the dream read it, even in its file on disk, or you forgot it, Caudra leaves the operation out and counts it as conflicted. An operation that fails is counted as failed, and the others still apply. A note the dreamer could not settle stays as it is, and `/learn` lists it as `unresolved` among the dropped items. If the dreamer leaves a new or volatile note unresolved before any history lookup answered, Caudra sends it back once to look the note up, then takes its next report.
 
@@ -148,6 +154,12 @@ A `revise`, `merge` or `retire` that changes a note you wrote or edited outside 
 Notes a dream writes or retires are journaled with the origin `dream:<run>`. A retired note is a delete in the journal, so `zoom` still reaches its earlier versions.
 
 The dreamer has the learner's read-only tools. A dream may make 18 calls, counting each `code` snippet and each `history` call inside one, and 20 reads of project files and code, and use 150,000 tokens. It has the same 20-minute limit as a learner run, and its spend is recorded under the `learning` purpose.
+
+### Collections
+
+A dream checks that each note it rereads sits in the collection whose description and rules fit it, and keeps facts about this machine in `local`. It moves only notes it reread. When at least 3 of them belong together and no collection fits them, it can create a shared collection and move them into it in the same run, under the rules the learner follows. For now, a new collection is shown everywhere. A dream can rewrite a collection's description, `belongs` and `excludes`, and mark it sensitive. It never clears `sensitive` or changes where a collection shows. It retires a collection only when its own moves left it empty, and never `default`.
+
+A move or collection change waits in `/learn` as `proposed` when you edited one of its collections on the [Memory page](/docs/memory/#the-memory-page) since a dream last took that collection. So does a move from a sensitive collection into one that is not. Reverting a dream moves its notes back and restores its collections: a collection the dream created goes once it is empty again, an edited one gets its earlier text back and stays sensitive, and a retired one comes back empty.
 
 ## Skill drafts
 
