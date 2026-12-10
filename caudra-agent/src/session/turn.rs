@@ -37,6 +37,7 @@ use crate::memory::baseline::MemoryBaseline;
 use crate::memory::collections::Collections;
 use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
+use crate::projects;
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile, TaskProfileBindings};
 use crate::session::control::SessionSettings;
@@ -557,6 +558,7 @@ impl TurnAssembler {
     pub async fn initialize(&mut self, history: &mut History) -> Result<(), AgentError> {
         let instructions = self.read_instructions().await;
         self.instructions = InstructionBaseline::adopt(instructions, history.epoch());
+        self.resolve_project().await;
         self.memory = self.open_memory(history).await;
         if let Some(outputs) = &self.base.tool_output_store {
             history
@@ -991,6 +993,23 @@ impl TurnAssembler {
             cwd: PathBuf::from(self.cwd()),
             inventory,
         })
+    }
+
+    /// Resolves the project of the folder the session works in, so the
+    /// registry knows the folder before anything asks.
+    async fn resolve_project(&self) {
+        let Some(state) = self
+            .base
+            .tool_output_store
+            .as_deref()
+            .map(ToolOutputStore::state_dir)
+            .cloned()
+        else {
+            return;
+        };
+        let config = self.base.config.projects;
+        let cwd = PathBuf::from(self.cwd());
+        smol::unblock(move || projects::resolve_session(&state, &config, &cwd)).await;
     }
 
     async fn open_memory(&self, history: &History) -> MemoryBaseline {

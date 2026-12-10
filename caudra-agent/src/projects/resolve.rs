@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_files::scm::fingerprint::{Fingerprint, fingerprint};
@@ -25,7 +26,7 @@ use super::{
 
 pub(super) struct Resolver {
     state: StateDir,
-    auto_bind: bool,
+    auto_bind: AtomicBool,
     /// Opened on first use and kept, so a lookup opens no connection.
     database: Mutex<Option<SessionDatabase>>,
 }
@@ -34,13 +35,18 @@ impl Resolver {
     pub(super) fn new(state: StateDir, auto_bind: bool) -> Self {
         Self {
             state,
-            auto_bind,
+            auto_bind: AtomicBool::new(auto_bind),
             database: Mutex::new(None),
         }
     }
 
     /// Runs `work` on the kept connection, or a new one while another call
     /// holds it, without holding the lock, as `work` may fingerprint.
+    /// Whether a sole match binds from now on, as `[projects] auto_bind` says.
+    pub(super) fn set_auto_bind(&self, auto_bind: bool) {
+        self.auto_bind.store(auto_bind, Ordering::Relaxed);
+    }
+
     pub(super) fn with_registry<T>(
         &self,
         work: impl FnOnce(&ProjectRegistry<'_>) -> Result<T, ProjectsError>,
@@ -61,16 +67,23 @@ impl Resolver {
 
     pub(super) fn project_at(&self, cwd: &Path, now: u64) -> Option<ProjectMatch> {
         let folder = Folder::of(cwd);
-        self.with_registry(|registry| resolve(registry, &folder, self.auto_bind, now))
-            .unwrap_or_else(|error| {
-                warn!(
-                    local_id = folder.local_id,
-                    cwd = %cwd.display(),
-                    %error,
-                    "cannot resolve the folder's project"
-                );
-                None
-            })
+        self.with_registry(|registry| {
+            resolve(
+                registry,
+                &folder,
+                self.auto_bind.load(Ordering::Relaxed),
+                now,
+            )
+        })
+        .unwrap_or_else(|error| {
+            warn!(
+                local_id = folder.local_id,
+                cwd = %cwd.display(),
+                %error,
+                "cannot resolve the folder's project"
+            );
+            None
+        })
     }
 }
 

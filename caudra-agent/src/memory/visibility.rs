@@ -14,10 +14,11 @@ use caudra_storage::StateDir;
 use caudra_storage::memory_collections::{
     Collection, CollectionKind, CollectionMeta, CreatedBy, GLOBAL_DIR,
 };
-use caudra_storage::project_identity::{NoProject, ProjectMatch, ProjectResolver};
+use caudra_storage::project_identity::{ProjectMatch, ProjectResolver};
 use tracing::warn;
 
 use super::store::{MemoryError, MemoryStore};
+use crate::projects;
 
 /// How a shared collection reaches a session, the nearest first.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,10 +28,10 @@ enum Reach {
     Everywhere,
 }
 
-/// The resolver every session decides visibility with. Nothing binds
-/// folders to projects yet, so no folder belongs to one.
-pub fn session_resolver(_state: &StateDir) -> Arc<dyn ProjectResolver> {
-    Arc::new(NoProject)
+/// The resolver every session decides visibility with: this process's
+/// kept resolver for `state`.
+pub fn session_resolver(state: &StateDir) -> Arc<dyn ProjectResolver> {
+    projects::shared(state)
 }
 
 /// The shared collections a session at `cwd` sees, in [`select`]'s order.
@@ -140,7 +141,7 @@ fn folders(state: &StateDir) -> io::Result<Vec<Collection>> {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::project_identity::{ProjectId, Target};
+    use caudra_storage::project_identity::{NoProject, ProjectId, Target};
     use test_case::test_case;
 
     use super::*;

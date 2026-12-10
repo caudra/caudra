@@ -14,10 +14,12 @@ pub mod operator;
 mod resolve;
 pub mod sync;
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use caudra_config::ProjectsConfig;
+use caudra_config::projects::AUTO_BIND_DEFAULT;
 use caudra_files::fs::confined;
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
@@ -63,6 +65,9 @@ const NO_STATUS: &str = "the resolved folder no longer has a registry entry; try
 const UNKNOWN_FOLDER: &str = "no folder is known by local id";
 const READ_AGAIN: &str = "read the projects again";
 
+/// Each state directory's kept resolver, by its persistent path.
+static RESOLVERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Resolver>>>> = LazyLock::new(Mutex::default);
+
 #[derive(Debug, Error)]
 pub enum ProjectsError {
     #[error(transparent)]
@@ -91,14 +96,47 @@ pub enum ProjectsError {
     UnknownFolder(String),
 }
 
-/// The resolver sessions ask which project a folder belongs to, after a
-/// sweep of the folders that are gone.
+/// The resolver sessions ask which project a folder belongs to, binding
+/// as `config` says from now on. See [`shared`].
 pub fn resolver(state: &StateDir, config: &ProjectsConfig) -> Arc<dyn ProjectResolver> {
-    let resolver = Resolver::new(state.clone(), config.auto_bind);
-    if let Err(error) = resolver.with_registry(|registry| sweep_registry(registry, now_millis())) {
-        warn!(%error, "cannot sweep the project bindings of folders that are gone");
-    }
-    Arc::new(resolver)
+    let resolver = kept(state);
+    resolver.set_auto_bind(config.auto_bind);
+    resolver
+}
+
+/// This process's resolver for `state`, made once and kept, so every lookup
+/// reuses its database connection. It binds as the config [`resolver`] or
+/// [`resolve_session`] last passed says, and by default before either.
+pub fn shared(state: &StateDir) -> Arc<dyn ProjectResolver> {
+    kept(state)
+}
+
+/// Resolves the folder a session starts in, so the registry knows it even
+/// when nothing else asks, binding as `config` says. Blocks.
+pub fn resolve_session(
+    state: &StateDir,
+    config: &ProjectsConfig,
+    cwd: &Path,
+) -> Option<ProjectMatch> {
+    resolver(state, config).project_for(cwd)
+}
+
+/// The kept resolver for `state`, made on first use after a sweep of the
+/// folders that are gone.
+fn kept(state: &StateDir) -> Arc<Resolver> {
+    let mut resolvers = RESOLVERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let resolver = resolvers
+        .entry(state.persistent_path().to_path_buf())
+        .or_insert_with(|| {
+            let resolver = Resolver::new(state.clone(), AUTO_BIND_DEFAULT);
+            if let Err(error) =
+                resolver.with_registry(|registry| sweep_registry(registry, now_millis()))
+            {
+                warn!(%error, "cannot sweep the project bindings of folders that are gone");
+            }
+            Arc::new(resolver)
+        });
+    Arc::clone(resolver)
 }
 
 /// Marks absent the folders whose checkout is gone, and forgets the absent
@@ -330,6 +368,8 @@ mod tests {
     const ONE_PROJECT: &str = "concurrent first lookups must create exactly one project";
     const STAYS_REFUSED: &str = "a folder the operator refused must stay refused";
     const UNCONFIRMED: &str = "only an operator's binding is confirmed";
+    const KEPT: &str = "a state directory must keep one resolver per process";
+    const FILLED: &str = "a session start must put its folder in the registry";
     const KEPT_AFTER_VANISHING: &str =
         "a folder must stay absent for the whole window after it vanished";
     const ONE_BINDING: &str = "a folder reached through a symlink must share its binding";
@@ -435,6 +475,32 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?}");
+    }
+
+    #[test_case(true, true ; "auto_bind_binds")]
+    #[test_case(false, false ; "auto_bind_off_only_suggests")]
+    fn a_session_start_resolves_its_folder_for_every_later_lookup(auto_bind: bool, binds: bool) {
+        let fixture = Fixture::new();
+        let first = fixture.repository(FIRST);
+        let second = fixture.clone_of(&first, SECOND);
+        let created = resolve_session(&fixture.state, &ProjectsConfig::default(), &first);
+        let config = ProjectsConfig { auto_bind };
+
+        let joined = resolve_session(&fixture.state, &config, &second);
+
+        let [project] = fixture.projects().try_into().expect(FILLED);
+        assert_eq!(
+            created.map(|found| found.project),
+            Some(project.id),
+            "{FILLED}"
+        );
+        assert_eq!(joined.is_some(), binds);
+        let memory = crate::memory::visibility::session_resolver(&fixture.state);
+        assert!(Arc::ptr_eq(&memory, &shared(&fixture.state)), "{KEPT}");
+        assert_eq!(
+            memory.project_for(&first).map(|found| found.project),
+            Some(project.id)
+        );
     }
 
     #[test]
