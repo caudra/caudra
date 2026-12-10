@@ -1068,17 +1068,22 @@ mod tests {
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::learning::DREAM;
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_storage::project_identity::{ProjectId, Target};
     use test_case::test_case;
 
     use super::*;
     use crate::decisions::learning_salience::tests::enforced;
+    use crate::learning::apply::CollectionItem;
     use crate::learning::digest::Signal;
+    use crate::projects::write_marker;
 
     const NOW_MS: i64 = 1_767_225_600_000;
     const DOCUMENT_PROJECT: &str = "learned-project";
     const OWNER: &str = "this-process";
     const ITEMS: usize = 2 * MAX_MISSES;
     const SHORT_SCREEN: Duration = Duration::from_millis(20);
+    const STATE_FOLDER: &str = "state";
+    const NEW_COLLECTION: &str = "team-notes";
 
     /// An engine nobody can reach, counting the calls it refused.
     struct Unreachable(Arc<AtomicUsize>);
@@ -1250,6 +1255,42 @@ mod tests {
                 .map(|shared| shared.collection.to_string())
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_new_collection_targets_the_project_the_run_folder_resolves_to() {
+        crate::engine::run_in_process();
+        let root = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(root.path().join(STATE_FOLDER));
+        let project = ProjectId::generate();
+        write_marker(root.path(), project, false).unwrap();
+        let memory = MemoryStore::for_cwd(&state, root.path()).unwrap();
+        let item = CollectionItem {
+            name: NEW_COLLECTION.to_owned(),
+            description: NEW_COLLECTION.to_owned(),
+            belongs: NEW_COLLECTION.to_owned(),
+            excludes: String::new(),
+            sensitive: false,
+            everywhere: false,
+        };
+
+        let ground = shared_ground(
+            &[LearningTarget::Memory, LearningTarget::Global],
+            Some(memory),
+            &state,
+            root.path(),
+        )
+        .unwrap()
+        .unwrap();
+        let planned = apply::new_collection(&item, ground.project.as_ref()).unwrap();
+
+        assert_eq!(
+            planned.draft.targets,
+            [Target {
+                project,
+                subpath: None,
+            }]
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ Each folder still keeps its own state under the state directory, keyed by its pa
 
 ## How a folder binds
 
-Caudra looks at a folder the first time a session asks which project it belongs to, and again once a day. It collects evidence:
+Caudra looks at a folder when the first session starts in it, and again once a day. It collects evidence:
 
 - the fetch URL of every git remote, with `url.<base>.insteadOf` rewrites applied, credentials removed, and `ssh`, `https`, and `git@host:` forms written the same way. A remote on the local disk counts for nothing.
 - the root commits of the history `HEAD` reaches. A shallow clone has no known roots, which counts as unknown rather than as different.
