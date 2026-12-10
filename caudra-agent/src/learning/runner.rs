@@ -52,7 +52,7 @@ use crate::tools::{
 use crate::types::{AgentEvent, Envelope, EventSender, ToolOutput};
 
 /// Tool calls one learner run may make besides its file reads.
-pub const MAX_TOOL_CALLS: usize = 40;
+pub const MAX_TOOL_CALLS: usize = 80;
 /// Tokens one run may spend, as [`RunBudget`] counts them, before it is
 /// stopped.
 pub const MAX_TOKENS: u64 = 300_000;
