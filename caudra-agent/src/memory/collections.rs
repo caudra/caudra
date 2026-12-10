@@ -6,9 +6,10 @@
 //! see are never opened for it, so their notes cannot reach its view,
 //! recall or reranker.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_storage::StateDir;
@@ -17,9 +18,9 @@ use caudra_storage::memory_collections::{
 };
 use tracing::warn;
 
-use super::store::MemoryStore;
+use super::store::{MemoryError, MemoryStore, collection_dir};
 use super::tree::{Block, VIEW};
-use super::visibility;
+use super::visibility::{self, session_resolver};
 use crate::decisions::memory_placement::{Choice, Placement};
 
 /// What the agent calls its project's own collection.
@@ -73,6 +74,13 @@ struct Visible {
     shared: SharedStore,
 }
 
+/// Where a session that sees shared collections runs.
+#[derive(Clone)]
+struct Seat {
+    state: StateDir,
+    cwd: PathBuf,
+}
+
 /// The project's own memory, then the shared collections it sees in
 /// visibility order. Holds no shared collection for a remote session,
 /// which never reads them.
@@ -80,6 +88,7 @@ struct Visible {
 pub struct Collections {
     local: Option<Arc<MemoryStore>>,
     visible: Vec<Visible>,
+    seat: Option<Seat>,
 }
 
 impl Collections {
@@ -88,6 +97,7 @@ impl Collections {
         Self {
             local,
             visible: Vec::new(),
+            seat: None,
         }
     }
 
@@ -109,7 +119,65 @@ impl Collections {
                     })
             })
             .collect();
-        Self { local, visible }
+        Self {
+            local,
+            visible,
+            seat: Some(Seat {
+                state: state.clone(),
+                cwd: cwd.to_path_buf(),
+            }),
+        }
+    }
+
+    /// These collections opened again, so a shared one the session has come
+    /// to see joins and one it no longer sees goes. Only the project's own
+    /// memory stays as it is when they were opened without shared ones.
+    pub fn reopened(self) -> Self {
+        match self.seat {
+            Some(seat) => Self::open(&seat.state, &seat.cwd, self.local),
+            None => self,
+        }
+    }
+
+    /// Drops each shared collection the session no longer sees, as the rows
+    /// say now, say a collection made sensitive since, and takes the rows of
+    /// the rest. Never adds one: that waits for [`Self::reopened`]. Reads
+    /// the database.
+    pub fn revisit(&mut self) {
+        let (Some(seat), Some(first)) = (&self.seat, self.visible.first()) else {
+            return;
+        };
+        let selected = match rows_now(&first.shared.store) {
+            Ok((rows, reads)) => {
+                visibility::select(&*session_resolver(&seat.state), &seat.cwd, rows, &reads)
+            }
+            Err(error) => {
+                warn!(%error, "memory collections unreadable, every shared one is left out");
+                Vec::new()
+            }
+        };
+        self.visible.retain_mut(|visible| {
+            match selected
+                .iter()
+                .find(|meta| meta.scope == visible.meta.scope)
+            {
+                Some(meta) => {
+                    visible.meta = meta.clone();
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+
+    /// The folders of the visible shared collections.
+    pub fn shared_dirs(&self) -> Vec<PathBuf> {
+        let Some(seat) = &self.seat else {
+            return Vec::new();
+        };
+        self.shared()
+            .map(|shared| collection_dir(&seat.state, &shared.collection))
+            .collect()
     }
 
     pub fn local(&self) -> Option<&Arc<MemoryStore>> {
@@ -314,6 +382,14 @@ impl Collections {
             .collect();
         (catalog, sections)
     }
+}
+
+/// Every shared row and when each collection's notes were last read.
+fn rows_now(
+    store: &MemoryStore,
+) -> Result<(Vec<CollectionMeta>, HashMap<String, i64>), MemoryError> {
+    let journal = store.journal();
+    Ok((journal.collections().list_shared()?, journal.last_reads()?))
 }
 
 /// The project's own row, `None` before anyone described it or when it is

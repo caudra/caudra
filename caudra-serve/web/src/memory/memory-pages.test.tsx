@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { CollectionView } from "#web/memory/collection-page"
 import { HubMemoryPage, NodeMemoryPage } from "#web/memory/collections-page"
+import { collectionTitle } from "#web/memory/move-dialog"
 import { NoteView } from "#web/memory/note-page"
 import { appRouter } from "#web/router"
 import { HUB_MEMORY_ASSIGNMENTS_PATH, HUB_MEMORY, bulkPath, collectionPath, collectionsPath, MEMORY_READ_OPERATION, notePath, type MemoryAssignments, type MemoryCatalog, type MemoryCollection, type MemoryCollectionDetail, type MemoryNode, type MemoryOwner } from "@/memory/api"
@@ -48,7 +49,7 @@ interface Sent {
 
 interface Answers {
   write?: (sent: Sent) => Response | null
-  read?: (path: string) => Response | null
+  read?: (path: string) => Response | Promise<Response> | null
   operations?: string[]
 }
 
@@ -206,6 +207,34 @@ test("a bulk move reviews the names the target holds already, moves the rest at 
     body: { action: "move", to: "work", items: [{ collection: "default", name: "habits.md", revision: 12 }] },
   }])
   expect(testId("memory-bulk-results")!.textContent).toContain("1 moved")
+})
+
+test("a move reviews and goes to the target picked last, never to one whose read answered after another was picked", async () => {
+  const { promise: workRead, resolve: answerWork } = Promise.withResolvers<Response>()
+  const { sent } = await mountCollection(HUB_MEMORY, "default", {
+    read: (path) => {
+      if (path === collectionPath(HUB_MEMORY, "work")) return workRead
+      if (path === collectionPath(HUB_MEMORY, LOCAL.id)) return Response.json({ ...LOCAL, notes: [] })
+      return null
+    },
+    write: () => Response.json({ results: [{ collection: "default", name: "deploy.md", outcome: "moved" }] }),
+  })
+  const pick = async (title: string) => {
+    await key(testId("memory-move-target"), "Enter")
+    await key([...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent === title)!, "Enter")
+  }
+  await click(testId("memory-note-select-all"))
+  await click(testId("memory-bulk-move"))
+  await pick("work")
+  await click(testId("memory-move-review-open"))
+  await pick(collectionTitle(LOCAL))
+  await act(async () => answerWork(Response.json(WORK_DETAIL)))
+  await settled()
+  expect(testId("memory-move-review")).toBeNull()
+  await click(testId("memory-move-review-open"))
+  expect(testId("memory-move-collisions")).toBeNull()
+  await click(testId("memory-move-confirm"))
+  expect(sent.map((request) => (request.body as { to: string }).to)).toEqual([LOCAL.id])
 })
 
 test("Manage nodes marks a node without the memory grant ineligible, and saves only what changed", async () => {

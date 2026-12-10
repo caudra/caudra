@@ -86,7 +86,9 @@ pub fn permission_rules(cwd: &Path) -> [(&'static str, Vec<caudra_config::Permis
     ]
 }
 
-fn folder_rules(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<caudra_config::PermissionRule> {
+/// The rules that let the memory and file tools work in `dirs` without
+/// asking.
+pub fn folder_rules(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<caudra_config::PermissionRule> {
     dirs.into_iter()
         .flat_map(|dir| {
             let scope = format!("{}/**", dir.display());

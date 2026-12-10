@@ -18,6 +18,7 @@ use caudra_storage::memory_groups::{BodyChange, RunLedger};
 use caudra_storage::memory_journal::{MemoryJournal, MemoryJournalError};
 use caudra_storage::project_identity::ProjectMatch;
 use caudra_storage::sessions::SessionError;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
@@ -36,6 +37,25 @@ pub const DEFAULT_KEPT: &str = "the default collection is never retired";
 pub const STILL_HOLDS: &str = "the collection would still hold notes";
 pub const UNCHANGED: &str = "changes nothing about the collection";
 pub const UNCREATED: &str = "moves into a collection the run does not create";
+/// The revision the rows give a collection they create.
+const FIRST_REVISION: u64 = 1;
+
+/// The after-state a dream records for a collection it creates: the row's
+/// draft and which row the run made.
+#[derive(Serialize, Deserialize)]
+struct Made {
+    #[serde(flatten)]
+    draft: CollectionDraft,
+    made: Identity,
+}
+
+/// The row a run created: its revision then, and a time no later than its
+/// creation.
+#[derive(Serialize, Deserialize)]
+struct Identity {
+    revision: u64,
+    since_ms: i64,
+}
 
 /// A shared collection a dream sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,17 +279,29 @@ fn parsed(json: Option<&str>) -> Option<CollectionDraft> {
 }
 
 /// Drops what the plan's other operations do not bear out: a new collection
-/// fewer than [`MIN_COLLECTION_NOTES`] notes move into, or that another
-/// operation creates too, with every move into it, and a retirement that
-/// leaves notes of `exists` in its collection.
+/// fewer than [`MIN_COLLECTION_NOTES`] distinct notes move into at once,
+/// not counting moves that wait for the user, or that another operation
+/// creates too, with every move into it, and a retirement that leaves notes
+/// of `exists` in its collection.
 pub(super) fn settle(plan: &mut DreamPlan, exists: &HashSet<String>, ground: &CollectionGround) {
-    let arriving = |plan: &DreamPlan, collection: &Collection| {
+    let arrivals = |plan: &DreamPlan, collection: &Collection| {
         plan.ops
             .iter()
-            .filter(
-                |op| matches!(&op.arrival, Some((Place::Collection(to), _)) if to == collection),
-            )
-            .count()
+            .filter_map(|op| match &op.arrival {
+                Some((Place::Collection(to), arrival)) if to == collection => {
+                    Some((op.proposal, arrival.name.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let committed = |plan: &DreamPlan, collection: &Collection| {
+        arrivals(plan, collection)
+            .into_iter()
+            .filter(|(proposal, _)| !proposal)
+            .map(|(_, name)| name)
+            .collect::<HashSet<_>>()
+            .len()
     };
     let mut drops: Vec<(usize, &'static str)> = Vec::new();
     let mut created = HashSet::new();
@@ -279,7 +311,7 @@ pub(super) fn settle(plan: &mut DreamPlan, exists: &HashSet<String>, ground: &Co
         };
         let reason = match () {
             _ if !created.insert(planned.collection.clone()) => Some(REPEATED),
-            _ if arriving(plan, &planned.collection) < MIN_COLLECTION_NOTES => Some(FEW_NOTES),
+            _ if committed(plan, &planned.collection) < MIN_COLLECTION_NOTES => Some(FEW_NOTES),
             _ => None,
         };
         if let Some(reason) = reason {
@@ -322,7 +354,7 @@ pub(super) fn settle(plan: &mut DreamPlan, exists: &HashSet<String>, ground: &Co
         let stays = exists
             .iter()
             .any(|address| place.name_in(address).is_some() && !leaving.contains(address));
-        if stays || arriving(plan, collection) > 0 {
+        if stays || !arrivals(plan, collection).is_empty() {
             drops.push((index, STILL_HOLDS));
         }
     }
@@ -358,12 +390,30 @@ pub(super) fn apply(
     stores: &mut HashMap<Place, Arc<MemoryStore>>,
 ) -> Result<bool, ChangeError> {
     let journal = MemoryJournal::open(dreamer.state)?;
+    let now = now_ms();
+    let edits = match change {
+        CollectionChange::Create(planned) => op
+            .edits
+            .iter()
+            .map(|edit| LearningEdit {
+                after: Some(draft_json(&Made {
+                    draft: planned.draft.clone(),
+                    made: Identity {
+                        revision: FIRST_REVISION,
+                        since_ms: now,
+                    },
+                })),
+                ..edit.clone()
+            })
+            .collect(),
+        _ => op.edits.clone(),
+    };
     let run = RunLedger {
         run_id: dreamer.run_id,
         owner: dreamer.owner,
         op: op_index(index),
-        edits: &op.edits,
-        now_ms: now_ms(),
+        edits: &edits,
+        now_ms: now,
     };
     if op.proposal {
         return Ok(journal.propose_edits(&run)?);
@@ -453,23 +503,30 @@ pub(super) fn undo(
     );
     match (before, after, row) {
         (None, Some(_), None) => Ok(true),
-        (None, Some(_), Some(row)) => match rows.retire(&edit.path, row.revision) {
-            Ok(_) => {
-                drop(journal);
-                remove_folder(store_for(&place)?.as_ref(), &collection)?;
-                sync::tell_changed();
-                Ok(true)
+        (None, Some(_), Some(row)) if !made_by_run(&row, edit.after.as_deref()) => {
+            warn!(%collection, run = stored.run_id, "a reverted dream leaves a collection changed or made again since");
+            Ok(false)
+        }
+        (None, Some(_), Some(row)) => {
+            let store = store_for(&place)?;
+            match rows.retire(&edit.path, row.revision) {
+                Ok(_) => {
+                    drop(journal);
+                    remove_folder(&store, &collection)?;
+                    sync::tell_changed();
+                    Ok(true)
+                }
+                Err(
+                    error @ (CollectionStoreError::HoldsNotes(_)
+                    | CollectionStoreError::SharedWithNodes(_)
+                    | CollectionStoreError::Mirrored(_)),
+                ) => {
+                    warn!(%collection, run = stored.run_id, %error, "a reverted dream leaves the collection it created");
+                    Ok(false)
+                }
+                Err(error) => Err(error.into()),
             }
-            Err(
-                error @ (CollectionStoreError::HoldsNotes(_)
-                | CollectionStoreError::SharedWithNodes(_)
-                | CollectionStoreError::Mirrored(_)),
-            ) => {
-                warn!(%collection, run = stored.run_id, %error, "a reverted dream leaves the collection it created");
-                Ok(false)
-            }
-            Err(error) => Err(error.into()),
-        },
+        }
         (Some(before), Some(after), Some(row)) if same_words(&row.draft(), &after) => {
             rows.update(&edit.path, row.revision, &words(&before), false)?;
             Ok(true)
@@ -525,21 +582,33 @@ pub(super) fn accept(
             rows.update(&edit.path, row.revision, &patch, false)?;
         }
         None => {
+            let store = store_for(&Place::Collection(collection.clone()))?;
             if !unless_moved(rows.retire(&edit.path, row.revision).map(Some))? {
                 return Ok(false);
             }
             drop(journal);
-            remove_folder(
-                store_for(&Place::Collection(collection.clone()))?.as_ref(),
-                &collection,
-            )?;
+            remove_folder(&store, &collection)?;
         }
     }
     sync::tell_changed();
     Ok(learning.accept_with(run_id, op, |_| Ok::<_, SessionError>(true))?)
 }
 
-/// Deletes the folder of `collection`, whose store is `store`.
+/// Whether `row` is the one a run's creation, whose after-state is `after`,
+/// made and nobody changed since.
+fn made_by_run(row: &CollectionMeta, after: Option<&str>) -> bool {
+    let Some(Made { made, .. }) = after.and_then(|json| serde_json::from_str(json).ok()) else {
+        return false;
+    };
+    row.created_by == CreatedBy::Dreamer
+        && row.revision == made.revision
+        && row.created_ms >= made.since_ms
+        && row.operator_edited_ms.is_none()
+}
+
+/// Deletes the folder of `collection`, whose store is `store`. Callers open
+/// the store while the row still exists, as opening one without a row adds
+/// it again.
 fn remove_folder(store: &MemoryStore, collection: &Collection) -> io::Result<()> {
     match store.source() {
         Source::Anchored(dir) => sync::remove_folder_at(dir.root(), collection),
@@ -606,6 +675,8 @@ mod tests {
     const CUE: &str = "compile";
     const STRAY: &str = "stray.md";
     const STRAY_BODY: &str = "# Stray\nWritten after the dream.\n";
+    const GHOST_ROW: &str =
+        "a collection's store must open before its row goes, or it adds the row again";
 
     struct Fixture {
         _dir: TempDir,
@@ -803,6 +874,13 @@ mod tests {
             .collect()
     }
 
+    fn operator_patch() -> CollectionPatch {
+        CollectionPatch {
+            excludes: Some(BELONGS.to_owned()),
+            ..CollectionPatch::default()
+        }
+    }
+
     fn create(name: &str, everywhere: bool, sensitive: bool) -> Value {
         json!({"op": "create_collection", "name": name, "description": DESCRIPTION,
             "belongs": BELONGS, "everywhere": everywhere, "sensitive": sensitive})
@@ -960,6 +1038,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn moves_that_wait_for_the_user_never_count_toward_a_new_collection() {
+        let fixture = Fixture::new();
+        let work = fixture.collection(WORK, true);
+        for (name, body) in NOTES {
+            fixture.memory.delete(name, &EntryOrigin::External).unwrap();
+            work.write(name, body, &EntryOrigin::Session(SESSION.to_owned()))
+                .unwrap();
+        }
+        let ground = fixture.ground(&[(WORK, false)], None);
+        let mut ops: Vec<Value> = NOTES
+            .iter()
+            .map(|(name, _)| {
+                json!({"op": "move", "name": name, "from": WORK, "to": NEW,
+                    "evidence": fixture.cited})
+            })
+            .collect();
+        ops.push(create(NEW, true, false));
+
+        let dreamt = fixture.dream(ops, &ground);
+
+        assert!(
+            reasons(&dreamt).contains(&FEW_NOTES),
+            "{:?}",
+            reasons(&dreamt)
+        );
+        assert!(fixture.row(NEW).is_none());
+        assert_eq!(work.current().unwrap().len(), NOTES.len());
+    }
+
     #[test_case(false, NAME_TAKEN ; "a_name_taken_meanwhile")]
     #[test_case(true, CAP_REACHED ; "the_cap_reached_meanwhile")]
     fn a_collection_the_rows_refuse_leaves_its_notes_where_they_are(fill: bool, reason: &str) {
@@ -1073,13 +1181,83 @@ mod tests {
 
         let reverted = revert_run(&fixture.learning, dreamt.run, &fixture.store_for()).unwrap();
 
-        assert_eq!(reverted, (NOTES.len() + 1, 0));
+        let left = usize::from(given_a_note);
+        assert_eq!(reverted, (NOTES.len() + 1 - left, left));
         assert_eq!(fixture.memory.current().unwrap().len(), NOTES.len());
         assert_eq!(fixture.row(NEW).is_some(), given_a_note);
         assert_eq!(
             collection_dir(&fixture.state, &collection).exists(),
             given_a_note
         );
+    }
+
+    #[test]
+    fn a_reverted_creation_leaves_a_collection_an_operator_changed_since() {
+        let fixture = Fixture::new();
+        let ground = fixture.ground(&[], None);
+        let mut ops = fixture.moves(NEW, NOTES.len());
+        ops.push(create(NEW, true, false));
+        let dreamt = fixture.dream(ops, &ground);
+        let row = fixture.row(NEW).unwrap();
+        fixture
+            .memory
+            .journal()
+            .collections()
+            .update(&row.scope, row.revision, &operator_patch(), true)
+            .unwrap();
+
+        let reverted = revert_run(&fixture.learning, dreamt.run, &fixture.store_for()).unwrap();
+
+        assert_eq!(reverted, (NOTES.len(), 1));
+        assert_eq!(fixture.memory.current().unwrap().len(), NOTES.len());
+        assert!(fixture.row(NEW).is_some());
+        assert_eq!(
+            revert_op(&fixture.learning, dreamt.run, 0, &fixture.store_for()).unwrap(),
+            Reverted::Changed
+        );
+    }
+
+    #[test_case(false ; "an_undone_creation")]
+    #[test_case(true ; "an_accepted_retirement")]
+    fn a_collection_store_opens_only_while_its_row_stands(retire: bool) {
+        let fixture = Fixture::new();
+        let journal = MemoryJournal::open(&fixture.state).unwrap();
+        let store_for = |place: &Place| {
+            if let Place::Collection(collection) = place {
+                let row = journal.collections().get(&collection.scope()).unwrap();
+                assert!(row.is_some(), "{GHOST_ROW}");
+            }
+            place.store(&fixture.state, Path::new(PROJECT))
+        };
+        if retire {
+            fixture.collection(WORK, false);
+            let row = fixture.row(WORK).unwrap();
+            fixture
+                .memory
+                .journal()
+                .collections()
+                .update(&row.scope, row.revision, &operator_patch(), true)
+                .unwrap();
+            let ground = fixture.ground(&[(WORK, false)], None);
+            let dreamt = fixture.dream(
+                vec![json!({"op": "retire_collection", "name": WORK})],
+                &ground,
+            );
+            assert_eq!(dreamt.counts.awaiting, 1, "{:?}", reasons(&dreamt));
+
+            assert!(accept_op(&fixture.learning, dreamt.run, 0, &store_for).unwrap());
+        } else {
+            let ground = fixture.ground(&[], None);
+            let mut ops = fixture.moves(NEW, NOTES.len());
+            ops.push(create(NEW, true, false));
+            let dreamt = fixture.dream(ops, &ground);
+
+            let reverted = revert_run(&fixture.learning, dreamt.run, &store_for).unwrap();
+            assert_eq!(reverted, (NOTES.len() + 1, 0));
+        }
+
+        let name = if retire { WORK } else { NEW };
+        assert!(fixture.row(name).is_none());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! where the prompt is cold anyway: at runtime start, on a change of
 //! directory, and when a new compaction summary heads the conversation.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -37,8 +38,8 @@ pub struct MemoryBaseline {
     view: Option<String>,
     /// How many of the project's entries the view accounts for.
     through: u64,
-    /// The same for each shared collection, in [`Collections`] order.
-    shared_through: Vec<u64>,
+    /// The same for each shared collection.
+    shared_through: HashMap<Collection, u64>,
     key: Option<ItemId>,
     /// Whether the view opens with the project's topic index.
     index: bool,
@@ -56,7 +57,7 @@ impl MemoryBaseline {
             shared_through: view
                 .sections
                 .iter()
-                .map(|section| section.through)
+                .map(|section| (section.collection.clone(), section.through))
                 .collect(),
             view: view.render(),
             collections,
@@ -79,9 +80,11 @@ impl MemoryBaseline {
 
     /// The `# Memory updated` reminder this turn carries: the entries other
     /// sessions wrote since the view was taken, the withdrawal of an earlier
-    /// reminder once the view covers it, or `None`. Takes the view again
-    /// first when `key` moved. `announced` is the transcript's last memory
-    /// reminder. Reads the disk and the database.
+    /// reminder once the view covers it, or `None`. Takes the view again,
+    /// of the collections opened again, first when `key` moved, and
+    /// otherwise first drops each shared collection the session no longer
+    /// sees. `announced` is the transcript's last memory reminder. Reads the
+    /// disk and the database.
     pub fn drift(
         &mut self,
         key: Option<ItemId>,
@@ -89,8 +92,9 @@ impl MemoryBaseline {
         announced: Option<&str>,
     ) -> Option<String> {
         if key != self.key {
-            *self = Self::adopt(mem::take(&mut self.collections), key, self.index);
+            *self = Self::adopt(mem::take(&mut self.collections).reopened(), key, self.index);
         } else {
+            self.collections.revisit();
             for store in self.collections.stores() {
                 if let Err(error) = store.reconcile() {
                     warn!(scope = store.scope(), %error, "memory notes not reconciled");
@@ -103,7 +107,10 @@ impl MemoryBaseline {
                 .into_iter()
                 .map(|meta| (None, meta))
                 .collect();
-        for (shared, through) in self.collections.shared().zip(&self.shared_through) {
+        for shared in self.collections.shared() {
+            let Some(through) = self.shared_through.get(&shared.collection) else {
+                continue;
+            };
             if !shared.store.available() {
                 continue;
             }
@@ -145,9 +152,9 @@ impl MemoryBaseline {
     }
 
     /// [`Self::drift`] for the turn about to run on `history`, off the
-    /// executor, taking the view again first when `retake`, for a turn whose
-    /// request rebuilds the cached prefix anyway. A turn dropped while it
-    /// runs keeps the baseline it had.
+    /// executor, taking the view again of the collections opened again first
+    /// when `retake`, for a turn whose request rebuilds the cached prefix
+    /// anyway. A turn dropped while it runs keeps the baseline it had.
     pub async fn refresh(
         &mut self,
         history: &History,
@@ -162,7 +169,7 @@ impl MemoryBaseline {
         let (next, notice) = smol::unblock(move || {
             if retake {
                 let index = next.index;
-                next = Self::adopt(mem::take(&mut next.collections), key, index);
+                next = Self::adopt(mem::take(&mut next.collections).reopened(), key, index);
             }
             let notice = next.drift(key, session.as_deref(), announced.as_deref());
             (next, notice)
@@ -257,14 +264,19 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use std::fs;
+
+    use caudra_storage::memory_collections::{
+        CollectionDraft, CollectionPatch, CreatedBy, DEFAULT_COLLECTION,
+    };
     use caudra_storage::memory_index::IndexRow;
+    use caudra_storage::memory_journal::MemoryJournal;
 
     use super::*;
     use crate::memory::collections::tests::{
         PRIVATE, PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial,
     };
-    use crate::memory::store::Source;
+    use crate::memory::store::{Source, collection_dir};
 
     const SCOPE: &str = "projects/test";
     const OWN: &str = "own-session";
@@ -281,6 +293,8 @@ mod tests {
     const LATER_TOPIC: &str = "later-topic";
     const INDEX_CUE: &str = "a task that needs the first note";
     const INDEXED_NOTE: &str = "note-0.md";
+    const TEAM: &str = "team";
+    const TEAM_DESCRIPTION: &str = "What the team agreed";
 
     struct Fixture {
         state: TempDir,
@@ -491,5 +505,51 @@ mod tests {
             assert!(!view.contains(leaked), "{leaked}");
         }
         assert_eq!(notice, None);
+    }
+
+    #[test]
+    fn a_collection_made_sensitive_leaves_a_running_session() {
+        let fixture = fixture();
+        let state = fixture.state_dir();
+        let collection = Collection::new(TEAM).unwrap();
+        let journal = MemoryJournal::open(&state).unwrap();
+        let draft = CollectionDraft {
+            description: TEAM_DESCRIPTION.to_owned(),
+            belongs: TEAM_DESCRIPTION.to_owned(),
+            everywhere: true,
+            ..CollectionDraft::default()
+        };
+        let row = journal
+            .collections()
+            .create(&collection, &draft, CreatedBy::Operator, None)
+            .unwrap();
+        fs::create_dir_all(collection_dir(&state, &collection)).unwrap();
+        let team = MemoryStore::global(&state, &collection).unwrap();
+        let mut baseline = MemoryBaseline::adopt(fixture.with_shared(), None, false);
+        let sees_team = |baseline: &MemoryBaseline| {
+            baseline
+                .collections()
+                .shared()
+                .any(|shared| shared.collection == collection)
+        };
+        assert!(sees_team(&baseline));
+        let sensitive = CollectionPatch {
+            sensitive: Some(true),
+            ..CollectionPatch::default()
+        };
+        journal
+            .collections()
+            .update(&row.scope, row.revision, &sensitive, true)
+            .unwrap();
+        team.write(LATER_GLOBAL, BODY, &EntryOrigin::Session(OTHER.to_owned()))
+            .unwrap();
+
+        let notice = baseline.drift(None, Some(OWN), None);
+
+        assert_eq!(notice, None);
+        assert!(!sees_team(&baseline));
+        baseline.drift(compacted(), Some(OWN), None);
+        assert!(!sees_team(&baseline));
+        assert!(!baseline.view().unwrap().contains(LATER_GLOBAL));
     }
 }
