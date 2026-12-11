@@ -1632,6 +1632,7 @@ mod tests {
             }),
             approval: None,
             emulating: None,
+            routes: Vec::new(),
         }
     }
 

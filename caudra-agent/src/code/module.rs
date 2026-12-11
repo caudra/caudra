@@ -549,6 +549,8 @@ mod tests {
         "browser.memory",
         "browser.heap_snapshot",
         "browser.emulate",
+        "browser.route",
+        "browser.unroute",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

@@ -2,7 +2,7 @@ import { z } from "zod"
 import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 11
+export const STREAM_PROTOCOL_VERSION = 12
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -77,6 +77,16 @@ export const tabSchema = z.strictObject({
     cpu: z.number().nullable(),
     cache: z.enum(["enabled", "disabled"]),
   }).nullable(),
+  /** The agent's routes of the tab's requests, oldest first, which stay through the user's
+   * takeover: `RouteSummary` in `caudra-browser/src/routes.rs`. `url` is the route's URL pattern
+   * and `remaining` the requests left before it goes, `null` for every one. */
+  routes: z.array(z.strictObject({
+    id: z.string(),
+    url: z.string(),
+    method: z.string().nullable(),
+    action: z.enum(["block", "fulfill", "delay"]),
+    remaining: natural.nullable(),
+  })),
 })
 
 export const runStepStatusSchema = z.enum(["acting", "waiting", "stopped", "done"])

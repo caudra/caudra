@@ -76,6 +76,13 @@ const NETWORK_PARAM: &str = "network";
 const CPU_PARAM: &str = "cpu";
 const CACHE_PARAM: &str = "cache";
 const RESET_PARAM: &str = "reset";
+const BLOCK_PARAM: &str = "block";
+const FULFILL_PARAM: &str = "fulfill";
+const HEADERS_PARAM: &str = "headers";
+const DELAY_MS_PARAM: &str = "delay_ms";
+const TIMES_PARAM: &str = "times";
+const ROUTE_PARAM: &str = "route";
+const ALL_PARAM: &str = "all";
 const NETWORK_PRESETS: &[&str] = &["slow-3g", "fast-3g", "offline", "none"];
 const CACHE_MODES: &[&str] = &["enabled", "disabled"];
 const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
@@ -2096,6 +2103,8 @@ static BROWSER: ToolBacking = ToolBacking {
         action("heap_snapshot"),
         action("heap_diff"),
         action("emulate"),
+        action("route"),
+        action("unroute"),
     ],
 };
 
@@ -2693,6 +2702,92 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: false,
             read_first: false,
             page: "Slows the tab down the way DevTools' throttling does, to see how a page behaves on a slow network, a slow device or with an empty cache. Each setting you leave out keeps what it was. Returns what the tab emulates now, `{ tab, network, cpu, cache }`: `network` is `{ preset, offline, latency_ms, download_kbps, upload_kbps }` or `null`, `cpu` the slowdown or `null`, and `cache` `\"enabled\"` or `\"disabled\"`. While the CPU is throttled it adds a `note`: Chromium slows the tab's whole renderer process, which other tabs may share. `status` shows each tab's emulation as `emulating`.\n\nThe emulation lasts while you control the tab: it ends when the user takes the tab over, when you hand it to them with `handoff`, and when the tab closes, so set it again after the user hands a tab back. Reload the tab afterwards to measure a load under it, such as `await browser.emulate({ network: \"slow-3g\", cpu: 4 })` then `await browser.measure({ reload: true, kinds: [\"trace\"] })`, and `browser.emulate({ reset: true })` when done.",
+        },
+        MemberDoc {
+            name: "route",
+            params: &[
+                Param::required(
+                    URL_PARAM,
+                    Type::Str,
+                    "A pattern of the whole request URL, as DevTools' request interception takes it: `*` matches any run of characters, `?` one character, and `\\` makes the next one plain, such as `\"*://api.example.com/*\"` or `\"*.png\"`.",
+                ),
+                Param::optional(
+                    METHOD_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The one HTTP method the route matches, such as `\"POST\"`; every method when left out.",
+                ),
+                Param::optional(
+                    BLOCK_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Fail the requests, as an ad blocker would: the page sees a network error.",
+                ),
+                Param::optional(
+                    FULFILL_PARAM,
+                    Type::Object(&[
+                        Param::optional(
+                            STATUS_PARAM,
+                            Type::Int,
+                            Fallback::Null,
+                            "From 200 to 599, 200 when left out.",
+                        ),
+                        Param::optional(
+                            HEADERS_PARAM,
+                            Type::Dict,
+                            Fallback::Null,
+                            "Up to 64 response headers, names to values.",
+                        ),
+                        Param::optional(
+                            BODY_PARAM,
+                            Type::Str,
+                            Fallback::Null,
+                            "Up to 262144 bytes.",
+                        ),
+                    ]),
+                    Fallback::Null,
+                    "Answer the requests with this response; they never reach the network.",
+                ),
+                Param::optional(
+                    DELAY_MS_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "Hold the requests back this many milliseconds, up to 60000, before they go on to the network.",
+                ),
+                Param::optional(
+                    TIMES_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "How many requests the route matches before it goes; every one when left out.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Mocks, blocks or slows the tab's requests that match `url`, to see how a page handles an error, an empty answer or a slow API without changing the server. Pass exactly one of `block: true`, `fulfill` and `delay_ms`. Returns `{ tab, route, routes }`: `route` is the new route's id, and `routes` the tab's routes, oldest first, each `{ id, url, method, action, remaining }`, with `remaining` the requests left of `times`, or `null`. When several routes match a request, the newest decides. A request the profile's filter lists block stays blocked whatever a route says. A tab takes up to 20 routes.\n\n`network` marks the requests a route changed: `blocked` names the route that failed one, and `routed` says which route fulfilled or delayed one. Routes stay until you remove them with `unroute`, they run out of `times`, or the tab closes. Unlike `emulate` they stay when the user takes the tab over, and `status` lists them as the tab's `routes`, so remove them when done. Set a route before the page makes the request, such as `await browser.route({ url: \"*/api/cart\", fulfill: { status: 500, body: \"{}\" } })` then `await browser.navigate({ url })`.",
+        },
+        MemberDoc {
+            name: "unroute",
+            params: &[
+                Param::optional(
+                    ROUTE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The id of the route to remove, from `route` or `status`.",
+                ),
+                Param::optional(
+                    ALL_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Remove every route of the tab; takes no `route`.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Removes one route of the tab, or every one with `all: true`. Requests a removed delay route still holds back go on at once. Returns `{ tab, routes }` with the routes left.",
         },
     ],
 };

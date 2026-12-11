@@ -33,6 +33,7 @@ pub mod ports;
 pub mod prerender;
 pub mod profile;
 pub mod render;
+pub mod routes;
 pub mod sandbox;
 pub mod screenshot;
 mod shown;

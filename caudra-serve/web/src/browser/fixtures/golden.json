@@ -1,10 +1,10 @@
 {
-  "protocol": 11,
+  "protocol": 12,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 11,
+      "protocol": 12,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -36,7 +36,8 @@
           "blocked": 3,
           "hold": null,
           "approval": null,
-          "emulating": null
+          "emulating": null,
+          "routes": []
         },
         {
           "id": "8A20",
@@ -70,7 +71,16 @@
             },
             "cpu": 4.0,
             "cache": "disabled"
-          }
+          },
+          "routes": [
+            {
+              "id": "rt_7",
+              "url": "*://api.example.com/*",
+              "method": "POST",
+              "action": "fulfill",
+              "remaining": 2
+            }
+          ]
         },
         {
           "id": "8A21",
@@ -94,7 +104,8 @@
             "since": 1764400000000
           },
           "approval": null,
-          "emulating": null
+          "emulating": null,
+          "routes": []
         },
         {
           "id": "8A22",
@@ -130,7 +141,8 @@
             ],
             "since": 1764400000000
           },
-          "emulating": null
+          "emulating": null,
+          "routes": []
         },
         {
           "id": "9B31",
@@ -161,7 +173,8 @@
             "rect": null,
             "since": 1764400000000
           },
-          "emulating": null
+          "emulating": null,
+          "routes": []
         }
       ],
       "active": "tab_github-pulls"
@@ -355,7 +368,7 @@
     },
     {
       "type": "hello",
-      "protocol": 11,
+      "protocol": 12,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -1158,7 +1171,8 @@
         "blocked": 3,
         "hold": null,
         "approval": null,
-        "emulating": null
+        "emulating": null,
+        "routes": []
       }
     ],
     "install": {

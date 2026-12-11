@@ -37,6 +37,7 @@ use caudra_browser::observe::Op;
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::profile::{self, NAME_INVALID, NAME_RESERVED};
 use caudra_browser::render::{Frame, Theme};
+use caudra_browser::routes::{RouteAction, RouteSummary};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
@@ -2699,6 +2700,7 @@ fn tab_summary() -> TabSummary {
         hold: None,
         approval: None,
         emulating: None,
+        routes: Vec::new(),
     }
 }
 
@@ -2744,6 +2746,13 @@ fn driven_tab_summary() -> TabSummary {
             cpu: Some(4.0),
             cache: Cache::Disabled,
         }),
+        routes: vec![RouteSummary {
+            id: "rt_7".to_owned(),
+            url: "*://api.example.com/*".to_owned(),
+            method: Some("POST".to_owned()),
+            action: RouteAction::Fulfill,
+            remaining: Some(2),
+        }],
         ..tab_summary()
     }
 }

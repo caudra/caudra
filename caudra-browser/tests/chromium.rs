@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::future::Future;
@@ -51,6 +52,9 @@ use caudra_browser::performance::{
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
+use caudra_browser::routes::{
+    Fulfill, MAX_DELAY_MS, ROUTE_BLOCKED, ROUTE_FULFILLED, RouteAction, RouteSummary,
+};
 use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming};
 use caudra_browser::upload::{
@@ -645,6 +649,28 @@ const FETCH_REFUSED: &str = "blocked";
 const THROTTLED_CPU: f64 = 4.0;
 const VIEWER_VIEWPORT: (u32, u32) = (700, 500);
 const VIEWPORT_WIDTH: &str = "innerWidth";
+const ROUTED: &str = "/routed";
+const ROUTED_PATTERN: &str = "*/routed";
+const SECOND_PATTERN: &str = "*/second";
+const MOCK_STATUS: u16 = 503;
+const MOCK_HEADER: &str = "X-Mock";
+const MOCK_HEADER_VALUE: &str = "yes";
+const MOCK_BODY: &str = "mocked";
+/// Fetches [`ROUTED`] past the HTTP cache, answered as `status|x-mock|body`.
+const FETCH_ROUTED: &str = "fetch('/routed', { cache: 'no-store' }).then(response => response.text().then(text => [response.status, response.headers.get('x-mock'), text].join('|')), () => 'blocked')";
+const MOCKED: &str = "503|yes|mocked";
+const UNMOCKED_PREFIX: &str = "200||";
+const ROUTE_DELAY_MS: u64 = 800;
+/// The least a fetch [`ROUTE_DELAY_MS`] delays takes as the page measures it, below the delay for
+/// the page's coarse clock.
+const DELAYED_AT_LEAST_MS: f64 = 700.0;
+const TIME_ROUTED: &str = "(async () => { const start = performance.now(); await fetch('/routed', { cache: 'no-store' }); return performance.now() - start; })()";
+const START_ROUTED: &str = "window.routed = fetch('/routed', { cache: 'no-store' }).then(response => response.status, () => 'failed'); 1";
+const ROUTED_ANSWER: &str = "window.routed";
+const BLOCKED_FIELD: &str = "blocked";
+const ROUTED_FIELD: &str = "routed";
+const STATUS_FIELD: &str = "status";
+const INTERCEPTED_FIELD: &str = "intercepted";
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -5744,6 +5770,15 @@ fn masked(secret: &str) -> String {
 async fn net_tab(lab: &Lab) -> String {
     let tab = open(lab, NET).await;
     evaluates_to(lab, &tab, NET_TITLE, NET_DONE).await;
+    eventually(|| async {
+        let log = network(lab, &tab, Filter::default()).await;
+        log["requests"]
+            .as_array()?
+            .iter()
+            .all(|row| row.get("ms").is_some() || row.get("failed").is_some())
+            .then_some(())
+    })
+    .await;
     tab
 }
 
@@ -6910,4 +6945,278 @@ async fn cpu_throttling_shows_in_the_answer_and_status_and_keeps_the_viewers_vie
     assert_eq!(reset["cache"], json!("enabled"));
     assert_eq!(after, json!(width));
     assert_eq!(emulating(&browser, &tab), None);
+}
+
+/// What a route the tests add does.
+enum Doing {
+    Block,
+    Fulfill,
+    Delay(u64),
+}
+
+fn routing(tab: &str, url: &str, doing: Doing, times: Option<u32>) -> AgentRequest {
+    let (block, fulfill, delay_ms) = match doing {
+        Doing::Block => (true, None, None),
+        Doing::Fulfill => {
+            let fulfill = Fulfill {
+                status: Some(MOCK_STATUS),
+                headers: BTreeMap::from([(MOCK_HEADER.to_owned(), MOCK_HEADER_VALUE.to_owned())]),
+                body: MOCK_BODY.to_owned(),
+            };
+            (false, Some(fulfill), None)
+        }
+        Doing::Delay(delay_ms) => (false, None, Some(delay_ms)),
+    };
+    AgentRequest::Route {
+        tab: Some(tab.to_owned()),
+        url: url.to_owned(),
+        method: None,
+        block,
+        fulfill,
+        delay_ms,
+        times,
+    }
+}
+
+async fn add_route(lab: &Lab, tab: &str, url: &str, doing: Doing, times: Option<u32>) -> String {
+    let added = run(lab, routing(tab, url, doing, times)).await.unwrap();
+    added["route"].as_str().unwrap().to_owned()
+}
+
+async fn unroute(lab: &Lab, tab: &str, route: Option<&str>) -> Value {
+    run(
+        lab,
+        AgentRequest::Unroute {
+            tab: Some(tab.to_owned()),
+            route: route.map(str::to_owned),
+            all: route.is_none(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn routes_of(browser: &Browser, tab: &str) -> Vec<RouteSummary> {
+    browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap()
+        .routes
+}
+
+/// The `network` row of the first request to `path` once the log holds every one of `fields`.
+async fn logged(lab: &Lab, tab: &str, path: &str, fields: &[&str]) -> Value {
+    eventually(|| async {
+        let log = network(lab, tab, Filter::default()).await;
+        log["requests"]
+            .as_array()?
+            .iter()
+            .find(|row| row["url"].as_str().is_some_and(|url| url.ends_with(path)))
+            .filter(|row| fields.iter().all(|field| !row[*field].is_null()))
+            .cloned()
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_route_fails_only_the_requests_it_matches_and_the_log_names_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let route = add_route(&lab, &tab, ROUTED_PATTERN, Doing::Block, None).await;
+    let routed = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let second = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+    let listed = routes_of(&browser, &tab);
+    let blocked = logged(&lab, &tab, ROUTED, &[BLOCKED_FIELD]).await;
+    let passed = logged(&lab, &tab, SECOND, &[STATUS_FIELD]).await;
+
+    assert_eq!(routed, json!(FETCH_REFUSED));
+    assert_eq!(second, json!(FETCHED));
+    assert_eq!(
+        listed,
+        [RouteSummary {
+            id: route.clone(),
+            url: ROUTED_PATTERN.to_owned(),
+            method: None,
+            action: RouteAction::Block,
+            remaining: None,
+        }]
+    );
+    assert_eq!(
+        blocked[BLOCKED_FIELD],
+        json!(format!("{ROUTE_BLOCKED} {route}")),
+        "{blocked:#}"
+    );
+    assert_eq!(blocked[INTERCEPTED_FIELD], json!(true), "{blocked:#}");
+    assert!(passed.get(INTERCEPTED_FIELD).is_none(), "{passed:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fulfill_route_answers_its_times_and_then_goes() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let route = add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, Some(1)).await;
+    let listed = routes_of(&browser, &tab);
+    let mocked = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let after = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let row = logged(&lab, &tab, ROUTED, &[ROUTED_FIELD, STATUS_FIELD]).await;
+
+    assert_eq!(listed[0].remaining, Some(1));
+    assert_eq!(mocked, json!(MOCKED));
+    assert!(
+        after.as_str().unwrap().starts_with(UNMOCKED_PREFIX),
+        "{after}"
+    );
+    assert_eq!(routes_of(&browser, &tab), []);
+    assert_eq!(row[STATUS_FIELD], json!(MOCK_STATUS), "{row:#}");
+    assert_eq!(row[INTERCEPTED_FIELD], json!(true), "{row:#}");
+    assert_eq!(
+        row[ROUTED_FIELD],
+        json!(format!("{ROUTE_FULFILLED} {route} with {MOCK_STATUS}")),
+        "{row:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delay_route_holds_the_request_back_then_lets_it_go_on() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let route = add_route(
+        &lab,
+        &tab,
+        ROUTED_PATTERN,
+        Doing::Delay(ROUTE_DELAY_MS),
+        None,
+    )
+    .await;
+    let took = evaluate(&lab, &tab, TIME_ROUTED).await;
+    let held = browser.held_back(&tab);
+    let row = logged(&lab, &tab, ROUTED, &[ROUTED_FIELD, STATUS_FIELD]).await;
+    let left = unroute(&lab, &tab, Some(&route)).await;
+
+    assert!(took.as_f64().unwrap() >= DELAYED_AT_LEAST_MS, "{took}");
+    assert_eq!(held, 0);
+    assert_eq!(row[STATUS_FIELD], json!(200), "{row:#}");
+    assert!(
+        row[ROUTED_FIELD]
+            .as_str()
+            .unwrap()
+            .ends_with(route.as_str()),
+        "{row:#}"
+    );
+    assert_eq!(left["routes"], json!([]));
+    assert_eq!(routes_of(&browser, &tab), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_a_policy_blocks_stays_blocked_whatever_a_route_says() {
+    let Some(lab) = lab() else { return };
+    let tab = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&tab).unwrap();
+    let policy: Arc<dyn RequestPolicy> =
+        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
+            true => Verdict::Block(CONTEXT_POLICY.into()),
+            false => Verdict::Allow,
+        });
+    browser.set_context_policy(&context, Some(policy)).await;
+
+    add_route(&lab, &tab, SECOND_PATTERN, Doing::Fulfill, None).await;
+    add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, None).await;
+    let second = evaluate(&lab, &tab, FETCH_SECOND).await;
+    let routed = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let row = logged(&lab, &tab, SECOND, &[BLOCKED_FIELD]).await;
+
+    assert_eq!(second, json!(FETCH_BLOCKED));
+    assert_eq!(routed, json!(MOCKED));
+    assert_eq!(row[BLOCKED_FIELD], json!(CONTEXT_POLICY), "{row:#}");
+    assert!(row.get(ROUTED_FIELD).is_none(), "{row:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_delay_route_lets_the_request_it_holds_go_on_at_once() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let route = add_route(&lab, &tab, ROUTED_PATTERN, Doing::Delay(MAX_DELAY_MS), None).await;
+
+    evaluate(&lab, &tab, START_ROUTED).await;
+    eventually(|| async { (browser.held_back(&tab) == 1).then_some(()) }).await;
+    let started = Instant::now();
+    let left = unroute(&lab, &tab, Some(&route)).await;
+    let answered = evaluate(&lab, &tab, ROUTED_ANSWER).await;
+
+    assert!(started.elapsed() < DEADLINE);
+    assert_eq!(left["routes"], json!([]));
+    assert_eq!(answered, json!(200));
+    assert_eq!(browser.held_back(&tab), 0);
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_tab_while_a_delay_route_holds_a_request_answers_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    add_route(&lab, &tab, ROUTED_PATTERN, Doing::Delay(MAX_DELAY_MS), None).await;
+    evaluate(&lab, &tab, START_ROUTED).await;
+    eventually(|| async { (browser.held_back(&tab) == 1).then_some(()) }).await;
+
+    let closed = browser.close_tab(&tab).await;
+    eventually(|| async {
+        (!browser
+            .summaries(PROJECT)
+            .iter()
+            .any(|summary| summary.id == tab))
+        .then_some(())
+    })
+    .await;
+    let other = open(&lab, LAB).await;
+
+    assert_eq!(closed, Ok(()));
+    assert_eq!(browser.held_back(&tab), 0);
+    assert_eq!(
+        evaluate(&lab, &other, FETCH_ROUTED)
+            .await
+            .as_str()
+            .map(|text| text.starts_with(UNMOCKED_PREFIX)),
+        Some(true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routes_stay_through_the_users_takeover_until_the_agent_removes_them() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let route = add_route(&lab, &tab, SECOND_PATTERN, Doing::Block, None).await;
+
+    take_over(&browser, &tab).await;
+    let held = routes_of(&browser, &tab);
+    let fetched_while_held = fetches(&browser, &tab).await;
+    browser.hand_back(&tab, None).unwrap();
+    let left = unroute(&lab, &tab, None).await;
+
+    assert_eq!(
+        held.iter()
+            .map(|listed| listed.id.as_str())
+            .collect::<Vec<_>>(),
+        [route.as_str()]
+    );
+    assert_eq!(fetched_while_held, json!(FETCH_REFUSED));
+    assert_eq!(left["routes"], json!([]));
+    assert_eq!(routes_of(&browser, &tab), []);
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
 }

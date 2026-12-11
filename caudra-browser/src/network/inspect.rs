@@ -87,6 +87,8 @@ pub(crate) struct Row<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     blocked: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    routed: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     failed: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     redirect_of: Option<u64>,
@@ -110,6 +112,7 @@ impl<'a> Row<'a> {
             sw: record.served_by_worker(),
             intercepted: record.stamp.intercepted,
             blocked: record.blocked.as_deref(),
+            routed: record.routed.as_deref(),
             failed: record.failed.as_deref(),
             redirect_of: record.redirect_of,
             page: record.stamp.page,
@@ -182,6 +185,7 @@ pub(crate) fn detail(record: &NetworkRecord, secrets: Secrets) -> (Value, bool) 
         put("intercepted", json!(true));
     }
     put("blocked", json!(record.blocked));
+    put("routed", json!(record.routed));
     put("failed", json!(record.failed));
     put("render_blocking", json!(record.render_blocking));
     put("initiator", initiator(record, secrets));

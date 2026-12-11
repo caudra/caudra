@@ -25,6 +25,7 @@ use crate::perform::{self, Action};
 use crate::performance::{self, Activity, CaptureOptions};
 use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
+use crate::routes::{Effect, Fulfill, Removal, Route};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Naming, Settled, normalize_url};
 use crate::upload;
@@ -41,7 +42,7 @@ pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 19;
+pub const AGENT_PROTOCOL_VERSION: u32 = 20;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -442,6 +443,33 @@ pub enum AgentRequest {
         #[serde(default)]
         reset: bool,
     },
+    /// Adds a route to the tab: the requests whose URL matches pattern `url`, and whose method
+    /// is `method` when it names one, are blocked, answered with `fulfill`, or held back
+    /// `delay_ms` before they go on, the first `times` of them or every one.
+    Route {
+        #[serde(default)]
+        tab: Option<String>,
+        url: String,
+        #[serde(default)]
+        method: Option<String>,
+        #[serde(default)]
+        block: bool,
+        #[serde(default)]
+        fulfill: Option<Fulfill>,
+        #[serde(default)]
+        delay_ms: Option<u64>,
+        #[serde(default)]
+        times: Option<u32>,
+    },
+    /// Removes route `route` of the tab, or every one on `all`.
+    Unroute {
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        route: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -593,7 +621,9 @@ impl AgentRequest {
             | Self::Measure { tab, .. }
             | Self::Memory { tab, .. }
             | Self::HeapSnapshot { tab, .. }
-            | Self::Emulate { tab, .. } => tab.as_deref(),
+            | Self::Emulate { tab, .. }
+            | Self::Route { tab, .. }
+            | Self::Unroute { tab, .. } => tab.as_deref(),
             Self::AwaitHandBack { tab, .. } | Self::ForgetWait { tab, .. } => Some(tab),
             Self::Status
             | Self::Open { .. }
@@ -974,6 +1004,30 @@ pub async fn run(
                 .acting(browser.emulate(&admitted.tab, session, admitted.takeovers, &change))
                 .await?;
             Ok(emulation.answer(&admitted.tab))
+        }
+        AgentRequest::Route {
+            tab,
+            url,
+            method,
+            block,
+            fulfill,
+            delay_ms,
+            times,
+        } => {
+            let route = Route::new(url, method, Effect::of(block, fulfill, delay_ms)?, times)?;
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let (route, routes) = admitted
+                .acting(browser.add_route(&admitted.tab, session, admitted.takeovers, route))
+                .await?;
+            Ok(json!({ "tab": admitted.tab, "route": route, "routes": routes }))
+        }
+        AgentRequest::Unroute { tab, route, all } => {
+            let removal = Removal::of(route, all)?;
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let routes = admitted
+                .acting(browser.remove_routes(&admitted.tab, session, admitted.takeovers, &removal))
+                .await?;
+            Ok(json!({ "tab": admitted.tab, "routes": routes }))
         }
     }
 }
@@ -1594,6 +1648,9 @@ mod tests {
     #[test_case(json!({"action": "emulate", "tab": "T", "network": "slow-3g", "cpu": 4, "cache": "disabled"}), AgentRequest::Emulate { tab: Some("T".to_owned()), network: Some(NetworkSetting::Preset(Preset::Slow3g)), cpu: Some(4.0), cache: Some(Cache::Disabled), reset: false } ; "emulate")]
     #[test_case(json!({"action": "emulate", "network": {"latency_ms": 300, "download_kbps": 750, "upload_kbps": 250}}), AgentRequest::Emulate { tab: None, network: Some(NetworkSetting::Custom(Throttle { latency_ms: 300.0, download_kbps: 750.0, upload_kbps: 250.0 })), cpu: None, cache: None, reset: false } ; "emulate_a_network_of_its_own")]
     #[test_case(json!({"action": "emulate", "reset": true}), AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true } ; "emulate_reset")]
+    #[test_case(json!({"action": "route", "tab": "T", "url": "*/api/*", "method": "POST", "fulfill": {"status": 503, "headers": {"Retry-After": "5"}, "body": "down"}, "times": 1}), AgentRequest::Route { tab: Some("T".to_owned()), url: "*/api/*".to_owned(), method: Some("POST".to_owned()), block: false, fulfill: Some(Fulfill { status: Some(503), headers: [("Retry-After".to_owned(), "5".to_owned())].into(), body: "down".to_owned() }), delay_ms: None, times: Some(1) } ; "route_fulfill")]
+    #[test_case(json!({"action": "route", "url": "*.png", "block": true}), AgentRequest::Route { tab: None, url: "*.png".to_owned(), method: None, block: true, fulfill: None, delay_ms: None, times: None } ; "route_block")]
+    #[test_case(json!({"action": "unroute", "all": true}), AgentRequest::Unroute { tab: None, route: None, all: true } ; "unroute_all")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -1621,6 +1678,8 @@ mod tests {
     #[test_case(AgentRequest::HeapSnapshot { tab: None, gc: false }, false ; "heap_snapshot_changes")]
     #[test_case(AgentRequest::HeapDiff { a: CAPTURE.to_owned(), b: OTHER_CAPTURE.to_owned() }, true ; "heap_diff_reads")]
     #[test_case(AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true }, false ; "emulate_changes")]
+    #[test_case(AgentRequest::Route { tab: None, url: "*".to_owned(), method: None, block: true, fulfill: None, delay_ms: None, times: None }, false ; "route_changes")]
+    #[test_case(AgentRequest::Unroute { tab: None, route: None, all: true }, false ; "unroute_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
     }
@@ -1685,7 +1744,7 @@ mod tests {
             "canBack": false, "canForward": false, "dialog": null, "fileChooser": null,
             "driving": null, "blocked": 0,
             "hold": { "session": "s1", "title": null, "reason": null, "since": 0 },
-            "approval": approval,
+            "approval": approval, "routes": [],
         }))
         .unwrap();
 

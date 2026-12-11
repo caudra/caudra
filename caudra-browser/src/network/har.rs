@@ -155,6 +155,9 @@ pub(crate) fn entry(record: &NetworkRecord, content: Option<Content>) -> Value {
     if let Some(blocked) = &record.blocked {
         entry["_blocked"] = json!(blocked);
     }
+    if let Some(routed) = &record.routed {
+        entry["_routed"] = json!(routed);
+    }
     entry
 }
 

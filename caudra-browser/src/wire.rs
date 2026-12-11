@@ -13,9 +13,10 @@ use crate::discover::{Flavor, Found};
 use crate::emulation::Emulation;
 use crate::extensions::Extension;
 use crate::observe::Op;
+use crate::routes::RouteSummary;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 11;
+pub const STREAM_PROTOCOL_VERSION: u32 = 12;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -55,6 +56,9 @@ pub struct TabSummary {
     pub approval: Option<TabApproval>,
     /// What the agent emulates on the tab while it controls it, `None` when nothing.
     pub emulating: Option<Emulation>,
+    /// The agent's routes of the tab's requests, oldest first, which stay through the user's
+    /// takeover.
+    pub routes: Vec<RouteSummary>,
 }
 
 /// An op on a tab the agent asked the user to approve, which runs only once they do.

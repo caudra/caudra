@@ -214,7 +214,8 @@ pub(crate) struct Stamp {
     pub page: u64,
     /// Whether the user held the tab, which keeps the hop from the agent for good.
     pub user_held: bool,
-    /// Whether the tab's requests paused for its policies.
+    /// Whether the request paused at the tab's interception, for its policies or an agent
+    /// route's pattern.
     pub intercepted: bool,
 }
 
@@ -258,8 +259,10 @@ pub(crate) struct NetworkRecord {
     /// Bytes of the body once decoded.
     pub decoded: u64,
     pub failed: Option<String>,
-    /// Why a policy or Chromium blocked it.
+    /// Why a policy, an agent route or Chromium blocked it.
     pub blocked: Option<String>,
+    /// What an agent route did to it, which answered or delayed it.
+    pub routed: Option<String>,
     pub from_memory_cache: bool,
     /// What the record costs the tab's budget.
     pub cost: usize,
@@ -295,6 +298,7 @@ impl NetworkRecord {
             decoded: 0,
             failed: None,
             blocked: None,
+            routed: None,
             from_memory_cache: false,
             cost: 0,
         };
@@ -319,6 +323,7 @@ impl NetworkRecord {
             + self.received_headers.as_ref().map_or(0, headers_cost)
             + self.failed.as_ref().map_or(0, String::len)
             + self.blocked.as_ref().map_or(0, String::len)
+            + self.routed.as_ref().map_or(0, String::len)
     }
 
     pub(crate) fn status(&self) -> Option<u16> {

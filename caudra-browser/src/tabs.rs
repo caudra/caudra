@@ -16,7 +16,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::process::Child;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch};
 use tokio::time;
 
 use crate::BrowserError;
@@ -33,11 +33,12 @@ use crate::hold::{
 };
 use crate::launch::Launched;
 use crate::names::{self, TabNames};
-use crate::network::{self, Loaded, NetworkLog, Seen};
+use crate::network::{self, Loaded, Mark, NetworkLog, Seen};
 use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
+use crate::routes::{self, Answer, CONTINUE_REQUEST, Removal, Route, RouteSummary, Routes};
 use crate::shown;
 use crate::wire::{
     BlockedRequest, ConsoleEntry, Dialog, Download, DownloadState, FileChooser, Owner, Picker,
@@ -71,6 +72,7 @@ const MAX_BLOCKED_URL_CHARS: usize = 2048;
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(3);
 const NETWORK_ENABLE: &str = "Network.enable";
 const NETWORK_EVENTS: &str = "Network.";
+const NETWORK_SENT: &str = "Network.requestWillBeSent";
 const TAB_DOMAINS: &[&str] = &[
     "Page.enable",
     "Runtime.enable",
@@ -212,8 +214,14 @@ pub(crate) struct Tab {
     blocked: u64,
     /// The latest [`MAX_BLOCKED_KEPT`] of them, oldest first.
     blocked_requests: VecDeque<BlockedRequest>,
-    /// Whether its requests pause for its policies.
-    intercepting: bool,
+    /// The URL patterns its requests pause at, for its policies or the agent's routes: none
+    /// while nothing intercepts them.
+    interception: Vec<String>,
+    /// The agent's routes of its requests, which stay through the user's takeover.
+    routes: Routes,
+    /// The requests a delay route holds back, by their `Fetch` request id. Whoever removes one
+    /// lets its request go on; removing it wakes its timer.
+    delays: HashMap<String, Delayed>,
     /// The session whose agent last claimed or drove the tab, which waits for it once the user
     /// takes it over.
     last_agent_session: Option<String>,
@@ -268,7 +276,9 @@ impl Tab {
             codrive: CoDrive::default(),
             blocked: 0,
             blocked_requests: VecDeque::new(),
-            intercepting: false,
+            interception: Vec::new(),
+            routes: Routes::default(),
+            delays: HashMap::new(),
             last_agent_session: None,
             holds: Vec::new(),
             approvals: Vec::new(),
@@ -537,8 +547,36 @@ impl Tab {
                 .filter(|approval| approval.asking())
                 .map(Approval::summary),
             emulating: Some(self.emulation.clone()).filter(Emulation::is_active),
+            routes: self.routes.summaries(),
         }
     }
+
+    /// Whether the request `Network.requestWillBeSent` tells of in `params` pauses at the tab's
+    /// interception.
+    fn intercepts(&self, params: &Value) -> bool {
+        let url = params["request"]["url"].as_str().unwrap_or_default();
+        self.interception
+            .iter()
+            .any(|pattern| routes::matches(pattern, url))
+    }
+
+    /// Lets every request a delay route holds that `released` takes go on now.
+    fn release_delays(&mut self, cdp: &Cdp, released: impl Fn(&Delayed) -> bool) {
+        for (request, _) in self.delays.extract_if(|_, delayed| released(delayed)) {
+            cdp.notify(
+                CONTINUE_REQUEST,
+                json!({ "requestId": request }),
+                Some(&self.session),
+            );
+        }
+    }
+}
+
+/// A request a delay route holds back.
+struct Delayed {
+    route: String,
+    /// Dropped as the entry goes, which ends its timer.
+    _wake: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -766,6 +804,9 @@ pub struct Browser {
     filters: watch::Receiver<Option<Arc<FilterEngine>>>,
     /// Set while a tab list that tells of blocked requests waits to go out.
     blocked_due: AtomicBool,
+    /// Held while a tab's interception changes, so Chromium hears the changes in the order the
+    /// registry made them.
+    interception: AsyncMutex<()>,
     /// Bumped whenever a hold ends or a tab goes, which wakes the sessions awaiting a hand-back.
     holds: watch::Sender<u64>,
     names: TabNames,
@@ -811,6 +852,7 @@ impl Browser {
             process: Mutex::new(Some(Process { child, _lock: lock })),
             filters,
             blocked_due: AtomicBool::new(false),
+            interception: AsyncMutex::new(()),
             holds: watch::Sender::new(0),
             names,
             user_agent,
@@ -1129,6 +1171,62 @@ impl Browser {
         let changed = tab.emulation != emulation;
         tab.emulation = emulation;
         Ok(changed)
+    }
+
+    /// Adds `route` to tab `id` for the agent of `session`, unless the user took the tab over
+    /// since its `takeovers` takeovers of it, and pauses the requests it matches from then on.
+    /// Answers with the route's id and the tab's routes.
+    pub(crate) async fn add_route(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        takeovers: u64,
+        route: Route,
+    ) -> Result<(String, Vec<RouteSummary>), BrowserError> {
+        let added = {
+            let mut registry = locked(&self.registry);
+            let tab = registry
+                .tab_mut(id)
+                .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+            tab.kept(session, takeovers)?;
+            let route = tab.routes.add(route)?;
+            (route, tab.routes.summaries())
+        };
+        self.sync_interception(id).await;
+        self.publish_tabs();
+        Ok(added)
+    }
+
+    /// Removes the routes of tab `id` that `removal` takes for the agent of `session`, as
+    /// [`Self::add_route`] adds one, and lets the requests they hold back go on at once. Answers
+    /// with the routes left.
+    pub(crate) async fn remove_routes(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        takeovers: u64,
+        removal: &Removal,
+    ) -> Result<Vec<RouteSummary>, BrowserError> {
+        let left = {
+            let mut registry = locked(&self.registry);
+            let tab = registry
+                .tab_mut(id)
+                .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+            tab.kept(session, takeovers)?;
+            tab.routes.remove(removal)?;
+            tab.release_delays(&self.cdp, |delayed| removal.takes(&delayed.route));
+            tab.routes.summaries()
+        };
+        self.sync_interception(id).await;
+        self.publish_tabs();
+        Ok(left)
+    }
+
+    /// How many requests a delay route of tab `id` holds back now.
+    #[cfg(debug_assertions)]
+    pub fn held_back(&self, id: &str) -> usize {
+        self.with_tab(id, |tab| tab.delays.len())
+            .unwrap_or_default()
     }
 
     pub fn captures(&self) -> &Arc<Captures> {
@@ -2084,7 +2182,7 @@ impl Browser {
                 let seen = Seen {
                     main_frame: &tab.target,
                     user_held: tab.owner == Owner::User,
-                    intercepted: tab.intercepting,
+                    intercepted: method == NETWORK_SENT && tab.intercepts(params),
                 };
                 tab.network.on_event(method, params, seen);
             }
@@ -2159,7 +2257,7 @@ impl Browser {
                         entry["timestamp"].as_f64(),
                     ));
                 }
-                "Network.requestWillBeSent" => {
+                NETWORK_SENT => {
                     stacks = tab
                         .sources
                         .stacks_for(params, id)
@@ -2250,9 +2348,10 @@ impl Browser {
         }
     }
 
-    /// Lets request `params` that tab `id` paused go on, or fails it when a policy blocks it:
-    /// its browser context's own, then the profile's filters. A tab gone meanwhile went with
-    /// its session, and its requests with it.
+    /// Answers request `params` that tab `id` paused, exactly once: fails it when a policy blocks
+    /// it, its browser context's own, then the profile's filters; else does what the agent's
+    /// newest route that matches it does; else lets it go on. A tab gone meanwhile went with its
+    /// session, and its requests with it.
     fn on_paused(self: &Arc<Self>, id: &str, params: &Value) {
         let mut registry = locked(&self.registry);
         let blocked: Option<BlockedRequest> = {
@@ -2266,19 +2365,15 @@ impl Browser {
                     .map(|engine| engine as &dyn RequestPolicy),
             );
             let request = Paused::of(params, id, &tab.url);
-            let request_id = json!({ "requestId": params["requestId"] });
             match policy::decide(policies, &request) {
-                Verdict::Allow => {
-                    self.cdp
-                        .notify("Fetch.continueRequest", request_id, Some(&tab.session));
-                    None
-                }
+                Verdict::Allow => None,
                 Verdict::Block(reason) => {
                     tracing::debug!(tab = id, url = request.url, %reason, "blocked a request");
-                    let mut failed = request_id;
-                    failed["errorReason"] = json!(BLOCKED_BY_CLIENT);
-                    self.cdp
-                        .notify("Fetch.failRequest", failed, Some(&tab.session));
+                    self.cdp.notify(
+                        "Fetch.failRequest",
+                        json!({ "requestId": params["requestId"], "errorReason": BLOCKED_BY_CLIENT }),
+                        Some(&tab.session),
+                    );
                     Some(BlockedRequest {
                         url: request.url.chars().take(MAX_BLOCKED_URL_CHARS).collect(),
                         resource: request.resource.to_owned(),
@@ -2287,11 +2382,14 @@ impl Browser {
                 }
             }
         };
-        if let Some(request) = blocked
-            && let Some(tab) = registry.tab_mut(id)
-        {
-            if let Some(request_id) = params["networkId"].as_str() {
-                tab.network.block(request_id, &request.reason);
+        let Some(tab) = registry.tab_mut(id) else {
+            return;
+        };
+        let network_id = params["networkId"].as_str();
+        if let Some(request) = blocked {
+            if let Some(network_id) = network_id {
+                tab.network
+                    .mark(network_id, Mark::Blocked(request.reason.clone()));
             }
             tab.blocked += 1;
             if tab.blocked_requests.len() == MAX_BLOCKED_KEPT {
@@ -2300,7 +2398,89 @@ impl Browser {
             tab.blocked_requests.push_back(request);
             drop(registry);
             self.tell_blocked_soon();
+            return;
         }
+        let request_id = &params["requestId"];
+        let request = &params["request"];
+        let Some(applied) = tab.routes.apply(
+            request["url"].as_str().unwrap_or_default(),
+            request["method"].as_str().unwrap_or_default(),
+            request_id,
+        ) else {
+            self.cdp.notify(
+                CONTINUE_REQUEST,
+                json!({ "requestId": request_id }),
+                Some(&tab.session),
+            );
+            return;
+        };
+        tracing::debug!(tab = id, route = applied.route, "routed a request");
+        if let Some(network_id) = network_id {
+            tab.network.mark(network_id, applied.mark);
+        }
+        match applied.answer {
+            Answer::Now(method, answer) => self.cdp.notify(method, answer, Some(&tab.session)),
+            Answer::Later(delay) => {
+                let request = request_id.as_str().unwrap_or_default().to_owned();
+                self.hold_back(tab, request, applied.route, delay);
+            }
+        }
+        drop(registry);
+        if applied.spent {
+            self.sync_interception_soon(id);
+        }
+        if applied.counted {
+            self.publish_tabs();
+        }
+    }
+
+    /// Holds paused request `request` of `tab` back for `delay`, as route `route` asks, then lets
+    /// it go on unless someone else did: removing the route or closing the tab lets it go at once,
+    /// and a tab gone takes its requests with it.
+    fn hold_back(self: &Arc<Self>, tab: &mut Tab, request: String, route: String, delay: Duration) {
+        let (wake, woken) = oneshot::channel();
+        tab.delays
+            .insert(request.clone(), Delayed { route, _wake: wake });
+        let browser = Arc::clone(self);
+        let id = tab.id.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = time::sleep(delay) => {}
+                _ = woken => {}
+                () = browser.cdp.closed().cancelled() => return,
+            }
+            browser.let_delayed_go(&id, &request);
+        });
+    }
+
+    /// Lets request `request` that a delay route held back on tab `id` go on, unless it went on
+    /// already. The tab's interception may narrow once nothing is held back any more.
+    fn let_delayed_go(self: &Arc<Self>, id: &str, request: &str) {
+        let resync = {
+            let mut registry = locked(&self.registry);
+            let Some(tab) = registry.tab_mut(id) else {
+                return;
+            };
+            if tab.delays.remove(request).is_none() {
+                return;
+            }
+            self.cdp.notify(
+                CONTINUE_REQUEST,
+                json!({ "requestId": request }),
+                Some(&tab.session),
+            );
+            tab.delays.is_empty()
+        };
+        if resync {
+            self.sync_interception_soon(id);
+        }
+    }
+
+    /// [`Self::sync_interception`] on a task of its own, for a caller that cannot wait.
+    fn sync_interception_soon(self: &Arc<Self>, id: &str) {
+        let browser = Arc::clone(self);
+        let id = id.to_owned();
+        tokio::spawn(async move { browser.sync_interception(&id).await });
     }
 
     /// Publishes the tabs [`BLOCKED_TELL_AFTER`] from now, unless that is under way.
@@ -2329,33 +2509,43 @@ impl Browser {
         }
     }
 
-    /// Pauses tab `id`'s requests while a policy holds them, the profile's filters or its
-    /// context's own, and lets them through untouched otherwise.
+    /// Pauses tab `id`'s requests where its policies and the agent's routes need them: every
+    /// request while a policy holds them, the profile's filters or its context's own, else the
+    /// URLs its routes match, and none otherwise. While a delay route holds requests back the
+    /// tab keeps pausing, since `Fetch.disable` would let them go at once.
     async fn sync_interception(&self, id: &str) {
+        let _ordered = self.interception.lock().await;
         let filtering = self.filters.borrow().is_some();
         let change = {
             let mut registry = locked(&self.registry);
-            let wanted = filtering
+            let policed = filtering
                 || registry
                     .tab(id)
                     .is_some_and(|tab| registry.context_policy(tab).is_some());
-            registry
-                .tab_mut(id)
-                .filter(|tab| tab.intercepting != wanted)
-                .map(|tab| {
-                    tab.intercepting = wanted;
+            registry.tab_mut(id).and_then(|tab| {
+                let wanted = match policed {
+                    true => vec![PATTERN.to_owned()],
+                    false => tab.routes.patterns(),
+                };
+                let holding = wanted.is_empty() && !tab.delays.is_empty();
+                (tab.interception != wanted && !holding).then(|| {
+                    tab.interception.clone_from(&wanted);
                     (tab.session.clone(), wanted)
                 })
+            })
         };
         let Some((session, wanted)) = change else {
             return;
         };
-        let (method, params) = match wanted {
-            true => (
-                "Fetch.enable",
-                json!({ "patterns": [{ "urlPattern": PATTERN, "requestStage": REQUEST_STAGE }] }),
-            ),
-            false => ("Fetch.disable", json!({})),
+        let (method, params) = match wanted.is_empty() {
+            true => ("Fetch.disable", json!({})),
+            false => {
+                let patterns: Vec<Value> = wanted
+                    .iter()
+                    .map(|pattern| json!({ "urlPattern": pattern, "requestStage": REQUEST_STAGE }))
+                    .collect();
+                ("Fetch.enable", json!({ "patterns": patterns }))
+            }
         };
         if let Err(error) = self.cdp.call(method, params, Some(&session)).await {
             tracing::debug!(%error, tab = id, method, "could not change what a tab intercepts");
@@ -2680,6 +2870,7 @@ impl Browser {
         if let Some(emulated) = self.take_emulation(id) {
             emulated.undo(&self.cdp).await;
         }
+        self.with_tab(id, |tab| tab.release_delays(&self.cdp, |_| true));
         self.cdp
             .call("Target.closeTarget", json!({ "targetId": target }), None)
             .await?;

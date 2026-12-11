@@ -137,6 +137,31 @@ impl Filter {
     }
 }
 
+/// What the tab's interception did to a request, which the log keeps with its hop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// A policy or an agent route blocked it, for this reason.
+    Blocked(String),
+    /// An agent route answered or delayed it, as this says.
+    Routed(String),
+}
+
+impl Mark {
+    fn cost(&self) -> usize {
+        match self {
+            Self::Blocked(text) | Self::Routed(text) => text.len(),
+        }
+    }
+
+    fn apply(self, record: &mut NetworkRecord) {
+        record.stamp.intercepted = true;
+        match self {
+            Self::Blocked(reason) => record.blocked = Some(reason),
+            Self::Routed(note) => record.routed = Some(note),
+        }
+    }
+}
+
 /// Where the tab stands as an event arrives.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Seen<'a> {
@@ -224,8 +249,8 @@ pub(crate) struct NetworkLog {
     /// The newest hop of each Chromium request id.
     latest: HashMap<String, u64>,
     pending: VecDeque<Extra>,
-    /// Requests the tab's policies blocked before Chromium told of them, and why.
-    blocks: VecDeque<(String, String)>,
+    /// What the tab's interception did to requests before Chromium told of them.
+    marks: VecDeque<(String, Mark)>,
     last_seq: u64,
     page: u64,
     cost: usize,
@@ -278,22 +303,22 @@ impl NetworkLog {
         }
     }
 
-    /// The tab's policies blocked request `id` for `reason`: its hop under way, or the next to
+    /// The tab's interception did `mark` to request `id`: its hop under way, or the next to
     /// start, since Chromium may tell of the pause before the request.
-    pub(crate) fn block(&mut self, id: &str, reason: &str) {
+    pub(crate) fn mark(&mut self, id: &str, mark: Mark) {
         let under_way = self.latest(id).filter(|seq| {
             self.record(*seq)
                 .is_some_and(|record| record.response.is_none() && record.ended.is_none())
         });
         match under_way {
-            Some(seq) => self.update_hop(seq, |record| record.blocked = Some(reason.to_owned())),
+            Some(seq) => self.update_hop(seq, |record| mark.apply(record)),
             None => {
-                self.cost += id.len() + reason.len();
-                self.blocks.push_back((id.to_owned(), reason.to_owned()));
-                while self.blocks.len() > MAX_PENDING
-                    && let Some((id, reason)) = self.blocks.pop_front()
+                self.cost += id.len() + mark.cost();
+                self.marks.push_back((id.to_owned(), mark));
+                while self.marks.len() > MAX_PENDING
+                    && let Some((id, mark)) = self.marks.pop_front()
                 {
-                    self.cost -= id.len() + reason.len();
+                    self.cost -= id.len() + mark.cost();
                 }
                 self.trim();
             }
@@ -436,11 +461,11 @@ impl NetworkLog {
                 extra.apply(&mut record);
             }
         }
-        if let Some(index) = self.blocks.iter().position(|(blocked, _)| blocked == id)
-            && let Some((id, reason)) = self.blocks.remove(index)
+        if let Some(index) = self.marks.iter().position(|(marked, _)| marked == id)
+            && let Some((id, mark)) = self.marks.remove(index)
         {
-            self.cost -= id.len() + reason.len();
-            record.blocked = Some(reason);
+            self.cost -= id.len() + mark.cost();
+            mark.apply(&mut record);
         }
         record.cost = record.estimate();
         self.cost += record.cost;
@@ -502,6 +527,7 @@ mod tests {
 
     const FRAME: &str = "F1";
     const SITE: &str = "https://shop.example";
+    const ROUTED: &str = "fulfilled by agent route rt_1 with 200";
 
     fn seen() -> Seen<'static> {
         Seen {
@@ -818,7 +844,7 @@ mod tests {
     fn a_blocked_request_keeps_the_policys_reason() {
         let mut log = NetworkLog::default();
         log.on_event("Network.requestWillBeSent", &sent("r1", SITE), seen());
-        log.block("r1", "EasyList: /ads/");
+        log.mark("r1", Mark::Blocked("EasyList: /ads/".to_owned()));
         log.on_event(
             "Network.loadingFailed",
             &json!({ "requestId": "r1", "errorText": NET_BLOCKED_BY_CLIENT, "timestamp": 2.0 }),
@@ -833,15 +859,40 @@ mod tests {
     #[test]
     fn a_block_told_before_its_request_joins_it() {
         let mut log = NetworkLog::default();
-        log.block("r1", "EasyList: /ads/");
+        log.mark("r1", Mark::Blocked("EasyList: /ads/".to_owned()));
         log.on_event("Network.requestWillBeSent", &sent("r1", SITE), seen());
 
         assert_eq!(
             log.visible(1).unwrap().blocked.as_deref(),
             Some("EasyList: /ads/")
         );
-        assert!(log.blocks.is_empty());
+        assert!(log.marks.is_empty());
         assert_eq!(log.cost, log.visible(1).unwrap().cost);
+    }
+
+    #[test_case(true ; "told_before_its_request")]
+    #[test_case(false ; "told_after_its_request")]
+    fn a_routed_request_keeps_what_the_route_did(before: bool) {
+        let mut log = NetworkLog::default();
+        let mark = || Mark::Routed(ROUTED.to_owned());
+        if before {
+            log.mark("r1", mark());
+        }
+        log.on_event("Network.requestWillBeSent", &sent("r1", SITE), seen());
+        if !before {
+            log.mark("r1", mark());
+        }
+
+        let record = log.visible(1).unwrap();
+        assert_eq!(
+            (
+                record.routed.as_deref(),
+                record.blocked.as_deref(),
+                record.stamp.intercepted
+            ),
+            (Some(ROUTED), None, true)
+        );
+        assert_eq!(log.cost, record.cost);
     }
 
     #[test]

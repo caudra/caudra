@@ -157,6 +157,8 @@ const ACTIONS: &[&str] = &[
     "heap_snapshot",
     "heap_diff",
     "emulate",
+    "route",
+    "unroute",
 ];
 const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
@@ -183,7 +185,7 @@ static TAB_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static URL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "http, https, data: or about:blank URL, for open, navigate and the start of a run; part of the URL to wait for, for wait_for; part of the request URLs network and har take.",
+    description: "http, https, data: or about:blank URL, for open, navigate and the start of a run; part of the URL to wait for, for wait_for; part of the request URLs network and har take; for route, a pattern of the whole request URL, * any run of characters, ? one, \\ escaping the next.",
 };
 static MARKS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -287,6 +289,29 @@ static CACHE_PARAM: ParamSchema = ParamSchema::Enum {
 static RESET_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
     description: "Whether emulate clears every emulation of the tab.",
+};
+static BLOCK_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether the route fails the requests it matches, as an ad blocker would.",
+};
+static FULFILL_PARAM: ParamSchema = ParamSchema::Any {
+    description: "The response the route answers its requests with: {status?, headers?, body?}, status 200 by default, headers an object of names and values, body a string up to 262144 bytes.",
+};
+static DELAY_MS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "How long the route holds its requests back before they go on, from 1 to 60000 ms.",
+};
+static TIMES_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "How many requests the route matches before it goes; every one when left out.",
+};
+static ROUTE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "A route id from route or status, for unroute.",
+};
+static ALL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether unroute removes every route of the tab.",
 };
 static RELOAD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -432,7 +457,7 @@ static STATUS_PARAM: ParamSchema = ParamSchema::Any {
 };
 static METHOD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For network and har, the requests of one HTTP method, such as POST.",
+    description: "For network and har, the requests of one HTTP method, such as POST; for route, the one method it matches.",
 };
 static FAILED_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -528,6 +553,12 @@ static PROPERTIES: &[Property] = &[
     ("cpu", &CPU_PARAM, false, &[]),
     ("cache", &CACHE_PARAM, false, &[]),
     ("reset", &RESET_PARAM, false, &[]),
+    ("block", &BLOCK_PARAM, false, &[]),
+    ("fulfill", &FULFILL_PARAM, false, &[]),
+    ("delay_ms", &DELAY_MS_PARAM, false, &[]),
+    ("times", &TIMES_PARAM, false, &[]),
+    ("route", &ROUTE_PARAM, false, &[]),
+    ("all", &ALL_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -1728,6 +1759,7 @@ mod tests {
     use caudra_browser::capture::CaptureKind;
     use caudra_browser::emulation::{BAD_NETWORK, Cache, NetworkSetting, Preset};
     use caudra_browser::network::{StatusClass, StatusFilter};
+    use caudra_browser::routes::Fulfill;
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
@@ -2311,6 +2343,8 @@ mod tests {
     #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": LATER_CAPTURE}), ToolEffect::ReadOnly ; "heap_diff_reads")]
     #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"detached": true}}), ToolEffect::ReadOnly ; "inspecting_a_heap_snapshot_reads")]
     #[test_case(json!({"action": "emulate", "network": "offline"}), ToolEffect::Mutating ; "emulate_changes")]
+    #[test_case(json!({"action": "route", "url": "*.png", "block": true}), ToolEffect::Mutating ; "route_changes")]
+    #[test_case(json!({"action": "unroute", "all": true}), ToolEffect::Mutating ; "unroute_changes")]
     #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
@@ -2562,7 +2596,13 @@ mod tests {
 
     #[test_case(json!({"action": "emulate", "tab": TAB, "network": "fast-3g", "cpu": 4, "cache": "disabled"}), AgentRequest::Emulate { tab: Some(TAB.to_owned()), network: Some(NetworkSetting::Preset(Preset::Fast3g)), cpu: Some(4.0), cache: Some(Cache::Disabled), reset: false } ; "settings")]
     #[test_case(json!({"action": "emulate", "reset": true}), AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true } ; "reset")]
-    fn emulate_calls_reach_the_server_as_the_agent_wrote_them(input: Value, sent: AgentRequest) {
+    #[test_case(json!({"action": "route", "tab": TAB, "url": "*/api/*", "fulfill": {"status": 503, "body": "down"}, "times": 2}), AgentRequest::Route { tab: Some(TAB.to_owned()), url: "*/api/*".to_owned(), method: None, block: false, fulfill: Some(Fulfill { status: Some(503), body: "down".to_owned(), ..Fulfill::default() }), delay_ms: None, times: Some(2) } ; "route_fulfill")]
+    #[test_case(json!({"action": "route", "url": "*/slow", "method": "GET", "delay_ms": 800}), AgentRequest::Route { tab: None, url: "*/slow".to_owned(), method: Some("GET".to_owned()), block: false, fulfill: None, delay_ms: Some(800), times: None } ; "route_delay")]
+    #[test_case(json!({"action": "unroute", "route": "rt_1"}), AgentRequest::Unroute { tab: None, route: Some("rt_1".to_owned()), all: false } ; "unroute_one")]
+    fn emulate_and_route_calls_reach_the_server_as_the_agent_wrote_them(
+        input: Value,
+        sent: AgentRequest,
+    ) {
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB })));
         let call = BrowserTool.parse(&input).unwrap();
 
