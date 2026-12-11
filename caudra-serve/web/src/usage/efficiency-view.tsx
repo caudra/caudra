@@ -80,7 +80,7 @@ function Cells({ tasks, summary, similar }: { tasks: readonly FleetTask[]; summa
 function GroupTable({ compared, standardized, open }: { compared: readonly Compared[]; standardized: Map<string, Standardized | null> | null; open: (key: string) => void }) {
   return (
     <StackTable aria-label={BY_MODEL}>
-      <caption className="pb-2 text-left text-xs text-muted-foreground">{standardized ? SIMILAR_DETAIL : TABLE_NOTE}</caption>
+      <caption className="pb-2 text-left max-sm:block text-xs text-muted-foreground">{standardized ? SIMILAR_DETAIL : TABLE_NOTE}</caption>
       <StackHead><Th numeric={false}>{MODEL}</Th>{(standardized ? SIMILAR_COLUMNS : COLUMNS).map((label) => <Th key={label}>{label}</Th>)}</StackHead>
       <StackBody>{compared.map(({ group, summary }) => (
         <StackRow key={group.key} className="cursor-pointer hover:bg-muted/50" onClick={() => open(group.key)}>
