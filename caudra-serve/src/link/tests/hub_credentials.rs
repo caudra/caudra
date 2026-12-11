@@ -19,12 +19,12 @@ use caudra_link::control::{
     Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
 };
 use caudra_link::{HubTrust, Management};
-use caudra_providers::AgentError;
 use caudra_providers::credentials::hub::{HubLeases as _, Lease};
 use caudra_providers::credentials::{
-    CredentialSecret, CredentialSource, PoolChange, PoolChangeError, PoolChanged, QuotaWindow,
+    CredentialSecret, CredentialSource, PoolChange, PoolChangeError, PoolChanged,
     ResolvedCredential, WindowKind,
 };
+use caudra_providers::{AgentError, ProviderUsage, UsageLimit};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
 use caudra_storage::credentials::{
@@ -109,6 +109,8 @@ const DECOY_ACCESS: &str = "sk-ant-oat-canary-routed";
 const READINGS_FIELD: &str = "readings";
 const WINDOW_KIND: &str = "five_hour";
 const USED_PERCENT: f32 = 42.0;
+const CREDITS_LABEL: &str = "Credits";
+const CREDITS_DETAIL: &str = "21,103 left, in use";
 const COPILOT: &str = "copilot";
 const COPILOT_ENTERPRISE: &str = "copilot-enterprise";
 const ENTERPRISE_HOST: &str = "myco.ghe.com";
@@ -986,17 +988,17 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
 }
 
 /// A provider that answers the hub's own read of a stored credential's quota
-/// with `Ok` windows, `Ok(None)` for none, or `Err` with a status, and
+/// with `Ok` limits, `Ok(None)` for none, or `Err` with a status, and
 /// keeps the credential each read was given. A gated one answers only once
 /// the test opens its gate.
 struct ProviderQuota {
-    answer: Mutex<Result<Option<Vec<QuotaWindow>>, u16>>,
+    answer: Mutex<Result<Option<ProviderUsage>, u16>>,
     asked: Mutex<Vec<ResolvedCredential>>,
     gate: Mutex<Option<Receiver<()>>>,
 }
 
 impl ProviderQuota {
-    fn answering(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> Arc<Self> {
+    fn answering(answer: Result<Option<ProviderUsage>, u16>) -> Arc<Self> {
         Arc::new(Self {
             answer: Mutex::new(answer),
             asked: Mutex::default(),
@@ -1004,7 +1006,7 @@ impl ProviderQuota {
         })
     }
 
-    fn gated(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> (Arc<Self>, Sender<()>) {
+    fn gated(answer: Result<Option<ProviderUsage>, u16>) -> (Arc<Self>, Sender<()>) {
         let (open, gate) = mpsc::channel();
         let source = Self::answering(answer);
         *source.gate.lock().unwrap() = Some(gate);
@@ -1032,7 +1034,7 @@ impl PoolSource for ProviderQuota {
     fn read_vault_quota(
         &self,
         credential: &ResolvedCredential,
-    ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+    ) -> Result<Option<ProviderUsage>, AgentError> {
         self.asked.lock().unwrap().push(credential.clone());
         if let Some(gate) = self.gate.lock().unwrap().as_ref() {
             gate.recv().unwrap();
@@ -1068,13 +1070,34 @@ impl PoolSource for ProviderQuota {
     }
 }
 
-fn five_hours_used() -> Vec<QuotaWindow> {
-    vec![QuotaWindow {
-        kind: WindowKind::FiveHour,
-        used_percent: USED_PERCENT,
-        resets_at: None,
+fn usage(limits: Vec<UsageLimit>) -> ProviderUsage {
+    ProviderUsage { plan: None, limits }
+}
+
+fn five_hours_used_limit() -> UsageLimit {
+    UsageLimit {
+        label: WindowKind::FiveHour.label(),
+        percentage: Some(USED_PERCENT as u32),
+        reset_at: None,
+        detail: None,
+        window: Some(WindowKind::FiveHour),
         length_secs: None,
-    }]
+    }
+}
+
+fn credits_limit() -> UsageLimit {
+    UsageLimit {
+        label: CREDITS_LABEL.to_owned(),
+        percentage: None,
+        reset_at: None,
+        detail: Some(CREDITS_DETAIL.to_owned()),
+        window: None,
+        length_secs: None,
+    }
+}
+
+fn five_hours_used() -> ProviderUsage {
+    usage(vec![five_hours_used_limit()])
 }
 
 fn reading_hub(source: Arc<ProviderQuota>) -> Rig {
@@ -1105,10 +1128,13 @@ fn refresh_and_wait(rig: &Rig) {
 }
 
 #[test_case(Ok(Some(five_hours_used())), json!({"reading": false, "state": "read", "stale": false, "windows": [{"label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}]}) ; "read")]
+#[test_case(Ok(Some(usage(vec![five_hours_used_limit(), credits_limit()]))), json!({"reading": false, "state": "read", "stale": false, "windows": [{"label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}], "notes": [{"label": CREDITS_LABEL, "detail": CREDITS_DETAIL}]}) ; "read_with_credits")]
+#[test_case(Ok(Some(usage(vec![credits_limit()]))), json!({"reading": false, "state": "read", "stale": false, "windows": [], "notes": [{"label": CREDITS_LABEL, "detail": CREDITS_DETAIL}]}) ; "credits_alone")]
+#[test_case(Ok(Some(usage(Vec::new()))), json!({"reading": false, "state": "unsupported"}) ; "no_limits")]
 #[test_case(Ok(None), json!({"reading": false, "state": "unsupported"}) ; "unsupported")]
 #[test_case(Err(UNAUTHORIZED), json!({"reading": false, "state": "failed", "reason": SIGN_IN_REFUSED}) ; "refused")]
 fn a_refresh_reads_a_stored_subscription_with_no_node_linked(
-    answer: Result<Option<Vec<QuotaWindow>>, u16>,
+    answer: Result<Option<ProviderUsage>, u16>,
     expected: Value,
 ) {
     let logs = capture_logs();

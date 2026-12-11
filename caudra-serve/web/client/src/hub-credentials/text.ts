@@ -1,5 +1,5 @@
 import { LEND_ONLY, readingAge } from "@/credentials/usage"
-import type { HubCredentialKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaReading } from "@/hub-credentials/api"
+import type { HubCredentialKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaNote, QuotaReading } from "@/hub-credentials/api"
 import { heldConflict, variableRefused } from "@/env/text"
 import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
 import type { ModelClass } from "@/models/api"
@@ -238,6 +238,8 @@ export function enterpriseHostProblem(host: string): string | null {
 export function resetsAt(window: QuotaReading["windows"][number]): string | null {
   return window.resets_at_ms === undefined ? null : new Date(window.resets_at_ms).toISOString()
 }
+
+export const noteText = (note: QuotaNote) => `${note.label} · ${note.detail}`
 
 export function readingAgeOf(reading: Pick<QuotaReading, "observed_at_ms">, now = Date.now()): string {
   return readingAge(Math.max(0, (now - reading.observed_at_ms) / MS_PER_SECOND))

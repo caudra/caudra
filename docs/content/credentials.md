@@ -117,7 +117,7 @@ Auto keeps subscription conversations on subscriptions. It moves one onto an API
 
 ### Quota readings
 
-Claude and ChatGPT subscriptions report their quota with every response, so the readings stay current without extra requests. Other providers have a reading when they report usage, as `/usage` shows it. When a reading is older than 10 minutes, Caudra asks for a new one in the background, and no request waits for it. A credential without a reading counts as Healthy. Running Caudra processes share readings and rate limits, so a second process skips a credential the first found spent.
+Claude and ChatGPT subscriptions report their quota with every response, so the readings stay current without extra requests. Other providers have a reading when they report usage, as `/usage` shows it. A ChatGPT subscription also reports its credit balance, which `/usage` shows on a line of its own, marked `in use` while the plan's limits are reached and requests spend credits. Auto never counts credits, so a subscription whose windows are used up stays Spent. When a reading is older than 10 minutes, Caudra asks for a new one in the background, and no request waits for it. A credential without a reading counts as Healthy. Running Caudra processes share readings and rate limits, so a second process skips a credential the first found spent.
 
 ## Across providers
 

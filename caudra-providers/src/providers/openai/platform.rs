@@ -23,7 +23,7 @@ use super::auth;
 use super::responses::apply_prompt_cache_key;
 use crate::providers::oauth::CredentialStore;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
-use crate::providers::{ResolvedAuth, Timeouts, catalog};
+use crate::providers::{ResolvedAuth, Timeouts, catalog, grouped};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: "openai",
@@ -50,6 +50,9 @@ const MILLIS_PER_SECOND: u64 = 1_000;
 const SECONDS_PER_HOUR: u64 = 60 * 60;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 const SECONDS_PER_WEEK: u64 = 7 * SECONDS_PER_DAY;
+const CREDITS_LABEL: &str = "Credits";
+const CREDITS_UNLIMITED: &str = "unlimited";
+const CREDITS_IN_USE: &str = ", in use";
 
 #[derive(Clone, PartialEq, Eq)]
 struct AuthSnapshot {
@@ -129,13 +132,36 @@ fn coding_plan_models() -> Vec<ModelInfo> {
 struct CodexUsage {
     plan_type: Option<String>,
     rate_limit: CodexRateLimit,
+    credits: Option<CodexCredits>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct CodexRateLimit {
+    limit_reached: Option<bool>,
     primary_window: Option<CodexUsageWindow>,
     secondary_window: Option<CodexUsageWindow>,
+}
+
+/// The account's flexible-usage credits, which keep requests going once
+/// the plan's own limits are reached. `balance` arrives as a decimal string.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexCredits {
+    has_credits: Option<bool>,
+    unlimited: Option<bool>,
+    balance: Option<Value>,
+}
+
+impl CodexCredits {
+    fn balance(&self) -> Option<f64> {
+        match self.balance.as_ref()? {
+            Value::String(text) => text.trim().parse().ok(),
+            Value::Number(number) => number.as_f64(),
+            _ => None,
+        }
+        .filter(|balance: &f64| balance.is_finite())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -545,8 +571,40 @@ fn usage_limit(window: CodexUsageWindow) -> Option<UsageLimit> {
     })
 }
 
+/// The credit balance as a line of its own, never a window, so switching
+/// never reads it.
+fn credits_limit(credits: &CodexCredits, limit_reached: bool) -> Option<UsageLimit> {
+    let balance = if credits.unlimited == Some(true) {
+        CREDITS_UNLIMITED.to_owned()
+    } else if credits.has_credits == Some(true) {
+        format!(
+            "{} left",
+            grouped(credits.balance()?.max(0.0).round() as u64)
+        )
+    } else {
+        return None;
+    };
+    Some(UsageLimit {
+        label: CREDITS_LABEL.into(),
+        percentage: None,
+        reset_at: None,
+        detail: Some(if limit_reached {
+            format!("{balance}{CREDITS_IN_USE}")
+        } else {
+            balance
+        }),
+        window: None,
+        length_secs: None,
+    })
+}
+
 impl From<CodexUsage> for ProviderUsage {
     fn from(usage: CodexUsage) -> Self {
+        let limit_reached = usage.rate_limit.limit_reached == Some(true);
+        let credits = usage
+            .credits
+            .as_ref()
+            .and_then(|credits| credits_limit(credits, limit_reached));
         let limits = [
             usage.rate_limit.primary_window,
             usage.rate_limit.secondary_window,
@@ -554,6 +612,7 @@ impl From<CodexUsage> for ProviderUsage {
         .into_iter()
         .flatten()
         .filter_map(usage_limit)
+        .chain(credits)
         .collect();
         Self {
             plan: usage.plan_type,
@@ -1291,6 +1350,30 @@ mod tests {
                 length_secs: Some(86_400),
             }]
         );
+    }
+
+    #[test_case(r#"{"has_credits": true, "unlimited": false, "balance": "21102.7285650000"}"#, false, Some("21,103 left") ; "balance")]
+    #[test_case(r#"{"has_credits": true, "unlimited": false, "balance": "21102.7285650000"}"#, true, Some("21,103 left, in use") ; "in_use_past_the_limit")]
+    #[test_case(r#"{"has_credits": true, "balance": 1234.4}"#, false, Some("1,234 left") ; "numeric_balance")]
+    #[test_case(r#"{"has_credits": true, "unlimited": true, "balance": null}"#, false, Some("unlimited") ; "unlimited")]
+    #[test_case(r#"{"has_credits": false, "unlimited": false, "balance": "0"}"#, true, None ; "no_credits")]
+    #[test_case(r#"{"has_credits": true, "balance": "not a number"}"#, false, None ; "unreadable_balance")]
+    #[test_case("null", false, None ; "no_credits_field")]
+    fn codex_usage_shows_credits_beside_the_windows(
+        credits: &str,
+        limit_reached: bool,
+        expected: Option<&str>,
+    ) {
+        let response = format!(
+            r#"{{"plan_type": "plus", "rate_limit": {{"limit_reached": {limit_reached}}}, "credits": {credits}}}"#
+        );
+        let usage = parse_usage(&response).unwrap();
+        let credits = usage
+            .limits
+            .iter()
+            .find(|limit| limit.label == CREDITS_LABEL);
+        assert_eq!(credits.and_then(|limit| limit.detail.as_deref()), expected);
+        assert!(credits.is_none_or(|limit| limit.quota_window().is_none()));
     }
 
     #[test_case("{}")]

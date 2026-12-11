@@ -39,13 +39,16 @@ const readingSchema = z.object({
   windows: z.array(windowSchema),
 })
 
+/** A line of the hub's own reading that is no refilling window, such as a credit balance. */
+const noteSchema = z.object({ label: z.string(), detail: z.string() })
+
 /** The hub's own share-left thresholds for the provider, which colour a reading's bars. */
 const thresholds = { switch_below: z.number(), prefer_below: z.number() }
 
 /** What the hub read itself of a subscription it stores. `reading` while a read is under way. */
 const hubReadingSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("not_read"), reading: z.boolean() }),
-  z.object({ state: z.literal("read"), reading: z.boolean(), observed_at_ms: z.number(), stale: z.boolean(), windows: z.array(windowSchema) }),
+  z.object({ state: z.literal("read"), reading: z.boolean(), observed_at_ms: z.number(), stale: z.boolean(), windows: z.array(windowSchema), notes: z.array(noteSchema).optional() }),
   z.object({ state: z.literal("unsupported"), reading: z.boolean() }),
   z.object({ state: z.literal("failed"), reading: z.boolean(), reason: z.string() }),
 ])
@@ -238,6 +241,7 @@ export const loginSchema = z.object({
 export type HubCredentialKind = z.infer<typeof kindSchema>
 export type QuotaReading = z.infer<typeof readingSchema>
 export type HubReading = z.infer<typeof hubReadingSchema>
+export type QuotaNote = z.infer<typeof noteSchema>
 export type ListedHubCredential = z.infer<typeof listedSchema>
 export type HubCredentialsReply = z.infer<typeof hubCredentialsReplySchema>
 export type FleetHubCredential = z.infer<typeof fleetCredentialSchema>
