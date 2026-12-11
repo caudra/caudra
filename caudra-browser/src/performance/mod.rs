@@ -4,41 +4,54 @@
 
 mod cpu;
 mod metrics;
+mod trace;
 
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 use tokio::{task, time};
 
-use self::cpu::{CpuQuery, Place, Profile, ProfileError, Tree};
-pub(crate) use self::metrics::{Activity, metrics};
-use crate::BrowserError;
+use self::cpu::{CpuQuery, Function, Place, Profile, ProfileError, Tree};
+pub(crate) use self::metrics::{Activity, metrics, painted};
+use self::trace::{Timeline, TraceQuery};
 use crate::capture::{CaptureError, CaptureKind, CaptureSession, Spool};
-use crate::origin::{self, Location, ORIGINS_DEADLINE};
+use crate::cdp::Event;
+use crate::codrive::clip;
+use crate::network::StackFrame;
+use crate::origin::{self, ORIGINS_DEADLINE};
 use crate::tabs::{Browser, Rendered};
+use crate::{BrowserError, CdpError};
 
 /// The longest a capture records before it stops itself, so a forgotten one ends.
 pub const MAX_RECORDING: Duration = Duration::from_secs(5 * 60);
 pub const DEFAULT_INTERVAL_US: u32 = 100;
 const MIN_INTERVAL_US: u32 = 10;
 const MAX_INTERVAL_US: u32 = 100_000;
-/// How long Chromium may take to hand over a profile it stopped.
+/// How long Chromium may take to hand over a profile or trace it stopped.
 const STOP_DEADLINE: Duration = Duration::from_secs(60);
 /// The largest capture file `inspect` reads.
 const MAX_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
 /// The functions of a profile read through source maps, the hottest first.
 const MAX_MAPPED: usize = 2000;
-pub const NOT_RECORDABLE: &str =
-    "this kind of capture is not supported yet; capture_start and measure record cpu captures";
-pub const NOT_INSPECTABLE: &str = "inspect reads cpu captures only so far";
+const MAX_ELEMENT_CHARS: usize = 80;
+const TRACING_COMPLETE: &str = "Tracing.tracingComplete";
+/// What Chromium answers a `Tracing.start` while anything else traces the browser.
+const CHROMIUM_ALREADY_TRACING: &str = "Tracing has already been started";
+pub const NOT_RECORDABLE: &str = "this kind of capture is not supported yet; capture_start and measure record cpu and trace captures";
+pub const NOT_INSPECTABLE: &str = "inspect reads cpu and trace captures only so far";
 pub const BAD_QUERY: &str = "inspect could not read the query";
 pub const NO_CPU_QUERY: &str = "inspect of a cpu capture needs `function`, `file` or both";
 pub const TOO_LARGE_TO_INSPECT: &str = "the capture is larger than inspect reads, 256 MiB";
+pub const ALREADY_TRACING: &str = "the browser is already tracing, perhaps in the DevTools Performance panel; stop that recording first";
+/// What a trace holds beyond its tab, as `capture_start` and its summary say.
+pub const TRACE_SCOPE: &str = "the trace file covers this browser profile's browser and GPU processes and this tab's renderers, so it may hold work of other tabs of the profile, never of another profile; the summary reads this tab only";
+const NO_STREAM: &str = "Chromium finished the trace without a stream to read it from";
 const BROWSER_CLOSED: &str = "the browser closed";
 const STOPPED_ITSELF: &str = "recorded for 5 minutes, the most a capture records";
 
@@ -47,8 +60,11 @@ const STOPPED_ITSELF: &str = "recorded for 5 minutes, the most a capture records
 #[serde(default, deny_unknown_fields)]
 pub struct CaptureOptions {
     /// For a cpu capture, the microseconds between samples: [`DEFAULT_INTERVAL_US`] by default,
-    /// from [`MIN_INTERVAL_US`] to [`MAX_INTERVAL_US`].
+    /// from [`MIN_INTERVAL_US`] to [`MAX_INTERVAL_US`]. Other kinds ignore it.
     pub interval_us: Option<u32>,
+    /// For a trace, whether it records screenshots of the page, which DevTools shows as a
+    /// filmstrip: off by default, since they make the file much larger.
+    pub screenshots: Option<bool>,
 }
 
 /// What `capture_start` answers: the capture's id, and how it records.
@@ -66,6 +82,7 @@ pub struct Started {
 /// What records a capture on its session until stopped.
 enum Recorder {
     Cpu { interval_us: u32 },
+    Trace { screenshots: bool },
 }
 
 /// How a recording ended before it was stopped to be written.
@@ -77,18 +94,28 @@ enum Interrupted {
 /// Refuses kind `kind` unless `capture_start` records it.
 pub(crate) fn recordable(kind: CaptureKind) -> Result<(), BrowserError> {
     match kind {
-        CaptureKind::Cpu => Ok(()),
+        CaptureKind::Cpu | CaptureKind::Trace => Ok(()),
         _ => Err(BrowserError::Refused(NOT_RECORDABLE.to_owned())),
     }
 }
 
 impl Recorder {
+    /// Starts recording on `session`. A trace records the whole browser, so Chromium refuses one
+    /// while anything else traces it, such as the user's DevTools.
     async fn start(
         kind: CaptureKind,
         session: &CaptureSession,
         options: &CaptureOptions,
     ) -> Result<Self, BrowserError> {
         recordable(kind)?;
+        if kind == CaptureKind::Trace {
+            let screenshots = options.screenshots.unwrap_or_default();
+            session
+                .call("Tracing.start", trace::start_params(screenshots))
+                .await
+                .map_err(tracing_refused)?;
+            return Ok(Self::Trace { screenshots });
+        }
         let interval_us = options
             .interval_us
             .unwrap_or(DEFAULT_INTERVAL_US)
@@ -110,6 +137,10 @@ impl Recorder {
             Self::Cpu { interval_us } => {
                 Map::from_iter([("interval_us".to_owned(), json!(interval_us))])
             }
+            Self::Trace { screenshots } => Map::from_iter([
+                ("screenshots".to_owned(), json!(screenshots)),
+                ("scope".to_owned(), json!(TRACE_SCOPE)),
+            ]),
         }
     }
 
@@ -119,10 +150,37 @@ impl Recorder {
         self,
         browser: &Browser,
         tab: &str,
-        session: CaptureSession,
+        mut session: CaptureSession,
         spool: &mut Spool,
     ) -> Result<Value, CaptureError> {
         match self {
+            Self::Trace { .. } => {
+                session
+                    .call_within("Tracing.end", json!({}), STOP_DEADLINE)
+                    .await?;
+                let complete = time::timeout(STOP_DEADLINE, completed(&mut session.events))
+                    .await
+                    .map_err(|_| CdpError::Timeout(TRACING_COMPLETE.to_owned()))??;
+                let stream = complete["params"]["stream"]
+                    .as_str()
+                    .ok_or_else(|| CdpError::Protocol(NO_STREAM.to_owned()))?;
+                session.stream_to(stream, spool).await?;
+                let path = spool.path();
+                let read = task::spawn_blocking(move || Timeline::read(&path))
+                    .await
+                    .map_err(|error| CaptureError::Io(error.to_string()))?;
+                let mut summary = match read {
+                    Ok(timeline) => traced(browser, tab, session, &timeline).await,
+                    Err(error) => json!({ "error": error.to_string(), "untrusted": true }),
+                };
+                summary["data_loss"] = json!(
+                    complete["params"]["dataLossOccurred"]
+                        .as_bool()
+                        .unwrap_or_default()
+                );
+                summary["scope"] = json!(TRACE_SCOPE);
+                Ok(summary)
+            }
             Self::Cpu { interval_us } => {
                 let mut stopped = session
                     .call_within("Profiler.stop", json!({}), STOP_DEADLINE)
@@ -138,7 +196,7 @@ impl Recorder {
                 .map_err(|error| CaptureError::Io(error.to_string()))?
                 .map_err(|error| CaptureError::Io(error.to_string()))?;
                 spool.write(&bytes)?;
-                let places = places(browser, Some(tab), &tree).await;
+                let places = profile_places(browser, Some(tab), &tree).await;
                 Ok(tree.summary(&places, interval_us))
             }
         }
@@ -204,25 +262,131 @@ impl Browser {
         query: Value,
     ) -> Result<Value, BrowserError> {
         let file = self.captures().file(capture, project)?;
-        if file.kind != CaptureKind::Cpu {
-            return Err(BrowserError::Refused(NOT_INSPECTABLE.to_owned()));
-        }
-        let query: CpuQuery = serde_json::from_value(query)
-            .map_err(|error| BrowserError::Refused(format!("{BAD_QUERY}: {error}")))?;
-        if query.function.is_none() && query.file.is_none() {
-            return Err(BrowserError::Refused(NO_CPU_QUERY.to_owned()));
-        }
-        let tree = task::spawn_blocking(move || read_profile(&file.path))
-            .await
-            .map_err(|error| BrowserError::Refused(error.to_string()))??;
         let tab = self.captures().tab_of(capture, project)?;
-        let mappable = self.readable(&tab, session).is_ok();
-        let places = places(self, mappable.then_some(tab.as_str()), &tree).await;
-        let mut answer = tree.inspect(&query, &places);
+        let mappable = self.readable(&tab, session).is_ok().then_some(tab.as_str());
+        let mut answer = match file.kind {
+            CaptureKind::Cpu => self.inspect_profile(mappable, file.path, query).await,
+            CaptureKind::Trace => self.inspect_trace(mappable, file.path, query).await,
+            _ => Err(BrowserError::Refused(NOT_INSPECTABLE.to_owned())),
+        }?;
         answer["capture"] = json!(capture);
         answer["kind"] = json!(file.kind);
         Ok(answer)
     }
+
+    async fn inspect_profile(
+        &self,
+        tab: Option<&str>,
+        path: PathBuf,
+        query: Value,
+    ) -> Result<Value, BrowserError> {
+        let query: CpuQuery = serde_json::from_value(query).map_err(bad_query)?;
+        if query.function.is_none() && query.file.is_none() {
+            return Err(BrowserError::Refused(NO_CPU_QUERY.to_owned()));
+        }
+        let tree = task::spawn_blocking(move || read_profile(&path))
+            .await
+            .map_err(|error| BrowserError::Refused(error.to_string()))??;
+        let places = profile_places(self, tab, &tree).await;
+        Ok(tree.inspect(&query, &places))
+    }
+
+    async fn inspect_trace(
+        &self,
+        tab: Option<&str>,
+        path: PathBuf,
+        query: Value,
+    ) -> Result<Value, BrowserError> {
+        let query: TraceQuery = serde_json::from_value(query).map_err(bad_query)?;
+        let refused = |error: trace::TraceError| BrowserError::Refused(error.to_string());
+        let timeline = task::spawn_blocking(move || Timeline::read(&path))
+            .await
+            .map_err(|error| BrowserError::Refused(error.to_string()))?
+            .map_err(refused)?;
+        let window = timeline.window(&query).map_err(refused)?;
+        let limit = query.limit();
+        let mapped = timeline.inspect_frames(&window, limit);
+        let places = places(self, tab, &timeline.frames, mapped).await;
+        Ok(timeline.inspect(&window, limit, &places))
+    }
+}
+
+/// The summary of trace `timeline` of tab `tab`, its functions mapped through the tab's source
+/// maps and its LCP element named, while the tab still shows it, through `session`.
+async fn traced(
+    browser: &Browser,
+    tab: &str,
+    session: CaptureSession,
+    timeline: &Timeline,
+) -> Value {
+    let element = match timeline.lcp_node() {
+        Some(node) => element(&session, node).await,
+        None => None,
+    };
+    drop(session);
+    let places = places(
+        browser,
+        Some(tab),
+        &timeline.frames,
+        timeline.summary_frames(),
+    )
+    .await;
+    let mut summary = timeline.summary(&places);
+    if let Some(element) = element {
+        summary["vitals"]["lcp"]["element"] = json!(element);
+    }
+    summary
+}
+
+/// Element `node` as a selector would start naming it, such as `img#hero.wide`, unless the page
+/// no longer holds it.
+async fn element(session: &CaptureSession, node: i64) -> Option<String> {
+    let described = session
+        .call("DOM.describeNode", json!({ "backendNodeId": node }))
+        .await
+        .ok()?;
+    let node = &described["node"];
+    let mut element = node["localName"]
+        .as_str()
+        .filter(|name| !name.is_empty())?
+        .to_owned();
+    for pair in node["attributes"].as_array()?.chunks(2) {
+        let (name, value) = (&pair[0], pair.get(1).and_then(Value::as_str));
+        match (name.as_str(), value) {
+            (Some("id"), Some(id)) if !id.is_empty() => element = format!("{element}#{id}"),
+            (Some("class"), Some(classes)) => {
+                if let Some(class) = classes.split_whitespace().next() {
+                    element = format!("{element}.{class}");
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(clip(&element, MAX_ELEMENT_CHARS))
+}
+
+/// The `Tracing.tracingComplete` among `events`, which names the trace's stream.
+async fn completed(events: &mut mpsc::UnboundedReceiver<Event>) -> Result<Event, CaptureError> {
+    while let Some(event) = events.recv().await {
+        if event["method"] == TRACING_COMPLETE {
+            return Ok(event);
+        }
+    }
+    Err(CdpError::Closed.into())
+}
+
+/// Chromium's refusal of a second trace as the agent hears it.
+fn tracing_refused(error: CdpError) -> BrowserError {
+    match &error {
+        CdpError::Protocol(message) if message.contains(CHROMIUM_ALREADY_TRACING) => {
+            BrowserError::Refused(ALREADY_TRACING.to_owned())
+        }
+        _ => error.into(),
+    }
+}
+
+fn bad_query(error: serde_json::Error) -> BrowserError {
+    BrowserError::Refused(format!("{BAD_QUERY}: {error}"))
 }
 
 /// Records until the capture is stopped, ended or [`MAX_RECORDING`] passed, then writes its file
@@ -287,37 +451,34 @@ fn unreadable(error: serde_json::Error) -> ProfileError {
     ProfileError::Unreadable(error.to_string())
 }
 
-/// Where each function of `tree` is: in its original file for the hottest [`MAX_MAPPED`] that
-/// tab `tab`'s source maps cover, else where it ran. Functions are mapped a script at a time,
-/// so each map is read once.
-async fn places(browser: &Browser, tab: Option<&str>, tree: &Tree) -> Vec<Place> {
-    let mut places: Vec<Place> = tree
-        .functions
-        .iter()
-        .map(|function| {
-            let at = Location::new(&function.url, function.line + 1, function.column + 1, None);
-            Place {
-                file: at.file,
-                line: at.line,
-                column: at.column,
-                mapped: false,
-            }
-        })
-        .collect();
+/// Where each function of `tree` is, the hottest [`MAX_MAPPED`] of them mapped as [`places`]
+/// maps.
+async fn profile_places(browser: &Browser, tab: Option<&str>, tree: &Tree) -> Vec<Place> {
+    let frames: Vec<StackFrame> = tree.functions.iter().map(Function::frame).collect();
+    let mut hottest = tree.hottest();
+    hottest.truncate(MAX_MAPPED);
+    places(browser, tab, &frames, hottest).await
+}
+
+/// Where each of `frames` is: in its original file for those of `mapped` that tab `tab`'s
+/// source maps cover, else where it ran. Frames are mapped a script at a time, so each map is
+/// read once.
+async fn places(
+    browser: &Browser,
+    tab: Option<&str>,
+    frames: &[StackFrame],
+    mut mapped: Vec<usize>,
+) -> Vec<Place> {
+    let mut places: Vec<Place> = frames.iter().map(Place::generated).collect();
     let Some(tab) = tab else {
         return places;
     };
-    let mut mapped = tree.hottest();
-    mapped.truncate(MAX_MAPPED);
     mapped.sort_by(|a, b| {
-        let (a, b) = (&tree.functions[*a], &tree.functions[*b]);
+        let (a, b) = (&frames[*a], &frames[*b]);
         (&a.script, &a.url).cmp(&(&b.script, &b.url))
     });
-    let frames: Vec<_> = mapped
-        .iter()
-        .map(|at| tree.functions[*at].frame())
-        .collect();
-    let originals = origin::original_frames(browser, tab, &frames).await;
+    let wanted: Vec<StackFrame> = mapped.iter().map(|at| frames[*at].clone()).collect();
+    let originals = origin::original_frames(browser, tab, &wanted).await;
     for (at, original) in mapped.into_iter().zip(originals) {
         if let Some(original) = original {
             places[at] = Place {

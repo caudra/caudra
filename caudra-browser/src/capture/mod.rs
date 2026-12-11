@@ -46,6 +46,7 @@ pub const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 pub const DEFAULT_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
 pub const WAITING: &str = "waiting";
 pub const STOP_IT_FIRST: &str = "stop it with browser.capture_stop(capture) first";
+pub const ONE_TRACE: &str = "a browser records one trace at a time";
 pub const NOT_RECORDED: &str = "capture_stop stops a capture that records until stopped, such as a cpu one, and this one was written whole";
 const MIB: u64 = 1024 * 1024;
 const SUFFIX_BYTES: usize = 6;
@@ -69,6 +70,10 @@ pub enum CaptureError {
     Ended(String),
     #[error("the tab already records capture {0} of this kind; {STOP_IT_FIRST}")]
     Busy(String),
+    #[error("the browser already records trace {0} of this project; {ONE_TRACE}; {STOP_IT_FIRST}")]
+    Tracing(String),
+    #[error("the browser already records a trace for another project; {ONE_TRACE}")]
+    TracingElsewhere,
     #[error("{NOT_RECORDED}: {0}")]
     NotRecorded(String),
     #[error("could not write the capture: {0}")]
@@ -120,7 +125,8 @@ impl CaptureKind {
     }
 
     /// Whether the capture records until it is stopped, rather than being written whole. A tab
-    /// records one such capture of each kind at a time.
+    /// records one such capture of each kind at a time, and a browser one trace, since Chromium
+    /// traces the whole browser at once.
     pub fn recorded(self) -> bool {
         matches!(
             self,
@@ -294,7 +300,9 @@ impl Captures {
 
     /// Starts a capture of kind `kind` for `subject`, recording into a file only its owner may
     /// read, through the spool it answers with. A tab that still records a capture of a
-    /// [`CaptureKind::recorded`] kind starts no second one.
+    /// [`CaptureKind::recorded`] kind starts no second one, and a browser that still records or
+    /// writes a trace no second trace: the active trace is the browser's tracing lease, which
+    /// every way its capture ends gives back.
     pub fn start(
         self: &Arc<Self>,
         subject: Subject,
@@ -303,6 +311,17 @@ impl Captures {
         self.sweep(now());
         let id = new_id()?;
         let mut kept = self.kept();
+        if kind == CaptureKind::Trace
+            && let Some((tracing, capture)) = kept
+                .captures
+                .iter()
+                .find(|(_, capture)| capture.kind == CaptureKind::Trace && capture.state.active())
+        {
+            return Err(match capture.subject.project == subject.project {
+                true => CaptureError::Tracing(tracing.clone()),
+                false => CaptureError::TracingElsewhere,
+            });
+        }
         if kind.recorded()
             && let Some((busy, _)) = kept.captures.iter().find(|(_, capture)| {
                 capture.kind == kind && capture.state.active() && capture.subject.tab == subject.tab
@@ -895,6 +914,50 @@ mod tests {
             second.as_ref().err(),
             busy.then(|| CaptureError::Busy(first.id().to_owned()))
                 .as_ref()
+        );
+    }
+
+    #[test_case(PROJECT, true ; "another_tab_of_the_project_learns_which")]
+    #[test_case(OTHER_PROJECT, false ; "another_project_learns_none")]
+    fn a_browser_records_one_trace_at_a_time(project: &str, named: bool) {
+        let directory = TempDir::new().unwrap();
+        let captures = captures(&directory, DEFAULT_QUOTA);
+        let first = captures
+            .start(subject(PROJECT, TAB, 0), CaptureKind::Trace)
+            .unwrap();
+        captures.stop(first.id(), PROJECT).unwrap();
+
+        let second = captures.start(subject(project, OTHER_TAB, 0), CaptureKind::Trace);
+
+        let refused = match named {
+            true => CaptureError::Tracing(first.id().to_owned()),
+            false => CaptureError::TracingElsewhere,
+        };
+        assert_eq!(second.err(), Some(refused));
+    }
+
+    #[test_case(|captures, spool| { captures.cancel(spool.id(), PROJECT).unwrap(); Some(spool) } ; "a_cancel")]
+    #[test_case(|captures, spool| { captures.overtaken(TAB, 1); Some(spool) } ; "a_takeover")]
+    #[test_case(|captures, spool| { captures.closed(TAB); Some(spool) } ; "a_closed_tab")]
+    #[test_case(|_, spool| { spool.publish(None).unwrap(); None } ; "a_written_file")]
+    #[test_case(|_, spool| { spool.fail(ENDED); None } ; "a_failure")]
+    #[test_case(|_, spool| { drop(spool); None } ; "a_recorder_that_went")]
+    fn every_end_of_a_trace_frees_the_browser_for_another(
+        end: fn(&Captures, Spool) -> Option<Spool>,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let captures = captures(&directory, DEFAULT_QUOTA);
+        let spool = captures
+            .start(subject(PROJECT, TAB, 0), CaptureKind::Trace)
+            .unwrap();
+        captures.stop(spool.id(), PROJECT).unwrap();
+
+        let _kept = end(&captures, spool);
+
+        assert!(
+            captures
+                .start(subject(OTHER_PROJECT, OTHER_TAB, 0), CaptureKind::Trace)
+                .is_ok()
         );
     }
 

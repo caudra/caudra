@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::network::{COVERAGE, StackFrame};
-use crate::origin::is_library;
+use crate::origin::{Location, is_library};
 
 /// The most functions each top list of a summary names.
 pub(crate) const TOP: usize = 15;
@@ -150,6 +150,19 @@ pub(crate) struct Place {
     pub line: u32,
     pub column: u32,
     pub mapped: bool,
+}
+
+impl Place {
+    /// Where `frame` ran, in its script.
+    pub(crate) fn generated(frame: &StackFrame) -> Self {
+        let at = Location::new(&frame.url, frame.line + 1, frame.column + 1, None);
+        Self {
+            file: at.file,
+            line: at.line,
+            column: at.column,
+            mapped: false,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -500,9 +513,10 @@ fn preorder(nodes: &[Node], root: usize) -> Vec<usize> {
     order
 }
 
-/// `micros` in milliseconds, to a tenth.
-fn millis(micros: f64) -> f64 {
-    (micros / MICROS_PER_TENTH_MS).round() / TENTHS
+/// `micros` in milliseconds, to a tenth. Adding zero turns the `-0.0` of an empty sum, or of a
+/// rounded tiny negative, into `0.0`.
+pub(crate) fn millis(micros: f64) -> f64 {
+    (micros / MICROS_PER_TENTH_MS).round() / TENTHS + 0.0
 }
 
 /// `part` of `whole` in percent, to a tenth; none of nothing.

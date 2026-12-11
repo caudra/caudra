@@ -96,6 +96,15 @@ const VITALS: &str = r#"(async () => {
     inp_ms: interactions.length ? round(Math.max(...interactions)) : null,
   };
 })()"#;
+/// Resolves once the page has had its first contentful paint, or after 2 seconds. Chromium
+/// reports a paint only once it reaches the screen, which can be after the load event.
+const PAINTED: &str = r#"new Promise((resolve) => {
+  const observer = new PerformanceObserver((list) => {
+    if (list.getEntriesByName('first-contentful-paint').length) { observer.disconnect(); resolve(true); }
+  });
+  observer.observe({ type: 'paint', buffered: true });
+  setTimeout(() => { observer.disconnect(); resolve(false); }, 2000);
+})"#;
 
 /// What `metrics` answers of tab `tab`: Chromium's counters for its page, the page's navigation
 /// and paint timing, and its LCP, CLS and an approximate INP. A value the page has not reached,
@@ -106,18 +115,7 @@ pub(crate) async fn metrics(browser: &Browser, tab: &str) -> Result<Value, Brows
     let read = async {
         session.call("Performance.enable", json!({})).await?;
         let counted = session.call("Performance.getMetrics", json!({})).await?;
-        let world = session
-            .call(
-                "Page.createIsolatedWorld",
-                json!({ "frameId": frame, "worldName": WORLD }),
-            )
-            .await?;
-        let vitals = session
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": VITALS, "contextId": world["executionContextId"], "awaitPromise": true, "returnByValue": true }),
-            )
-            .await?;
+        let vitals = in_own_world(&session, &frame, VITALS).await?;
         Ok::<_, BrowserError>((counted, vitals))
     };
     let (counted, vitals) = browser
@@ -131,6 +129,38 @@ pub(crate) async fn metrics(browser: &Browser, tab: &str) -> Result<Value, Brows
     answer["coverage"] = json!(COVERAGE);
     answer["untrusted"] = json!(true);
     Ok(answer)
+}
+
+/// Waits, for at most 2 seconds, until tab `tab`'s page has had its first contentful paint.
+pub(crate) async fn painted(browser: &Browser, tab: &str) -> Result<(), BrowserError> {
+    let session = CaptureSession::attach(browser, tab).await?;
+    let frame = browser.target_of(tab)?;
+    let waited = in_own_world(&session, &frame, PAINTED);
+    browser
+        .unless_dialog(tab, waited)
+        .await
+        .ok_or_else(|| BrowserError::Refused(DIALOG_OPEN.to_owned()))??;
+    Ok(())
+}
+
+/// Evaluates `expression` in frame `frame`'s world of [`WORLD`], awaiting the promise it gives.
+async fn in_own_world(
+    session: &CaptureSession,
+    frame: &str,
+    expression: &str,
+) -> Result<Value, BrowserError> {
+    let world = session
+        .call(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame, "worldName": WORLD }),
+        )
+        .await?;
+    Ok(session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": expression, "contextId": world["executionContextId"], "awaitPromise": true, "returnByValue": true }),
+        )
+        .await?)
 }
 
 /// The page's work while it lasts, counted on a session of its own, as `measure` reports what

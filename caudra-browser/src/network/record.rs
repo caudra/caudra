@@ -44,7 +44,7 @@ fn number(value: &Value) -> Option<u32> {
 }
 
 /// A frame of the script stack that started a request. Lines and columns count from 0.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct StackFrame {
     pub function: String,
     pub url: String,

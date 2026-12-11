@@ -234,7 +234,7 @@ static CAPTURE_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static KIND_PARAM: ParamSchema = ParamSchema::Enum {
     variants: CAPTURE_KINDS,
-    description: "What capture_start records. Only cpu so far.",
+    description: "What capture_start records: cpu or trace so far.",
 };
 static KINDS_PARAM: ParamSchema = ParamSchema::Array {
     items: &KIND_PARAM,
@@ -244,14 +244,21 @@ static INTERVAL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
     description: "Microseconds between a cpu capture's samples, 100 by default, from 10 to 100000.",
 };
-static CAPTURE_OPTIONS_PROPERTIES: &[Property] = &[("interval_us", &INTERVAL_PARAM, false, &[])];
+static SCREENSHOTS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether a trace records screenshots of the page, off by default since they make the file much larger.",
+};
+static CAPTURE_OPTIONS_PROPERTIES: &[Property] = &[
+    ("interval_us", &INTERVAL_PARAM, false, &[]),
+    ("screenshots", &SCREENSHOTS_PARAM, false, &[]),
+];
 static OPTIONS_PARAM: ParamSchema = ParamSchema::Object {
     properties: CAPTURE_OPTIONS_PROPERTIES,
     description: "How capture_start and measure record.",
     reject_unknown: true,
 };
 static QUERY_PARAM: ParamSchema = ParamSchema::Any {
-    description: "What inspect reads of a cpu capture: {function?, file?, limit?}, the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks.",
+    description: "What inspect reads. Of a cpu capture, {function?, file?, limit?}: the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks. Of a trace, {long_task, limit?} or {from_ms, to_ms, limit?}: how the main thread spent that long task or stretch, its hottest functions and forced layouts.",
 };
 static RELOAD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -2255,8 +2262,10 @@ mod tests {
     #[test_case(json!({"action": "capture_status", "capture": CAPTURE}), ToolEffect::ReadOnly ; "capture_status_reads")]
     #[test_case(json!({"action": "capture_cancel", "capture": CAPTURE}), ToolEffect::Mutating ; "capture_cancel_changes")]
     #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval_us": 50}}), ToolEffect::Mutating ; "capture_start_changes")]
+    #[test_case(json!({"action": "capture_start", "kind": "trace", "options": {"screenshots": true}}), ToolEffect::Mutating ; "a_trace_changes")]
     #[test_case(json!({"action": "capture_stop", "capture": CAPTURE}), ToolEffect::Mutating ; "capture_stop_changes")]
     #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"function": "render"}}), ToolEffect::ReadOnly ; "inspect_reads")]
+    #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"long_task": 0}}), ToolEffect::ReadOnly ; "inspecting_a_trace_reads")]
     #[test_case(json!({"action": "metrics"}), ToolEffect::ReadOnly ; "metrics_reads")]
     #[test_case(json!({"action": "measure", "perform": {"op": "click", "label": "Sort"}, "kinds": ["cpu"], "wait_for": {"text": "Sorted"}}), ToolEffect::Mutating ; "measure_changes")]
     #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]

@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -40,6 +41,11 @@ impl Spool {
 
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Where the file is written, which its recorder may read back before publishing it.
+    pub fn path(&self) -> PathBuf {
+        self.captures.part(&self.id)
     }
 
     /// Fired once anything but the recorder ends the capture, such as a cancel or a takeover,

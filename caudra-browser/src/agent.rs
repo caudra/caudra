@@ -40,7 +40,7 @@ pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 16;
+pub const AGENT_PROTOCOL_VERSION: u32 = 17;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -373,7 +373,8 @@ pub enum AgentRequest {
         capture: String,
     },
     /// Reads further into ready capture `capture` of the project, as `query` asks: for a cpu
-    /// capture, a [`crate::performance`] query of functions or files.
+    /// capture, a [`crate::performance`] query of functions or files; for a trace, one of a long
+    /// task or a stretch of time.
     Inspect {
         capture: String,
         query: Value,
@@ -920,6 +921,7 @@ impl Step {
 }
 
 /// Records captures of `kinds` of the admitted tab around `step` and the wait for `until`, and
+/// the wait for the page's first paint, which Chromium reports only once it reaches the screen, and
 /// answers with what the step answered, each capture as `capture_stop` answers it, the page's
 /// metrics after it, the layout, style and script work it cost, and the summary of the requests
 /// since it began. A capture whose file takes longer than [`MEASURE_STOP_SLICE`] answers
@@ -952,6 +954,9 @@ async fn measure(
         Step::Navigate(url) => admitted.navigated(&url, until).await,
         Step::Perform(action) => admitted.performed(project, action, until).await,
     }?;
+    if let Err(error) = performance::painted(browser, tab).await {
+        tracing::debug!(%error, tab, "could not wait for the page's first paint");
+    }
     let activity = activity
         .read()
         .await
@@ -1493,7 +1498,8 @@ mod tests {
     #[test_case(json!({"action": "capture_status", "capture": CAPTURE}), AgentRequest::CaptureStatus { capture: CAPTURE.to_owned() } ; "capture_status")]
     #[test_case(json!({"action": "capture_cancel", "capture": CAPTURE}), AgentRequest::CaptureCancel { capture: CAPTURE.to_owned() } ; "capture_cancel")]
     #[test_case(json!({"action": "capture_file", "capture": CAPTURE}), AgentRequest::CaptureFile { capture: CAPTURE.to_owned() } ; "capture_file")]
-    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval_us": 50}}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::Cpu, options: CaptureOptions { interval_us: Some(50) } } ; "capture_start")]
+    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval_us": 50}}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::Cpu, options: CaptureOptions { interval_us: Some(50), screenshots: None } } ; "capture_start")]
+    #[test_case(json!({"action": "capture_start", "kind": "trace", "options": {"screenshots": true}}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::Trace, options: CaptureOptions { interval_us: None, screenshots: Some(true) } } ; "capture_start_a_trace")]
     #[test_case(json!({"action": "capture_stop", "capture": CAPTURE}), AgentRequest::CaptureStop { capture: CAPTURE.to_owned() } ; "capture_stop")]
     #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"function": "hot"}}), AgentRequest::Inspect { capture: CAPTURE.to_owned(), query: json!({"function": "hot"}) } ; "inspect")]
     #[test_case(json!({"action": "metrics", "tab": "T"}), AgentRequest::Metrics { tab: Some("T".to_owned()) } ; "metrics")]

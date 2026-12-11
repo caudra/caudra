@@ -24,7 +24,7 @@ use caudra_browser::agent::{
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::capture::{
-    CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE,
+    CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE, ONE_TRACE,
     STOP_IT_FIRST, TAKEN_OVER,
 };
 use caudra_browser::cookies::{self, Cookies};
@@ -44,7 +44,7 @@ use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{
     AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
 };
-use caudra_browser::performance::CaptureOptions;
+use caudra_browser::performance::{ALREADY_TRACING, CaptureOptions};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
@@ -583,6 +583,11 @@ const HOT_SOURCE: &str = "src/hot.ts";
 const HOT_LINE: u64 = 11;
 const BURN: &str = "burn(400)";
 const DEVTOOLS_INTERVAL_US: u32 = 1000;
+/// Pages whose paths only the trace's other tabs load, so the trace file or summary naming them
+/// shows those tabs leaked into it.
+const NEIGHBOUR_PAGE: &str = "/neighbour-tab";
+const OTHER_PROFILE_PAGE: &str = "/other-profile-tab";
+const LCP_ELEMENT: &str = "h1";
 /// Maps line `n` of [`HOT_SCRIPT`] to line `n + 10` of [`HOT_SOURCE`], both from 0.
 static HOT_SCRIPT_MAP: LazyLock<String> = LazyLock::new(|| {
     let lines = HOT_SCRIPT.lines().count();
@@ -5961,16 +5966,43 @@ async fn a_request_the_filters_block_shows_why_in_the_network_log() {
 }
 
 async fn start_cpu(lab: &Lab, tab: &str) -> Result<String, BrowserError> {
+    start_capture(lab, tab, CaptureKind::Cpu).await
+}
+
+async fn start_capture(lab: &Lab, tab: &str, kind: CaptureKind) -> Result<String, BrowserError> {
     let started = run(
         lab,
         AgentRequest::CaptureStart {
             tab: Some(tab.to_owned()),
-            kind: CaptureKind::Cpu,
+            kind,
             options: CaptureOptions::default(),
         },
     )
     .await?;
     Ok(started["capture"].as_str().unwrap().to_owned())
+}
+
+async fn captured_file(lab: &Lab, capture: &str) -> CapturedFile {
+    let file = run(
+        lab,
+        AgentRequest::CaptureFile {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(file).unwrap()
+}
+
+async fn cancel(lab: &Lab, capture: &str) {
+    run(
+        lab,
+        AgentRequest::CaptureCancel {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
 }
 
 async fn stop(lab: &Lab, capture: &str) -> CaptureInfo {
@@ -6225,4 +6257,129 @@ async fn a_cpu_capture_cancelled_or_taken_over_while_it_records_leaves_no_file()
         }
     );
     eventually(|| async { files_under(&captures).is_empty().then_some(()) }).await;
+}
+
+fn is_hot(function: &Value) -> bool {
+    function["file"] == HOT_SOURCE && function["mapped"] == true
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_names_its_long_tasks_function_in_its_original_file_and_reads_this_tab_only() {
+    let Some(lab) = lab() else { return };
+    let other = lab.other_profile();
+    let tab = open(&lab, HOT).await;
+    let neighbour = open(&lab, NEIGHBOUR_PAGE).await;
+    agent::run(
+        &other,
+        PROJECT,
+        Some(SESSION),
+        AgentRequest::Open {
+            url: format!("{}{OTHER_PROFILE_PAGE}", lab.site),
+            profile: None,
+            incognito: false,
+            name: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+    let capture = start_capture(&lab, &tab, CaptureKind::Trace).await.unwrap();
+
+    let second = start_capture(&lab, &neighbour, CaptureKind::Trace).await;
+    evaluate(&lab, &tab, BURN).await;
+    evaluate(&lab, &neighbour, LOADED).await;
+    let stopped = stop(&lab, &capture).await;
+    let file = captured_file(&lab, &capture).await;
+    let summary = stopped.summary.clone().unwrap();
+    let hot = summary["long_tasks"]["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| is_hot(&task["function"]))
+        .cloned()
+        .unwrap_or_else(|| panic!("{summary:#}"));
+    let inspected = run(
+        &lab,
+        AgentRequest::Inspect {
+            capture: capture.clone(),
+            query: json!({ "long_task": hot["index"] }),
+        },
+    )
+    .await
+    .unwrap();
+    let again = start_capture(&lab, &tab, CaptureKind::Trace).await;
+
+    assert!(
+        matches!(&second, Err(BrowserError::Refused(refusal)) if refusal.contains(&capture) && refusal.contains(ONE_TRACE)),
+        "{second:?}"
+    );
+    assert_eq!(stopped.state, CaptureState::Ready);
+    assert_eq!(summary["data_loss"], json!(false), "{summary:#}");
+    assert!(!summary.to_string().contains(NEIGHBOUR_PAGE), "{summary:#}");
+    let trace = fs::read_to_string(&file.path).unwrap();
+    assert!(!trace.contains(OTHER_PROFILE_PAGE));
+    assert_eq!(inspected["long_task"], hot, "{inspected:#}");
+    assert!(
+        inspected["main_thread_ms"]["scripting"].as_f64().unwrap() > 0.0,
+        "{inspected:#}"
+    );
+    cancel(&lab, &again.unwrap()).await;
+    other.stop().await;
+}
+
+/// A trace the user's DevTools records holds the browser's tracing, so a capture waits for it,
+/// and a cancelled capture hands tracing back at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_waits_for_the_devtools_one_and_a_cancelled_trace_frees_the_browser() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let browser = lab.supervisor.current().unwrap();
+    let devtools = CaptureSession::attach(&browser, &tab).await.unwrap();
+    devtools.call("Tracing.start", json!({})).await.unwrap();
+
+    let refused = start_capture(&lab, &tab, CaptureKind::Trace).await;
+    devtools.call("Tracing.end", json!({})).await.unwrap();
+    drop(devtools);
+    let cancelled =
+        eventually(|| async { start_capture(&lab, &tab, CaptureKind::Trace).await.ok() }).await;
+    cancel(&lab, &cancelled).await;
+    let after_cancel = start_capture(&lab, &tab, CaptureKind::Trace).await;
+
+    assert_eq!(
+        refused,
+        Err(BrowserError::Refused(ALREADY_TRACING.to_owned()))
+    );
+    assert!(matches!(
+        capture_state(&lab, &cancelled).await,
+        CaptureState::Cancelled { .. }
+    ));
+    cancel(&lab, &after_cancel.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measuring_a_reload_with_a_trace_answers_its_vitals() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+
+    let measured = run(
+        &lab,
+        AgentRequest::Measure {
+            tab: Some(tab.clone()),
+            kinds: vec![CaptureKind::Trace],
+            options: CaptureOptions::default(),
+            reload: true,
+            navigate: None,
+            perform: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let [captured]: [CaptureInfo; 1] =
+        serde_json::from_value(measured["captures"].clone()).unwrap();
+    assert_eq!(captured.state, CaptureState::Ready);
+    let vitals = &captured.summary.as_ref().unwrap()["vitals"];
+    assert!(vitals["fcp_ms"].as_f64().is_some(), "{vitals:#}");
+    assert_eq!(vitals["lcp"]["element"], json!(LCP_ELEMENT), "{vitals:#}");
 }
