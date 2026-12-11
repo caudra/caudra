@@ -693,7 +693,8 @@ impl TurnAssembler {
 
     /// The prefix of the turn whose last input is `inputs`'s, on `route`:
     /// instructions and memory as they stand, the prompt slots collected now,
-    /// and the cached prefix kept unless it went stale.
+    /// and the cached prefix kept unless it went stale or the memory view was
+    /// taken again.
     pub async fn prepare(
         &mut self,
         history: &History,
@@ -731,17 +732,18 @@ impl TurnAssembler {
             ),
             Instant::now(),
         );
-        let instructions = if rebuild {
-            self.instructions.rebase(current, epoch)
-        } else {
-            self.instructions.drift(current, epoch)
-        };
         let origin = self.base.session_id.clone();
         let shared_dirs = self.memory.collections().shared_dirs();
         let memory = self
             .memory
             .refresh(history, origin.as_ref().map(SessionRef::as_str), rebuild)
             .await;
+        let rebuild = rebuild || memory.retaken;
+        let instructions = if rebuild {
+            self.instructions.rebase(current, epoch)
+        } else {
+            self.instructions.drift(current, epoch)
+        };
         self.regrant_memory_folders(&shared_dirs);
         self.install(mode, plan, &thinking, &route);
         for input in inputs.iter_mut() {
@@ -791,7 +793,7 @@ impl TurnAssembler {
             system,
             options,
             instructions: instructions.filter(|_| !custom),
-            memory: memory.filter(|_| !custom),
+            memory: memory.notice.filter(|_| !custom),
             configuration,
             tool_filter,
             slots,
@@ -1091,6 +1093,7 @@ impl ContextRefresh for TurnAssembler {
             let memory_notice = memory
                 .refresh(history, origin.as_ref().map(SessionRef::as_str), true)
                 .await
+                .notice
                 .or_else(|| {
                     restored_notice(
                         history,

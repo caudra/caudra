@@ -1301,6 +1301,32 @@ fn self_at_a_stale_catalog_changes_nothing() {
 }
 
 #[test]
+fn flipping_self_moves_the_catalog_revision() {
+    let rig = sharing_hub();
+    rig.hub_store(TEAM);
+    let read: Assignments = parsed(&rig.send(Method::GET, ASSIGNMENTS_PATH, None));
+    let flip =
+        |field: &str| json!({ CHANGES_FIELD: [{ COLLECTION_FIELD: TEAM, field: [SELF_NODE] }] });
+
+    let hidden = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        &read.revision,
+        Some(flip(REMOVE_FIELD)),
+    );
+    let shown = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        &read.revision,
+        Some(flip(ADD_FIELD)),
+    );
+
+    assert_eq!(hidden.status, StatusCode::OK, "{}", hidden.body);
+    refused(&shown, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert!(!assigned_to(&rig, TEAM, SELF_NODE));
+}
+
+#[test]
 fn a_collection_hidden_from_the_hub_still_reaches_its_nodes() {
     let rig = sharing_hub();
     let node = Node::paired(&rig);
