@@ -402,6 +402,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
             "/worktrees/{id}/board/card/delete",
             post(board::delete_card),
         )
+        .route("/worktrees/{id}/board/card/bulk", post(board::change_cards))
         .route("/worktrees/{id}/board/card/link", post(board::link_session))
         .route(
             "/worktrees/{id}/board/card/unlink",
