@@ -5,7 +5,7 @@ import type { ListedSession } from "@/sessions/api"
 import type { Board, BoardCard, BoardLane } from "@/board/api"
 import { boardInstruction, cardDraft, launchDraft } from "@/board/launch"
 import {
-  BOARD_READ_TRIES, boardLabels, boardRepositories, boardSessions, changeRequestRef, checkoutNameAt, checkoutSessions, dropPlace, filtering,
+  BOARD_READ_TRIES, boardLabels, boardRepositories, boardSessions, changeRequestRef, commitGroups, checkoutNameAt, checkoutSessions, dropPlace, filtering,
   LABEL_TONES, labelSuggestions, labelTone, movedCard, movedLane, NO_FILTER, readAgain, shows, stepPlace, withLabel,
 } from "./model"
 
@@ -127,6 +127,14 @@ describe("movedCard", () => {
     const board = { ...BOARD, lanes: [...BOARD.lanes, { id: "new", name: "New", done: false }] }
     expect(order(movedCard(board, "a", "new", {})).at(-1)).toBe("a:new")
   })
+})
+
+test("commitGroups groups commits by session, the group with the newest commit first", () => {
+  const made = (commit: string, session: string) => ({ commit, session, title: session, cwd: "/work/repo" })
+  expect(commitGroups([made("c3", SESSION), made("c2", OTHER_SESSION), made("c1", SESSION)])).toEqual([
+    { session: SESSION, title: SESSION, cwd: "/work/repo", commits: ["c3", "c1"] },
+    { session: OTHER_SESSION, title: OTHER_SESSION, cwd: "/work/repo", commits: ["c2"] },
+  ])
 })
 
 test("movedLane moves a lane before another", () => {

@@ -1,7 +1,7 @@
 import type { SessionStatus } from "@/events/stream"
 import { checkoutAt, worktreeName, type Project, type Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import type { Board, BoardCard, CardSession, Place } from "@/board/api"
+import type { Board, BoardCard, CardCommit, CardSession, Place } from "@/board/api"
 
 /** Chip colours from the theme's chart palette, so labels read in light and dark themes. */
 export const LABEL_TONES = [
@@ -197,4 +197,18 @@ export function movedLane(board: Board, lane: string, place: Place): Board {
 export function withLabel(labels: string[], label: string): string[] {
   const trimmed = label.trim()
   return trimmed === "" || labels.includes(trimmed) ? labels : [...labels, trimmed]
+}
+
+/** The commits a session linked to a card made, newest first. */
+export type CommitGroup = { session: string; title: string; cwd: string; commits: string[] }
+
+/** `commits`, newest first, grouped by the session that made them; the group with the newest commit first. */
+export function commitGroups(commits: CardCommit[]): CommitGroup[] {
+  const groups = new Map<string, CommitGroup>()
+  for (const { commit, session, title, cwd } of commits) {
+    const group = groups.get(session)
+    if (group) group.commits.push(commit)
+    else groups.set(session, { session, title, cwd, commits: [commit] })
+  }
+  return [...groups.values()]
 }
