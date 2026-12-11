@@ -20,7 +20,7 @@ use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
 use caudra_agent::headless;
 use caudra_agent::peers::topics::add_patterns;
-use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS};
+use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS, parse_handle};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::changes::ChangeStores;
@@ -942,8 +942,9 @@ fn linked_messaging(
 /// Holds `name` for the session before the UI starts, so a conflict stops
 /// startup instead of leaving scripts to address an unnamed session.
 fn reserve_launch_name(host: &PeerHost, session: &mut AppSession, name: &str) -> Result<()> {
-    smol::block_on(host.reserve_handle(session.id, name)).map_err(|error| eyre!(error))?;
-    session.meta.peer_controls.get_or_insert_default().handle = Some(name.to_owned());
+    let handle = parse_handle(name).map_err(|error| eyre!(error))?;
+    smol::block_on(host.reserve_handle(session.id, &handle)).map_err(|error| eyre!(error))?;
+    session.meta.peer_controls.get_or_insert_default().handle = Some(handle);
     if setup::session_history_head(session).is_none() {
         session.set_title_if_auto(name.to_owned());
     }
@@ -3872,6 +3873,7 @@ mod tests {
         use super::{TEST_CWD, TEST_MODEL};
 
         const LAUNCH_NAME: &str = "ci-watcher";
+        const LAUNCH_HANDLE: &str = "peer_ci-watcher";
         const LAUNCH_TOPIC: &str = "ci.**";
         const STORED_TOPIC: &str = "deploy";
         const LAUNCH_GROUP: &str = "reviewers";
@@ -3900,7 +3902,7 @@ mod tests {
                     .peer_controls
                     .as_ref()
                     .and_then(|controls| controls.handle.as_deref()),
-                Some(LAUNCH_NAME)
+                Some(LAUNCH_HANDLE)
             );
             assert_eq!(
                 session.title,
@@ -3918,7 +3920,7 @@ mod tests {
             let title = session.title.clone();
             let error =
                 reserve_launch_name(&peer_host(&directory), &mut session, LAUNCH_NAME).unwrap_err();
-            assert!(error.to_string().contains(LAUNCH_NAME), "{error}");
+            assert!(error.to_string().contains(LAUNCH_HANDLE), "{error}");
             assert_eq!(session.meta.peer_controls, None);
             assert_eq!(session.title, title);
         }

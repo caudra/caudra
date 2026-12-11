@@ -25,13 +25,14 @@ const NONCE: &str = "settlement-nonce";
 const QUEUE_ROW: i64 = 7;
 const DIGEST: [u8; DIGEST_BYTES] = [3; DIGEST_BYTES];
 const OTHER_DIGEST: [u8; DIGEST_BYTES] = [4; DIGEST_BYTES];
-const PLAIN_HANDLE: &str = "ci-watcher";
-const PLAIN_ADDRESS: &str = "@ci-watcher";
-const QUALIFIED_HANDLE: &str = "ci-watcher#agt_01h455vb4pex5vsknk084sn02q";
-const QUALIFIED_ADDRESS: &str = "@ci-watcher#agt_01h455vb4pex5vsknk084sn02q";
-const EMPTY_AGENT: &str = "@ci-watcher#agt_";
-const UPPERCASE_AGENT: &str = "@ci-watcher#agt_01H455VB4PEX5VSKNK084SN02Q";
-const SESSION_FOR_AGENT: &str = "@ci-watcher#ses_01h455vb4pex5vsknk084sn02q";
+const PLAIN_HANDLE: &str = "peer_ci-watcher";
+const PLAIN_ADDRESS: &str = "@peer_ci-watcher";
+const BARE_ADDRESS: &str = "@ci-watcher";
+const QUALIFIED_HANDLE: &str = "peer_ci-watcher#agt_01h455vb4pex5vsknk084sn02q";
+const QUALIFIED_ADDRESS: &str = "@peer_ci-watcher#agt_01h455vb4pex5vsknk084sn02q";
+const EMPTY_AGENT: &str = "@peer_ci-watcher#agt_";
+const UPPERCASE_AGENT: &str = "@peer_ci-watcher#agt_01H455VB4PEX5VSKNK084SN02Q";
+const SESSION_FOR_AGENT: &str = "@peer_ci-watcher#ses_01h455vb4pex5vsknk084sn02q";
 const MALFORMED_NAME: &str = "@CI_Watcher#agt_01h455vb4pex5vsknk084sn02q";
 
 /// One agent's receiving side, restarted over the same state as a crashed
@@ -315,8 +316,9 @@ fn kept_mail_is_admitted_again_under_the_policy_in_force(after: InboundPolicy, h
 
 #[test_case(PLAIN_ADDRESS, PLAIN_HANDLE; "plain_name")]
 #[test_case(PLAIN_HANDLE, PLAIN_HANDLE; "name_without_its_at")]
+#[test_case(BARE_ADDRESS, PLAIN_HANDLE; "name_without_its_prefix")]
 #[test_case(QUALIFIED_ADDRESS, QUALIFIED_HANDLE; "name_qualified_by_its_agent")]
-fn a_messaging_address_passes_through_unchanged(address: &str, parsed: &str) {
+fn a_messaging_address_parses_to_its_canonical_spelling(address: &str, parsed: &str) {
     assert_eq!(parse_handle_address(address), Ok(parsed.to_owned()));
 }
 

@@ -27,7 +27,8 @@ use caudra_storage::StateDir;
 use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
 use caudra_storage::commission_spans::SpanKind;
 use caudra_storage::id::{
-    AgentId, CommissionId, PeerMessage, PeerMessageId, SessionId, canonical_slug,
+    AgentId, CommissionId, PREFIX_SEPARATOR, PeerMessage, PeerMessageId, PeerName, PeerNameId,
+    SessionId, SlugKind, canonical_slug,
 };
 use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
@@ -137,7 +138,7 @@ pub const MAX_LABEL_BYTES: usize = 256;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CORRELATION_BYTES: usize = 256;
 const MAX_TARGET_BYTES: usize = 128;
-const MAX_HANDLE_BYTES: usize = 32;
+const MAX_GROUP_BYTES: usize = 32;
 const HANDLE_PREFIX: char = '@';
 const ROUTE_SCHEME: &str = "p1";
 /// Sets a retry key's entry in the retry tables apart from a call's.
@@ -208,7 +209,7 @@ const UNKNOWN_REPLY: &str =
     "Unknown or expired peer message name for this target; send without reply_to";
 const AMBIGUOUS_REPLY: &str = "Peer reply identity is ambiguous without its original sender";
 const NAME_COLLISION: &str = "Unable to allocate a unique peer name within the attempt limit";
-pub const INVALID_HANDLE: &str = "Messaging names use 1 to 32 lowercase letters, digits, and hyphens, starting with a letter or digit";
+pub const INVALID_HANDLE: &str = "A messaging name is `peer_` followed by 1 to 32 lowercase letters, digits, and single hyphens. A name without the prefix gets it";
 pub const INVALID_AGENT: &str =
     "An agent after a messaging name is its id as the hub shows it: name#agt_...";
 const FOREIGN_SETTLEMENT: &str = "The hub's queue entry names another message";
@@ -1744,8 +1745,18 @@ fn valid_name(value: &str, words: usize) -> bool {
             .all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()))
 }
 
+/// Whether `value` is a messaging name spelled canonically, with its `peer_`
+/// prefix, as the hub and rosters carry it.
 fn valid_handle(value: &str) -> bool {
-    value.len() <= MAX_HANDLE_BYTES
+    value
+        .parse::<PeerNameId>()
+        .is_ok_and(|name| name.as_str() == value)
+}
+
+/// Whether `value` is a consumer group name: 1 to [`MAX_GROUP_BYTES`]
+/// lowercase letters, digits and hyphens, starting with a letter or digit.
+fn valid_label(value: &str) -> bool {
+    value.len() <= MAX_GROUP_BYTES
         && value
             .bytes()
             .next()
@@ -1755,13 +1766,13 @@ fn valid_handle(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// Validates a unique messaging name, as `--name` and `@name` spell it.
+/// The canonical spelling of a unique messaging name, as `--name` and
+/// `@name` spell it: bare input gains the `peer_` prefix.
 pub fn parse_handle(value: &str) -> Result<String, String> {
-    if valid_handle(value) {
-        Ok(value.to_owned())
-    } else {
-        Err(INVALID_HANDLE.into())
-    }
+    value
+        .parse::<PeerNameId>()
+        .map(PeerNameId::into_string)
+        .map_err(|_| INVALID_HANDLE.into())
 }
 
 /// Validates a messaging name written with or without its `@`, alone or
@@ -1799,10 +1810,11 @@ fn generated_handles(session: SessionId) -> impl Iterator<Item = String> {
 }
 
 fn generated_handle(session: SessionId, attempt: u64) -> String {
-    derived_phrase(
+    let phrase = derived_phrase(
         HANDLE_DOMAIN,
         &[session.as_bytes().as_slice(), &attempt.to_be_bytes()].concat(),
-    )
+    );
+    format!("{}{PREFIX_SEPARATOR}{phrase}", PeerName::PREFIX)
 }
 
 fn words() -> Result<String, String> {
@@ -2515,8 +2527,9 @@ impl PeerHost {
     /// Claims `handle` for `session` before it registers, so a conflict can stop
     /// startup. The session's [`PeerSession::claim_handle`] takes the claim over.
     pub async fn reserve_handle(&self, session: SessionId, handle: &str) -> Result<(), String> {
+        let handle = &parse_handle(handle)?;
         let refusal = match self.0.mail() {
-            Some((link, _)) => link.claim(session, parse_handle(handle)?).await.err(),
+            Some((link, _)) => link.claim(session, handle.clone()).await.err(),
             None => None,
         };
         if refusal.is_none()
@@ -5557,7 +5570,7 @@ mod tests {
     use caudra_hooks::meta::INVALID_NAME;
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::agents::DEFAULT_MAX_HOPS;
-    use caudra_storage::id::{CommissionId, SessionId};
+    use caudra_storage::id::{AgentId, CommissionId, MAX_PEER_NAME_BODY, PeerNameId, SessionId};
     use caudra_storage::messages::{
         CommissionState, HistoryChannel, MessageRef, MessageThread, ReportKind,
     };
@@ -5580,24 +5593,25 @@ mod tests {
     use super::script::tests::{hosted, script, script_hub, script_publish, script_send};
     use super::setup::HubReach;
     use super::{
-        AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED, DIRECT_PUBLICATION,
-        DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX, HELD_BLOCKED,
-        HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HISTORY_HELD, HandleClaim, INVALID_HANDLE,
-        INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HANDLE_BYTES,
-        MAX_HELD, MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES,
-        MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel,
-        MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB,
-        NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender,
-        ObservedThread, Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand,
-        PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo,
-        PeerSession, PeerStatus, PeerSummary, PublishReceipt, QueuedSummary, RATE_EXCEEDED,
-        RATE_WINDOW, REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL,
-        RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, RequestIdentity, Route, SEND_BLOCKED,
-        STALE_REVIEW, STALE_TARGET, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED,
-        STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure,
-        SendFailureKind, SendOrigin, SendReceipt, Sender, SenderNode, ThreadStamp, UNKNOWN_HANDLE,
-        UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, automatically_readable,
-        generated_handles, handle_address, handle_in_use, literal, lock, message_name, token,
+        AGENT_SEPARATOR, AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED,
+        DIRECT_PUBLICATION, DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX,
+        HELD_BLOCKED, HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HISTORY_HELD, HandleClaim,
+        INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
+        MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
+        MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
+        MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
+        NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, ObservedThread, Outgoing,
+        PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
+        PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession,
+        PeerStatus, PeerSummary, PublishReceipt, QueuedSummary, RATE_EXCEEDED, RATE_WINDOW,
+        REFUSED_POLICY, REJECTED, REQUEST_CONFLICT, RETRY_EXPIRED, RETRY_FULL, RETRY_WINDOW,
+        REUSED_REQUEST, RecipientStatus, RequestIdentity, Route, SEND_BLOCKED, STALE_REVIEW,
+        STALE_TARGET, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED,
+        STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure, SendFailureKind,
+        SendOrigin, SendReceipt, Sender, SenderNode, ThreadStamp, UNKNOWN_HANDLE, UNKNOWN_REPLY,
+        UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, automatically_readable, generated_handles,
+        handle_address, handle_in_use, literal, lock, message_name, parse_handle,
+        parse_handle_address, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -5628,14 +5642,14 @@ mod tests {
     const OWN_HUB_NODE: &str = "own-hub";
     const BUILD_MODE: &str = "build";
     const PLAN_MODE: &str = "plan";
-    const HANDLE: &str = "ci-watcher";
-    const SENDER_HANDLE: &str = "deployer";
-    const MISSING_HANDLE: &str = "nobody-here";
+    const HANDLE: &str = "peer_ci-watcher";
+    const SENDER_HANDLE: &str = "peer_deployer";
+    const MISSING_HANDLE: &str = "peer_nobody-here";
     const MALFORMED_HANDLE: &str = "CI_Watcher";
     /// Pinned, not computed. A resumed session answers to the name derived
     /// from its id, so drift here renames every session out from under the
     /// agents and scripts that know it.
-    const GENERATED_HANDLE: &str = "charmed-logical-mudfish";
+    const GENERATED_HANDLE: &str = "peer_charmed-logical-mudfish";
     const PINNED_SESSION: [u8; 16] = [7; 16];
     const LOW_RATE: usize = 2;
     const LOW_FANOUT: usize = 1;
@@ -7944,24 +7958,47 @@ mod tests {
     fn generated_names_are_distinct_three_word_messaging_names() {
         let names: Vec<_> = generated_handles(SessionId::from_bytes(PINNED_SESSION)).collect();
         assert_eq!(names.len(), MAX_NAME_ATTEMPTS);
-        assert!(
-            names
-                .iter()
-                .all(|name| valid_handle(name) && valid_name(name, MESSAGE_WORDS))
-        );
+        assert!(names.iter().all(|name| {
+            valid_handle(name)
+                && name
+                    .parse::<PeerNameId>()
+                    .is_ok_and(|id| valid_name(id.body(), MESSAGE_WORDS))
+        }));
         assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
     }
 
-    #[test_case("ci-watch" ; "a_name")]
-    #[test_case("0ops" ; "a_leading_digit")]
-    #[test_case("-ci" ; "a_leading_hyphen")]
-    #[test_case("CI" ; "upper_case")]
-    #[test_case("ci_watch" ; "an_underscore")]
+    #[test_case("peer_ci-watch" ; "a_name")]
+    #[test_case("peer_0ops" ; "a_leading_digit")]
+    #[test_case("ci-watch" ; "a_bare_name")]
+    #[test_case("peer_-ci" ; "a_leading_hyphen")]
+    #[test_case("peer_ci--watch" ; "a_double_hyphen")]
+    #[test_case("peer_CI" ; "upper_case")]
+    #[test_case("peer_ci_watch" ; "an_underscore")]
+    #[test_case("tsk_ci-watch" ; "another_kind")]
     #[test_case("" ; "empty")]
-    #[test_case(&"a".repeat(MAX_HANDLE_BYTES) ; "the_longest")]
-    #[test_case(&"a".repeat(MAX_HANDLE_BYTES + 1) ; "past_the_longest")]
+    #[test_case(&format!("peer_{}", "a".repeat(MAX_PEER_NAME_BODY)) ; "the_longest")]
+    #[test_case(&format!("peer_{}", "a".repeat(MAX_PEER_NAME_BODY + 1)) ; "past_the_longest")]
     fn an_app_header_takes_the_messaging_names_a_session_may_hold(name: &str) {
         assert_eq!(is_messaging_name(&handle_address(name)), valid_handle(name));
+    }
+
+    #[test_case("ci-watcher", Ok(HANDLE) ; "bare")]
+    #[test_case("@ci-watcher", Ok(HANDLE) ; "bare_with_at")]
+    #[test_case(HANDLE, Ok(HANDLE) ; "prefixed")]
+    #[test_case("@peer_ci-watcher", Ok(HANDLE) ; "prefixed_with_at")]
+    #[test_case(MALFORMED_HANDLE, Err(INVALID_HANDLE) ; "malformed")]
+    #[test_case("tsk_ci-watcher", Err(INVALID_HANDLE) ; "another_kind")]
+    fn bare_name_input_gains_the_prefix(input: &str, expected: Result<&str, &str>) {
+        let expected = expected.map(str::to_owned).map_err(str::to_owned);
+        assert_eq!(parse_handle_address(input), expected);
+        let agent = AgentId::generate();
+        assert_eq!(
+            parse_handle_address(&format!("{input}{AGENT_SEPARATOR}{agent}")),
+            expected.map(|handle| format!("{handle}{AGENT_SEPARATOR}{agent}"))
+        );
+        if !input.starts_with(HANDLE_PREFIX) {
+            assert_eq!(parse_handle(input), parse_handle_address(input), "{input}");
+        }
     }
 
     #[test]

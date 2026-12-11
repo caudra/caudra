@@ -1292,12 +1292,15 @@ impl<S: MailStore> MailConnection<S> {
                 let tasks = self.router.refresh();
                 let mut state = lock(&router.state);
                 state.helloed(self.endpoint)?;
-                let refusal = parse_handle(&handle).err().or_else(|| {
-                    let now = (router.options.clock)();
-                    state
-                        .claim(self.endpoint, session, &handle, now, &router.hub)
-                        .err()
-                });
+                let refusal = match parse_handle(&handle) {
+                    Ok(handle) => {
+                        let now = (router.options.clock)();
+                        state
+                            .claim(self.endpoint, session, &handle, now, &router.hub)
+                            .err()
+                    }
+                    Err(refusal) => Some(refusal),
+                };
                 state.endpoints[&self.endpoint]
                     .outbound
                     .try_send(MailFrame::Claimed { id, refusal })
@@ -2525,11 +2528,11 @@ impl<S: MailStore> RouterState<S> {
             },
             None => (alias, None),
         };
-        if parse_handle(alias).is_err() {
+        let Ok(alias) = parse_handle(alias) else {
             return answer(STATUS_REFUSED, INVALID_HANDLE);
-        }
+        };
         self.expire(now);
-        match self.queue(alias, agent.as_ref(), delivery, &stamp, now, options) {
+        match self.queue(&alias, agent.as_ref(), delivery, &stamp, now, options) {
             Ok(Some(_)) if self.paused => answer(STATUS_QUEUED, MAIL_PAUSED),
             Ok(Some((pin, row))) => {
                 let (waiting, waiter) = flume::bounded(1);
@@ -2544,7 +2547,7 @@ impl<S: MailStore> RouterState<S> {
                 }
             }
             Ok(None) => answer(STATUS_REFUSED, UNKNOWN_HANDLE),
-            Err(refusal) => refusal.answer(&message_id, alias),
+            Err(refusal) => refusal.answer(&message_id, &alias),
         }
     }
 
@@ -2826,11 +2829,11 @@ mod tests {
     const OTHER_TOPIC: &str = "ci.deploys";
     const NO_GROUP_WORK: &str = "a thread reply queues no consumer-group work";
     const CALL: u64 = 1;
-    const ALIAS: &str = "ci-watcher";
-    const WAKEABLE_ALIAS: &str = "night-owl";
-    const PAUSED_ALIAS: &str = "paused-owl";
-    const UNLINKED_ALIAS: &str = "far-owl";
-    const MISSING_ALIAS: &str = "nobody-here";
+    const ALIAS: &str = "peer_ci-watcher";
+    const WAKEABLE_ALIAS: &str = "peer_night-owl";
+    const PAUSED_ALIAS: &str = "peer_paused-owl";
+    const UNLINKED_ALIAS: &str = "peer_far-owl";
+    const MISSING_ALIAS: &str = "peer_nobody-here";
     const TEXT: &str = "The nightly build failed";
     const OTHER_TEXT: &str = "The nightly build passed";
     const RETRY_KEY: &str = "nightly-build-42";

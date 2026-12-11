@@ -1890,8 +1890,8 @@ mod tests {
     const NODES: [&str; 2] = ["laptop", "desktop"];
     const REQUESTING: usize = 0;
     const WORKING: usize = 1;
-    const REQUESTER: &str = "planner";
-    const ASSIGNEE: &str = "builder";
+    const REQUESTER: &str = "peer_planner";
+    const ASSIGNEE: &str = "peer_builder";
     const TEXT: &str = "Fix the flaky linker step";
     const OTHER_TEXT: &str = "Rewrite the linker";
     const KEY: &str = "linker-fix";
