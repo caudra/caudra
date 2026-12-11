@@ -1352,7 +1352,9 @@ impl MemoryJournal {
 
     /// Accepts the collection `row` describes from hub `hub`, which shares
     /// it with this node. A locally owned name other than `default` joins
-    /// only when this hub acknowledged its create for this membership.
+    /// only when this hub acknowledged its create for this membership. A
+    /// mirrored collection is the hub's to place, so one this machine
+    /// stopped using is used here again.
     pub fn adopt_collection(
         &self,
         row: &CollectionMeta,
@@ -1407,6 +1409,10 @@ impl MemoryJournal {
                 origin_node: origin,
                 ..row.clone()
             },
+        )?;
+        transaction.execute(
+            "UPDATE memory_collections SET used_here = 1 WHERE scope = ?1",
+            [&row.scope],
         )?;
         transaction.execute(
             "DELETE FROM memory_sync_creates WHERE collection = ?1",
@@ -2292,6 +2298,26 @@ mod tests {
         );
         assert!(journal.pending_creates(HUB).unwrap().is_empty());
         assert_eq!(journal.acceptance(COLLECTION).unwrap().unwrap().hub, HUB);
+    }
+
+    #[test]
+    fn adopting_a_collection_this_machine_stopped_using_uses_it_again() {
+        let (_root, journal) = journal();
+        let fallback = Collection::fallback();
+        let rows = journal.collections();
+        rows.ensure_shared(&fallback, CreatedBy::System, None)
+            .unwrap();
+        rows.set_used_here(&fallback.scope(), false).unwrap();
+        let hub_row = CollectionMeta {
+            revision: HUB_REVISION,
+            ..rows.get(&fallback.scope()).unwrap().unwrap()
+        };
+
+        let adopted = journal.adopt_collection(&hub_row, HUB, VERSION, 0).unwrap();
+
+        let row = rows.get(&fallback.scope()).unwrap().unwrap();
+        assert_eq!(adopted, Membership::Changed);
+        assert_eq!((row.revision, row.used_here), (HUB_REVISION, true));
     }
 
     #[test]

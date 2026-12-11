@@ -5,7 +5,9 @@
 //! time anyone saved a note, so the view stays put and what other sessions
 //! wrote since arrives as a standing reminder. The view is taken again only
 //! where the prompt is cold anyway: at runtime start, on a change of
-//! directory, and when a new compaction summary heads the conversation.
+//! directory, and when a new compaction summary heads the conversation. A
+//! shared collection that leaves the session takes it again at once, and
+//! the prompt with it, so its name and notes stop reaching the model.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -80,27 +82,38 @@ impl MemoryBaseline {
 
     /// The `# Memory updated` reminder this turn carries: the entries other
     /// sessions wrote since the view was taken, the withdrawal of an earlier
-    /// reminder once the view covers it, or `None`. Takes the view again,
-    /// of the collections opened again, first when `key` moved, and
-    /// otherwise first drops each shared collection the session no longer
-    /// sees. `announced` is the transcript's last memory reminder. Reads the
-    /// disk and the database.
+    /// reminder once the view covers it, or `None`. Follows [`Self::renew`]
+    /// first. `announced` is the transcript's last memory reminder. Reads
+    /// the disk and the database.
     pub fn drift(
         &mut self,
         key: Option<ItemId>,
         session: Option<&str>,
         announced: Option<&str>,
     ) -> Option<String> {
-        if key != self.key {
+        self.renew(key);
+        self.notice(session, announced)
+    }
+
+    /// Takes the view again, of the collections opened again, when `key`
+    /// moved or a shared collection left the session, say one made
+    /// sensitive or no longer used on this machine, so the prompt stops
+    /// carrying its name and notes. Otherwise reconciles the notes. Whether
+    /// the view was taken again.
+    fn renew(&mut self, key: Option<ItemId>) -> bool {
+        if key != self.key || self.collections.revisit() {
             *self = Self::adopt(mem::take(&mut self.collections).reopened(), key, self.index);
-        } else {
-            self.collections.revisit();
-            for store in self.collections.stores() {
-                if let Err(error) = store.reconcile() {
-                    warn!(scope = store.scope(), %error, "memory notes not reconciled");
-                }
+            return true;
+        }
+        for store in self.collections.stores() {
+            if let Err(error) = store.reconcile() {
+                warn!(scope = store.scope(), %error, "memory notes not reconciled");
             }
         }
+        false
+    }
+
+    fn notice(&self, session: Option<&str>, announced: Option<&str>) -> Option<String> {
         let store = self.collections.local()?;
         let mut foreign: Vec<(Option<&Collection>, EntryMeta)> =
             foreign_entries(store, self.through, session)?
@@ -160,24 +173,34 @@ impl MemoryBaseline {
         history: &History,
         session: Option<&str>,
         retake: bool,
-    ) -> Option<String> {
+    ) -> Refreshed {
         let key = compaction_key(history.active_items());
         let announced =
             last_announced(history.as_slice(), &[MEMORY_UPDATED_MARKER]).map(str::to_owned);
         let session = session.map(str::to_owned);
         let mut next = self.clone();
-        let (next, notice) = smol::unblock(move || {
+        let (next, refreshed) = smol::unblock(move || {
             if retake {
                 let index = next.index;
                 next = Self::adopt(mem::take(&mut next.collections).reopened(), key, index);
             }
-            let notice = next.drift(key, session.as_deref(), announced.as_deref());
-            (next, notice)
+            let retaken = next.renew(key) || retake;
+            let notice = next.notice(session.as_deref(), announced.as_deref());
+            (next, Refreshed { notice, retaken })
         })
         .await;
         *self = next;
-        notice
+        refreshed
     }
+}
+
+/// What [`MemoryBaseline::refresh`] found for one turn.
+pub struct Refreshed {
+    /// The `# Memory updated` reminder the turn carries, if any.
+    pub notice: Option<String>,
+    /// Whether the view was taken again, which a cached prefix holding the
+    /// old one must follow.
+    pub retaken: bool,
 }
 
 /// A runtime's memory: the project's at `cwd`, under the runtime's own state
@@ -533,6 +556,7 @@ mod tests {
                 .any(|shared| shared.collection == collection)
         };
         assert!(sees_team(&baseline));
+        assert!(baseline.view().unwrap().contains(TEAM_DESCRIPTION));
         let sensitive = CollectionPatch {
             sensitive: Some(true),
             ..CollectionPatch::default()
@@ -548,6 +572,7 @@ mod tests {
 
         assert_eq!(notice, None);
         assert!(!sees_team(&baseline));
+        assert!(!baseline.view().unwrap().contains(TEAM_DESCRIPTION));
         baseline.drift(compacted(), Some(OWN), None);
         assert!(!sees_team(&baseline));
         assert!(!baseline.view().unwrap().contains(LATER_GLOBAL));

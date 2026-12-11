@@ -3833,6 +3833,8 @@ mod tests {
     #[cfg(unix)]
     use caudra_storage::id::SessionId;
     use caudra_storage::id::{ControllerId, ItemId, MessageId};
+    use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
+    use caudra_storage::memory_journal::MemoryJournal;
     #[cfg(unix)]
     use caudra_storage::messages::{GroupPolicy, MessageLog};
     use caudra_storage::permission_state::PermissionRuleRecord;
@@ -3969,6 +3971,7 @@ mod tests {
     use crate::tools::native::browser::{BrowserTool, testing::installed};
     use crate::tools::native::code::CODE_FIELD;
     use crate::tools::native::drawing::{self, CHANGED_HEADING as DRAWING_CHANGED};
+    use crate::tools::native::memory::MemoryTool;
     use crate::tools::native::sheet::CHANGED_HEADING;
     use crate::tools::native::skill::{self, SKILL_FILE, SkillTool};
     use crate::tools::registry::{BoxFuture, Tool};
@@ -10480,6 +10483,58 @@ mod tests {
                 system.contains(EDITED_BODY) && !system.contains(LOADED_BODY),
                 "{STALE_PROFILE}"
             );
+        });
+    }
+
+    /// A shared collection this machine stops using leaves the very next
+    /// request of a session already open, with no compaction between.
+    #[test]
+    fn a_collection_no_longer_used_here_leaves_the_next_request() {
+        const TEAM: &str = "team";
+        const TEAM_DESCRIPTION: &str = "Release rules the whole team agreed on";
+        const NOT_IN_VIEW: &str = "the first request must carry the collection in its view";
+        const STILL_SENT: &str = "the next request still carries the hidden collection";
+        smol::block_on(async {
+            let session = TestSession::new(false);
+            session
+                .registry
+                .register(Arc::new(MemoryTool), NamedMock::source())
+                .unwrap();
+            let journal = MemoryJournal::open(&session.state_dir).unwrap();
+            let team = Collection::new(TEAM).unwrap();
+            let draft = CollectionDraft {
+                description: TEAM_DESCRIPTION.to_owned(),
+                everywhere: true,
+                ..CollectionDraft::default()
+            };
+            journal
+                .collections()
+                .create(&team, &draft, CreatedBy::Operator, None)
+                .unwrap();
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+
+            journal
+                .collections()
+                .set_used_here(&team.scope(), false)
+                .unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let systems = session.provider.systems.lock().unwrap().clone();
+            assert!(systems[0].contains(TEAM_DESCRIPTION), "{NOT_IN_VIEW}");
+            let tools = session.provider.tools.lock().unwrap().clone();
+            let sent = [
+                systems.last().unwrap().clone(),
+                tools.last().unwrap().to_string(),
+            ]
+            .into_iter()
+            .chain(last_request_texts(&session));
+            for text in sent {
+                assert!(!text.contains(TEAM_DESCRIPTION), "{STILL_SENT}");
+            }
         });
     }
 

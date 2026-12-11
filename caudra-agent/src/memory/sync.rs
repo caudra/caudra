@@ -266,6 +266,7 @@ impl SharedMeta {
             updated_ms: self.updated_ms,
             operator_edited_ms: None,
             revision: self.revision,
+            used_here: true,
         };
         Some((collection, row))
     }
@@ -2139,6 +2140,8 @@ mod tests {
     const OP: u64 = 11;
     const ERASED: u64 = 3;
     const OTHER_NAME: &str = "deploy.md";
+    const COLLECTIONS_FIELD: &str = "collections";
+    const USED_HERE_FIELD: &str = "used_here";
     fn collection() -> Collection {
         Collection::new(COLLECTION).unwrap()
     }
@@ -2184,6 +2187,29 @@ mod tests {
         assert_eq!(new.journal().sync_head(COLLECTION).unwrap(), 0);
         assert!(new.journal().synced_meta(COLLECTION, 0).unwrap().is_empty());
         assert_eq!(hub.written(EDIT), 1);
+    }
+
+    #[test]
+    fn a_collection_hidden_on_the_hub_still_reaches_its_nodes_without_the_flag() {
+        let hub = Hub::new();
+        hub.store()
+            .journal()
+            .collections()
+            .set_used_here(&collection().scope(), false)
+            .unwrap();
+
+        let welcome = hub.sync.welcome(NODE).unwrap();
+
+        let SyncFrame::Welcome { collections, .. } = &welcome else {
+            panic!("{welcome:?}");
+        };
+        let names: Vec<&str> = collections.iter().map(|meta| meta.name.as_str()).collect();
+        assert_eq!(names, [COLLECTION]);
+        let sent = serde_json::to_value(&welcome).unwrap();
+        assert!(
+            sent[COLLECTIONS_FIELD][0].get(USED_HERE_FIELD).is_none(),
+            "{sent}"
+        );
     }
 
     struct Hub {

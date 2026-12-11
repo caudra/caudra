@@ -5,11 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_agent::learning::dream::placement::catalog as placement_catalog;
 use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
+use caudra_agent::memory::visibility;
 use caudra_providers::tokens::estimate_tokens;
 use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
@@ -32,15 +34,15 @@ use test_case::test_case;
 use super::hub_credentials::{manage as allow_management, managed};
 use super::memory::{
     BODY, DESCRIPTION, FIRST_EDIT, FRESH, FULL, NAME, NEVER_MIRRORED, NEVER_REMOVED, Node, OTHER,
-    OTHER_DESCRIPTION, SETTLED, TEAM, TRAIL, asked, collection, holds, hub_row, joined,
-    sharing_hub, written,
+    OTHER_DESCRIPTION, REMOVE_FIELD, SETTLED, TEAM, TRAIL, asked, collection, holds, hub_row,
+    joined, sharing_hub, written,
 };
 use super::{KIND_FIELD, Linked, Rig, StoredMessage, StoredSession, TestNode, eventually};
 use crate::access::Scope;
 use crate::link::api::node_path;
 use crate::link::memory_api::{
-    ACTIVITY_PATH, ASSIGNMENTS_PATH, Assigned, Assignments, BULK_PATH, COLLECTIONS_PATH,
-    MemberOutcome, MemberRefusal, NOT_EMPTY_KIND, SEARCH_PATH, UNDELETABLE_KIND,
+    ACTIVITY_PATH, ASSIGNMENT_CHANGED, ASSIGNMENTS_PATH, Assigned, Assignments, BULK_PATH,
+    COLLECTIONS_PATH, MemberOutcome, MemberRefusal, NOT_EMPTY_KIND, SEARCH_PATH, UNDELETABLE_KIND,
 };
 use crate::manage::memory as manage;
 use crate::memory_admin::{
@@ -48,7 +50,9 @@ use crate::memory_admin::{
     LOCAL_COLLECTION_KIND, LOCAL_PREFIX, NAME_FIELD, NAME_TAKEN_KIND, NO_COLLECTION_KIND,
     NoteOrigin, NoteText, Outcome, READ_ONLY_KIND, RESERVED_NAME, TARGETS_FIELD, unknown_project,
 };
+use crate::node::SELF_NODE;
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
+use crate::test_logs::capture_logs;
 use crate::test_server::Reply;
 
 const DESCRIPTION_FIELD: &str = "description";
@@ -70,6 +74,9 @@ const RESULTS_FIELD: &str = "results";
 const COLLECTION_FIELD: &str = "collection";
 const CHANGES_FIELD: &str = "changes";
 const ADD_FIELD: &str = "add";
+const USED_HERE_FIELD: &str = "used_here";
+/// Where a session on the hub runs.
+const SESSION_CWD: &str = "/checkout";
 const MOVE: &str = "move";
 const DELETE: &str = "delete";
 const WITH_NOTES: &str = "?with_notes=true";
@@ -348,14 +355,48 @@ fn refused(reply: &Reply, status: StatusCode, kind: &str) -> Value {
 
 /// Collection `matches` as the hub lists it.
 fn listed(rig: &Rig, field: &str, matches: &str) -> CollectionView {
+    serde_json::from_value(listed_json(rig, field, matches)).unwrap()
+}
+
+/// Collection `matches` as the hub's listing spells it.
+fn listed_json(rig: &Rig, field: &str, matches: &str) -> Value {
     let catalog: Value = parsed(&rig.send(Method::GET, COLLECTIONS_PATH, None));
-    let view = catalog[COLLECTIONS_FIELD]
+    catalog[COLLECTIONS_FIELD]
         .as_array()
         .unwrap()
         .iter()
         .find(|view| view[field] == matches)
-        .unwrap_or_else(|| panic!("{catalog}"));
-    serde_json::from_value(view.clone()).unwrap()
+        .unwrap_or_else(|| panic!("{catalog}"))
+        .clone()
+}
+
+/// Whether the hub's assignments name `holder` for collection `name`.
+fn assigned_to(rig: &Rig, name: &str, holder: &str) -> bool {
+    let listed: Assignments = parsed(&rig.send(Method::GET, ASSIGNMENTS_PATH, None));
+    listed
+        .assignments
+        .iter()
+        .find(|assignment| assignment.collection == name)
+        .unwrap_or_else(|| panic!("{listed:?}"))
+        .nodes
+        .contains(holder)
+}
+
+/// Sends `changes` to the assignments at the catalog's revision, and
+/// answers each result's outcome and reason.
+fn assigned(rig: &Rig, changes: Value) -> Vec<(MemberOutcome, Option<MemberRefusal>)> {
+    let reply = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        &rig.catalog_revision(),
+        Some(json!({ CHANGES_FIELD: changes })),
+    );
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    parsed::<Assigned>(&reply)
+        .results
+        .into_iter()
+        .map(|result| (result.outcome, result.reason))
+        .collect()
 }
 
 /// Each note of collection `id` on the hub, with its revision.
@@ -1250,6 +1291,153 @@ fn assignments_add_and_remove_nodes_and_refuse_what_they_cannot_name() {
 
     assert_eq!(rig.assign(TEAM, &node.id, false), MemberOutcome::Removed);
     eventually(NEVER_REMOVED, || !node.mirrors(TEAM));
+}
+
+#[test]
+fn the_hub_itself_holds_a_collection_as_self_until_it_stops_using_it() {
+    let logs = capture_logs();
+    let rig = sharing_hub();
+    rig.hub_store(TEAM);
+    let held_before = assigned_to(&rig, TEAM, SELF_NODE);
+
+    let removed = rig.assign(TEAM, SELF_NODE, false);
+    let again = rig.assign(TEAM, SELF_NODE, false);
+    let held_hidden = assigned_to(&rig, TEAM, SELF_NODE);
+    let listed_hidden = listed_json(&rig, ID_FIELD, TEAM)[USED_HERE_FIELD].clone();
+    let seen = visibility::visible(&rig.hub_state(), Path::new(SESSION_CWD));
+    let added = rig.assign(TEAM, SELF_NODE, true);
+
+    assert_eq!(
+        [removed, again, added],
+        [
+            MemberOutcome::Removed,
+            MemberOutcome::Unchanged,
+            MemberOutcome::Added
+        ]
+    );
+    assert_eq!((held_before, held_hidden), (true, false));
+    assert_eq!(listed_hidden, json!(false));
+    assert!(
+        seen.iter()
+            .all(|meta| meta.scope != collection(TEAM).scope()),
+        "{seen:?}"
+    );
+    assert!(assigned_to(&rig, TEAM, SELF_NODE));
+    assert_eq!(
+        listed_json(&rig, ID_FIELD, TEAM)[USED_HERE_FIELD],
+        json!(true)
+    );
+    let text = logs.text();
+    let audited: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(ASSIGNMENT_CHANGED))
+        .collect();
+    assert_eq!(audited.len(), 2, "{text}");
+    assert!(
+        audited
+            .iter()
+            .all(|line| line.contains(TEAM) && line.contains(SELF_NODE)),
+        "{text}"
+    );
+}
+
+#[test]
+fn self_is_refused_for_what_the_hub_cannot_stop_using() {
+    let rig = sharing_hub();
+    fs::create_dir_all(
+        rig.hub_state()
+            .persistent_path()
+            .join(PROJECTS_DIR)
+            .join(PROJECT)
+            .join(MEMORIES_DIR),
+    )
+    .unwrap();
+    let local = listed(&rig, PROJECT_FIELD, PROJECT);
+    NodeSync::open(rig.hub_state(), MIRRORED_FROM.to_owned())
+        .unwrap()
+        .adopt(&SharedMeta {
+            revision: FIRST_REVISION,
+            ..asked(TRAIL)
+        })
+        .unwrap();
+
+    let answers = assigned(
+        &rig,
+        json!([
+            { COLLECTION_FIELD: local.id, REMOVE_FIELD: [SELF_NODE] },
+            { COLLECTION_FIELD: TRAIL, REMOVE_FIELD: [SELF_NODE] },
+            { COLLECTION_FIELD: NO_SUCH_COLLECTION, REMOVE_FIELD: [SELF_NODE] },
+        ]),
+    );
+
+    assert_eq!(
+        answers,
+        [
+            (MemberOutcome::Refused, Some(MemberRefusal::LocalCollection)),
+            (MemberOutcome::Refused, Some(MemberRefusal::Mirrored)),
+            (
+                MemberOutcome::Refused,
+                Some(MemberRefusal::UnknownCollection)
+            ),
+        ]
+    );
+    assert!(assigned_to(&rig, TRAIL, SELF_NODE));
+}
+
+#[test]
+fn self_at_a_stale_catalog_changes_nothing() {
+    let rig = sharing_hub();
+    rig.hub_store(TEAM);
+
+    let stale = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        STALE_REVISION,
+        Some(json!({ CHANGES_FIELD: [{ COLLECTION_FIELD: TEAM, REMOVE_FIELD: [SELF_NODE] }] })),
+    );
+
+    refused(&stale, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert!(assigned_to(&rig, TEAM, SELF_NODE));
+}
+
+#[test]
+fn flipping_self_moves_the_catalog_revision() {
+    let rig = sharing_hub();
+    rig.hub_store(TEAM);
+    let read: Assignments = parsed(&rig.send(Method::GET, ASSIGNMENTS_PATH, None));
+    let flip =
+        |field: &str| json!({ CHANGES_FIELD: [{ COLLECTION_FIELD: TEAM, field: [SELF_NODE] }] });
+
+    let hidden = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        &read.revision,
+        Some(flip(REMOVE_FIELD)),
+    );
+    let shown = rig.matching(
+        Method::POST,
+        ASSIGNMENTS_PATH,
+        &read.revision,
+        Some(flip(ADD_FIELD)),
+    );
+
+    assert_eq!(hidden.status, StatusCode::OK, "{}", hidden.body);
+    refused(&shown, StatusCode::PRECONDITION_FAILED, STALE_KIND);
+    assert!(!assigned_to(&rig, TEAM, SELF_NODE));
+}
+
+#[test]
+fn a_collection_hidden_from_the_hub_still_reaches_its_nodes() {
+    let rig = sharing_hub();
+    let node = Node::paired(&rig);
+    joined(&rig, &node, &[TEAM]);
+
+    assert_eq!(rig.assign(TEAM, SELF_NODE, false), MemberOutcome::Removed);
+    written(&rig.hub_store(TEAM), NAME, BODY);
+
+    holds(&node, TEAM, NAME, Some(BODY));
+    assert!(assigned_to(&rig, TEAM, &node.id));
+    assert!(!assigned_to(&rig, TEAM, SELF_NODE));
 }
 
 #[test]

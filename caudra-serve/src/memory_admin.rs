@@ -66,6 +66,7 @@ use sha2::{Digest, Sha256};
 use tokio::task;
 
 use crate::manage::{ManageGuard, ManageRefusal};
+use crate::node::SELF_NODE;
 use crate::precondition::{STALE_KIND, Unmet, if_match, if_match_counter, with_etag};
 
 pub(crate) const LOCAL_PREFIX: &str = "local:";
@@ -608,8 +609,11 @@ impl MemoryAdmin {
             .collections()
             .list_shared()?
             .into_iter()
-            .filter_map(|m| Collection::from_scope(&m.scope))
-            .map(|c| (c.to_string(), BTreeSet::new()))
+            .filter_map(|m| Some((Collection::from_scope(&m.scope)?, m.used_here)))
+            .map(|(c, used)| {
+                let holders = used.then(|| SELF_NODE.to_owned()).into_iter().collect();
+                (c.to_string(), holders)
+            })
             .collect();
         for (c, node) in journal.sync_shared()? {
             if let Some(nodes) = assignments.get_mut(&c) {
@@ -845,6 +849,18 @@ impl MemoryAdmin {
             .collections()
             .get(&collection.scope())?
             .is_some())
+    }
+
+    /// Has this machine's own sessions use shared `collection`, or hides it
+    /// from them, as `used` says. True when this changed it.
+    pub(crate) fn set_used_here(
+        &self,
+        collection: &Collection,
+        used: bool,
+    ) -> Result<bool, CollectionStoreError> {
+        MemoryJournal::open(&self.state)?
+            .collections()
+            .set_used_here(&collection.scope(), used)
     }
 
     fn counted(
@@ -1202,12 +1218,16 @@ fn mirrors(journal: &MemoryJournal, address: &Address) -> Result<bool, AdminErro
     })
 }
 
-/// A digest of every row's revision and every membership, which moves
-/// whenever a collection comes, goes or changes, or its members do.
+/// A digest of every row's revision, whether this machine uses it, and
+/// every membership, which moves whenever a collection comes, goes or
+/// changes, or its members do.
 fn catalog_revision(journal: &MemoryJournal) -> Result<String, AdminError> {
     let mut digest = Sha256::new();
     for meta in journal.collections().list()? {
-        digest.update(format!("{}\0{}\n", meta.scope, meta.revision));
+        digest.update(format!(
+            "{}\0{}\0{}\n",
+            meta.scope, meta.revision, meta.used_here
+        ));
     }
     for (collection, node) in journal.sync_shared()? {
         digest.update(format!("{collection}\0{node}\n"));

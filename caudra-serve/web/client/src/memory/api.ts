@@ -50,6 +50,7 @@ const collectionSchema = z.object({
   belongs: z.string(),
   excludes: z.string(),
   sensitive: z.boolean(),
+  used_here: z.boolean().optional(),
   everywhere: z.boolean(),
   targets: z.array(targetSchema),
   created_by: z.string(),

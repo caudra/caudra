@@ -55,7 +55,7 @@ use caudra_storage::sessions::StoredMode;
 
 use super::credentials;
 use super::decisions::{self, DecisionRow};
-use super::endpoints::{self, ACTIVE_MARKER, EndpointKey, StatusLine};
+use super::endpoints::{self, ACTIVE_MARKER, StatusLine};
 use crate::cli::{AuthMethod, Cli, normalize_tool_name};
 use crate::setup::resolve_model;
 
@@ -1970,6 +1970,7 @@ fn with_announcements(
 mod auth_tests {
     use std::slice;
 
+    use super::endpoints::EndpointKey;
     use super::*;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::tools::cli_tool_ctx;

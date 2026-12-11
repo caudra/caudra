@@ -142,10 +142,10 @@ impl Collections {
     /// Drops each shared collection the session no longer sees, as the rows
     /// say now, say a collection made sensitive since, and takes the rows of
     /// the rest. Never adds one: that waits for [`Self::reopened`]. Reads
-    /// the database.
-    pub fn revisit(&mut self) {
+    /// the database. Whether one was dropped.
+    pub fn revisit(&mut self) -> bool {
         let (Some(seat), Some(first)) = (&self.seat, self.visible.first()) else {
-            return;
+            return false;
         };
         let selected = match rows_now(&first.shared.store) {
             Ok((rows, reads)) => {
@@ -156,6 +156,7 @@ impl Collections {
                 Vec::new()
             }
         };
+        let before = self.visible.len();
         self.visible.retain_mut(|visible| {
             match selected
                 .iter()
@@ -168,6 +169,7 @@ impl Collections {
                 None => false,
             }
         });
+        self.visible.len() < before
     }
 
     /// The folders of the visible shared collections.
@@ -788,6 +790,30 @@ pub(crate) mod tests {
             [DEFAULT_COLLECTION, TEAM, WORK],
             "{OPENED_EVERYWHERE}"
         );
+    }
+
+    #[test]
+    fn a_collection_this_machine_stopped_using_leaves_its_sessions() {
+        let (_dir, state) = state();
+        let journal = MemoryJournal::open(&state).unwrap();
+        let team = Collection::new(TEAM).unwrap();
+        journal
+            .collections()
+            .ensure_shared(&team, CreatedBy::System, None)
+            .unwrap();
+        let mut revisited = open(&state);
+        assert_eq!(names(&revisited), [DEFAULT_COLLECTION, TEAM]);
+
+        journal
+            .collections()
+            .set_used_here(&team.scope(), false)
+            .unwrap();
+        let dropped = revisited.revisit();
+
+        assert!(dropped);
+        assert!(!revisited.revisit());
+        assert_eq!(names(&open(&state)), [DEFAULT_COLLECTION]);
+        assert_eq!(names(&revisited), [DEFAULT_COLLECTION]);
     }
 
     #[test]

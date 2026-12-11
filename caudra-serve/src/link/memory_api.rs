@@ -9,16 +9,17 @@
 //! `GET`, `PUT` and `DELETE …/notes/{name}` do the same to a note.
 //! `POST /api/memory/bulk` moves or deletes many notes. `GET` and `POST
 //! /api/memory/assignments` read and change which nodes each shared
-//! collection goes to, which takes effect at once.
+//! collection goes to, and whether the hub's own sessions use it, as the
+//! holder [`SELF_NODE`], which takes effect at once.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use caudra_agent::memory::sync::{HubSync, Kept, SyncError};
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::memory_collections::{Collection, CollectionStoreError};
@@ -30,11 +31,13 @@ use serde::{Deserialize, Serialize};
 use super::hub_credentials::Pause;
 use super::{LinkHub, NodeKind};
 use crate::access::Scope;
+use crate::auth::Principal;
 use crate::memory_admin::{
     self, ANY_REVISION, Address, AdminError, LOCAL_COLLECTION_KIND, LOCAL_NOT_DELETED,
     MAX_BULK_ITEMS, MemoryAdmin, NodeView, Nodes, READ_ONLY_KIND, address, answered, blocking,
     catalog_match, collection_match, parsed,
 };
+use crate::node::SELF_NODE;
 use crate::precondition::{REVISION_REQUIRED_KIND, refused};
 use crate::routes::AppState;
 
@@ -57,6 +60,9 @@ const HOLDS_NOTES: &str =
 const MIRRORED: &str =
     "This machine mirrors the collection from its hub, so only that hub deletes it";
 const INVALID_CHANGES: &str = "Send {\"changes\": [{\"collection\": …, \"add\": [node, …], \"remove\": [node, …]}]}, at most 1024 nodes in all";
+pub(crate) const ASSIGNMENT_CHANGED: &str = "changed which machines use a shared memory collection";
+const ADDED_CHANGE: &str = "added";
+const REMOVED_CHANGE: &str = "removed";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +72,7 @@ struct Removal {
 }
 
 /// Which nodes each shared collection goes to, and every node it may.
+/// [`SELF_NODE`] holds each collection the hub's own sessions use.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Assignments {
     pub revision: String,
@@ -380,8 +387,14 @@ async fn assignments(State(state): State<Arc<AppState>>) -> Response {
 
 /// `POST /api/memory/assignments` at the catalog revision `If-Match`
 /// names: adds and removes nodes of shared collections at once, refusing
-/// each node no change may name.
-async fn assign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+/// each node no change may name. [`SELF_NODE`] has the hub's own sessions
+/// use the collection or stop, while its nodes keep it.
+async fn assign(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let (links, sync, admin) = or_refused!(hub_sync(&state));
     let answer = blocking(None, move || {
         let expected = catalog_match(&headers)?;
@@ -413,6 +426,7 @@ async fn assign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: By
             {
                 let node = canonical_id::<Node>(node);
                 let (outcome, reason) = match &target {
+                    Ok(collection) if node == SELF_NODE => used_here(&admin, collection, adding)?,
                     Ok(collection) => links.change_member(&sync, collection, &node, adding)?,
                     Err(refusal) => (MemberOutcome::Refused, Some(*refusal)),
                 };
@@ -424,6 +438,7 @@ async fn assign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: By
                 });
             }
         }
+        audit(&principal, &results);
         Ok(Assigned {
             revision: admin.revision()?,
             results,
@@ -431,6 +446,51 @@ async fn assign(State(state): State<Arc<AppState>>, headers: HeaderMap, body: By
     })
     .await;
     answered(answer)
+}
+
+/// Has the hub's own sessions use shared `collection`, or stop, as
+/// `adding` says. Its nodes never hear of it.
+fn used_here(
+    admin: &MemoryAdmin,
+    collection: &Collection,
+    adding: bool,
+) -> Result<(MemberOutcome, Option<MemberRefusal>), AdminError> {
+    let refusal = |reason| Ok((MemberOutcome::Refused, Some(reason)));
+    match admin.set_used_here(collection, adding) {
+        Ok(changed) => Ok((outcome(changed, adding), None)),
+        Err(CollectionStoreError::Mirrored(_)) => refusal(MemberRefusal::Mirrored),
+        Err(CollectionStoreError::NotFound(_)) => refusal(MemberRefusal::UnknownCollection),
+        Err(CollectionStoreError::LocalAlwaysUsed) => refusal(MemberRefusal::LocalCollection),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn outcome(changed: bool, adding: bool) -> MemberOutcome {
+    match (changed, adding) {
+        (false, _) => MemberOutcome::Unchanged,
+        (true, true) => MemberOutcome::Added,
+        (true, false) => MemberOutcome::Removed,
+    }
+}
+
+/// The hub's audit line for each holder a change added or removed: who
+/// asked, of which collection, and for which holder.
+fn audit(principal: &Principal, results: &[MemberResult]) {
+    let acting = principal.acting();
+    for result in results {
+        let change = match result.outcome {
+            MemberOutcome::Added => ADDED_CHANGE,
+            MemberOutcome::Removed => REMOVED_CHANGE,
+            MemberOutcome::Unchanged | MemberOutcome::Refused => continue,
+        };
+        tracing::info!(
+            ?acting,
+            collection = %result.collection,
+            node = %result.node,
+            change,
+            "{ASSIGNMENT_CHANGED}"
+        );
+    }
 }
 
 fn sync_error(error: SyncError) -> AdminError {
@@ -492,9 +552,7 @@ impl LinkHub {
             false => sync.unshare(collection, node),
         };
         Ok(match changed {
-            Ok(true) if adding => (MemberOutcome::Added, None),
-            Ok(true) => (MemberOutcome::Removed, None),
-            Ok(false) => (MemberOutcome::Unchanged, None),
+            Ok(changed) => (outcome(changed, adding), None),
             Err(SyncError::Accepted(_)) => (MemberOutcome::Refused, Some(MemberRefusal::Mirrored)),
             Err(SyncError::Unsupported) => {
                 (MemberOutcome::Refused, Some(MemberRefusal::Unsupported))

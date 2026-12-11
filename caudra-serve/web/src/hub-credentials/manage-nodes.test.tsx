@@ -8,10 +8,10 @@ import { PROVIDER } from "@/credentials/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubCredentialsPage } from "#web/hub-credentials/credentials-page"
 import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_LENDABLE, NOT_MANAGED, removesFrom, signsInAsHub, WHEN_ONLINE } from "#web/hub-credentials/manage-nodes"
-import { NOT_SAVED_HERE } from "@/headless/use-hub-credentials"
+import { NOT_SAVED_HERE } from "@/credentials/pool"
 import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import { FLEET_HUB_CREDENTIALS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubCredential, type FleetHubEndpoint, type HubResource } from "@/hub-credentials/api"
-import { HUB_CREDENTIAL_WORDS, hubModelWords, nodeRefused, USED_ON_THIS_HUB } from "@/hub-credentials/text"
+import { HUB_CREDENTIAL_WORDS, hubModelWords, nodeRefused, usedBy } from "@/hub-credentials/text"
 import { classPath, modelsPath, type Endpoint, type ModelsReply } from "@/models/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
@@ -383,14 +383,17 @@ test.each([
 
   expect(sent).toEqual([{ path: classPath(SELF_NODE, VECTORS.class), method: "PUT", ifMatch: `"${OWN_REVISION}"`, body }])
   expect(testId("manage-nodes-hub-result").getAttribute("data-outcome")).toBe(outcome)
-  expect(document.querySelector('[data-testid="hub-model-used-here"]')?.textContent).toEqual(checked ? undefined : USED_ON_THIS_HUB)
+  expect(document.querySelector('[data-testid="hub-model-used-here"]')?.textContent).toEqual(checked ? undefined : usedBy(true, ["gpu"]))
 })
 
 test("a model the hub keeps to itself still opens Manage nodes for This hub's row", async () => {
-  await mount(() => Response.json(ASSIGNMENTS), [{ ...MODEL, lendable: false, nodes: [], reason: "its key comes from a variable" }], undefined, OWN_CHANGED, () => ownModels(null))
+  const reason = "its key comes from a variable"
+  await mount(() => Response.json(ASSIGNMENTS), [{ ...MODEL, lendable: false, nodes: [], reason }], undefined, OWN_CHANGED, () => ownModels(VECTORS.name))
 
-  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["false", false])
-  expect(testId("manage-nodes-none").textContent).toBe("its key comes from a variable")
+  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["true", false])
+  expect(testId("hub-model-used-here").textContent).toBe(usedBy(true, []))
+  expect(testId("hub-model").textContent).toContain(reason)
+  expect(testId("manage-nodes-none").textContent).toBe(reason)
 })
 
 test("lend only is cleared on any entry, so this hub can use one that no longer takes it again", async () => {

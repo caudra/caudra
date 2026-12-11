@@ -159,6 +159,9 @@ export function passMatches(row: PassRow): string {
 }
 
 export const LENDABLE_SECTION = "Lendable entries"
+export const FROM_LENDING_LIST = "From the lending list"
+export const EMPTY_LENDING_LIST = "The lending list is empty."
+export const NO_ENTRY = "None"
 export const LENDABLE_DETAIL = "Entries this hub can lend to nodes. Several entries can share a name, and a node holds one entry per name."
 export const NO_ENTRIES = "No entries yet. The hub's own variables and secrets show here too."
 export const ADD_ENTRY = "Add entry"

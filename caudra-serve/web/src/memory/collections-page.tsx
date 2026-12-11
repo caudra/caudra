@@ -26,6 +26,7 @@ import {
   createdBy,
   DELETE,
   HUB_MEMORY_DETAIL,
+  HIDDEN_HERE,
   LOADING_MEMORY,
   localName,
   LOCAL_DETAIL,
@@ -87,6 +88,7 @@ function CollectionRow({ memory, projects, collection, title, project, actions }
         <div className="flex flex-wrap items-center gap-2">
           <MemoryLink owner={memory.owner} collection={collection.id} testId="memory-collection-link"><span className="font-mono text-sm break-all">{title}</span></MemoryLink>
           {collection.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} data-testid="memory-sensitive" />}
+          {shared && collection.used_here === false && <StatusPill size="sm" tone="muted" label={HIDDEN_HERE} />}
           {collection.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} title={SYNCED_DETAIL} data-testid="memory-mirrored" />}
         </div>
         {collection.description && <span className="text-xs text-muted-foreground" data-testid="memory-collection-description">{firstLine(collection.description)}</span>}

@@ -57,8 +57,10 @@ const ENSURE_OPERATION: &str = "memory collection ensure";
 const CREATE_OPERATION: &str = "memory collection create";
 const UPDATE_OPERATION: &str = "memory collection update";
 const DELETE_OPERATION: &str = "memory collection delete";
+const USE_OPERATION: &str = "memory collection use";
 const META_COLUMNS: &str = "scope, kind, description, belongs, excludes, sensitive, everywhere, \
-     targets, created_by, origin_node, created_ms, updated_ms, operator_edited_ms, revision";
+     targets, created_by, origin_node, created_ms, updated_ms, operator_edited_ms, revision, \
+     used_here";
 /// Shared rows, the fallback collection (`?1`) first, then by name.
 const SHARED_ORDER: &str = "ORDER BY scope <> ?1, scope";
 const INSERT_SHARED: &str = "INSERT INTO memory_collections \
@@ -140,6 +142,12 @@ CREATE TRIGGER memory_collection_gone AFTER DELETE ON memory_collections BEGIN
 END;
 ";
 
+/// Schema 81: whether this machine's own sessions use a shared collection.
+/// Only this machine reads it, so no hub or node ever hears of it.
+pub(crate) const USED_HERE: &str = "
+ALTER TABLE memory_collections ADD COLUMN used_here INTEGER NOT NULL DEFAULT 1 CHECK(used_here IN (0, 1));
+";
+
 /// Runs after each change to a shared collection's row in this process.
 static CHANGED: OnceLock<fn()> = OnceLock::new();
 
@@ -206,6 +214,9 @@ pub struct CollectionMeta {
     /// When an operator last changed the row, which marks it as theirs.
     pub operator_edited_ms: Option<i64>,
     pub revision: u64,
+    /// This machine's own sessions see it. Never travels: a hub may keep a
+    /// collection only for the nodes it syncs it to.
+    pub used_here: bool,
 }
 
 /// What a row says that its owner may change.
@@ -274,6 +285,8 @@ pub enum CollectionStoreError {
     SharedWithNodes(String),
     #[error("memory collection `{0}` is mirrored from a hub, which alone changes it")]
     Mirrored(String),
+    #[error("a project's own memory is always used on its machine")]
+    LocalAlwaysUsed,
     #[error("invalid {field}: {value}")]
     Invalid { field: &'static str, value: String },
 }
@@ -804,6 +817,32 @@ impl CollectionStore<'_> {
         Ok(Some(retired))
     }
 
+    /// Has this machine's own sessions use shared collection `scope`, or
+    /// hides it from them, as `used` says. A hub keeps syncing a hidden
+    /// collection to its nodes, which never hear of the flag, so neither
+    /// the row's revision nor the sync moves. A collection mirrored from a
+    /// hub is that hub's to place, and a project's own memory is always
+    /// used. True when this changed it.
+    pub fn set_used_here(&self, scope: &str, used: bool) -> Result<bool, CollectionStoreError> {
+        let transaction = self.journal.begin_write(USE_OPERATION)?;
+        let current = read_row(&transaction, scope)?
+            .ok_or_else(|| CollectionStoreError::NotFound(scope.to_owned()))?;
+        let Some(collection) =
+            Collection::from_scope(scope).filter(|_| current.kind == CollectionKind::Shared)
+        else {
+            return Err(CollectionStoreError::LocalAlwaysUsed);
+        };
+        if self.journal.mirrors(collection.as_str())? {
+            return Err(CollectionStoreError::Mirrored(collection.to_string()));
+        }
+        let changed = transaction.execute(
+            "UPDATE memory_collections SET used_here = ?2 WHERE scope = ?1 AND used_here <> ?2",
+            params![scope, used],
+        )? > 0;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     fn exists(&self, scope: &str) -> Result<bool, CollectionStoreError> {
         Ok(self
             .journal
@@ -1153,6 +1192,7 @@ fn meta(row: &Row<'_>) -> Result<CollectionMeta, CollectionStoreError> {
         updated_ms: row.get(11)?,
         operator_edited_ms: row.get(12)?,
         revision: from_i64(row.get(13)?, REVISION_FIELD)?,
+        used_here: row.get(14)?,
     })
 }
 
@@ -1620,7 +1660,7 @@ mod tests {
     fn schema_78_migrates_existing_collection_incarnations() {
         let (root, journal) = fixture();
         let row = create(&journal, WORK, &sensitive());
-        journal.connection().execute_batch("DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; PRAGMA user_version=78;").unwrap();
+        journal.connection().execute_batch("ALTER TABLE memory_collections DROP COLUMN used_here; DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; PRAGMA user_version=78;").unwrap();
         drop(journal);
         let journal = MemoryJournal::open(&StateDir::from_path(root.path().to_owned())).unwrap();
         let store = journal.collections();
@@ -1717,5 +1757,77 @@ mod tests {
                 .collect::<Vec<_>>(),
             [NODE]
         );
+    }
+
+    #[test]
+    fn hiding_a_collection_here_changes_neither_its_revision_nor_what_travels() {
+        let (_root, journal) = fixture();
+        let store = journal.collections();
+        let created = create(&journal, WORK, &CollectionDraft::default());
+
+        let hidden = store.set_used_here(&created.scope, false).unwrap();
+        let again = store.set_used_here(&created.scope, false).unwrap();
+
+        let row = store.get(&created.scope).unwrap().unwrap();
+        assert_eq!((hidden, again, row.used_here), (true, false, false));
+        assert_eq!(
+            row,
+            CollectionMeta {
+                used_here: false,
+                ..created
+            }
+        );
+        assert!(store.set_used_here(&row.scope, true).unwrap());
+    }
+
+    #[test]
+    fn a_hub_row_written_over_keeps_whether_it_is_used_here() {
+        let (_root, journal) = fixture();
+        let created = create(&journal, WORK, &CollectionDraft::default());
+        journal
+            .collections()
+            .set_used_here(&created.scope, false)
+            .unwrap();
+
+        upsert_row(
+            journal.connection(),
+            &CollectionMeta {
+                description: DESCRIPTION.to_owned(),
+                revision: created.revision + 1,
+                used_here: true,
+                ..created.clone()
+            },
+        )
+        .unwrap();
+
+        let row = journal.collections().get(&created.scope).unwrap().unwrap();
+        assert_eq!(
+            (row.description.as_str(), row.used_here),
+            (DESCRIPTION, false)
+        );
+    }
+
+    #[test]
+    fn only_a_shared_collection_this_machine_owns_is_hidden_here() {
+        let (_root, journal) = fixture();
+        let store = journal.collections();
+        store.ensure_local(PROJECT_SCOPE).unwrap();
+        create(&journal, TEAM, &CollectionDraft::default());
+        journal
+            .connection()
+            .execute(
+                "INSERT INTO memory_sync_accepted (collection, hub, accepted_ms) VALUES (?1, ?2, 0)",
+                params![TEAM, NODE],
+            )
+            .unwrap();
+
+        let local = store.set_used_here(PROJECT_SCOPE, false);
+        let unknown = store.set_used_here(&collection(WORK).scope(), false);
+        let mirrored = store.set_used_here(&collection(TEAM).scope(), false);
+
+        assert!(matches!(local, Err(CollectionStoreError::LocalAlwaysUsed)));
+        assert!(matches!(unknown, Err(CollectionStoreError::NotFound(_))));
+        assert!(matches!(mirrored, Err(CollectionStoreError::Mirrored(name)) if name == TEAM));
+        assert!(store.get(PROJECT_SCOPE).unwrap().unwrap().used_here);
     }
 }

@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-credentials"
 import { LEND_ONLY } from "../client/src/credentials/usage"
-import { HUB_CREDENTIAL_WORDS, hubOwnCredentialsFailed, LENT_TO_NONE, NEVER_LENT, NO_READING, sendsTo } from "../client/src/hub-credentials/text"
+import { HUB_CREDENTIAL_WORDS, hubOwnCredentialsFailed, NEVER_LENT, NO_READING, sendsTo, usedBy } from "../client/src/hub-credentials/text"
 import { testNodeId } from "../client/src/test/ids"
 import { openServerPage } from "./settings"
 
@@ -88,7 +88,7 @@ test("the hub lists the models of its own providers.toml, and shows why one that
 
     const models = main.getByTestId("hub-models")
     const lent = models.locator('[data-endpoint="embeddings/e2e-vectors"]')
-    await expect(lent).toContainText(LENT_TO_NONE)
+    await expect(lent).toContainText(usedBy(false, []))
     await expect(lent.getByTestId("hub-model-base-url")).toContainText(sendsTo(LENT_URL))
     const kept = models.locator('[data-endpoint="embeddings/e2e-secret-vectors"]')
     await expect(kept).toContainText(NEVER_LENT)
@@ -202,7 +202,7 @@ test("Manage nodes gives one credential to two nodes in one save, then takes it 
   await dialog.getByTestId("manage-nodes-save").click()
   await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText("2 assigned")
   await dialog.getByTestId("manage-nodes-done").click()
-  await expect(card).toContainText("Lent to gpu, nas")
+  await expect(card).toContainText(usedBy(true, ["gpu", "nas"]))
   await expect(card.getByTestId("manage-nodes")).toBeFocused()
 
   await card.getByTestId("manage-nodes").click()

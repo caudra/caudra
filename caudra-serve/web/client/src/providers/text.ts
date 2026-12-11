@@ -26,4 +26,3 @@ export const keyStatus = (state: string) => `API key: ${state}`
 export const removeItem = (value: string) => `Remove ${value}`
 export const deleteTitle = (name: string) => `Delete ${name}?`
 export const deleteDetail = (slug: string) => `Remove the definition of ${slug} from this machine.`
-export const lentToNodes = (nodes: string[]) => `Lent to ${nodes.join(", ")}`

@@ -4,6 +4,7 @@ import { memoryRefusal } from "@/headless/use-memory-collections"
 import { shortNodeId } from "@/lib/node-id"
 import { refusedStale } from "@/headless/use-node-library"
 import type { MemberResult, MemoryAssignments, MemoryNode } from "@/memory/api"
+import { SELF_NODE } from "@/lib/node"
 import { useApp } from "@/store"
 
 /** Where the dialog stands: choosing nodes, or reading what the hub refused. */
@@ -18,6 +19,7 @@ export interface MemberRow extends MemoryNode {
 export function memberRows(reply: MemoryAssignments, collection: string): MemberRow[] {
   const held = new Set(reply.assignments.find((assignment) => assignment.collection === collection)?.nodes)
   return reply.nodes
+    .filter((node) => node.id !== SELF_NODE)
     .map((node) => ({ ...node, holds: held.has(node.id) }))
     .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id))
 }
@@ -61,21 +63,30 @@ export function useMemoryAssignments(collection: string) {
 
   const rows = reply === null ? [] : memberRows(reply, collection)
   const plan = memberPlan(rows, edits)
+  const hubHolds = reply?.assignments.find((assignment) => assignment.collection === collection)?.nodes.includes(SELF_NODE) ?? false
+  const hubChosen = edits.get(SELF_NODE) ?? hubHolds
+  const hubChanged = hubHolds !== hubChosen
   const label = (node: string) => reply?.nodes.find((row) => row.id === node)?.label ?? shortNodeId(node)
+  const choose = (id: string, holds: boolean, on: boolean) => {
+    setEdits((previous) => {
+      const next = new Map(previous)
+      if (on === holds) next.delete(id)
+      else next.set(id, on)
+      return next
+    })
+  }
 
   return {
     reply,
     failure,
     rows,
     plan,
-    changes: plan.add.length + plan.remove.length,
+    changes: plan.add.length + plan.remove.length + Number(hubChanged),
+    hubChosen,
+    hubChanged,
     chosen: (row: MemberRow) => edits.get(row.id) ?? row.holds,
-    choose: (row: MemberRow, on: boolean) => {
-      const next = new Map(edits)
-      if (on === row.holds) next.delete(row.id)
-      else next.set(row.id, on)
-      setEdits(next)
-    },
+    choose: (row: MemberRow, on: boolean) => choose(row.id, row.holds, on),
+    chooseHub: (on: boolean) => choose(SELF_NODE, hubHolds, on),
     step,
     results,
     saving,
@@ -87,11 +98,14 @@ export function useMemoryAssignments(collection: string) {
       setSaving(true)
       setFailure(null)
       try {
-        const answer = await client.assign(reply.revision, [{ collection, add: plan.add.map((row) => row.id), remove: plan.remove.map((row) => row.id) }])
+        const add = plan.add.map((row) => row.id)
+        const remove = plan.remove.map((row) => row.id)
+        if (hubChanged) (hubChosen ? add : remove).push(SELF_NODE)
+        const answer = await client.assign(reply.revision, [{ collection, add, remove }])
         setResults(answer.results)
         setEdits(new Map())
         setMoved(false)
-        if (answer.results.some((result) => result.outcome === "refused")) setStep("results")
+        if (showMemberResults(answer.results)) setStep("results")
         return answer.results
       } catch (error) {
         if (!refusedStale(error)) {
@@ -113,3 +127,5 @@ export function useMemoryAssignments(collection: string) {
 }
 
 export type MemoryAssignmentsFlow = ReturnType<typeof useMemoryAssignments>
+
+export const showMemberResults = (results: readonly MemberResult[]) => results.some((result) => result.node === SELF_NODE || result.outcome === "refused")

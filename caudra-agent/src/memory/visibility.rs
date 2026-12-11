@@ -1,7 +1,8 @@
 //! Which shared memory collections a session sees, after its project's own
 //! `local` collection: those whose targets cover where it runs, the most
 //! specific first, then those seen everywhere. A sensitive collection shows
-//! only where an operator bound the folder to its project.
+//! only where an operator bound the folder to its project, and one this
+//! machine stopped using shows nowhere on it.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -77,7 +78,7 @@ pub fn select(
     let at = resolver.project_for(cwd);
     let mut reached: Vec<(Reach, CollectionMeta)> = rows
         .into_iter()
-        .filter(|meta| meta.kind == CollectionKind::Shared)
+        .filter(|meta| meta.kind == CollectionKind::Shared && meta.used_here)
         .filter_map(|meta| Some((reach(&meta, at.as_ref(), resolver)?, meta)))
         .collect();
     reached.sort_by(|(reach, meta), (other_reach, other)| {
@@ -161,6 +162,7 @@ mod tests {
     const OTHER: &str = "other";
     const SECRET: &str = "secret";
     const EVERYWHERE: &str = "everywhere";
+    const HIDDEN: &str = "hidden";
     const ALIAS: &str = "alias";
     const READ_LATER: &str = "read-later";
     const READ_EARLIER: &str = "read-earlier";
@@ -276,6 +278,7 @@ mod tests {
             updated_ms: 0,
             operator_edited_ms: None,
             revision: 1,
+            used_here: true,
         };
         shape(&mut meta);
         meta
@@ -377,5 +380,25 @@ mod tests {
         let selected = select(&NoProject, Path::new(CWD), rows, &last_reads);
 
         assert_eq!(names(&selected), [READ_LATER, READ_EARLIER, UNREAD]);
+    }
+
+    #[test]
+    fn a_collection_not_used_here_shows_nowhere() {
+        let world = World::new();
+        let rows = vec![
+            row(WHOLE, |meta| {
+                meta.targets = vec![world.target(world.project, None)];
+                meta.used_here = false;
+            }),
+            row(HIDDEN, |meta| {
+                meta.everywhere = true;
+                meta.used_here = false;
+            }),
+            row(EVERYWHERE, |meta| meta.everywhere = true),
+        ];
+
+        let selected = select_with(&world.at(ROOT, true), rows);
+
+        assert_eq!(names(&selected), [EVERYWHERE]);
     }
 }

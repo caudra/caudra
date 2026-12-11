@@ -5,9 +5,10 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubEnvPage } from "#web/env/hub-page"
+import { NodeEnvPage } from "#web/env/node-env-page"
 import { switchFrom, switches, usesSibling } from "#web/hub-credentials/manage-nodes"
 import { ENV_READ_OPERATION, ENV_REVEAL_OPERATION, ENV_WRITE_OPERATION, envPath, envRevealPath, HUB_ENV_PATH, HUB_ENV_REVEAL_PATH, hubEntryPath, hubUsesPath, type EnvReply, type HubEntry, type HubEnvReply } from "@/env/api"
-import { heldConflict, hubEntryWords, MASKED, STALE_ENV, VALUE_REQUIRED } from "@/env/text"
+import { heldConflict, hubEntryWords, MASKED, NO_ENTRY, STALE_ENV, STALE_HUB_ENV, VALUE_REQUIRED } from "@/env/text"
 import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
 import { keptSibling, NEW_ENTRY_REFUSED, switchedFrom } from "@/hub-credentials/text"
 import { SELF_NODE } from "@/lib/node"
@@ -79,19 +80,20 @@ async function click(element: HTMLElement | null) {
 }
 
 /** Mounts the hub's Env & secrets page, answering writes with `answer` and anything else it asks as the hub would. */
-async function mount(answer: (sent: Sent) => Response | null = () => null) {
+async function mount(answer: (sent: Sent) => Response | null = () => null, self = false, reads: string[] = [], hubRead: () => HubEnvReply | Promise<HubEnvReply> = () => HUB) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
       const method = init?.method ?? "GET"
+      if (method === "GET") reads.push(path)
       if (method !== "GET") {
         const request = { path, method, ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
         sent.push(request)
         const answered = answer(request)
         if (answered !== null) return answered
       }
-      if (path === HUB_ENV_PATH) return Response.json(HUB)
+      if (path === HUB_ENV_PATH) return Response.json(await hubRead())
       if (path === NODES_PATH) return Response.json([linked(GPU, "gpu"), linked(NAS, "nas")])
       if (path === capabilitiesPath(SELF_NODE)) return Response.json({ version: 1, operations: [ENV_READ_OPERATION, ENV_WRITE_OPERATION, ENV_REVEAL_OPERATION] })
       if (path === envPath(SELF_NODE)) return Response.json(OWN)
@@ -107,14 +109,14 @@ async function mount(answer: (sent: Sent) => Response | null = () => null) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/env"] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: [self ? "/nodes/self/env" : "/hub/env"] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
-        <TooltipProvider><HubEnvPage /></TooltipProvider>
+        <TooltipProvider>{self ? <NodeEnvPage node={SELF_NODE} /> : <HubEnvPage />}</TooltipProvider>
       </StoreContext.Provider>
     </RouterContextProvider>,
   ))
@@ -124,6 +126,7 @@ async function mount(answer: (sent: Sent) => Response | null = () => null) {
 
 test("entries show under their name, a literal masked with Reveal, a secret without one, and a reference as its text", async () => {
   await mount()
+  expect(testId("env-hub-use")).toBeNull()
   const groups = [...document.querySelectorAll<HTMLElement>('[data-testid="hub-env-group"]')]
   expect(groups.map((group) => group.dataset.name)).toEqual(["AWS_PROFILE", "DEPLOY_TOKEN"])
   expect([...groups[0]!.querySelectorAll('[data-testid="hub-env-entry-label"]')].map((label) => label.textContent)).toEqual(["prod", "staging"])
@@ -137,6 +140,51 @@ test("entries show under their name, a literal masked with Reveal, a secret with
 
   await click(testId("hub-env-value-shown-reveal", row(PROD.id)))
   expect(testId("hub-env-value-shown", row(PROD.id))?.textContent).toBe(PROD_VALUE)
+})
+
+async function pick(trigger: HTMLElement, label: string) {
+  const enter = (el: HTMLElement) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
+  await enter(trigger)
+  await enter([...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent === label)!)
+  await settled()
+}
+
+test.each([[STAGING.label, STAGING.id, false], [NO_ENTRY, null, false], [STAGING.label, STAGING.id, true]] as const)("the hub's node page picks %s (%s, stale %p) and reloads both views", async (label, entry, stale) => {
+  const reads: string[] = []
+  const sent = await mount(() => stale ? Response.json({ error: "changed" }, { status: STALE_STATUS }) : null, true, reads)
+  const section = testId("env-hub-use")!
+  const selects = [...section.querySelectorAll<HTMLElement>('[role="combobox"]')]
+  expect(selects.map((select) => select.getAttribute("aria-label"))).toEqual(HUB.names.map((group) => group.name))
+  expect(selects[0]!.textContent).toBe(PROD.label)
+  expect(section.querySelector("a")?.getAttribute("href")).toBe(`/hub/env#entry-${PROD.id}`)
+  await pick(selects[0]!, label)
+  expect(sent).toEqual([{ path: hubUsesPath(PROD.name), method: "PUT", ifMatch: `"${HUB.revision}"`, body: { entry } }])
+  for (const path of [envPath(SELF_NODE), HUB_ENV_PATH]) expect(reads.filter((read) => read === path)).toHaveLength(2)
+  if (stale) expect(section.querySelector('[role="alert"]')?.textContent).toBe(STALE_HUB_ENV)
+})
+
+test("a slow env edit reread cannot roll back a later picker selection or its revision", async () => {
+  const slow = Promise.withResolvers<HubEnvReply>()
+  const latest = { ...HUB, revision: "5", names: HUB.names.map((group) => ({ ...group, entries: group.entries.map((entry) => ({ ...entry, used_on_hub: entry.id === STAGING.id })) })) }
+  let reads = 0
+  const sent = await mount(() => Response.json({ revision: latest.revision }), true, [], () => {
+    reads++
+    return reads === 1 ? HUB : reads === 2 ? slow.promise : latest
+  })
+  const input = testId("env-pattern-input")!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "AWS_*")
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  await click(testId("env-pattern-add"))
+  expect(reads).toBe(2)
+  const trigger = () => testId("env-hub-use")!.querySelector<HTMLElement>('[role="combobox"]')!
+  await pick(trigger(), STAGING.label)
+  expect(reads).toBe(3)
+  await act(async () => slow.resolve(HUB))
+  expect(trigger().textContent).toBe(STAGING.label)
+  await pick(trigger(), NO_ENTRY)
+  expect(sent.at(-1)).toEqual({ path: hubUsesPath(PROD.name), method: "PUT", ifMatch: `"${latest.revision}"`, body: { entry: null } })
 })
 
 test("This hub uses one entry per name: ticking another names the one it replaces and points the name at it", async () => {
