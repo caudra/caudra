@@ -184,7 +184,7 @@ A `local` collection takes only a description, `belongs` and `excludes`. The lea
 
 ### Which collections a session sees
 
-A session sees its project's `local` collection first. Then come the shared collections with a target that covers its folder, the most specific target first, then those shown everywhere. A target with a folder covers that folder and every folder inside it, matched by whole folder names, so `services/` covers `services/billing/` and leaves out `services-old/`. A sensitive collection shows only in a folder you bound to its project yourself, with `caudra project bind` or on the Projects page, as [Projects](/docs/projects/) describes. A binding that Caudra made on its own is not enough.
+A session sees its project's `local` collection first. Then come the shared collections with a target that covers its folder, the most specific target first, then those shown everywhere. A target with a folder covers that folder and every folder inside it, matched by whole folder names, so `services/` covers `services/billing/` and leaves out `services-old/`. A sensitive collection shows only in a folder you bound to its project yourself, with `caudra project bind` or on the Projects page, as [Projects](/docs/projects/) describes. A binding that Caudra made on its own is not enough. A shared collection that a hub [stopped using](#the-memory-page) shows in no session on that hub.
 
 A session looks up its folder's project when it starts. A session in a folder that belongs to no project sees `local` and the shared collections shown everywhere that are not sensitive.
 
@@ -231,7 +231,7 @@ On the hub's page you can also:
 
 - Delete a shared collection other than `default`. Choose whether its notes move to another collection or go with it. A destination lists the notes it already holds under the same names and the nodes that gain or lose access, and a local destination names the project on this machine. If notes collide, change, or remain in the source, the collection stays.
 - Select notes and move or delete them together, or move one note from its row or its page. Picking a target lists the notes it already holds, which stay where they are, and the nodes that gain or lose the notes. Search finds notes by name, writer, or model.
-- Choose the nodes that sync a shared collection with **Manage nodes**, as [Sync through a hub](#sync-through-a-hub-experimental) describes. The dialog lists the nodes each save adds and removes. For `default`, it warns that each node you add sends the notes of its own `default` to the hub.
+- Choose the nodes that sync a shared collection with **Manage nodes**, as [Sync through a hub](#sync-through-a-hub-experimental) describes. The dialog lists the nodes each save adds and removes. For `default`, it warns that each node you add sends the notes of its own `default` to the hub. Its first row, **This hub**, sets whether the hub's own sessions see the collection. Clear it, and each session on the hub stops seeing the collection the next time it reads its collections. The page then marks the collection **Hidden from this hub's sessions**. The hub still keeps the collection and syncs it to its nodes.
 
 A node that the server [manages](/docs/serve/#manage-a-node) has a Memory tab at `/nodes/<id>/memory`. It edits the node's collections and notes, but does not create, delete or share collections. A collection that the node mirrors from its hub is marked **Synced from hub**: its notes can change there and sync, and only the hub changes what the collection says.
 

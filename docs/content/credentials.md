@@ -156,7 +156,7 @@ Borrowed tokens and keys stay in the node's memory. The node drops them when the
 
 ### Lend only
 
-To reserve a saved credential for nodes, open **Manage nodes…** on the hub's **Credentials** page and clear **This hub**. You can also set `lend_only = true` in the hub's `providers.toml`. The hub still stores the credential, renews its token, reads its quota, and lends it to the assigned nodes.
+To reserve a saved credential for nodes, open **Manage nodes…** on the hub's **Credentials** page and clear **This hub**, or clear **Use on this hub** on the credential in the hub's own **Credentials** tab under **Nodes**. You can also set `lend_only = true` in the hub's `providers.toml`. The hub still stores the credential, renews its token, reads its quota, and lends it to the assigned nodes.
 
 On the hub, Auto, **Next new session**, image generation, and model discovery skip lend-only credentials. A conversation using one switches on its next request. You cannot pin a lend-only credential. Before making a pinned credential lend only, choose another credential or Auto. If every credential for a provider is lend only, sessions using that provider on the hub stop with an error.
 
