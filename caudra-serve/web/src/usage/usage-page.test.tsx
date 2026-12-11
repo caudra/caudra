@@ -133,6 +133,19 @@ test("the server page adds up every node it reads, and says which one it left ou
   expect(rows[1]).toContain(OPUS)
 })
 
+test.each([
+  ["/usage", "Spend", "usage-view"],
+  ["/usage?view=quality", "Spend", "usage-view"],
+  ["/usage?view=efficiency", "Efficiency", "efficiency-view"],
+])("the view switch offers spend, speed, and efficiency, and %s shows %s", async (path, pressed, shown) => {
+  await mountAt(path, <UsagePage />, [NODE], { [SELF_NODE]: answer(2, OPUS), [GPU]: answer(3, GPT) })
+
+  const views = [...document.querySelectorAll('[aria-label="Usage view"] button')]
+  expect(views.map((view) => view.textContent)).toEqual(["Spend", "Speed", "Efficiency"])
+  expect(views.find((view) => view.getAttribute("data-state") === "on")?.textContent).toBe(pressed)
+  expect(document.querySelector(`[data-testid="${shown}"]`)).not.toBeNull()
+})
+
 test("a breakdown row filters by its label, and its chip removes the filter", async () => {
   const { router } = await mountAt("/usage", <UsagePage />, [NODE], { [SELF_NODE]: answer(2, OPUS), [GPU]: answer(3, GPT) })
 
