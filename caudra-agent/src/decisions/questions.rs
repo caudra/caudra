@@ -4,7 +4,9 @@
 
 use std::sync::LazyLock;
 
-use caudra_decision::QuestionSet;
+use caudra_decision::{QuestionSet, Questions};
+
+use crate::efficiency::tasks::{SIZE, TASK_TYPE};
 
 pub(crate) static PERMISSION: LazyLock<Option<QuestionSet>> =
     LazyLock::new(|| embedded("permission.v1", include_str!("questions/permission.json")));
@@ -84,6 +86,16 @@ pub(crate) static SKILL_CANDIDATE: LazyLock<Option<QuestionSet>> = LazyLock::new
 pub(crate) static TODO_NUDGE: LazyLock<Option<QuestionSet>> =
     LazyLock::new(|| embedded("todo_nudge.v1", include_str!("questions/todo_nudge.json")));
 
+const TASK_OUTCOME_JSON: &str = include_str!("questions/task_outcome.json");
+pub(crate) static TASK_OUTCOME: LazyLock<Option<QuestionSet>> =
+    LazyLock::new(|| embedded("task_outcome.v1", TASK_OUTCOME_JSON));
+/// What a subagent run's first turn is asked: the kind and size of its task.
+pub(crate) static SUBAGENT_TASK: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
+    let mut questions: Questions = serde_json::from_str(TASK_OUTCOME_JSON).ok()?;
+    questions.retain(|name, _| [TASK_TYPE, SIZE].contains(&name.as_str()));
+    QuestionSet::new("task_outcome.subagent.v1", questions).ok()
+});
+
 fn embedded(id: &str, json: &str) -> Option<QuestionSet> {
     QuestionSet::new(id, serde_json::from_str(json).ok()?).ok()
 }
@@ -96,7 +108,8 @@ mod tests {
     use super::{
         CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_DUPLICATES, MEMORY_NUDGE,
         MEMORY_PLACEMENT, MEMORY_STILL_TRUE, MEMORY_VOLATILITY, PERMISSION, QUESTION_TOOL_NUDGE,
-        QuestionSet, SHELL_EFFECT, SKILL_CANDIDATE, SUBAGENT, TODO_NUDGE,
+        QuestionSet, SHELL_EFFECT, SKILL_CANDIDATE, SUBAGENT, SUBAGENT_TASK, TASK_OUTCOME,
+        TODO_NUDGE,
     };
     use crate::agent::GOAL_MET_QUESTION;
     use crate::agent::subagent::DIFFICULTY_QUESTION;
@@ -110,6 +123,7 @@ mod tests {
     use crate::decisions::shell_effect::{CHANGES_SYSTEM, WRITES};
     use crate::decisions::skill_candidate::QUESTION as SKILL;
     use crate::decisions::todo_nudge::QUESTION as TODO_LIST;
+    use crate::efficiency::tasks::{ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
 
     const SET_INVALID: &str = "an embedded question set failed to parse";
 
@@ -127,6 +141,8 @@ mod tests {
     #[test_case(&MEMORY_DUPLICATES, &[(RELATION, QuestionType::Choice)]; "memory_duplicates")]
     #[test_case(&SKILL_CANDIDATE, &[(SKILL, QuestionType::Noul)]; "skill_candidate")]
     #[test_case(&TODO_NUDGE, &[(TODO_LIST, QuestionType::Noul)]; "todo_nudge")]
+    #[test_case(&TASK_OUTCOME, &[(NEXT_PROMPT, QuestionType::Choice), (ENDING, QuestionType::Choice), (TASK_TYPE, QuestionType::Choice), (SIZE, QuestionType::Choice)]; "task_outcome")]
+    #[test_case(&SUBAGENT_TASK, &[(TASK_TYPE, QuestionType::Choice), (SIZE, QuestionType::Choice)]; "subagent_task")]
     fn every_embedded_question_set_is_valid(
         set: &LazyLock<Option<QuestionSet>>,
         required: &[(&str, QuestionType)],

@@ -919,8 +919,8 @@ fn write_decisions_section(out: &mut String) {
          [Decision endpoints](/docs/providers/#decision-endpoints). With no active endpoint, \
          Caudra still validates this table. It starts no engine, sends no decision requests, \
          reads no engine credentials, and leaves decision logs untouched. Once an endpoint is \
-         active, every feature except `memory_nudge` is on by default, as the \
-         [feature table](#decisions-features) lists. Decision logging stays off unless you set \
+         active, every feature except `memory_nudge` and `task_outcome` is on by default, as \
+         the [feature table](#decisions-features) lists. Decision logging stays off unless you set \
          `log = true`. The MCP \
          [`decide()` and `rerank()` helpers](/docs/mcp/#decisions-and-reranking) need an active \
          endpoint but no passive feature.\n\n\

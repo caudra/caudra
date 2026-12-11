@@ -18,6 +18,7 @@ pub struct ModelsFileConfig {
     pub refresh: Option<bool>,
     pub url: Option<String>,
     pub measure_speed: Option<bool>,
+    pub measure_efficiency: Option<bool>,
     pub speed_half_life_days: Option<u32>,
     #[serde(skip)]
     pub(crate) project_disabled: bool,
@@ -43,6 +44,11 @@ pub struct ModelsConfig {
     )]
     pub measure_speed: bool,
     #[config(
+        default = true,
+        desc = "Record what each turn spent and how it ended, for the Efficiency view of the Usage page. Caudra keeps token counts, costs, step and tool counts, never the text, in the state database. When off, nothing is recorded. Takes effect after a restart"
+    )]
+    pub measure_efficiency: bool,
+    #[config(
         default = DEFAULT_SPEED_HALF_LIFE_DAYS,
         min = MIN_SPEED_HALF_LIFE_DAYS,
         desc = "Days until a timed response counts half as much toward a model's measured speed. A shorter half-life follows a server that got faster or slower sooner. Takes effect after a restart"
@@ -62,6 +68,7 @@ impl Default for ModelsConfig {
             refresh: true,
             url: DEFAULT_URL.to_owned(),
             measure_speed: true,
+            measure_efficiency: true,
             speed_half_life_days: DEFAULT_SPEED_HALF_LIFE_DAYS,
         }
     }
@@ -73,6 +80,7 @@ impl ModelsFileConfig {
         self.refresh = overlay.refresh.or(self.refresh);
         self.url = overlay.url.or(self.url.take());
         self.measure_speed = overlay.measure_speed.or(self.measure_speed);
+        self.measure_efficiency = overlay.measure_efficiency.or(self.measure_efficiency);
         self.speed_half_life_days = overlay.speed_half_life_days.or(self.speed_half_life_days);
     }
 
@@ -103,6 +111,7 @@ impl ModelsFileConfig {
             refresh,
             url: self.url.unwrap_or_else(|| DEFAULT_URL.to_owned()),
             measure_speed: self.measure_speed.unwrap_or(true),
+            measure_efficiency: self.measure_efficiency.unwrap_or(true),
             speed_half_life_days: self
                 .speed_half_life_days
                 .unwrap_or(DEFAULT_SPEED_HALF_LIFE_DAYS),
