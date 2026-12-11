@@ -495,6 +495,7 @@ pub fn run(
         peer_host,
         messaging,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
+    let credentials = Arc::clone(&params.credentials);
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
@@ -515,6 +516,7 @@ pub fn run(
     let projects = projects.holding_terminals(terminal_holders.clone());
 
     let access = Access {
+        default_model: Some(Arc::new(move || credentials.default_model())),
         allowed_hosts: serve.allowed_hosts,
         allowed_origins: serve.allowed_origins,
         connect,

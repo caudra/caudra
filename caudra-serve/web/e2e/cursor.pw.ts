@@ -41,7 +41,7 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   const chip = page.getByTestId("place-chip")
   await expect(chip).toHaveCSS("cursor", POINTER)
   if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
-  await expect(page.locator("summary", { hasText: "Advanced directory" })).toHaveCSS("cursor", POINTER)
+  await expect(page.getByRole("button", { name: "Browse folders…" })).toHaveCSS("cursor", POINTER)
   await startSession(page, root)
   const input = page.getByTestId("prompt")
   await expect(input).toBeVisible()

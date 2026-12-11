@@ -62,6 +62,7 @@ mod roots;
 mod route;
 mod routes;
 mod sessions;
+mod setup;
 #[cfg(test)]
 mod slow_link;
 pub mod stamp;
@@ -595,6 +596,8 @@ pub struct Server {
 /// it routes mail between linked processes too.
 #[derive(Default)]
 pub struct Access {
+    /// Resolves the model a new ACP session would use, including startup overrides.
+    pub default_model: Option<setup::DefaultModel>,
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
     pub connect: Option<ConnectConfig>,
@@ -953,6 +956,7 @@ impl Server {
         #[cfg(test)]
         let triggers_held = triggers.clone();
         let state = Arc::new(AppState {
+            default_model: access.default_model,
             host: Arc::clone(&acp),
             mail,
             auth: Arc::clone(&auth),

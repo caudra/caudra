@@ -65,9 +65,9 @@ export interface ProjectsState {
    * or when they were never listed. The event stream keeps the server's
    * own node's projects current. */
   refreshProjectsFor: (cwd: string, node?: NodeId) => Promise<void>
-  /** Lists the project `path` is in on `node` from now on and picks it.
+  /** Lists the project `path` is in on `node` and picks it unless `keepLayout`.
    * False when the node refused, which `refusals` then names. */
-  addProject: (path: string, node?: NodeId, options?: AddOptions) => Promise<boolean>
+  addProject: (path: string, node?: NodeId, options?: AddOptions & { keepLayout?: boolean }) => Promise<boolean>
   /** The subfolders of `path` on `node`, or of where its folders start when absent. */
   listFolders: (path: string | undefined, hidden: boolean, node?: NodeId) => Promise<Folders>
   /** Creates `path` on `node` with the folders missing above it, and lists it. */
@@ -221,7 +221,7 @@ export function createProjectsSlice(
         dismissRefusal(row)
         try {
           const added = await projectsApi(fetch, storage, node).add(path, options)
-          get().pickProject(projectGroup(added))
+          if (!options?.keepLayout) get().pickProject(projectGroup(added))
         } catch (error) {
           return refuse(row, error)
         }

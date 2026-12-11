@@ -18,6 +18,7 @@ import { modelsClient, type ModelsClient } from "@/models/api"
 import { usageClient, type UsageClient } from "@/usage/api"
 import { speedClient } from "@/speed/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
+import { createSetupSlice, type SetupState } from "@/store/setup"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createActivitySlice, type ActivitySourcesState } from "@/store/activity"
@@ -91,6 +92,7 @@ export * from "@/store/webhooks"
  * browsers signed in, the nodes linked, the hub's webhook tokens, and the
  * mail waiting on its owner. */
 export type AppState = ShellState &
+  SetupState &
   ActivitySourcesState &
   AppsState &
   BoardState &
@@ -180,6 +182,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     usageClient: usageClient(deps.fetch, deps.storage),
     speedClient: speedClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
+    ...createSetupSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
     ...createAppsSlice(deps.fetch, deps.storage)(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
