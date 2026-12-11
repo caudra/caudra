@@ -15,17 +15,20 @@ import { NewCollectionDialog } from "#web/memory/collection-fields"
 import { ACTIVITY_VIEW, MemoryLink } from "#web/memory/links"
 import { MembersDialog } from "#web/memory/members-dialog"
 import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
+import { MemoryQuickSearch } from "#web/memory/quick-search"
+import { Dotted, WhereShown } from "#web/memory/where-shown"
+import { useMemoryProjects, type MemoryProjects } from "@/headless/use-memory-collection"
 import { useMemoryCollections, type MemoryCollections } from "@/headless/use-memory-collections"
 import { DEFAULT_COLLECTION, HUB_MEMORY, type MemoryCollection, type MemoryNode, type MemoryOwner } from "@/memory/api"
 import {
   ACTIVITY,
   actionsFor,
-  byteSize,
   createdBy,
   DELETE,
   HUB_MEMORY_DETAIL,
   HIDDEN_HERE,
   LOADING_MEMORY,
+  localName,
   LOCAL_DETAIL,
   LOCAL_SECTION,
   MANAGE_NODES,
@@ -39,14 +42,13 @@ import {
   NODE_MEMORY_DETAIL,
   noteCount,
   OFFLINE_MEMBER,
-  projectName,
   REFRESH,
   SENSITIVE,
   SHARED_DETAIL,
   SHARED_SECTION,
   SYNCED_DETAIL,
   SYNCED_FROM_HUB,
-  whereShown,
+  tokenCount,
 } from "@/memory/text"
 
 const firstLine = (text: string) => text.split("\n", 1)[0] ?? ""
@@ -77,7 +79,7 @@ function CollectionActions({ collection, onManage, onDelete }: { collection: Mem
 
 /** One collection's row: its name linking to its page, its first line of description, how many notes it holds and
  * where it shows, who made it, and the nodes that sync it. */
-function CollectionRow({ memory, collection, title, project, actions }: { memory: MemoryCollections; collection: MemoryCollection; title: string; project?: string; actions?: ReactNode }) {
+function CollectionRow({ memory, projects, collection, title, project, actions }: { memory: MemoryCollections; projects: MemoryProjects; collection: MemoryCollection; title: string; project?: string; actions?: ReactNode }) {
   const nodeLabel = useNodeLabel()
   const shared = collection.kind === "shared"
   return (
@@ -91,7 +93,7 @@ function CollectionRow({ memory, collection, title, project, actions }: { memory
         </div>
         {collection.description && <span className="text-xs text-muted-foreground" data-testid="memory-collection-description">{firstLine(collection.description)}</span>}
         <span className="text-xs text-muted-foreground" data-testid="memory-collection-meta">
-          {[noteCount(collection.note_count), byteSize(collection.bytes), shared && whereShown(collection), shared && createdBy(collection, nodeLabel)].filter(Boolean).join(" · ")}
+          <Dotted parts={[noteCount(collection.note_count), tokenCount(collection.tokens), shared && <WhereShown collection={collection} projects={projects} />, shared && createdBy(collection, nodeLabel)]} />
         </span>
         <Members members={collection.members} />
       </div>
@@ -100,12 +102,9 @@ function CollectionRow({ memory, collection, title, project, actions }: { memory
   )
 }
 
-/** A local collection's title: its project's name, or the full directory name when two projects share that name. */
-const localTitle = (collection: MemoryCollection, shared: boolean) => (shared ? (collection.project ?? collection.id) : projectName(collection.project ?? collection.id))
-
 /** Every collection of one machine's memory: the shared ones, then each project's own. On the hub, shared ones are
  * created, deleted, and given to nodes here. */
-function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
+function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections; projects: MemoryProjects }) {
   const hub = memory.owner === HUB_MEMORY
   const [managing, setManaging] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
@@ -130,6 +129,7 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
                   <CollectionRow
                     key={collection.id}
                     memory={memory}
+                    projects={projects}
                     collection={collection}
                     title={collection.id}
                     actions={manageable(collection) && view.canWrite && (
@@ -144,12 +144,12 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
             {memory.local.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_LOCAL}</EmptyState> : (
               <ul className="flex flex-col divide-y">
                 {memory.local.map((group) => group.collections.map((collection) => (
-                  <CollectionRow key={collection.id} memory={memory} collection={collection} title={localTitle(collection, group.collections.length > 1)} project={group.project} />
+                  <CollectionRow key={collection.id} memory={memory} projects={projects} collection={collection} title={localName(collection, memory.collections)} project={group.project} />
                 )))}
               </ul>
             )}
           </Section>
-          {!hub && <ActivitySection owner={memory.owner} collection={null} collections={memory.shared.concat(memory.local.flatMap((group) => group.collections))} />}
+          {!hub && <ActivitySection owner={memory.owner} collection={null} collections={memory.collections} />}
         </div>
       )}
       {managedCollection && <MembersDialog collection={managedCollection} onClose={() => setManaging(null)} onChanged={(notice) => (notice === null ? memory.reload() : memory.changed(notice))} />}
@@ -158,6 +158,7 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
           key={JSON.stringify([view.read.revision, selected])}
           catalog={view.read}
           collection={selected}
+          projects={projects}
           error={deleteError}
           setError={setDeleteError}
           onClose={() => setDeleting(null)}
@@ -174,6 +175,7 @@ export function HubMemoryPage() {
   const notice = useRouterState({ select: (state) => state.location.state.memoryNotice })
   const view = useRouterState({ select: (state) => state.location.search.view })
   const memory = useMemoryCollections(HUB_MEMORY, notice ?? null)
+  const projects = useMemoryProjects(HUB_MEMORY)
   const [creating, setCreating] = useState(false)
   if (view === ACTIVITY_VIEW) return <HubActivity memory={memory} />
   return (
@@ -185,13 +187,13 @@ export function HubMemoryPage() {
         actions={
           <>
             <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" asChild>
-              <Link to="/hub/memory" search={{ view: ACTIVITY_VIEW }} data-testid="memory-activity-open">
+              <Link to="/hub/memory" search={{ view: ACTIVITY_VIEW }} title={ACTIVITY} data-testid="memory-activity-open">
                 <HistoryIcon />
                 <span className="max-sm:sr-only">{ACTIVITY}</span>
               </Link>
             </Button>
             {memory.view.state === "ready" && (
-              <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setCreating(true)} data-testid="memory-new-collection-open">
+              <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setCreating(true)} title={NEW_COLLECTION} data-testid="memory-new-collection-open">
                 <PlusIcon />
                 <span className="max-sm:sr-only">{NEW_COLLECTION}</span>
               </Button>
@@ -203,8 +205,9 @@ export function HubMemoryPage() {
           </>
         }
       />
-      <MemoryCollectionsBody memory={memory} />
-      {creating && <NewCollectionDialog memory={memory} onClose={() => setCreating(false)} />}
+      <MemoryQuickSearch owner={HUB_MEMORY} collections={memory.collections} />
+      <MemoryCollectionsBody memory={memory} projects={projects} />
+      {creating && <NewCollectionDialog memory={memory} projects={projects} onClose={() => setCreating(false)} />}
     </>
   )
 }
@@ -212,10 +215,12 @@ export function HubMemoryPage() {
 /** A node's memory, under its page's tabs. */
 export function NodeMemoryPage({ node }: { node: MemoryOwner }) {
   const memory = useMemoryCollections(node)
+  const projects = useMemoryProjects(node)
   return (
     <div className="flex flex-col gap-3" data-testid="node-memory">
       <p className="text-sm text-muted-foreground">{NODE_MEMORY_DETAIL}</p>
-      <MemoryCollectionsBody memory={memory} />
+      {memory.view.state !== "unsupported" && <MemoryQuickSearch owner={node} collections={memory.collections} />}
+      <MemoryCollectionsBody memory={memory} projects={projects} />
     </div>
   )
 }

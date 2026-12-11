@@ -36,7 +36,7 @@ export type MemoryNode = z.infer<typeof memberSchema>
 const targetSchema = z.object({ project: z.string(), subpath: z.string().optional() })
 export type MemoryTarget = z.infer<typeof targetSchema>
 
-const targetProjectSchema = z.object({ id: z.string(), name: z.string(), aliases: z.array(z.string()) })
+const targetProjectSchema = z.object({ id: z.string(), name: z.string(), description: z.string().optional(), aliases: z.array(z.string()) })
 const targetProjectsSchema = z.object({ projects: z.array(targetProjectSchema) })
 export type TargetProject = z.infer<typeof targetProjectSchema>
 
@@ -59,7 +59,8 @@ const collectionSchema = z.object({
   updated_ms: z.number(),
   revision: z.number(),
   note_count: z.number(),
-  bytes: z.number(),
+  /** Roughly how many tokens its notes take in a prompt. */
+  tokens: z.number(),
   members: z.array(memberSchema),
   /** The hub the machine mirrors it from, whose row it is. */
   mirrored_from: z.string().optional(),
@@ -76,7 +77,7 @@ const originSchema = z.object({
 })
 export type NoteOrigin = z.infer<typeof originSchema>
 
-const noteSchema = z.object({ name: z.string(), bytes: z.number(), revision: z.number(), updated_ms: z.number(), origin: originSchema, model: z.string().optional() })
+const noteSchema = z.object({ name: z.string(), tokens: z.number(), revision: z.number(), updated_ms: z.number(), origin: originSchema, model: z.string().optional() })
 export type MemoryNote = z.infer<typeof noteSchema>
 
 const detailSchema = collectionSchema.extend({ notes: z.array(noteSchema) })
@@ -176,6 +177,47 @@ export const activityPath = (owner: MemoryOwner, { collection, action, by, befor
   return `${memoryRoot(owner)}/activity?${new URLSearchParams([...named, ["limit", String(limit)]])}`
 }
 
+/** The longest query the search takes. */
+export const MAX_SEARCH_QUERY = 200
+const highlightsSchema = z.array(z.tuple([z.number(), z.number()]))
+const matchSchema = <F extends z.ZodType>(field: F) => z.object({ field, text: z.string(), highlights: highlightsSchema })
+const searchReplySchema = z.object({
+  collections: z.array(z.object({
+    id: z.string(),
+    kind: z.enum(["shared", "local"]),
+    project: z.string().optional(),
+    description: z.string(),
+    note_count: z.number(),
+    match: matchSchema(z.enum(["name", "description", "belongs", "excludes"])),
+  })),
+  notes: z.array(z.object({
+    collection: z.string(),
+    name: z.string(),
+    heading: z.string().nullish(),
+    tokens: z.number(),
+    updated_ms: z.number(),
+    match: matchSchema(z.enum(["name", "heading", "body"])),
+  })),
+  truncated: z.boolean(),
+})
+export type MemorySearchReply = z.infer<typeof searchReplySchema>
+export type CollectionHit = MemorySearchReply["collections"][number]
+export type NoteHit = MemorySearchReply["notes"][number]
+/** Half-open UTF-16 ranges into a match's text, sorted. */
+export type Highlights = z.infer<typeof highlightsSchema>
+/** What to search for: every collection and note, or with `collection` only that collection's notes. */
+export interface SearchQuery {
+  q: string
+  collection?: string
+  limit?: number
+}
+export const searchPath = (owner: MemoryOwner, { q, collection, limit }: SearchQuery) => {
+  const params = new URLSearchParams({ q })
+  if (collection !== undefined) params.set("collection", collection)
+  if (limit !== undefined) params.set("limit", String(limit))
+  return `${memoryRoot(owner)}/search?${params}`
+}
+
 export interface BulkItem {
   collection: string
   name: string
@@ -213,6 +255,7 @@ export interface MemoryClient {
   /** Adds and removes nodes of shared collections while the catalog reads at `catalogRevision`. */
   assign: (catalogRevision: string, changes: AssignmentChange[]) => Promise<{ revision: string; results: MemberResult[] }>
   activity: (owner: MemoryOwner, query: ActivityQuery, signal?: AbortSignal) => Promise<MemoryActivityPage>
+  search: (owner: MemoryOwner, query: SearchQuery, signal?: AbortSignal) => Promise<MemorySearchReply>
 }
 
 export function memoryClient(fetch: Fetch, storage: TokenStorage): MemoryClient {
@@ -244,5 +287,6 @@ export function memoryClient(fetch: Fetch, storage: TokenStorage): MemoryClient 
     assignments: async (signal) => assignmentsSchema.parse(await read(HUB_MEMORY_ASSIGNMENTS_PATH, signal)),
     assign: async (catalogRevision, changes) => assignedSchema.parse(await json(HUB_MEMORY_ASSIGNMENTS_PATH, "POST", { changes }, at(catalogRevision))),
     activity: async (owner, query, signal) => activitySchema.parse(await read(activityPath(owner, query), signal)),
+    search: async (owner, query, signal) => searchReplySchema.parse(await read(searchPath(owner, query), signal)),
   }
 }

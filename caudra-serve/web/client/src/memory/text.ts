@@ -1,6 +1,7 @@
-import type { ActivityWriter, BulkOutcome, MemberOutcome, MemoryActivityEntry, MemoryCollection, MemoryTarget, NoteOrigin, PlacementStatus } from "@/memory/api"
+import { LOCAL_PREFIX, type ActivityWriter, type BulkOutcome, type MemberOutcome, type MemoryActivityEntry, type MemoryCollection, type NoteOrigin, type PlacementStatus } from "@/memory/api"
 
 const COUNT = new Intl.NumberFormat("en")
+const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 })
 
 export const MEMORY_TITLE = "Memory"
 export const HUB_MEMORY_DETAIL = "The learner and dreams file notes into these collections on their own. Use this page to check what they kept, correct notes, and choose which nodes sync each shared collection."
@@ -20,24 +21,67 @@ export const NO_LOCAL = "No project has notes of its own yet."
 export const NO_NOTES = "No notes yet."
 export const NO_MATCH = "No note matches."
 
-const EVERYWHERE = "Everywhere"
-const NOWHERE = "No project"
+export const EVERYWHERE = "Everywhere"
+export const NOWHERE = "No project"
 export const SENSITIVE = "Sensitive"
 export const LOCAL_BADGE = "Local"
+/** A project's own memory whose project this page cannot name. */
+export const PROJECT_MEMORY = "A project's own memory"
 export const SYNCED_FROM_HUB = "Synced from hub"
 export const SYNCED_DETAIL = "The hub owns what this collection says. Its notes change here and sync."
 export const OFFLINE_MEMBER = "offline"
 export const NO_MEMORY_GRANT = "no memory grant"
 export const noteCount = (count: number) => (count === 1 ? "1 note" : `${COUNT.format(count)} notes`)
-export const byteSize = (bytes: number) => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1024 / 1024).toFixed(1)} MiB`)
-const targetText = (target: MemoryTarget) => (target.subpath ? `${target.project}/${target.subpath}` : target.project)
-export const whereShown = (collection: Pick<MemoryCollection, "everywhere" | "targets">) =>
-  collection.everywhere ? EVERYWHERE : collection.targets.length === 0 ? NOWHERE : collection.targets.map(targetText).join(", ")
+/** An estimate of the tokens a note or collection takes in a prompt, such as ~1.2k or ~1.5M, for a column that says
+ * the unit. */
+export const approxTokens = (tokens: number) => `~${COMPACT.format(tokens).replace("K", "k")}`
+export const tokenCount = (tokens: number) => `${approxTokens(tokens)} ${tokens === 1 ? "token" : "tokens"}`
+/** A project the machine's registry does not list. */
+export const UNKNOWN_PROJECT = "Unknown project"
+/** A project of a machine whose project list the page could not read. */
+export const PROJECT_NAME_UNAVAILABLE = "Project name unavailable"
+export const LOADING_PROJECT = "Loading project name…"
+const firstLine = (text: string) => text.split("\n", 1)[0]!.trim()
+/** Labels for items that share a name: each one's detail when every one has a different detail, else an ordinal in
+ * `key` order. Items whose name no other shares keep it as it is. */
+export function distinctNames<T>(items: readonly T[], key: (item: T) => string, name: (item: T) => string, detail: (item: T) => string = () => ""): Map<string, string> {
+  const byName = new Map<string, T[]>()
+  for (const item of items) byName.set(name(item), [...(byName.get(name(item)) ?? []), item])
+  const labels = new Map<string, string>()
+  for (const [shared, twins] of byName) {
+    const details = twins.map((twin) => firstLine(detail(twin)))
+    const described = twins.length > 1 && details.every((line) => line !== "" && line !== shared) && new Set(details).size === twins.length
+    const ordered = twins.map(key).sort()
+    twins.forEach((twin, at) => labels.set(key(twin), twins.length === 1 ? shared : `${shared} (${described ? details[at] : ordered.indexOf(key(twin)) + 1})`))
+  }
+  return labels
+}
+/** A project's name, with the folder a target narrows it to. */
+export const targetText = (name: string, subpath?: string) => (subpath ? `${name} · ${subpath}` : name)
+/** Where a collection shows, each project by `name`. */
+export const whereShown = (collection: Pick<MemoryCollection, "everywhere" | "targets">, name: (project: string) => string) =>
+  collection.everywhere ? EVERYWHERE : collection.targets.length === 0 ? NOWHERE : collection.targets.map((target) => targetText(name(target.project), target.subpath)).join(", ")
 const CREATORS: Record<string, string> = { learner: "the learner", dreamer: "a dream", operator: "you", agent: "a session", system: "Caudra" }
 export const createdBy = (collection: Pick<MemoryCollection, "created_by" | "origin_node">, node: (id: string) => string) =>
   `Created by ${CREATORS[collection.created_by] ?? collection.created_by}${collection.origin_node ? ` on ${node(collection.origin_node)}` : ""}`
 /** A project's display name from its state directory name, `<folder>-<hash>`. */
 export const projectName = (project: string) => project.replace(/-[0-9a-f]{16}$/, "")
+type TitledCollection = Pick<MemoryCollection, "id" | "kind" | "project">
+/** A project's own memory by its project's name, numbered when another project in `among` has the same name. */
+export function localName(collection: TitledCollection, among: readonly TitledCollection[] = []): string {
+  if (collection.project === undefined) return PROJECT_MEMORY
+  const local = [collection, ...among.filter((other) => other.kind === "local" && other.project !== undefined && other.id !== collection.id)]
+  return distinctNames(local, (other) => other.id, (other) => projectName(other.project!)).get(collection.id)!
+}
+/** A collection's title: a shared one's name, or a project's own memory by its project's name as `among` tells it
+ * apart. */
+export const collectionTitle = (collection: TitledCollection, among: readonly TitledCollection[] = []) =>
+  collection.kind === "shared" ? collection.id : collection.project === undefined ? PROJECT_MEMORY : `${localName(collection, among)} (${LOCAL_BADGE})`
+/** The title of collection `id` as `collections` list it. A project's own memory they lack shows without its id. */
+export function collectionLabel(id: string, collections: readonly MemoryCollection[]): string {
+  const listed = collections.find((collection) => collection.id === id)
+  return listed ? collectionTitle(listed, collections) : id.startsWith(LOCAL_PREFIX) ? PROJECT_MEMORY : id
+}
 
 const ORIGINS: Record<NoteOrigin["kind"], string> = {
   session: "Session",
@@ -61,7 +105,8 @@ export const ACTION_FILTER = "Action"
 export const WRITER_FILTER = "By"
 export const ALL = "All"
 export const WRITERS: Record<ActivityWriter, string> = { learner: "Learner", dream: "Dream", placement: "Placement review", session: "Session", operator: "You", synced: "Synced" }
-export const deletedCollection = (id: string) => `${id} (deleted)`
+/** A collection the catalog no longer lists, by its name, or for a project's own memory without its id. */
+export const deletedCollection = (id: string) => `${id.startsWith(LOCAL_PREFIX) ? PROJECT_MEMORY : id} (deleted)`
 export const ACTIVITY_UNSUPPORTED = "This node runs a Caudra too old to show memory activity."
 export const SHOW_MORE = "Show more"
 export const ACTIVITY_ACTIONS: Record<MemoryActivityEntry["action"], string> = { created: "Created", edited: "Edited", deleted: "Deleted", moved: "Moved" }
@@ -129,19 +174,34 @@ export const SENSITIVE_HINT = "Sessions see it only in folders you bound to thei
 export const SHOWN = "Shown to"
 export const SHOWN_EVERYWHERE = "Every project"
 export const SHOWN_TARGETS = "Chosen projects"
-export const PROJECT_ID = "Project id"
 export const PROJECT = "Project"
 export const CHOOSE_PROJECT = "Choose a project"
-/** A stored target whose project this hub no longer lists. */
-export const missingProject = (id: string) => `${id} (not found)`
+export const LOADING_PROJECTS = "Loading projects…"
+export const PROJECTS_UNAVAILABLE = "The page could not read this machine's projects, so targets cannot change now. Reload the page to try again."
 export const SUBPATH = "Folder (optional)"
 export const ADD_TARGET = "Add project"
 export const REMOVE_TARGET = "Remove"
 export const LOCAL_TEXT_ONLY = "A project's own memory takes only text: it never syncs and every session in the project sees it."
 export const SEARCH_NOTES = "Search notes"
+export const SEARCH_NOTES_HINT = "Search note names and text"
+export const SEARCH_MEMORY = "Search memory"
+export const SEARCH_MEMORY_HINT = "Search collections and notes"
+export const SEARCH_SHORTCUT = "/"
+export const CLEAR_SEARCH = "Clear search"
+export const COLLECTIONS_GROUP = "Collections"
+export const NOTES_GROUP = "Notes"
+export const SEARCHING = "Searching…"
+export const SEARCHING_TEXT = "Searching note text…"
+export const noMatches = (query: string) => `No collection or note matches "${query}".`
+export const resultCount = (count: number) => (count === 1 ? "1 result" : `${COUNT.format(count)} results`)
+export const RESULTS_LIMITED = "Showing the best matches only. Add words to narrow the search."
+export const TEXT_MATCHES_LIMITED = "The text search found more notes than it lists. Add words to narrow it."
+export const FILTER_NOTES_HINT = "Filter notes by name, writer or model"
+/** Which rule of a collection a search found the query in. */
+export const MATCHED_IN = { description: DESCRIPTION, belongs: BELONGS, excludes: EXCLUDES } as const
 export const SORT_NOTES = "Sort notes"
 export const NOTE_ORDERS = { updated: "Newest first", name: "Name" } as const
-export const NOTE_COLUMNS = { name: "Name", size: "Size", updated: "Updated", origin: "Written by" } as const
+export const NOTE_COLUMNS = { name: "Name", tokens: "Tokens", updated: "Updated", origin: "Written by" } as const
 export const RULES = "Rules"
 export const NOT_SET = "Not set"
 export const YES = "Yes"
@@ -149,7 +209,7 @@ export const NO = "No"
 export const SAVE_STARTS_REVIEW = "Saving starts a note placement review."
 const notesIn = (count: number, name: string) => (count === 1 ? `the 1 note in ${name}` : `the ${COUNT.format(count)} notes in ${name}`)
 export const visibleEverywhere = (count: number, name: string) => `Saving makes ${notesIn(count, name)} visible to every project.`
-export const visibleTo = (count: number, name: string, targets: readonly MemoryTarget[]) => `Saving makes ${notesIn(count, name)} visible to ${targets.map(targetText).join(", ")}.`
+export const visibleTo = (count: number, name: string, places: readonly string[]) => `Saving makes ${notesIn(count, name)} visible to ${places.join(", ")}.`
 export const outsideConfirmed = (count: number, name: string) => `Saving shows ${notesIn(count, name)} outside the folders you bound yourself.`
 export const NOTE_NAME = "Note name"
 export const NOTE_TEXT = "Note"
@@ -157,16 +217,13 @@ export const NOTE_NAME_HINT = "A file name such as deploy.md, with / for a folde
 
 const COLLECTION_NAME = /^[a-z0-9-]{1,64}$/
 const LOCAL_COLLECTION = "local"
-const PROJECT_ID_PREFIX = "prj_"
 export const INVALID_NAME = "Use 1 to 64 lowercase letters, digits or -."
 export const RESERVED_NAME = "local names each project's own memory. Choose another name."
-export const INVALID_PROJECT = "A project id starts with prj_."
 export const PROJECT_REQUIRED = "Choose a project."
 export const INVALID_SUBPATH = "Use a folder relative to the checkout, with / between parts, and no . or .. parts."
 export const NOTE_NAME_REQUIRED = "Enter a relative name without empty, .. or hidden parts."
 export const collectionNameProblem = (name: string) => (name === LOCAL_COLLECTION ? RESERVED_NAME : COLLECTION_NAME.test(name) ? null : INVALID_NAME)
-export const projectProblem = (project: string) =>
-  project === "" ? PROJECT_REQUIRED : project.startsWith(PROJECT_ID_PREFIX) && project.length > PROJECT_ID_PREFIX.length ? null : INVALID_PROJECT
+export const projectProblem = (project: string) => (project === "" ? PROJECT_REQUIRED : null)
 export function subpathProblem(subpath: string): string | null {
   if (subpath === "") return null
   const parts = subpath.replace(/\/$/, "").split("/")

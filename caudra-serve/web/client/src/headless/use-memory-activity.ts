@@ -1,16 +1,13 @@
 import { useEffect, useRef, useState } from "react"
 
-import { memoryRefusal } from "@/headless/use-memory-collections"
-import { refusalKind } from "@/headless/use-node-library"
-import { Refused } from "@/lib/api"
-import { HUB_MEMORY, type ActivityAction, type ActivityWriter, type MemoryActivityEntry, type MemoryActivityPage, type MemoryClient, type MemoryOwner } from "@/memory/api"
+import { memoryRefusal, routeMissing } from "@/headless/use-memory-collections"
+import type { ActivityAction, ActivityWriter, MemoryActivityEntry, MemoryActivityPage, MemoryClient, MemoryOwner } from "@/memory/api"
 import { useApp } from "@/store"
 
 const ACTIVITY_PAGE = 50
 /** Empty pages read in a row before Show more takes over: the server answers one, with a cursor, when it stopped
  * scanning early. */
 export const EMPTY_PAGES = 3
-const NOT_FOUND = 404
 
 /** The activity as a page shows it: not read yet, not served by the node, unreadable, or read. */
 export type ActivityView = { state: "loading" } | { state: "unsupported" } | { state: "failed"; message: string } | { state: "ready" }
@@ -21,11 +18,7 @@ export interface ActivityFilter {
   by: ActivityWriter | null
 }
 
-/** A node without the route answers 404 without a kind. The hub always has it, so there a 404 is a refusal. */
-export function activityFailure(owner: MemoryOwner, error: unknown): ActivityView {
-  if (owner !== HUB_MEMORY && error instanceof Refused && error.status === NOT_FOUND && refusalKind(error) === undefined) return { state: "unsupported" }
-  return { state: "failed", message: memoryRefusal(error) }
-}
+export const activityFailure = (owner: MemoryOwner, error: unknown): ActivityView => (routeMissing(owner, error) ? { state: "unsupported" } : { state: "failed", message: memoryRefusal(error) })
 
 /** Reads from `before` until a page holds an entry, the end, or `EMPTY_PAGES` empty pages in a row. */
 async function readPages(read: (before: string | null) => Promise<MemoryActivityPage>, before: string | null): Promise<MemoryActivityPage> {

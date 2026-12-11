@@ -5,13 +5,13 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use crate::credentials::WindowKind;
+use crate::providers::grouped;
 use crate::{ProviderUsage, UsageLimit};
 
 pub(super) const QUOTA_PATH: &str = "/copilot_internal/user";
 const FULL_PERCENT: f64 = 100.0;
 const CENTS_PER_CREDIT: u64 = 1;
 const CENTS_PER_DOLLAR: u64 = 100;
-const DIGIT_GROUP: usize = 3;
 const CREDITS_LABEL: &str = "Monthly AI credits";
 const PREMIUM_REQUESTS_LABEL: &str = "Monthly premium requests";
 const CHAT_LABEL: &str = "Monthly chat messages";
@@ -143,19 +143,6 @@ fn whole(count: f64) -> u64 {
     count.max(0.0).round() as u64
 }
 
-/// `count` with its thousands separated by commas, such as `75,000`.
-fn grouped(count: u64) -> String {
-    let digits = count.to_string();
-    let mut grouped = String::with_capacity(digits.len() + digits.len() / DIGIT_GROUP);
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
-}
-
 fn dollars(cents: u64) -> String {
     format!(
         "{}.{:02}",
@@ -168,9 +155,7 @@ fn dollars(cents: u64) -> String {
 mod tests {
     use test_case::test_case;
 
-    use super::{
-        CHAT_LABEL, CREDITS_LABEL, CopilotUser, OVERAGE_NOTE, PREMIUM_REQUESTS_LABEL, grouped,
-    };
+    use super::{CHAT_LABEL, CREDITS_LABEL, CopilotUser, OVERAGE_NOTE, PREMIUM_REQUESTS_LABEL};
     use crate::credentials::WindowKind;
     use crate::{ProviderUsage, UsageLimit};
 
@@ -283,13 +268,5 @@ mod tests {
     fn an_account_without_copilot_fields_reads_as_no_quota() {
         let usage: ProviderUsage = serde_json::from_str::<CopilotUser>("{}").unwrap().into();
         assert_eq!(usage, ProviderUsage::default());
-    }
-
-    #[test_case(0, "0"; "zero")]
-    #[test_case(999, "999"; "one_group")]
-    #[test_case(1_263, "1,263"; "two_groups")]
-    #[test_case(1_234_567, "1,234,567"; "three_groups")]
-    fn counts_group_their_thousands(count: u64, expected: &str) {
-        assert_eq!(grouped(count), expected);
     }
 }

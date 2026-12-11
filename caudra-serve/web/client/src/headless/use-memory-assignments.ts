@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 
 import { memoryRefusal } from "@/headless/use-memory-collections"
+import { shortNodeId } from "@/lib/node-id"
 import { refusedStale } from "@/headless/use-node-library"
 import type { MemberResult, MemoryAssignments, MemoryNode } from "@/memory/api"
 import { SELF_NODE } from "@/lib/node"
@@ -65,7 +66,7 @@ export function useMemoryAssignments(collection: string) {
   const hubHolds = reply?.assignments.find((assignment) => assignment.collection === collection)?.nodes.includes(SELF_NODE) ?? false
   const hubChosen = edits.get(SELF_NODE) ?? hubHolds
   const hubChanged = hubHolds !== hubChosen
-  const label = (node: string) => reply?.nodes.find((row) => row.id === node)?.label ?? node
+  const label = (node: string) => reply?.nodes.find((row) => row.id === node)?.label ?? shortNodeId(node)
   const choose = (id: string, holds: boolean, on: boolean) => {
     setEdits((previous) => {
       const next = new Map(previous)

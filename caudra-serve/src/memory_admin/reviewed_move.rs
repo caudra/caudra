@@ -148,7 +148,7 @@ impl MemoryAdmin {
                     addr,
                     self.row(journal, addr)?,
                     collection.note_count,
-                    collection.bytes,
+                    collection.tokens,
                 );
             }
             Ok(json!({"token":guard,"source":source,"target":target}))

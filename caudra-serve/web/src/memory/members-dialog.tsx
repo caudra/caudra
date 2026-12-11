@@ -1,4 +1,5 @@
 import { useId } from "react"
+import { CheckIcon, SaveIcon, XIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -6,6 +7,7 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Label } from "#web/components/ui/label"
+import { BusyIcon } from "#web/memory/busy-icon"
 import { SHEET } from "#web/memory/move-dialog"
 import { DEFAULT_COLLECTION, type MemoryCollection } from "@/memory/api"
 import { changeable, showMemberResults, useMemoryAssignments, type MemberRow, type MemoryAssignmentsFlow } from "@/headless/use-memory-assignments"
@@ -138,11 +140,11 @@ export function MembersDialog({ collection, onClose, onChanged }: { collection: 
         <DialogFooter>
           {flow.step === "targets" ? (
             <>
-              <DialogClose asChild><Button variant="outline" disabled={flow.saving} className="pointer-coarse:min-h-11">{CANCEL}</Button></DialogClose>
-              <Button disabled={flow.saving || flow.changes === 0} onClick={() => void save()} className="pointer-coarse:min-h-11" data-testid="memory-members-save">{flow.saving ? SAVING : SAVE}</Button>
+              <DialogClose asChild><Button variant="outline" disabled={flow.saving} className="pointer-coarse:min-h-11"><XIcon />{CANCEL}</Button></DialogClose>
+              <Button disabled={flow.saving || flow.changes === 0} onClick={() => void save()} className="pointer-coarse:min-h-11" data-testid="memory-members-save"><BusyIcon busy={flow.saving} icon={SaveIcon} />{flow.saving ? SAVING : SAVE}</Button>
             </>
           ) : (
-            <DialogClose asChild><Button className="pointer-coarse:min-h-11" data-testid="memory-members-done">{DONE}</Button></DialogClose>
+            <DialogClose asChild><Button className="pointer-coarse:min-h-11" data-testid="memory-members-done"><CheckIcon />{DONE}</Button></DialogClose>
           )}
         </DialogFooter>
       </DialogContent>

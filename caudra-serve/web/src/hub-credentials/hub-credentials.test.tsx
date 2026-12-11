@@ -7,7 +7,7 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubCredentialsPage, LOADING_HUB_CREDENTIALS } from "#web/hub-credentials/credentials-page"
 import { NodeHubCredentials, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-credentials/node-assignment"
 import { credentialsPath } from "@/credentials/api"
-import { COPILOT_REVOKE_NOTE, HUB_READER, hubOwnCredentialsFailed, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, unlendableDetail } from "@/hub-credentials/text"
+import { COPILOT_REVOKE_NOTE, HUB_READER, hubOwnCredentialsFailed, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, noteText, unlendableDetail } from "@/hub-credentials/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-credentials"
 import { FLEET_HUB_CREDENTIALS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubEndpoint, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubCredentialsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubCredential, type HubCredentialsReply, type Login, type LoginChoice } from "@/hub-credentials/api"
 import { signedInAs } from "#web/hub-credentials/login-dialog"
@@ -239,6 +239,14 @@ test("a failed hub reading shows its reason", async () => {
   await mount(<HubCredentialsPage />, ({ path }) => (path === FLEET_HUB_CREDENTIALS_PATH ? Response.json(fleetReply([failed])) : undefined))
 
   expect(testId("hub-own-reading")?.textContent).toContain(FAILED_READING)
+})
+
+test("the hub's own reading shows a credit balance beside its windows", async () => {
+  const note = { label: "Credits", detail: "21,103 left, in use" }
+  const read: FleetHubCredential = { ...FLEET[0]!, hub_reading: { state: "read", reading: false, stale: false, ...READING, notes: [note] } }
+  await mount(<HubCredentialsPage />, ({ path }) => (path === FLEET_HUB_CREDENTIALS_PATH ? Response.json(fleetReply([read])) : undefined))
+
+  expect(testId("hub-reading-note")?.textContent).toBe(noteText(note))
 })
 
 test("a failed read while the hub reads its quota stops reading the list and leaves Refresh to retry", async () => {

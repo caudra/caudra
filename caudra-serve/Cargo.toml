@@ -50,6 +50,7 @@ include_dir = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"] }
 lru = { workspace = true }
 memchr = { workspace = true }
+nucleo-matcher = { workspace = true }
 piper = { workspace = true }
 portable-pty = { workspace = true }
 qrcode = { workspace = true }
@@ -71,6 +72,7 @@ tokio-rustls = { workspace = true }
 tokio-util = { workspace = true, features = ["compat", "rt"] }
 tower-http = { workspace = true, features = ["compression-gzip"] }
 tracing = { workspace = true }
+unicode-segmentation = { workspace = true }
 url = { workspace = true }
 workcell-code-intel = { workspace = true }
 workcell-net = { workspace = true }

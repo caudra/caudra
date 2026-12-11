@@ -1,0 +1,238 @@
+import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
+import { FileTextIcon, FolderIcon, LoaderCircleIcon, SearchIcon, XIcon } from "lucide-react"
+import { cn } from "cn"
+
+import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
+import { keyContext } from "#web/lib/keybindings"
+import { useMemoryNavigate } from "#web/memory/links"
+import { answered, searchQuery, shownReply, useMemorySearch, type MemorySearch } from "@/headless/use-memory-search"
+import { MAX_SEARCH_QUERY, type CollectionHit, type Highlights, type MemoryCollection, type MemoryOwner, type NoteHit } from "@/memory/api"
+import { highlightParts, movedActive, resultKey, searchResults, type SearchResult } from "@/memory/search"
+import {
+  CLEAR_SEARCH,
+  collectionLabel,
+  collectionTitle,
+  COLLECTIONS_GROUP,
+  MATCHED_IN,
+  noMatches,
+  noteCount,
+  NOTES_GROUP,
+  resultCount,
+  RESULTS_LIMITED,
+  SEARCH_MEMORY,
+  SEARCH_MEMORY_HINT,
+  SEARCH_SHORTCUT,
+  SEARCHING,
+} from "@/memory/text"
+
+/** Keys that move through the results, opening them again after Escape closed them. */
+const ARROWS = new Set(["ArrowDown", "ArrowUp"])
+const ROW = "flex cursor-pointer flex-col gap-0.5 rounded-md px-2 py-1.5 text-sm pointer-coarse:min-h-11 pointer-coarse:py-2.5"
+
+/** `text` with the ranges a search hit marked. */
+export function Highlighted({ text, highlights }: { text: string; highlights: Highlights }) {
+  return highlightParts(text, highlights).map((part, index) => (part.marked ? <mark key={index} className="rounded-sm bg-primary/15 text-foreground">{part.text}</mark> : part.text))
+}
+
+/** Focuses `field` on `/` while no text field, dialog or terminal has the keyboard. Mod+K stays the app's palette. */
+function useSlashFocus(field: RefObject<HTMLInputElement | null>) {
+  useEffect(() => {
+    const focus = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== SEARCH_SHORTCUT || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || field.current === null) return
+      const context = keyContext(event.target, true)
+      if (context.typing || context.dialog || context.terminal) return
+      event.preventDefault()
+      field.current.focus()
+    }
+    document.addEventListener("keydown", focus)
+    return () => document.removeEventListener("keydown", focus)
+  }, [field])
+}
+
+/** A collection found by its name or one of its rules. Its title is the one the pages show, a project's own memory by
+ * its project's name, marked where the name matched. */
+function CollectionRow({ hit, collections }: { hit: CollectionHit; collections: readonly MemoryCollection[] }) {
+  const { match } = hit
+  const title = collectionTitle(hit, collections)
+  return (
+    <>
+      <span className="flex items-center gap-2">
+        <FolderIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate font-mono">
+          {match.field === "name" && title.startsWith(match.text) ? <><Highlighted text={match.text} highlights={match.highlights} />{title.slice(match.text.length)}</> : title}
+        </span>
+        <span className="shrink-0 text-xs text-muted-foreground">{noteCount(hit.note_count)}</span>
+      </span>
+      {match.field !== "name" && (
+        <span className="line-clamp-2 pl-6 text-xs text-muted-foreground">
+          <span className="font-medium">{MATCHED_IN[match.field]}: </span>
+          <Highlighted text={match.text} highlights={match.highlights} />
+        </span>
+      )}
+    </>
+  )
+}
+
+function NoteRow({ hit, collections }: { hit: NoteHit; collections: readonly MemoryCollection[] }) {
+  const { match } = hit
+  return (
+    <>
+      <span className="flex items-center gap-2">
+        <FileTextIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate font-mono">{match.field === "name" ? <Highlighted text={match.text} highlights={match.highlights} /> : hit.name}</span>
+        <span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground" data-testid="memory-search-note-collection">{collectionLabel(hit.collection, collections)}</span>
+      </span>
+      {match.field === "heading" && <span className="truncate pl-6 text-xs font-medium"><Highlighted text={match.text} highlights={match.highlights} /></span>}
+      {match.field === "body" && (
+        <>
+          {hit.heading && <span className="truncate pl-6 text-xs font-medium">{hit.heading}</span>}
+          <span className="line-clamp-2 pl-6 text-xs text-muted-foreground" data-testid="memory-search-snippet"><Highlighted text={match.text} highlights={match.highlights} /></span>
+        </>
+      )}
+    </>
+  )
+}
+
+/** What the panel says besides its rows: that a search runs, failed, or found nothing. The live region beside the
+ * field announces the counts. */
+function SearchState({ search }: { search: MemorySearch }) {
+  if (search.state === "failed") return <p role="alert" className="px-2 py-1.5 text-sm text-destructive" data-testid="memory-search-failed">{search.message}</p>
+  if (search.state === "loading" && search.reply === null) return <p className="px-2 py-1.5 text-sm text-muted-foreground">{SEARCHING}</p>
+  if (search.state === "ready" && searchResults(search.reply).length === 0) return <p className="px-2 py-1.5 text-sm text-muted-foreground" data-testid="memory-search-empty">{noMatches(search.query)}</p>
+  return null
+}
+
+/** The quick search over `owner`'s memory: a field whose results open under it as you type, collections then notes,
+ * each matched in its name or contents. Up and Down pick a row, Enter opens it, Escape closes the results, and `/`
+ * focuses the field from anywhere on the page. */
+export function MemoryQuickSearch({ owner, collections, className }: { owner: MemoryOwner; collections: readonly MemoryCollection[]; className?: string }) {
+  const id = useId()
+  const field = useRef<HTMLInputElement>(null)
+  const [typed, setTyped] = useState("")
+  const [open, setOpen] = useState(false)
+  const [active, setActive] = useState(0)
+  const search = useMemorySearch(owner, typed)
+  const navigate = useMemoryNavigate(owner)
+  useSlashFocus(field)
+  const reply = shownReply(search)
+  const fresh = answered(search, typed)
+  const results = searchResults(reply)
+  const shown = open && searchQuery(typed) !== ""
+  const current = Math.min(active, Math.max(results.length - 1, 0))
+  const optionId = (index: number) => `${id}-option-${index}`
+  const activeId = shown && results.length > 0 ? optionId(current) : undefined
+  const announced = shown && fresh ? (results.length === 0 ? noMatches(searchQuery(typed)) : resultCount(results.length)) : ""
+  useEffect(() => {
+    if (activeId !== undefined) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" })
+  }, [activeId])
+  if (search.state === "unsupported") return null
+
+  /** Opens `result` once the reply answers what the field holds now, never a row left from an earlier query. */
+  const choose = (result: SearchResult) => {
+    if (!fresh) return
+    setOpen(false)
+    if (result.kind === "collection") navigate.collection(result.hit.id)
+    else navigate.note(result.hit.collection, result.hit.name)
+  }
+  const keyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (ARROWS.has(event.key)) {
+      event.preventDefault()
+      setActive(shown ? (movedActive(current, results.length, event.key) ?? 0) : 0)
+      setOpen(true)
+    } else if (event.key === "Enter" && !event.nativeEvent.isComposing && shown && results[current]) {
+      event.preventDefault()
+      choose(results[current])
+    } else if (event.key === "Escape" && shown) {
+      event.preventDefault()
+      setOpen(false)
+    }
+  }
+  const group = (label: string, kind: SearchResult["kind"]) => {
+    const rows = results.map((result, index) => ({ result, index })).filter(({ result }) => result.kind === kind)
+    if (rows.length === 0) return null
+    return (
+      <div role="group" aria-labelledby={`${id}-${kind}`} className="flex flex-col">
+        <div id={`${id}-${kind}`} role="presentation" className="px-2 pt-1.5 pb-1 text-xs font-medium text-muted-foreground">{label}</div>
+        {rows.map(({ result, index }) => (
+          <div
+            key={resultKey(result)}
+            id={optionId(index)}
+            role="option"
+            aria-selected={index === current}
+            className={cn(ROW, index === current && "bg-accent text-accent-foreground")}
+            onPointerDown={(event) => event.preventDefault()}
+            onPointerMove={() => setActive(index)}
+            onClick={() => choose(result)}
+            data-testid="memory-search-result"
+            data-kind={result.kind}
+          >
+            {result.kind === "collection" ? <CollectionRow hit={result.hit} collections={collections} /> : <NoteRow hit={result.hit} collections={collections} />}
+          </div>
+        ))}
+      </div>
+    )
+  }
+
+  return (
+    <div
+      className={cn("relative w-full sm:max-w-sm", className)}
+      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}
+      data-testid="memory-search"
+    >
+      <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+      <Input
+        ref={field}
+        type="search"
+        role="combobox"
+        aria-label={SEARCH_MEMORY}
+        aria-expanded={shown}
+        aria-controls={shown ? `${id}-results` : undefined}
+        aria-autocomplete="list"
+        aria-activedescendant={activeId}
+        aria-keyshortcuts={SEARCH_SHORTCUT}
+        placeholder={SEARCH_MEMORY_HINT}
+        maxLength={MAX_SEARCH_QUERY}
+        autoComplete="off"
+        spellCheck={false}
+        value={typed}
+        onChange={(event) => { setTyped(event.target.value); setActive(0); setOpen(true) }}
+        onFocus={() => setOpen(true)}
+        onKeyDown={keyDown}
+        className="pr-9 pl-8 pointer-coarse:min-h-11 [&::-webkit-search-cancel-button]:hidden"
+        data-testid="memory-search-field"
+      />
+      <span className="absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center">
+        {search.state === "loading" && search.reply !== null && <LoaderCircleIcon aria-hidden className="size-4 animate-spin text-muted-foreground motion-reduce:animate-none" />}
+        {typed === "" ? (
+          <kbd aria-hidden className="rounded border bg-muted px-1.5 font-mono text-xs text-muted-foreground pointer-coarse:hidden">{SEARCH_SHORTCUT}</kbd>
+        ) : (
+          <Button type="button" size="icon-xs" variant="ghost" aria-label={CLEAR_SEARCH} title={CLEAR_SEARCH} onClick={() => { setTyped(""); field.current?.focus() }} className="pointer-coarse:size-9" data-testid="memory-search-clear">
+            <XIcon />
+          </Button>
+        )}
+      </span>
+      {shown && (
+        <div className="absolute inset-x-0 top-full z-50 mt-1 flex max-h-[min(28rem,60dvh)] flex-col overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10" data-testid="memory-search-results">
+          <SearchState search={search} />
+          <div id={`${id}-results`} role="listbox" aria-label={SEARCH_MEMORY} aria-busy={!fresh} className={cn("flex flex-col transition-opacity", !fresh && "opacity-60")}>
+            {group(COLLECTIONS_GROUP, "collection")}
+            {group(NOTES_GROUP, "note")}
+          </div>
+          {reply?.truncated && <p className="px-2 pt-1.5 pb-1 text-xs text-muted-foreground" data-testid="memory-search-limited">{RESULTS_LIMITED}</p>}
+        </div>
+      )}
+      <span role="status" className="sr-only" data-testid="memory-search-status">{announced}</span>
+    </div>
+  )
+}
+
+/** The row above a memory page's header: `children`, such as the way back, and the quick search. */
+export function MemoryTopBar({ owner, collections, children }: { owner: MemoryOwner; collections: readonly MemoryCollection[]; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {children}
+      <MemoryQuickSearch owner={owner} collections={collections} className="sm:ml-auto" />
+    </div>
+  )
+}

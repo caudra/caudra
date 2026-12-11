@@ -11,6 +11,8 @@ use url::Url;
 
 use crate::AgentError;
 
+const DIGIT_GROUP: usize = 3;
+
 pub(crate) mod anthropic;
 pub(crate) mod aperture;
 pub(crate) mod catalog;
@@ -82,6 +84,19 @@ pub(crate) fn with_prefix<'a>(
         }
         None => system,
     }
+}
+
+/// `count` with its thousands separated by commas, such as `75,000`.
+pub(crate) fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / DIGIT_GROUP);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 pub(crate) fn urlenc(s: &str) -> String {
@@ -729,6 +744,14 @@ mod tests {
     const SSE_MESSAGE: &str = "provider rejected the request";
     const EXPECT_RETRYABLE: &str = "a transient SSE error type must map to a retryable status";
     const EXPECT_TERMINAL: &str = "a client-fault SSE error type must map to a terminal status";
+
+    #[test_case(0, "0"; "zero")]
+    #[test_case(999, "999"; "one_group")]
+    #[test_case(1_263, "1,263"; "two_groups")]
+    #[test_case(1_234_567, "1,234,567"; "three_groups")]
+    fn counts_group_their_thousands(count: u64, expected: &str) {
+        assert_eq!(grouped(count), expected);
+    }
 
     #[test_case("a b", "a%20b" ; "space")]
     #[test_case("a:b", "a%3Ab" ; "colon")]

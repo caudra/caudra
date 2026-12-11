@@ -43,6 +43,7 @@ use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
 pub(crate) const ACTIVITY_PATH: &str = "/api/memory/activity";
+pub(crate) const SEARCH_PATH: &str = "/api/memory/search";
 pub(crate) const COLLECTION_PATH: &str = "/api/memory/collections/{collection}";
 const PLACEMENT_PATH: &str = "/api/memory/collections/{collection}/placement-review";
 pub(crate) const NOTE_PATH: &str = "/api/memory/collections/{collection}/notes/{name}";
@@ -147,6 +148,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(COLLECTIONS_PATH, get(list).post(create))
         .route(ACTIVITY_PATH, get(activity))
+        .route(SEARCH_PATH, get(search))
         .route(
             COLLECTION_PATH,
             get(read).patch(change_collection).delete(remove),
@@ -202,6 +204,14 @@ async fn activity(
 ) -> Response {
     let (_, _, admin) = or_refused!(hub_sync(&state));
     memory_admin::activity::get(admin, query).await
+}
+
+async fn search(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<memory_admin::search::SearchQuery>,
+) -> Response {
+    let (_, _, admin) = or_refused!(hub_sync(&state));
+    memory_admin::search::get(admin, query).await
 }
 
 async fn placement(
@@ -361,22 +371,12 @@ async fn review_move(
 async fn assignments(State(state): State<Arc<AppState>>) -> Response {
     let (admin, nodes) = or_refused!(hub_memory(&state).await);
     let answer = blocking(None, move || {
-        let catalog = admin.catalog(&nodes)?;
+        let (revision, assignments) = admin.assignments()?;
         Ok(Assignments {
-            revision: catalog.revision,
-            assignments: catalog
-                .collections
+            revision,
+            assignments: assignments
                 .into_iter()
-                .filter(|view| view.project.is_none())
-                .map(|view| Assignment {
-                    nodes: view
-                        .members
-                        .into_iter()
-                        .map(|member| member.id)
-                        .chain(view.meta.used_here.then(|| SELF_NODE.to_owned()))
-                        .collect(),
-                    collection: view.id,
-                })
+                .map(|(collection, nodes)| Assignment { collection, nodes })
                 .collect(),
             nodes: nodes.into_values().collect(),
         })
