@@ -126,7 +126,7 @@ async function fixture() {
     } else if (request.url === PEN_PATH) {
       response.writeHead(200, { "Content-Type": "text/html" })
       response.end(`<!doctype html><title>${PEN_TITLE}</title>
-        <style>body{margin:0;font:16px system-ui}button,div{box-sizing:border-box;display:block;margin:0 0 0 ${SELECT_LINE_INDENT}px;width:${PEN_BOX_WIDTH}px}button{height:${PEN_BUTTON_HEIGHT}px}#hover{margin-top:${HOVER_TOP - PEN_BUTTON_HEIGHT}px;height:${HOVER_HEIGHT}px;background:#afc9f0}</style>
+        <style>body{margin:0;font:16px system-ui}button,div{box-sizing:border-box;display:block;margin:0 0 0 ${SELECT_LINE_INDENT}px;width:${PEN_BOX_WIDTH}px}button{height:${PEN_BUTTON_HEIGHT}px}#hover{margin-top:${HOVER_TOP - PEN_BUTTON_HEIGHT}px;height:${HOVER_HEIGHT}px;background:#afc9f0;cursor:pointer}</style>
         <button onclick="report({clicks:++clicks})">${PEN_CLICK}</button><div id="hover" onmouseenter="report({hovers:++hovers})">${HOVER_LABEL}</div>
         <script>let clicks=0,hovers=0,pending=Promise.resolve();function report(value){pending=pending.then(()=>fetch('/event',{method:'POST',body:JSON.stringify(value)}))}</script>`)
     } else if (request.url === COOKIE_SET_PATH) {
@@ -612,6 +612,7 @@ test("a mouse the browser reports as a pen hovers and clicks in the screencast a
     const offTarget = await onCanvas(boxCenter, PEN_BUTTON_HEIGHT / 2)
     await penHover(cdp, offTarget, await onCanvas(boxCenter, HOVER_TOP + HOVER_HEIGHT / 2))
     await expect.poll(() => app.state.hovers).toBeGreaterThan(0)
+    await expect(page.getByTestId("browser-canvas")).toHaveCSS("cursor", "pointer")
     expect(moves).not.toHaveLength(0)
     for (const move of moves) expect(move).toMatchObject({ button: "none", buttons: 0 })
 

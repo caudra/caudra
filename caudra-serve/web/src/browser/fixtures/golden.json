@@ -1,10 +1,10 @@
 {
-  "protocol": 9,
+  "protocol": 10,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 9,
+      "protocol": 10,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -198,6 +198,11 @@
       "action": "click"
     },
     {
+      "type": "cursor",
+      "tab": "tab_github-pulls",
+      "cursor": "pointer"
+    },
+    {
       "type": "runStep",
       "tab": "tab_github-pulls",
       "run": "brn_sign-up",
@@ -310,7 +315,7 @@
     },
     {
       "type": "hello",
-      "protocol": 9,
+      "protocol": 10,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -1018,6 +1023,44 @@
     "notFormControl",
     "blocked",
     "failed"
+  ],
+  "cursors": [
+    "auto",
+    "default",
+    "none",
+    "context-menu",
+    "help",
+    "pointer",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "text",
+    "vertical-text",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "all-scroll",
+    "col-resize",
+    "row-resize",
+    "n-resize",
+    "e-resize",
+    "s-resize",
+    "w-resize",
+    "ne-resize",
+    "nw-resize",
+    "se-resize",
+    "sw-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "zoom-in",
+    "zoom-out"
   ],
   "blankSteers": [
     {
