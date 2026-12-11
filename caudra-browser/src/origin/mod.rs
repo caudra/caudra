@@ -21,7 +21,8 @@ use tokio::time::{self, Instant};
 use url::Url;
 
 use self::html::Signature;
-use self::map::{MAX_MAP_BYTES, SourceMap, data_url, mapping_url, snippet};
+use self::map::{MAX_MAP_BYTES, data_url, mapping_url, snippet};
+pub(crate) use self::map::{Mapping, SourceMap};
 pub(crate) use self::path::is_library;
 use self::path::{dev_host, display};
 use self::sources::{MapRef, Sheet};
@@ -246,7 +247,11 @@ fn hinted(hints: &Value) -> Option<Value> {
 }
 
 impl<'a> Origins<'a> {
-    async fn open(browser: &'a Browser, tab: &'a str, deadline: Instant) -> Option<Self> {
+    pub(crate) async fn open(
+        browser: &'a Browser,
+        tab: &'a str,
+        deadline: Instant,
+    ) -> Option<Self> {
         let session = browser.session_of(tab).ok()?;
         let (turn, page) = browser.with_tab(tab, |entry| {
             (Arc::clone(&entry.sources.turn), entry.url.clone())
@@ -534,6 +539,44 @@ impl<'a> Origins<'a> {
             Ok(_) => Err(Unread::Absent),
             Err(_) => Err(Unread::Late),
         }
+    }
+
+    /// Where script `id`, loaded from `url`, starts in its document, from 0, when it is inline
+    /// in one.
+    pub(crate) fn inline_at(&self, id: &str, url: &str) -> Option<(u32, u32)> {
+        let start = self
+            .browser
+            .with_tab(self.tab, |tab| tab.sources.script(id))
+            .flatten()
+            .map_or((0, 0), |script| (script.start_line, script.start_column));
+        (start != (0, 0) || url == self.page).then_some(start)
+    }
+
+    /// The text of script `id`, loaded from `url`, and its map. The map of a script the tab no
+    /// longer knows by its id is looked up by `url`.
+    pub(crate) async fn script_text(
+        &self,
+        id: &str,
+        url: &str,
+    ) -> Option<(String, Option<Arc<SourceMap>>)> {
+        let text = self.script_source(id).await?;
+        let known = self
+            .browser
+            .with_tab(self.tab, |tab| {
+                tab.sources
+                    .script(id)
+                    .map(|script| (id.to_owned(), script))
+                    .or_else(|| tab.sources.script_at(url))
+            })
+            .flatten();
+        let map = match known {
+            Some((known_id, script)) => {
+                self.map(Owner::Script(&known_id), &script.url, &script.map)
+                    .await
+            }
+            None => None,
+        };
+        Some((text, map))
     }
 
     async fn script_source(&self, id: &str) -> Option<String> {

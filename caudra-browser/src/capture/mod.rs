@@ -119,7 +119,8 @@ impl CaptureKind {
             Self::Har => "har",
             Self::Body => "body",
             Self::Cpu => "cpuprofile",
-            Self::Trace | Self::Coverage => "json",
+            Self::Trace => "json",
+            Self::Coverage => "coverage.json",
             Self::HeapSampling => "heapprofile",
             Self::HeapSnapshot => "heapsnapshot",
         }

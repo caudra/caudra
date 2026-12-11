@@ -42,7 +42,7 @@ pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 20;
+pub const AGENT_PROTOCOL_VERSION: u32 = 21;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -1645,6 +1645,7 @@ mod tests {
     #[test_case(json!({"action": "heap_snapshot", "gc": true}), AgentRequest::HeapSnapshot { tab: None, gc: true } ; "heap_snapshot_after_a_gc")]
     #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": OTHER_CAPTURE}), AgentRequest::HeapDiff { a: CAPTURE.to_owned(), b: OTHER_CAPTURE.to_owned() } ; "heap_diff")]
     #[test_case(json!({"action": "capture_start", "kind": "heap_sampling"}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::HeapSampling, options: CaptureOptions::default() } ; "capture_start_heap_sampling")]
+    #[test_case(json!({"action": "capture_start", "kind": "coverage"}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::Coverage, options: CaptureOptions::default() } ; "capture_start_coverage")]
     #[test_case(json!({"action": "emulate", "tab": "T", "network": "slow-3g", "cpu": 4, "cache": "disabled"}), AgentRequest::Emulate { tab: Some("T".to_owned()), network: Some(NetworkSetting::Preset(Preset::Slow3g)), cpu: Some(4.0), cache: Some(Cache::Disabled), reset: false } ; "emulate")]
     #[test_case(json!({"action": "emulate", "network": {"latency_ms": 300, "download_kbps": 750, "upload_kbps": 250}}), AgentRequest::Emulate { tab: None, network: Some(NetworkSetting::Custom(Throttle { latency_ms: 300.0, download_kbps: 750.0, upload_kbps: 250.0 })), cpu: None, cache: None, reset: false } ; "emulate_a_network_of_its_own")]
     #[test_case(json!({"action": "emulate", "reset": true}), AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true } ; "emulate_reset")]

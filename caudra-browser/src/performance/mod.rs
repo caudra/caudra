@@ -3,6 +3,7 @@
 //! time is a [`Recorder`] variant: how it starts, and how it writes its file once stopped.
 
 mod allocation;
+mod coverage;
 mod cpu;
 mod memory;
 mod metrics;
@@ -21,6 +22,7 @@ use tokio::sync::mpsc;
 use tokio::{task, time};
 
 use self::allocation::{Allocations, SamplingProfile};
+pub use self::coverage::NO_COVERAGE_QUERY;
 use self::cpu::{CpuQuery, Function, Place, Profile, ProfileError, Tree};
 pub(crate) use self::memory::memory;
 pub use self::memory::{FREEZES, NOT_A_SNAPSHOT};
@@ -52,8 +54,10 @@ const MAX_ELEMENT_CHARS: usize = 80;
 const TRACING_COMPLETE: &str = "Tracing.tracingComplete";
 /// What Chromium answers a `Tracing.start` while anything else traces the browser.
 const CHROMIUM_ALREADY_TRACING: &str = "Tracing has already been started";
-pub const NOT_RECORDABLE: &str = "this kind of capture is not supported yet; capture_start and measure record cpu, trace and heap_sampling captures";
-pub const NOT_INSPECTABLE: &str = "inspect reads cpu, trace and heap_snapshot captures only so far";
+pub const NOT_RECORDABLE: &str =
+    "capture_start and measure record cpu, trace, heap_sampling and coverage captures only";
+pub const NOT_INSPECTABLE: &str =
+    "inspect reads cpu, trace, heap_snapshot and coverage captures only";
 pub const BAD_QUERY: &str = "inspect could not read the query";
 pub const NO_CPU_QUERY: &str = "inspect of a cpu capture needs `function`, `file` or both";
 pub const TOO_LARGE_TO_INSPECT: &str = "the capture is larger than inspect reads, 256 MiB";
@@ -94,6 +98,7 @@ enum Recorder {
     Cpu { interval_us: u32 },
     Trace { screenshots: bool },
     HeapSampling { interval_bytes: u32 },
+    Coverage,
 }
 
 /// How a recording ended before it was stopped to be written.
@@ -105,7 +110,10 @@ enum Interrupted {
 /// Refuses kind `kind` unless `capture_start` records it.
 pub(crate) fn recordable(kind: CaptureKind) -> Result<(), BrowserError> {
     match kind {
-        CaptureKind::Cpu | CaptureKind::Trace | CaptureKind::HeapSampling => Ok(()),
+        CaptureKind::Cpu
+        | CaptureKind::Trace
+        | CaptureKind::HeapSampling
+        | CaptureKind::Coverage => Ok(()),
         _ => Err(BrowserError::Refused(NOT_RECORDABLE.to_owned())),
     }
 }
@@ -119,6 +127,10 @@ impl Recorder {
         options: &CaptureOptions,
     ) -> Result<Self, BrowserError> {
         recordable(kind)?;
+        if kind == CaptureKind::Coverage {
+            coverage::start(session).await?;
+            return Ok(Self::Coverage);
+        }
         if kind == CaptureKind::HeapSampling {
             session.call("HeapProfiler.enable", json!({})).await?;
             session
@@ -167,6 +179,7 @@ impl Recorder {
             Self::HeapSampling { interval_bytes } => {
                 Map::from_iter([("interval_bytes".to_owned(), json!(interval_bytes))])
             }
+            Self::Coverage => Map::new(),
         }
     }
 
@@ -245,6 +258,7 @@ impl Recorder {
                     places(browser, Some(tab), &frames, allocations.summary_functions()).await;
                 Ok(allocations.summary(&places, interval_bytes))
             }
+            Self::Coverage => coverage::finish(browser, tab, session, spool).await,
         }
     }
 }
@@ -314,6 +328,7 @@ impl Browser {
             CaptureKind::Cpu => self.inspect_profile(mappable, file.path, query).await,
             CaptureKind::Trace => self.inspect_trace(mappable, file.path, query).await,
             CaptureKind::HeapSnapshot => memory::inspect_snapshot(file.path, query).await,
+            CaptureKind::Coverage => coverage::inspect(file.path, query).await,
             _ => Err(BrowserError::Refused(NOT_INSPECTABLE.to_owned())),
         }?;
         answer["capture"] = json!(capture);

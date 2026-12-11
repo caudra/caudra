@@ -642,6 +642,35 @@ const LEAKED_DIVS: u64 = 50;
 const ALLOCATE: &str = "allocate(20000)";
 const KEEP_JUNK: &str = "window.junk = makeThings(50000); 1";
 const DROP_JUNK: &str = "window.junk = null; 1";
+const COVERED: &str = "/covered";
+const COVERED_SCRIPT_PATH: &str = "/covered.js";
+const COVERED_SCRIPT_MAP_PATH: &str = "/covered.js.map";
+const COVERED_STYLES_PATH: &str = "/covered.css";
+const COVERED_PAGE: &str = r#"<!doctype html><title>Covered</title><link rel="stylesheet" href="/covered.css"><style>p { margin: 0 } .never-DEADCODECANARY91 { margin: 1px }</style><h1 class="shown">Covered</h1><p>covered</p><script src="/covered.js"></script><script>window.inlineRan = true;</script>"#;
+/// Calls `showCovered` as it loads, never `neverCalled`, which holds [`COVERAGE_CANARY`].
+const COVERED_SCRIPT: &str = "function showCovered() {
+  document.title = 'Covered ready';
+  return 1;
+}
+function neverCalled() {
+  const canary = 'DEADCODECANARY91';
+  return canary.length;
+}
+showCovered();
+//# sourceMappingURL=covered.js.map
+";
+static COVERED_SCRIPT_MAP: LazyLock<String> =
+    LazyLock::new(|| shifted_map(COVERED_SCRIPT, COVERED_SOURCE));
+const COVERED_STYLES: &str = ".shown { color: teal }\n.never-DEADCODECANARY91 { color: red }\n";
+const COVERED_SOURCE: &str = "src/covered.ts";
+const COVERED_STYLES_FILE: &str = "covered.css";
+const COVERED_INLINE: &str = "covered#inline";
+const COVERED_TITLE: &str = "Covered ready";
+const DEAD_FUNCTION: &str = "neverCalled";
+/// Where `neverCalled` starts in [`COVERED_SOURCE`], from 1.
+const DEAD_LINE: u64 = 15;
+const COVERAGE_CANARY: &str = "DEADCODECANARY91";
+const COVERAGE_EXTENSION: &str = ".coverage.json";
 const SMALL_QUOTA: u64 = 64 * 1024;
 /// [`FETCH_SECOND`] past the HTTP cache, so only the network answers it.
 const FETCH_SECOND_UNCACHED: &str = "fetch('/second', { cache: 'no-store' }).then(response => response.ok ? 'loaded' : 'failed', () => 'blocked')";
@@ -893,6 +922,10 @@ fn page(request: &str) -> (&'static str, &'static str) {
         LEAKY => (HTML, LEAKY_PAGE),
         LEAKY_SCRIPT_PATH => (JAVASCRIPT, LEAKY_SCRIPT),
         LEAKY_SCRIPT_MAP_PATH => (JSON, LEAKY_SCRIPT_MAP.as_str()),
+        COVERED => (HTML, COVERED_PAGE),
+        COVERED_SCRIPT_PATH => (JAVASCRIPT, COVERED_SCRIPT),
+        COVERED_SCRIPT_MAP_PATH => (JSON, COVERED_SCRIPT_MAP.as_str()),
+        COVERED_STYLES_PATH => (CSS, COVERED_STYLES),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -6714,6 +6747,159 @@ async fn a_heap_sampling_capture_names_the_allocating_function_in_its_original_f
         )))
     );
     assert_eq!(foreign, Err(CaptureError::Missing(capture).into()));
+}
+
+/// Capture `capture` once it is ready.
+async fn ready(lab: &Lab, capture: &str) -> CaptureInfo {
+    eventually(|| async {
+        let status = run(
+            lab,
+            AgentRequest::CaptureStatus {
+                capture: capture.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let info: CaptureInfo = serde_json::from_value(status).unwrap();
+        (info.state == CaptureState::Ready).then_some(info)
+    })
+    .await
+}
+
+async fn inspect_coverage(lab: &Lab, capture: &str, file: &str) -> Value {
+    run(
+        lab,
+        AgentRequest::Inspect {
+            capture: capture.to_owned(),
+            query: json!({ "file": file }),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The entry of coverage summary `summary`'s `top_unused` for file `file`.
+fn unused_entry<'a>(summary: &'a Value, file: &str) -> &'a Value {
+    summary["top_unused"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["file"] == file))
+        .unwrap_or_else(|| panic!("{file} is not in {summary:#}"))
+}
+
+/// Whether coverage entry `entry` counts some of its bytes used and some unused.
+fn partly_used(entry: &Value) -> bool {
+    entry["used_bytes"].as_u64() > Some(0) && entry["unused_bytes"].as_u64() > Some(0)
+}
+
+/// The files `inspected` lists of type `language`.
+fn of_type<'a>(inspected: &'a Value, language: &str) -> Vec<&'a Value> {
+    inspected["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| file["type"] == language)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coverage_capture_of_a_reload_names_dead_code_in_its_original_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COVERED).await;
+
+    let measured = run(
+        &lab,
+        AgentRequest::Measure {
+            tab: Some(tab.clone()),
+            kinds: vec![CaptureKind::Coverage],
+            options: CaptureOptions::default(),
+            reload: true,
+            navigate: None,
+            perform: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+    let capture = measured["captures"][0]["capture"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{measured:#}"))
+        .to_owned();
+    let captured = ready(&lab, &capture).await;
+    let file = captured_file(&lab, &capture).await;
+    let script = inspect_coverage(&lab, &capture, COVERED_SOURCE).await;
+    let inline = inspect_coverage(&lab, &capture, COVERED_INLINE).await;
+
+    let summary = captured.summary.unwrap();
+    let entry = unused_entry(&summary, COVERED_SOURCE);
+    assert!(partly_used(entry) && entry["mapped"] == true, "{summary:#}");
+    assert!(
+        summary["js"]["mapped_pct"].as_f64() > Some(0.0),
+        "{summary:#}"
+    );
+    assert!(
+        partly_used(unused_entry(&summary, COVERED_STYLES_FILE)),
+        "{summary:#}"
+    );
+    assert!(
+        partly_used(unused_entry(&summary, COVERED_INLINE)),
+        "{summary:#}"
+    );
+    assert!(
+        of_type(&inline, "js")
+            .iter()
+            .any(|file| file["used_bytes"].as_u64() > Some(0)),
+        "{inline:#}"
+    );
+    assert_eq!(script["files"][0]["file"], COVERED_SOURCE, "{script:#}");
+    assert!(
+        script["files"][0]["unused_functions"]
+            .as_array()
+            .is_some_and(|functions| functions
+                .contains(&json!({ "function": DEAD_FUNCTION, "line": DEAD_LINE }))),
+        "{script:#}"
+    );
+    for answer in [&summary, &script, &inline] {
+        assert!(!answer.to_string().contains(COVERAGE_CANARY), "{answer:#}");
+    }
+    assert!(
+        file.path.to_string_lossy().ends_with(COVERAGE_EXTENSION),
+        "{file:?}"
+    );
+    let recorded: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(
+        recorded["scripts"].as_array().is_some_and(|scripts| scripts
+            .iter()
+            .any(|script| script["url"] == format!("{}{COVERED_SCRIPT_PATH}", lab.site))),
+        "{recorded:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coverage_capture_reads_the_stylesheets_the_page_had_before_it_started() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COVERED).await;
+    eventually(|| async {
+        (evaluate(&lab, &tab, "document.title").await == COVERED_TITLE).then_some(())
+    })
+    .await;
+    let capture = start_capture(&lab, &tab, CaptureKind::Coverage)
+        .await
+        .unwrap();
+
+    evaluate(&lab, &tab, "showCovered()").await;
+    let stopped = stop(&lab, &capture).await;
+    let styles = inspect_coverage(&lab, &capture, COVERED_STYLES_FILE).await;
+
+    assert_eq!(stopped.state, CaptureState::Ready);
+    let summary = stopped.summary.unwrap();
+    assert!(
+        of_type(&styles, "css").iter().any(|file| partly_used(file)),
+        "{styles:#}"
+    );
+    assert!(
+        partly_used(unused_entry(&summary, COVERED_SOURCE)),
+        "{summary:#}"
+    );
 }
 
 async fn emulate(lab: &Lab, tab: &str, network: Option<NetworkSetting>, cpu: Option<f64>) -> Value {

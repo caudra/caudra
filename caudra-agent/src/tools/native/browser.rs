@@ -241,7 +241,7 @@ static CAPTURE_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static KIND_PARAM: ParamSchema = ParamSchema::Enum {
     variants: CAPTURE_KINDS,
-    description: "What capture_start records: cpu, trace or heap_sampling so far.",
+    description: "What capture_start records: cpu, trace, heap_sampling or coverage.",
 };
 static KINDS_PARAM: ParamSchema = ParamSchema::Array {
     items: &KIND_PARAM,
@@ -265,7 +265,7 @@ static OPTIONS_PARAM: ParamSchema = ParamSchema::Object {
     reject_unknown: true,
 };
 static QUERY_PARAM: ParamSchema = ParamSchema::Any {
-    description: "What inspect reads. Of a cpu capture, {function?, file?, limit?}: the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks. Of a trace, {long_task, limit?} or {from_ms, to_ms, limit?}: how the main thread spent that long task or stretch, its hottest functions and forced layouts. Of a heap snapshot, {constructor?, detached?, limit?}: the shortest paths from the GC roots that keep those objects alive.",
+    description: "What inspect reads. Of a cpu capture, {function?, file?, limit?}: the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks. Of a trace, {long_task, limit?} or {from_ms, to_ms, limit?}: how the main thread spent that long task or stretch, its hottest functions and forced layouts. Of a heap snapshot, {constructor?, detached?, limit?}: the shortest paths from the GC roots that keep those objects alive. Of a coverage capture, {file, limit?}: the unused lines and functions of the files whose name holds file.",
 };
 static GC_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
