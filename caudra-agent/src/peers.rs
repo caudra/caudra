@@ -286,6 +286,10 @@ pub struct PeerInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// Caudra gave the session `handle` rather than its user, so the session
+    /// moves to another when a session on another machine holds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
     pub cwd: PathBuf,
     pub busy: bool,
     pub blocked: bool,
@@ -781,6 +785,9 @@ struct SessionState {
     /// The name the session took from its title, which it keeps.
     derived_handle: Option<String>,
     claim: Option<HandleClaim>,
+    /// Names Caudra gave the registration that sessions on other machines
+    /// hold, which it never claims again.
+    conflicted: HashSet<String>,
     open: bool,
     wakes_suppressed: bool,
     /// The hub-chained peer message the current turn took in last, which
@@ -1832,18 +1839,18 @@ fn handle_in_use(handle: &str) -> String {
 }
 
 /// The names a session without a free stored name tries, in order: those
-/// its title `label` spells while it has a real one, else those its worktree
-/// spells, then those its id derives, for a title and a worktree that spell
-/// nothing a name may hold.
+/// its title `label` spells while it has a real one, else those the name of
+/// its `worktree` spells, then those its id derives, for a title and a
+/// worktree that spell nothing a name may hold.
 fn derived_handles(
     label: Option<&str>,
-    cwd: &Path,
+    worktree: &str,
     session: SessionId,
 ) -> impl Iterator<Item = (String, NameSource)> + use<> {
     label
         .filter(|label| !is_default_title(label))
         .and_then(|label| spelled_handles(split_fork_title(label).0, NameSource::Title))
-        .or_else(|| spelled_handles(&project_label(cwd), NameSource::Worktree))
+        .or_else(|| spelled_handles(worktree, NameSource::Worktree))
         .into_iter()
         .flatten()
         .chain(phrase_handles(session).map(|handle| (handle, NameSource::Phrase)))
@@ -2521,6 +2528,7 @@ impl PeerHost {
                 handle: controls.handle,
                 derived_handle: controls.derived_handle,
                 claim: None,
+                conflicted: HashSet::new(),
                 descriptor,
                 open: true,
                 wakes_suppressed: false,
@@ -2721,6 +2729,16 @@ impl PeerHost {
         self.registered(session)?.decide_held(token, decision)
     }
 
+    /// Moves `session` off `handle`, which a session on another machine
+    /// holds, as [`PeerSession::yield_handle`] does.
+    pub(super) fn yield_handle(
+        &self,
+        session: SessionId,
+        handle: &str,
+    ) -> Result<Option<String>, String> {
+        self.registered(session)?.yield_handle(handle)
+    }
+
     fn registered(&self, session: SessionId) -> Result<PeerSession, String> {
         lock(&self.0.sessions)
             .get(&session)
@@ -2911,13 +2929,15 @@ impl PeerSession {
         let claim = match claimed {
             Some(claim) => claim,
             None => {
-                match derived_handles(Some(&label), &cwd, session).find_map(|(handle, source)| {
-                    self.0
-                        .host
-                        .claim(session, &handle)
-                        .map(|claim| claim.map(|claim| claim.sourced(source)))
-                        .transpose()
-                }) {
+                match derived_handles(Some(&label), &project_label(&cwd), session).find_map(
+                    |(handle, source)| {
+                        self.0
+                            .host
+                            .claim(session, &handle)
+                            .map(|claim| claim.map(|claim| claim.sourced(source)))
+                            .transpose()
+                    },
+                ) {
                     Some(Ok(claim)) => claim,
                     Some(Err(error)) => return Err(format!("{error}; {UNNAMED}")),
                     None => return Err(format!("{NAME_COLLISION}; {UNNAMED}")),
@@ -2954,6 +2974,8 @@ impl PeerSession {
             return Ok(());
         };
         let session = self.session_id();
+        let conflicted = lock(&self.0.state).conflicted.clone();
+        let candidates = candidates.filter(|(handle, _)| !conflicted.contains(handle));
         for (handle, source) in candidates {
             let claim = if current.as_deref() == Some(handle.as_str()) {
                 Some(HandleClaim::chosen(handle))
@@ -2965,6 +2987,53 @@ impl PeerSession {
             }
         }
         Err(NAME_COLLISION.into())
+    }
+
+    /// Moves off `handle`, which a session on another machine holds, when
+    /// Caudra gave it: to the next free name the session's title, worktree or
+    /// id spells, which it stores in place of `handle` when its title spells
+    /// it. Answers the name it moved to, and `None` for a name its user
+    /// chose, which it keeps.
+    fn yield_handle(&self, handle: &str) -> Result<Option<String>, String> {
+        let (label, cwd, conflicted) = {
+            let mut state = lock(&self.0.state);
+            state.ensure_open()?;
+            if !state
+                .claim
+                .as_ref()
+                .is_some_and(|claim| claim.derived && claim.handle == handle)
+            {
+                return Ok(None);
+            }
+            if state.conflicted.len() < MAX_NAME_ATTEMPTS {
+                state.conflicted.insert(handle.to_owned());
+            }
+            (
+                state.descriptor.name.clone(),
+                state.descriptor.cwd.clone(),
+                state.conflicted.clone(),
+            )
+        };
+        let session = self.session_id();
+        let claim = derived_handles(Some(&label), &project_label(&cwd), session)
+            .filter(|(candidate, _)| candidate != handle && !conflicted.contains(candidate))
+            .find_map(|(candidate, source)| {
+                self.0
+                    .host
+                    .claim(session, &candidate)
+                    .map(|claim| claim.map(|claim| claim.sourced(source)))
+                    .transpose()
+            })
+            .ok_or(NAME_COLLISION)??;
+        let renamed = claim.handle.clone();
+        {
+            let mut state = lock(&self.0.state);
+            if state.derived_handle.as_deref() == Some(handle) {
+                state.derived_handle = None;
+            }
+        }
+        self.hold(claim)?;
+        Ok(Some(renamed))
     }
 
     /// Answers to `claim`, storing a name the session's title gave it unless
@@ -5548,6 +5617,7 @@ impl HostInner {
                     session_id: session.route.session,
                     name: state.descriptor.name.clone(),
                     handle: state.claimed_handle(),
+                    derived: state.claim.as_ref().is_some_and(|claim| claim.derived),
                     cwd: state.descriptor.cwd.clone(),
                     busy: state.descriptor.busy,
                     blocked: state.wakes_suppressed || state.descriptor.blocked,
@@ -5708,6 +5778,7 @@ mod tests {
     use caudra_storage::messages::{
         CommissionState, HistoryChannel, MessageRef, MessageThread, ReportKind,
     };
+    use caudra_storage::projects::project_label;
     use caudra_storage::sessions::{
         DEFAULT_TITLE, PermissionMode, StoredInboundPolicy, StoredPeerControls,
     };
@@ -5801,8 +5872,7 @@ mod tests {
     const UNSPELLED_TITLE: &str = "日本語";
     const WORKTREE: &str = "a2a";
     const WORKTREE_HANDLE: &str = "peer_a2a";
-    const WORKTREE_CWD: &str = "/caudra-tests/a2a";
-    const UNSPELLED_CWD: &str = "/caudra-tests/__";
+    const UNSPELLED_WORKTREE: &str = "__";
     const LOW_RATE: usize = 2;
     const LOW_FANOUT: usize = 1;
     const TOPIC: &str = "ci.failures";
@@ -8094,7 +8164,7 @@ mod tests {
     fn derived_names(descriptor: &PeerDescriptor) -> impl Iterator<Item = String> {
         derived_handles(
             Some(&descriptor.name),
-            &descriptor.cwd,
+            &project_label(&descriptor.cwd),
             descriptor.session_id,
         )
         .map(|(handle, _)| handle)
@@ -8284,7 +8354,7 @@ mod tests {
         source: NameSource,
     ) {
         let session = SessionId::from_bytes(PINNED_SESSION);
-        let mut names = derived_handles(label, Path::new(WORKTREE_CWD), session);
+        let mut names = derived_handles(label, WORKTREE, session);
         assert_eq!(names.next(), Some((expected.to_owned(), source)));
         assert_eq!(names.next(), Some((format!("{expected}-2"), source)));
     }
@@ -8293,7 +8363,7 @@ mod tests {
     fn derived_names_fall_back_to_the_phrase_when_nothing_spells_one() {
         let session = SessionId::from_bytes(PINNED_SESSION);
         let names: Vec<_> =
-            derived_handles(Some(UNSPELLED_TITLE), Path::new(UNSPELLED_CWD), session).collect();
+            derived_handles(Some(UNSPELLED_TITLE), UNSPELLED_WORKTREE, session).collect();
         assert_eq!(
             names.first(),
             Some(&(GENERATED_HANDLE.to_owned(), NameSource::Phrase))

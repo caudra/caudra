@@ -34,7 +34,7 @@ use super::super::script::script_session;
 use super::super::{
     Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_DROPPED, STATUS_HELD,
     STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_UNAVAILABLE, SUPERSEDED, SendReceipt, Sender,
-    UNKNOWN_HANDLE, WireMode, handle_address, lock, message_name, parse_handle, phrase_handles,
+    UNKNOWN_HANDLE, WireMode, derived_handles, handle_address, lock, message_name, parse_handle,
     wall_ms,
 };
 use super::command::{HubHistory, rows};
@@ -208,9 +208,9 @@ impl<S> RouterState<S> {
     }
 
     /// Grants a requesting session that holds no alias the first free name
-    /// generated from its id, pinned to its machine as a roster would pin it,
-    /// so the outcome and reports reach it. A session of a persistent agent
-    /// keeps the alias it is bound to.
+    /// its listed title, then its worktree, then its id spells, pinned to its
+    /// machine as a roster would pin it, so the outcome and reports reach it.
+    /// A session of a persistent agent keeps the alias it is bound to.
     fn name_requester(&mut self, endpoint: u64, route: &Route, now: u64, hub: &SenderNode)
     where
         S: MailStore,
@@ -219,17 +219,23 @@ impl<S> RouterState<S> {
             .owners
             .values()
             .any(|owner| owner.endpoint == endpoint && owner.session == route.session);
-        let unbound = self.endpoints.get(&endpoint).is_some_and(|linked| {
+        let listed = self.endpoints.get(&endpoint).and_then(|linked| {
             linked
                 .roster
                 .iter()
-                .any(|peer| peer.session_id == route.session && peer.agent.is_none())
+                .find(|peer| peer.session_id == route.session && peer.agent.is_none())
         });
-        if named || !unbound {
+        let Some(requester) = listed.filter(|_| !named) else {
             return;
-        }
-        for alias in phrase_handles(route.session) {
-            match self.claim(endpoint, route.session, &alias, now, hub) {
+        };
+        let worktree = requester
+            .cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let candidates = derived_handles(Some(&requester.name), &worktree, route.session);
+        for (alias, _) in candidates {
+            match self.claim(endpoint, (route.session, &alias), true, now, hub) {
                 Ok(()) => return,
                 Err(reason) if reason == TOO_MANY_CLAIMS => return,
                 Err(_) => {}
@@ -1867,9 +1873,9 @@ mod tests {
     use super::super::super::mail::{MailFuture, SenderNode};
     use super::super::super::tests::{Recorder, descriptor, directory, observe};
     use super::super::super::{
-        Delivery, FinishedCommission, INTERRUPTED_BY_GUIDANCE, MessageKey, PeerAudience, PeerHost,
-        PeerSession, Route, STATUS_HELD, STATUS_QUEUED, SendOrigin, handle_address, lock,
-        message_name, push_roster, token, unsaved_spans, wall_ms,
+        Delivery, FinishedCommission, INTERRUPTED_BY_GUIDANCE, MessageKey, PeerAudience,
+        PeerDescriptor, PeerHost, PeerSession, Route, STATUS_HELD, STATUS_QUEUED, SendOrigin,
+        handle_address, lock, message_name, push_roster, token, unsaved_spans, wall_ms,
     };
     use super::super::budget::CHAIN_TURNS_SPENT;
     use super::super::command::NO_HUB_HISTORY;
@@ -1892,6 +1898,9 @@ mod tests {
     const WORKING: usize = 1;
     const REQUESTER: &str = "peer_planner";
     const ASSIGNEE: &str = "peer_builder";
+    const REQUESTER_TITLE: &str = "Fix login bug";
+    const REQUESTER_TITLED: &str = "peer_fix-login-bug";
+    const SECOND_REQUESTER_TITLED: &str = "peer_fix-login-bug-2";
     const TEXT: &str = "Fix the flaky linker step";
     const OTHER_TEXT: &str = "Rewrite the linker";
     const KEY: &str = "linker-fix";
@@ -2467,6 +2476,34 @@ mod tests {
                 "{again:?}"
             );
             assert_eq!(unnamed.handle().as_deref(), Some(alias.as_str()));
+        });
+    }
+
+    #[test_case(false, REQUESTER_TITLED ; "free_title")]
+    #[test_case(true, SECOND_REQUESTER_TITLED ; "title_pinned_elsewhere")]
+    fn name_requester_derives_from_roster_title(pinned_elsewhere: bool, expected: &str) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let working = (&fixture.hosts[WORKING], fixture.directories[WORKING].path());
+            let _holder = match pinned_elsewhere {
+                true => Some(named(working.0, working.1, REQUESTER_TITLED).await),
+                false => None,
+            };
+            let host = &fixture.hosts[REQUESTING];
+            let unnamed = host
+                .register(PeerDescriptor {
+                    name: REQUESTER_TITLE.into(),
+                    ..descriptor(fixture.directories[REQUESTING].path(), InboundPolicy::Auto)
+                })
+                .unwrap();
+            if let Some((link, Some(pushed))) = host.0.mail() {
+                push_roster(&Arc::downgrade(&host.0), link.as_ref(), &pushed).await;
+            }
+            let requested = unnamed
+                .request_commission(&handle_address(ASSIGNEE), TEXT, KEY, None)
+                .await
+                .unwrap();
+            assert_eq!(requested.alias.as_deref(), Some(expected));
         });
     }
 
