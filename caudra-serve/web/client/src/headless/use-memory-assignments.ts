@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 
 import { memoryRefusal } from "@/headless/use-memory-collections"
+import { shortNodeId } from "@/lib/node-id"
 import { refusedStale } from "@/headless/use-node-library"
 import type { MemberResult, MemoryAssignments, MemoryNode } from "@/memory/api"
 import { useApp } from "@/store"
@@ -60,7 +61,7 @@ export function useMemoryAssignments(collection: string) {
 
   const rows = reply === null ? [] : memberRows(reply, collection)
   const plan = memberPlan(rows, edits)
-  const label = (node: string) => reply?.nodes.find((row) => row.id === node)?.label ?? node
+  const label = (node: string) => reply?.nodes.find((row) => row.id === node)?.label ?? shortNodeId(node)
 
   return {
     reply,

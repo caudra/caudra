@@ -1,28 +1,34 @@
 import { expect, test } from "bun:test"
 
 import { accessChange, collisionsOf } from "@/headless/use-memory-bulk"
-import { addedTargets, draftOf, matchingNotes, patchOf, projectChoices, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
+import { addedTargets, draftOf, matchingNotes, patchOf, projectChoices, projectNames, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
 import { localGroups, refusedOutcome } from "@/headless/use-memory-collections"
 import { memberPlan, memberRows } from "@/headless/use-memory-assignments"
-import { shortProjectId } from "@/hub-projects/model"
 import { Refused } from "@/lib/api"
-import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote } from "@/memory/api"
+import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote, type MemorySearchReply, type NoteHit, searchPath } from "@/memory/api"
+import { highlightParts, movedActive } from "@/memory/search"
 import {
   activityActor,
+  approxTokens,
+  collectionLabel,
   collectionNameProblem,
+  collectionTitle,
+  deletedCollection,
   INVALID_NAME,
-  INVALID_PROJECT,
   INVALID_SUBPATH,
-  missingProject,
+  localName,
   noteNameProblem,
   NOTE_NAME_REQUIRED,
   originLabel,
   outsideConfirmed,
   placementProgress,
+  PROJECT_MEMORY,
   PROJECT_REQUIRED,
   projectName,
   RESERVED_NAME,
   STALE_COLLECTION,
+  tokenCount,
+  UNKNOWN_PROJECT,
   visibleEverywhere,
   visibleTo,
   whereShown,
@@ -36,7 +42,7 @@ const INVALID_STATUS = 422
 const node = (id: string, label: string, memory_allowed = true): MemoryNode => ({ id, label, online: true, memory_allowed })
 const collection = (id: string, extra: Partial<MemoryCollection> = {}): MemoryCollection => ({
   id, kind: "shared", description: "", belongs: "", excludes: "", sensitive: false, everywhere: false, targets: [], created_by: "operator",
-  origin_node: null, created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, bytes: 0, members: [], ...extra,
+  origin_node: null, created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, tokens: 0, members: [], ...extra,
 })
 
 interface Sent {
@@ -58,7 +64,7 @@ function recording(answer: (sent: Sent) => Response) {
   return { client, sent }
 }
 
-const NOTE = { name: "deploy.md", bytes: 4, revision: 7, updated_ms: 1, origin: { kind: "external" }, body: "text" }
+const NOTE = { name: "deploy.md", tokens: 4, revision: 7, updated_ms: 1, origin: { kind: "external" }, body: "text" }
 
 test("each write names what it read: a quoted revision in If-Match, or If-None-Match: * to create", async () => {
   const { client, sent } = recording((request) => (request.method === "DELETE" ? new Response(null, { status: 204 }) : request.path.endsWith("/bulk") ? Response.json({ results: [] }) : request.path.includes("/notes/") ? Response.json(NOTE) : Response.json(collection("work"))))
@@ -102,8 +108,6 @@ test.each([
   ["prj_1", "", null],
   ["prj_1", "services/api/", null],
   ["", "", PROJECT_REQUIRED],
-  ["project", "", INVALID_PROJECT],
-  ["prj_", "", INVALID_PROJECT],
   ["prj_1", "/abs", INVALID_SUBPATH],
   ["prj_1", "a/../b", INVALID_SUBPATH],
   ["prj_1", "a//b", INVALID_SUBPATH],
@@ -111,17 +115,28 @@ test.each([
   expect(targetProblems({ ...draftOf(collection("work")), targets: [{ project, subpath }] })).toEqual([problem])
 })
 
-test("project choices list the hub's projects by name, tell a shared name apart, and keep a stored id the hub lost", () => {
-  const project = (id: string, name: string, aliases: string[] = []) => ({ id, name, aliases })
-  const projects = [project("prj_web000001", "web"), project("prj_api000001", "api", ["prj_merged"]), project("prj_web000002", "web")]
+const project = (id: string, name: string, aliases: string[] = [], description?: string) => ({ id, name, aliases, description })
+
+test("project choices list the hub's projects by name, number a shared name, and keep a stored id the hub lost without showing it", () => {
+  const projects = [project("prj_web000002", "web"), project("prj_api000001", "api", ["prj_merged"]), project("prj_web000001", "web")]
   const targets = [{ project: "prj_merged", subpath: "" }, { project: "prj_gone", subpath: "" }, { project: "", subpath: "" }]
   expect(projectChoices(projects, targets)).toEqual([
     { id: "prj_api000001", label: "api", known: true },
-    { id: "prj_web000001", label: `web ${shortProjectId("prj_web000001")}`, known: true },
-    { id: "prj_web000002", label: `web ${shortProjectId("prj_web000002")}`, known: true },
+    { id: "prj_web000001", label: "web (1)", known: true },
+    { id: "prj_web000002", label: "web (2)", known: true },
     { id: "prj_merged", label: "api", known: true },
-    { id: "prj_gone", label: missingProject("prj_gone"), known: false },
+    { id: "prj_gone", label: UNKNOWN_PROJECT, known: false },
   ])
+  expect(projectNames(projects).get("prj_merged")).toBe("api")
+})
+
+test.each([
+  ["their descriptions' first lines when each differs", ["Shop front\nmore", "Admin"], ["web (Shop front)", "web (Admin)"]],
+  ["numbers when one lacks a description", ["Shop front", ""], ["web (1)", "web (2)"]],
+  ["numbers when the descriptions match", ["Site", "Site"], ["web (1)", "web (2)"]],
+] as const)("projects that share a name read %s", (_, descriptions, labels) => {
+  const names = projectNames([project("prj_a", "web", [], descriptions[0]), project("prj_b", "web", [], descriptions[1])])
+  expect([names.get("prj_a"), names.get("prj_b")]).toEqual([...labels])
 })
 
 test.each([
@@ -138,7 +153,7 @@ test("a move names the target's own names it would take, and the nodes that gain
   const source = collection("default", { members: [node(GPU, "gpu")] })
   const target = collection("work", { members: [node(NAS, "nas")] })
   expect(accessChange(source, target)).toEqual({ gain: [node(NAS, "nas")], lose: [node(GPU, "gpu")] })
-  expect(collisionsOf(["a.md", "b.md"], { notes: [{ name: "b.md", bytes: 1, revision: 1, updated_ms: 0, origin: { kind: "synced" } }] })).toEqual(["b.md"])
+  expect(collisionsOf(["a.md", "b.md"], { notes: [{ name: "b.md", tokens: 1, revision: 1, updated_ms: 0, origin: { kind: "synced" } }] })).toEqual(["b.md"])
 })
 
 test("members are by label, and a change names only nodes whose membership it flips", () => {
@@ -152,7 +167,8 @@ test("local collections group by project name, and where a collection shows read
   const groups = localGroups([collection("work"), collection("local:b", { kind: "local", project: "zeta-0123456789abcdef" }), collection("local:a", { kind: "local", project: "alpha-0123456789abcdef" })])
   expect(groups.map((group) => [group.project, group.collections.map((listed) => listed.id)])).toEqual([["alpha", ["local:a"]], ["zeta", ["local:b"]]])
   expect(projectName("caudra")).toBe("caudra")
-  expect(whereShown({ everywhere: false, targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] })).toBe("prj_1/api/, prj_2")
+  const names: Record<string, string> = { prj_1: "caudra", prj_2: "web" }
+  expect(whereShown({ everywhere: false, targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, (id) => names[id]!)).toBe("caudra · api/, web")
 })
 
 test("a refused write keeps no stale flag for a plain refusal", () => {
@@ -167,26 +183,96 @@ test("a collection name keeps to its alphabet and never takes local, which names
 
 test.each([
   ["a folder inside a bound one", { targets: [{ project: "prj_1", subpath: "api/v2/" }] }, null],
-  ["a new project", { targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, visibleTo(3, "work", [{ project: "prj_2" }])],
+  ["a new project", { targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, visibleTo(3, "work", ["billing"])],
   ["every project", { everywhere: true, targets: [] }, visibleEverywhere(3, "work")],
   ["sensitive cleared", { sensitive: false }, outsideConfirmed(3, "work")],
-  ["sensitive cleared with a new project", { sensitive: false, targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, `${visibleTo(3, "work", [{ project: "prj_2" }])} ${outsideConfirmed(3, "work")}`],
+  ["sensitive cleared with a new project", { sensitive: false, targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, `${visibleTo(3, "work", ["billing"])} ${outsideConfirmed(3, "work")}`],
   ["sensitive cleared and every project", { sensitive: false, everywhere: true, targets: [] }, `${visibleEverywhere(3, "work")} ${outsideConfirmed(3, "work")}`],
 ] satisfies [string, CollectionPatch, string | null][])("saving %s names who newly sees the notes", (_, patch, impact) => {
-  expect(saveImpact(collection("work", { note_count: 3, sensitive: true, targets: [{ project: "prj_1", subpath: "api" }] }), patch)).toBe(impact)
+  expect(saveImpact(collection("work", { note_count: 3, sensitive: true, targets: [{ project: "prj_1", subpath: "api" }] }), patch, (id) => (id === "prj_2" ? "billing" : id))).toBe(impact)
 })
 
 test("an empty collection's save names no impact, and one shown everywhere adds no target", () => {
-  expect(saveImpact(collection("work"), { everywhere: true })).toBeNull()
+  expect(saveImpact(collection("work"), { everywhere: true }, (id) => id)).toBeNull()
   expect(addedTargets({ everywhere: true, targets: [] }, [{ project: "prj_2" }])).toEqual([])
 })
 
+const written = (name: string, updated_ms: number, extra: Partial<MemoryNote> = {}): MemoryNote => ({ name, tokens: 1, revision: 1, updated_ms, origin: { kind: "learner" }, ...extra })
+const names = (rows: { note: MemoryNote }[]) => rows.map(({ note }) => note.name)
+
 test("notes search their writer and model, and sort newest first or by name", () => {
-  const written = (name: string, updated_ms: number, extra: Partial<MemoryNote> = {}): MemoryNote => ({ name, bytes: 1, revision: 1, updated_ms, origin: { kind: "learner" }, ...extra })
   const notes = [written("b.md", 1), written("a.md", 2, { origin: { kind: "dream" }, model: "sonnet" }), written("c.md", 3)]
-  expect(matchingNotes(notes, "", "updated").map(({ name }) => name)).toEqual(["c.md", "a.md", "b.md"])
-  expect(matchingNotes(notes, "", "name").map(({ name }) => name)).toEqual(["a.md", "b.md", "c.md"])
-  expect(matchingNotes(notes, "SONNET", "name").map(({ name }) => name)).toEqual(["a.md"])
+  expect(names(matchingNotes(notes, "", "updated"))).toEqual(["c.md", "a.md", "b.md"])
+  expect(names(matchingNotes(notes, "", "name"))).toEqual(["a.md", "b.md", "c.md"])
+  expect(names(matchingNotes(notes, "SONNET", "name"))).toEqual(["a.md"])
+})
+
+test("the note filter keeps name matches and adds the notes a content search found, in the order picked, with where it found them", () => {
+  const notes = [written("deploy.md", 1), written("habits.md", 3), written("releases.md", 2)]
+  const hit = (name: string, field: NoteHit["match"]["field"]): NoteHit => ({ collection: "work", name, heading: null, tokens: 1, updated_ms: 0, match: { field, text: `${name} text`, highlights: [[0, 3]] } })
+  const rows = matchingNotes(notes, "deploy", "updated", [hit("releases.md", "body"), hit("deploy.md", "name"), hit("gone.md", "body")])
+  expect(rows.map(({ note, match }) => [note.name, match?.field ?? null])).toEqual([["releases.md", "body"], ["deploy.md", "name"]])
+  expect(names(matchingNotes(notes, "deploy", "updated"))).toEqual(["deploy.md"])
+})
+
+test.each([
+  [0, "~0 tokens"],
+  [1, "~1 token"],
+  [850, "~850 tokens"],
+  [1_234, "~1.2k tokens"],
+  [1_500_000, "~1.5M tokens"],
+] as const)("%p tokens read %p", (tokens, text) => {
+  expect(tokenCount(tokens)).toBe(text)
+})
+
+test("a tokens column cell drops the unit its header names", () => {
+  expect(approxTokens(1_234)).toBe("~1.2k")
+})
+
+test.each([
+  ["plain", "deploy on tuesday", [[0, 6]], [["deploy", true], [" on tuesday", false]]],
+  ["two ranges", "a deploy and a deploy", [[2, 8], [15, 21]], [["a ", false], ["deploy", true], [" and a ", false], ["deploy", true]]],
+  ["after an emoji, in UTF-16 units", "🚀 deploy 🚀", [[3, 9]], [["🚀 ", false], ["deploy", true], [" 🚀", false]]],
+  ["an emoji itself", "ship 🚀 now", [[5, 7]], [["ship ", false], ["🚀", true], [" now", false]]],
+  ["overlapping and past the end", "deploy", [[0, 3], [2, 4], [5, 99]], [["dep", true], ["l", true], ["o", false], ["y", true]]],
+  ["none", "deploy", [], [["deploy", false]]],
+] as const)("highlights mark %s", (_, text, highlights, parts) => {
+  expect(highlightParts(text, highlights.map(([start, end]) => [start, end])).map(({ text, marked }) => [text, marked])).toEqual(parts.map(([part, marked]) => [part, marked]))
+})
+
+test.each([
+  [0, 3, "ArrowDown", 1],
+  [2, 3, "ArrowDown", 0],
+  [0, 3, "ArrowUp", 2],
+  [1, 3, "Enter", null],
+  [0, 0, "ArrowDown", null],
+] as const)("from row %p of %p, %s moves to %p", (active, count, key, moved) => {
+  expect(movedActive(active, count, key)).toBe(moved)
+})
+
+test("a search asks the owner's machine, scoped to one collection when named, and reads its reply", async () => {
+  expect(searchPath(HUB_MEMORY, { q: "deploy steps" })).toBe("/api/memory/search?q=deploy+steps")
+  expect(searchPath(GPU, { q: "x", collection: "local:a", limit: 200 })).toBe(`/api/n/${GPU}/manage/memory/search?q=x&collection=local%3Aa&limit=200`)
+  const reply: MemorySearchReply = { collections: [], notes: [{ collection: "work", name: "a.md", heading: "Deploys", tokens: 12, updated_ms: 1, match: { field: "body", text: "…tag 🚀 deploy…", highlights: [[7, 13]] } }], truncated: true }
+  const { client, sent } = recording(() => Response.json(reply))
+  expect(await client.search(HUB_MEMORY, { q: "deploy" })).toEqual(reply)
+  expect(sent.map(({ path }) => path)).toEqual(["/api/memory/search?q=deploy"])
+})
+
+test("a project's own memory never shows its id, listed or not", () => {
+  const local = collection("local:Y2F1ZHJh", { kind: "local", project: "caudra-0123456789abcdef" })
+  expect(collectionLabel(local.id, [local])).toBe("caudra (Local)")
+  expect(collectionLabel("local:Z29uZQ", [local])).toBe(PROJECT_MEMORY)
+  expect(collectionLabel("work", [])).toBe("work")
+  expect(deletedCollection("local:Z29uZQ")).toBe(`${PROJECT_MEMORY} (deleted)`)
+})
+
+test("two projects' own memories of one name are numbered in id order, never by their directories", () => {
+  const second = collection("local:b", { kind: "local", project: "web-0123456789abcdef" })
+  const first = collection("local:a", { kind: "local", project: "web-fedcba9876543210" })
+  const listed = [second, first, collection("local:c", { kind: "local", project: "api-0123456789abcdef" })]
+  expect(listed.map((local) => collectionTitle(local, listed))).toEqual(["web (2) (Local)", "web (1) (Local)", "api (Local)"])
+  expect(localName(second, listed)).toBe("web (2)")
 })
 
 test("an activity entry from a server that does not say whether its note is present reads as absent", async () => {

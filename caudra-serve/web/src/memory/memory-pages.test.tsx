@@ -7,11 +7,11 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { CollectionView } from "#web/memory/collection-page"
 import { HubMemoryPage, NodeMemoryPage } from "#web/memory/collections-page"
 import { ACTIVITY_VIEW } from "#web/memory/links"
-import { collectionTitle } from "#web/memory/move-dialog"
 import { NoteView } from "#web/memory/note-page"
 import { appRouter } from "#web/router"
 import { EMPTY_PAGES } from "@/headless/use-memory-activity"
 import { PLACEMENT_POLL_MS } from "@/headless/use-memory-placement"
+import { SEARCH_DEBOUNCE_MS } from "@/headless/use-memory-search"
 import { HUB_PROJECTS_PATH, HUB_PROJECTS_REVIEW_PATH, type HubProject } from "@/hub-projects/api"
 import {
   activityPath,
@@ -22,6 +22,7 @@ import {
   collectionsPath,
   MEMORY_READ_OPERATION,
   notePath,
+  searchPath,
   UNATTENDED_POLICY,
   type ActivityQuery,
   type MemoryActivityEntry,
@@ -31,37 +32,49 @@ import {
   type MemoryCollectionDetail,
   type MemoryNode,
   type MemoryOwner,
+  type MemorySearchReply,
+  type NoteHit,
   type PlacementStatus,
 } from "@/memory/api"
 import {
   ACTIVITY_UNSUPPORTED,
   actionsFor,
+  approxTokens,
   BULK_OUTCOMES,
   CHOOSE_CHECKOUT,
+  collectionTitle,
   COLLISIONS,
   createdReviewing,
   createdUnreviewed,
   deleted,
   deletedCollection,
   destinationText,
+  FILTER_NOTES_HINT,
   MEMORY_UNSUPPORTED,
   membersSaved,
-  missingProject,
   NO_CHECKOUT,
   NO_GRANT_DETAIL,
+  noMatches,
   NONE_READ_YET,
+  NOTE_COLUMNS,
   outsideConfirmed,
   PLACEMENT_BUSY,
   PLACEMENT_STALE,
   PLACEMENT_STATES,
   PLACEMENT_UP_TO_DATE,
   placementWaiting,
+  PROJECT_NAME_UNAVAILABLE,
   REMOVE_TARGET,
+  resultCount,
+  RESULTS_LIMITED,
+  SEARCHING_TEXT,
   SHARE_DEFAULT_DETAIL,
   STALE_COLLECTION,
   STALE_NOTE,
   SYNCED_DETAIL,
   syncsExisting,
+  TEXT_MATCHES_LIMITED,
+  UNKNOWN_PROJECT,
 } from "@/memory/text"
 import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
@@ -78,11 +91,11 @@ const TARGET_PROBLEM = "A target is {\"project\": \"prj_…\"} with an optional 
 const member = (id: string, label: string, online: boolean, memory_allowed = true): MemoryNode => ({ id, label, online, memory_allowed })
 const collection = (id: string, extra: Partial<MemoryCollection> = {}): MemoryCollection => ({
   id, kind: "shared", description: "", belongs: "", excludes: "", sensitive: false, everywhere: false, targets: [], created_by: "operator",
-  origin_node: null, generation: "33", created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, bytes: 0, members: [], ...extra,
+  origin_node: null, generation: "33", created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, tokens: 0, members: [], ...extra,
 })
-const note = (name: string, revision: number, updated_ms = 1_700_000_000_000) => ({ name, bytes: 10, revision, updated_ms, origin: { kind: "learner" as const, run: 1 } })
+const note = (name: string, revision: number, updated_ms = 1_700_000_000_000) => ({ name, tokens: 1_234, revision, updated_ms, origin: { kind: "learner" as const, run: 1 } })
 const DEFAULT = collection("default", { everywhere: true, note_count: 2, members: [member(GPU, "gpu", true)] })
-const WORK = collection("work", { description: "Work habits\nmore", sensitive: true, targets: [{ project: "prj_1", subpath: "api/" }], note_count: 1, members: [member(NAS, "nas", false)] })
+const WORK = collection("work", { description: "Work habits\nmore", sensitive: true, targets: [{ project: "prj_1", subpath: "api/" }], note_count: 1, tokens: 1_234, members: [member(NAS, "nas", false)] })
 const LOCAL = collection("local:Y2F1ZHJh", { kind: "local", project: "caudra-0123456789abcdef", note_count: 3 })
 const CATALOG: MemoryCatalog = { revision: "cat-1", collections: [DEFAULT, WORK, LOCAL] }
 const DEFAULT_DETAIL: MemoryCollectionDetail = { ...DEFAULT, notes: [note("deploy.md", 11, 1), note("habits.md", 12, 2)] }
@@ -93,6 +106,8 @@ const BILLING_NAME = "billing"
 const hubProject = (id: string, name: string): HubProject => ({
   id, name, description: "", kind: "git", issued_by: "self", revision: 1, created_ms: 0, aliases: [], evidence: { remotes: [], roots: 0, names: [], packages: [] }, folders: [],
 })
+const PROJECT_ONE = "caudra"
+const PROJECTS = { projects: [hubProject("prj_1", PROJECT_ONE), hubProject(BILLING, BILLING_NAME)], unbound: [] }
 const linked = (id: string, label: string) => ({
   id, label, kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [], created_at: null, last_seen: null, revoked_at: null,
 })
@@ -181,6 +196,7 @@ async function mount(page: ReactNode, { write = () => null, read = () => null, o
       const reply = read(path)
       if (reply !== null) return reply
       if (path === NODES_PATH) return Response.json([linked(GPU, "gpu"), linked(NAS, "nas")])
+      if (path === HUB_PROJECTS_PATH || path === `/api/n/${GPU}/manage/memory/projects`) return Response.json(PROJECTS)
       if (path === capabilitiesPath(GPU)) return Response.json({ version: 1, operations })
       if (path === collectionsPath(HUB_MEMORY) || path === collectionsPath(GPU)) return Response.json(CATALOG)
       if (path === collectionPath(HUB_MEMORY, "default")) return Response.json(DEFAULT_DETAIL)
@@ -453,7 +469,8 @@ test("the hub's memory lists shared collections, then each project's own once, w
   expect([...shared.querySelectorAll<HTMLElement>('[data-testid="memory-collection"]')].map((row) => row.dataset.collection)).toEqual(["default", "work"])
   const work = shared.querySelector<HTMLElement>('[data-collection="work"]')!
   expect(testId("memory-collection-description", work)!.textContent).toBe("Work habits")
-  expect(testId("memory-collection-meta", work)!.textContent).toContain("prj_1/api/")
+  expect(testId("memory-collection-meta", work)!.textContent).toContain(`${PROJECT_ONE} · api/`)
+  expect(testId("memory-collection-meta", work)!.textContent).toContain("~1.2k tokens")
   expect(testId("memory-sensitive", work)).not.toBeNull()
   expect(testId("memory-member", work)!.dataset.online).toBe("false")
   await openMenu(actionsFor("default"))
@@ -625,7 +642,7 @@ test.each([HUB_MEMORY, GPU])("a target picks from the saving registry on %p, a m
     write: () => Response.json(WORK),
   })
   await click(testId("memory-rules-edit"))
-  expect(testId("memory-target-project")!.textContent).toBe(missingProject("prj_1"))
+  expect(testId("memory-target-project")!.textContent).toBe(UNKNOWN_PROJECT)
   expect((testId("memory-target-subpath") as HTMLInputElement).readOnly).toBe(true)
   expect(reads.includes(HUB_PROJECTS_PATH)).toBe(owner === HUB_MEMORY)
   await click(testId("memory-target-add"))
@@ -634,7 +651,8 @@ test.each([HUB_MEMORY, GPU])("a target picks from the saving registry on %p, a m
   await key([...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent === BILLING_NAME)!, "Enter")
   await click(all("memory-target")[0]!.querySelector<HTMLElement>(`[aria-label="${REMOVE_TARGET}"]`))
   expect(all("memory-target-project").map((trigger) => trigger.textContent)).toEqual([BILLING_NAME])
-  expect(testId("memory-save-impact")!.textContent).toContain(BILLING)
+  expect(testId("memory-save-impact")!.textContent).toContain(BILLING_NAME)
+  expect(testId("memory-save-impact")!.textContent).not.toContain(BILLING)
   await click(testId("memory-settings-save"))
   expect(sent.map(({ method, body }) => [method, body])).toEqual([["PATCH", { targets: [{ project: BILLING }] }]])
 })
@@ -947,4 +965,222 @@ test("deleting from a collection's page says so on the list it returns to", asyn
   await settled()
   expect(sent.map(({ method }) => method)).toEqual(["DELETE"])
   expect(testId("memory-notice")!.textContent).toBe(deleted(WORK.id))
+})
+
+const isSearch = (path: string) => path.includes("/search?")
+const flush = async () => { for (let round = 0; round < 5; round++) await act(async () => undefined) }
+/** Lets the search's pause after typing run out, with fake timers on. */
+const pause = async () => {
+  await act(async () => void jest.advanceTimersByTime(SEARCH_DEBOUNCE_MS))
+  await flush()
+}
+/** Types `text` into `field` and lets the pause run out, timers faked only for that. */
+async function searchFor(field: HTMLElement | null, text: string) {
+  jest.useFakeTimers()
+  try {
+    await type(field, text)
+    await pause()
+  } finally {
+    jest.useRealTimers()
+  }
+  await settled()
+}
+const noteHit = (name: string, match: NoteHit["match"], collection = WORK.id): NoteHit => ({ collection, name, heading: "Deploys", tokens: 40, updated_ms: 0, match })
+const searchReply = (notes: NoteHit[], extra: Partial<MemorySearchReply> = {}): MemorySearchReply => ({ collections: [], notes, truncated: false, ...extra })
+const results = () => all("memory-search-result")
+const marks = (within: ParentNode) => [...within.querySelectorAll("mark")].map((mark) => mark.textContent)
+
+test("collection rows name each target's project, mute one the registry lacks, and never show an id", async () => {
+  const { promise: projects, resolve: answerProjects } = Promise.withResolvers<Response>()
+  await mount(<HubMemoryPage />, { read: (path) => (path === HUB_PROJECTS_PATH ? projects : null) })
+  const meta = () => testId("memory-collection-meta", testId("memory-shared")!.querySelector<HTMLElement>('[data-collection="work"]')!)!
+  expect(testId("memory-project-loading", meta())).not.toBeNull()
+  expect(meta().textContent).not.toContain("prj_")
+  await act(async () => answerProjects(Response.json({ projects: [hubProject(BILLING, BILLING_NAME)], unbound: [] })))
+  await settled()
+  expect(testId("memory-project-unknown", meta())!.textContent).toBe(UNKNOWN_PROJECT)
+  expect(meta().innerHTML).not.toContain("prj_")
+})
+
+test("a target editor without the project list says names are unavailable, never that the project is gone, and offers no project id field", async () => {
+  await mountCollection(HUB_MEMORY, WORK.id, { read: (path) => (path === HUB_PROJECTS_PATH ? Response.json({ error: "offline" }, { status: 503 }) : null) })
+  expect(testId("memory-rule-shown")!.textContent).toBe(`${PROJECT_NAME_UNAVAILABLE} · api/`)
+  await click(testId("memory-rules-edit"))
+  expect(testId("memory-projects-unavailable")).not.toBeNull()
+  expect(testId("memory-target-project")!.textContent).toBe(PROJECT_NAME_UNAVAILABLE)
+  expect(document.querySelector('input[placeholder^="prj_"]')).toBeNull()
+  expect((testId("memory-target-add") as HTMLButtonElement).disabled).toBe(true)
+})
+
+test("the notes table shows estimated tokens under its Tokens header, without the unit in each cell", async () => {
+  await mountCollection(HUB_MEMORY, "default")
+  expect([...testId("memory-notes")!.querySelectorAll("th")].map((cell) => cell.textContent)).toContain(NOTE_COLUMNS.tokens)
+  const cells = [...all("memory-note")[0]!.querySelectorAll("td")].map((cell) => cell.textContent)
+  expect(cells).toContain(approxTokens(1_234))
+  expect(cells.join(" ")).not.toContain("tokens")
+})
+
+test("the quick search waits for typing to pause, and shows only the answer to the latest query", async () => {
+  const pending = new Map<string, (reply: Response) => void>()
+  const { reads } = await mount(<HubMemoryPage />, { read: (path) => (isSearch(path) ? new Promise<Response>((resolve) => pending.set(path, resolve)) : null) })
+  const field = testId("memory-search-field")
+  jest.useFakeTimers()
+  try {
+    for (const typed of ["d", "de", "deploy"]) await type(field, typed)
+    expect(reads.filter(isSearch)).toEqual([])
+    await pause()
+    expect(reads.filter(isSearch)).toEqual([searchPath(HUB_MEMORY, { q: "deploy" })])
+    await type(field, "habits")
+    await pause()
+    const answer = (q: string, name: string) => act(async () => pending.get(searchPath(HUB_MEMORY, { q }))!(Response.json(searchReply([noteHit(name, { field: "name", text: name, highlights: [[0, 3]] })]))))
+    await answer("habits", "habits.md")
+    await answer("deploy", "deploy.md")
+    await flush()
+    expect(results().map((row) => row.textContent)).toEqual([expect.stringContaining("habits.md")])
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test("quick search results group collections before notes, mark the hits, name a project's memory without its id, and open with the keyboard", async () => {
+  const reply = searchReply([
+    noteHit("deploy.md", { field: "body", text: "Tag 🚀 deploy on Tuesday", highlights: [[7, 13]] }),
+    noteHit("ops.md", { field: "heading", text: "Deploy runbook", highlights: [[0, 6]] }, LOCAL.id),
+  ], { collections: [{ id: "work", kind: "shared", description: "Deploys", note_count: 3, match: { field: "description", text: "How we deploy", highlights: [[7, 13]] } }], truncated: true })
+  const { router } = await mount(<HubMemoryPage />, { read: (path) => (isSearch(path) ? Response.json(reply) : null) })
+  const field = testId("memory-search-field")!
+  await searchFor(field, "deploy")
+  expect(results().map((row) => row.dataset.kind)).toEqual(["collection", "note", "note"])
+  expect(results().map(marks)).toEqual([["deploy"], ["deploy"], ["Deploy"]])
+  expect(testId("memory-search-snippet", results()[1])!.textContent).toBe("Tag 🚀 deploy on Tuesday")
+  expect(testId("memory-search-note-collection", results()[2])!.textContent).toBe(collectionTitle(LOCAL))
+  expect(testId("memory-search-limited")!.textContent).toBe(RESULTS_LIMITED)
+  expect(testId("memory-search-status")!.textContent).toBe(resultCount(3))
+  expect(field.getAttribute("aria-activedescendant")).toBe(results()[0]!.id)
+  await key(field, "ArrowDown")
+  await key(field, "ArrowDown")
+  expect(results().map((row) => row.getAttribute("aria-selected"))).toEqual(["false", "false", "true"])
+  await key(field, "ArrowDown")
+  expect(field.getAttribute("aria-activedescendant")).toBe(results()[0]!.id)
+  await key(field, "ArrowUp")
+  await key(field, "Enter")
+  expect(router.state.location.pathname).toBe(`/hub/memory/${encodeURIComponent(LOCAL.id)}/notes/ops.md`)
+  expect(testId("memory-search-results")).toBeNull()
+})
+
+test("Escape closes the quick search results and leaves the field focused, and / focuses it unless a text field has the keyboard", async () => {
+  await mount(<HubMemoryPage />, { read: (path) => (isSearch(path) ? Response.json(searchReply([])) : null) })
+  const field = testId("memory-search-field") as HTMLInputElement
+  const other = document.body.appendChild(document.createElement("input"))
+  other.focus()
+  await key(other, "/")
+  expect(document.activeElement).toBe(other)
+  await key(document.body, "/")
+  expect(document.activeElement).toBe(field)
+  await searchFor(field, "zzz")
+  expect(testId("memory-search-empty")!.textContent).toBe(noMatches("zzz"))
+  expect(testId("memory-search-status")!.textContent).toBe(noMatches("zzz"))
+  expect(document.getElementById(field.getAttribute("aria-controls")!)!.getAttribute("role")).toBe("listbox")
+  await key(field, "Escape")
+  expect(testId("memory-search-results")).toBeNull()
+  expect(field.getAttribute("aria-controls")).toBeNull()
+  expect(testId("memory-search-status")!.textContent).toBe("")
+  expect(document.activeElement).toBe(field)
+  await key(field, "ArrowDown")
+  expect(testId("memory-search-results")).not.toBeNull()
+})
+
+test("a refused quick search says why in the results", async () => {
+  await mount(<HubMemoryPage />, { read: (path) => (isSearch(path) ? Response.json({ error: "Use 1 to 200 characters.", kind: "invalid", field: "q" }, { status: INVALID_STATUS }) : null) })
+  await searchFor(testId("memory-search-field"), "x")
+  expect(testId("memory-search-failed")!.textContent).toBe("Use 1 to 200 characters.")
+})
+
+test("the note filter keeps name matches at once and adds the notes a scoped search finds in their text, which select and act like any row", async () => {
+  const scoped = searchPath(HUB_MEMORY, { q: "tuesday", collection: DEFAULT.id, limit: 200 })
+  const { reads } = await mountCollection(HUB_MEMORY, DEFAULT.id, {
+    read: (path) => (path === scoped ? Response.json(searchReply([noteHit("habits.md", { field: "body", text: "Ship on Tuesday 🚀", highlights: [[8, 15]] }, DEFAULT.id)], { truncated: true })) : null),
+  })
+  const filter = testId("memory-note-filter")
+  jest.useFakeTimers()
+  try {
+    await type(filter, "tuesday")
+    expect(all("memory-note")).toEqual([])
+    expect(testId("memory-note-none")!.textContent).toBe(SEARCHING_TEXT)
+    await pause()
+  } finally {
+    jest.useRealTimers()
+  }
+  await settled()
+  expect(reads).toContain(scoped)
+  expect(all("memory-note").map((row) => row.dataset.name)).toEqual(["habits.md"])
+  const match = testId("memory-note-match")!
+  expect([match.dataset.field, marks(match)]).toEqual(["body", ["Tuesday"]])
+  expect(testId("memory-note-search-limited")!.textContent).toBe(TEXT_MATCHES_LIMITED)
+  await click(testId("memory-note-select-all"))
+  expect(testId("memory-selection-bar")!.textContent).toContain("1 selected")
+  await type(filter, "deploy")
+  expect(all("memory-note").map((row) => row.dataset.name)).toEqual(["habits.md", "deploy.md"])
+  expect((testId("memory-note-select", all("memory-note")[0]!) as HTMLButtonElement).getAttribute("aria-checked")).toBe("true")
+})
+
+test("rows left from an earlier query dim and open nothing until the answer to the field's text arrives, and Enter while composing opens nothing", async () => {
+  const pending = new Map<string, (reply: Response) => void>()
+  const { router } = await mount(<HubMemoryPage />, { read: (path) => (isSearch(path) ? new Promise<Response>((resolve) => pending.set(path, resolve)) : null) })
+  const field = testId("memory-search-field")!
+  const listbox = () => document.querySelector('[role="listbox"]')!
+  const answer = (q: string, name: string) => act(async () => pending.get(searchPath(HUB_MEMORY, { q }))!(Response.json(searchReply([noteHit(name, { field: "name", text: name, highlights: [[0, 3]] })]))))
+  const enter = (isComposing = false) => act(async () => void field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing, bubbles: true })))
+  jest.useFakeTimers()
+  try {
+    await type(field, "deploy")
+    await pause()
+    await answer("deploy", "deploy.md")
+    await flush()
+    expect(listbox().getAttribute("aria-busy")).toBe("false")
+    await type(field, "habits")
+    await flush()
+    expect(results().map((row) => row.textContent)).toEqual([expect.stringContaining("deploy.md")])
+    expect(listbox().getAttribute("aria-busy")).toBe("true")
+    await enter()
+    await act(async () => results()[0]!.click())
+    expect(router.state.location.pathname).toBe("/hub/memory")
+    await pause()
+    await answer("habits", "habits.md")
+    await flush()
+  } finally {
+    jest.useRealTimers()
+  }
+  await enter(true)
+  await settled()
+  expect(router.state.location.pathname).toBe("/hub/memory")
+  await enter()
+  await settled()
+  expect(router.state.location.pathname).toBe(`/hub/memory/${WORK.id}/notes/habits.md`)
+})
+
+test("a project's own memory found by its name reads as the title the pages give it, never its directory", async () => {
+  const hit = (text: string) => ({ id: LOCAL.id, kind: "local" as const, project: LOCAL.project, description: "", note_count: 3, match: { field: "name" as const, text, highlights: [[0, 3]] satisfies [number, number][] } })
+  await mount(<HubMemoryPage />, { read: (path) => (path === searchPath(HUB_MEMORY, { q: "cau" }) ? Response.json({ ...searchReply([]), collections: [hit("caudra")] }) : isSearch(path) ? Response.json({ ...searchReply([]), collections: [hit(LOCAL.project!)] }) : null) })
+  const field = testId("memory-search-field")
+  await searchFor(field, "cau")
+  expect(results()[0]!.textContent).toStartWith(collectionTitle(LOCAL, CATALOG.collections))
+  expect(marks(results()[0]!)).toEqual(["cau"])
+  await searchFor(field, "caudra-0")
+  expect(results()[0]!.textContent).toStartWith(collectionTitle(LOCAL, CATALOG.collections))
+  expect(results()[0]!.textContent).not.toContain("0123456789abcdef")
+})
+
+test("a node without the search route hides every search of it after the first 404, and the note filter keeps filtering by name", async () => {
+  const missing = (path: string) => (isSearch(path) ? Response.json({ error: "Not found" }, { status: NOT_FOUND }) : null)
+  const { reads } = await mountCollection(GPU, DEFAULT.id, { read: (path) => (path === collectionPath(GPU, DEFAULT.id) ? Response.json(DEFAULT_DETAIL) : missing(path)) })
+  expect(testId("memory-search")).not.toBeNull()
+  const filter = testId("memory-note-filter") as HTMLInputElement
+  await searchFor(filter, "tuesday")
+  expect(testId("memory-search")).toBeNull()
+  expect(testId("memory-note-search-failed")).toBeNull()
+  expect(filter.placeholder).toBe(FILTER_NOTES_HINT)
+  await searchFor(filter, "deploy")
+  expect(all("memory-note").map((row) => row.dataset.name)).toEqual(["deploy.md"])
+  expect(reads.filter(isSearch)).toHaveLength(1)
 })

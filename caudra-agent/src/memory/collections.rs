@@ -18,6 +18,7 @@ use caudra_storage::memory_collections::{
 };
 use tracing::warn;
 
+use super::audience::Audience;
 use super::store::{MemoryError, MemoryStore, collection_dir};
 use super::tree::{Block, VIEW};
 use super::visibility::{self, session_resolver};
@@ -53,7 +54,6 @@ pub const NOTE_LIST: usize = 1024;
 /// Most bytes one field of a row takes in the placement catalog.
 const PLACEMENT_FIELD: usize = 400;
 const SEEN_EVERYWHERE: &str = "seen everywhere";
-const SEEN_BY_ONE_TARGET: &str = "seen by 1 target";
 const SENSITIVE: &str = "sensitive";
 const MIRRORED: &str = "mirrored from a hub";
 const BELONGS: &str = "belongs";
@@ -294,14 +294,26 @@ impl Collections {
                 rules(&mut out, meta);
             }
         }
+        let audience = self
+            .seat
+            .as_ref()
+            .map(|seat| Audience::read(&seat.state, &seat.cwd))
+            .unwrap_or_default();
         for visible in &self.visible {
             let (meta, store) = (&visible.meta, &visible.shared.store);
             let mut traits = vec![SHARED_KIND.to_owned()];
-            traits.push(match (meta.everywhere, meta.targets.len()) {
-                (true, _) => SEEN_EVERYWHERE.to_owned(),
-                (false, 1) => SEEN_BY_ONE_TARGET.to_owned(),
-                (false, targets) => format!("seen by {targets} targets"),
+            traits.push(if meta.everywhere {
+                SEEN_EVERYWHERE.to_owned()
+            } else {
+                format!("seen by {}", audience.targets(&meta.targets))
             });
+            if let Ok(members) = store
+                .journal()
+                .sync_members(visible.shared.collection.as_str())
+                && !members.is_empty()
+            {
+                traits.push(audience.members(members.iter().map(String::as_str)));
+            }
             if meta.sensitive {
                 traits.push(SENSITIVE.to_owned());
             }
@@ -415,7 +427,7 @@ fn note_count(store: &MemoryStore) -> String {
 }
 
 /// `text` as one line of at most [`PLACEMENT_FIELD`] bytes.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     clip(
         &text.split_whitespace().collect::<Vec<_>>().join(" "),
         PLACEMENT_FIELD,

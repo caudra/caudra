@@ -10,6 +10,7 @@ use std::sync::Arc;
 use caudra_agent::learning::dream::placement::catalog as placement_catalog;
 use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
+use caudra_providers::tokens::estimate_tokens;
 use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
     CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
@@ -18,7 +19,7 @@ use caudra_storage::memory_journal::activity::{DEFAULT_LIMIT, MAX_LIMIT};
 use caudra_storage::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, Provenance};
 use caudra_storage::memory_placement::UNATTENDED_POLICY;
 use caudra_storage::project_identity::{ProjectId, Target};
-use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectEdit, ProjectKind};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
 use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
@@ -28,7 +29,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::hub_credentials::managed;
+use super::hub_credentials::{manage as allow_management, managed};
 use super::memory::{
     BODY, DESCRIPTION, FIRST_EDIT, FRESH, FULL, NAME, NEVER_MIRRORED, NEVER_REMOVED, Node, OTHER,
     OTHER_DESCRIPTION, SETTLED, TEAM, TRAIL, asked, collection, holds, hub_row, joined,
@@ -39,7 +40,7 @@ use crate::access::Scope;
 use crate::link::api::node_path;
 use crate::link::memory_api::{
     ACTIVITY_PATH, ASSIGNMENTS_PATH, Assigned, Assignments, BULK_PATH, COLLECTIONS_PATH,
-    MemberOutcome, MemberRefusal, NOT_EMPTY_KIND, UNDELETABLE_KIND,
+    MemberOutcome, MemberRefusal, NOT_EMPTY_KIND, SEARCH_PATH, UNDELETABLE_KIND,
 };
 use crate::manage::memory as manage;
 use crate::memory_admin::{
@@ -95,6 +96,102 @@ const NOT_MANAGING_KIND: &str = "not_managing";
 const MEMORY_READ_OPERATION: &str = "memory.read";
 /// The first revision a collection's row has.
 const FIRST_REVISION: u64 = 1;
+
+#[test_case(false; "hub")]
+#[test_case(true; "managed_node")]
+fn search_finds_only_live_notes_on_the_requested_side(node: bool) {
+    let linked = Linked::around(sharing_hub(), TestNode::local(Arc::default()));
+    allow_management(&linked.rig, &linked.node, &linked.open);
+    let rig = &linked.rig;
+    let node_state = StateDir::from_path(linked.node.root().canonicalize().unwrap());
+    let (state, other, path, list) = if node {
+        (
+            node_state,
+            rig.hub_state(),
+            linked.path(manage::SEARCH_PATH),
+            linked.path(manage::COLLECTIONS_PATH),
+        )
+    } else {
+        (
+            rig.hub_state(),
+            node_state,
+            SEARCH_PATH.to_owned(),
+            COLLECTIONS_PATH.to_owned(),
+        )
+    };
+    let store = MemoryStore::global(&state, &collection(TEAM)).unwrap();
+    assert_eq!(
+        rig.hub.send(Method::GET, &path, |r| r).status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        crate::manage::operation(&Method::GET, manage::SEARCH_PATH),
+        MEMORY_READ_OPERATION
+    );
+    written(&store, NAME, "# Title\nMemory needle");
+    written(&store, MISSING, "# Forgotten needle");
+    let db = Connection::open(state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
+    db.execute(
+        "INSERT INTO memory_sync_forgotten(scope,name,source) VALUES (?1,?2,'local')",
+        [store.scope(), MISSING],
+    )
+    .unwrap();
+    assert!(store.file(MISSING).unwrap().is_some());
+    written(
+        &MemoryStore::global(&other, &collection(TRAIL)).unwrap(),
+        OTHER,
+        "opposite side needle",
+    );
+    written(
+        &MemoryStore::project(&state, PROJECT).unwrap().unwrap(),
+        OTHER,
+        "local needle",
+    );
+    let get = |q: &str| rig.send(Method::GET, &format!("{path}{q}"), None);
+    assert_eq!(
+        refused(&get(""), StatusCode::BAD_REQUEST, INVALID_KIND)[FIELD_FIELD],
+        "q"
+    );
+    refused(
+        &get("?q=x&collection=nowhere"),
+        StatusCode::NOT_FOUND,
+        NO_COLLECTION_KIND,
+    );
+    let results = parsed::<Value>(&get(&format!("?q=needle&collection={TEAM}")));
+    assert_eq!(results["collections"], json!([]));
+    assert_eq!(results["truncated"], false);
+    let notes = results["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["collection"], TEAM);
+    assert_eq!(notes[0]["name"], NAME);
+    assert_eq!(
+        notes[0]["match"],
+        json!({"field":"body","text":"Memory needle","highlights":[[7,13]]})
+    );
+    let global = parsed::<Value>(&get(&format!("?q={TEAM}")));
+    assert_eq!(global["collections"][0]["id"], TEAM);
+    assert_eq!(global["collections"][0]["note_count"], 1);
+    let catalog = parsed::<Value>(&rig.send(Method::GET, &list, None));
+    let visible = catalog["collections"].as_array().unwrap();
+    let local = &visible
+        .iter()
+        .find(|row| row["project"] == PROJECT)
+        .unwrap()["id"];
+    let hits = parsed::<Value>(&get("?q=needle"));
+    let hits = hits["notes"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().any(|h| &h["collection"] == local));
+    assert!(
+        hits.iter()
+            .all(|h| visible.iter().any(|row| row["id"] == h["collection"]))
+    );
+    let named = parsed::<Value>(&get("?q=billing"));
+    assert_eq!(named["collections"][0]["match"]["text"], PROJECT_NAME);
+    assert_eq!(
+        parsed::<Value>(&get("?q=0123456789abcdef"))["collections"],
+        json!([])
+    );
+}
 
 #[test_case(false ; "hub_device")]
 #[test_case(true ; "managed_node")]
@@ -638,7 +735,10 @@ fn the_api_needs_a_device_and_reads_the_hubs_files() {
         parsed::<Value>(&catalog)[REVISION_FIELD].as_str().unwrap()
     );
     let team = listed(&rig, ID_FIELD, TEAM);
-    assert_eq!((team.note_count, team.bytes), (1, BODY.len() as u64));
+    assert_eq!(
+        (team.note_count, team.tokens),
+        (1, u64::from(estimate_tokens(BODY)))
+    );
     let members: Vec<&str> = team
         .members
         .iter()
@@ -1209,6 +1309,16 @@ fn the_memory_target_list_contains_only_the_nodes_registered_projects(synced: bo
     let project = registry
         .create(PROJECT_NAME, ProjectKind::Git, LOCAL_NODE, synced)
         .unwrap();
+    registry
+        .update(
+            project.id,
+            ProjectEdit {
+                name: None,
+                description: Some(DESCRIPTION),
+            },
+            project.revision,
+        )
+        .unwrap();
     let alias = registry
         .create(TEAM, ProjectKind::Git, LOCAL_NODE, false)
         .unwrap();
@@ -1221,7 +1331,7 @@ fn the_memory_target_list_contains_only_the_nodes_registered_projects(synced: bo
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
     assert_eq!(
         parsed::<Value>(&listed),
-        json!({PROJECTS_DIR: [{ ID_FIELD: project.id, NAME_FIELD: PROJECT_NAME, ALIASES_FIELD: [alias.id] }]})
+        json!({PROJECTS_DIR: [{ ID_FIELD: project.id, NAME_FIELD: PROJECT_NAME, "description": DESCRIPTION, ALIASES_FIELD: [alias.id] }]})
     );
 }
 

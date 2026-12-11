@@ -14,6 +14,7 @@ const MOVED_BODY = "Deploys go out on Tuesdays."
 
 const collectionRow = (page: Page, id: string) => page.locator(`[data-testid="memory-collection"][data-collection="${id}"]`)
 const noteRow = (page: Page, name: string) => page.locator(`[data-testid="memory-note"][data-name="${name}"]`)
+const TOKENS = /~\d[\d.]*[kM]? tokens?/
 const actions = (page: Page, id: string) => collectionRow(page, id).getByRole("button", { name: actionsFor(id) })
 
 /** Writes a note into the open collection through New note, which opens the note once saved. */
@@ -84,6 +85,25 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       await expect(page.getByTestId("memory-note-text")).toContainText("after the checks pass")
       await page.reload()
       await expect(page.getByTestId("memory-note-text")).toContainText("after the checks pass")
+      await expect(page.getByTestId("memory-note-meta")).toContainText(TOKENS)
+    })
+
+    await test.step("the quick search finds the note by its text, marks the hit, and opens it", async () => {
+      await page.goto("/hub/memory")
+      await expect(collectionRow(page, team).getByTestId("memory-collection-meta")).toContainText(TOKENS)
+      await page.locator("body").press("/")
+      const field = page.getByTestId("memory-search-field")
+      await expect(field).toBeFocused()
+      await field.fill("checks pass")
+      const result = page.locator('[data-testid="memory-search-result"][data-kind="note"]').filter({ hasText: first })
+      await expect(result.locator("mark").first()).toBeVisible()
+      await expect(result.getByTestId("memory-search-note-collection")).toHaveText(team)
+      await field.press("Escape")
+      await expect(page.getByTestId("memory-search-results")).toHaveCount(0)
+      await expect(field).toBeFocused()
+      await field.press("ArrowDown")
+      await result.click()
+      await expect(page.getByTestId("memory-note-page")).toHaveAttribute("data-name", first)
     })
 
     await test.step("a note in default moves into the collection from the selection bar", async () => {
@@ -105,6 +125,9 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       await page.goto(`/hub/memory/${team}`)
       await expect(noteRow(page, first)).toBeVisible()
       await expect(noteRow(page, moved)).toBeVisible()
+      await page.getByTestId("memory-note-filter").fill("tuesdays")
+      await expect(noteRow(page, moved).getByTestId("memory-note-match").locator("mark")).toHaveText(/tuesdays/i)
+      await expect(noteRow(page, first)).toHaveCount(0)
     })
 
     await test.step("the activity view names the note moved", async () => {

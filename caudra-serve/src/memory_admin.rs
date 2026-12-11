@@ -18,11 +18,16 @@
 pub(crate) mod activity;
 pub(crate) mod placement;
 pub(crate) mod reviewed_move;
+pub(crate) mod search;
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io;
-use std::sync::{Arc, LazyLock};
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -30,17 +35,21 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_agent::memory::store::{
-    MemoryError, MemoryStore, journal_body, listing_of, note_name, now_ms, project_ids,
+    MemoryError, MemoryStore, folder_of, journal_body, note_name, now_ms, project_ids,
     project_of_scope, project_scope,
 };
+use caudra_providers::tokens::estimate_tokens_cached;
+use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
+use caudra_storage::local_documents::MemoryFileStat;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionError, CollectionKind, CollectionMeta, CollectionPatch,
     CollectionStoreError, CreatedBy,
 };
 use caudra_storage::memory_groups::{BodyChange, ChangeGroup, Expected, Holds, Ledger, NoteChange};
 use caudra_storage::memory_journal::{
-    EntryMeta, EntryOrigin, MemoryJournal, MemoryJournalError, Provenance, body_hash,
+    EntryMeta, EntryOrigin, MAX_ENTRY_BODY_BYTES, MemoryJournal, MemoryJournalError, Provenance,
+    body_hash,
 };
 use caudra_storage::memory_placement::ActiveReview;
 use caudra_storage::project_identity::{ProjectId, Target};
@@ -49,6 +58,7 @@ use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{StateClass, StateDir};
 use http::header::IF_NONE_MATCH;
 use http::{HeaderMap, StatusCode};
+use lru::LruCache;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,6 +69,12 @@ use crate::manage::{ManageGuard, ManageRefusal};
 use crate::precondition::{STALE_KIND, Unmet, if_match, if_match_counter, with_etag};
 
 pub(crate) const LOCAL_PREFIX: &str = "local:";
+const ESTIMATE_CAPACITY: NonZeroUsize = NonZeroUsize::new(32 * 1024).unwrap();
+static ESTIMATES: LazyLock<Mutex<LruCache<PathBuf, Estimate>>> =
+    LazyLock::new(|| Mutex::new(LruCache::new(ESTIMATE_CAPACITY)));
+
+#[cfg(test)]
+thread_local! { static BODY_READS: Cell<usize> = const { Cell::new(0) }; }
 /// What `If-None-Match` holds to create a note.
 pub(crate) const ANY_REVISION: &str = "*";
 /// The most notes one bulk action names.
@@ -199,7 +215,7 @@ pub(crate) struct CollectionView {
     #[serde(flatten)]
     pub meta: CollectionMeta,
     pub note_count: usize,
-    pub bytes: u64,
+    pub tokens: u64,
     /// The nodes a hub shares it with.
     pub members: Vec<NodeView>,
     /// The hub this machine mirrors it from, whose row it is.
@@ -262,7 +278,7 @@ impl From<&EntryOrigin> for NoteOrigin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NoteView {
     pub name: String,
-    pub bytes: u64,
+    pub tokens: u64,
     /// The journal number of its live entry, what a write names it by.
     pub revision: u64,
     pub updated_ms: i64,
@@ -544,6 +560,14 @@ pub(crate) struct MemoryAdmin {
     state: StateDir,
 }
 
+struct Estimate {
+    size: u64,
+    modified_ms: i64,
+    tokens: Option<u64>,
+}
+
+type Memberships = BTreeMap<String, BTreeSet<String>>;
+
 impl MemoryAdmin {
     pub(crate) fn new(state: StateDir) -> Self {
         Self { state }
@@ -576,6 +600,25 @@ impl MemoryAdmin {
         catalog_revision(journal)
     }
 
+    /// Membership needs only catalog metadata, never a note inventory.
+    pub(crate) fn assignments(&self) -> Result<(String, Memberships), AdminError> {
+        let journal = self.journal()?;
+        let revision = self.settled(&journal)?;
+        let mut assignments: BTreeMap<_, BTreeSet<_>> = journal
+            .collections()
+            .list_shared()?
+            .into_iter()
+            .filter_map(|m| Collection::from_scope(&m.scope))
+            .map(|c| (c.to_string(), BTreeSet::new()))
+            .collect();
+        for (c, node) in journal.sync_shared()? {
+            if let Some(nodes) = assignments.get_mut(&c) {
+                nodes.insert(node);
+            }
+        }
+        Ok((revision, assignments))
+    }
+
     /// The catalog's revision as it stands.
     pub(crate) fn revision(&self) -> Result<String, AdminError> {
         catalog_revision(&self.journal()?)
@@ -589,14 +632,8 @@ impl MemoryAdmin {
         let context = Context::read(&journal, nodes)?;
         let mut collections = Vec::new();
         for (address, meta) in catalog_rows(&journal)? {
-            let listing = listing_of(&self.state, &meta.scope)?.unwrap_or_default();
-            let view = context.view(
-                &address,
-                meta,
-                listing.len(),
-                listing.iter().map(|note| note.size).sum(),
-            );
-            collections.push(view);
+            let (count, tokens) = self.totals(&journal, &address)?;
+            collections.push(context.view(&address, meta, count, tokens));
         }
         Ok(Catalog {
             revision,
@@ -613,30 +650,25 @@ impl MemoryAdmin {
     ) -> Result<CollectionDetail, AdminError> {
         let journal = self.journal()?;
         let store = self.store(&journal, address)?;
-        store.reconcile()?;
-        let sizes: HashMap<String, u64> = store
-            .listing()?
-            .unwrap_or_default()
+        let folder = self.folder(store.scope())?;
+        let path = folder.path();
+        store.reconcile_observing(|stat, body| {
+            #[cfg(test)]
+            BODY_READS.update(|n| n + 1);
+            remember(path.join(&stat.name), stat, Some(body));
+        })?;
+        let inventory = self.inventory(&journal, address)?;
+        let notes: Vec<_> = journal
+            .current_metadata(store.scope())?
             .into_iter()
-            .map(|stat| (stat.name, stat.size))
-            .collect();
-        let notes: Vec<NoteView> = journal
-            .current(store.scope())?
-            .into_iter()
-            .map(|entry| NoteView {
-                bytes: sizes
-                    .get(&entry.meta.name)
-                    .copied()
-                    .unwrap_or(entry.meta.body_bytes),
-                ..note_view(&entry.meta)
-            })
+            .filter_map(|meta| Some(note_view(&meta, *inventory.get(&meta.name)?)))
             .collect();
         let meta = self.row(&journal, address)?;
         let collection = Context::read(&journal, nodes)?.view(
             address,
             meta,
             notes.len(),
-            notes.iter().map(|note| note.bytes).sum(),
+            notes.iter().map(|note| note.tokens).sum(),
         );
         Ok(CollectionDetail { collection, notes })
     }
@@ -730,16 +762,26 @@ impl MemoryAdmin {
     }
 
     pub(crate) fn target_projects(&self) -> Result<Value, AdminError> {
-        self.project_database()?.project_registry().atomically(|registry| {
-            let mut aliases = BTreeMap::<ProjectId, Vec<ProjectId>>::new();
-            for (alias, project) in registry.aliases()? {
-                aliases.entry(project).or_default().push(alias);
-            }
-            let projects: Vec<_> = registry.list()?.into_iter().map(|record| json!({
-                "id": record.id, "name": record.name, "aliases": aliases.remove(&record.id).unwrap_or_default()
-            })).collect();
-            Ok::<_, ProjectRegistryError>(json!({"projects": projects}))
-        }).map_err(|error| AdminError::Storage(error.to_string()))
+        self.project_database()?
+            .project_registry()
+            .atomically(|registry| {
+                let mut aliases = BTreeMap::<ProjectId, Vec<ProjectId>>::new();
+                for (alias, project) in registry.aliases()? {
+                    aliases.entry(project).or_default().push(alias);
+                }
+                let projects: Vec<_> = registry
+                    .list()?
+                    .into_iter()
+                    .map(|record| {
+                        json!({
+                            "id": record.id, "name": record.name, "description": record.description,
+                            "aliases": aliases.remove(&record.id).unwrap_or_default()
+                        })
+                    })
+                    .collect();
+                Ok::<_, ProjectRegistryError>(json!({"projects": projects}))
+            })
+            .map_err(|error| AdminError::Storage(error.to_string()))
     }
 
     /// `targets` once each names a project this machine's registry holds,
@@ -812,9 +854,47 @@ impl MemoryAdmin {
         meta: CollectionMeta,
         nodes: &Nodes,
     ) -> Result<CollectionView, AdminError> {
-        let listing = listing_of(&self.state, &meta.scope)?.unwrap_or_default();
-        let bytes = listing.iter().map(|note| note.size).sum();
-        Ok(Context::read(journal, nodes)?.view(address, meta, listing.len(), bytes))
+        let (count, tokens) = self.totals(journal, address)?;
+        Ok(Context::read(journal, nodes)?.view(address, meta, count, tokens))
+    }
+
+    fn totals(
+        &self,
+        journal: &MemoryJournal,
+        address: &Address,
+    ) -> Result<(usize, u64), AdminError> {
+        let inventory = self.inventory(journal, address)?;
+        Ok((inventory.len(), inventory.values().sum()))
+    }
+
+    fn inventory(
+        &self,
+        journal: &MemoryJournal,
+        address: &Address,
+    ) -> Result<HashMap<String, u64>, AdminError> {
+        let scope = address.scope();
+        let folder = self.folder(&scope)?;
+        let path = folder.path();
+        let mut inventory = HashMap::new();
+        for stat in live_files(journal, &scope, &folder, || true)? {
+            let key = path.join(&stat.name);
+            let tokens = match cached(&key, &stat) {
+                Some(tokens) => tokens,
+                None => remember(
+                    key,
+                    &stat,
+                    readable(&folder, &stat.name, stat.size)?.as_deref(),
+                ),
+            };
+            if in_inventory(journal, &scope, &stat.name, tokens.is_some())? {
+                inventory.insert(stat.name, tokens.unwrap_or_default());
+            }
+        }
+        Ok(inventory)
+    }
+
+    fn folder(&self, scope: &str) -> Result<AnchoredDir, AdminError> {
+        folder_of(&self.state, scope).ok_or(AdminError::NoCollection)
     }
 
     /// Note `name` of collection `address` as its file holds it.
@@ -837,10 +917,7 @@ impl MemoryAdmin {
                     .is_some_and(|after| after.meta.seq == entry.meta.seq)
             {
                 return Ok(NoteText {
-                    note: NoteView {
-                        bytes: body.len() as u64,
-                        ..note_view(&entry.meta)
-                    },
+                    note: note_view(&entry.meta, u64::from(estimate_tokens_cached(&body))),
                     body,
                 });
             }
@@ -1067,7 +1144,7 @@ impl<'a> Context<'a> {
         address: &Address,
         meta: CollectionMeta,
         note_count: usize,
-        bytes: u64,
+        tokens: u64,
     ) -> CollectionView {
         let (project, members, mirrored_from) = match address {
             Address::Local(project) => (Some(project.clone()), Vec::new(), None),
@@ -1095,7 +1172,7 @@ impl<'a> Context<'a> {
             project,
             meta,
             note_count,
-            bytes,
+            tokens,
             members,
             mirrored_from,
         }
@@ -1141,10 +1218,87 @@ fn catalog_revision(journal: &MemoryJournal) -> Result<String, AdminError> {
         .collect())
 }
 
-fn note_view(meta: &EntryMeta) -> NoteView {
+fn live_files(
+    journal: &MemoryJournal,
+    scope: &str,
+    folder: &AnchoredDir,
+    visit: impl FnMut() -> bool,
+) -> Result<Vec<MemoryFileStat>, AdminError> {
+    let mut skipped = journal.pending(scope)?;
+    skipped.extend(
+        journal
+            .forget_intents(scope)?
+            .into_iter()
+            .map(|intent| intent.name),
+    );
+    let mut files = folder
+        .list_while(visit)
+        .map_err(MemoryError::from)?
+        .unwrap_or_default();
+    files.retain(|file| file.size <= MAX_ENTRY_BODY_BYTES as u64 && !skipped.contains(&file.name));
+    Ok(files)
+}
+
+fn readable(folder: &AnchoredDir, name: &str, limit: u64) -> Result<Option<String>, AdminError> {
+    #[cfg(test)]
+    BODY_READS.update(|n| n + 1);
+    match folder.read(name, limit.min(MAX_ENTRY_BODY_BYTES as u64)) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidData
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::FileTooLarge
+                    | io::ErrorKind::IsADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        result => Ok(result.map_err(MemoryError::from)?),
+    }
+}
+
+fn cached(path: &Path, stat: &MemoryFileStat) -> Option<Option<u64>> {
+    ESTIMATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        .filter(|e| (e.size, e.modified_ms) == (stat.size, stat.modified_ms))
+        .map(|e| e.tokens)
+}
+
+fn remember(key: PathBuf, stat: &MemoryFileStat, body: Option<&str>) -> Option<u64> {
+    let tokens = body.map(|s| u64::from(estimate_tokens_cached(s)));
+    ESTIMATES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .put(
+            key,
+            Estimate {
+                size: stat.size,
+                modified_ms: stat.modified_ms,
+                tokens,
+            },
+        );
+    tokens
+}
+
+// A present file is a note if it is readable text or the journal already
+// knows it as live. Unreadable notes have no searchable body or token estimate.
+fn in_inventory(
+    journal: &MemoryJournal,
+    scope: &str,
+    name: &str,
+    readable: bool,
+) -> Result<bool, AdminError> {
+    Ok(readable || journal.has_live_note(scope, name)?)
+}
+
+fn note_view(meta: &EntryMeta, tokens: u64) -> NoteView {
     NoteView {
         name: meta.name.clone(),
-        bytes: meta.body_bytes,
+        tokens,
         revision: meta.seq,
         updated_ms: meta.created_ms,
         origin: NoteOrigin::from(&meta.origin),

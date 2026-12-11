@@ -48,7 +48,16 @@ impl AnchoredDir {
     /// Every regular file below the folder that is not hidden, by its path
     /// joined with `/`; links are left out. `None` when the folder is gone.
     pub fn list(&self) -> io::Result<Option<Vec<MemoryFileStat>>> {
-        let mut files = match imp::list(self) {
+        self.list_while(|| true)
+    }
+
+    /// Like `list`, but stops before opening the next directory or inspecting
+    /// its next entry when `visit` declines. Returns the files visited so far.
+    pub fn list_while(
+        &self,
+        visit: impl FnMut() -> bool,
+    ) -> io::Result<Option<Vec<MemoryFileStat>>> {
+        let mut files = match imp::list(self, visit) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             listed => listed?,
         };
@@ -450,10 +459,16 @@ mod imp {
         }
     }
 
-    pub(super) fn list(dir: &AnchoredDir) -> io::Result<Vec<MemoryFileStat>> {
+    pub(super) fn list(
+        dir: &AnchoredDir,
+        mut visit: impl FnMut() -> bool,
+    ) -> io::Result<Vec<MemoryFileStat>> {
         let mut files = Vec::new();
         let mut pending = vec![String::new()];
         while let Some(prefix) = pending.pop() {
+            if !visit() {
+                break;
+            }
             let folder = match folder(dir, &prefix) {
                 Ok(folder) => folder,
                 Err(error) if prefix.is_empty() => return Err(error),
@@ -463,6 +478,9 @@ mod imp {
                 }
             };
             for entry in Dir::read_from(&folder)? {
+                if !visit() {
+                    return Ok(files);
+                }
                 let entry = entry?;
                 let bytes = entry.file_name().to_bytes();
                 let Ok(name) = std::str::from_utf8(bytes) else {
@@ -675,12 +693,21 @@ mod imp {
         fs::remove_dir(checked(dir, &dir.below)?)
     }
 
-    pub(super) fn list(dir: &AnchoredDir) -> io::Result<Vec<MemoryFileStat>> {
+    pub(super) fn list(
+        dir: &AnchoredDir,
+        mut visit: impl FnMut() -> bool,
+    ) -> io::Result<Vec<MemoryFileStat>> {
         let root = open_dir(dir, false)?;
         let mut files = Vec::new();
         let mut pending = vec![(root, String::new())];
         while let Some((folder, prefix)) = pending.pop() {
+            if !visit() {
+                break;
+            }
             for entry in fs::read_dir(&folder)? {
+                if !visit() {
+                    return Ok(files);
+                }
                 let entry = entry?;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;

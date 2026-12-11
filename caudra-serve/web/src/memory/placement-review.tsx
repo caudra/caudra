@@ -1,11 +1,13 @@
 import { useId } from "react"
+import { RotateCcwIcon, ScanSearchIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { BusyIcon } from "#web/memory/busy-icon"
 import type { MemoryPlacement } from "@/headless/use-memory-placement"
-import { CHECKOUT, CHOOSE_CHECKOUT, NO_CHECKOUT, PLACEMENT_BUSY, PLACEMENT_STATES, PLACEMENT_UP_TO_DATE, placementProgress, placementWaiting, RELOAD, START_REVIEW, STARTING } from "@/memory/text"
+import { CHECKOUT, CHOOSE_CHECKOUT, NO_CHECKOUT, PLACEMENT_BUSY, PLACEMENT_STATES, PLACEMENT_UP_TO_DATE, placementProgress, placementWaiting, RELOAD, START_REVIEW, STARTING, UNKNOWN_PROJECT } from "@/memory/text"
 
 /** Where the collection's note placement review stands, under its header: its state and counts, polled while it waits
  * or runs, and a checkout picker only when several see the collection and none is the default. Only the state is
@@ -15,13 +17,13 @@ export function PlacementStrip({ placement }: { placement: MemoryPlacement }) {
   const { status, review, failure } = placement
   if (failure) {
     return (
-      <Notice tone="danger" role="alert" data-testid="placement-failed" action={<Button size="sm" variant="outline" onClick={placement.reload} className="pointer-coarse:min-h-11">{RELOAD}</Button>}>
+      <Notice tone="danger" role="alert" data-testid="placement-failed" action={<Button size="sm" variant="outline" onClick={placement.reload} className="pointer-coarse:min-h-11"><RotateCcwIcon />{RELOAD}</Button>}>
         {failure}
       </Notice>
     )
   }
   if (status === null || (review === null && !placement.choosing)) return null
-  const checkout = status.projects.find((project) => project.id === placement.checkout)?.label ?? placement.checkout
+  const checkout = placement.checkout === null ? null : (status.projects.find((project) => project.id === placement.checkout)?.label ?? UNKNOWN_PROJECT)
   const upToDate = review?.status === "completed" && status.up_to_date
   return (
     <div className="flex flex-col gap-2 rounded-lg border bg-card px-3 py-2 text-sm" data-testid="placement-progress" data-state={review?.status}>
@@ -49,7 +51,7 @@ export function PlacementStrip({ placement }: { placement: MemoryPlacement }) {
               </Select>
             </div>
             <Button size="sm" disabled={placement.checkout === null || placement.starting || placement.active} onClick={() => void placement.start()} className="pointer-coarse:min-h-11" data-testid="placement-start">
-              {placement.starting ? STARTING : START_REVIEW}
+              <BusyIcon busy={placement.starting} icon={ScanSearchIcon} />{placement.starting ? STARTING : START_REVIEW}
             </Button>
           </div>
         </div>

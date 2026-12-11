@@ -542,6 +542,27 @@ impl MemoryJournal {
         )
     }
 
+    /// The live rows, without loading their journaled bodies.
+    pub fn current_metadata(&self, scope: &str) -> Result<Vec<EntryMeta>, MemoryJournalError> {
+        self.query_rows(
+            &format!(
+                "SELECT {META_COLUMNS} FROM memory_entries WHERE scope = ?1 AND {LIVE} ORDER BY seq"
+            ),
+            [scope],
+            entry_meta,
+        )
+    }
+
+    pub fn has_live_note(&self, scope: &str, name: &str) -> Result<bool, MemoryJournalError> {
+        Ok(self.connection().query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM memory_entries WHERE scope=?1 AND name=?2 AND {LIVE})"
+            ),
+            params![scope, name],
+            |row| row.get(0),
+        )?)
+    }
+
     /// How many live notes the scope has, without reading them.
     pub fn live_count(&self, scope: &str) -> Result<u64, MemoryJournalError> {
         self.connection().query_row_and_then(

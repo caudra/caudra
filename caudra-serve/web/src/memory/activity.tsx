@@ -1,5 +1,5 @@
 import { useId, useState, type ReactNode } from "react"
-import { ArrowLeftIcon } from "lucide-react"
+import { ArrowLeftIcon, ChevronDownIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
@@ -8,8 +8,9 @@ import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Section } from "#web/env/env-sections"
 import { PageHeader } from "#web/fleet/layout"
+import { BusyIcon } from "#web/memory/busy-icon"
 import { MemoryLink, useMemoryNavigate } from "#web/memory/links"
-import { collectionTitle } from "#web/memory/move-dialog"
+import { MemoryTopBar } from "#web/memory/quick-search"
 import { relativeTime } from "@/apps/text"
 import { useMemoryActivity, type ActivityFilter } from "@/headless/use-memory-activity"
 import type { MemoryCollections } from "@/headless/use-memory-collections"
@@ -27,6 +28,7 @@ import {
   activityActor,
   ALL,
   BACK_TO_MEMORY,
+  collectionTitle,
   deletedCollection,
   LOADING_ACTIVITY,
   NO_ACTIVITY,
@@ -117,7 +119,7 @@ export function ActivityList({ owner, collection, collections, refresh }: ListPr
   const place = (id: string) => {
     const listed = byId.get(id)
     return listed
-      ? <MemoryLink owner={owner} collection={id} testId="memory-activity-collection">{collectionTitle(listed)}</MemoryLink>
+      ? <MemoryLink owner={owner} collection={id} testId="memory-activity-collection">{collectionTitle(listed, collections)}</MemoryLink>
       : <span className="font-mono" data-testid="memory-activity-deleted">{deletedCollection(id)}</span>
   }
   const { view } = activity
@@ -145,7 +147,7 @@ export function ActivityList({ owner, collection, collections, refresh }: ListPr
       {activity.moreFailure && <Notice tone="danger" role="alert">{activity.moreFailure}</Notice>}
       {view.state === "ready" && activity.hasMore && (
         <Button size="sm" variant="outline" disabled={activity.loadingMore} onClick={() => void activity.showMore()} className="self-start pointer-coarse:min-h-11" data-testid="memory-activity-more">
-          {SHOW_MORE}
+          <BusyIcon busy={activity.loadingMore} icon={ChevronDownIcon} />{SHOW_MORE}
         </Button>
       )}
     </div>
@@ -166,11 +168,13 @@ export function HubActivity({ memory }: { memory: MemoryCollections }) {
   const navigate = useMemoryNavigate(HUB_MEMORY)
   return (
     <div className="flex flex-col gap-4" data-testid="memory-activity-page">
-      <Button size="sm" variant="ghost" className="self-start pointer-coarse:min-h-11" onClick={() => navigate.list()} data-testid="memory-back">
-        <ArrowLeftIcon />{BACK_TO_MEMORY}
-      </Button>
+      <MemoryTopBar owner={HUB_MEMORY} collections={memory.collections}>
+        <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => navigate.list()} data-testid="memory-back">
+          <ArrowLeftIcon />{BACK_TO_MEMORY}
+        </Button>
+      </MemoryTopBar>
       <PageHeader title={ACTIVITY_TITLE} topic="memory" description={ACTIVITY_DETAIL} />
-      <ActivityList owner={HUB_MEMORY} collection={null} collections={memory.view.state === "ready" ? memory.view.read.collections : []} />
+      <ActivityList owner={HUB_MEMORY} collection={null} collections={memory.collections} />
     </div>
   )
 }

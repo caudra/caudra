@@ -8,6 +8,8 @@ import { startReview } from "@/memory/placement"
 import { createdChoosing, createdReviewing, createdUnreviewed, NO_CHECKOUT, projectName, refusalWords, STALE_CATALOG } from "@/memory/text"
 import { useApp } from "@/store"
 
+const NOT_FOUND = 404
+
 /** Some of a machine's memory as a page shows it: not read yet, not served by the node, unreadable, or read, with
  * whether the page may change it. */
 export type Loaded<T> =
@@ -24,6 +26,10 @@ export function memoryRefusal(error: unknown, stale = STALE_CATALOG): string {
   if (refusedStale(error)) return stale
   return refusalWords(refusalKind(error)) ?? errorMessage(error)
 }
+
+/** Whether `error` says that node `owner` runs a Caudra without the route: a 404 without a kind. The hub always has
+ * every route, so there a 404 is a refusal. */
+export const routeMissing = (owner: MemoryOwner, error: unknown) => owner !== HUB_MEMORY && error instanceof Refused && error.status === NOT_FOUND && refusalKind(error) === undefined
 
 /** The field a `422` refusal names. */
 export function refusedField(error: unknown): string | undefined {
@@ -86,6 +92,7 @@ export function useMemoryCollections(owner: MemoryOwner, initialNotice: string |
     owner,
     view,
     canWrite: view.state === "ready" && view.canWrite,
+    collections,
     shared: collections.filter((collection) => collection.kind === "shared"),
     local: localGroups(collections),
     notice,

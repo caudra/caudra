@@ -1,9 +1,24 @@
 import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { refusedOutcome, useMemoryRead } from "@/headless/use-memory-collections"
-import { shortProjectId } from "@/hub-projects/model"
-import type { CollectionFields, CollectionPatch, MemoryCollection, MemoryNote, MemoryOwner, MemoryTarget, TargetProject } from "@/memory/api"
-import { missingProject, NOTE_ORDERS, originLabel, outsideConfirmed, projectProblem, saved, STALE_COLLECTION, subpathProblem, visibleEverywhere, visibleTo } from "@/memory/text"
+import type { CollectionFields, CollectionPatch, MemoryCollection, MemoryNote, MemoryOwner, MemoryTarget, NoteHit, TargetProject } from "@/memory/api"
+import {
+  collectionTitle,
+  distinctNames,
+  LOADING_PROJECT,
+  NOTE_ORDERS,
+  originLabel,
+  outsideConfirmed,
+  PROJECT_NAME_UNAVAILABLE,
+  projectProblem,
+  saved,
+  STALE_COLLECTION,
+  subpathProblem,
+  targetText,
+  UNKNOWN_PROJECT,
+  visibleEverywhere,
+  visibleTo,
+} from "@/memory/text"
 import { useApp } from "@/store"
 
 /** One target row while it is edited, its folder empty for the whole project. */
@@ -62,47 +77,79 @@ export interface ProjectChoice {
   known: boolean
 }
 
-/** The owner's projects by name, a shared name told apart by its id's end, then each id `targets` names that the owner
- * no longer lists, so a stored target still shows and can be removed. */
+/** Each project's name by its own id and each id merged into it, a name two projects share told apart by their
+ * descriptions or by number. */
+export function projectNames(projects: readonly TargetProject[]): Map<string, string> {
+  const labels = distinctNames(projects, (project) => project.id, (project) => project.name, (project) => project.description ?? "")
+  const names = new Map<string, string>()
+  for (const project of projects) for (const id of [project.id, ...project.aliases]) names.set(id, labels.get(project.id)!)
+  return names
+}
+
+/** The owner's projects by name, then each id `targets` names that the owner no longer lists, so a stored target still
+ * shows and can be removed. */
 export function projectChoices(projects: readonly TargetProject[], targets: readonly TargetDraft[]): ProjectChoice[] {
-  const named = new Map<string, number>()
-  for (const project of projects) named.set(project.name, (named.get(project.name) ?? 0) + 1)
-  const label = (project: TargetProject) => ((named.get(project.name) ?? 0) > 1 ? `${project.name} ${shortProjectId(project.id)}` : project.name)
-  const choices = [...projects].sort((left, right) => left.name.localeCompare(right.name)).map((project) => ({ id: project.id, label: label(project), known: true }))
+  const names = projectNames(projects)
+  const choices = projects.map((project) => ({ id: project.id, label: names.get(project.id)!, known: true })).sort((left, right) => left.label.localeCompare(right.label))
   const listed = new Set(choices.map((choice) => choice.id))
   for (const { project: id } of targets) {
     if (id === "" || listed.has(id)) continue
     listed.add(id)
-    const merged = projects.find((project) => project.aliases.includes(id))
-    choices.push(merged ? { id, label: label(merged), known: true } : { id, label: missingProject(id), known: false })
+    const name = names.get(id)
+    choices.push(name === undefined ? { id, label: UNKNOWN_PROJECT, known: false } : { id, label: name, known: true })
   }
   return choices
 }
 
-/** Reads choices from the same machine that checks the targets on save. */
-export function useProjectChoices(owner: MemoryOwner, targets: readonly TargetDraft[]): ProjectChoice[] | null {
+/** The projects of the machine that checks a collection's targets: still loading, unreadable, or listed. */
+export interface MemoryProjects {
+  projects: TargetProject[] | null
+  failed: boolean
+  /** A project's name by its id or one merged into it, or null for one the list lacks or while it loads. */
+  name: (id: string) => string | null
+}
+
+/** What a page shows for project `id`: its name, a placeholder while the list loads, that the list could not be read,
+ * or that it lacks the project. */
+export const projectLabel = (projects: MemoryProjects, id: string) => projects.name(id) ?? (projects.failed ? PROJECT_NAME_UNAVAILABLE : projects.projects === null ? LOADING_PROJECT : UNKNOWN_PROJECT)
+
+/** Reads `owner`'s projects once, from the same machine that checks the targets on save. */
+export function useMemoryProjects(owner: MemoryOwner): MemoryProjects {
   const client = useApp((state) => state.memoryClient)
-  const [listed, setListed] = useState<{ owner: MemoryOwner; projects: TargetProject[] } | null>(null)
+  const [listed, setListed] = useState<{ owner: MemoryOwner; projects: TargetProject[] | null } | null>(null)
   useEffect(() => {
     const cancel = new AbortController()
     void client.targetProjects(owner, cancel.signal).then(
       (projects) => { if (!cancel.signal.aborted) setListed({ owner, projects }) },
-      () => { if (!cancel.signal.aborted) setListed(null) },
+      () => { if (!cancel.signal.aborted) setListed({ owner, projects: null }) },
     )
     return () => cancel.abort()
   }, [client, owner])
-  return useMemo(() => listed?.owner === owner ? projectChoices(listed.projects, targets) : null, [listed, owner, targets])
+  return useMemo(() => {
+    const current = listed?.owner === owner ? listed : null
+    const names = projectNames(current?.projects ?? [])
+    return { projects: current?.projects ?? null, failed: current !== null && current.projects === null, name: (id) => names.get(id) ?? null }
+  }, [listed, owner])
 }
 
 export type NoteOrder = keyof typeof NOTE_ORDERS
 
-/** The notes whose name, writer or model holds every word of `query`, newest first or by name. */
-export function matchingNotes(notes: readonly MemoryNote[], query: string, order: NoteOrder): MemoryNote[] {
+/** A note the filter keeps, with where a search of the contents found the query when it did. */
+export interface NoteMatch {
+  note: MemoryNote
+  match: NoteHit["match"] | null
+}
+
+/** The notes whose name, writer or model holds every word of `query`, or that `hits` found it in, newest first or by
+ * name. */
+export function matchingNotes(notes: readonly MemoryNote[], query: string, order: NoteOrder, hits: readonly NoteHit[] = []): NoteMatch[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const found = new Map(hits.map((hit) => [hit.name, hit.match]))
   const searched = (note: MemoryNote) => [note.name, originLabel(note.origin), note.model ?? ""].join(" ").toLowerCase()
   return notes
-    .filter((note) => words.every((word) => searched(note).includes(word)))
+    .filter((note) => found.has(note.name) || words.every((word) => searched(note).includes(word)))
     .sort((left, right) => (order === "updated" ? right.updated_ms - left.updated_ms : 0) || left.name.localeCompare(right.name))
+    .map((note) => ({ note, match: found.get(note.name) ?? null }))
 }
 
 const folder = (subpath = "") => subpath.replace(/\/?$/, "/")
@@ -111,13 +158,13 @@ const folder = (subpath = "") => subpath.replace(/\/?$/, "/")
 export const addedTargets = (collection: Pick<MemoryCollection, "everywhere" | "targets">, targets: readonly MemoryTarget[]) =>
   collection.everywhere ? [] : targets.filter((target) => !collection.targets.some((old) => old.project === target.project && (!old.subpath || folder(target.subpath).startsWith(folder(old.subpath)))))
 
-/** What saving `patch` shows the notes already in `collection` to that it did not before: more projects, places
- * outside the bound folders, or both, a sentence each. */
-export function saveImpact(collection: MemoryCollection, patch: CollectionPatch): string | null {
+/** What saving `patch` shows the notes already in `collection` to that it did not before: more projects, each by
+ * `name`, places outside the bound folders, or both, a sentence each. */
+export function saveImpact(collection: MemoryCollection, patch: CollectionPatch, name: (project: string) => string): string | null {
   const { note_count: count, id } = collection
   if (count === 0) return null
   const added = addedTargets(collection, patch.targets ?? [])
-  const reach = !collection.everywhere && patch.everywhere === true ? visibleEverywhere(count, id) : added.length > 0 ? visibleTo(count, id, added) : null
+  const reach = !collection.everywhere && patch.everywhere === true ? visibleEverywhere(count, id) : added.length > 0 ? visibleTo(count, id, added.map((target) => targetText(name(target.project), target.subpath))) : null
   const unbound = collection.sensitive && patch.sensitive === false ? outsideConfirmed(count, id) : null
   const sentences = [reach, unbound].filter((sentence) => sentence !== null)
   return sentences.length === 0 ? null : sentences.join(" ")
@@ -198,7 +245,7 @@ export function useMemoryCollection(owner: MemoryOwner, id: string) {
       setNotice(null)
       try {
         const updated = await client.change(owner, id, base.revision, patch)
-        setNotice(saved(id))
+        setNotice(saved(collectionTitle(base, view.state === "ready" ? view.read.catalog.collections : [])))
         reload()
         return updated
       } catch (error) {

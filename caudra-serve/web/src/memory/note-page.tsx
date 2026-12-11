@@ -1,6 +1,6 @@
 import { useId, useState } from "react"
 import { useParams } from "@tanstack/react-router"
-import { ArrowLeftIcon } from "lucide-react"
+import { ArrowLeftIcon, FolderInputIcon, PencilIcon, RotateCcwIcon, SaveIcon, Trash2Icon, XIcon } from "lucide-react"
 
 import { MarkdownDocument } from "#web/chat/markdown"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
@@ -9,13 +9,15 @@ import { Button } from "#web/components/ui/button"
 import { Label } from "#web/components/ui/label"
 import { Textarea } from "#web/components/ui/textarea"
 import { PageHeader } from "#web/fleet/layout"
+import { BusyIcon } from "#web/memory/busy-icon"
 import { useMemoryNavigate } from "#web/memory/links"
 import { MoveDialog } from "#web/memory/move-dialog"
+import { MemoryTopBar } from "#web/memory/quick-search"
 import { useMemoryMove } from "@/headless/use-memory-bulk"
 import { useMemoryCollections } from "@/headless/use-memory-collections"
 import { useMemoryNote } from "@/headless/use-memory-note"
 import { HUB_MEMORY, type MemoryNoteText, type MemoryOwner } from "@/memory/api"
-import { BULK_OUTCOMES, byteSize, CANCEL, DELETE, DELETE_NOTE_DETAIL, deleteTitle, EDIT, LOADING_NOTE, MEMORY_UNSUPPORTED, MOVE_TO, NOTE_TEXT, originLabel, RELOAD, SAVE, SAVING } from "@/memory/text"
+import { BULK_OUTCOMES, CANCEL, collectionLabel, DELETE, DELETE_NOTE_DETAIL, deleteTitle, EDIT, LOADING_NOTE, MEMORY_UNSUPPORTED, MOVE_TO, NOTE_TEXT, originLabel, RELOAD, SAVE, SAVING, tokenCount } from "@/memory/text"
 
 /** One note of a collection, shown as Markdown, edited as text and saved at the revision read, moved to another
  * collection, which opens it there, or deleted. A save that finds the note changed since offers to read it again
@@ -42,22 +44,24 @@ export function NoteView({ owner, collection, name }: { owner: MemoryOwner; coll
   const { view, note } = editor
   return (
     <div className="flex flex-col gap-4" data-testid="memory-note-page" data-name={name}>
-      <Button size="sm" variant="ghost" className="self-start pointer-coarse:min-h-11" onClick={() => navigate.collection(collection)} data-testid="memory-note-back">
-        <ArrowLeftIcon />{collection}
-      </Button>
+      <MemoryTopBar owner={owner} collections={memory.collections}>
+        <Button size="sm" variant="ghost" className="max-w-full pointer-coarse:min-h-11" onClick={() => navigate.collection(collection)} data-testid="memory-note-back">
+          <ArrowLeftIcon /><span className="truncate">{collectionLabel(collection, memory.collections)}</span>
+        </Button>
+      </MemoryTopBar>
       {owner === HUB_MEMORY ? <PageHeader title={name} topic="memory" /> : <h2 className="font-mono text-base font-semibold break-all">{name}</h2>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_NOTE}</p>}
       {view.state === "unsupported" && <Notice tone="info">{MEMORY_UNSUPPORTED}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="memory-note-unreadable">{view.message}</Notice>}
       {note !== null && (
         <>
-          <p className="text-xs text-muted-foreground" data-testid="memory-note-meta">{[byteSize(note.bytes), originLabel(note.origin), note.model].filter(Boolean).join(" · ")}</p>
+          <p className="text-xs text-muted-foreground" data-testid="memory-note-meta">{[tokenCount(note.tokens), originLabel(note.origin), note.model].filter(Boolean).join(" · ")}</p>
           {editor.problem && (
             <Notice
               tone="danger"
               role="alert"
               data-testid="memory-note-problem"
-              action={editor.stale && <Button size="sm" variant="outline" onClick={editor.reload} className="pointer-coarse:min-h-11" data-testid="memory-note-reload">{RELOAD}</Button>}
+              action={editor.stale && <Button size="sm" variant="outline" onClick={editor.reload} className="pointer-coarse:min-h-11" data-testid="memory-note-reload"><RotateCcwIcon />{RELOAD}</Button>}
             >
               {editor.problem}
             </Notice>
@@ -76,14 +80,14 @@ export function NoteView({ owner, collection, name }: { owner: MemoryOwner; coll
             <div className="flex flex-wrap gap-2">
               {editor.editing ? (
                 <>
-                  <Button disabled={editor.saving} onClick={() => void editor.save()} className="pointer-coarse:min-h-11" data-testid="memory-note-save">{editor.saving ? SAVING : SAVE}</Button>
-                  <Button variant="outline" onClick={editor.cancel} className="pointer-coarse:min-h-11">{CANCEL}</Button>
+                  <Button disabled={editor.saving} onClick={() => void editor.save()} className="pointer-coarse:min-h-11" data-testid="memory-note-save"><BusyIcon busy={editor.saving} icon={SaveIcon} />{editor.saving ? SAVING : SAVE}</Button>
+                  <Button variant="outline" onClick={editor.cancel} className="pointer-coarse:min-h-11"><XIcon />{CANCEL}</Button>
                 </>
               ) : (
                 <>
-                  <Button variant="outline" onClick={editor.edit} className="pointer-coarse:min-h-11" data-testid="memory-note-edit">{EDIT}</Button>
-                  <Button variant="outline" disabled={catalog === null || note === staleNote} onClick={() => { setMoveFailure(null); move.start([note]) }} className="pointer-coarse:min-h-11" data-testid="memory-note-move">{MOVE_TO}</Button>
-                  <Button variant="outline" onClick={() => setDeleting(true)} className="pointer-coarse:min-h-11" data-testid="memory-note-delete">{DELETE}</Button>
+                  <Button variant="outline" onClick={editor.edit} className="pointer-coarse:min-h-11" data-testid="memory-note-edit"><PencilIcon />{EDIT}</Button>
+                  <Button variant="outline" disabled={catalog === null || note === staleNote} onClick={() => { setMoveFailure(null); move.start([note]) }} className="pointer-coarse:min-h-11" data-testid="memory-note-move"><FolderInputIcon />{MOVE_TO}</Button>
+                  <Button variant="outline" onClick={() => setDeleting(true)} className="pointer-coarse:min-h-11" data-testid="memory-note-delete"><Trash2Icon />{DELETE}</Button>
                 </>
               )}
             </div>

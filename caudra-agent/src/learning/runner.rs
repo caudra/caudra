@@ -28,6 +28,7 @@ use tracing::warn;
 
 use super::apply::{OUTPUT_SCHEMA, Report};
 use super::digest::Digest;
+use super::dream::prompt::{nonce, push_catalog};
 use super::dream::report::{DreamReport, OUTPUT_SCHEMA as DREAM_SCHEMA};
 use super::targets::{InstructionFile, heading};
 use super::{LearnerActivity, LearnerStep};
@@ -257,7 +258,7 @@ pub fn prompt(shown: &Shown<'_>) -> String {
         let _ = writeln!(prompt, "## Memory view\n\n{view}\n");
     }
     if let Some(collections) = &shown.collections {
-        let _ = writeln!(prompt, "## Memory collections\n\n{collections}");
+        push_catalog(&mut prompt, collections, &nonce());
     }
     if let Some(skills) = &shown.skills {
         let _ = writeln!(prompt, "{skills}");

@@ -2,6 +2,7 @@
 //! summaries a Fast model builds over it in the background, and the
 //! fixed-size view of those trees the system prompt carries.
 
+pub(crate) mod audience;
 pub mod baseline;
 pub mod collections;
 pub mod compactor;
