@@ -72,6 +72,12 @@ const RELOAD_PARAM: &str = "reload";
 const NAVIGATE_PARAM: &str = "navigate";
 const PERFORM_PARAM: &str = "perform";
 const GC_PARAM: &str = "gc";
+const NETWORK_PARAM: &str = "network";
+const CPU_PARAM: &str = "cpu";
+const CACHE_PARAM: &str = "cache";
+const RESET_PARAM: &str = "reset";
+const NETWORK_PRESETS: &[&str] = &["slow-3g", "fast-3g", "offline", "none"];
+const CACHE_MODES: &[&str] = &["enabled", "disabled"];
 const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
     "click",
@@ -2089,6 +2095,7 @@ static BROWSER: ToolBacking = ToolBacking {
         action("memory"),
         action("heap_snapshot"),
         action("heap_diff"),
+        action("emulate"),
     ],
 };
 
@@ -2645,6 +2652,47 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: true,
             read_first: false,
             page: "What changed from heap snapshot `a` to heap snapshot `b`, both ready captures of `heap_snapshot`. Returns `{ a, b, nodes, self_bytes, grew, grew_bytes, shrank, new_detached }`: `nodes` is `{ count, delta }` and `self_bytes` is `{ bytes, delta }`, `grew` and `shrank` list the 15 constructors whose object count changed most, and `grew_bytes` those whose own bytes grew most, each `{ constructor, count, count_delta, self_bytes, self_bytes_delta }`. `new_detached` is `{ nodes, top }` for the DOM nodes detached in `b` that were not in `a`. Refuses captures of other kinds.",
+        },
+        MemberDoc {
+            name: "emulate",
+            params: &[
+                Param::optional(
+                    NETWORK_PARAM,
+                    Type::Union(&[
+                        Type::OneOf(NETWORK_PRESETS),
+                        Type::Object(&[
+                            Param::required("latency_ms", Type::Float, ""),
+                            Param::required("download_kbps", Type::Float, ""),
+                            Param::required("upload_kbps", Type::Float, ""),
+                        ]),
+                    ]),
+                    Fallback::Null,
+                    "`\"slow-3g\"`, `\"fast-3g\"` or `\"offline\"` as DevTools sets them, `{ latency_ms, download_kbps, upload_kbps }` of your own, with latency up to 60000 ms, or `\"none\"` to stop throttling.",
+                ),
+                Param::optional(
+                    CPU_PARAM,
+                    Type::Float,
+                    Fallback::Null,
+                    "How many times slower the CPU runs, from 1 to 20, such as 4 for a mid-range phone; 1 stops throttling.",
+                ),
+                Param::optional(
+                    CACHE_PARAM,
+                    Type::OneOf(CACHE_MODES),
+                    Fallback::Null,
+                    "`\"disabled\"` has the tab load everything from the network, as DevTools' Disable cache does; `\"enabled\"` turns the cache back on.",
+                ),
+                Param::optional(
+                    RESET_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Clear every emulation of the tab; takes none of the others.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Slows the tab down the way DevTools' throttling does, to see how a page behaves on a slow network, a slow device or with an empty cache. Each setting you leave out keeps what it was. Returns what the tab emulates now, `{ tab, network, cpu, cache }`: `network` is `{ preset, offline, latency_ms, download_kbps, upload_kbps }` or `null`, `cpu` the slowdown or `null`, and `cache` `\"enabled\"` or `\"disabled\"`. While the CPU is throttled it adds a `note`: Chromium slows the tab's whole renderer process, which other tabs may share. `status` shows each tab's emulation as `emulating`.\n\nThe emulation lasts while you control the tab: it ends when the user takes the tab over, when you hand it to them with `handoff`, and when the tab closes, so set it again after the user hands a tab back. Reload the tab afterwards to measure a load under it, such as `await browser.emulate({ network: \"slow-3g\", cpu: 4 })` then `await browser.measure({ reload: true, kinds: [\"trace\"] })`, and `browser.emulate({ reset: true })` when done.",
         },
     ],
 };

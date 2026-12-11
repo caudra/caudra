@@ -28,6 +28,7 @@ use caudra_browser::deck_export::{ExportOptions, MAX_DECK_BYTES};
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::dom::GRAB_CHANGED;
+use caudra_browser::emulation::{Cache, Conditions, Emulation, Preset};
 use caudra_browser::extensions::Extension;
 #[cfg(unix)]
 use caudra_browser::extensions::HEADLESS_SHELL;
@@ -2697,6 +2698,7 @@ fn tab_summary() -> TabSummary {
         blocked: 3,
         hold: None,
         approval: None,
+        emulating: None,
     }
 }
 
@@ -2730,6 +2732,17 @@ fn driven_tab_summary() -> TabSummary {
             goal: "Sign up for the newsletter".to_owned(),
             paused: true,
             waiting: Some("the page shows a human check".to_owned()),
+        }),
+        emulating: Some(Emulation {
+            network: Some(Conditions {
+                preset: Some(Preset::Slow3g),
+                offline: false,
+                latency_ms: 2000.0,
+                download_kbps: 400.0,
+                upload_kbps: 400.0,
+            }),
+            cpu: Some(4.0),
+            cache: Cache::Disabled,
         }),
         ..tab_summary()
     }

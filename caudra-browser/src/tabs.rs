@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,6 +25,7 @@ use crate::capture::{CaptureKind, Captures, DEFAULT_QUOTA, Spool, Subject};
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
+use crate::emulation::{Calls, Emulation};
 use crate::filters::{COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer};
 use crate::hold::{
     self, HANDOFF_NEEDS_SESSION, HandBack, Held, Hold, NOT_WAITER, PageMark, Resolution,
@@ -226,6 +228,8 @@ pub(crate) struct Tab {
     /// Held by the agent's action under way, so the user's input taking the tab over reaches the
     /// page only after it.
     fence: Arc<AsyncMutex<()>>,
+    /// What the agent emulates on the tab, which lasts only while the agent controls it.
+    pub(crate) emulation: Emulation,
 }
 
 impl Tab {
@@ -270,6 +274,7 @@ impl Tab {
             approvals: Vec::new(),
             takeovers: 0,
             fence: Arc::default(),
+            emulation: Emulation::default(),
         }
     }
 
@@ -531,6 +536,7 @@ impl Tab {
                 .last()
                 .filter(|approval| approval.asking())
                 .map(Approval::summary),
+            emulating: Some(self.emulation.clone()).filter(Emulation::is_active),
         }
     }
 }
@@ -1087,11 +1093,42 @@ impl Browser {
     }
 
     /// Ends what the agent had under way on tab `id`, which the user just took over: the
-    /// captures it recorded before.
+    /// captures it recorded before, and what it emulated.
     pub(crate) fn taken_over(&self, id: &str) {
         if let Some((tab, takeovers)) = self.with_tab(id, |tab| (tab.id.clone(), tab.takeovers)) {
             self.captures.overtaken(&tab, takeovers);
         }
+        if let Some(emulated) = self.take_emulation(id) {
+            emulated.undo_soon(&self.cdp);
+        }
+    }
+
+    /// Takes what the agent emulates off tab `id`, answered with the calls that clear it in
+    /// Chromium.
+    fn take_emulation(&self, id: &str) -> Option<Calls> {
+        self.with_tab(id, |tab| {
+            let emulated = mem::take(&mut tab.emulation);
+            Calls::new(tab.session.clone(), &emulated, &Emulation::default())
+        })
+    }
+
+    /// Records `emulation` as what the agent of `session` emulates on `id`, unless the user took
+    /// the tab over since its `takeovers` takeovers of it: whether that changed what it emulates.
+    pub(crate) fn keep_emulation(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        takeovers: u64,
+        emulation: Emulation,
+    ) -> Result<bool, BrowserError> {
+        let mut registry = locked(&self.registry);
+        let tab = registry
+            .tab_mut(id)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        tab.kept(session, takeovers)?;
+        let changed = tab.emulation != emulation;
+        tab.emulation = emulation;
+        Ok(changed)
     }
 
     pub fn captures(&self) -> &Arc<Captures> {
@@ -2636,8 +2673,13 @@ impl Browser {
         Ok(self.settle(id, call).await?.dialog())
     }
 
+    /// Closes tab `id`, clearing what the agent emulated on it first: CPU throttling outlives the
+    /// tab in a renderer process other tabs share.
     pub async fn close_tab(&self, id: &str) -> Result<(), BrowserError> {
         let target = self.target_of(id)?;
+        if let Some(emulated) = self.take_emulation(id) {
+            emulated.undo(&self.cdp).await;
+        }
         self.cdp
             .call("Target.closeTarget", json!({ "targetId": target }), None)
             .await?;

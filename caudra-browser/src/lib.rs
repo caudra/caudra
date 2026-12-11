@@ -14,6 +14,7 @@ pub mod devtools;
 pub mod discover;
 pub mod dom;
 pub mod download;
+pub mod emulation;
 pub mod extensions;
 mod fetch;
 pub mod filters;

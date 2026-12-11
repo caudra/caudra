@@ -156,6 +156,7 @@ const ACTIONS: &[&str] = &[
     "memory",
     "heap_snapshot",
     "heap_diff",
+    "emulate",
 ];
 const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
@@ -168,6 +169,7 @@ const OPS: &[&str] = &[
     "wait",
 ];
 const FORMATS: &[&str] = &["markdown", "text"];
+const CACHE_MODES: &[&str] = &["enabled", "disabled"];
 const DRIVERS: &[&str] = &["auto", "decisions", "agent"];
 const IMAGE_MODES: &[&str] = &["auto", "off"];
 
@@ -270,6 +272,21 @@ static GC_PARAM: ParamSchema = ParamSchema::Primitive {
 static SNAPSHOT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "Capture id of a heap snapshot, for heap_diff: a the earlier, b the later.",
+};
+static NETWORK_PARAM: ParamSchema = ParamSchema::Any {
+    description: "The network emulate sets: \"slow-3g\", \"fast-3g\" or \"offline\" as DevTools sets them, {latency_ms, download_kbps, upload_kbps} of your own, or \"none\" to stop throttling.",
+};
+static CPU_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Number,
+    description: "How many times slower emulate makes the CPU, from 1 to 20; 1 stops throttling.",
+};
+static CACHE_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: CACHE_MODES,
+    description: "Whether emulate has the tab use the browser's HTTP cache.",
+};
+static RESET_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether emulate clears every emulation of the tab.",
 };
 static RELOAD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -507,6 +524,10 @@ static PROPERTIES: &[Property] = &[
     ("gc", &GC_PARAM, false, &[]),
     ("a", &SNAPSHOT_PARAM, false, &[]),
     ("b", &SNAPSHOT_PARAM, false, &[]),
+    ("network", &NETWORK_PARAM, false, &[]),
+    ("cpu", &CPU_PARAM, false, &[]),
+    ("cache", &CACHE_PARAM, false, &[]),
+    ("reset", &RESET_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -1705,6 +1726,7 @@ mod tests {
     use caudra_browser::agent::NO_DOWNLOAD;
     use caudra_browser::approval::APPROVED_NOT_RUN;
     use caudra_browser::capture::CaptureKind;
+    use caudra_browser::emulation::{BAD_NETWORK, Cache, NetworkSetting, Preset};
     use caudra_browser::network::{StatusClass, StatusFilter};
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
@@ -2288,6 +2310,7 @@ mod tests {
     #[test_case(json!({"action": "heap_snapshot"}), ToolEffect::Mutating ; "heap_snapshot_changes")]
     #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": LATER_CAPTURE}), ToolEffect::ReadOnly ; "heap_diff_reads")]
     #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"detached": true}}), ToolEffect::ReadOnly ; "inspecting_a_heap_snapshot_reads")]
+    #[test_case(json!({"action": "emulate", "network": "offline"}), ToolEffect::Mutating ; "emulate_changes")]
     #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
@@ -2535,6 +2558,27 @@ mod tests {
 
         assert!(!result.is_error, "{:?}", result.output);
         assert_eq!(fake.calls.lock().unwrap()[0].request, sent);
+    }
+
+    #[test_case(json!({"action": "emulate", "tab": TAB, "network": "fast-3g", "cpu": 4, "cache": "disabled"}), AgentRequest::Emulate { tab: Some(TAB.to_owned()), network: Some(NetworkSetting::Preset(Preset::Fast3g)), cpu: Some(4.0), cache: Some(Cache::Disabled), reset: false } ; "settings")]
+    #[test_case(json!({"action": "emulate", "reset": true}), AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true } ; "reset")]
+    fn emulate_calls_reach_the_server_as_the_agent_wrote_them(input: Value, sent: AgentRequest) {
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB })));
+        let call = BrowserTool.parse(&input).unwrap();
+
+        let result = smol::block_on(call.execute(&served_ctx(true)));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(fake.calls.lock().unwrap()[0].request, sent);
+    }
+
+    #[test]
+    fn an_emulated_network_it_cannot_read_says_what_it_takes() {
+        let input = json!({"action": "emulate", "network": "4g"});
+
+        let refused = BrowserTool.parse(&input).err().unwrap().to_string();
+
+        assert!(refused.contains(BAD_NETWORK), "{refused}");
     }
 
     #[test]

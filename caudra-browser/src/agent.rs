@@ -16,6 +16,7 @@ use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval, Gate};
 use crate::capture::{CaptureError, CaptureKind, Captures};
 use crate::codrive::{CoDrive, RunEvent};
 use crate::deck_export::{EXPORT_NEEDS_SERVER, ExportOptions};
+use crate::emulation::{Cache, Change, NetworkSetting};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::names;
 use crate::network::{Filter, Secrets};
@@ -40,7 +41,7 @@ pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 18;
+pub const AGENT_PROTOCOL_VERSION: u32 = 19;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -426,6 +427,21 @@ pub enum AgentRequest {
         a: String,
         b: String,
     },
+    /// Emulates a slower or offline `network`, a CPU `cpu` times slower and a disabled `cache`
+    /// on the tab while the agent controls it, keeping each setting left out, or clears them all
+    /// on `reset`.
+    Emulate {
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        network: Option<NetworkSetting>,
+        #[serde(default)]
+        cpu: Option<f64>,
+        #[serde(default)]
+        cache: Option<Cache>,
+        #[serde(default)]
+        reset: bool,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -576,7 +592,8 @@ impl AgentRequest {
             | Self::Metrics { tab }
             | Self::Measure { tab, .. }
             | Self::Memory { tab, .. }
-            | Self::HeapSnapshot { tab, .. } => tab.as_deref(),
+            | Self::HeapSnapshot { tab, .. }
+            | Self::Emulate { tab, .. } => tab.as_deref(),
             Self::AwaitHandBack { tab, .. } | Self::ForgetWait { tab, .. } => Some(tab),
             Self::Status
             | Self::Open { .. }
@@ -944,6 +961,20 @@ pub async fn run(
             Ok(answer)
         }
         AgentRequest::HeapDiff { a, b } => browser.heap_diff(project, &a, &b).await,
+        AgentRequest::Emulate {
+            tab,
+            network,
+            cpu,
+            cache,
+            reset,
+        } => {
+            let change = Change::of(network, cpu, cache, reset)?;
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let emulation = admitted
+                .acting(browser.emulate(&admitted.tab, session, admitted.takeovers, &change))
+                .await?;
+            Ok(emulation.answer(&admitted.tab))
+        }
     }
 }
 
@@ -1528,6 +1559,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::emulation::{Preset, Throttle};
 
     const CAPTURE: &str = "cap_0123456789ab";
     const OTHER_CAPTURE: &str = "cap_ba9876543210";
@@ -1559,6 +1591,9 @@ mod tests {
     #[test_case(json!({"action": "heap_snapshot", "gc": true}), AgentRequest::HeapSnapshot { tab: None, gc: true } ; "heap_snapshot_after_a_gc")]
     #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": OTHER_CAPTURE}), AgentRequest::HeapDiff { a: CAPTURE.to_owned(), b: OTHER_CAPTURE.to_owned() } ; "heap_diff")]
     #[test_case(json!({"action": "capture_start", "kind": "heap_sampling"}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::HeapSampling, options: CaptureOptions::default() } ; "capture_start_heap_sampling")]
+    #[test_case(json!({"action": "emulate", "tab": "T", "network": "slow-3g", "cpu": 4, "cache": "disabled"}), AgentRequest::Emulate { tab: Some("T".to_owned()), network: Some(NetworkSetting::Preset(Preset::Slow3g)), cpu: Some(4.0), cache: Some(Cache::Disabled), reset: false } ; "emulate")]
+    #[test_case(json!({"action": "emulate", "network": {"latency_ms": 300, "download_kbps": 750, "upload_kbps": 250}}), AgentRequest::Emulate { tab: None, network: Some(NetworkSetting::Custom(Throttle { latency_ms: 300.0, download_kbps: 750.0, upload_kbps: 250.0 })), cpu: None, cache: None, reset: false } ; "emulate_a_network_of_its_own")]
+    #[test_case(json!({"action": "emulate", "reset": true}), AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true } ; "emulate_reset")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -1585,6 +1620,7 @@ mod tests {
     #[test_case(AgentRequest::Memory { tab: None, gc: true }, false ; "memory_after_a_gc_changes")]
     #[test_case(AgentRequest::HeapSnapshot { tab: None, gc: false }, false ; "heap_snapshot_changes")]
     #[test_case(AgentRequest::HeapDiff { a: CAPTURE.to_owned(), b: OTHER_CAPTURE.to_owned() }, true ; "heap_diff_reads")]
+    #[test_case(AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true }, false ; "emulate_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
     }

@@ -10,11 +10,12 @@ use serde_json::Value;
 
 use crate::codrive::{Driving, Likely, StepStatus};
 use crate::discover::{Flavor, Found};
+use crate::emulation::Emulation;
 use crate::extensions::Extension;
 use crate::observe::Op;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 10;
+pub const STREAM_PROTOCOL_VERSION: u32 = 11;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -52,6 +53,8 @@ pub struct TabSummary {
     pub hold: Option<TabHold>,
     /// An op the agent waits for the user to approve before it runs.
     pub approval: Option<TabApproval>,
+    /// What the agent emulates on the tab while it controls it, `None` when nothing.
+    pub emulating: Option<Emulation>,
 }
 
 /// An op on a tab the agent asked the user to approve, which runs only once they do.

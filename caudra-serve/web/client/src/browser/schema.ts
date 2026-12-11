@@ -2,7 +2,7 @@ import { z } from "zod"
 import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 10
+export const STREAM_PROTOCOL_VERSION = 11
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -63,6 +63,19 @@ export const tabSchema = z.strictObject({
     clipped: z.boolean(),
     rect: z.tuple([z.number().int(), z.number().int(), natural, natural]).nullable(),
     since: natural,
+  }).nullable(),
+  /** What the agent emulates on the tab while it controls it: `Emulation` in
+   * `caudra-browser/src/emulation.rs`. `cpu` is how many times slower the CPU runs. */
+  emulating: z.strictObject({
+    network: z.strictObject({
+      preset: z.enum(["slow-3g", "fast-3g", "offline"]).nullable(),
+      offline: z.boolean(),
+      latencyMs: z.number(),
+      downloadKbps: z.number(),
+      uploadKbps: z.number(),
+    }).nullable(),
+    cpu: z.number().nullable(),
+    cache: z.enum(["enabled", "disabled"]),
   }).nullable(),
 })
 

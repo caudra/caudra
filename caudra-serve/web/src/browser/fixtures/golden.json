@@ -1,10 +1,10 @@
 {
-  "protocol": 10,
+  "protocol": 11,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 10,
+      "protocol": 11,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -35,7 +35,8 @@
           "driving": null,
           "blocked": 3,
           "hold": null,
-          "approval": null
+          "approval": null,
+          "emulating": null
         },
         {
           "id": "8A20",
@@ -58,7 +59,18 @@
           },
           "blocked": 3,
           "hold": null,
-          "approval": null
+          "approval": null,
+          "emulating": {
+            "network": {
+              "preset": "slow-3g",
+              "offline": false,
+              "latencyMs": 2000.0,
+              "downloadKbps": 400.0,
+              "uploadKbps": 400.0
+            },
+            "cpu": 4.0,
+            "cache": "disabled"
+          }
         },
         {
           "id": "8A21",
@@ -81,7 +93,8 @@
             "reason": "log in to the shop",
             "since": 1764400000000
           },
-          "approval": null
+          "approval": null,
+          "emulating": null
         },
         {
           "id": "8A22",
@@ -116,7 +129,8 @@
               40
             ],
             "since": 1764400000000
-          }
+          },
+          "emulating": null
         },
         {
           "id": "9B31",
@@ -146,7 +160,8 @@
             "clipped": false,
             "rect": null,
             "since": 1764400000000
-          }
+          },
+          "emulating": null
         }
       ],
       "active": "tab_github-pulls"
@@ -340,7 +355,7 @@
     },
     {
       "type": "hello",
-      "protocol": 10,
+      "protocol": 11,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -1142,7 +1157,8 @@
         "driving": null,
         "blocked": 3,
         "hold": null,
-        "approval": null
+        "approval": null,
+        "emulating": null
       }
     ],
     "install": {

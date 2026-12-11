@@ -548,6 +548,7 @@ mod tests {
         "browser.measure",
         "browser.memory",
         "browser.heap_snapshot",
+        "browser.emulate",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

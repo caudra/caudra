@@ -34,6 +34,7 @@ use caudra_browser::deck_export::{
 };
 use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
+use caudra_browser::emulation::{Cache, Emulation, NetworkSetting, PROCESS_WIDE, Preset};
 use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::filters::{FilterEngine, FilterLists};
 use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
@@ -638,6 +639,12 @@ const ALLOCATE: &str = "allocate(20000)";
 const KEEP_JUNK: &str = "window.junk = makeThings(50000); 1";
 const DROP_JUNK: &str = "window.junk = null; 1";
 const SMALL_QUOTA: u64 = 64 * 1024;
+/// [`FETCH_SECOND`] past the HTTP cache, so only the network answers it.
+const FETCH_SECOND_UNCACHED: &str = "fetch('/second', { cache: 'no-store' }).then(response => response.ok ? 'loaded' : 'failed', () => 'blocked')";
+const FETCH_REFUSED: &str = "blocked";
+const THROTTLED_CPU: f64 = 4.0;
+const VIEWER_VIEWPORT: (u32, u32) = (700, 500);
+const VIEWPORT_WIDTH: &str = "innerWidth";
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -6672,4 +6679,235 @@ async fn a_heap_sampling_capture_names_the_allocating_function_in_its_original_f
         )))
     );
     assert_eq!(foreign, Err(CaptureError::Missing(capture).into()));
+}
+
+async fn emulate(lab: &Lab, tab: &str, network: Option<NetworkSetting>, cpu: Option<f64>) -> Value {
+    run(
+        lab,
+        AgentRequest::Emulate {
+            tab: Some(tab.to_owned()),
+            network,
+            cpu,
+            cache: None,
+            reset: false,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn reset_emulation(lab: &Lab, tab: &str) -> Value {
+    run(
+        lab,
+        AgentRequest::Emulate {
+            tab: Some(tab.to_owned()),
+            network: None,
+            cpu: None,
+            cache: None,
+            reset: true,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn emulating(browser: &Browser, tab: &str) -> Option<Emulation> {
+    browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap()
+        .emulating
+}
+
+/// What `fetch` of a page of the site answers in `tab`, read through a session of its own, so it
+/// reads a tab the user holds too.
+async fn fetches(browser: &Browser, tab: &str) -> Value {
+    let session = CaptureSession::attach(browser, tab).await.unwrap();
+    let reply = session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": FETCH_SECOND_UNCACHED, "awaitPromise": true, "returnByValue": true }),
+        )
+        .await
+        .unwrap();
+    reply["result"]["value"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offline_tab_fails_its_pages_fetches_until_the_emulation_is_reset() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let offline = emulate(
+        &lab,
+        &tab,
+        Some(NetworkSetting::Preset(Preset::Offline)),
+        None,
+    )
+    .await;
+    let failed = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+    let listed = emulating(&browser, &tab);
+    let reset = reset_emulation(&lab, &tab).await;
+    let fetched = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+
+    assert_eq!(
+        offline["network"]["preset"],
+        json!("offline"),
+        "{offline:#}"
+    );
+    assert_eq!(offline["network"]["offline"], json!(true), "{offline:#}");
+    assert_eq!(offline["cpu"], Value::Null);
+    assert!(offline.get("note").is_none(), "{offline:#}");
+    assert_eq!(failed, json!(FETCH_REFUSED));
+    assert!(listed.unwrap().network.unwrap().offline);
+    assert_eq!(
+        (&reset["network"], &reset["cpu"], &reset["cache"]),
+        (&Value::Null, &Value::Null, &json!("enabled"))
+    );
+    assert_eq!(fetched, json!(FETCHED));
+    assert_eq!(emulating(&browser, &tab), None);
+}
+
+/// How the agent's tab passes to the user.
+enum Leaving {
+    TakeOver,
+    Handoff,
+}
+
+#[test_case(Leaving::TakeOver ; "taken_over")]
+#[test_case(Leaving::Handoff ; "handed_off")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_the_user_gets_loses_the_agents_emulation(leaving: Leaving) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    emulate(
+        &lab,
+        &tab,
+        Some(NetworkSetting::Preset(Preset::Offline)),
+        Some(THROTTLED_CPU),
+    )
+    .await;
+    assert_eq!(fetches(&browser, &tab).await, json!(FETCH_REFUSED));
+
+    match leaving {
+        Leaving::TakeOver => {
+            take_over(&browser, &tab).await;
+        }
+        Leaving::Handoff => {
+            run(
+                &lab,
+                AgentRequest::Handoff {
+                    tab: Some(tab.clone()),
+                    reason: HANDOFF_REASON.to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let held = emulating(&browser, &tab);
+    eventually(|| async { (fetches(&browser, &tab).await == FETCHED).then_some(()) }).await;
+    browser.hand_back(&tab, None).unwrap();
+
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_eq!(held, None);
+    assert_eq!(emulating(&browser, &tab), None);
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cpu_throttling_shows_in_the_answer_and_status_and_keeps_the_viewers_viewport() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, mut output) = mpsc::unbounded_channel();
+    tokio::spawn(viewer::run(
+        Arc::clone(&lab.supervisor),
+        lab.view(),
+        incoming,
+        out,
+    ));
+    let (width, height) = VIEWER_VIEWPORT;
+    for message in [
+        ClientMessage::Attach {
+            id: Some(tab.clone()),
+        },
+        ClientMessage::Resize {
+            width,
+            height,
+            dpr: 1.0,
+            mobile: false,
+        },
+    ] {
+        input.send(message).await.unwrap();
+    }
+    time::timeout(DEADLINE, async {
+        while let Some(sent) = output.recv().await {
+            if let Outgoing::Text(text) = sent
+                && let Ok(ServerMessage::Viewport { width: shown, .. }) =
+                    serde_json::from_str(&text)
+                && shown == width
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect(SCREENCAST_SENT_NOTHING);
+    let shown = evaluate(&lab, &tab, VIEWPORT_WIDTH).await;
+
+    let throttled = run(
+        &lab,
+        AgentRequest::Emulate {
+            tab: Some(tab.clone()),
+            network: None,
+            cpu: Some(THROTTLED_CPU),
+            cache: Some(Cache::Disabled),
+            reset: false,
+        },
+    )
+    .await
+    .unwrap();
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let while_throttled = evaluate(&lab, &tab, VIEWPORT_WIDTH).await;
+    let unthrottled = emulate(&lab, &tab, None, Some(1.0)).await;
+    let reset = reset_emulation(&lab, &tab).await;
+    let after = evaluate(&lab, &tab, VIEWPORT_WIDTH).await;
+
+    assert_eq!(shown, json!(width));
+    assert_eq!(throttled["cpu"], json!(THROTTLED_CPU), "{throttled:#}");
+    assert_eq!(throttled["cache"], json!("disabled"), "{throttled:#}");
+    assert_eq!(throttled["note"], json!(PROCESS_WIDE), "{throttled:#}");
+    let listed = status["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|listed| listed["id"] == json!(tab))
+        .unwrap();
+    assert_eq!(
+        listed["emulating"]["cpu"],
+        json!(THROTTLED_CPU),
+        "{listed:#}"
+    );
+    assert_eq!(
+        listed["emulating"]["cache"],
+        json!("disabled"),
+        "{listed:#}"
+    );
+    assert_eq!(while_throttled, json!(width));
+    assert_eq!(
+        (&unthrottled["cpu"], &unthrottled["cache"]),
+        (&Value::Null, &json!("disabled"))
+    );
+    assert!(unthrottled.get("note").is_none(), "{unthrottled:#}");
+    assert_eq!(reset["cache"], json!("enabled"));
+    assert_eq!(after, json!(width));
+    assert_eq!(emulating(&browser, &tab), None);
 }

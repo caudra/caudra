@@ -1631,6 +1631,7 @@ mod tests {
                 since: 0,
             }),
             approval: None,
+            emulating: None,
         }
     }
 
