@@ -935,7 +935,7 @@ mod tests {
     use crate::cli::Cli;
     use crate::startup::Startup;
 
-    const MESSAGING_NAME: &str = "ci-watcher";
+    const MESSAGING_NAME: &str = "peer_ci-watcher";
     const MESSAGING_TOPIC: &str = "ci.**";
     const MESSAGING_GROUP: &str = "reviewers";
     const GLOBAL_TOML: &str = "config/caudra.toml";

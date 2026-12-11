@@ -48,7 +48,8 @@ const CONTROLLER: &str = "controller";
 /// A host token as a [`PeerHost`] says it in its hello.
 const HOST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const SESSION_NAME: &str = "reviewer";
-const ALIAS: &str = "builder";
+const ALIAS: &str = "peer_builder";
+const TOPIC: &str = "builder";
 pub(super) const TEXT: &str = "the nightly build failed";
 pub(super) const REQUEST: &str = "nightly-failure";
 const NEVER_ANSWERED: &str = "the hub never answered the mail channel";
@@ -136,7 +137,7 @@ async fn linked_commands_have_hub_history(publish: bool) {
     welcomed(&mut channel).await;
     let command = if publish {
         MailCommand::Publish {
-            topic: ALIAS.to_owned(),
+            topic: TOPIC.to_owned(),
             text: TEXT.to_owned(),
             from: CONTROLLER.to_owned(),
             key: None,
@@ -636,12 +637,12 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
 
     let published = send(MailCommand::Publish {
         from: CONTROLLER.to_owned(),
-        topic: ALIAS.to_owned(),
+        topic: TOPIC.to_owned(),
         text: TEXT.to_owned(),
         key: None,
     })
     .unwrap();
-    let logged = send(log_of(ALIAS)).unwrap();
+    let logged = send(log_of(TOPIC)).unwrap();
 
     assert!(
         matches!(published, CommandAnswer::Receipt { .. }),
@@ -661,7 +662,7 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
 fn a_command_goes_to_the_server_of_this_machine_while_it_runs() {
     let rig = Rig::around(TestServer::start_claimed_with_access(messaging(None)));
 
-    let answer = mail_command(&rig.hub.state_dir, &LinkConfig::default(), log_of(ALIAS)).unwrap();
+    let answer = mail_command(&rig.hub.state_dir, &LinkConfig::default(), log_of(TOPIC)).unwrap();
 
     assert_eq!(
         answer,

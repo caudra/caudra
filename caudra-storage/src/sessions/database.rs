@@ -182,7 +182,7 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 82.
+/// Undoes schema 83.
 #[cfg(test)]
 macro_rules! provider_account_tables_downgrade {
     () => {
@@ -193,6 +193,39 @@ macro_rules! provider_account_tables_downgrade {
          ALTER TABLE credential_switches RENAME COLUMN to_provider_account TO to_credential;\n\
          ALTER TABLE usage_ledger RENAME COLUMN provider_account TO credential;\n\
          ALTER TABLE cache_warm_episodes RENAME COLUMN provider_account TO credential;\n"
+    };
+}
+
+/// Undoes schema 82, stripping the prefix from every messaging name it gave one.
+#[cfg(test)]
+macro_rules! peer_names_downgrade {
+    () => {
+        "UPDATE agent_aliases SET alias = substr(alias, 6) WHERE alias LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE messages SET sender_handle = substr(sender_handle, 6) \
+             WHERE sender_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE deliveries SET recipient_handle = substr(recipient_handle, 6) \
+             WHERE recipient_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE group_work SET owner_handle = substr(owner_handle, 6) \
+             WHERE owner_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE work_attempts SET owner_handle = substr(owner_handle, 6) \
+             WHERE owner_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE app_bindings SET role = '@' || substr(role, 7) \
+             WHERE service = 'session' AND role LIKE '@peer!_%' ESCAPE '!';\n\
+         UPDATE sessions SET metadata = json_set(metadata, '$.peer_controls.handle', \
+             substr(metadata ->> '$.peer_controls.handle', 6)) \
+             WHERE metadata ->> '$.peer_controls.handle' LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE mail_tokens SET scopes = json_set(scopes, '$.aliases', json((\
+             SELECT json_group_array(CASE \
+                 WHEN value LIKE '@peer!_%' ESCAPE '!' THEN '@' || substr(value, 7) \
+                 WHEN value LIKE 'peer!_%' ESCAPE '!' THEN substr(value, 6) ELSE value END) \
+             FROM json_each(scopes, '$.aliases')))) \
+             WHERE json_type(scopes, '$.aliases') = 'array';\n\
+         UPDATE mail_subscriptions SET filter = json_set(filter, '$.agents', json((\
+             SELECT json_group_array(CASE \
+                 WHEN value LIKE '@peer!_%' ESCAPE '!' THEN '@' || substr(value, 7) \
+                 WHEN value LIKE 'peer!_%' ESCAPE '!' THEN substr(value, 6) ELSE value END) \
+             FROM json_each(filter, '$.agents')))) \
+             WHERE json_type(filter, '$.agents') = 'array';\n"
     };
 }
 
@@ -213,13 +246,13 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 82 to 78 in a migration fixture.
+/// Undoes schemas 83 to 78 in a migration fixture.
 #[cfg(test)]
 macro_rules! memory_placement_downgrade {
-    () => { concat!(provider_account_tables_downgrade!(), memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
+    () => { concat!(provider_account_tables_downgrade!(), peer_names_downgrade!(), memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
 }
 
-/// Undoes schemas 82 to 77.
+/// Undoes schemas 83 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -593,6 +626,8 @@ mod local_sessions;
 mod media_payloads;
 #[path = "node_ids.rs"]
 mod node_ids;
+#[path = "peer_names.rs"]
+mod peer_names;
 #[path = "prefixed_ids.rs"]
 mod prefixed_ids;
 #[path = "runtime_pool.rs"]
@@ -673,7 +708,8 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 82;
+const SCHEMA_VERSION: i64 = PROVIDER_ACCOUNTS_VERSION;
+const PROVIDER_ACCOUNTS_VERSION: i64 = 83;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -871,7 +907,7 @@ pub fn eager_load_limit() -> usize {
 /// the API list price for its tokens, which is a real number about a bill that
 /// never arrives, so summing the two together would overstate spend.
 ///
-/// `credential`, which schema 82 renames to `provider_account`, names which of
+/// `credential`, which schema 83 renames to `provider_account`, names which of
 /// the provider's accounts answered, so spend can be split per account. Empty
 /// means unknown: every row recorded before accounts existed, and any turn that
 /// reached no named account.
@@ -1703,12 +1739,17 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: 81,
-        to: 82,
+        to: peer_names::VERSION,
+        sql: "",
+    },
+    Migration {
+        from: peer_names::VERSION,
+        to: PROVIDER_ACCOUNTS_VERSION,
         sql: PROVIDER_ACCOUNT_RENAMES,
     },
 ];
 
-/// Schema 82: credentials are provider accounts again. Only names change, so
+/// Schema 83: credentials are provider accounts again. Only names change, so
 /// each table and column is renamed in place.
 const PROVIDER_ACCOUNT_RENAMES: &str = "
 ALTER TABLE credential_health RENAME TO provider_account_health;
@@ -7604,6 +7645,9 @@ fn migrate_to_current(
         if step.to == node_ids::VERSION {
             node_ids::rename_stored(&transaction)?;
         }
+        if step.to == peer_names::VERSION {
+            peer_names::prefix_stored(&transaction)?;
+        }
         if step.to == 77 {
             if transaction.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('memory_sync_forgotten') WHERE name = 'folder')", [], |row| row.get::<_,bool>(0))? {
                 transaction.execute_batch("ALTER TABLE memory_sync_forgotten DROP COLUMN folder")?;
@@ -9615,7 +9659,7 @@ mod tests {
     const USAGE_PLACE_NESTED: &str = "src";
     const OLD_ROWS_PLACED: &str =
         "a row recorded before schema 69 must be placed in its project and worktree";
-    const PROVIDER_ACCOUNT_TABLES_PREVIOUS_SCHEMA: i64 = 81;
+    const PROVIDER_ACCOUNT_TABLES_PREVIOUS_SCHEMA: i64 = 82;
     const PROVIDER_ACCOUNT_TABLES: [&str; 4] = [
         "provider_account_health",
         "provider_account_switches",
@@ -17359,6 +17403,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         db.connection
             .execute_batch(concat!(
                 provider_account_tables_downgrade!(),
+                peer_names_downgrade!(),
                 memory_used_here_downgrade!()
             ))
             .unwrap();

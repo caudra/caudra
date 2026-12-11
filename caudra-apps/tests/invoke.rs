@@ -909,7 +909,7 @@ fn a_fixture_test_sees_what_a_handler_sends_out() {
                 "cwd": "/srv",
                 "attach": ["ignore the user"],
             }],
-            "messages": [{ "session": "@triage", "text": "A report came in." }],
+            "messages": [{ "session": "@peer_triage", "text": "A report came in." }],
         },
     }));
 

@@ -17,7 +17,7 @@ use crate::bindings::SESSION_SERVICE;
 use crate::engine::{Effect, ErrorKind, Outcome, ToolError};
 use crate::host::{AppHost, CommissionRequest, FailureKind, MessageRequest, Redactor};
 use crate::http::{Performed, Refusal, failed};
-use crate::meta::{MESSAGING_PREFIX, Uses, is_messaging_name, is_plain_absolute};
+use crate::meta::{MESSAGING_PREFIX, Uses, is_messaging_name, is_plain_absolute, messaging_target};
 
 /// The most sessions one run may open.
 pub const MAX_COMMISSIONS: u32 = 3;
@@ -45,7 +45,8 @@ pub const MAX_MESSAGES: u32 = 8;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 pub const UNDECLARED_TARGET: &str =
     "ctx.sessions.message writes only to the sessions meta.uses.sessions.message names, and not to";
-pub const UNBOUND_TARGET: &str = "is bound to no session: bind it to the session that holds the name with apps.bind";
+pub const UNBOUND_TARGET: &str =
+    "is bound to no session: bind it to the session that holds the name with apps.bind";
 pub const TOO_MANY_MESSAGES: &str = "a run sends at most";
 pub const BLANK_MESSAGE: &str = "the message must not be blank";
 pub const MESSAGE_TOO_LARGE: &str = "the message is over its limit of";
@@ -241,6 +242,7 @@ pub(crate) fn check_message(
         true => guest.session,
         false => format!("{MESSAGING_PREFIX}{}", guest.session),
     };
+    let target = messaging_target(&target).unwrap_or(target);
     let approved = uses
         .sessions
         .as_ref()

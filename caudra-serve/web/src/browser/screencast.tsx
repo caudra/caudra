@@ -15,7 +15,7 @@ import {
   touchPoints,
   wheelDelta
 } from "./input"
-import type { ClientMessage, ServerMessage } from "@/browser/schema"
+import type { ClientMessage, PageCursor, ServerMessage } from "@/browser/schema"
 
 const ESCAPE_WINDOW_MS = 600
 const SELECTION = "Selection"
@@ -40,6 +40,9 @@ export type BrowserViewProps = {
   ack: (message: ClientMessage) => void
   enabled: boolean
   cursor: Cursor | null
+  /** The page's own mouse cursor under the pointer, which the screencast's canvas takes while input
+   * reaches the page and grab mode is off. */
+  pageCursor?: PageCursor | null
   selection: string
   grab?: GrabControl
   /** Adds text from the page to the composer, null without a session. */
@@ -71,6 +74,7 @@ export default function Screencast({
   ack,
   enabled,
   cursor,
+  pageCursor,
   selection,
   grab,
   area
@@ -298,6 +302,7 @@ export default function Screencast({
           aria-label="Browser page"
           data-testid="browser-canvas"
           className={`browser-canvas${enabled ? "" : " browser-readonly"}${grabbing ? " browser-grabbing" : ""}`}
+          style={enabled && !grabbing && pageCursor ? { cursor: pageCursor } : undefined}
           onFocus={() => setFocused(true)}
           onBlur={() => {
             releaseKeys()

@@ -18,7 +18,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind};
@@ -173,7 +172,7 @@ pub struct ReportedFolder {
     pub project: Option<ProjectId>,
     pub decided_by: Option<DecidedBy>,
     pub candidates: Vec<ProjectId>,
-    /// The folder's name, never its path.
+    /// The folder's full path on the node.
     pub display_path: String,
 }
 
@@ -207,10 +206,7 @@ impl From<Binding> for ReportedFolder {
         let mut candidates = binding.decision.candidates;
         candidates.truncate(MAX_CANDIDATES);
         Self {
-            display_path: Path::new(&binding.root)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            display_path: binding.root,
             local_id: binding.local_id,
             state: binding.decision.state,
             project: binding.decision.project,
@@ -786,7 +782,7 @@ fn trusted_projects(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use caudra_storage::project_identity::ProjectResolver;
     use caudra_storage::project_registry::ProjectEdit;
@@ -982,7 +978,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (reported.decision.project, reported.display_path),
-            (Some(hub_project), format!("{NODE_A}-{FIRST}"))
+            (Some(hub_project), folder.to_string_lossy().into_owned())
         );
     }
 

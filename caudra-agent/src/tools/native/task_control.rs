@@ -662,9 +662,9 @@ mod commission_tests {
     };
     use crate::{AgentMode, StoredSession, ToolOutput};
 
-    const REQUESTER: &str = "planner";
-    const ASSIGNEE: &str = "builder";
-    const ASSIGNEE_TARGET: &str = "@builder";
+    const REQUESTER: &str = "peer_planner";
+    const ASSIGNEE: &str = "peer_builder";
+    const ASSIGNEE_TARGET: &str = "@peer_builder";
     const TEXT: &str = "Fix the flaky linker step";
     const NOTE: &str = "Half the linker flags are checked.";
     const GUIDANCE: &str = "Also cover the error path.";

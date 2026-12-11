@@ -35,7 +35,8 @@ static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
 
 /// Families that accept an explicit `prompt_cache_breakpoint`; earlier models
 /// are implicit-only and reject the field.
-const EXPLICIT_CACHE_FAMILIES: &[&str] = &["gpt-5.6-", "gpt-6-", "gpt-6.1-", "gpt-6.2-"];
+const EXPLICIT_CACHE_FAMILIES: &[&str] =
+    &["gpt-5.6-", "gpt-6-", "gpt-6.1-", "gpt-6.2-", "gpt-6.3-"];
 const CODEX_PLAN_CONTEXT_WINDOW: u32 = 272_000;
 const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 /// The header the Codex backend derives cache affinity from; Codex CLI sends
@@ -897,6 +898,7 @@ mod tests {
         ));
     }
 
+    #[test_case("gpt-6.3-astra", true)]
     #[test_case("gpt-6.2-astra", true)]
     #[test_case("gpt-6.2-sol", true)]
     #[test_case("gpt-6-astra", true)]

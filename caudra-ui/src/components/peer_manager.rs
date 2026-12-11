@@ -44,7 +44,7 @@ const WIDTH_PERCENT: u16 = 90;
 const HEIGHT_PERCENT: u16 = 85;
 const FOOTER_ROWS: u16 = 2;
 const SPLIT_MIN_COLS: u16 = 96;
-const LIST_COLS: u16 = 34;
+const LIST_COLS: u16 = 39;
 const PANE_GAP: u16 = 2;
 const H_PAD: u16 = 1;
 const LIST_ROW_HEIGHT: u16 = 2;
@@ -3609,7 +3609,7 @@ mod tests {
     const OTHER_GROUP: &str = "release-triage";
     const HANDLE: &str = "parser-agent";
     const GENERATED: &str = "quiet-amber-heron";
-    const LONGEST_HANDLE: &str = "abcdefghijklmnopqrstuvwxyz-12345";
+    const LONGEST_HANDLE: &str = "peer_abcdefghijklmnopqrstuvwxyz-12345";
     const LONG_TITLE: &str = "A session title far longer than the list column";
     const FIRST_MESSAGE: &str = "bright-blue-brook";
     const SECOND_MESSAGE: &str = "still-green-pine";

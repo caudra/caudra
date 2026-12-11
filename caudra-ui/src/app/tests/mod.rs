@@ -2029,6 +2029,7 @@ fn stored_peer_controls() -> StoredPeerControls {
     StoredPeerControls {
         inbound: Some(StoredInboundPolicy::Hold),
         handle: Some(PEER_HANDLE.into()),
+        derived_handle: None,
         topics: vec![PEER_TOPIC.into()],
         broadcasts: true,
         groups: vec![PEER_GROUP.into()],

@@ -570,6 +570,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Workbench, workbench::routes()))
         .merge(browsing(browser::routes()))
         .route(projects::PROJECTS_PATH, post(projects::add))
+        .route(projects::FOLDERS_PATH, post(projects::create_folder))
         .route(PROJECT_WORKTREES_PATH, post(projects::create))
         .route(projects::CLONE_PATH, post(projects::clone))
         .route(projects::CLONE_RUN_PATH, delete(projects::cancel_clone))

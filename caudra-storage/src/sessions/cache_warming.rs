@@ -80,7 +80,7 @@ pub(crate) const TABLES: &str = concat!(
 ) STRICT, WITHOUT ROWID;
 "#
 );
-/// The episodes alone, which schema 67 rebuilt to rename the column. Schema 82
+/// The episodes alone, which schema 67 rebuilt to rename the column. Schema 83
 /// renames it again, in place.
 pub(crate) const EPISODES_TABLE: &str = episodes_table!();
 /// What schema 32 created. Frozen so

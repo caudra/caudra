@@ -1,5 +1,5 @@
 import { afterEach, expect, mock, test } from "bun:test"
-import { act } from "react"
+import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, type BrowserStatus, type ClientMessage, type ServerMessage, type Tab } from "@/browser/schema"
@@ -54,14 +54,16 @@ async function mountPage(page: string | null = TAB.id, incognito = false) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const shown = { shown: null as BrowserSession | null, renders: 0, lines: 0 }
+  const shown = { shown: null as BrowserSession | null, renders: 0, lines: 0, show: (_page: string) => undefined as void }
   function Lines({ feed }: { feed: BrowserSession["feed"] }) {
     shown.lines = useConsoleLines(feed, TAB.id).length
     return null
   }
   function Page() {
+    const [current, show] = useState(page)
     shown.renders++
-    shown.shown = useBrowserPage(PROJECT, SELF_NODE, page, incognito, NOTHING, NOTHING, NOTHING)
+    shown.show = show
+    shown.shown = useBrowserPage(PROJECT, SELF_NODE, current, incognito, NOTHING, NOTHING, NOTHING)
     return <Lines feed={shown.shown.feed} />
   }
   const root = createRoot(document.createElement("div"))
@@ -122,6 +124,21 @@ test("console messages, the agent's cursor and the page's selection reach their 
 
   expect(page.lines).toBe(1)
   expect(page.renders).toBe(before)
+})
+
+test("the page's cursor reaches the feed without drawing the page, and a tab switch clears it", async () => {
+  const page = await mountPage()
+  for (let told = 0; told < SETTLING_TELLS; told++) await tellTabs()
+  const before = page.renders
+  const cursor: ServerMessage = { type: "cursor", tab: TAB.id, cursor: "pointer" }
+
+  await act(async () => tell(cursor))
+  const told = page.shown!.feed.getState().pageCursor
+  const drawn = page.renders
+  await act(async () => page.show("t2"))
+
+  expect([told, drawn]).toEqual([cursor, before])
+  expect(page.shown!.feed.getState().pageCursor).toBeNull()
 })
 
 const NAVIGATE: ClientMessage = { type: "navigate", url: "https://example.org/" }

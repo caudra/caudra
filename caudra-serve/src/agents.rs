@@ -17,7 +17,7 @@ use caudra_storage::agents::{
     Agent, AgentDefinition, AgentError, AgentRegistry, AliasBinding, ConversationBinding,
     Lifecycle, NewAgent, Resolution, Revision,
 };
-use caudra_storage::id::{AgentId, Node, canonical_id};
+use caudra_storage::id::{AgentId, Node, PeerName, canonical_id, canonical_slug};
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredMode};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -188,9 +188,11 @@ async fn create(
 ) -> Result<impl IntoResponse, MailError> {
     let mail = service(&state)?;
     let definition = checked(request.definition)?;
-    if let Some(alias) = &request.alias {
-        parse_handle(alias).map_err(|_| MailError::bad(INVALID_ALIAS))?;
-    }
+    let alias = request
+        .alias
+        .as_deref()
+        .map(|alias| parse_handle(alias).map_err(|_| MailError::bad(INVALID_ALIAS)))
+        .transpose()?;
     let hub = mail.node.id.clone();
     let node = request
         .node
@@ -209,7 +211,6 @@ async fn create(
         generated: false,
         created_ms: now_ms(),
     };
-    let alias = request.alias;
     let view = registry(&mail, move |registry| {
         registry.create(&agent, alias.as_deref(), &definition, agent.created_ms)?;
         view(registry, &agent.id)
@@ -283,7 +284,8 @@ async fn reclaim(
 ) -> Result<Json<AgentView>, MailError> {
     let view = registry(&service(&state)?, move |registry| {
         let new = named(registry, &id)?;
-        registry.reclaim_alias(&request.alias, &request.old, &new, now_ms())?;
+        let alias = canonical_slug::<PeerName>(&request.alias);
+        registry.reclaim_alias(&alias, &request.old, &new, now_ms())?;
         view(registry, &new)
     })
     .await?;
@@ -312,6 +314,7 @@ pub(crate) fn named(registry: &AgentRegistry, name: &str) -> Result<AgentId, Age
     if let Ok(id) = name.parse::<AgentId>() {
         return Ok(id);
     }
+    let name = &canonical_slug::<PeerName>(name);
     match registry.resolve(name, None)? {
         Resolution::Agent { agent, .. } => Ok(agent.id),
         Resolution::Retired { agent } => Ok(agent),
@@ -319,7 +322,7 @@ pub(crate) fn named(registry: &AgentRegistry, name: &str) -> Result<AgentId, Age
             for agent in registry.persistent_agents()? {
                 if registry
                     .alias_of(&agent.id)?
-                    .is_some_and(|binding| binding.alias == name)
+                    .is_some_and(|binding| &binding.alias == name)
                 {
                     return Ok(agent.id);
                 }

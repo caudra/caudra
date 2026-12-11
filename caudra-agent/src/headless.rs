@@ -1729,7 +1729,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 match host.register_with_controls(
                     PeerDescriptor {
                         session_id,
-                        name: "Print session".into(),
+                        name: peer_name(&store.session.title),
                         cwd: params.initial_wd.clone(),
                         mode: mode.clone(),
                         permission_mode: permissions.mode(),

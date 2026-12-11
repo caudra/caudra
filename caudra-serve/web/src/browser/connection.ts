@@ -46,6 +46,8 @@ export function connectViewer(
     const current = ++generation
     ready = false
     events.state(attempt ? "reconnecting" : "connecting")
+    /** Why the server could not serve this connection, such as a browser that did not start. */
+    let refusal: string | undefined
     const closed = (code: number, reason: string) => {
       if (stopped || current !== generation) return
       generation++
@@ -54,7 +56,7 @@ export function connectViewer(
       viewer?.close()
       viewer = undefined
       const fatal = FATAL_CLOSES.has(code)
-      events.state(fatal ? "failed" : "reconnecting", reason || "Browser connection interrupted")
+      events.state(fatal ? "failed" : "reconnecting", reason || refusal || "Browser connection interrupted")
       if (!fatal) timer = clock.set(start, retryDelay(attempt++))
     }
     timer = clock.set(() => closed(1006, "Browser connection timed out"), CONNECT_TIMEOUT_MS)
@@ -68,7 +70,7 @@ export function connectViewer(
             attempt = 0
           }, STABLE_CONNECTION_MS)
           events.state("live")
-        }
+        } else if (message.type === "error" && !ready) refusal = message.message
         events.message(message)
       },
       frame: (frame) => {

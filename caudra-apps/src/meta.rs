@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use caudra_integrations::registry;
+use caudra_storage::id::PeerNameId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -84,8 +85,6 @@ const FIELD_MESSAGE: &str = "message";
 const FIELD_MCP: &str = "mcp";
 const FIELD_SERVER: &str = "server";
 pub(crate) const MESSAGING_PREFIX: char = '@';
-/// The longest messaging name, without its `@`.
-const MAX_MESSAGING_NAME_BYTES: usize = 32;
 
 pub const INVALID_NAME: &str =
     "must be a lowercase identifier: a letter, then letters, digits or `_`, at most 32 bytes";
@@ -125,7 +124,7 @@ pub const TRIGGER_SHAPE: &str = "must be { schedule: { cron: \"0 9 * * mon-fri\"
 pub const SESSIONS_SHAPE: &str = "must be { cwd?: [\"/absolute/root\"], message?: [\"@name\"] } with at least one of them: the directories a commissioned session may work under, and the sessions ctx.sessions.message may write to";
 pub const NO_ROOTS: &str = "must name at least one directory";
 pub const NO_TARGETS: &str = "must name at least one session";
-pub const INVALID_TARGET: &str = "must be a session's messaging name such as @ci-watch: lowercase letters, digits and `-`, at most 32 after the `@`";
+pub const INVALID_TARGET: &str = "must be a session's messaging name such as @peer_ci-watch: `@`, then up to 32 lowercase letters, digits and single hyphens, with or without the `peer_` prefix";
 pub const INVALID_ROOT: &str = "must be an absolute path without `.` or `..` components";
 pub const HANDLER_COLLISION: &str =
     "is also the handler of a trigger: rename the tool or the trigger";
@@ -878,30 +877,25 @@ fn parse_sessions(path: &str, value: Value) -> Result<Sessions, MetaError> {
         }
     })?;
     let (message_path, message) = listed(FIELD_MESSAGE, raw.message, NO_TARGETS)?;
-    let message = entries(
-        &message_path,
-        message,
-        |path, target| match is_messaging_name(&target) {
-            true => Ok(target),
-            false => Err(invalid(path, INVALID_TARGET)),
-        },
-    )?;
+    let message = entries(&message_path, message, |path, target| {
+        messaging_target(&target).ok_or_else(|| invalid(path, INVALID_TARGET))
+    })?;
     Ok(Sessions { cwd, message })
 }
 
-/// `@` and a session's messaging name: lowercase letters, digits and `-`, starting with a letter
-/// or digit, at most [`MAX_MESSAGING_NAME_BYTES`].
+/// `target`, `@` and a session's messaging name, spelled canonically: a bare
+/// name gains its `peer_` prefix.
+pub fn messaging_target(target: &str) -> Option<String> {
+    let name = target
+        .strip_prefix(MESSAGING_PREFIX)?
+        .parse::<PeerNameId>()
+        .ok()?;
+    Some(format!("{MESSAGING_PREFIX}{name}"))
+}
+
+/// Whether `target` is `@` and a session's messaging name, spelled canonically.
 pub fn is_messaging_name(target: &str) -> bool {
-    target.strip_prefix(MESSAGING_PREFIX).is_some_and(|name| {
-        name.len() <= MAX_MESSAGING_NAME_BYTES
-            && name
-                .bytes()
-                .next()
-                .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    })
+    messaging_target(target).is_some_and(|canonical| canonical == target)
 }
 
 /// An absolute path written as its components: no `.` or `..` to resolve, and no repeated or
@@ -1309,10 +1303,22 @@ mod tests {
     #[test_case(", uses: { sessions: { message: [\"ci-watch\"] } }", "meta.uses.sessions.message[0]", INVALID_TARGET ; "target_without_its_at")]
     #[test_case(", uses: { sessions: { message: [\"@CI\"] } }", "meta.uses.sessions.message[0]", INVALID_TARGET ; "upper_case_target")]
     #[test_case(", uses: { sessions: { message: [\"@ci\", \"@ci\"] } }", "meta.uses.sessions.message[1]", DUPLICATE_ENTRY ; "duplicate_target")]
+    #[test_case(", uses: { sessions: { message: [\"@ci\", \"@peer_ci\"] } }", "meta.uses.sessions.message[1]", DUPLICATE_ENTRY ; "target_repeated_with_its_prefix")]
+    #[test_case(", uses: { sessions: { message: [\"@tsk_ci\"] } }", "meta.uses.sessions.message[0]", INVALID_TARGET ; "target_of_another_kind")]
     fn an_invalid_trigger_names_its_path(extra: &str, path: &str, expected: &str) {
         let (found_path, found_reason) = reason(&with_tool(extra));
         assert_eq!(found_path, path);
         assert_eq!(found_reason, expected);
+    }
+
+    #[test_case("@ci-watch" ; "bare")]
+    #[test_case("@peer_ci-watch" ; "prefixed")]
+    fn a_message_target_is_kept_with_its_prefix(target: &str) {
+        let source = with_tool(&format!(
+            ", uses: {{ sessions: {{ message: [\"{target}\"] }} }}"
+        ));
+        let meta = parse_app(&source).unwrap().meta;
+        assert_eq!(meta.uses.message_targets(), ["@peer_ci-watch"]);
     }
 
     #[test_case("{ cron: \"61 * * * *\" }", "meta.triggers.nightly.schedule.cron", "out of its range" ; "bad_cron")]

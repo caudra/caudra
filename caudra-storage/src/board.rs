@@ -5,7 +5,7 @@
 //! write bumps the repository's clock in the same transaction, which lets a
 //! client poll [`SessionDatabase::board_clocks`] instead of the whole board.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -37,6 +37,8 @@ const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 const BASE: u8 = DIGITS.len() as u8;
 const COMMIT_ID_LENGTHS: [usize; 2] = [40, 64];
 const FIRST_REVISION: i64 = 1;
+/// The most cards one change to several cards takes.
+pub const MAX_BULK_CARDS: usize = 500;
 
 const LABELS_FIELD: &str = "board_cards.labels";
 const REVISION_FIELD: &str = "board_cards.revision";
@@ -333,6 +335,18 @@ pub struct CardEdit {
     pub lane: Option<LaneId>,
 }
 
+/// One change made to several cards at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardsChange {
+    /// Moves the cards to the end of this lane in the order given. Cards
+    /// already there keep their place.
+    Move(LaneId),
+    AddLabel(String),
+    RemoveLabel(String),
+    Archive(bool),
+    Delete,
+}
+
 /// The fields a lane edit replaces; `None` keeps a field as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaneEdit {
@@ -370,6 +384,12 @@ pub enum BoardError {
     EmptyTitle,
     #[error("an edit needs at least one field to change")]
     EmptyEdit,
+    #[error("a label needs text")]
+    EmptyLabel,
+    #[error("a change to several cards needs at least one card")]
+    NoCards,
+    #[error("a change to several cards takes at most {MAX_BULK_CARDS} cards, not {0}")]
+    TooManyCards(usize),
     #[error("{0:?} is not a full commit id: expected 40 or 64 lowercase hex digits")]
     InvalidCommit(String),
     #[error("a {0} reference needs a value")]
@@ -708,6 +728,44 @@ impl SessionDatabase {
         })
     }
 
+    /// Makes `change` to every card in `cards`, or to none of them. A card
+    /// the change leaves as it is keeps its revision.
+    pub fn change_cards(
+        &self,
+        repository: &Path,
+        cards: &[CardId],
+        change: CardsChange,
+    ) -> Result<(), BoardError> {
+        let mut seen = HashSet::with_capacity(cards.len());
+        let unique: Vec<CardId> = cards
+            .iter()
+            .copied()
+            .filter(|&card| seen.insert(card))
+            .collect();
+        match unique.len() {
+            0 => return Err(BoardError::NoCards),
+            count if count > MAX_BULK_CARDS => return Err(BoardError::TooManyCards(count)),
+            _ => {}
+        }
+        let label = |label: &str| required(label, BoardError::EmptyLabel).map(str::to_owned);
+        let change = match change {
+            CardsChange::AddLabel(added) => CardsChange::AddLabel(label(&added)?),
+            CardsChange::RemoveLabel(removed) => CardsChange::RemoveLabel(label(&removed)?),
+            other => other,
+        };
+        let repository = repository.to_string_lossy();
+        write(self.connection(), &repository, |connection| {
+            if let CardsChange::Move(lane) = change {
+                find_lane(connection, &repository, lane)?;
+            }
+            for card in unique {
+                let current = find_card(connection, &repository, card)?;
+                change_card(connection, &repository, current, &change)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Links a session to a card. A link already there keeps how it was
     /// first made.
     pub fn link_card_session(
@@ -1008,6 +1066,65 @@ fn labels_json(labels: Vec<String>) -> Result<String, SessionError> {
         }
     }
     Ok(serde_json::to_string(&kept).map_err(crate::StorageError::from)?)
+}
+
+/// Makes one card's part of a change to several cards, unless the card
+/// already is as the change would leave it.
+fn change_card(
+    connection: &Connection,
+    repository: &str,
+    card: BoardCard,
+    change: &CardsChange,
+) -> Result<(), BoardError> {
+    let id = card.id.as_bytes().as_slice();
+    let edit = |labels: Option<String>, archived: Option<bool>| -> Result<(), BoardError> {
+        connection.execute(
+            UPDATE_CARD,
+            params![
+                repository,
+                id,
+                None::<String>,
+                None::<String>,
+                labels,
+                archived,
+                now(UPDATED_AT_FIELD)?,
+                None::<&[u8]>,
+                None::<String>
+            ],
+        )?;
+        Ok(())
+    };
+    match change {
+        CardsChange::Move(lane) if *lane != card.lane => {
+            let lane = lane.as_bytes().as_slice();
+            let position = place(connection, &CARD_SIBLINGS, &lane, card.id, Placement::End)?;
+            connection.execute(
+                MOVE_CARD,
+                params![repository, id, lane, position, now(UPDATED_AT_FIELD)?],
+            )?;
+        }
+        CardsChange::AddLabel(label) if !card.labels.contains(label) => {
+            let mut labels = card.labels;
+            labels.push(label.clone());
+            edit(Some(labels_json(labels)?), None)?;
+        }
+        CardsChange::RemoveLabel(label) if card.labels.contains(label) => {
+            let labels = card
+                .labels
+                .into_iter()
+                .filter(|kept| kept != label)
+                .collect();
+            edit(Some(labels_json(labels)?), None)?;
+        }
+        &CardsChange::Archive(archived) if archived != card.archived_at.is_some() => {
+            edit(None, Some(archived))?;
+        }
+        CardsChange::Delete => {
+            connection.execute(DELETE_CARD, params![repository, id])?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn now(field: &'static str) -> Result<i64, SessionError> {
@@ -1328,8 +1445,13 @@ mod tests {
     const OTHER_REPOSITORY_UNCHANGED: &str =
         "a refused write from another repository must change nothing";
 
+    const BULK_ORDER: &str = "cards moved together must keep the order given";
+    const UNCHANGED_KEEPS_REVISION: &str = "a card a change leaves as it is must keep its revision";
+    const ALL_OR_NOTHING: &str = "a refused change to several cards must change none of them";
+
     type TestSession = Session<Value, Value, Value>;
     type Attempt = fn(&SessionDatabase, &Path, CardId, LaneId) -> Result<(), BoardError>;
+    type BulkAttempt = fn(CardId, LaneId) -> (Vec<CardId>, CardsChange);
 
     fn open() -> (TempDir, SessionDatabase) {
         let temp = TempDir::new().unwrap();
@@ -2275,6 +2397,7 @@ mod tests {
     #[test_case(|database, repository, _, lane| database.delete_lane(repository, lane, None) ; "delete_lane")]
     #[test_case(|database, repository, _, lane| database.create_card(repository, NewCard { title: FIRST.to_owned(), lane: Some(lane), ..NewCard::default() }).map(drop) ; "create_card_in_its_lane")]
     #[test_case(|database, repository, _, lane| database.create_lane(repository, LANE_NAME, Placement::Before(lane)).map(drop) ; "create_lane_beside_its_lane")]
+    #[test_case(|database, repository, card, _| database.change_cards(repository, &[card], CardsChange::Delete) ; "change_cards")]
     fn another_repository_cannot_reach_a_board(attempt: Attempt) {
         let (_temp, database) = open();
         let created = card(&database, FIRST);
@@ -2301,6 +2424,181 @@ mod tests {
             ],
             before,
             "{OTHER_REPOSITORY_UNCHANGED}"
+        );
+    }
+
+    fn found(database: &SessionDatabase, card: CardId) -> Option<BoardCard> {
+        database
+            .board(repository())
+            .unwrap()
+            .cards
+            .into_iter()
+            .find(|found| found.id == card)
+    }
+
+    fn labelled(database: &SessionDatabase, title: &str, labels: &[&str]) -> BoardCard {
+        database
+            .create_card(
+                repository(),
+                NewCard {
+                    title: title.to_owned(),
+                    labels: labels.iter().map(|&label| label.to_owned()).collect(),
+                    ..NewCard::default()
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn cards_moved_together_keep_their_order_and_those_already_there_stay() {
+        let (_temp, database) = open();
+        let first = card(&database, FIRST);
+        card(&database, SECOND);
+        let third = card(&database, THIRD);
+        let todo = lane(&database, 1);
+        let waiting = card_in(&database, LANE_NAME, Some(todo));
+        let mut expected = database.board_clock(repository()).unwrap();
+
+        database
+            .change_cards(
+                repository(),
+                &[third.id, waiting.id, first.id, third.id],
+                CardsChange::Move(todo),
+            )
+            .unwrap();
+
+        assert_ticked(&database, &mut expected);
+        assert_eq!(
+            titles(&database, todo),
+            [LANE_NAME, THIRD, FIRST],
+            "{BULK_ORDER}"
+        );
+        assert_eq!(titles(&database, first.lane), [SECOND], "{BULK_ORDER}");
+        assert_eq!(
+            found(&database, waiting.id).unwrap().revision,
+            waiting.revision,
+            "{UNCHANGED_KEEPS_REVISION}"
+        );
+    }
+
+    #[test]
+    fn labels_are_added_to_and_removed_from_several_cards() {
+        let (_temp, database) = open();
+        let tagged = labelled(&database, FIRST, &[LABEL]);
+        let plain = labelled(&database, SECOND, &[OTHER_LABEL]);
+
+        database
+            .change_cards(
+                repository(),
+                &[tagged.id, plain.id],
+                CardsChange::AddLabel(format!(" {LABEL} ")),
+            )
+            .unwrap();
+
+        let added = found(&database, tagged.id).unwrap();
+        assert_eq!(added.labels, [LABEL]);
+        assert_eq!(
+            added.revision, tagged.revision,
+            "{UNCHANGED_KEEPS_REVISION}"
+        );
+        assert_eq!(
+            found(&database, plain.id).unwrap().labels,
+            [OTHER_LABEL, LABEL]
+        );
+
+        database
+            .change_cards(
+                repository(),
+                &[tagged.id, plain.id],
+                CardsChange::RemoveLabel(LABEL.to_owned()),
+            )
+            .unwrap();
+
+        assert!(found(&database, tagged.id).unwrap().labels.is_empty());
+        assert_eq!(found(&database, plain.id).unwrap().labels, [OTHER_LABEL]);
+    }
+
+    #[test]
+    fn several_cards_are_archived_and_restored() {
+        let (_temp, database) = open();
+        let first = card(&database, FIRST);
+        let second = card(&database, SECOND);
+        database
+            .change_cards(repository(), &[first.id], CardsChange::Archive(true))
+            .unwrap();
+        let archived = found(&database, first.id).unwrap();
+
+        database
+            .change_cards(
+                repository(),
+                &[first.id, second.id],
+                CardsChange::Archive(true),
+            )
+            .unwrap();
+
+        assert_eq!(
+            found(&database, first.id).unwrap(),
+            archived,
+            "{UNCHANGED_KEEPS_REVISION}"
+        );
+        assert!(found(&database, second.id).unwrap().archived_at.is_some());
+
+        database
+            .change_cards(
+                repository(),
+                &[first.id, second.id],
+                CardsChange::Archive(false),
+            )
+            .unwrap();
+
+        let board = database.board(repository()).unwrap();
+        assert!(board.cards.iter().all(|card| card.archived_at.is_none()));
+    }
+
+    #[test]
+    fn several_cards_are_deleted() {
+        let (_temp, database) = open();
+        let first = card(&database, FIRST);
+        let second = card(&database, SECOND);
+        card(&database, THIRD);
+
+        database
+            .change_cards(repository(), &[first.id, second.id], CardsChange::Delete)
+            .unwrap();
+
+        assert_eq!(titles(&database, first.lane), [THIRD]);
+    }
+
+    #[test_case(|card, _| (vec![card, CardId::generate()], CardsChange::Delete), |error| matches!(error, BoardError::CardNotFound(_)) ; "an_unknown_card")]
+    #[test_case(|card, lane| (vec![card, CardId::generate()], CardsChange::Move(lane)), |error| matches!(error, BoardError::CardNotFound(_)) ; "a_move_with_an_unknown_card")]
+    #[test_case(|card, _| (vec![card], CardsChange::Move(LaneId::generate())), |error| matches!(error, BoardError::LaneNotFound(_)) ; "an_unknown_lane")]
+    #[test_case(|_, _| (Vec::new(), CardsChange::Delete), |error| matches!(error, BoardError::NoCards) ; "no_cards")]
+    #[test_case(|_, _| ((0..=MAX_BULK_CARDS).map(|_| CardId::generate()).collect(), CardsChange::Delete), |error| matches!(error, BoardError::TooManyCards(_)) ; "too_many_cards")]
+    #[test_case(|card, _| (vec![card], CardsChange::AddLabel(BLANK.to_owned())), |error| matches!(error, BoardError::EmptyLabel) ; "a_blank_label")]
+    fn a_refused_change_to_several_cards_changes_none(
+        attempt: BulkAttempt,
+        refused: fn(&BoardError) -> bool,
+    ) {
+        let (_temp, database) = open();
+        let created = card(&database, FIRST);
+        let todo = lane(&database, 1);
+        let before = database.board(repository()).unwrap();
+
+        let (cards, change) = attempt(created.id, todo);
+        let error = database
+            .change_cards(repository(), &cards, change)
+            .unwrap_err();
+
+        assert!(refused(&error), "{error}");
+        assert_eq!(
+            database.board(repository()).unwrap(),
+            before,
+            "{ALL_OR_NOTHING}"
+        );
+        assert_eq!(
+            database.board_clock(repository()).unwrap(),
+            before.clock,
+            "{FAILED_WRITE_KEEPS_CLOCK}"
         );
     }
 }

@@ -218,7 +218,7 @@ export function installInput(options: {
         if (event.pointerType !== "touch") hover(elementOf(targetOf(event)))
         return
       }
-      if (!enabled() || event.pointerType !== "mouse") return
+      if (!enabled() || event.pointerType === "touch") return
       const node = targetOf(event)
       if (!node || isPicker(node)) return
       const target = aim(node, event.clientX, event.clientY)
