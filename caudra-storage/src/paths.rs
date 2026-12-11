@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 #[cfg(debug_assertions)]
 use std::ffi::OsString;
 use std::fs;
+use std::iter;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -10,6 +11,7 @@ use std::sync::OnceLock;
 
 use etcetera::base_strategy::BaseStrategy;
 
+use crate::projects::PROJECTS_DIR;
 use crate::words::ends_with_phrase;
 
 pub const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
@@ -505,7 +507,31 @@ pub fn tighten_private_dirs() -> Vec<PathBuf> {
     .into_iter()
     .filter(|path| tighten_private_dir(path))
     .cloned()
+    .chain(tighten_project_dirs(&paths.state))
     .collect()
+}
+
+/// The projects directory, each project's state directory, and the directories
+/// directly inside those. A build from before [`crate::StateDir::ensure_subdir`]
+/// set their mode created them with the ambient umask, and a plan below a
+/// group-writable one is refused.
+fn tighten_project_dirs(state: &Path) -> Vec<PathBuf> {
+    let projects = state.join(PROJECTS_DIR);
+    child_dirs(&projects)
+        .flat_map(|project| child_dirs(&project).chain(iter::once(project)))
+        .chain(iter::once(projects))
+        .filter(|dir| tighten_private_dir(dir))
+        .collect()
+}
+
+/// The directories in `dir`, never following a link.
+fn child_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
 }
 
 #[cfg(unix)]
@@ -970,6 +996,45 @@ mod tests {
         assert!(!tighten_private_dir(&planted));
         assert!(!tighten_private_dir(&root.path().join("absent")));
         assert_eq!(mode_of(&elsewhere), GROUP_WRITABLE_MODE);
+    }
+
+    /// An older build left project state group-writable, which refuses every
+    /// plan below it. Startup repairs the project and the directories in it,
+    /// and leaves a linked project and anything deeper alone.
+    #[test]
+    #[cfg(unix)]
+    fn group_writable_project_state_is_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join(PROJECTS_DIR);
+        let project = projects.join("project");
+        let plans = project.join("plans");
+        let deeper = plans.join("deeper");
+        let sound = projects.join("sound");
+        let elsewhere = root.path().join("elsewhere");
+        for dir in [&deeper, &sound, &elsewhere] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, projects.join("linked")).unwrap();
+        for dir in [&projects, &project, &plans, &deeper, &elsewhere] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(GROUP_WRITABLE_MODE)).unwrap();
+        }
+        fs::set_permissions(&sound, fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+
+        let mut tightened = tighten_project_dirs(root.path());
+        tightened.sort();
+
+        assert_eq!(
+            tightened,
+            [projects.clone(), project.clone(), plans.clone()]
+        );
+        assert_eq!(mode_of(&projects), DIRECTORY_MODE);
+        assert_eq!(mode_of(&project), DIRECTORY_MODE);
+        assert_eq!(mode_of(&plans), DIRECTORY_MODE);
+        assert_eq!(mode_of(&deeper), GROUP_WRITABLE_MODE);
+        assert_eq!(mode_of(&elsewhere), GROUP_WRITABLE_MODE);
+        assert!(tighten_project_dirs(root.path()).is_empty());
     }
 
     #[test]
