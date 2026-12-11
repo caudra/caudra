@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use caudra_decision::{QuestionSet, Questions};
 
-use crate::efficiency::tasks::{SIZE, TASK_TYPE};
+use crate::efficiency::tasks::{CAPABILITIES, SIZE, TASK_TYPE};
 
 pub(crate) static PERMISSION: LazyLock<Option<QuestionSet>> =
     LazyLock::new(|| embedded("permission.v1", include_str!("questions/permission.json")));
@@ -89,10 +89,16 @@ pub(crate) static TODO_NUDGE: LazyLock<Option<QuestionSet>> =
 const TASK_OUTCOME_JSON: &str = include_str!("questions/task_outcome.json");
 pub(crate) static TASK_OUTCOME: LazyLock<Option<QuestionSet>> =
     LazyLock::new(|| embedded("task_outcome.v1", TASK_OUTCOME_JSON));
-/// What a subagent run's first turn is asked: the kind and size of its task.
+/// What a subagent run's first turn is asked: the kind and size of its task,
+/// and what it needed of its model.
 pub(crate) static SUBAGENT_TASK: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
     let mut questions: Questions = serde_json::from_str(TASK_OUTCOME_JSON).ok()?;
-    questions.retain(|name, _| [TASK_TYPE, SIZE].contains(&name.as_str()));
+    questions.retain(|name, _| {
+        [TASK_TYPE, SIZE]
+            .iter()
+            .chain(&CAPABILITIES)
+            .any(|kept| kept == name)
+    });
     QuestionSet::new("task_outcome.subagent.v1", questions).ok()
 });
 
@@ -123,7 +129,7 @@ mod tests {
     use crate::decisions::shell_effect::{CHANGES_SYSTEM, WRITES};
     use crate::decisions::skill_candidate::QUESTION as SKILL;
     use crate::decisions::todo_nudge::QUESTION as TODO_LIST;
-    use crate::efficiency::tasks::{ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
+    use crate::efficiency::tasks::{CAPABILITIES, ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
 
     const SET_INVALID: &str = "an embedded question set failed to parse";
 
@@ -150,6 +156,15 @@ mod tests {
         set.as_ref()
             .expect(SET_INVALID)
             .validate_required(required)
+            .unwrap();
+    }
+
+    #[test_case(&TASK_OUTCOME; "task_outcome")]
+    #[test_case(&SUBAGENT_TASK; "subagent_task")]
+    fn every_task_set_asks_each_capability_as_yes_or_no(set: &LazyLock<Option<QuestionSet>>) {
+        set.as_ref()
+            .expect(SET_INVALID)
+            .validate_required(&CAPABILITIES.map(|capability| (capability, QuestionType::Noul)))
             .unwrap();
     }
 }

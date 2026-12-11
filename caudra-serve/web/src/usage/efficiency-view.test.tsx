@@ -6,9 +6,12 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { NodeUsagePage, UsagePage } from "#web/usage/usage-page"
-import { efficiencyPath, type EfficiencyTask, type JudgeSpend } from "@/efficiency/api"
+import { efficiencyPath, type Capability, type EfficiencyTask, type JudgeSpend } from "@/efficiency/api"
 import { efficiencyReport, efficiencyTask } from "@/efficiency/fixture"
-import { API_PRICE, awaitingJudge, BY_MODEL, COVERAGE, INCLUDE_MIXED, mixedLeftOut, NO_MATCHING_TASKS, NO_TASKS, OPEN_SESSION, RECENT_TASKS, SIGNAL_ONLY, SIMILAR_WORK, UNCERTAIN } from "@/efficiency/text"
+import {
+  API_PRICE, awaitingJudge, BY_CAPABILITY, BY_MODEL, CAPABILITY_LABELS, COVERAGE, MEASURED_CAPABILITY, INCLUDE_MIXED, mixedLeftOut, NO_MATCHING_TASKS, NO_TASKS, OPEN_SESSION, RECENT_TASKS, SIGNAL_ONLY, SIMILAR_WORK,
+  UNCERTAIN,
+} from "@/efficiency/text"
 import { EFFICIENCY_UNSUPPORTED } from "@/headless/use-efficiency"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
@@ -141,4 +144,21 @@ test("a model's sheet shows its distributions and recent tasks, marks uncertain 
   expect(sheet.textContent).toContain("ses_other")
   await click(OPEN_SESSION)
   expect(router.state.location.pathname).toBe(`/sessions/${listed}`)
+})
+
+test("a model's sheet shows success and cost per success by capability, and says when a capability comes from measurements", async () => {
+  const unsure = { long_context: null, recall: null, multi_step: null, tool_use: null, writing: null, code_changes: null }
+  await mount(`/nodes/${GPU}/usage?view=efficiency`, {
+    tasks: { [GPU]: [efficiencyTask, { ...efficiencyTask, id: 2, capabilities: unsure, wrote_files: false }, { ...efficiencyTask, id: 3, capabilities: unsure, outcome: "abandoned" }] },
+  })
+  await click(OPUS)
+  const sheet = document.querySelector('[role="dialog"]')!
+  const rows = [...sheet.querySelectorAll(`table[aria-label="${BY_CAPABILITY}"] tbody tr`)]
+  const row = (capability: Capability) => [...rows.find((tr) => tr.querySelector("th")?.textContent === CAPABILITY_LABELS[capability])!.querySelectorAll("td")].map((td) => td.textContent)
+  expect(row("code_changes")[0]).toBe("2")
+  expect(row("code_changes")[3]).toBe("0")
+  expect(row("multi_step")[0]).toBe("1")
+  expect(row("multi_step")[3]).toBe("2")
+  expect(sheet.textContent).toContain(MEASURED_CAPABILITY.code_changes!)
+  expect(sheet.textContent).toContain(MEASURED_CAPABILITY.long_context!)
 })

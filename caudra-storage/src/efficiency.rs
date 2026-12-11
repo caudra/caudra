@@ -5,7 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use rusqlite::{Connection, Params, Row, params};
+use rusqlite::{Connection, Params, Row, Rows, params};
 use serde::{Deserialize, Serialize};
 
 use crate::columns::{UnknownVariant, parse_column, text_enum};
@@ -17,6 +17,11 @@ pub const MAX_TURNS: usize = 100_000;
 pub const MAX_AGE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// Turns recorded between two checks for turns past [`MAX_TURNS`].
 const SURPLUS_PRUNE_EVERY: i64 = 256;
+/// The label a turn that wrote files carries from the moment it is stored.
+pub const FILES_WRITTEN: &str = "files_written";
+pub const YES: &str = "yes";
+pub const NO: &str = "no";
+const CERTAIN: f64 = 1.0;
 const APPEND: &str = "efficiency turn append";
 const JUDGE: &str = "efficiency turn judgement";
 const SETTLE: &str = "efficiency task settle";
@@ -38,6 +43,8 @@ const MODELS_OF: &str = "SELECT purpose, provider, model, effort, subscription, 
     WHERE turn = ?1 ORDER BY purpose, provider, model, effort, subscription";
 const LABELS_OF: &str =
     "SELECT question, label, probability FROM efficiency_labels WHERE turn = ?1 ORDER BY question";
+const TASK_LABELS: &str = "SELECT l.question, l.label, l.probability FROM efficiency_labels l \
+    JOIN efficiency_turns t ON t.id = l.turn WHERE t.task = ?1 ORDER BY t.id, l.question";
 const INSERT_LABEL: &str = "INSERT OR REPLACE INTO efficiency_labels (turn, question, label, \
     probability) VALUES (?1, ?2, ?3, ?4)";
 const MARK_JUDGED: &str = "UPDATE efficiency_turns SET judged_at = ?2, judge_cost = ?3, \
@@ -269,6 +276,8 @@ pub struct TurnRecord {
     pub end: TurnEnd,
     pub tool_calls: u32,
     pub tool_errors: u32,
+    /// It called a tool that writes files.
+    pub wrote_files: bool,
     pub models: Vec<ModelUse>,
 }
 
@@ -538,6 +547,13 @@ impl Efficiency {
         })
     }
 
+    /// The labels of every turn of `task`, oldest turn first, the
+    /// [`FILES_WRITTEN`] ones included.
+    pub fn task_labels(&self, task: i64) -> Result<Vec<Label>, SessionError> {
+        let connection = self.database.connection();
+        labels(connection.prepare_cached(TASK_LABELS)?.query([task])?)
+    }
+
     fn turns_where(
         &self,
         filter: &str,
@@ -588,6 +604,14 @@ pub(crate) fn insert(connection: &Connection, turn: &TurnRecord) -> Result<(), S
         ],
         |row| row.get(0),
     )?;
+    if turn.wrote_files {
+        connection.prepare_cached(INSERT_LABEL)?.execute(params![
+            id,
+            FILES_WRITTEN,
+            YES,
+            CERTAIN
+        ])?;
+    }
     let mut insert_model = connection.prepare_cached(INSERT_MODEL)?;
     for model in &turn.models {
         insert_model.execute(params![
@@ -710,16 +734,10 @@ fn turn_of(connection: &Connection, row: &Row<'_>) -> Result<StoredTurn, Session
             unpriced: model.get(12)?,
         });
     }
-    let mut labels = Vec::new();
-    let mut statement = connection.prepare_cached(LABELS_OF)?;
-    let mut label_rows = statement.query([id])?;
-    while let Some(label) = label_rows.next()? {
-        labels.push(Label {
-            question: label.get(0)?,
-            label: label.get(1)?,
-            probability: label.get(2)?,
-        });
-    }
+    let (written, labels): (Vec<Label>, Vec<Label>) =
+        labels(connection.prepare_cached(LABELS_OF)?.query([id])?)?
+            .into_iter()
+            .partition(|label| label.question == FILES_WRITTEN);
     Ok(StoredTurn {
         id,
         record: TurnRecord {
@@ -737,12 +755,25 @@ fn turn_of(connection: &Connection, row: &Row<'_>) -> Result<StoredTurn, Session
             end: parse_column(row, 9, "end_reason")?,
             tool_calls: row.get("tool_calls")?,
             tool_errors: row.get("tool_errors")?,
+            wrote_files: !written.is_empty(),
             models,
         },
         rewound_at_ms: optional_unsigned(row, 12, "rewound_at")?,
         judged_at_ms: optional_unsigned(row, 13, "judged_at")?,
         labels,
     })
+}
+
+fn labels(mut rows: Rows<'_>) -> Result<Vec<Label>, SessionError> {
+    let mut labels = Vec::new();
+    while let Some(label) = rows.next()? {
+        labels.push(Label {
+            question: label.get(0)?,
+            label: label.get(1)?,
+            probability: label.get(2)?,
+        });
+    }
+    Ok(labels)
 }
 
 fn task_of(row: &Row<'_>) -> Result<StoredTask, SessionError> {
@@ -823,9 +854,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CloseReason, Efficiency, Label, MAX_AGE, ModelUse, OutcomeSource, Settlement, StoredTask,
-        StoredTurn, TaskKind, TaskOutcome, TaskRange, TaskRecord, TaskType, TurnEnd, TurnOrigin,
-        TurnRecord, UsagePurpose, mark_rewound,
+        CERTAIN, CloseReason, Efficiency, FILES_WRITTEN, Label, MAX_AGE, ModelUse, NO,
+        OutcomeSource, Settlement, StoredTask, StoredTurn, TaskKind, TaskOutcome, TaskRange,
+        TaskRecord, TaskType, TurnEnd, TurnOrigin, TurnRecord, UsagePurpose, YES, mark_rewound,
     };
     use crate::StateDir;
     use crate::deferred::{self, DeferredRow};
@@ -895,6 +926,7 @@ mod tests {
             end: TurnEnd::Finished,
             tool_calls: 7,
             tool_errors: 1,
+            wrote_files: false,
             models: vec![
                 usage(UsagePurpose::Chat, MODEL),
                 usage(UsagePurpose::Compaction, OTHER_MODEL),
@@ -947,14 +979,16 @@ mod tests {
         }
     }
 
-    #[test_case(TurnEnd::Finished, TurnOrigin::User; "finished prompt")]
-    #[test_case(TurnEnd::Steered, TurnOrigin::Steer; "steered message")]
-    #[test_case(TurnEnd::MaxSteps, TurnOrigin::Automatic; "automatic run out of steps")]
-    fn deferred_turns_round_trip(end: TurnEnd, origin: TurnOrigin) {
+    #[test_case(TurnEnd::Finished, TurnOrigin::User, false; "finished prompt")]
+    #[test_case(TurnEnd::Finished, TurnOrigin::User, true; "prompt that wrote files")]
+    #[test_case(TurnEnd::Steered, TurnOrigin::Steer, false; "steered message")]
+    #[test_case(TurnEnd::MaxSteps, TurnOrigin::Automatic, false; "automatic run out of steps")]
+    fn deferred_turns_round_trip(end: TurnEnd, origin: TurnOrigin, wrote_files: bool) {
         let (_temp, dir) = state();
         let record = TurnRecord {
             end,
             origin,
+            wrote_files,
             ..turn(SessionId::generate(), START)
         };
         deferred::hold(&dir, DeferredRow::EfficiencyTurn(record.clone()));
@@ -970,6 +1004,7 @@ mod tests {
         assert_eq!(stored[0].record, record);
         assert_eq!(stored[0].rewound_at_ms, None);
         assert_eq!(stored[0].judged_at_ms, None);
+        assert!(stored[0].labels.is_empty());
     }
 
     #[test]
@@ -1179,6 +1214,67 @@ mod tests {
         .unwrap();
 
         assert_eq!(store.awaiting_judge().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_task_reads_the_labels_of_its_own_turns_and_the_files_they_wrote() {
+        let (_temp, dir) = state();
+        let store = Efficiency::open(&dir).unwrap();
+        let session = SessionId::generate();
+        store
+            .append(&TurnRecord {
+                wrote_files: true,
+                ..turn(session, START)
+            })
+            .unwrap();
+        store.append(&turn(session, START + TURN_MS)).unwrap();
+        store.append(&turn(session, START + 2 * TURN_MS)).unwrap();
+        let turns = store.unsettled().unwrap();
+        let judged = |turn: &StoredTurn, label: &str| {
+            let labels = [Label {
+                question: NEXT_PROMPT.into(),
+                label: label.into(),
+                probability: PROBABILITY,
+            }];
+            store
+                .record_judgement(turn.id, &labels, None, 0, START)
+                .unwrap();
+            labels[0].clone()
+        };
+        let first = judged(&turns[0], CORRECTION);
+        let second = judged(&turns[1], NO);
+        judged(&turns[2], YES);
+        let ids = store
+            .settle(
+                &[
+                    Settlement::Task {
+                        task: Box::new(task(session)),
+                        turns: vec![turns[0].id, turns[1].id],
+                    },
+                    Settlement::Task {
+                        task: Box::new(task(session)),
+                        turns: vec![turns[2].id],
+                    },
+                ],
+                START,
+            )
+            .unwrap();
+
+        let labels = store.task_labels(ids[0]).unwrap();
+
+        let written = Label {
+            question: FILES_WRITTEN.into(),
+            label: YES.into(),
+            probability: CERTAIN,
+        };
+        assert_eq!(labels, [written, first, second]);
+        assert!(turns[0].record.wrote_files);
+        assert!(
+            !turns[0]
+                .labels
+                .iter()
+                .any(|label| label.question == FILES_WRITTEN)
+        );
     }
 
     #[test]

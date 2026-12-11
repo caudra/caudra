@@ -1,5 +1,5 @@
-import { MAX_TASK_ROWS, type TaskKind, type TaskType } from "@/efficiency/api"
-import { MIN_STRATUM_TASKS, type Metric, type SizeBucket, type TokenPart } from "@/efficiency/model"
+import { MAX_TASK_ROWS, type Capability, type TaskKind, type TaskType } from "@/efficiency/api"
+import { CONFIDENT, LONG_CONTEXT_INPUT, MIN_STRATUM_TASKS, type Metric, type SizeBucket, type TokenPart } from "@/efficiency/model"
 import { formatCost, formatCount } from "@/usage/format"
 
 export const LOADING_TASKS = "Loading tasks…"
@@ -18,6 +18,11 @@ export const INCLUDE_MIXED = "Include mixed"
 export const INCLUDE_MIXED_DETAIL = "Counts tasks where no single model wrote most of the output."
 export const ALL_TYPES = "All types"
 export const ALL_SIZES = "All sizes"
+export const ALL_CAPABILITIES = "All capabilities"
+export const CAPABILITY = "Capability"
+export const BY_CAPABILITY = "By capability"
+export const BY_CAPABILITY_NOTE = `A task needed a capability when the judge was at least ${CONFIDENT * 100}% sure of it for one of its turns. Unknown counts the tasks it was unsure about.`
+export const UNKNOWN = "Unknown"
 export const SCOPE = "Scope"
 export const TYPE = "Type"
 export const SIZE = "Size"
@@ -55,6 +60,14 @@ export const TOKEN_LABELS: Record<TokenPart, string> = { input: "Input", cache_r
 export const METRIC_LABELS: Record<Metric, string> = {
   turns: "Turns", steps: "Steps", tool_calls: "Tool calls", input: "Uncached input", cache_read: "Cache read", cache_write: "Cache write",
   output: "Output", reasoning: "Reasoning", reasoning_share: "Reasoning share", duration: "Duration",
+}
+export const CAPABILITY_LABELS: Record<Capability, string> = {
+  long_context: "Long-context reading", recall: "Recall of facts", multi_step: "Multi-step reasoning or math", tool_use: "Work across tools or apps",
+  writing: "Writing a deliverable", code_changes: "Code changes",
+}
+export const MEASURED_CAPABILITY: Partial<Record<Capability, string>> = {
+  long_context: `The judge was unsure about long-context reading on most tasks, so a task counts as reading a long context when it had at least ${LONG_CONTEXT_INPUT.toLocaleString("en")} uncached input tokens.`,
+  code_changes: "The judge was unsure about code changes on most tasks, so a task counts as changing code when it called a tool that writes files.",
 }
 export const OUTCOME_LABELS = { confirmed: "Succeeded", silent: "Succeeded (silent)", abandoned: "Abandoned" } as const
 

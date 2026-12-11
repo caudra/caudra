@@ -3,8 +3,8 @@ import { expect, test } from "bun:test"
 import type { EfficiencyTask } from "@/efficiency/api"
 import { efficiencyTask } from "@/efficiency/fixture"
 import {
-  bootstrapMedian, costOf, distribution, filterTasks, groupTasks, judgeTotal, MIN_STRATUM_TASKS, paretoFront, signalOnly, sizeBucket, standardize, strataTable, summarize,
-  tokensPerTask, wilson,
+  bootstrapMedian, capabilityTable, costOf, distribution, filterTasks, groupTasks, judgeTotal, LONG_CONTEXT_INPUT, MIN_STRATUM_TASKS, paretoFront, readCapabilities, signalOnly,
+  sizeBucket, standardize, strataTable, summarize, tokensPerTask, wilson,
 } from "@/efficiency/model"
 
 const task = (change: Partial<EfficiencyTask> = {}): EfficiencyTask => ({ ...efficiencyTask, ...change })
@@ -58,10 +58,41 @@ test("first try needs success with no correction, and cost leaves out tasks with
 test("tasks group by model and effort, largest first, and mixed tasks stay out unless asked", () => {
   const all = [task({ effort: "low" }), task(), task(), task({ mixed: true }), task({ size: 1, task_type: "bug_fix" })]
   expect(groupTasks(all).map((g) => [g.effort, g.tasks.length])).toEqual([["high", 4], ["low", 1]])
-  expect(filterTasks(all, { type: null, size: null, includeMixed: false })).toHaveLength(4)
-  expect(filterTasks(all, { type: null, size: null, includeMixed: true })).toHaveLength(5)
-  expect(filterTasks(all, { type: "bug_fix", size: "small", includeMixed: false })).toHaveLength(1)
+  expect(filterTasks(all, { type: null, size: null, capability: null, includeMixed: false })).toHaveLength(4)
+  expect(filterTasks(all, { type: null, size: null, capability: null, includeMixed: true })).toHaveLength(5)
+  expect(filterTasks(all, { type: "bug_fix", size: "small", capability: null, includeMixed: false })).toHaveLength(1)
   expect([1, 2, 3, 4, 5, null].map(sizeBucket)).toEqual(["small", "small", "medium", "large", "large", null])
+})
+
+const unsure = { long_context: null, recall: null, multi_step: null, tool_use: null, writing: null, code_changes: null }
+
+test("a capability the judge was sure of on most tasks keeps its labels, and only a yes counts", () => {
+  const all = [
+    task(), task({ capabilities: { ...efficiencyTask.capabilities, multi_step: false, code_changes: false } }),
+    task({ capabilities: unsure, input: LONG_CONTEXT_INPUT, wrote_files: false }),
+  ]
+  const { has, measured } = readCapabilities(all)
+  expect(measured).toEqual([])
+  expect(all.map((t) => has(t, "code_changes"))).toEqual([true, false, null])
+  expect(filterTasks(all, { type: null, size: null, capability: "multi_step", includeMixed: false }, has)).toHaveLength(1)
+  expect(filterTasks(all, { type: null, size: null, capability: "recall", includeMixed: false }, has)).toHaveLength(0)
+})
+
+test("where the judge was mostly unsure, long context comes from uncached input and code changes from file writes", () => {
+  const all = [task(), task({ capabilities: unsure, input: LONG_CONTEXT_INPUT, wrote_files: false }), task({ capabilities: unsure })]
+  const { has, measured } = readCapabilities(all)
+  expect(measured).toEqual(["long_context", "code_changes"])
+  expect(all.map((t) => has(t, "long_context"))).toEqual([false, true, false])
+  expect(all.map((t) => has(t, "code_changes"))).toEqual([true, false, true])
+  expect(all.map((t) => has(t, "recall"))).toEqual([null, null, null])
+})
+
+test("the capability table counts the tasks that needed each one, their success, and their cost per success", () => {
+  const all = [task({ cost: 1 }), task({ cost: 3, outcome: "abandoned" }), task({ capabilities: unsure })]
+  const rows = Object.fromEntries(capabilityTable(all).map((row) => [row.capability, row]))
+  expect(rows.code_changes).toMatchObject({ n: 2, unknown: 1, costPerSucceeded: 4 })
+  expect(rows.code_changes!.success!.value).toBe(0.5)
+  expect(rows.writing).toMatchObject({ n: 0, unknown: 1, success: null, costPerSucceeded: null })
 })
 
 test("on similar work weighs each group by the pooled mix of strata every group covers", () => {

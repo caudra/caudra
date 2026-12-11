@@ -9,6 +9,8 @@ const usd = z.number().nonnegative()
 
 export const TASK_KINDS = ["main", "subagent"] as const
 export const TASK_TYPES = ["bug_fix", "feature", "refactor", "question", "research", "review", "ops"] as const
+/** What a task asked of its model, each a yes or no question the judge answers. */
+export const CAPABILITIES = ["long_context", "recall", "multi_step", "tool_use", "writing", "code_changes"] as const
 export const MIN_TASK_SIZE = 1
 export const MAX_TASK_SIZE = 5
 /** Newest tasks one answer carries. */
@@ -23,6 +25,7 @@ export const efficiencyTaskSchema = z.object({
   cwd: z.string(), project: z.string(), steps: count, tool_calls: count, tool_errors: count,
   input: count, cache_read: count, cache_write: count, output: count, reasoning: count,
   cost: usd, unpriced: count, subscription: z.boolean(), subagent_cost: usd, compaction_cost: usd, duration_ms: count,
+  capabilities: z.record(z.string(), z.boolean().nullable()).default({}), wrote_files: z.boolean().default(false),
 })
 export const judgeSpendSchema = z.object({ turns: count, cost: usd, tokens: count, unpriced: count, awaiting: count })
 export const efficiencyReportSchema = z.object({
@@ -31,6 +34,7 @@ export const efficiencyReportSchema = z.object({
 
 export type TaskKind = (typeof TASK_KINDS)[number]
 export type TaskType = (typeof TASK_TYPES)[number]
+export type Capability = (typeof CAPABILITIES)[number]
 export type EfficiencyTask = z.infer<typeof efficiencyTaskSchema>
 export type JudgeSpend = z.infer<typeof judgeSpendSchema>
 export type EfficiencyReport = z.infer<typeof efficiencyReportSchema>

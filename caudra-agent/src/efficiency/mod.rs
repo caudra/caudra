@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use caudra_config::FILE_WRITE_TOOLS;
 use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::deferred::{self, DeferredRow};
@@ -63,6 +64,7 @@ pub struct TurnMeter {
     effort: String,
     tool_calls: u32,
     tool_errors: u32,
+    wrote_files: bool,
     models: Vec<ModelUse>,
 }
 
@@ -84,6 +86,7 @@ impl TurnMeter {
             effort: String::new(),
             tool_calls: 0,
             tool_errors: 0,
+            wrote_files: false,
             models: Vec::new(),
         }
     }
@@ -97,7 +100,10 @@ impl TurnMeter {
             AgentEvent::MessageStarted { thinking, .. } => {
                 self.effort = thinking.clone().unwrap_or_default();
             }
-            AgentEvent::ToolStart(_) => self.tool_calls += 1,
+            AgentEvent::ToolStart(start) => {
+                self.tool_calls += 1;
+                self.wrote_files |= FILE_WRITE_TOOLS.contains(&start.tool.as_ref());
+            }
             AgentEvent::ToolDone(done) if done.is_error => self.tool_errors += 1,
             AgentEvent::TurnComplete(turn) => self.add_request(turn),
             _ => {}
@@ -168,6 +174,7 @@ impl TurnMeter {
             end,
             tool_calls: self.tool_calls,
             tool_errors: self.tool_errors,
+            wrote_files: self.wrote_files,
             models: self.models,
         }
     }

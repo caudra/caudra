@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
@@ -5,8 +6,9 @@ use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use caudra_agent::efficiency::tasks::capabilities;
 use caudra_storage::efficiency::{
-    Efficiency, JudgeSpend, StoredTask, TaskKind, TaskRange, TaskRecord,
+    Efficiency, FILES_WRITTEN, JudgeSpend, StoredTask, TaskKind, TaskRange, TaskRecord,
 };
 use caudra_storage::sessions::{SessionError, private_sessions};
 use caudra_storage::usage_place::place;
@@ -85,6 +87,11 @@ struct Row {
     #[serde(flatten)]
     task: StoredTask,
     project: String,
+    /// Whether the task needed each capability, `null` when the judge was
+    /// unsure.
+    capabilities: BTreeMap<&'static str, Option<bool>>,
+    /// Some turn of the task called a tool that writes files.
+    wrote_files: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -136,16 +143,21 @@ async fn report(
                     .as_deref()
                     .is_none_or(|project| place(&task.cwd).project == project)
         };
-        let mut tasks: Vec<Row> = store
-            .tasks(&range, MAX_TASK_ROWS + 1, shown)?
+        let mut stored = store.tasks(&range, MAX_TASK_ROWS + 1, shown)?;
+        let truncated = stored.len() > MAX_TASK_ROWS;
+        stored.truncate(MAX_TASK_ROWS);
+        let tasks = stored
             .into_iter()
-            .map(|task| Row {
-                project: place(&task.task.cwd).project.clone(),
-                task,
+            .map(|task| {
+                let labels = store.task_labels(task.id)?;
+                Ok(Row {
+                    project: place(&task.task.cwd).project.clone(),
+                    capabilities: capabilities(&labels),
+                    wrote_files: labels.iter().any(|label| label.question == FILES_WRITTEN),
+                    task,
+                })
             })
-            .collect();
-        let truncated = tasks.len() > MAX_TASK_ROWS;
-        tasks.truncate(MAX_TASK_ROWS);
+            .collect::<Result<_, EfficiencyError>>()?;
         Ok(Json(Report {
             version: EFFICIENCY_VERSION,
             from: params.from,
@@ -172,11 +184,12 @@ fn millis(seconds: i64) -> Result<u64, EfficiencyError> {
 mod tests {
     use std::error::Error;
 
+    use caudra_agent::efficiency::tasks::{CODE_CHANGES, LONG_CONTEXT, WRITING};
     use caudra_storage::efficiency::{
-        CloseReason, Efficiency, OutcomeSource, Settlement, TaskKind, TaskOutcome, TaskRecord,
-        TaskType,
+        CloseReason, Efficiency, Label, NO, OutcomeSource, Settlement, TaskKind, TaskOutcome,
+        TaskRecord, TaskType, TurnEnd, TurnOrigin, TurnRecord, YES,
     };
-    use caudra_storage::id::SessionId;
+    use caudra_storage::id::{MessageId, SessionId};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionLease};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
@@ -193,7 +206,9 @@ mod tests {
     const FROM: i64 = 1_000;
     const TO: i64 = 2_000;
     const COST: f64 = 0.5;
-    const ROW_FIELDS: [&str; 34] = [
+    const SURE: f64 = 0.9;
+    const UNSURE: f64 = 0.6;
+    const ROW_FIELDS: [&str; 36] = [
         "id",
         "session_id",
         "kind",
@@ -228,6 +243,8 @@ mod tests {
         "subagent_cost",
         "compaction_cost",
         "duration_ms",
+        "capabilities",
+        "wrote_files",
     ];
 
     fn request(server: &TestServer, path: &str) -> Reply {
@@ -378,6 +395,69 @@ mod tests {
         let report = send(&server, &format!("{EFFICIENCY_PATH}?from={FROM}&to={TO}"))?;
 
         assert_eq!(closed(&report), vec![FROM + 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_reports_what_its_turns_needed_and_whether_they_wrote_files()
+    -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        let store = Efficiency::open(&server.state_dir)?;
+        let settlement = task(TaskKind::Main, FROM + 1, CWD);
+        let Settlement::Task { task: record, .. } = &settlement else {
+            return Err("no task".into());
+        };
+        let at = u64::try_from(FROM * MS_PER_SECOND)?;
+        store.append(&TurnRecord {
+            session_id: record.session_id,
+            prompt_id: MessageId::generate(),
+            invocation_id: None,
+            parent_prompt: None,
+            started_at_ms: at,
+            ended_at_ms: at,
+            cwd: CWD.into(),
+            origin: TurnOrigin::User,
+            end: TurnEnd::Finished,
+            tool_calls: 1,
+            tool_errors: 0,
+            wrote_files: true,
+            models: Vec::new(),
+        })?;
+        let turn = store.unsettled()?[0].id;
+        let label = |question: &str, label: &str, probability| Label {
+            question: question.into(),
+            label: label.into(),
+            probability,
+        };
+        store.record_judgement(
+            turn,
+            &[
+                label(CODE_CHANGES, YES, SURE),
+                label(LONG_CONTEXT, NO, UNSURE),
+                label(WRITING, NO, SURE),
+            ],
+            None,
+            0,
+            at,
+        )?;
+        let Settlement::Task { task: record, .. } = settlement else {
+            return Err("no task".into());
+        };
+        store.settle(
+            &[Settlement::Task {
+                task: record,
+                turns: vec![turn],
+            }],
+            at,
+        )?;
+
+        let report = send(&server, &format!("{EFFICIENCY_PATH}?from={FROM}&to={TO}"))?;
+
+        let row = &report["tasks"][0];
+        assert_eq!(row["wrote_files"], true);
+        assert_eq!(row["capabilities"][CODE_CHANGES], true);
+        assert_eq!(row["capabilities"][WRITING], false);
+        assert_eq!(row["capabilities"][LONG_CONTEXT], Value::Null);
         Ok(())
     }
 

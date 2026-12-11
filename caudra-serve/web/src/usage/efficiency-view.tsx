@@ -13,10 +13,13 @@ import { EfficiencyDetail } from "#web/usage/efficiency-detail"
 import { costText, intervalText, numberText, RateCell, Ranged } from "#web/usage/efficiency-parts"
 import { StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
 import { useUsageAddress } from "#web/usage/usage-view"
-import { TASK_KINDS, TASK_TYPES, type TaskKind, type TaskType } from "@/efficiency/api"
-import { distribution, filterTasks, groupTasks, judgeTotal, METRICS, signalOnly, SIZE_BUCKETS, standardize, summarize, type Group, type SizeBucket, type Standardized, type Summary } from "@/efficiency/model"
+import { CAPABILITIES, TASK_KINDS, TASK_TYPES, type Capability, type TaskKind, type TaskType } from "@/efficiency/api"
 import {
-  ALL_SIZES, ALL_TYPES, API_PRICE, API_PRICES, awaitingJudge, BY_MODEL, NODE_UNAVAILABLE, CORRECTIONS, COST_PER_SUCCESS, COST_PER_TASK, COVERAGE, FIRST_TRY, groupLabel, INCLUDE_MIXED, INCLUDE_MIXED_DETAIL,
+  distribution, filterTasks, groupTasks, judgeTotal, METRICS, readCapabilities, signalOnly, SIZE_BUCKETS, standardize, summarize, type Group, type SizeBucket, type Standardized,
+  type Summary,
+} from "@/efficiency/model"
+import {
+  ALL_CAPABILITIES, ALL_SIZES, ALL_TYPES, CAPABILITY, CAPABILITY_LABELS, MEASURED_CAPABILITY, API_PRICE, API_PRICES, awaitingJudge, BY_MODEL, NODE_UNAVAILABLE, CORRECTIONS, COST_PER_SUCCESS, COST_PER_TASK, COVERAGE, FIRST_TRY, groupLabel, INCLUDE_MIXED, INCLUDE_MIXED_DETAIL,
   judgeSpend, judgeUnpriced, KIND_LABELS, LOADING_TASKS, mixedLeftOut, MODEL, NO_MATCHING_TASKS, NO_SIMILAR_WORK, NO_TASKS, SCOPE, SIGNAL_ONLY, SIMILAR_DETAIL, SIMILAR_WORK, SIZE,
   SIZE_LABELS, SUCCESS, TABLE_NOTE, TASKS, TASKS_PER_DOLLAR, TURNS, truncated, TYPE, TYPE_LABELS, unpricedTasks,
 } from "@/efficiency/text"
@@ -109,6 +112,7 @@ export function EfficiencyView({ only }: { only?: NodeId }) {
   const [kind, setKind] = useState<TaskKind>(DEFAULT_KIND)
   const [type, setType] = useState<TaskType | null>(null)
   const [size, setSize] = useState<SizeBucket | null>(null)
+  const [capability, setCapability] = useState<Capability | null>(null)
   const [includeMixed, setIncludeMixed] = useState(false)
   const [similar, setSimilar] = useState(false)
   const [selected, select] = useState<string | null>(null)
@@ -116,7 +120,8 @@ export function EfficiencyView({ only }: { only?: NodeId }) {
   const { nodes, total, error } = useEfficiency(only, usePageVisible(), { range, kind, project: search.project })
   const included = nodes?.filter((row) => row.problem === null) ?? []
   const tasks = fleetTasks(included)
-  const anyMix = filterTasks(tasks, { type, size, includeMixed: true })
+  const capabilities = readCapabilities(tasks)
+  const anyMix = filterTasks(tasks, { type, size, capability, includeMixed: true }, capabilities.has)
   const shown = includeMixed ? anyMix : anyMix.filter((t) => !t.mixed)
   const compared = groupTasks(shown).map((group) => ({ group, summary: summarize(group.tasks) }))
   const standardized = similar ? standardize(compared.map(({ group }) => group)) : null
@@ -137,6 +142,7 @@ export function EfficiencyView({ only }: { only?: NodeId }) {
         <Picker label={PROJECT} value={search.project ?? null} all={ALL_PROJECTS} options={projects.map((project) => [project, baseName(project)] as const)} onChange={(project) => change({ project: project ?? undefined, worktree: undefined })} />
         <Picker label={TYPE} value={type} all={ALL_TYPES} options={TASK_TYPES.map((shownType) => [shownType, TYPE_LABELS[shownType]] as const)} onChange={setType} />
         <Picker label={SIZE} value={size} all={ALL_SIZES} options={SIZE_BUCKETS.map((bucket) => [bucket, SIZE_LABELS[bucket]] as const)} onChange={setSize} />
+        <Picker label={CAPABILITY} value={capability} all={ALL_CAPABILITIES} options={CAPABILITIES.map((shown) => [shown, CAPABILITY_LABELS[shown]] as const)} onChange={setCapability} />
         <Toggle label={INCLUDE_MIXED} detail={INCLUDE_MIXED_DETAIL} checked={includeMixed} onChange={setIncludeMixed} />
         <Toggle label={SIMILAR_WORK} detail={SIMILAR_DETAIL} checked={similar} onChange={setSimilar} />
       </div>
@@ -160,6 +166,7 @@ export function EfficiencyView({ only }: { only?: NodeId }) {
               !includeMixed && anyMix.length > shown.length && <p key="mixed">{mixedLeftOut(anyMix.length - shown.length)}</p>,
               unpriced > 0 && <p key="unpriced">{unpricedTasks(unpriced)}</p>,
               compared.some(({ summary }) => summary.subscription) && <p key="subscription">{API_PRICES}</p>,
+              capability && capabilities.measured.includes(capability) && <p key="measured">{MEASURED_CAPABILITY[capability]}</p>,
             ]}</Notes>
           </CardContent>
         </Card>
@@ -168,7 +175,7 @@ export function EfficiencyView({ only }: { only?: NodeId }) {
       {included.length > 0 && <p className="text-xs text-muted-foreground" data-testid="efficiency-judge">
         {[judgeSpend(judge.turns, judge.cost, judge.tokens), judge.unpriced > 0 && judgeUnpriced(judge.unpriced), judge.awaiting > 0 && awaitingJudge(judge.awaiting)].filter(Boolean).join(" ")}
       </p>}
-      {open && <EfficiencyDetail key={open.group.key} group={open.group} summary={open.summary} aggregate={aggregate} close={() => select(null)} />}
+      {open && <EfficiencyDetail key={open.group.key} group={open.group} summary={open.summary} aggregate={aggregate} capabilities={capabilities} close={() => select(null)} />}
     </div>
   )
 }

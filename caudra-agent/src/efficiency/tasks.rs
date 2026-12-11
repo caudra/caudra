@@ -7,8 +7,8 @@ use std::mem;
 use std::time::Duration;
 
 use caudra_storage::efficiency::{
-    CloseReason, Label, ModelUse, OutcomeSource, Settlement, StoredTurn, TaskKind, TaskOutcome,
-    TaskRecord, TaskType, TurnEnd, TurnOrigin, UsagePurpose,
+    CloseReason, Label, ModelUse, NO, OutcomeSource, Settlement, StoredTurn, TaskKind, TaskOutcome,
+    TaskRecord, TaskType, TurnEnd, TurnOrigin, UsagePurpose, YES,
 };
 
 /// A task whose last turn ended this long ago, with no prompt since, is
@@ -34,6 +34,22 @@ pub const FINISHED: &str = "finished";
 pub const ASKED_QUESTION: &str = "asked_question";
 pub const GAVE_UP: &str = "gave_up";
 pub const STALLED: &str = "stalled";
+pub const LONG_CONTEXT: &str = "long_context";
+pub const RECALL: &str = "recall";
+pub const MULTI_STEP: &str = "multi_step";
+pub const TOOL_USE: &str = "tool_use";
+pub const WRITING: &str = "writing";
+pub const CODE_CHANGES: &str = "code_changes";
+/// What a task asked of its model, each a yes or no question the judge
+/// answers for every turn it judges.
+pub const CAPABILITIES: [&str; 6] = [
+    LONG_CONTEXT,
+    RECALL,
+    MULTI_STEP,
+    TOOL_USE,
+    WRITING,
+    CODE_CHANGES,
+];
 
 /// The output a model wrote in a task, all of it and by thinking level.
 type Written<'a> = (u64, BTreeMap<&'a str, u64>);
@@ -513,6 +529,31 @@ fn driver<'a>(uses: impl Iterator<Item = &'a ModelUse>) -> (String, String, Stri
     (provider.into(), model.into(), effort.into(), mixed)
 }
 
+/// Whether a task needed each capability, from the labels of its turns: yes
+/// when the judge said so confidently of any turn, no when it confidently
+/// said no of every turn it answered for, and unknown otherwise.
+pub fn capabilities(labels: &[Label]) -> BTreeMap<&'static str, Option<bool>> {
+    let sure =
+        |label: &Label, answer: &str| label.label == answer && label.probability >= CONFIDENT;
+    CAPABILITIES
+        .into_iter()
+        .map(|capability| {
+            let answers: Vec<&Label> = labels
+                .iter()
+                .filter(|label| label.question == capability)
+                .collect();
+            let needed = if answers.iter().any(|label| sure(label, YES)) {
+                Some(true)
+            } else if !answers.is_empty() && answers.iter().all(|label| sure(label, NO)) {
+                Some(false)
+            } else {
+                None
+            };
+            (capability, needed)
+        })
+        .collect()
+}
+
 fn label<'a>(turn: &'a StoredTurn, question: &str) -> Option<&'a Label> {
     turn.labels.iter().find(|label| label.question == question)
 }
@@ -535,15 +576,16 @@ mod tests {
     use std::time::Duration;
 
     use caudra_storage::efficiency::{
-        CloseReason, Label, ModelUse, OutcomeSource, Settlement, StoredTurn, TaskKind, TaskOutcome,
-        TaskRecord, TurnEnd, TurnOrigin, TurnRecord, UsagePurpose,
+        CloseReason, Label, ModelUse, NO, OutcomeSource, Settlement, StoredTurn, TaskKind,
+        TaskOutcome, TaskRecord, TurnEnd, TurnOrigin, TurnRecord, UsagePurpose, YES,
     };
     use caudra_storage::id::{MessageId, SessionId};
     use test_case::test_case;
 
     use super::{
-        ACCEPTANCE, Assembly, CORRECTION, ENDING, FINISHED, GAVE_UP, JUDGE_PATIENCE, NEW_REQUEST,
-        NEXT_PROMPT, RunSpend, SIZE, STALLED, TASK_QUIET, TASK_TYPE,
+        ACCEPTANCE, Assembly, CAPABILITIES, CODE_CHANGES, CORRECTION, ENDING, FINISHED, GAVE_UP,
+        JUDGE_PATIENCE, LONG_CONTEXT, NEW_REQUEST, NEXT_PROMPT, RunSpend, SIZE, STALLED,
+        TASK_QUIET, TASK_TYPE, capabilities,
     };
 
     const PROVIDER: &str = "anthropic";
@@ -611,6 +653,7 @@ mod tests {
                     end,
                     tool_calls: 3,
                     tool_errors: 1,
+                    wrote_files: false,
                     models: vec![used(MODEL, OUTPUT)],
                 },
                 rewound_at_ms: None,
@@ -1007,5 +1050,32 @@ mod tests {
             .collect();
 
         assert_eq!(ready, [turns.turns[0].id]);
+    }
+
+    #[test_case(&[(YES, UNSURE), (YES, SURE), (NO, SURE)], Some(true); "any_confident_yes")]
+    #[test_case(&[(NO, SURE), (NO, SURE)], Some(false); "every_answer_a_confident_no")]
+    #[test_case(&[(NO, SURE), (NO, UNSURE)], None; "an_unsure_no_is_unknown")]
+    #[test_case(&[(YES, UNSURE)], None; "an_unsure_yes_is_unknown")]
+    #[test_case(&[], None; "never_asked")]
+    fn a_task_needs_a_capability_when_any_turn_confidently_did(
+        answers: &[(&str, f64)],
+        expected: Option<bool>,
+    ) {
+        let label = |question: &str, (label, probability): (&str, f64)| Label {
+            question: question.into(),
+            label: label.into(),
+            probability,
+        };
+        let labels: Vec<Label> = answers
+            .iter()
+            .map(|answer| label(LONG_CONTEXT, *answer))
+            .chain([label(CODE_CHANGES, (YES, SURE))])
+            .collect();
+
+        let found = capabilities(&labels);
+
+        assert_eq!(found.len(), CAPABILITIES.len());
+        assert_eq!(found[LONG_CONTEXT], expected);
+        assert_eq!(found[CODE_CHANGES], Some(true));
     }
 }

@@ -4,9 +4,10 @@ import { Badge } from "#web/components/ui/badge"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { costText, intervalText, metricText, numberText, RateCell, SessionLink } from "#web/usage/efficiency-parts"
 import { formatTime } from "@/devices/text"
-import { distributions, METRICS, sizeBucket, strataTable, type Group, type Metric, type Summary } from "@/efficiency/model"
+import { capabilityTable, distributions, METRICS, sizeBucket, strataTable, type Group, type HasCapability, type Metric, type Summary } from "@/efficiency/model"
+import type { Capability } from "@/efficiency/api"
 import {
-  API_PRICES, BY_TYPE_AND_SIZE, CORRECTIONS, COST_PER_SUCCESS, COST_PER_TASK, DISTRIBUTIONS, FIRST_TRY, groupLabel, INTERVAL, MEDIAN, METRIC, METRIC_LABELS,
+  API_PRICES, BY_CAPABILITY, BY_CAPABILITY_NOTE, BY_TYPE_AND_SIZE, CAPABILITY, CAPABILITY_LABELS, MEASURED_CAPABILITY, UNKNOWN, CORRECTIONS, COST_PER_SUCCESS, COST_PER_TASK, DISTRIBUTIONS, FIRST_TRY, groupLabel, INTERVAL, MEDIAN, METRIC, METRIC_LABELS,
   OUTCOME_LABELS, P90, RECENT_TASKS, SIZE_LABELS, SUCCESS, succeededSplit, TASKS, TYPE, TYPE_LABELS, UNCERTAIN, UNCERTAIN_DETAIL, unpricedTasks,
 } from "@/efficiency/text"
 import type { FleetTask } from "@/headless/use-efficiency"
@@ -30,9 +31,12 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 }
 
 /** One model and effort: its outcomes, per-task distributions, mix of work, and latest tasks. */
-export function EfficiencyDetail({ group, summary, aggregate, close }: { group: Group<FleetTask>; summary: Summary; aggregate: boolean; close: () => void }) {
+export function EfficiencyDetail({ group, summary, aggregate, capabilities, close }: {
+  group: Group<FleetTask>; summary: Summary; aggregate: boolean; capabilities: { has: HasCapability; measured: Capability[] }; close: () => void
+}) {
   const spread = distributions(group.tasks)
   const strata = strataTable(group.tasks)
+  const needed = capabilityTable(group.tasks, capabilities.has)
   const recent = group.tasks.toSorted((a, b) => b.closed_at_ms - a.closed_at_ms).slice(0, RECENT_LIMIT)
   return <Sheet open onOpenChange={(open) => { if (!open) close() }}>
     <SheetContent className="sm:max-w-2xl">
@@ -79,6 +83,25 @@ export function EfficiencyDetail({ group, summary, aggregate, close }: { group: 
             </tr>)}</tbody>
           </table>
         </Section>}
+        <Section title={BY_CAPABILITY}>
+          <table aria-label={BY_CAPABILITY} className="w-full text-sm tabular-nums">
+            <thead className="text-xs text-muted-foreground"><tr>
+              <th scope="col" className={`${CELL} text-left font-normal`}>{CAPABILITY}</th>
+              {[TASKS, SUCCESS, COST_PER_SUCCESS, UNKNOWN].map((label) => <th key={label} scope="col" className={`${CELL} text-right font-normal`}>{label}</th>)}
+            </tr></thead>
+            <tbody>{needed.map(({ capability, n, unknown, success, costPerSucceeded }) => <tr key={capability}>
+              <th scope="row" className={`${CELL} text-left font-normal`}>{CAPABILITY_LABELS[capability]}</th>
+              <td className={`${CELL} text-right`}>{formatCount(n)}</td>
+              <td className={`${CELL} text-right`}><RateCell rate={success} /></td>
+              <td className={`${CELL} text-right`}>{costText(costPerSucceeded)}</td>
+              <td className={`${CELL} text-right text-muted-foreground`}>{formatCount(unknown)}</td>
+            </tr>)}</tbody>
+          </table>
+          <div className="flex flex-col gap-1 pt-1 text-xs text-muted-foreground">
+            <p>{BY_CAPABILITY_NOTE}</p>
+            {capabilities.measured.map((capability) => <p key={capability}>{MEASURED_CAPABILITY[capability]}</p>)}
+          </div>
+        </Section>
         <Section title={RECENT_TASKS}>
           <table aria-label={RECENT_TASKS} className="w-full text-sm">
             <tbody>{recent.map((task) => <tr key={`${task.node} ${task.id}`} className="border-b align-top last:border-0">

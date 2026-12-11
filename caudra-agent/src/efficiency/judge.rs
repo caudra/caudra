@@ -11,10 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::decisions::FeatureMode;
-use caudra_decision::{Answer, QuestionSet};
+use caudra_decision::{Answer, NoulAnswer, QuestionSet};
 use caudra_providers::{Billing, HistoryItem, HistoryItemKind, UserOrigin};
 use caudra_storage::StateDir;
-use caudra_storage::efficiency::{Efficiency, Label, Settlement, StoredTurn, TurnRecord};
+use caudra_storage::efficiency::{Efficiency, Label, NO, Settlement, StoredTurn, TurnRecord, YES};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionError;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -51,6 +51,8 @@ const CONTEXT_KEY: &str = "efficiency_turn";
 /// The `size` choices, smallest first; a task's size is the choice's place.
 pub const SIZES: [&str; 5] = ["tiny", "small", "medium", "large", "huge"];
 const FEATURE: DecisionFeature = DecisionFeature::TaskOutcome;
+/// A yes or no answer at least this likely is a yes.
+const EVEN: f64 = 0.5;
 
 /// A turn's id and what the judge is asked about it.
 type Asked = (i64, Option<(DecisionState, &'static QuestionSet)>);
@@ -312,21 +314,28 @@ fn labels_of(outcome: &DecisionOutcome) -> Option<Vec<Label>> {
         .answers
         .iter()
         .filter_map(|(question, answer)| {
-            let Answer::Choice(choice) = answer else {
-                return None;
-            };
-            let label = match question.as_str() {
-                SIZE => (SIZES.iter().position(|size| *size == choice.choice)? + 1).to_string(),
-                _ => choice.choice.clone(),
+            let (label, probability) = match answer {
+                Answer::Noul(NoulAnswer { noul }) if *noul >= EVEN => (YES.into(), *noul),
+                Answer::Noul(NoulAnswer { noul }) => (NO.into(), 1.0 - noul),
+                Answer::Choice(choice) => (
+                    match question.as_str() {
+                        SIZE => {
+                            (SIZES.iter().position(|size| *size == choice.choice)? + 1).to_string()
+                        }
+                        _ => choice.choice.clone(),
+                    },
+                    choice
+                        .probabilities
+                        .get(&choice.choice)
+                        .copied()
+                        .unwrap_or(choice.confidence),
+                ),
+                Answer::Score(_) => return None,
             };
             Some(Label {
                 question: question.clone(),
                 label,
-                probability: choice
-                    .probabilities
-                    .get(&choice.choice)
-                    .copied()
-                    .unwrap_or(choice.confidence),
+                probability,
             })
         })
         .collect();
@@ -487,11 +496,11 @@ mod tests {
     };
     use caudra_decision::{
         Answer, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse,
-        Usage,
+        NoulAnswer, QuestionType, Usage,
     };
     use caudra_providers::{HistoryItem, HistoryItemKind, UserOrigin};
     use caudra_storage::StateDir;
-    use caudra_storage::efficiency::{Efficiency, Label, TurnEnd, TurnOrigin, TurnRecord};
+    use caudra_storage::efficiency::{Efficiency, Label, NO, TurnEnd, TurnOrigin, TurnRecord, YES};
     use caudra_storage::id::{ItemId, MessageId, SessionId};
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -501,7 +510,10 @@ mod tests {
     use crate::EventSender;
     use crate::decisions::questions::TASK_OUTCOME;
     use crate::decisions::{DecisionContext, DecisionState, Decisions};
-    use crate::efficiency::tasks::{ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
+    use crate::efficiency::tasks::{
+        CODE_CHANGES, ENDING, LONG_CONTEXT, MULTI_STEP, NEXT_PROMPT, RECALL, SIZE, TASK_TYPE,
+        TOOL_USE, WRITING,
+    };
 
     const ENGINE_URL: &str = "http://127.0.0.1:1";
     const START: u64 = 10_000_000;
@@ -521,7 +533,8 @@ mod tests {
     const LARGE: &str = "4";
     const ALL_TIME_MS: u64 = i64::MAX as u64;
 
-    /// Answers every question with the choice [`ANSWERS`] names, or fails.
+    /// Answers every question with the choice [`ANSWERS`] names and every
+    /// yes or no question with a no, but for [`CODE_CHANGES`], or fails.
     struct Engine {
         answers: bool,
     }
@@ -559,6 +572,20 @@ mod tests {
                     };
                     Some(((*name).into(), Answer::Choice(answer)))
                 })
+                .chain(
+                    request
+                        .questions
+                        .iter()
+                        .filter(|(_, question)| question.kind == QuestionType::Noul)
+                        .map(|(name, _)| {
+                            let noul = if name == CODE_CHANGES {
+                                SURE
+                            } else {
+                                1.0 - SURE
+                            };
+                            (name.clone(), Answer::Noul(NoulAnswer { noul }))
+                        }),
+                )
                 .collect();
             Ok(DecisionResponse {
                 model: request.model.clone(),
@@ -642,7 +669,7 @@ mod tests {
         }
     }
 
-    #[test_case(true, vec![label(ENDING, "finished"), label(NEXT_PROMPT, "acceptance"), label(SIZE, LARGE), label(TASK_TYPE, "bug_fix")]; "enforce_keeps_the_labels")]
+    #[test_case(true, vec![label(CODE_CHANGES, YES), label(ENDING, "finished"), label(LONG_CONTEXT, NO), label(MULTI_STEP, NO), label(NEXT_PROMPT, "acceptance"), label(RECALL, NO), label(SIZE, LARGE), label(TASK_TYPE, "bug_fix"), label(TOOL_USE, NO), label(WRITING, NO)]; "enforce_keeps_the_labels")]
     #[test_case(false, Vec::new(); "shadow_keeps_none")]
     fn an_answered_turn_is_judged_and_its_spend_counted(storing: bool, expected: Vec<Label>) {
         let fixture = fixture();
@@ -786,6 +813,7 @@ mod tests {
             end: TurnEnd::Finished,
             tool_calls: 0,
             tool_errors: 0,
+            wrote_files: false,
             models: Vec::new(),
         }
     }

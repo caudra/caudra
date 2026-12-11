@@ -1,4 +1,4 @@
-import type { EfficiencyTask, JudgeSpend, TaskType } from "@/efficiency/api"
+import { CAPABILITIES, type Capability, type EfficiencyTask, type JudgeSpend, type TaskType } from "@/efficiency/api"
 
 /** The standard normal's 95th percentile: a 90% interval reaches this many standard deviations each side. */
 const Z90 = 1.6448536269514722
@@ -12,6 +12,16 @@ const BOOTSTRAP_SEED = 0x2545f491
 export const MIN_STRATUM_TASKS = 3
 const SMALL_MAX = 2
 const MEDIUM_MAX = 3
+/** Labels the judge gave a lower probability than this are unsure, as in the agent. */
+export const CONFIDENT = 0.85
+/** Uncached input from which a task counts as long-context reading, when the judge's answers do not decide. */
+export const LONG_CONTEXT_INPUT = 100_000
+/** The share of tasks the judge was unsure about past which a capability with a measured stand-in uses it. */
+const MOSTLY_UNSURE = 0.5
+const MEASURED: Partial<Record<Capability, (task: EfficiencyTask) => boolean>> = {
+  long_context: (task) => task.input >= LONG_CONTEXT_INPUT,
+  code_changes: (task) => task.wrote_files,
+}
 
 export const SIZE_BUCKETS = ["small", "medium", "large"] as const
 export type SizeBucket = (typeof SIZE_BUCKETS)[number]
@@ -167,14 +177,42 @@ export function summarize(tasks: readonly EfficiencyTask[]) {
 }
 export type Summary = ReturnType<typeof summarize>
 
+/** Whether a task needed a capability, null when that is unknown. */
+export type HasCapability = (task: EfficiencyTask, capability: Capability) => boolean | null
+
+const judged: HasCapability = (task, capability) => task.capabilities[capability] ?? null
+
+/** How to read capabilities across `tasks`: as the judge labelled them, except where it was unsure on most tasks
+ * about a capability that something measured stands in for. */
+export function readCapabilities(tasks: readonly EfficiencyTask[]): { has: HasCapability; measured: Capability[] } {
+  const measured = CAPABILITIES.filter((capability) =>
+    MEASURED[capability] !== undefined && tasks.filter((t) => judged(t, capability) === null).length > MOSTLY_UNSURE * tasks.length)
+  return { measured, has: (task, capability) => measured.includes(capability) ? MEASURED[capability]!(task) : judged(task, capability) }
+}
+
 export interface TaskFilters {
   type: TaskType | null
   size: SizeBucket | null
+  capability: Capability | null
   includeMixed: boolean
 }
 
-export const filterTasks = <T extends EfficiencyTask>(tasks: readonly T[], { type, size, includeMixed }: TaskFilters) =>
-  tasks.filter((t) => (includeMixed || !t.mixed) && (type === null || t.task_type === type) && (size === null || sizeBucket(t.size) === size))
+export const filterTasks = <T extends EfficiencyTask>(tasks: readonly T[], { type, size, capability, includeMixed }: TaskFilters, has = judged) =>
+  tasks.filter((t) => (includeMixed || !t.mixed) && (type === null || t.task_type === type) && (size === null || sizeBucket(t.size) === size)
+    && (capability === null || has(t, capability) === true))
+
+/** For each capability, the tasks that needed it, how many succeeded, and the cost per success; and how many tasks
+ * are unknown. */
+export const capabilityTable = (tasks: readonly EfficiencyTask[], has = judged) => CAPABILITIES.map((capability) => {
+  const held = tasks.filter((t) => has(t, capability) === true)
+  return {
+    capability,
+    n: held.length,
+    unknown: tasks.filter((t) => has(t, capability) === null).length,
+    success: rate(held.filter(succeeded).length, held.length),
+    costPerSucceeded: costOf(held).perSucceeded,
+  }
+})
 
 export interface Standardized {
   /** Share of the group's tasks in the strata every group covers. */
