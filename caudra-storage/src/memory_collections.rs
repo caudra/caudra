@@ -1660,7 +1660,7 @@ mod tests {
     fn schema_78_migrates_existing_collection_incarnations() {
         let (root, journal) = fixture();
         let row = create(&journal, WORK, &sensitive());
-        journal.connection().execute_batch("ALTER TABLE speed_samples DROP COLUMN responses; ALTER TABLE speed_samples DROP COLUMN visible_bytes; ALTER TABLE memory_collections DROP COLUMN used_here; DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; PRAGMA user_version=78;").unwrap();
+        journal.connection().execute_batch("DROP TABLE efficiency_labels; DROP TABLE efficiency_turn_models; DROP TABLE efficiency_turns; DROP TABLE efficiency_tasks; ALTER TABLE speed_samples DROP COLUMN responses; ALTER TABLE speed_samples DROP COLUMN visible_bytes; ALTER TABLE memory_collections DROP COLUMN used_here; DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; PRAGMA user_version=78;").unwrap();
         drop(journal);
         let journal = MemoryJournal::open(&StateDir::from_path(root.path().to_owned())).unwrap();
         let store = journal.collections();
