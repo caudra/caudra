@@ -9,7 +9,7 @@ import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 import { DocsLinks } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
 import { ENV_TITLE } from "@/env/text"
-import { HUB_CREDENTIALS } from "@/hub-credentials/text"
+import { HUB_PROVIDER_ACCOUNTS } from "@/hub-provider-accounts/text"
 import { PROJECTS_TITLE } from "@/hub-projects/text"
 import { LIBRARY_TITLE } from "@/library/text"
 import { MCP_SERVERS } from "@/mcp-servers/text"
@@ -27,7 +27,7 @@ export type FleetAddress = "/nodes" | "/usage" | "/hub/credentials" | "/hub/mcp"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
   { id: "usage", to: "/usage", label: "Usage", icon: ChartColumnIcon },
-  { id: "credentials", to: "/hub/credentials", label: HUB_CREDENTIALS, icon: KeyRoundIcon },
+  { id: "provider-accounts", to: "/hub/credentials", label: HUB_PROVIDER_ACCOUNTS, icon: KeyRoundIcon },
   { id: "mcp", to: "/hub/mcp", label: MCP_SERVERS, icon: ServerCogIcon },
   { id: "env", to: "/hub/env", label: ENV_TITLE, icon: VariableIcon },
   { id: "library", to: "/hub/library", label: LIBRARY_TITLE, icon: LibraryBigIcon },

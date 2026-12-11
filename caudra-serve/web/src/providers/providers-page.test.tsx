@@ -7,10 +7,10 @@ import { ProvidersPage } from "#web/providers/providers-page"
 import { appRouter } from "#web/router"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
 import { nodePrefix, SELF_NODE, shortNodeId } from "@/lib/node"
-import { FLEET_HUB_CREDENTIALS_PATH } from "@/hub-credentials/api"
-import { usedBy } from "@/hub-credentials/text"
-import { credentialsPath } from "@/credentials/api"
-import { PROVIDER } from "@/credentials/fixture"
+import { FLEET_HUB_PROVIDER_ACCOUNTS_PATH } from "@/hub-provider-accounts/api"
+import { usedBy } from "@/hub-provider-accounts/text"
+import { providerAccountsPath } from "@/provider-accounts/api"
+import { PROVIDER } from "@/provider-accounts/fixture"
 import { KEY_FOR_OLD_ORIGIN, PROVIDER_SCHEMA_PATH, type Provider } from "@/providers/api"
 import { P, reasoningLabel } from "@/providers/text"
 import { capabilitiesPath } from "@/settings/api"
@@ -60,12 +60,12 @@ const openEditor = async (kind: string) => {
   await act(async () => { button(row(kind), kind === "hub_defined" ? P.view : P.edit).click(); await import("#web/providers/provider-editor") })
 }
 
-test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spent"])("this hub's provider tab counts %s credentials and distinct borrowers", async (kind) => {
+test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spent"])("this hub's provider tab counts %s accounts and distinct borrowers", async (kind) => {
   const cred = { ...PROVIDER.accounts[0]!, lend_only: kind === "lend-only", state: kind === "own" || kind === "lend-only" ? "low" : kind === "keyless" ? "signed_out" : kind }
   const fleet = { provider: "custom", provider_account: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
   await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
-    if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ provider_accounts: [fleet, { ...fleet, provider_account: "home" }], refreshing: false })
-    if (path === credentialsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", accounts: [cred, { ...cred, lend_only: false, hub_provider_account: "borrowed" }] }] })
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json({ provider_accounts: [fleet, { ...fleet, provider_account: "home" }], refreshing: false })
+    if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", accounts: [cred, { ...cred, lend_only: false, hub_provider_account: "borrowed" }] }] })
   })
   expect(row("custom").textContent).toContain(usedBy(kind === "own" || kind === "keyless", [shortNodeId(NODE)]))
 })

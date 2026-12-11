@@ -57,6 +57,6 @@ export function providersClient(fetch: Fetch, storage: TokenStorage) {
     schema: async (node: NodeId, signal?: AbortSignal) => schema.parse(await (await send(`${nodePrefix(node)}${PROVIDER_SCHEMA_PATH}`, { signal })).json()),
     save: async (node: NodeId, slug: string, revision: string, body: FormBody) => saved.parse(await write(target(node, slug), "PUT", revision, formBody.parse(body))),
     toml: async (node: NodeId, slug: string, revision: string, toml: string, keepCredentials: boolean) => saved.parse(await write(`${target(node, slug)}/toml`, "PUT", revision, { toml, ...(keepCredentials ? { keep_credentials_for_new_origin: true } : {}) })),
-    remove: async (node: NodeId, slug: string, revision: string, deleteCredentials: boolean) => deleted.parse(await write(target(node, slug), "DELETE", revision, { delete_provider_accounts: deleteCredentials })),
+    remove: async (node: NodeId, slug: string, revision: string, deleteProviderAccounts: boolean) => deleted.parse(await write(target(node, slug), "DELETE", revision, { delete_provider_accounts: deleteProviderAccounts })),
   }
 }

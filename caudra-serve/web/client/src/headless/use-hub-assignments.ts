@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from "react"
 
 import { Refused } from "@/lib/api"
 import { SELF_NODE, shortNodeId } from "@/lib/node"
-import { libraryResourceId, type AssignmentChange, type AssignmentsReply, type HubResource, type NodeHolding, type NodeOutcome } from "@/hub-credentials/api"
-import { OUTCOME_LABELS, outcomeReason } from "@/hub-credentials/text"
+import { libraryResourceId, type AssignmentChange, type AssignmentsReply, type HubResource, type NodeHolding, type NodeOutcome } from "@/hub-provider-accounts/api"
+import { OUTCOME_LABELS, outcomeReason } from "@/hub-provider-accounts/text"
 import { listedNodes, useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -172,7 +172,7 @@ export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, 
  * answers for it, so neither a failed node write nor a retry loses the other. `onChanged` hears each save that changed
  * something. */
 export function useManageNodes(resource: HubResource, open: boolean, onChanged?: () => void, hub?: HubSide, siblings: readonly Sibling[] = []) {
-  const client = useApp((state) => state.hubCredentialsClient)
+  const client = useApp((state) => state.hubProviderAccountsClient)
   const listed = useApp(listedNodes)
   const [reply, setReply] = useState<AssignmentsReply | null>(null)
   const [failure, setFailure] = useState<string | null>(null)

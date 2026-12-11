@@ -71,7 +71,7 @@ export function useProviders(node: NodeId) {
   return { data, busy, unsupported, stale, error, keysElsewhere, clearError: () => { if (!stale) { setError(null); setKeysElsewhere(false) } }, reload: load,
     save: (slug: string, body: FormBody) => change((rev) => client.save(node, slug, rev, body)),
     saveToml: (slug: string, toml: string, keepCredentials: boolean) => change((rev) => client.toml(node, slug, rev, toml, keepCredentials)),
-    remove: (slug: string, credentials: boolean) => change((rev) => client.remove(node, slug, rev, credentials)),
+    remove: (slug: string, providerAccounts: boolean) => change((rev) => client.remove(node, slug, rev, providerAccounts)),
   }
 }
 export type ProviderManager = ReturnType<typeof useProviders>

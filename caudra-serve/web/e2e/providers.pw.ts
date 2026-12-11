@@ -63,9 +63,9 @@ test("the hub edits provider defaults and TOML, and cannot delete a provider len
 
     const assign = async (on: boolean) => {
       await page.goto(`/nodes/${linked.id}/credentials`)
-      await page.locator(`[data-credential^="${slug}/"]`).setChecked(on)
-      await page.getByTestId("save-hub-credentials").click()
-      await expect(page.getByTestId("node-hub-credentials-saved")).toBeVisible()
+      await page.locator(`[data-provider-account^="${slug}/"]`).setChecked(on)
+      await page.getByTestId("save-hub-provider-accounts").click()
+      await expect(page.getByTestId("node-hub-provider-accounts-saved")).toBeVisible()
     }
     await assign(true)
     await page.goto(`/nodes/${linked.id}/providers`)
@@ -75,13 +75,13 @@ test("the hub edits provider defaults and TOML, and cannot delete a provider len
     await page.goto("/hub/credentials")
     await row.getByRole("button", { name: P.delete, exact: true }).click()
     const deletion = page.getByRole("dialog")
-    await deletion.getByRole("checkbox", { name: P.deleteCredentials }).check()
+    await deletion.getByRole("checkbox", { name: P.deleteProviderAccounts }).check()
     await deletion.getByRole("button", { name: P.delete, exact: true }).click()
     await expect(deletion.getByRole("alert")).toContainText(label)
     await assign(false)
     await page.goto("/hub/credentials")
     await row.getByRole("button", { name: P.delete, exact: true }).click()
-    await deletion.getByRole("checkbox", { name: P.deleteCredentials }).check()
+    await deletion.getByRole("checkbox", { name: P.deleteProviderAccounts }).check()
     await deletion.getByRole("button", { name: P.delete, exact: true }).click()
     await expect(row).toHaveCount(0)
   } finally {

@@ -98,7 +98,7 @@ test("a focused file names itself and its worktree, and marks unsaved changes", 
 
 test.each([
   ["/hub/push", `Notifications · ${APP_TITLE}`],
-  ["/nodes/self/credentials", `Credentials · ${HUB} · ${APP_TITLE}`],
+  ["/nodes/self/credentials", `Accounts · ${HUB} · ${APP_TITLE}`],
 ])("the fleet page at %s names itself in place of the focused tab", async (path, title) => {
   const store = onlineStore()
   store.getState().openCenterTab(chatTab(SESSION, SELF_NODE), { focus: true })

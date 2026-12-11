@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { ZodError } from "zod"
 
-import { MANAGEMENT_OFF, NO_LONGER_MANAGED, type CredentialsSource } from "@/credentials/fleet"
+import { MANAGEMENT_OFF, NO_LONGER_MANAGED, type ProviderAccountsSource } from "@/provider-accounts/fleet"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
@@ -35,7 +35,7 @@ const REPO = "/home/me/repo"
 const PARAMS: UsageParams = { from: MONDAY, to: MONDAY + 3 * DAY, tz: "UTC", step: "day", split: "model", filters: {} }
 
 const usage = (node: NodeId, label: string, answer: UsageReport): NodeUsage => ({ node, label, report: answer, sessions: [] })
-const source = (node: NodeId, label: string, skipped: string | null = null): CredentialsSource => ({ node, label, skipped })
+const source = (node: NodeId, label: string, skipped: string | null = null): ProviderAccountsSource => ({ node, label, skipped })
 
 const BERLIN = "Europe/Berlin"
 

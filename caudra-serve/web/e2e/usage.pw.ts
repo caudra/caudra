@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { ALL_WORKTREES, MAIN_CHECKOUT, removeFilter, UNKNOWN_CREDENTIAL } from "../client/src/usage/text"
+import { ALL_WORKTREES, MAIN_CHECKOUT, removeFilter, UNKNOWN_PROVIDER_ACCOUNT } from "../client/src/usage/text"
 import { USAGE_OFFLINE } from "../client/src/usage/fleet"
 import { testNodeId } from "../client/src/test/ids"
 import { startSession } from "./actions"
@@ -49,7 +49,7 @@ async function seedUsage(runtime: Runtime) {
     const db = new Database(file, { create: false })
     db.exec("PRAGMA busy_timeout = 5000")
     const linked = project + "/worktrees/${FEATURE}"
-    const ledger = db.prepare("INSERT OR REPLACE INTO usage_ledger (bucket_start, provider, credential, model, cwd, project, worktree, purpose, ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns) VALUES (?, ?, ?, ?, ?, ?, ?, 'chat', 0, ?, 1000, 200, 0, 3000, ?, 2, 0)")
+    const ledger = db.prepare("INSERT OR REPLACE INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, project, worktree, purpose, ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns) VALUES (?, ?, ?, ?, ?, ?, ?, 'chat', 0, ?, 1000, 200, 0, 3000, ?, 2, 0)")
     ledger.run(Number(hour), "anthropic", "work", "opus", project, project, project, 0, 2.5)
     ledger.run(Number(twoDaysAgo), "openai", "", "gpt", linked, project, linked, 0, 1)
     ledger.run(Number(hour), "anthropic", "max", "opus", project, project, project, 1, 4)
@@ -154,7 +154,7 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   const chart = page.getByRole("main").getByTestId("usage-time-chart")
   const legend = chart.getByTestId("usage-chart-legend").getByRole("button")
   const bars = chart.locator(".recharts-bar-rectangle path")
-  await expect(legend).toHaveText([UNKNOWN_CREDENTIAL, MAX, WORK])
+  await expect(legend).toHaveText([UNKNOWN_PROVIDER_ACCOUNT, MAX, WORK])
   await expect(bars).toHaveCount(3)
 
   const fills = () => bars.evaluateAll((paths) => paths.map((path) => getComputedStyle(path).fill))
@@ -174,7 +174,7 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   await expect(rows.filter({ hasText: WORK })).not.toHaveCSS("opacity", "1")
 
   await bars.nth(1).click()
-  await expect(page.getByRole("main").getByRole("button", { name: removeFilter("Credential", MAX) })).toBeVisible()
+  await expect(page.getByRole("main").getByRole("button", { name: removeFilter("Provider account", MAX) })).toBeVisible()
   await page.goBack()
   await expect(bars).toHaveCount(3)
 
@@ -182,7 +182,7 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   await expect(legend.filter({ hasText: WORK })).toHaveAttribute("aria-pressed", "false")
   await expect(legend).toHaveCount(3)
   await expect(bars).toHaveCount(2)
-  await legend.filter({ hasText: UNKNOWN_CREDENTIAL }).click()
+  await legend.filter({ hasText: UNKNOWN_PROVIDER_ACCOUNT }).click()
   await expect(bars).toHaveCount(1)
   await chart.getByTestId("usage-chart-show-all").click()
   await expect(bars).toHaveCount(3)

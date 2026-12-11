@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
 import { targetRows, type TargetRow } from "@/bulk/apply"
-import { eachAtMost, NODES_AT_ONCE } from "@/credentials/fleet"
+import { eachAtMost, NODES_AT_ONCE } from "@/provider-accounts/fleet"
 import { clashOf, hubExisting, planProblems, runEach, sharesName, suggestedName, type Existing, type Planned, type RunResult } from "@/library/clashes"
 import { HUB_KIND, LIBRARY_KINDS, LIBRARY_READ_OPERATION, type LibraryClient, type LibraryKind, type LibraryReply } from "@/library/api"
 import { NO_LIBRARY_READ } from "@/library/text"

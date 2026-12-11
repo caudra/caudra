@@ -6,7 +6,7 @@ import { colorSlots } from "@/usage/colors"
 import type { SeriesKey } from "@/usage/fleet"
 import { formatCost, formatCount } from "@/usage/format"
 import type { BreakdownKey, ChartSplit, Measure } from "@/usage/query"
-import { MAIN_CHECKOUT, onNode, OTHER, TOKEN_TYPE_LABELS, UNKNOWN_CREDENTIAL } from "@/usage/text"
+import { MAIN_CHECKOUT, onNode, OTHER, TOKEN_TYPE_LABELS, UNKNOWN_PROVIDER_ACCOUNT } from "@/usage/text"
 
 /** Each key's colour from the usage palette in theme.css, chosen by the key's name so it holds across filters, ranges,
  * and devices. Other takes the palette's neutral. */
@@ -15,11 +15,11 @@ export const OTHER_COLOR = "var(--usage-other)"
 
 export const formatMeasure = (measure: Measure) => (measure === "cost" ? formatCost : formatCount)
 
-/** A series key as a legend or a table names it: a token type in words, usage with no recorded credential as such,
+/** A series key as a legend or a table names it: a token type in words, usage with no recorded account as such,
  * and on the server page a project with its machine, as two machines may share a path. */
 export function keyLabel(key: Pick<SeriesKey, "label" | "nodeLabel" | "project">, split: ChartSplit, aggregate: boolean): string {
   if (split === "token_type") return TOKEN_TYPE_LABELS[key.label] ?? key.label
-  if (key.label === "") return split === "provider_account" ? UNKNOWN_CREDENTIAL : OTHER
+  if (key.label === "") return split === "provider_account" ? UNKNOWN_PROVIDER_ACCOUNT : OTHER
   const name = split !== "worktree" ? key.label : key.label === key.project ? MAIN_CHECKOUT : baseName(key.label)
   return aggregate && (split === "project" || split === "worktree") && key.nodeLabel !== null ? onNode(name, key.nodeLabel) : name
 }

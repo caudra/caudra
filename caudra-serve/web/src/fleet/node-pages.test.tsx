@@ -3,11 +3,11 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { credentialsPath, credentialsRefreshPath, type Credentials } from "@/credentials/api"
-import { PROVIDER } from "@/credentials/fixture"
+import { providerAccountsPath, providerAccountsRefreshPath, type ProviderAccounts } from "@/provider-accounts/api"
+import { PROVIDER } from "@/provider-accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { NO_SUCH_NODE, NodeCredentialsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
-import { LOADING_CREDENTIALS, LOADING_SETTINGS, REVOKED_CREDENTIALS, selectAll } from "@/nodes/fleet"
+import { NO_SUCH_NODE, NodeProviderAccountsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
+import { LOADING_PROVIDER_ACCOUNTS, LOADING_SETTINGS, REVOKED_PROVIDER_ACCOUNTS, selectAll } from "@/nodes/fleet"
 import { PAGE_SIZE } from "@/lib/pages"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
@@ -19,7 +19,7 @@ import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
 const HUB = "home"
-const CREDENTIALS_SUFFIX = "/manage/provider-accounts"
+const PROVIDER_ACCOUNTS_SUFFIX = "/manage/provider-accounts"
 const REFRESH_SUFFIX = "/manage/provider-accounts/refresh"
 const ACCEPTED = 202
 const READING_POLL_MS = 1_000
@@ -75,13 +75,13 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 /** Runs the promises an answer starts, for tests whose timers are fake. */
 const drained = () => act(async () => { for (let turn = 0; turn < MICROTASK_TURNS; turn++) await Promise.resolve() })
 
-/** What a node's credentials list answers each read, by its number from 1. */
-type Listed = (read: number) => Credentials | Promise<Credentials>
-const CREDENTIALS: Listed = () => ({ providers: [PROVIDER] })
+/** What a node's accounts list answers each read, by its number from 1. */
+type Listed = (read: number) => ProviderAccounts | Promise<ProviderAccounts>
+const PROVIDER_ACCOUNTS: Listed = () => ({ providers: [PROVIDER] })
 
 /** Renders `page` at `path` against a hub that lists `nodes`, or answers `nodes` when it is a status, noting each
- * credential read and each request for new readings, which `refreshed` answers. */
-async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number = [NODE], listed = CREDENTIALS, refreshed: () => Promise<Response> = async () => new Response(null, { status: ACCEPTED }), answers: Record<string, unknown> = {}) {
+ * account read and each request for new readings, which `refreshed` answers. */
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number = [NODE], listed = PROVIDER_ACCOUNTS, refreshed: () => Promise<Response> = async () => new Response(null, { status: ACCEPTED }), answers: Record<string, unknown> = {}) {
   const asked: string[] = []
   const refreshes: string[] = []
   const store = createAppStore({
@@ -92,7 +92,7 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
         refreshes.push(String(requested))
         return refreshed()
       }
-      if (!String(requested).endsWith(CREDENTIALS_SUFFIX)) return new Promise<Response>(() => undefined)
+      if (!String(requested).endsWith(PROVIDER_ACCOUNTS_SUFFIX)) return new Promise<Response>(() => undefined)
       asked.push(String(requested))
       return Response.json(await listed(asked.length))
     },
@@ -120,7 +120,7 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
 }
 
 test("a node's pages name it and mark the section shown", async () => {
-  await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>, [NODE], CREDENTIALS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [LIBRARY_READ_OPERATION] } })
+  await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [LIBRARY_READ_OPERATION] } })
 
   expect(document.querySelector("h1")?.textContent).toBe(NODE.label)
   const tabs = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Node pages"] a')]
@@ -140,7 +140,7 @@ test.each([
   ["hides it elsewhere", "credentials", false],
   ["keeps it on its own address", "library", true],
 ] as const)("a node that does not let the page read its library %s", async (_, section, shown) => {
-  await mountAt(`/nodes/${GPU}/${section}`, <NodePage>{null}</NodePage>, [NODE], CREDENTIALS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [] } })
+  await mountAt(`/nodes/${GPU}/${section}`, <NodePage>{null}</NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [] } })
 
   expect(document.querySelector('nav[aria-label="Node pages"] a[data-testid="node-section-library"]') !== null).toBe(shown)
 })
@@ -179,16 +179,16 @@ test.each([
   expect(document.querySelector("h1")).toBeNull()
 })
 
-test("a node's credentials page asks that node alone for new readings as it opens, then reads its credentials", async () => {
-  const { asked, refreshes } = await mountAt(`/nodes/${GPU}/credentials`, <NodeCredentialsPage />)
+test("a node's accounts page asks that node alone for new readings as it opens, then reads its accounts", async () => {
+  const { asked, refreshes } = await mountAt(`/nodes/${GPU}/credentials`, <NodeProviderAccountsPage />)
 
-  expect(refreshes).toEqual([credentialsRefreshPath(GPU)])
-  expect(asked).toEqual([credentialsPath(GPU)])
-  expect(document.querySelector('[data-testid="node-credentials"]')?.textContent).toContain(FIRST_READING)
+  expect(refreshes).toEqual([providerAccountsRefreshPath(GPU)])
+  expect(asked).toEqual([providerAccountsPath(GPU)])
+  expect(document.querySelector('[data-testid="node-provider-accounts"]')?.textContent).toContain(FIRST_READING)
 })
 
-test("while the node reads its quota the page reads its credentials every second, keeping the last ones on screen", async () => {
-  const fresh: Credentials = { providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, windows: [{ label: "5h", used_percent: 40, resets_at: null }] }] }] }
+test("while the node reads its quota the page reads its accounts every second, keeping the last ones on screen", async () => {
+  const fresh: ProviderAccounts = { providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, windows: [{ label: "5h", used_percent: 40, resets_at: null }] }] }] }
   let accepted = () => {}
   let answerSecond = () => {}
   const second = new Promise<void>((resolve) => { answerSecond = resolve })
@@ -197,11 +197,11 @@ test("while the node reads its quota the page reads its credentials every second
     await second
     return { ...fresh, refreshing: false }
   }
-  const { asked } = await mountAt(`/nodes/${GPU}/credentials`, <NodeCredentialsPage />, [NODE], listed, () => new Promise((resolve) => {
+  const { asked } = await mountAt(`/nodes/${GPU}/credentials`, <NodeProviderAccountsPage />, [NODE], listed, () => new Promise((resolve) => {
     accepted = () => resolve(new Response(null, { status: ACCEPTED }))
   }))
-  const shown = () => document.querySelector('[data-testid="node-credentials"]')?.textContent ?? ""
-  const refresh = () => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="node-credentials"] button')].find((button) => button.textContent === "Refresh")!
+  const shown = () => document.querySelector('[data-testid="node-provider-accounts"]')?.textContent ?? ""
+  const refresh = () => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="node-provider-accounts"] button')].find((button) => button.textContent === "Refresh")!
   jest.useFakeTimers()
   accepted()
   await drained()
@@ -212,7 +212,7 @@ test("while the node reads its quota the page reads its credentials every second
   await drained()
   expect(asked).toHaveLength(2)
   expect(shown()).toContain(FIRST_READING)
-  expect(shown()).not.toContain(LOADING_CREDENTIALS)
+  expect(shown()).not.toContain(LOADING_PROVIDER_ACCOUNTS)
 
   answerSecond()
   await drained()
@@ -223,12 +223,12 @@ test("while the node reads its quota the page reads its credentials every second
   expect(asked).toHaveLength(2)
 })
 
-test("a revoked node's credentials page says it is revoked and reads nothing", async () => {
-  const { asked, refreshes } = await mountAt(`/nodes/${REVOKED.id}/credentials`, <NodeCredentialsPage />, [NODE, REVOKED])
+test("a revoked node's accounts page says it is revoked and reads nothing", async () => {
+  const { asked, refreshes } = await mountAt(`/nodes/${REVOKED.id}/credentials`, <NodeProviderAccountsPage />, [NODE, REVOKED])
 
   expect(refreshes).toEqual([])
   expect(asked).toEqual([])
-  expect(document.querySelector('[data-testid="node-credentials-status"]')?.textContent).toBe(REVOKED_CREDENTIALS)
+  expect(document.querySelector('[data-testid="node-provider-accounts-status"]')?.textContent).toBe(REVOKED_PROVIDER_ACCOUNTS)
 })
 
 test("a node's pages say why the hub's node list failed", async () => {
@@ -256,7 +256,7 @@ test("a deep link to a node's settings says they load while the page and the set
 })
 
 test("a key whose value names a reference says it can't be copied, and offers no copy", async () => {
-  await mountAt("/nodes/self/settings/ui", <NodePage><NodeSettingsPage /></NodePage>, [NODE], CREDENTIALS, undefined, SETTINGS)
+  await mountAt("/nodes/self/settings/ui", <NodePage><NodeSettingsPage /></NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, SETTINGS)
   const row = document.querySelector(`[data-testid="settings-field-${GREETING}"]`)!
 
   expect(row.querySelector('[data-testid="settings-uncopyable"]')?.textContent).toBe(USES_REFERENCE)
@@ -264,7 +264,7 @@ test("a key whose value names a reference says it can't be copied, and offers no
 })
 
 test("a locked key offers no copy, and a plain one does", async () => {
-  await mountAt("/nodes/self/settings/ui", <NodePage><NodeSettingsPage /></NodePage>, [NODE], CREDENTIALS, undefined, SETTINGS)
+  await mountAt("/nodes/self/settings/ui", <NodePage><NodeSettingsPage /></NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, SETTINGS)
   const copy = (key: string) => document.querySelector(`[data-testid="settings-field-${key}"] [data-testid="settings-apply-others"]`)
 
   expect(copy(BANNER)).toBeNull()

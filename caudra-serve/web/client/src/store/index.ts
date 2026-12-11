@@ -8,9 +8,9 @@ import { SILENT, type Notifier } from "@/lib/notifier"
 import { envClient, type EnvClient } from "@/env/api"
 import { libraryClient, type LibraryClient } from "@/library/api"
 import { providersClient } from "@/providers/api"
-import { credentialsWriter, fetchCredentials, refreshCredentials, type CredentialsWriter } from "@/credentials/api"
-import type { CredentialsClient } from "@/credentials/fleet"
-import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
+import { providerAccountsWriter, fetchProviderAccounts, refreshProviderAccounts, type ProviderAccountsWriter } from "@/provider-accounts/api"
+import type { ProviderAccountsClient } from "@/provider-accounts/fleet"
+import { hubProviderAccountsClient, type HubProviderAccountsClient } from "@/hub-provider-accounts/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
 import { mcpClient, type McpClient } from "@/mcp-servers/api"
 import { memoryClient, type MemoryClient } from "@/memory/api"
@@ -122,12 +122,12 @@ export type AppState = ShellState &
   WebhooksState &
   WatchState &
   InboxState & {
-    credentialsClient: CredentialsClient
-    credentialsWriter: CredentialsWriter
+    providerAccountsClient: ProviderAccountsClient
+    providerAccountsWriter: ProviderAccountsWriter
     settingsClient: SettingsClient
     limitsClient: LimitsClient
     modelsClient: ModelsClient
-    hubCredentialsClient: HubCredentialsClient
+    hubProviderAccountsClient: HubProviderAccountsClient
     mcpClient: McpClient
     envClient: EnvClient
     libraryClient: LibraryClient
@@ -163,15 +163,15 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
   const notify = storeDeps.notify ?? SILENT
   const deps = { ...storeDeps, page, notify, server: page }
   const store = createStore<AppState>()(devtools((...slice) => ({
-    credentialsClient: {
-      list: (node, signal) => fetchCredentials(deps.fetch, deps.storage, node, signal),
-      refresh: (node, signal) => refreshCredentials(deps.fetch, deps.storage, node, signal),
+    providerAccountsClient: {
+      list: (node, signal) => fetchProviderAccounts(deps.fetch, deps.storage, node, signal),
+      refresh: (node, signal) => refreshProviderAccounts(deps.fetch, deps.storage, node, signal),
     },
-    credentialsWriter: credentialsWriter(deps.fetch, deps.storage),
+    providerAccountsWriter: providerAccountsWriter(deps.fetch, deps.storage),
     settingsClient: settingsClient(deps.fetch, deps.storage),
     limitsClient: limitsClient(deps.fetch, deps.storage),
     modelsClient: modelsClient(deps.fetch, deps.storage),
-    hubCredentialsClient: hubCredentialsClient(deps.fetch, deps.storage),
+    hubProviderAccountsClient: hubProviderAccountsClient(deps.fetch, deps.storage),
     mcpClient: mcpClient(deps.fetch, deps.storage),
     envClient: envClient(deps.fetch, deps.storage),
     libraryClient: libraryClient(deps.fetch, deps.storage),

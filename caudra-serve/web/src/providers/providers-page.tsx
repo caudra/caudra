@@ -7,9 +7,9 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
-import type { Credentials } from "@/credentials/api"
-import type { FleetHubCredential } from "@/hub-credentials/api"
-import { usedBy } from "@/hub-credentials/text"
+import type { ProviderAccounts } from "@/provider-accounts/api"
+import type { FleetHubProviderAccount } from "@/hub-provider-accounts/api"
+import { usedBy } from "@/hub-provider-accounts/text"
 import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
 import { listedNodes, useApp } from "@/store"
@@ -44,21 +44,21 @@ function Add({ manager, close, added }: { manager: ProviderManager; close: () =>
 }
 
 function Delete({ entry, manager, close, done }: { entry: Provider; manager: ProviderManager; close: () => void; done: () => void }) {
-  const [credentials, setCredentials] = useState(false)
+  const [providerAccounts, setProviderAccounts] = useState(false)
   return <Dialog open onOpenChange={(open) => { if (!open && !manager.busy) close() }}><DialogContent><DialogHeader><DialogHelpTitle topic="providers-editor">{deleteTitle(entry.display_name)}</DialogHelpTitle><DialogDescription>{deleteDetail(entry.slug)}</DialogDescription></DialogHeader>
-    <DialogBody className="space-y-3"><label className="flex items-center gap-2"><Checkbox checked={credentials} disabled={!entry.saved_provider_accounts} onCheckedChange={(c) => setCredentials(c === true)} />{P.deleteCredentials}</label><Problem manager={manager} /></DialogBody>
-    <DialogFooter><Button variant="outline" disabled={manager.busy} onClick={close}>{P.cancel}</Button><Button variant="destructive" disabled={manager.busy || manager.stale} onClick={async () => { if (await manager.remove(entry.slug, credentials)) done() }}>{P.delete}</Button></DialogFooter>
+    <DialogBody className="space-y-3"><label className="flex items-center gap-2"><Checkbox checked={providerAccounts} disabled={!entry.saved_provider_accounts} onCheckedChange={(c) => setProviderAccounts(c === true)} />{P.deleteProviderAccounts}</label><Problem manager={manager} /></DialogBody>
+    <DialogFooter><Button variant="outline" disabled={manager.busy} onClick={close}>{P.cancel}</Button><Button variant="destructive" disabled={manager.busy || manager.stale} onClick={async () => { if (await manager.remove(entry.slug, providerAccounts)) done() }}>{P.delete}</Button></DialogFooter>
   </DialogContent></Dialog>
 }
 
 interface ProviderUsage {
-  own: Credentials | null
-  credentials: FleetHubCredential[] | null
+  own: ProviderAccounts | null
+  providerAccounts: FleetHubProviderAccount[] | null
 }
 
 function usageFor(slug: string, usage: ProviderUsage | null, label: (id: string) => string) {
-  if (!usage?.credentials) return null
-  const fleet = usage.credentials.filter((c) => c.provider === slug)
+  if (!usage?.providerAccounts) return null
+  const fleet = usage.providerAccounts.filter((c) => c.provider === slug)
   const own = usage.own?.providers.find((p) => p.provider === slug)?.accounts
   const usable = own?.some((c) => c.hub_provider_account === undefined && !c.lend_only && (c.state === "healthy" || c.state === "low"))
   const on = fleet.some((c) => c.kind === "keyless") || (usage.own === null ? null : usable === true)
@@ -70,11 +70,11 @@ interface Props {
   hub?: ProviderUsage & { added: string | null; changed: () => void }
 }
 
-/** On the credentials page the same list shows just custom providers, including ones with no saved credential. */
+/** On the accounts page the same list shows just custom providers, including ones with no saved account. */
 export function ProvidersPage({ node, hub }: Props) {
   const manager = useProviders(node)
-  const fleet = useApp((s) => s.hubCredentialsClient)
-  const local = useApp((s) => s.credentialsClient)
+  const fleet = useApp((s) => s.hubProviderAccountsClient)
+  const local = useApp((s) => s.providerAccountsClient)
   const nodes = useApp(listedNodes)
   const [usage, setUsage] = useState<ProviderUsage | null>(null)
   const [usageError, setUsageError] = useState<string | null>(null)
@@ -83,7 +83,7 @@ export function ProvidersPage({ node, hub }: Props) {
     if (!readUsage) return
     const cancel = new AbortController()
     Promise.all([fleet.fleet(cancel.signal), local.list(SELF_NODE, cancel.signal)]).then(
-      ([read, own]) => { if (!cancel.signal.aborted) { setUsage({ credentials: read.provider_accounts, own }); setUsageError(null) } },
+      ([read, own]) => { if (!cancel.signal.aborted) { setUsage({ providerAccounts: read.provider_accounts, own }); setUsageError(null) } },
       (error) => { if (!cancel.signal.aborted) setUsageError(errorMessage(error)) },
     )
     return () => cancel.abort()

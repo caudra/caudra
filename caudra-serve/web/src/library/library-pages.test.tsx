@@ -7,7 +7,7 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubLibraryPage } from "#web/library/hub-page"
 import { NodeLibraryPage } from "#web/library/node-library-page"
 import { appRouter } from "#web/router"
-import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
+import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-provider-accounts/api"
 import {
   HUB_LIBRARY_BULK_PATH,
   HUB_LIBRARY_ENTRIES_PATH,

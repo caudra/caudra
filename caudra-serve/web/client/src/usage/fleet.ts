@@ -1,6 +1,6 @@
 import { ZodError } from "zod"
 
-import { eachAtMost, managementRefusal, NODES_AT_ONCE, type CredentialsProblem, type CredentialsSource } from "@/credentials/fleet"
+import { eachAtMost, managementRefusal, NODES_AT_ONCE, type ProviderAccountsProblem, type ProviderAccountsSource } from "@/provider-accounts/fleet"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
@@ -42,7 +42,7 @@ export interface NodeUsage {
 export interface Coverage {
   node: NodeId
   label: string
-  problem: CredentialsProblem | null
+  problem: ProviderAccountsProblem | null
 }
 
 export type UsageRow = SeriesKey & Slice
@@ -107,7 +107,7 @@ export interface FleetUsage {
 }
 
 /** What a failed read of a machine's usage tells the user. */
-export function usageProblem(cause: unknown): CredentialsProblem {
+export function usageProblem(cause: unknown): ProviderAccountsProblem {
   const refused = managementRefusal(cause, USAGE_OFFLINE)
   if (refused !== null) return refused
   if (cause instanceof OlderUsageVersion || (cause instanceof Refused && (cause.status === NOT_FOUND || (cause.status === BAD_REQUEST && UNKNOWN_WORKTREE.test(cause.message))))) return { text: OLDER_NODE, failed: false }
@@ -123,7 +123,7 @@ export function sessionProblem(cause: unknown): string {
 }
 
 /** Reads the ledger and the costliest sessions of every source not skipped, [`NODES_AT_ONCE`] at a time. */
-export async function readUsage(client: UsageClient, sources: readonly CredentialsSource[], params: UsageParams, signal?: AbortSignal): Promise<{ read: NodeUsage[]; coverage: Coverage[] }> {
+export async function readUsage(client: UsageClient, sources: readonly ProviderAccountsSource[], params: UsageParams, signal?: AbortSignal): Promise<{ read: NodeUsage[]; coverage: Coverage[] }> {
   const { project, worktree } = params.filters
   const answers = await eachAtMost(sources, NODES_AT_ONCE, async ({ node, label, skipped }): Promise<NodeUsage | Coverage> => {
     if (skipped !== null) return { node, label, problem: { text: skipped, failed: false } }

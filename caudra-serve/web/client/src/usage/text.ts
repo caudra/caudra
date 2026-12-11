@@ -23,7 +23,7 @@ export const NO_PRICED_USAGE = "No turn in this range has a recorded price."
 export const NO_BILLED_USAGE = "No billed spend in this range."
 export const NO_COVERED_USAGE = "No covered spend in this range."
 export const NOTHING_READ = "No machine answered, so there is no usage to show."
-export const UNKNOWN_CREDENTIAL = "Unknown credential"
+export const UNKNOWN_PROVIDER_ACCOUNT = "Unknown provider account"
 export const CAPPED = "Each node reports its top 50 rows. The rest count under Other."
 export const CHART_CAPPED = "Each node reports its top 50 keys. The rest count under Other."
 export const CLEAR_FILTERS = "Clear filters"
@@ -41,7 +41,7 @@ export const PAYER_DETAILS: Record<Payer, string> = {
   billed: "Spend billed at API prices",
   covered: "Spend subscriptions covered, at API prices. Nothing was billed. Caudra never adds it to billed spend.",
 }
-export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = { model: "Model", provider: "Provider", provider_account: "Credential", purpose: "Purpose", project: PROJECT, worktree: WORKTREE, node: "Node" }
+export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = { model: "Model", provider: "Provider", provider_account: "Provider account", purpose: "Purpose", project: PROJECT, worktree: WORKTREE, node: "Node" }
 export const SPLIT_LABELS: Record<ChartSplit, string> = { ...BREAKDOWN_LABELS, token_type: "Token type" }
 export const TOKEN_TYPE_LABELS: Record<string, string> = { input: "Input", output: "Output", cache_read: "Cache read", cache_creation: "Cache write" }
 
@@ -119,8 +119,8 @@ export const COVERAGE_DETAIL = "Each machine is read live. One that is offline o
 
 export const QUOTA = "Quota"
 export const lowestQuota = (percent: string) => `Lowest quota left: ${percent}`
-export const quotaOf = (credential: string, node: string | null) => (node === null ? credential : `${credential} on ${node}`)
-export const CREDENTIALS = "Credentials"
+export const quotaOf = (providerAccount: string, node: string | null) => (node === null ? providerAccount : `${providerAccount} on ${node}`)
+export const PROVIDER_ACCOUNTS = "Accounts"
 
 /** The words a chart's summary reads to a screen reader. */
 export const chartSummary = (title: string, range: string, total: string, peak: string | null) =>

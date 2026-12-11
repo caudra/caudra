@@ -1,6 +1,6 @@
-import type { CredentialsWriter, PoolPatch, ProviderCredentials, Strategy } from "@/credentials/api"
-import { MANAGEMENT_OFF, NODE_INCOMPATIBLE, NOT_MANAGED, type CredentialsClient } from "@/credentials/fleet"
-import { PREFER_LABEL, READ_ONLY_CREDENTIALS, STRATEGY_LABELS, SWITCH_LABEL } from "@/credentials/pool"
+import type { ProviderAccountsWriter, PoolPatch, ProviderAccountPool, Strategy } from "@/provider-accounts/api"
+import { MANAGEMENT_OFF, NODE_INCOMPATIBLE, NOT_MANAGED, type ProviderAccountsClient } from "@/provider-accounts/fleet"
+import { PREFER_LABEL, READ_ONLY_PROVIDER_ACCOUNTS, STRATEGY_LABELS, SWITCH_LABEL } from "@/provider-accounts/pool"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -15,10 +15,10 @@ const UNAVAILABLE_STATUS = 503
 const PARTLY_SAVED_KIND = "partly_saved"
 const NOT_MANAGING_KIND = "not_managing"
 const BUSY_KIND = "provider_accounts_busy"
-const CREDENTIALS_WRITE_OPERATION = "provider_accounts.write"
+const PROVIDER_ACCOUNTS_WRITE_OPERATION = "provider_accounts.write"
 /** How many names a run's title lists before it counts the rest. */
 const TITLE_NAMES = 3
-/** How many times a node whose credentials are busy is asked in all, and how long the first wait before asking again is. */
+/** How many times a node whose accounts are busy is asked in all, and how long the first wait before asking again is. */
 export const ATTEMPTS = 4
 export const FIRST_BACKOFF_MS = 500
 /** What a node holds for a provider whose `[SLUG.switching]` table is missing, as `providers.toml` documents it. */
@@ -43,12 +43,12 @@ export const REMOVES_SETTING = "Removes the setting from this node's caudra.toml
 export const NOT_SET = "Not set"
 export const EVERY_WINDOW = "every window"
 export const lockedOut = (holder: string) => `${lockedBy(holder)}, so Caudra leaves it.`
-export const noProvider = (provider: string) => `This node has no ${provider} credentials.`
+export const noProvider = (provider: string) => `This node has no ${provider} accounts.`
 export const readFailed = (message: string) => `Could not read it: ${message}`
 export const noAnswer = (message: string) => `Caudra sent the change, but no answer came back (${message}). Check the node, or retry.`
 export const notSetText = (fallback: string | null) => (fallback === null ? NOT_SET : `${NOT_SET}, default ${fallback}`)
 
-/** How Auto chooses among one provider's credentials, the part of it that means the same on every node. */
+/** How Auto chooses among one provider's accounts, the part of it that means the same on every node. */
 export interface StrategyValues {
   strategy: Strategy
   switch_below: number
@@ -89,7 +89,7 @@ export interface SettingItem {
   previous: Stored | null | undefined
 }
 
-/** The chosen parts of how Auto chooses among one provider's credentials, keyed by the provider. */
+/** The chosen parts of how Auto chooses among one provider's accounts, keyed by the provider. */
 export interface StrategyItem {
   key: string
   label: string
@@ -98,7 +98,7 @@ export interface StrategyItem {
   previous: StrategyValues
 }
 
-/** Node-owned values copied from `source` to other nodes: settings, or credential strategies. */
+/** Node-owned values copied from `source` to other nodes: settings, or account strategies. */
 export type BulkOperation =
   | { kind: "setting"; source: NodeId; items: SettingItem[] }
   | { kind: "strategy"; source: NodeId; items: StrategyItem[] }
@@ -158,18 +158,18 @@ export function settingOperation(source: NodeId, field: SettingField, envelope: 
   return item === null ? null : { kind: "setting", source, items: [item] }
 }
 
-export const strategyValues = (provider: ProviderCredentials): StrategyValues => ({
+export const strategyValues = (provider: ProviderAccountPool): StrategyValues => ({
   strategy: provider.strategy ?? DEFAULT_SWITCHING.strategy,
   switch_below: provider.switch_below,
   prefer_below: provider.prefer_below,
   windows: provider.windows ?? null,
 })
 
-export const strategyItem = (provider: ProviderCredentials, fields: readonly StrategyField[] = STRATEGY_FIELDS, previous: StrategyValues = DEFAULT_SWITCHING): StrategyItem => ({
+export const strategyItem = (provider: ProviderAccountPool, fields: readonly StrategyField[] = STRATEGY_FIELDS, previous: StrategyValues = DEFAULT_SWITCHING): StrategyItem => ({
   key: provider.provider, label: provider.name, fields, values: strategyValues(provider), previous,
 })
 
-export function strategyOperation(source: NodeId, provider: ProviderCredentials, previous: StrategyValues = DEFAULT_SWITCHING): BulkOperation {
+export function strategyOperation(source: NodeId, provider: ProviderAccountPool, previous: StrategyValues = DEFAULT_SWITCHING): BulkOperation {
   return { kind: "strategy", source, items: [strategyItem(provider, STRATEGY_FIELDS, previous)] }
 }
 
@@ -225,8 +225,8 @@ export interface BulkPort {
 
 export interface BulkClients {
   settings: SettingsClient
-  credentials: CredentialsClient
-  writer: CredentialsWriter
+  providerAccounts: ProviderAccountsClient
+  writer: ProviderAccountsWriter
 }
 
 function kindOf(error: Refused): unknown {
@@ -234,13 +234,13 @@ function kindOf(error: Refused): unknown {
   return typeof details === "object" && details !== null && "kind" in details ? details.kind : undefined
 }
 
-/** Whether the node answered that its credentials were busy, the one 503 worth asking again with the same revision. */
+/** Whether the node answered that its accounts were busy, the one 503 worth asking again with the same revision. */
 const busy = (error: unknown) => error instanceof Refused && error.status === UNAVAILABLE_STATUS && kindOf(error) === BUSY_KIND
 
 /** Whether the hub answered that the node is not linked now, which it says with a 503 and no kind. */
 const offline = (error: unknown) => error instanceof Refused && error.status === UNAVAILABLE_STATUS && kindOf(error) === undefined
 
-/** Runs `work`, asking again with a doubling wait while the node's credentials are busy, at most [`ATTEMPTS`] times,
+/** Runs `work`, asking again with a doubling wait while the node's accounts are busy, at most [`ATTEMPTS`] times,
  * and never again once `signal` aborts, when it throws the signal's reason. */
 export async function retried<T>(work: () => Promise<T>, wait: (ms: number) => Promise<void>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
@@ -284,7 +284,7 @@ function settingRead(item: SettingItem, envelope: Envelope | undefined): ItemRea
   return { ...named, state: "ready", fit: settingFit(item, envelope.stored), view: { before: storedOnNode(envelope), after, effective, applies: envelope.applies }, patch: null }
 }
 
-function strategyRead(item: StrategyItem, provider: ProviderCredentials | undefined): ItemRead {
+function strategyRead(item: StrategyItem, provider: ProviderAccountPool | undefined): ItemRead {
   const named = { key: item.key, label: item.label }
   if (provider === undefined) return { ...named, state: "not_attempted", reason: noProvider(item.label) }
   const current = strategyValues(provider)
@@ -297,7 +297,7 @@ function strategyRead(item: StrategyItem, provider: ProviderCredentials | undefi
   }
 }
 
-export function bulkPort(operation: BulkOperation, { settings, credentials, writer }: BulkClients, wait: (ms: number) => Promise<void>): BulkPort {
+export function bulkPort(operation: BulkOperation, { settings, providerAccounts, writer }: BulkClients, wait: (ms: number) => Promise<void>): BulkPort {
   /** The operations `node` answers, none for a node too old to list them. */
   async function advertised(node: NodeId, signal?: AbortSignal): Promise<string[]> {
     try {
@@ -313,9 +313,9 @@ export function bulkPort(operation: BulkOperation, { settings, credentials, writ
       const reply = await settings.read(node, undefined, signal)
       return { state: "ready", revision: reply.revision, items: operation.items.map((item) => settingRead(item, reply.settings[item.key])) }
     }
-    if (!(await advertised(node, signal)).includes(CREDENTIALS_WRITE_OPERATION)) return { state: "not_attempted", reason: READ_ONLY_CREDENTIALS }
-    const listed = await credentials.list(node, signal)
-    if (listed.revision === undefined) return { state: "not_attempted", reason: READ_ONLY_CREDENTIALS }
+    if (!(await advertised(node, signal)).includes(PROVIDER_ACCOUNTS_WRITE_OPERATION)) return { state: "not_attempted", reason: READ_ONLY_PROVIDER_ACCOUNTS }
+    const listed = await providerAccounts.list(node, signal)
+    if (listed.revision === undefined) return { state: "not_attempted", reason: READ_ONLY_PROVIDER_ACCOUNTS }
     return { state: "ready", revision: listed.revision, items: operation.items.map((item) => strategyRead(item, listed.providers.find((shown) => shown.provider === item.key))) }
   }
   async function writeOnce(node: NodeId, revision: string, items: readonly ReadyItem[]): Promise<Written> {
@@ -472,5 +472,5 @@ export const operationNames = (operation: BulkOperation) => operation.items.map(
 export function operationTitle(operation: BulkOperation): string {
   const names = operationNames(operation)
   const shown = names.length <= TITLE_NAMES ? names.join(", ") : `${names.slice(0, TITLE_NAMES - 1).join(", ")} and ${names.length - TITLE_NAMES + 1} more`
-  return operation.kind === "setting" ? shown : `${shown} credentials`
+  return operation.kind === "setting" ? shown : `${shown} accounts`
 }

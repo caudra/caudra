@@ -6,8 +6,8 @@ import { createRoot, type Root } from "react-dom/client"
 import { BulkApplyDialog, type BulkApplyProps, type SettingSeed } from "#web/bulk/apply-dialog"
 import { chosenCount } from "@/bulk/words"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { credentialsPath, type Strategy } from "@/credentials/api"
-import { PROVIDER } from "@/credentials/fixture"
+import { providerAccountsPath, type Strategy } from "@/provider-accounts/api"
+import { PROVIDER } from "@/provider-accounts/fixture"
 import { CHANGED_ON_NODE, DEFAULT_SWITCHING, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED, type BulkOperation } from "@/bulk/apply"
 import { RECEIPT_KEY, type Receipt } from "@/bulk/outcomes"
 import { PAGE_SIZE } from "@/lib/pages"
@@ -56,7 +56,7 @@ const fleet = (count: number) => Array.from({ length: count }, (_, index) => lin
 
 interface Sent {
   node: string
-  /** The provider a credential write names. */
+  /** The provider an account write names. */
   provider?: string
   ifMatch: string | null
   body: unknown
@@ -104,7 +104,7 @@ async function mount(
       if (node === undefined) return new Promise<Response>(() => undefined)
       if (path.endsWith("/manage/capabilities")) return Response.json({ version: 1, operations: OPERATIONS })
       const revision = revisions.get(node) ?? 1
-      if (path.startsWith(credentialsPath(node))) {
+      if (path.startsWith(providerAccountsPath(node))) {
         if ((init?.method ?? "GET") === "GET") {
           return Response.json({ revision: String(revision), providers: PROVIDER_KEYS.map((provider) => ({ ...PROVIDER, provider, name: provider, strategy: strategies.get(`${node}/${provider}`) })) })
         }
@@ -301,7 +301,7 @@ test("a group's box chooses every setting it can copy, and each node takes them 
 })
 
 const GPU_ONLY = [linked(GPU, "gpu", true)]
-/** A credential write saved at the revision after the one it names. */
+/** An account write saved at the revision after the one it names. */
 const savedAfter = (request: Sent) => Response.json({ revision: String(Number(JSON.parse(request.ifMatch!)) + 1), applies: "now" })
 const itemOutcomes = (node: string) =>
   [...document.querySelectorAll<HTMLElement>(`[data-testid="bulk-apply-result"][data-node="${node}"] [data-testid="bulk-apply-result-item"]`)].map((item) => [item.dataset.key, item.dataset.outcome])

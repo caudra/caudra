@@ -1,7 +1,7 @@
 import { useContext, useEffect, useRef, useState } from "react"
 import { ZodError } from "zod"
 
-import { credentialsSources, managementRefusal, NODES_AT_ONCE, type CredentialsSource } from "@/credentials/fleet"
+import { providerAccountsSources, managementRefusal, NODES_AT_ONCE, type ProviderAccountsSource } from "@/provider-accounts/fleet"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
@@ -20,7 +20,7 @@ export interface NodeSpeed {
   canReset: boolean
 }
 
-async function readNode(state: AppState, { node, label, skipped }: CredentialsSource, signal: AbortSignal): Promise<NodeSpeed> {
+async function readNode(state: AppState, { node, label, skipped }: ProviderAccountsSource, signal: AbortSignal): Promise<NodeSpeed> {
   const unavailable = (problem: string) => ({ node, label, problem, endpoints: [], canReset: false })
   if (skipped) return unavailable(skipped)
   try {
@@ -48,11 +48,11 @@ export function useSpeed(only: NodeId | undefined, active: boolean) {
     const cancel = new AbortController()
     const pending = new Map<NodeId, AbortController>()
     const rows = new Map<NodeId, NodeSpeed>()
-    let sources: CredentialsSource[] = []
-    let waiting: CredentialsSource[] = []
+    let sources: ProviderAccountsSource[] = []
+    let waiting: ProviderAccountsSource[] = []
     let timer: ReturnType<typeof setTimeout>
     const publish = () => setNodes(sources.flatMap(({ node }) => rows.get(node) ?? []))
-    async function read(source: CredentialsSource) {
+    async function read(source: ProviderAccountsSource) {
       const request = new AbortController()
       pending.set(source.node, request)
       const row = await readNode(store.getState(), source, request.signal)
@@ -76,7 +76,7 @@ export function useSpeed(only: NodeId | undefined, active: boolean) {
       await store.getState().refreshNodes(cancel.signal)
       if (cancel.signal.aborted) return
       const state = store.getState()
-      const next = credentialsSources(hubName(state), listedNodes(state), OFFLINE).filter(({ node }) => !only || node === only)
+      const next = providerAccountsSources(hubName(state), listedNodes(state), OFFLINE).filter(({ node }) => !only || node === only)
       for (const old of sources) {
         if (next.some((s) => s.node === old.node && s.label === old.label && s.skipped === old.skipped)) continue
         pending.get(old.node)?.abort()
