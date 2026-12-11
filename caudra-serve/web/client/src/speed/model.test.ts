@@ -4,7 +4,7 @@ import { SPEED_PARAMETERS } from "@/speed/api"
 import { speedPoint } from "@/speed/fixture"
 import { confidenceLevel, dailyMedians, decodeBand, decodeTps, deliverySpan, firstTokenBins, precision, spreadCoverage, ttft, ttftBand } from "@/speed/model"
 
-const t = { overhead: 1, prefill: 0.001, prefill_context: 0.002, cached: 0.0001, decode: 0.1, decode_context: 0.05, reasoning: 0.2 }
+const t = { overhead: 1, prefill: 0.001, prefill_context: 0.002, cached: 0.0001, decode: 0.1, decode_context: 0.05, reasoning: 0.2, queue: 0, shared_decode: 0 }
 
 test("prefill uses the average context across uncached input; cached reads, overhead and hidden reasoning affect only first token time", () => {
   expect(ttft(t, 1000, 500)).toBeCloseTo(4.05)
@@ -60,7 +60,7 @@ test("bands follow the covariance of the rates a time adds up from, as the serve
   expect(steady.high).toBeCloseTo(10)
 })
 
-test("precision and confidence read as words, and coverage counts only predicted responses", () => {
+test("precision and confidence read as words, and coverage counts only predicted responses against their own spread", () => {
   expect(precision({ low: 95, high: 105 }, 100)).toBe("tight")
   expect(precision({ low: 80, high: 120 }, 100)).toBe("moderate")
   expect(precision({ low: 50, high: 200 }, 100)).toBe("wide")
@@ -68,6 +68,7 @@ test("precision and confidence read as words, and coverage counts only predicted
   expect(spreadCoverage([
     { ...speedPoint, total_s: 2, predicted_total_s: 2 },
     { ...speedPoint, total_s: 5, predicted_total_s: 2 },
+    { ...speedPoint, total_s: 3, predicted_total_s: 2, reasoning: 40 },
     { ...speedPoint, predicted_total_s: null },
-  ], { p10: 0.8, p90: 1.4 })).toEqual({ inside: 1, total: 2 })
+  ], { spread: { p10: 0.8, p90: 1.4 }, reasoning_spread: { p10: 0.7, p90: 1.6 } })).toEqual({ inside: 2, total: 3 })
 })

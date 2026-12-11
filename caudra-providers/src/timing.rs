@@ -75,6 +75,8 @@ pub struct ResponseTiming {
     pub done: Duration,
     pub content_events: u32,
     pub thinking_bytes: u64,
+    /// Bytes of text and tool calls.
+    pub visible_bytes: u64,
     /// More than one means the provider sent the request again on its own,
     /// so the offsets mix attempts.
     pub heads: u32,
@@ -253,6 +255,7 @@ impl<'a> Probe<'a> {
             done,
             content_events: marks.content_events,
             thinking_bytes: marks.thinking_bytes,
+            visible_bytes: marks.visible_bytes,
             heads: marks.heads,
             prompt_progress: marks.prompt_progress,
             in_flight: self.in_flight.at_start,
@@ -277,6 +280,7 @@ struct Marks {
     last_content: Option<Duration>,
     content_events: u32,
     thinking_bytes: u64,
+    visible_bytes: u64,
     heads: u32,
     prompt_progress: bool,
 }
@@ -294,11 +298,14 @@ impl Marks {
             ProviderEvent::ThinkingDelta { text } => {
                 self.thinking_bytes = self.thinking_bytes.saturating_add(text.len() as u64);
             }
-            ProviderEvent::ToolInputReady { .. }
-            | ProviderEvent::TextDelta { .. }
-            | ProviderEvent::ThinkingBoundary
-            | ProviderEvent::ToolUseStart { .. }
-            | ProviderEvent::ToolInputDelta { .. } => {}
+            ProviderEvent::TextDelta { text: streamed }
+            | ProviderEvent::ToolUseStart { name: streamed, .. }
+            | ProviderEvent::ToolInputDelta {
+                delta: streamed, ..
+            } => {
+                self.visible_bytes = self.visible_bytes.saturating_add(streamed.len() as u64);
+            }
+            ProviderEvent::ToolInputReady { .. } | ProviderEvent::ThinkingBoundary => {}
         }
         self.first_event.get_or_insert(at);
         let visible = matches!(
@@ -477,6 +484,7 @@ mod tests {
     const ANSWER: &str = "hi";
     const TOOL_ID: &str = "call_1";
     const TOOL_NAME: &str = "read";
+    const TOOL_INPUT: &str = r#"{"path":"a"}"#;
     const FAILURE: &str = "scripted failure";
     const EFFORT: &str = "high";
     const PURPOSE: &str = "title";
@@ -638,7 +646,7 @@ mod tests {
             },
             ProviderEvent::ToolInputDelta {
                 id: TOOL_ID.into(),
-                delta: "{}".into(),
+                delta: TOOL_INPUT.into(),
             },
             ProviderEvent::ToolInputReady {
                 id: TOOL_ID.into(),
@@ -679,6 +687,7 @@ mod tests {
         outcome: TimingOutcome,
         content_events: u32,
         thinking_bytes: u64,
+        visible_bytes: u64,
         heads: u32,
         prompt_progress: bool,
         first_event: bool,
@@ -690,6 +699,7 @@ mod tests {
         outcome: TimingOutcome::Completed,
         content_events: 4,
         thinking_bytes: THOUGHT.len() as u64,
+        visible_bytes: (ANSWER.len() + TOOL_NAME.len() + TOOL_INPUT.len()) as u64,
         heads: 1,
         prompt_progress: true,
         first_event: true,
@@ -699,10 +709,10 @@ mod tests {
 
     #[test_case(streamed_answer(), Ending::Answer, ANSWERED ; "a_streamed_answer")]
     #[test_case(streamed_answer(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, usage: None, ..ANSWERED } ; "an_answer_that_failed")]
-    #[test_case(resent(), Ending::Answer, Expected { content_events: 2, thinking_bytes: 0, heads: 2, prompt_progress: false, ..ANSWERED } ; "a_request_resent_inside_the_provider")]
-    #[test_case(metadata_only(), Ending::Answer, Expected { content_events: 0, thinking_bytes: 0, prompt_progress: false, first_event: false, visible: false, ..ANSWERED } ; "routing_and_the_head_alone")]
-    #[test_case(thinking_only(), Ending::Answer, Expected { content_events: 1, prompt_progress: false, visible: false, ..ANSWERED } ; "reasoning_alone")]
-    #[test_case(Vec::new(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, heads: 0, prompt_progress: false, first_event: false, visible: false, usage: None } ; "a_request_refused_before_any_event")]
+    #[test_case(resent(), Ending::Answer, Expected { content_events: 2, thinking_bytes: 0, visible_bytes: 2 * ANSWER.len() as u64, heads: 2, prompt_progress: false, ..ANSWERED } ; "a_request_resent_inside_the_provider")]
+    #[test_case(metadata_only(), Ending::Answer, Expected { content_events: 0, thinking_bytes: 0, visible_bytes: 0, prompt_progress: false, first_event: false, visible: false, ..ANSWERED } ; "routing_and_the_head_alone")]
+    #[test_case(thinking_only(), Ending::Answer, Expected { content_events: 1, visible_bytes: 0, prompt_progress: false, visible: false, ..ANSWERED } ; "reasoning_alone")]
+    #[test_case(Vec::new(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, visible_bytes: 0, heads: 0, prompt_progress: false, first_event: false, visible: false, usage: None } ; "a_request_refused_before_any_event")]
     fn a_response_is_timed_by_what_it_streamed(
         events: Vec<ProviderEvent>,
         ending: Ending,
@@ -713,6 +723,7 @@ mod tests {
         assert_eq!(timing.outcome, expected.outcome);
         assert_eq!(timing.content_events, expected.content_events);
         assert_eq!(timing.thinking_bytes, expected.thinking_bytes);
+        assert_eq!(timing.visible_bytes, expected.visible_bytes);
         assert_eq!(timing.heads, expected.heads);
         assert_eq!(timing.prompt_progress, expected.prompt_progress);
         assert_eq!(timing.head.is_some(), expected.heads > 0);

@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
@@ -13,7 +15,15 @@ pub const SAMPLE_RESENT: u32 = 1;
 pub const SAMPLE_PROMPT_PROGRESS: u32 = 2;
 /// The reply arrived whole, so it times only its total.
 pub const SAMPLE_UNSTREAMED: u32 = 4;
-pub const MAX_SAMPLES_PER_ENDPOINT: usize = 2_000;
+/// Samples an endpoint keeps. Past it, samples of like shape merge until
+/// [`THINNED_SAMPLES_PER_ENDPOINT`] remain, so a burst of one kind of request
+/// never pushes out the others.
+pub const MAX_SAMPLES_PER_ENDPOINT: usize = 10_000;
+pub const THINNED_SAMPLES_PER_ENDPOINT: usize = 9_000;
+/// Requests in flight past which samples count as alike.
+const MAX_CELL_IN_FLIGHT: u32 = 4;
+/// Bits of a cell number for one token count's order of magnitude.
+const MAGNITUDE_BITS: u32 = 6;
 pub const MAX_ENDPOINTS: usize = 256;
 pub const MAX_SAMPLE_AGE: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 const APPEND: &str = "speed sample append";
@@ -27,16 +37,20 @@ const UPSERT_ENDPOINT: &str = "INSERT INTO speed_endpoints (kind, provider, orig
 const INSERT_SAMPLE: &str = "INSERT INTO speed_samples (endpoint, recorded_at, purpose, effort, outcome, \
     flags, in_flight, head_us, first_event_us, first_content_us, first_visible_us, last_content_us, done_us, \
     content_events, thinking_bytes, input, cache_read, cache_write, output, reasoning, predicted_ttft_us, \
-    predicted_total_us) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-    ?18, ?19, ?20, ?21, ?22)";
+    predicted_total_us, visible_bytes, responses) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
+    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)";
 const LATEST_RESET: &str = "SELECT max(reset_at) FROM speed_resets WHERE kind IS NULL OR (kind = ?1 \
     AND provider = ?2 AND origin = ?3 AND tier = ?4 AND model = ?5 AND fast = ?6)";
 const FORGET_RESET: &str = "DELETE FROM speed_resets WHERE (kind, provider, origin, tier, model, fast) = \
     (SELECT kind, provider, origin, tier, model, fast FROM speed_endpoints WHERE id = ?1)";
 const RECORD_RESET: &str = "INSERT INTO speed_resets (kind, provider, origin, tier, model, fast, reset_at) \
     SELECT kind, provider, origin, tier, model, fast, ?2 FROM speed_endpoints WHERE id = ?1";
-const PRUNE_SAMPLES: &str = "DELETE FROM speed_samples WHERE id IN (SELECT id FROM speed_samples \
-    WHERE endpoint = ?1 ORDER BY recorded_at DESC, id DESC LIMIT -1 OFFSET ?2)";
+const COUNT_SAMPLES: &str = "SELECT count(*) FROM speed_samples WHERE endpoint = ?1";
+const SHAPES: &str = "SELECT id, recorded_at, outcome, flags, in_flight, thinking_bytes, input, cache_read, \
+    cache_write, output, reasoning, responses FROM speed_samples WHERE endpoint = ?1";
+const MERGE_SAMPLE: &str = "UPDATE speed_samples SET responses = responses + \
+    (SELECT responses FROM speed_samples WHERE id = ?1) WHERE id = ?2";
+const DROP_SAMPLE: &str = "DELETE FROM speed_samples WHERE id = ?1";
 const PRUNE_ENDPOINTS: &str = "DELETE FROM speed_endpoints WHERE id IN (SELECT id FROM speed_endpoints \
     ORDER BY last_used DESC, id DESC LIMIT -1 OFFSET ?1)";
 
@@ -95,6 +109,13 @@ CREATE TABLE speed_resets (
 ) STRICT;
 CREATE INDEX speed_resets_endpoint ON speed_resets(kind, provider, origin, tier, model, fast);
 "#;
+
+/// Schema 80: how many bytes of text and tool calls a response streamed, and
+/// how many responses a sample stands for once samples of like shape merged.
+pub(crate) const RESPONSES_COLUMNS: &str = "
+ALTER TABLE speed_samples ADD COLUMN visible_bytes INTEGER CHECK(visible_bytes >= 0);
+ALTER TABLE speed_samples ADD COLUMN responses INTEGER NOT NULL DEFAULT 1 CHECK(responses >= 1);
+";
 
 text_enum! {
     EndpointKind as "speed endpoint kind" {
@@ -170,6 +191,10 @@ pub struct SpeedSample {
     pub reasoning: u64,
     pub predicted_ttft_us: Option<u64>,
     pub predicted_total_us: Option<u64>,
+    /// Bytes of text and tool calls streamed; `None` when not counted.
+    pub visible_bytes: Option<u64>,
+    /// Responses of like shape this sample stands for, itself included.
+    pub responses: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +202,7 @@ pub struct StoredEndpoint {
     pub id: i64,
     pub endpoint: SpeedEndpoint,
     pub last_used_ms: u64,
+    /// Responses timed, counting each sample by the responses it stands for.
     pub samples: u64,
     /// Rises with every sample stored, so with `samples` it tells whether the
     /// endpoint's samples changed.
@@ -222,7 +248,7 @@ impl SpeedSamples {
 
     pub fn endpoints(&self) -> Result<Vec<StoredEndpoint>, SessionError> {
         let mut statement = self.database.connection().prepare(
-            "SELECT e.*, (SELECT count(*) FROM speed_samples WHERE endpoint = e.id) AS samples, \
+            "SELECT e.*, (SELECT coalesce(sum(responses), 0) FROM speed_samples WHERE endpoint = e.id) AS samples, \
              (SELECT coalesce(max(id), 0) FROM speed_samples WHERE endpoint = e.id) AS newest_sample \
              FROM speed_endpoints AS e ORDER BY last_used DESC, id DESC",
         )?;
@@ -275,6 +301,8 @@ impl SpeedSamples {
                 reasoning: unsigned(row, "reasoning")?,
                 predicted_ttft_us: optional_unsigned(row, "predicted_ttft_us")?,
                 predicted_total_us: optional_unsigned(row, "predicted_total_us")?,
+                visible_bytes: optional_unsigned(row, "visible_bytes")?,
+                responses: row.get("responses")?,
             });
         }
         Ok(samples)
@@ -420,18 +448,174 @@ pub(crate) fn insert(connection: &Connection, sample: &SpeedSample) -> Result<()
         to_i64(sample.reasoning, "reasoning")?,
         optional_i64(sample.predicted_ttft_us, "predicted_ttft_us")?,
         optional_i64(sample.predicted_total_us, "predicted_total_us")?,
+        optional_i64(sample.visible_bytes, "visible_bytes")?,
+        sample.responses,
     ])?;
     connection
         .prepare_cached("DELETE FROM speed_samples WHERE recorded_at < ?1")?
         .execute([recorded - to_i64(MAX_SAMPLE_AGE.as_millis(), RECORDED)?])?;
-    connection.prepare_cached(PRUNE_SAMPLES)?.execute(params![
-        endpoint,
-        to_i64(MAX_SAMPLES_PER_ENDPOINT, "samples")?
-    ])?;
+    let stored: i64 = connection
+        .prepare_cached(COUNT_SAMPLES)?
+        .query_row([endpoint], |row| row.get(0))?;
+    if from_i64(stored, "samples")? > MAX_SAMPLES_PER_ENDPOINT as u64 {
+        thin_stored(connection, endpoint)?;
+    }
     connection
         .prepare_cached(PRUNE_ENDPOINTS)?
         .execute([to_i64(MAX_ENDPOINTS, "endpoints")?])?;
     Ok(())
+}
+
+/// Thins `endpoint`'s stored samples as [`thinning`] plans.
+fn thin_stored(connection: &Connection, endpoint: i64) -> Result<(), SessionError> {
+    let mut ids = Vec::new();
+    let mut shapes = Vec::new();
+    let mut statement = connection.prepare_cached(SHAPES)?;
+    let mut rows = statement.query([endpoint])?;
+    while let Some(row) = rows.next()? {
+        ids.push(row.get::<_, i64>("id")?);
+        shapes.push(Shaped {
+            recorded_at_ms: unsigned(row, RECORDED)?,
+            cell: cell(
+                &SampleOutcome::from_code(row.get(OUTCOME)?)?,
+                row.get("flags")?,
+                row.get("in_flight")?,
+                unsigned(row, "thinking_bytes")?,
+                [
+                    unsigned(row, "input")?.saturating_add(unsigned(row, "cache_write")?),
+                    unsigned(row, "cache_read")?,
+                    unsigned(row, "output")?,
+                    unsigned(row, "reasoning")?,
+                ],
+            ),
+            responses: row.get("responses")?,
+        });
+    }
+    for step in thinning(&shapes, THINNED_SAMPLES_PER_ENDPOINT) {
+        let dropped = match step {
+            Thin::Merge { from, into } => {
+                connection
+                    .prepare_cached(MERGE_SAMPLE)?
+                    .execute([ids[from], ids[into]])?;
+                from
+            }
+            Thin::Drop(index) => index,
+        };
+        connection
+            .prepare_cached(DROP_SAMPLE)?
+            .execute([ids[dropped]])?;
+    }
+    Ok(())
+}
+
+/// What thinning reads of a sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shaped {
+    pub recorded_at_ms: u64,
+    /// Samples of one cell are alike: same outcome, streaming and reasoning,
+    /// as many requests in flight, and token counts within a factor of two.
+    pub cell: u64,
+    pub responses: u32,
+}
+
+impl Shaped {
+    pub fn of(sample: &SpeedSample) -> Self {
+        Self {
+            recorded_at_ms: sample.recorded_at_ms,
+            cell: cell(
+                &sample.outcome,
+                sample.flags,
+                sample.in_flight,
+                sample.thinking_bytes,
+                [
+                    sample.input.saturating_add(sample.cache_write),
+                    sample.cache_read,
+                    sample.output,
+                    sample.reasoning,
+                ],
+            ),
+            responses: sample.responses,
+        }
+    }
+}
+
+/// One step of thinning, by position in the thinned samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Thin {
+    /// The sample at `from` goes, and the one at `into` stands for the
+    /// responses of both.
+    Merge { from: usize, into: usize },
+    /// The sample goes with its responses.
+    Drop(usize),
+}
+
+/// The steps, in order, that leave `target` of `samples`. Each merges the
+/// two neighbours in time of the cell holding the most samples that stand
+/// for the fewest responses together, the oldest pair first, so a crowded
+/// cell's samples come to stand for a few responses each rather than one
+/// for all. Once no cell holds two, the oldest samples go.
+pub fn thinning(samples: &[Shaped], target: usize) -> Vec<Thin> {
+    let mut order: Vec<usize> = (0..samples.len()).collect();
+    order.sort_by_key(|&index| (samples[index].recorded_at_ms, index));
+    let mut cells: HashMap<u64, Vec<usize>> = HashMap::new();
+    for &index in &order {
+        cells.entry(samples[index].cell).or_default().push(index);
+    }
+    let mut responses: Vec<u64> = samples
+        .iter()
+        .map(|sample| u64::from(sample.responses))
+        .collect();
+    let mut steps = Vec::new();
+    let mut remaining = samples.len();
+    while remaining > target {
+        let crowded = cells
+            .values_mut()
+            .filter(|members| members.len() > 1)
+            .max_by_key(|members| {
+                let oldest = members[0];
+                (
+                    members.len(),
+                    Reverse((samples[oldest].recorded_at_ms, oldest)),
+                )
+            });
+        let Some(members) = crowded else {
+            break;
+        };
+        let pair = (0..members.len() - 1)
+            .min_by_key(|&at| responses[members[at]] + responses[members[at + 1]])
+            .unwrap_or_default();
+        let (from, into) = (members[pair], members[pair + 1]);
+        responses[into] += responses[from];
+        members.remove(pair);
+        steps.push(Thin::Merge { from, into });
+        remaining -= 1;
+    }
+    if remaining > target {
+        let mut kept: Vec<usize> = cells.into_values().flatten().collect();
+        kept.sort_by_key(|&index| (samples[index].recorded_at_ms, index));
+        steps.extend(kept[..remaining - target].iter().copied().map(Thin::Drop));
+    }
+    steps
+}
+
+/// A cell's number: the outcome, whether the response streamed and how it
+/// reasoned, the requests in flight up to [`MAX_CELL_IN_FLIGHT`], and the
+/// binary order of magnitude of each token count.
+fn cell(
+    outcome: &SampleOutcome,
+    flags: u32,
+    in_flight: u32,
+    thinking_bytes: u64,
+    tokens: [u64; 4],
+) -> u64 {
+    let reasoned = u64::from(tokens[3] > 0) | u64::from(thinking_bytes > 0) << 1;
+    let head = outcome.code().unsigned_abs() << 6
+        | u64::from(flags & SAMPLE_UNSTREAMED != 0) << 5
+        | reasoned << 3
+        | u64::from(in_flight.min(MAX_CELL_IN_FLIGHT));
+    tokens.iter().fold(head, |cell, count| {
+        cell << MAGNITUDE_BITS | u64::from(count.saturating_add(1).ilog2())
+    })
 }
 
 #[cfg(test)]
@@ -441,8 +625,9 @@ mod tests {
 
     use super::{
         EndpointKind, MAX_ENDPOINTS, MAX_SAMPLE_AGE, MAX_SAMPLES_PER_ENDPOINT,
-        SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint,
-        SpeedSample, SpeedSamples, insert,
+        SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SAMPLE_UNSTREAMED, SampleOutcome, Shaped,
+        SpeedEndpoint, SpeedSample, SpeedSamples, THINNED_SAMPLES_PER_ENDPOINT, Thin, insert,
+        thinning,
     };
     use crate::StateDir;
     use crate::deferred::{self, DeferredRow};
@@ -452,6 +637,9 @@ mod tests {
     const OTHER: &str = "remote";
     const MODEL: &str = "test-model";
     const START: u64 = 1234;
+    const VISIBLE_BYTES: u64 = 40;
+    const CROWDED: u64 = 1;
+    const SPARSE: u64 = 2;
 
     fn state() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -490,6 +678,8 @@ mod tests {
             reasoning: 3,
             predicted_ttft_us: Some(15),
             predicted_total_us: None,
+            visible_bytes: Some(VISIBLE_BYTES),
+            responses: 1,
         }
     }
 
@@ -540,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_keeps_newest_by_recording_time_not_insertion_order() {
+    fn past_the_cap_alike_samples_merge_and_keep_their_responses() {
         let (_temp, dir) = state();
         let store = SpeedSamples::open(&dir).unwrap();
         let mut sample = sample();
@@ -552,9 +742,52 @@ mod tests {
         }
         tx.commit().unwrap();
         let endpoint = &store.endpoints().unwrap()[0];
-        assert_eq!((endpoint.samples, endpoint.last_used_ms), (cap, cap));
+        assert_eq!((endpoint.samples, endpoint.last_used_ms), (cap + 1, cap));
         let kept = store.newest(endpoint.id, MAX_SAMPLES_PER_ENDPOINT).unwrap();
-        assert!(kept.iter().map(|s| s.recorded_at_ms).eq((1..=cap).rev()));
+        assert_eq!(kept.len(), THINNED_SAMPLES_PER_ENDPOINT);
+        assert_eq!(kept[0].recorded_at_ms, cap);
+        let responses: u64 = kept.iter().map(|kept| u64::from(kept.responses)).sum();
+        assert_eq!(responses, cap + 1);
+    }
+
+    fn shaped(cell: u64, responses: &[u32]) -> Vec<Shaped> {
+        responses
+            .iter()
+            .enumerate()
+            .map(|(at, responses)| Shaped {
+                recorded_at_ms: at as u64,
+                cell,
+                responses: *responses,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn thinning_merges_the_fewest_responses_of_the_crowded_cell_first() {
+        let mut samples = shaped(CROWDED, &[5, 1, 1, 5, 1]);
+        samples.extend(shaped(SPARSE, &[1, 1]));
+
+        assert_eq!(
+            thinning(&samples, samples.len() - 2),
+            [
+                Thin::Merge { from: 1, into: 2 },
+                Thin::Merge { from: 3, into: 4 }
+            ]
+        );
+    }
+
+    #[test]
+    fn thinning_drops_the_oldest_once_no_cell_holds_two() {
+        let newest_first: Vec<Shaped> = (0..3)
+            .rev()
+            .map(|at| Shaped {
+                recorded_at_ms: at,
+                cell: at,
+                responses: 1,
+            })
+            .collect();
+
+        assert_eq!(thinning(&newest_first, 1), [Thin::Drop(2), Thin::Drop(1)]);
     }
 
     #[test]

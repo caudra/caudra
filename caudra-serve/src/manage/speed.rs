@@ -10,7 +10,7 @@ use axum::routing::delete;
 use axum::{Extension, Json, Router};
 use caudra_agent::speed::{
     Bands, EndpointSpeed, SamplePoint, SpeedEstimate, StoredSpeed, fit_stored, now_ms,
-    sample_point, stored_speeds,
+    stored_speeds,
 };
 use caudra_config::config_file::load_global_config;
 use caudra_config::models::ModelsConfig;
@@ -248,7 +248,7 @@ async fn detail(
         let points = store
             .newest(id, MAX_POINTS)?
             .iter()
-            .map(sample_point)
+            .map(|sample| endpoint.speed.point(sample))
             .collect();
         Ok(Json(Detail {
             version: SPEED_VERSION,
@@ -337,7 +337,7 @@ mod tests {
     const SPACING_MS: u64 = 1_000;
     const CONFIGURED_DAYS: u32 = 7;
     const QUEUED_BEHIND: u32 = 2;
-    const SUMMARY_FIELDS: [&str; 22] = [
+    const SUMMARY_FIELDS: [&str; 24] = [
         "id",
         "kind",
         "provider",
@@ -356,12 +356,14 @@ mod tests {
         "reference_reasoning",
         "theta",
         "spread",
+        "reasoning_spread",
+        "bytes_per_token",
         "covariance",
         "rates",
         "ttft_s",
         "bands",
     ];
-    const POINT_FIELDS: [&str; 17] = [
+    const POINT_FIELDS: [&str; 18] = [
         "at_ms",
         "outcome",
         "purpose",
@@ -372,6 +374,7 @@ mod tests {
         "cached",
         "output",
         "reasoning",
+        "responses",
         "visible_span_s",
         "context",
         "decode_context",
@@ -447,6 +450,8 @@ mod tests {
             reasoning: 0,
             predicted_ttft_us: None,
             predicted_total_us: None,
+            visible_bytes: None,
+            responses: 1,
         }
     }
 
