@@ -1,5 +1,5 @@
 //! What a `caudra node` relays between the hub that manages its machine and
-//! the TUIs linked to it: what the hub lends, its credentials, model
+//! the TUIs linked to it: what the hub lends, its provider accounts, model
 //! endpoints, MCP servers and shell variables, down to each TUI, and each
 //! TUI's lease requests, quota readings and refusals up to the hub, whose
 //! answers go back to the TUI that asked. A TUI holds what it leases in its
@@ -276,7 +276,7 @@ impl LendingRelay {
 fn ended() -> Message {
     Message::HubLending {
         tenure: None,
-        credentials: Vec::new(),
+        provider_accounts: Vec::new(),
         providers: Vec::new(),
         endpoints: Vec::new(),
         mcp: Vec::new(),

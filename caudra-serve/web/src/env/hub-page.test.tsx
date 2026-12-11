@@ -50,8 +50,8 @@ const OWN: EnvReply = {
 const ASSIGNMENTS: AssignmentsReply = {
   revision: "9",
   nodes: [
-    { node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [], variables: [PROD.id] },
-    { node: NAS, label: "nas", managed: true, credentials: [], endpoints: [] },
+    { node: GPU, label: "gpu", managed: true, provider_accounts: [], endpoints: [], variables: [PROD.id] },
+    { node: NAS, label: "nas", managed: true, provider_accounts: [], endpoints: [] },
   ],
 }
 

@@ -27,15 +27,15 @@ const linked = (id: NodeId, label: string, online: boolean): LinkedNode => ({
   scopes: [], created_at: null, last_seen: null, revoked_at: null,
 })
 const NODES = [linked(GPU, "gpu", true), linked(NAS, "nas", false), linked(LAB, "lab", true)]
-const WORK = { provider: "anthropic", credential: "work" }
-const RESOURCE: HubResource = { kind: "credential", ...WORK, keyless: false }
+const WORK = { provider: "anthropic", provider_account: "work" }
+const RESOURCE: HubResource = { kind: "provider_account", ...WORK, keyless: false }
 const FLEET: FleetHubCredential[] = [{ ...WORK, kind: "subscription", leasable: true, nodes: [GPU], readings: [], switch_below: 5, prefer_below: 20, sharing_warning: "Sharing a subscription may break its terms." }]
-const holding = (node: string, label: string, held: boolean, managed = true) => ({ node, label, managed, credentials: held ? [WORK] : [], endpoints: [] })
+const holding = (node: string, label: string, held: boolean, managed = true) => ({ node, label, managed, provider_accounts: held ? [WORK] : [], endpoints: [] })
 const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [holding(GPU, "gpu", true), holding(NAS, "nas", false), holding(LAB, "lab", false, false)] }
 const VECTORS = { class: "embeddings", name: "vectors" } as const
 const MODEL: FleetHubEndpoint = { ...VECTORS, protocol: "openai", model: "nomic", keyed: true, lendable: true, nodes: [GPU] }
 const MODEL_RESOURCE: HubResource = { kind: "endpoint", ...VECTORS, keyless: false }
-const KEYLESS_HOLDER: AssignmentsReply = { revision: "3", nodes: [{ node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [{ ...VECTORS, keyless: true }] }, holding(NAS, "nas", false)] }
+const KEYLESS_HOLDER: AssignmentsReply = { revision: "3", nodes: [{ node: GPU, label: "gpu", managed: true, provider_accounts: [], endpoints: [{ ...VECTORS, keyless: true }] }, holding(NAS, "nas", false)] }
 const STALE_STATUS = 412
 const OWN_REVISION = "r1"
 const OTHER_MODEL = "other"
@@ -47,7 +47,7 @@ const ownModels = (active: string | null): ModelsReply => {
 const ownCredentials = (lendOnly: boolean, orderable = true, takesLendOnly = orderable): Credentials => ({
   revision: OWN_REVISION,
   across: [],
-  providers: [{ ...PROVIDER, credentials: [{ ...PROVIDER.credentials[0]!, name: WORK.credential, orderable, lend_only: lendOnly, takes_lend_only: takesLendOnly }] }],
+  providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, name: WORK.provider_account, orderable, lend_only: lendOnly, takes_lend_only: takesLendOnly }] }],
 })
 const OWN_CHANGED = () => Response.json({ revision: OWN_REVISION, applies: "now" })
 const HUB_REFUSED = "The hub's credentials could not be saved."
@@ -90,7 +90,7 @@ async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[
         sent.push({ path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown })
         return ownChanged()
       }
-      if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ credentials: FLEET, refreshing: false })
+      if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ provider_accounts: FLEET, refreshing: false })
       if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints: models })
       if (path !== HUB_ASSIGNMENTS_PATH) return new Promise<Response>(() => undefined)
       const request = { method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
@@ -133,7 +133,7 @@ async function click(element: HTMLElement) {
 test("giving a credential to an offline node reviews, saves one change at the revision read, and shows each node's outcome", async () => {
   const sent = await mount(({ method }) => method === "GET"
     ? Response.json(ASSIGNMENTS)
-    : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "assigned" }, { resource: RESOURCE, node: GPU, outcome: "refused", code: "too_many_credentials" }] }))
+    : Response.json({ ...ASSIGNMENTS, revision: "4", results: [{ resource: RESOURCE, node: NAS, outcome: "assigned" }, { resource: RESOURCE, node: GPU, outcome: "refused", code: "too_many_provider_accounts" }] }))
 
   expect(box(GPU).getAttribute("aria-checked")).toBe("true")
   expect(box(LAB).disabled).toBe(true)
@@ -217,7 +217,7 @@ test("a retry that succeeds shows every result, the earlier ones kept, though on
     if (method === "GET") return Response.json(ASSIGNMENTS)
     posts += 1
     const results = posts === 1
-      ? [{ resource: RESOURCE, node: NAS, outcome: "refused", code: "too_many_credentials" }, { resource: RESOURCE, node: GPU, outcome: "removed" }]
+      ? [{ resource: RESOURCE, node: NAS, outcome: "refused", code: "too_many_provider_accounts" }, { resource: RESOURCE, node: GPU, outcome: "removed" }]
       : [{ resource: RESOURCE, node: NAS, outcome: "assigned" }]
     return Response.json({ ...ASSIGNMENTS, revision: String(3 + posts), results })
   })
@@ -353,7 +353,7 @@ test("a credential this hub only lends is unchecked on its row, and checking it 
   own = ownCredentials(false)
   await click(testId("manage-nodes-save"))
 
-  expect(sent).toEqual([{ path: providerCredentialsPath(SELF_NODE, WORK.provider), method: "PATCH", ifMatch: `"${OWN_REVISION}"`, body: { lend_only: { [WORK.credential]: false } } }])
+  expect(sent).toEqual([{ path: providerCredentialsPath(SELF_NODE, WORK.provider), method: "PATCH", ifMatch: `"${OWN_REVISION}"`, body: { lend_only: { [WORK.provider_account]: false } } }])
   expect(testId("manage-nodes-hub-result").getAttribute("data-outcome")).toBe("on")
 })
 

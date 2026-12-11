@@ -19,7 +19,7 @@ export const formatMeasure = (measure: Measure) => (measure === "cost" ? formatC
  * and on the server page a project with its machine, as two machines may share a path. */
 export function keyLabel(key: Pick<SeriesKey, "label" | "nodeLabel" | "project">, split: ChartSplit, aggregate: boolean): string {
   if (split === "token_type") return TOKEN_TYPE_LABELS[key.label] ?? key.label
-  if (key.label === "") return split === "credential" ? UNKNOWN_CREDENTIAL : OTHER
+  if (key.label === "") return split === "provider_account" ? UNKNOWN_CREDENTIAL : OTHER
   const name = split !== "worktree" ? key.label : key.label === key.project ? MAIN_CHECKOUT : baseName(key.label)
   return aggregate && (split === "project" || split === "worktree") && key.nodeLabel !== null ? onNode(name, key.nodeLabel) : name
 }

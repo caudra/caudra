@@ -111,12 +111,12 @@ function PoolCard({ node, provider, editor }: { node: NodeId; provider: Provider
   const ids = useId()
   const thresholds = { switch_below: draft.switchBelow, prefer_below: draft.preferBelow }
   const problem = thresholdProblem(draft)
-  const byName = new Map(provider.credentials.map((credential) => [credential.name, credential]))
+  const byName = new Map(provider.accounts.map((credential) => [credential.name, credential]))
   const pinned = draft.selection !== AUTO
   const useHere = editor.saving ? undefined : editor.useHere
   const row = (credential: Credential, note?: string) => (
     <CredentialRow credential={credential} thresholds={thresholds} draft={draft} edit={edit} note={note}
-      hub={node === SELF_NODE && credential.hub_credential === undefined} useHere={useHere && ((on) => useHere(provider.provider, credential.name, on))} />
+      hub={node === SELF_NODE && credential.hub_provider_account === undefined} useHere={useHere && ((on) => useHere(provider.provider, credential.name, on))} />
   )
   const nameOf = (credential: string) => {
     const listed = byName.get(credential)
@@ -209,7 +209,7 @@ function PoolCard({ node, provider, editor }: { node: NodeId; provider: Provider
                 <li key={credential.name} className="flex items-start gap-1" data-testid="fixed-credential">
                   <span className="mt-2 flex size-8 shrink-0 items-center justify-center text-muted-foreground pointer-coarse:size-11"><LockIcon aria-hidden className="size-4" /></span>
                   <div className="min-w-0 flex-1">
-                    {row(credential, credential.hub_credential === undefined ? UNLISTED_ORDER : HUB_ORDER[draft.strategy])}
+                    {row(credential, credential.hub_provider_account === undefined ? UNLISTED_ORDER : HUB_ORDER[draft.strategy])}
                   </div>
                 </li>
               ))}

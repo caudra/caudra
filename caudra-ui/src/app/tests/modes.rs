@@ -1721,7 +1721,7 @@ fn unfinished_openai_setup_does_not_seed_thinking(oauth: bool) {
         LoginPickerAction::AuthenticateProvider {
             provider: SubscriptionProvider::OpenAi,
             model_spec: OPENAI_SETUP_MODEL.into(),
-            credential: None,
+            provider_account: None,
         }
     } else {
         LoginPickerAction::Close

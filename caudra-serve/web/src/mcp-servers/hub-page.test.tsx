@@ -54,7 +54,7 @@ const OWN: McpReply = {
 }
 const EMPTY: McpReply = { ...OWN, servers: [] }
 const OFF_ON_HUB: McpReply = { ...OWN, servers: [{ ...OWN.servers[0]!, enabled: false, live: {} }, OWN.servers[1]!] }
-const holding = (node: string, label: string) => ({ node, label, managed: true, credentials: [], endpoints: [], mcp: [{ name: "manuals" }] })
+const holding = (node: string, label: string) => ({ node, label, managed: true, provider_accounts: [], endpoints: [], mcp: [{ name: "manuals" }] })
 /** gpu still holds shell from when it was a remote server. */
 const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [{ ...holding(GPU, "gpu"), mcp: [{ name: "manuals" }, { name: "shell" }] }, holding(NAS, "nas")] }
 const TOGGLED = () => Response.json({ revision: "rev-2", applies: "now", ...REACHED })

@@ -95,8 +95,8 @@ const ASSIGNMENTS: AssignmentsReply = {
   revision: "9",
   hub_library: ["lib_review"],
   nodes: [
-    { node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [], library: ["lib_review"] },
-    { node: NAS, label: "nas", managed: true, credentials: [], endpoints: [] },
+    { node: GPU, label: "gpu", managed: true, provider_accounts: [], endpoints: [], library: ["lib_review"] },
+    { node: NAS, label: "nas", managed: true, provider_accounts: [], endpoints: [] },
   ],
 }
 

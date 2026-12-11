@@ -80,7 +80,7 @@ struct ReportParams {
     worktree: Option<String>,
     provider: Option<String>,
     model: Option<String>,
-    credential: Option<String>,
+    provider_account: Option<String>,
     purpose: Option<String>,
 }
 
@@ -200,7 +200,7 @@ async fn report(
             worktree: params.worktree,
             purpose: params.purpose,
             model: qualified(params.model.as_deref(), "model")?,
-            provider_account: qualified(params.credential.as_deref(), "credential")?,
+            provider_account: qualified(params.provider_account.as_deref(), "provider_account")?,
         },
     };
     read(state, StateClass::Persistent, move |database| {
@@ -348,7 +348,7 @@ mod tests {
     #[test_case(USAGE_PATH,"step=year" ; "unknown_step")]
     #[test_case(USAGE_PATH,"split=node" ; "unknown_split")]
     #[test_case(USAGE_PATH,"model=bare" ; "bare_model")]
-    #[test_case(USAGE_PATH,"credential=provider/" ; "empty_credential")]
+    #[test_case(USAGE_PATH,"provider_account=provider/" ; "empty_provider_account")]
     #[test_case(SESSIONS_PATH,"limit=0" ; "zero_limit")]
     #[test_case(SESSIONS_PATH,"limit=101" ; "large_limit")]
     #[test_case(SESSIONS_PATH,"from=3&to=2" ; "reversed_session_range")]

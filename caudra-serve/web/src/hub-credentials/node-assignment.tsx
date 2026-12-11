@@ -45,7 +45,7 @@ export function NodeHubCredentials({ node }: { node: NodeId }) {
       </Notice>
     )
   }
-  const { credentials, managed, refused } = view.reply
+  const { provider_accounts: credentials, managed, refused } = view.reply
   return (
     <section aria-label={HUB_CREDENTIALS_SECTION} className="flex flex-col gap-3" data-testid="node-hub-credentials">
       <Card size="sm">
@@ -62,7 +62,7 @@ export function NodeHubCredentials({ node }: { node: NodeId }) {
           {credentials.length > 0 && (
             <ul className="flex flex-col divide-y">
               {credentials.map((credential) => (
-                <AssignmentRow key={`${credential.kind}:${credential.provider}/${credential.credential}`} credential={credential} chosen={form.chosen(credential)} offered={managed && credential.leasable} toggle={(on) => form.toggle(credential, on)} />
+                <AssignmentRow key={`${credential.kind}:${credential.provider}/${credential.provider_account}`} credential={credential} chosen={form.chosen(credential)} offered={managed && credential.leasable} toggle={(on) => form.toggle(credential, on)} />
               ))}
             </ul>
           )}
@@ -80,10 +80,10 @@ function AssignmentRow({ credential, chosen, offered, toggle }: { credential: Li
   const shared = sharedWith(credential.shared_with)
   return (
     <li className="flex items-start gap-3 py-3 first:pt-0 last:pb-0">
-      <Checkbox id={id} checked={chosen} disabled={!chosen && !offered} onCheckedChange={(checked) => toggle(checked === true)} className="mt-0.5 pointer-coarse:mt-0" data-credential={`${credential.provider}/${credential.credential}`} />
+      <Checkbox id={id} checked={chosen} disabled={!chosen && !offered} onCheckedChange={(checked) => toggle(checked === true)} className="mt-0.5 pointer-coarse:mt-0" data-credential={`${credential.provider}/${credential.provider_account}`} />
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <Label htmlFor={id} className="font-medium break-words">{providerName(credential.provider)} · {credential.credential}</Label>
+          <Label htmlFor={id} className="font-medium break-words">{providerName(credential.provider)} · {credential.provider_account}</Label>
           <StatusPill size="sm" label={KIND_LABELS[credential.kind]} />
           {!credential.leasable && <StatusPill size="sm" tone="warn" label={NEVER_LENT} />}
         </div>
@@ -92,7 +92,7 @@ function AssignmentRow({ credential, chosen, offered, toggle }: { credential: Li
         {!credential.leasable && <p className="text-xs text-muted-foreground">{unlendableDetail(credential.unlendable)}</p>}
         {credential.leasable && isCopilot(credential.provider) && <p className="text-xs text-muted-foreground" data-testid="node-hub-credential-revoke-note">{COPILOT_REVOKE_NOTE}</p>}
         {credential.warning && <Notice tone="warning" data-testid="node-hub-credentials-warning"><span className="whitespace-pre-wrap">{credential.warning}</span></Notice>}
-        {credential.usage && <ReadingLines reading={credential.usage} label={THIS_NODE} credential={credential.credential} thresholds={credential} />}
+        {credential.usage && <ReadingLines reading={credential.usage} label={THIS_NODE} credential={credential.provider_account} thresholds={credential} />}
       </div>
     </li>
   )

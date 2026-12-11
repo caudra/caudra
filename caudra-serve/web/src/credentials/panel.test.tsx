@@ -125,10 +125,10 @@ test("closing Credentials cancels the reads in flight", async () => {
 })
 
 test("a hub credential shows under the hub's name, and says when its hub cannot be reached", async () => {
-  const lent = { ...PROVIDER.credentials[0]!, name: "work-hub", hub_credential: "work", state: "hub_unreachable" as const, windows: [] }
+  const lent = { ...PROVIDER.accounts[0]!, name: "work-hub", hub_provider_account: "work", state: "hub_unreachable" as const, windows: [] }
   await mount(<CredentialsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path) => {
     if (path === NODES_PATH) return Response.json([])
-    return Response.json({ providers: [{ ...PROVIDER, credentials: [lent] }] })
+    return Response.json({ providers: [{ ...PROVIDER, accounts: [lent] }] })
   })
   await settled()
 
@@ -139,10 +139,10 @@ test("a hub credential shows under the hub's name, and says when its hub cannot 
 })
 
 test("a credential this server only lends says so", async () => {
-  const lendOnly = { ...PROVIDER.credentials[0]!, name: "spare", lend_only: true }
+  const lendOnly = { ...PROVIDER.accounts[0]!, name: "spare", lend_only: true }
   await mount(<CredentialsPanel close={() => {}} onCloseAutoFocus={() => {}} />, async (path) => {
     if (path === NODES_PATH) return Response.json([])
-    return Response.json({ providers: [{ ...PROVIDER, credentials: [lendOnly, PROVIDER.credentials[0]!] }] })
+    return Response.json({ providers: [{ ...PROVIDER, accounts: [lendOnly, PROVIDER.accounts[0]!] }] })
   })
   await settled()
 

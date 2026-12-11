@@ -25,8 +25,8 @@ use url::{Url, form_urlencoded};
 
 use super::registry::Grant;
 use super::{
-    LinkHub, NodeKind, Removal, hub_assignments, hub_credentials, hub_endpoints, hub_env,
-    hub_library, hub_mcp, hub_projects, memory_api,
+    LinkHub, NodeKind, Removal, hub_assignments, hub_endpoints, hub_env, hub_library, hub_mcp,
+    hub_projects, hub_provider_accounts, memory_api,
 };
 use crate::Peer;
 use crate::access::Scope;
@@ -229,7 +229,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(NODE_PATH, patch(change).delete(revoke))
         .route(NODE_REMOVE_PATH, post(remove))
         .merge(memory_api::routes())
-        .merge(hub_credentials::routes())
+        .merge(hub_provider_accounts::routes())
         .merge(hub_endpoints::routes())
         .merge(hub_assignments::routes())
         .merge(hub_mcp::routes())

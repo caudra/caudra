@@ -1,7 +1,7 @@
-//! Where a session's requests go among a provider's credentials, and across
-//! providers when their subscriptions run out: `/credentials`, the row a switch
+//! Where a session's requests go among a provider's accounts, and across
+//! providers when their subscriptions run out: `/provider_accounts`, the row a switch
 //! or a move leaves in the transcript, kept so a restore draws it again, and
-//! the card and row a spent credential raises so the user can move elsewhere.
+//! the card and row a spent provider account raises so the user can move elsewhere.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,59 +25,59 @@ use crossterm::event::{KeyEvent, MouseEvent};
 use tracing::warn;
 
 use super::App;
-use crate::components::credentials_modal::{
-    CredentialsAction, CredentialsView, ProviderCredentials,
-};
 use crate::components::producer::Producer;
-use crate::components::status_bar::CredentialChip;
+use crate::components::providers_modal::{ProviderAccounts, ProvidersAction, ProvidersView};
+use crate::components::status_bar::ProviderAccountChip;
 use crate::components::{Action, DisplayMessage};
 use crate::repaint::Dirty;
 
 const NO_SUBSCRIPTION: &str = "No signed-in subscription to ask for its quota.";
 const MIN_POOL_FOR_CHIP: usize = 2;
-/// A reading this fresh is kept when `/credentials` opens, so opening it again
+/// A reading this fresh is kept when `/provider_accounts` opens, so opening it again
 /// and again stays clear of a provider's usage limit. Ctrl+R asks anyway.
-/// How often the footer's credential quota is asked for again while the session runs.
+/// How often the footer's provider account quota is asked for again while the session runs.
 const FOOTER_QUOTA_REFRESH: Duration = Duration::from_secs(5 * 60);
 const OPEN_REFRESH_AGE: Duration = Duration::from_secs(60);
 
 impl App {
     /// Opens on the latest readings and asks the subscriptions whose reading
     /// is older than [`OPEN_REFRESH_AGE`] for a new one.
-    pub(super) fn open_credentials(&mut self) {
-        let view = match self.credentials_view() {
+    pub(super) fn open_providers(&mut self) {
+        let view = match self.providers_view() {
             Ok(view) => view,
             Err(error) => {
                 self.flash(error.to_string());
                 return;
             }
         };
-        let stale = subscriptions(&view, |credential| stale(credential, view.now_ms));
+        let stale = subscriptions(&view, |provider_account| {
+            stale(provider_account, view.now_ms)
+        });
         self.exhausted_task = None;
-        self.credentials_modal.open(view);
+        self.providers_modal.open(view);
         if !stale.is_empty() {
             self.fetch_quotas(stale);
         }
     }
 
-    pub(super) fn credentials_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let provider = self.credentials_modal.provider().map(str::to_owned);
-        let action = self.credentials_modal.handle_key(key);
-        self.handle_credentials_action(provider, action)
+    pub(super) fn providers_key(&mut self, key: KeyEvent) -> Vec<Action> {
+        let provider = self.providers_modal.provider().map(str::to_owned);
+        let action = self.providers_modal.handle_key(key);
+        self.handle_providers_action(provider, action)
     }
 
-    pub(super) fn credentials_mouse(&mut self, event: MouseEvent) -> Vec<Action> {
-        let provider = self.credentials_modal.provider().map(str::to_owned);
-        let action = self.credentials_modal.handle_mouse(event);
-        self.handle_credentials_action(provider, action)
+    pub(super) fn providers_mouse(&mut self, event: MouseEvent) -> Vec<Action> {
+        let provider = self.providers_modal.provider().map(str::to_owned);
+        let action = self.providers_modal.handle_mouse(event);
+        self.handle_providers_action(provider, action)
     }
 
     /// `provider` is the one the modal showed before the key, since a choice
     /// on the card closes it.
-    fn handle_credentials_action(
+    fn handle_providers_action(
         &mut self,
         provider: Option<String>,
-        action: CredentialsAction,
+        action: ProvidersAction,
     ) -> Vec<Action> {
         let Some(provider) = provider else {
             return Vec::new();
@@ -85,26 +85,28 @@ impl App {
         let display = provider_display_name(&provider);
         let mut keep = None;
         let result = match action {
-            CredentialsAction::Consumed | CredentialsAction::Closed => return Vec::new(),
-            CredentialsAction::Copy(text) => {
+            ProvidersAction::Consumed | ProvidersAction::Closed => return Vec::new(),
+            ProvidersAction::Copy(text) => {
                 self.copy_to_clipboard(&text);
                 return Vec::new();
             }
-            CredentialsAction::SignIn(credential) => {
-                self.credentials_modal.close();
-                let action =
-                    self.login_picker
-                        .open_provider(self.storage.clone(), &provider, credential);
+            ProvidersAction::SignIn(provider_account) => {
+                self.providers_modal.close();
+                let action = self.login_picker.open_provider(
+                    self.storage.clone(),
+                    &provider,
+                    provider_account,
+                );
                 return self.handle_login_picker_action(action);
             }
-            CredentialsAction::Refresh => {
-                self.refresh_credentials();
+            ProvidersAction::Refresh => {
+                self.refresh_provider_accounts();
                 return Vec::new();
             }
-            CredentialsAction::PickModel => {
+            ProvidersAction::PickModel => {
                 return self.open_model_picker_for(self.exhausted_task.clone());
             }
-            CredentialsAction::Select { selection, retry } => {
+            ProvidersAction::Select { selection, retry } => {
                 select_provider_account(&self.storage, &provider, &selection).map(|()| {
                     self.flash(selected_message(&display, &selection));
                     if retry {
@@ -112,7 +114,7 @@ impl App {
                     }
                 })
             }
-            CredentialsAction::UseForRun(name) => {
+            ProvidersAction::UseForRun(name) => {
                 self.flash(format!(
                     "{display} requests go to {name} until Caudra exits"
                 ));
@@ -120,62 +122,61 @@ impl App {
                 self.retry_now();
                 Ok(())
             }
-            CredentialsAction::Rename { from, to } => {
+            ProvidersAction::Rename { from, to } => {
                 keep = Some(to.to_string());
                 rename_provider_account(&self.storage, &provider, &from, &to).map(|()| {
                     follow_rename(self.routed_provider_account.as_mut(), &provider, &from, &to);
                 })
             }
-            CredentialsAction::Remove(name) => {
+            ProvidersAction::Remove(name) => {
                 forget_provider_account(&self.storage, &provider, &name).map(drop)
             }
-            CredentialsAction::Move { name, offset } => {
+            ProvidersAction::Move { name, offset } => {
                 keep = Some(name.to_string());
                 move_provider_account(&self.storage, &provider, &name, offset).map(drop)
             }
-            CredentialsAction::Strategy(strategy) => {
-                set_strategy(&self.storage, &provider, strategy)
-            }
-            CredentialsAction::Thresholds {
+            ProvidersAction::Strategy(strategy) => set_strategy(&self.storage, &provider, strategy),
+            ProvidersAction::Thresholds {
                 switch_below,
                 prefer_below,
             } => set_thresholds(&self.storage, &provider, switch_below, prefer_below),
-            CredentialsAction::ProviderOrder(order) => set_provider_order(&self.storage, &order),
-            CredentialsAction::Browse => Ok(()),
+            ProvidersAction::ProviderOrder(order) => set_provider_order(&self.storage, &order),
+            ProvidersAction::Browse => Ok(()),
         };
-        self.reload_credentials(result.err().map(|error| error.to_string()));
+        self.reload_provider_accounts(result.err().map(|error| error.to_string()));
         if let Some(name) = keep {
-            self.credentials_modal.select(&provider, &name);
+            self.providers_modal.select(&provider, &name);
         }
         Vec::new()
     }
 
     /// Asks every signed-in subscription for its quota off the UI thread;
-    /// [`Self::poll_credentials_refresh`] redraws the list once all have answered.
-    fn refresh_credentials(&mut self) {
-        let credentials = match self.credentials_view() {
+    /// [`Self::poll_provider_accounts_refresh`] redraws the list once all have answered.
+    fn refresh_provider_accounts(&mut self) {
+        let provider_accounts = match self.providers_view() {
             Ok(view) => subscriptions(&view, |_| true),
             Err(error) => {
-                self.credentials_modal.show_error(error.to_string());
+                self.providers_modal.show_error(error.to_string());
                 return;
             }
         };
-        if credentials.is_empty() {
-            self.credentials_modal.show_error(NO_SUBSCRIPTION.into());
+        if provider_accounts.is_empty() {
+            self.providers_modal.show_error(NO_SUBSCRIPTION.into());
             return;
         }
-        self.fetch_quotas(credentials);
+        self.fetch_quotas(provider_accounts);
     }
 
-    fn fetch_quotas(&mut self, credentials: Vec<(String, String)>) {
-        let slot = Arc::clone(&self.credentials_refresh);
+    fn fetch_quotas(&mut self, provider_accounts: Vec<(String, String)>) {
+        let slot = Arc::clone(&self.provider_accounts_refresh);
         smol::spawn(async move {
             let mut failures = Vec::new();
-            for (provider, credential) in credentials {
+            for (provider, provider_account) in provider_accounts {
                 if let Err(error) =
-                    fetch_provider_account_usage(&provider, &credential, Timeouts::default()).await
+                    fetch_provider_account_usage(&provider, &provider_account, Timeouts::default())
+                        .await
                 {
-                    failures.push(format!("{provider} {credential}: {error}"));
+                    failures.push(format!("{provider} {provider_account}: {error}"));
                 }
             }
             slot.store(Some(Arc::new(failures)));
@@ -183,16 +184,16 @@ impl App {
         .detach();
     }
 
-    pub(super) fn poll_credentials_refresh(&mut self) -> Dirty {
-        let Some(failures) = self.credentials_refresh.swap(None) else {
+    pub(super) fn poll_provider_accounts_refresh(&mut self) -> Dirty {
+        let Some(failures) = self.provider_accounts_refresh.swap(None) else {
             return Dirty::NO;
         };
-        if !self.credentials_modal.is_open() {
-            self.reload_usage_credentials();
+        if !self.providers_modal.is_open() {
+            self.reload_usage_provider_accounts();
             return Dirty::YES;
         }
-        self.reload_usage_credentials();
-        self.reload_credentials((!failures.is_empty()).then(|| failures.join("; ")));
+        self.reload_usage_provider_accounts();
+        self.reload_provider_accounts((!failures.is_empty()).then(|| failures.join("; ")));
         Dirty::YES
     }
 
@@ -208,10 +209,9 @@ impl App {
         {
             return Dirty::NO;
         }
-        let subscription = self
-            .usage_credentials
-            .iter()
-            .any(|credential| credential.name == routed.name && credential.reads_own_quota());
+        let subscription = self.usage_provider_accounts.iter().any(|provider_account| {
+            provider_account.name == routed.name && provider_account.reads_own_quota()
+        });
         if subscription {
             let target = (routed.provider.clone(), routed.name.clone());
             self.last_footer_quota = Some(Instant::now());
@@ -220,16 +220,16 @@ impl App {
         Dirty::NO
     }
 
-    fn reload_credentials(&mut self, error: Option<String>) {
-        match self.credentials_view() {
-            Ok(view) => self.credentials_modal.refresh(view, error),
-            Err(error) => self.credentials_modal.show_error(error.to_string()),
+    fn reload_provider_accounts(&mut self, error: Option<String>) {
+        match self.providers_view() {
+            Ok(view) => self.providers_modal.refresh(view, error),
+            Err(error) => self.providers_modal.show_error(error.to_string()),
         }
     }
 
-    /// Every provider with a credential, the model's first. Only the model's
+    /// Every provider with a provider account, the model's first. Only the model's
     /// own pool failing to load fails the view; another's is left out.
-    fn credentials_view(&self) -> Result<CredentialsView, AgentError> {
+    fn providers_view(&self) -> Result<ProvidersView, AgentError> {
         let model = &self.state.model;
         let home = model.provider.to_string();
         let mut providers = Vec::new();
@@ -239,22 +239,22 @@ impl App {
                 Ok(pool) => pool,
                 Err(error) if provider == home => return Err(error),
                 Err(error) => {
-                    warn!(%provider, %error, "provider left out of /credentials");
+                    warn!(%provider, %error, "provider left out of /providers");
                     continue;
                 }
             };
-            providers.push(ProviderCredentials {
+            providers.push(ProviderAccounts {
                 display: provider_display_name(&provider),
                 current: self
                     .routed_provider_account
                     .as_ref()
-                    .filter(|credential| credential.provider == provider)
-                    .map(|credential| credential.name.clone()),
+                    .filter(|provider_account| provider_account.provider == provider)
+                    .map(|provider_account| provider_account.name.clone()),
                 provider,
                 pool,
             });
         }
-        Ok(CredentialsView {
+        Ok(ProvidersView {
             providers,
             order: ProvidersConfig::load().provider_order().to_vec(),
             now_ms: now_ms(),
@@ -262,17 +262,17 @@ impl App {
         })
     }
 
-    /// The model's provider's credentials for `/usage`, the one requests go to
+    /// The model's provider's accounts for `/usage`, the one requests go to
     /// first. None when its pool cannot be read: the list is a footnote to
     /// the quota, which says what went wrong on its own.
-    pub(super) fn reload_usage_credentials(&mut self) {
+    pub(super) fn reload_usage_provider_accounts(&mut self) {
         let model = &self.state.model;
         let current = self
             .routed_provider_account
             .as_ref()
-            .filter(|credential| *credential.provider == *model.provider)
-            .map(|credential| credential.name.as_str());
-        self.usage_credentials = pool_status(&model.provider, Some(&model.id))
+            .filter(|provider_account| *provider_account.provider == *model.provider)
+            .map(|provider_account| provider_account.name.as_str());
+        self.usage_provider_accounts = pool_status(&model.provider, Some(&model.id))
             .map(|pool| current_first(pool, current))
             .unwrap_or_default();
         self.sync_routed_quota();
@@ -282,18 +282,18 @@ impl App {
         let Some(routed) = self.routed_provider_account.as_mut() else {
             return;
         };
-        if let Some(credential) = self
-            .usage_credentials
+        if let Some(provider_account) = self
+            .usage_provider_accounts
             .iter()
-            .find(|credential| credential.name == routed.name)
+            .find(|provider_account| provider_account.name == routed.name)
         {
-            routed.left_percent = credential.left_percent;
-            routed.tightest_window = credential.tightest_window.clone();
-            routed.tier = credential.tier;
+            routed.left_percent = provider_account.left_percent;
+            routed.tightest_window = provider_account.tightest_window.clone();
+            routed.tier = provider_account.tier;
         }
     }
 
-    /// Cuts the wait of the request a spent credential holds up, as the status
+    /// Cuts the wait of the request a spent provider account holds up, as the status
     /// bar's "retry now" does, in the chat the card came up for.
     fn retry_now(&mut self) {
         let task_id = self.exhausted_task.clone();
@@ -306,7 +306,7 @@ impl App {
     }
 
     /// A switch is drawn in the chat that made it.
-    pub(super) fn credential_routed(
+    pub(super) fn provider_account_routed(
         &mut self,
         chat_idx: usize,
         main_agent: bool,
@@ -315,17 +315,16 @@ impl App {
     ) {
         if main_agent
             && let AgentEvent::ProviderAccountRouted {
-                provider_account: credential,
-                ..
+                provider_account, ..
             } = event
         {
-            self.routed_provider_account = Some(credential.clone());
-            self.credentials_modal.stop_waiting();
+            self.routed_provider_account = Some(provider_account.clone());
+            self.providers_modal.stop_waiting();
         }
         self.place_route_row(chat_idx, main_agent, event, notice);
     }
 
-    /// Drawn and kept as a credential switch is. The main agent's move also
+    /// Drawn and kept as a provider account switch is. The main agent's move also
     /// takes the model every session runs on along, so the next turn starts
     /// where this one ended.
     pub(super) fn model_rerouted(
@@ -379,7 +378,7 @@ impl App {
 
     /// The row goes in the chat whose request waits; the card comes up for
     /// the main agent's and for the task on screen, never over another overlay.
-    pub(super) fn credential_exhausted(
+    pub(super) fn provider_account_exhausted(
         &mut self,
         chat_idx: usize,
         main_agent: bool,
@@ -393,19 +392,19 @@ impl App {
         }
         let task_on_screen = !main_agent && chat_idx == self.active_chat;
         if !(main_agent || task_on_screen)
-            || (self.any_overlay_open() && !self.credentials_modal.is_open())
+            || (self.any_overlay_open() && !self.providers_modal.is_open())
         {
             return;
         }
-        match self.credentials_view() {
+        match self.providers_view() {
             Ok(view) => {
                 self.exhausted_task = task_on_screen
                     .then(|| self.active_subagent_id().map(str::to_owned))
                     .flatten();
-                self.credentials_modal
+                self.providers_modal
                     .show_exhaustion(view, exhaustion.clone());
             }
-            Err(error) => warn!(%error, "spent credential card unavailable"),
+            Err(error) => warn!(%error, "spent account card unavailable"),
         }
     }
 }
@@ -414,48 +413,48 @@ pub(super) fn now_ms() -> u64 {
     u64::try_from(SystemClock::new().now_ms()).unwrap_or_default()
 }
 
-/// Only while `provider`, the model's, has another credential to move to, and
+/// Only while `provider`, the model's, has another provider account to move to, and
 /// only once a request has said which one it went to.
-pub(super) fn credential_chip<'a>(
+pub(super) fn provider_account_chip<'a>(
     routed: Option<&'a RoutedProviderAccount>,
     provider: &str,
-) -> Option<CredentialChip<'a>> {
+) -> Option<ProviderAccountChip<'a>> {
     routed
-        .filter(|credential| {
-            credential.pool_size >= MIN_POOL_FOR_CHIP && credential.provider == provider
+        .filter(|provider_account| {
+            provider_account.pool_size >= MIN_POOL_FOR_CHIP && provider_account.provider == provider
         })
-        .map(|credential| CredentialChip {
-            name: &credential.name,
-            auto: credential.mode == SelectionMode::Auto,
-            left_percent: credential.left_percent,
-            window: credential.tightest_window.as_ref(),
-            tier: credential.tier,
+        .map(|provider_account| ProviderAccountChip {
+            name: &provider_account.name,
+            auto: provider_account.mode == SelectionMode::Auto,
+            left_percent: provider_account.left_percent,
+            window: provider_account.tightest_window.as_ref(),
+            tier: provider_account.tier,
         })
 }
 
-/// The chip names a renamed credential by its new name before the next request.
+/// The chip names a renamed provider account by its new name before the next request.
 fn follow_rename(
     routed: Option<&mut RoutedProviderAccount>,
     provider: &str,
     from: &ProviderAccountName,
     to: &ProviderAccountName,
 ) {
-    if let Some(credential) = routed
-        .filter(|credential| credential.provider == provider && credential.name == from.as_str())
-    {
-        credential.name = to.to_string();
+    if let Some(provider_account) = routed.filter(|provider_account| {
+        provider_account.provider == provider && provider_account.name == from.as_str()
+    }) {
+        provider_account.name = to.to_string();
     }
 }
 
 /// Whether the quota reading, if any, is older than [`OPEN_REFRESH_AGE`].
-fn stale(credential: &ProviderAccountStatus, now_ms: u64) -> bool {
-    credential.observed_at < now_ms.saturating_sub(OPEN_REFRESH_AGE.as_millis() as u64)
+fn stale(provider_account: &ProviderAccountStatus, now_ms: u64) -> bool {
+    provider_account.observed_at < now_ms.saturating_sub(OPEN_REFRESH_AGE.as_millis() as u64)
 }
 
 /// Every provider's signed-in subscriptions that `wanted` keeps, as
-/// `(provider, credential)`. Keys report no quota to ask for.
+/// `(provider, provider_account)`. Keys report no quota to ask for.
 fn subscriptions(
-    view: &CredentialsView,
+    view: &ProvidersView,
     wanted: impl Fn(&ProviderAccountStatus) -> bool,
 ) -> Vec<(String, String)> {
     view.providers
@@ -464,35 +463,37 @@ fn subscriptions(
             pool.pool
                 .provider_accounts
                 .iter()
-                .filter(|credential| credential.reads_own_quota() && wanted(credential))
-                .map(|credential| (pool.provider.clone(), credential.name.clone()))
+                .filter(|provider_account| {
+                    provider_account.reads_own_quota() && wanted(provider_account)
+                })
+                .map(|provider_account| (pool.provider.clone(), provider_account.name.clone()))
         })
         .collect()
 }
 
-/// `current`, else the pinned credential, moved to the front.
+/// `current`, else the pinned provider account, moved to the front.
 fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<ProviderAccountStatus> {
     let pinned = match &pool.selection {
         ProviderAccountSelection::Pinned(name) => Some(name.as_str()),
         ProviderAccountSelection::Auto => None,
     };
     let lead = current.or(pinned).map(str::to_owned);
-    let mut credentials = pool.provider_accounts;
+    let mut provider_accounts = pool.provider_accounts;
     if let Some(index) = lead.and_then(|lead| {
-        credentials
+        provider_accounts
             .iter()
-            .position(|credential| credential.name == lead)
+            .position(|provider_account| provider_account.name == lead)
     }) {
-        let credential = credentials.remove(index);
-        credentials.insert(0, credential);
+        let provider_account = provider_accounts.remove(index);
+        provider_accounts.insert(0, provider_account);
     }
-    credentials
+    provider_accounts
 }
 
 fn selected_message(display: &str, selection: &ProviderAccountSelection) -> String {
     match selection {
         ProviderAccountSelection::Pinned(name) => format!("{display} requests go to {name}"),
-        ProviderAccountSelection::Auto => format!("{display} credentials switch automatically"),
+        ProviderAccountSelection::Auto => format!("{display} accounts switch automatically"),
     }
 }
 
@@ -513,9 +514,9 @@ mod tests {
     const WORK: &str = "work";
     const API: &str = "api";
 
-    #[test_case(PROVIDER, PERSONAL, WORK ; "the_routed_credential_takes_its_new_name")]
-    #[test_case(OPENAI, PERSONAL, PERSONAL ; "another_providers_credential_is_left_alone")]
-    #[test_case(PROVIDER, API, API ; "another_credential_is_left_alone")]
+    #[test_case(PROVIDER, PERSONAL, WORK ; "the_routed_provider_account_takes_its_new_name")]
+    #[test_case(OPENAI, PERSONAL, PERSONAL ; "another_providers_provider_account_is_left_alone")]
+    #[test_case(PROVIDER, API, API ; "another_provider_account_is_left_alone")]
     fn a_rename_moves_the_chip(provider: &str, routed_name: &str, expected: &str) {
         let mut routed = RoutedProviderAccount {
             provider: PROVIDER.into(),
@@ -576,8 +577,8 @@ mod tests {
         observed_at: u64,
         asked: bool,
     ) {
-        let view = CredentialsView {
-            providers: vec![ProviderCredentials {
+        let view = ProvidersView {
+            providers: vec![ProviderAccounts {
                 provider: PROVIDER.into(),
                 display: DISPLAY.into(),
                 pool: PoolStatus {
@@ -600,7 +601,7 @@ mod tests {
         let expected = [(PROVIDER.to_owned(), PERSONAL.to_owned())];
 
         assert_eq!(
-            subscriptions(&view, |credential| stale(credential, NOW_MS)) == expected,
+            subscriptions(&view, |provider_account| stale(provider_account, NOW_MS)) == expected,
             asked
         );
     }

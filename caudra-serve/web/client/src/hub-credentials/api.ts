@@ -8,14 +8,14 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 const JSON_TYPE = "application/json"
 export const LOGINS_PATH = `${nodePrefix(SELF_NODE)}/manage/logins`
 const NOTICE_STATUS = 409
-export const FLEET_HUB_CREDENTIALS_PATH = "/api/hub-credentials"
-export const FLEET_REFRESH_PATH = "/api/hub-credentials/refresh"
-export const HUB_PROVIDERS_PATH = "/api/hub-credentials/providers"
+export const FLEET_HUB_CREDENTIALS_PATH = "/api/hub-provider-accounts"
+export const FLEET_REFRESH_PATH = "/api/hub-provider-accounts/refresh"
+export const HUB_PROVIDERS_PATH = "/api/hub-provider-accounts/providers"
 
 export const FLEET_HUB_MODELS_PATH = "/api/hub-models"
 export const HUB_ASSIGNMENTS_PATH = "/api/hub-assignments"
 
-export const hubCredentialsPath = (node: NodeId) => `/api/nodes/${node}/hub-credentials`
+export const hubCredentialsPath = (node: NodeId) => `/api/nodes/${node}/hub-provider-accounts`
 export const hubModelsPath = (node: NodeId) => `/api/nodes/${node}/hub-models`
 export const LOGIN_CHOICES_PATH = `${LOGINS_PATH}/choices`
 export const loginPath = (id: string) => `${LOGINS_PATH}/${id}`
@@ -55,7 +55,7 @@ const hubReadingSchema = z.discriminatedUnion("state", [
 
 const listedSchema = z.object({
   provider: z.string(),
-  credential: z.string(),
+  provider_account: z.string(),
   kind: kindSchema,
   /** Whether the hub may lend it at all: a Copilot credential only once the hub signed in with GitHub itself. */
   leasable: z.boolean(),
@@ -80,14 +80,14 @@ export const hubCredentialsReplySchema = z.object({
   revision: z.string(),
   /** Whether this hub manages the node, without which it lends it nothing. */
   managed: z.boolean(),
-  credentials: z.array(listedSchema),
+  provider_accounts: z.array(listedSchema),
   /** The hub's custom providers the node last refused. */
   refused: z.array(refusedSchema).optional(),
 })
 
 const fleetCredentialSchema = z.object({
   provider: z.string(),
-  credential: z.string(),
+  provider_account: z.string(),
   kind: kindSchema,
   leasable: z.boolean(),
   unlendable: z.string().optional(),
@@ -103,7 +103,7 @@ const fleetCredentialSchema = z.object({
 })
 
 export const fleetReplySchema = z.object({
-  credentials: z.array(fleetCredentialSchema),
+  provider_accounts: z.array(fleetCredentialSchema),
   /** The hub is reading its subscriptions' quota, from before it lists them until the last provider answers. */
   refreshing: z.boolean(),
 })
@@ -137,7 +137,7 @@ export const hubModelsReplySchema = z.object({
   refused: z.array(refusedEndpointSchema).optional(),
 })
 
-const credentialResourceSchema = z.object({ provider: z.string(), credential: z.string(), keyless: z.boolean().optional() })
+const credentialResourceSchema = z.object({ provider: z.string(), provider_account: z.string(), keyless: z.boolean().optional() })
 const endpointResourceSchema = z.object({ class: z.enum(MODEL_CLASSES), name: z.string(), keyless: z.boolean().optional() })
 /** One of the hub's remote MCP servers. `keyless` lends one that signs in with nothing, so a sign-in the hub adds
  * later is lent only once it is given again. */
@@ -150,7 +150,7 @@ const libraryResourceSchema = z.object({ id: z.string() })
 /** One of the hub's credentials or model endpoints, as a bulk change names it. `keyless` is explicit, so adding a
  * resource never turns a node's keyless assignment into a keyed one. */
 const resourceSchema = z.discriminatedUnion("kind", [
-  credentialResourceSchema.extend({ kind: z.literal("credential") }),
+  credentialResourceSchema.extend({ kind: z.literal("provider_account") }),
   endpointResourceSchema.extend({ kind: z.literal("endpoint") }),
   mcpResourceSchema.extend({ kind: z.literal("mcp") }),
   variableResourceSchema.extend({ kind: z.literal("variable") }),
@@ -167,7 +167,7 @@ const holdingSchema = z.object({
   node: z.string(),
   label: z.string(),
   managed: z.boolean(),
-  credentials: z.array(credentialResourceSchema),
+  provider_accounts: z.array(credentialResourceSchema),
   endpoints: z.array(endpointResourceSchema),
   mcp: z.array(mcpResourceSchema).optional(),
   refused: z.array(refusedSchema).optional(),
@@ -233,7 +233,7 @@ export const loginSchema = z.object({
   state: z.enum(["pending", "in_progress", "done", "cancelled", "expired", "failed"]),
   challenge: challengeSchema,
   /** The credential the login saved, once done. */
-  credential: z.string().optional(),
+  provider_account: z.string().optional(),
   /** Why the last answer did not complete it. */
   problem: z.object({ kind: z.string(), error: z.string() }).optional(),
 })
@@ -252,7 +252,7 @@ export type LoginChoice = z.infer<typeof choiceSchema>
 /** `keyless` assigns a custom provider's definition alone, which a key stored later under the same name never replaces. */
 export interface Assignment {
   provider: string
-  credential: string
+  provider_account: string
   keyless?: true
 }
 export type LoginAnswer = { pasted: string } | { api_key: string }

@@ -52,7 +52,7 @@ export const usageSearchSchema = z.object({
   /** The breakdown shown. */
   tab: optional(z.enum(BREAKDOWNS)),
   provider: optional(text),
-  credential: optional(text),
+  provider_account: optional(text),
   model: optional(text),
   project: optional(text),
   worktree: optional(text),

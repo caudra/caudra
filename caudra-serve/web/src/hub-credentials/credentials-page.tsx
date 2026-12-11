@@ -135,8 +135,8 @@ function FleetCredentialCard({ credential, label, hubSide, ownKnown, onChanged }
   const [managed, setManaged] = useState(false)
   const manage = (credential.leasable || credential.nodes.length > 0 || managed || hubSide?.changeable) && (
     <ManageNodes
-      resource={{ kind: "credential", provider: credential.provider, credential: credential.credential, keyless: credential.kind === "keyless" }}
-      name={`${providerName(credential.provider)} · ${credential.credential}`}
+      resource={{ kind: "provider_account", provider: credential.provider, provider_account: credential.provider_account, keyless: credential.kind === "keyless" }}
+      name={`${providerName(credential.provider)} · ${credential.provider_account}`}
       lendable={credential.leasable}
       unlendable={refusal}
       hub={hubSide && { ...hubSide, ...HUB_CREDENTIAL_WORDS }}
@@ -146,11 +146,11 @@ function FleetCredentialCard({ credential, label, hubSide, ownKnown, onChanged }
     />
   )
   return (
-    <ListCard icon={KeyRoundIcon} title={credential.credential} pills={pills} meta={meta} aside={manage} data-testid="hub-credential">
+    <ListCard icon={KeyRoundIcon} title={credential.provider_account} pills={pills} meta={meta} aside={manage} data-testid="hub-credential">
       {(credential.hub_reading || nodeReadings) && (
         <div className="mt-3 flex flex-col gap-3">
-          {credential.hub_reading && <HubOwnReading reading={credential.hub_reading} credential={credential.credential} thresholds={credential} />}
-          {credential.readings.map((reading) => <ReadingLines key={reading.node} reading={reading} label={label(reading.node)} credential={credential.credential} thresholds={credential} />)}
+          {credential.hub_reading && <HubOwnReading reading={credential.hub_reading} credential={credential.provider_account} thresholds={credential} />}
+          {credential.readings.map((reading) => <ReadingLines key={reading.node} reading={reading} label={label(reading.node)} credential={credential.provider_account} thresholds={credential} />)}
           {nodeReadings && credential.readings.length === 0 && <p className="text-xs text-muted-foreground">{NO_READING}</p>}
         </div>
       )}
@@ -252,7 +252,7 @@ export function HubCredentialsPage() {
         <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
           <h2 className="font-medium">{providerName(provider)}</h2>
           <ul className="flex flex-col gap-2">
-            {credentials?.filter((credential) => credential.provider === provider).map((credential) => <FleetCredentialCard key={`${credential.kind}:${credential.credential}`} credential={credential} label={label} ownKnown={own.own !== null} hubSide={credential.kind === "keyless" ? undefined : own.hubSide(credential.provider, credential.credential)} onChanged={reload} />)}
+            {credentials?.filter((credential) => credential.provider === provider).map((credential) => <FleetCredentialCard key={`${credential.kind}:${credential.provider_account}`} credential={credential} label={label} ownKnown={own.own !== null} hubSide={credential.kind === "keyless" ? undefined : own.hubSide(credential.provider, credential.provider_account)} onChanged={reload} />)}
           </ul>
         </section>
       ))}

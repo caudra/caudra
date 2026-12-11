@@ -28,18 +28,18 @@ use test_case::test_case;
 use super::hub_assignments::{
     ASSIGNED, REFUSED, REMOVED, assignments, body, change_now, holding, nodes, outcome, outcomes,
 };
-use super::hub_credentials::{etag, hub_id, leases, manage, managed, tell_management};
+use super::hub_provider_accounts::{etag, hub_id, leases, manage, managed, tell_management};
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
 use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::LinkHub;
 use crate::link::hub_assignments::{NODE_REFUSED_KIND, SWITCH_REFUSED_KIND};
-use crate::link::hub_credentials::{LEASE_NOT_LEASABLE, Refusals, lent_to};
 use crate::link::hub_env::{
     CONFLICT_KIND, HOLDERS_CHANGED_KIND, INVALID_NAME_KIND, KIND_MISMATCH_KIND, NAME_CONFLICT_KIND,
     RESERVED_NAME_KIND, lend,
 };
 use crate::link::hub_leases::HubLeases;
+use crate::link::hub_provider_accounts::{LEASE_NOT_LEASABLE, Refusals, lent_to};
 use crate::link::lent_env::install_node_side;
 use crate::manage::env::ENV_PATH;
 use crate::test_logs::capture_logs;
@@ -71,7 +71,7 @@ const VARIABLE: &str = "variable";
 const SECRET_KIND: &str = "secret";
 const CONFLICT: &str = "conflict";
 const STORE_FILE: &str = "lent-env.json";
-const ASSIGNMENTS_FILE: &str = "hub-credentials.json";
+const ASSIGNMENTS_FILE: &str = "hub-provider-accounts.json";
 const CONFIG_ENTRY_PREFIX: &str = "config:";
 const KEEP_PATH: &str = "/api/hub-env/keep";
 const UNSET_TEST: &str =
@@ -623,7 +623,7 @@ fn a_switch_whose_new_entry_is_refused_leaves_the_old_one() {
     );
     let leases = leases(&linked);
     eventually(NEVER_HELD, || held(&leases, NAME).is_some());
-    links(&linked).hub_credentials.note_refused(
+    links(&linked).hub_provider_accounts.note_refused(
         &linked.id,
         Refusals {
             variables: vec![RefusedVariable {

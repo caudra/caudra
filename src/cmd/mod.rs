@@ -4,7 +4,6 @@ mod browser_profiles;
 mod commissions;
 mod config;
 mod connect;
-mod credentials;
 mod decisions;
 mod embeddings;
 mod endpoints;
@@ -21,6 +20,7 @@ mod open;
 mod permissions;
 mod project;
 mod prompt;
+mod provider_accounts;
 mod restart;
 mod serve;
 mod service;
@@ -83,11 +83,7 @@ const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact 
 const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
-const CREDENTIAL_ENV: &str = "CAUDRA_CREDENTIAL";
-/// What builds before the credentials rename read instead of [`CREDENTIAL_ENV`].
-const RETIRED_CREDENTIAL_ENV: &str = "CAUDRA_ACCOUNT";
-const RETIRED_CREDENTIAL_ENV_IGNORED: &str =
-    "CAUDRA_ACCOUNT is ignored; set CAUDRA_CREDENTIAL instead";
+const PROVIDER_ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
 
 /// Guards a command hands back because work they guard may outlive it:
 /// `main` drops them last, after the final telemetry and log flushes.
@@ -100,22 +96,13 @@ impl HeldToExit {
     }
 }
 
-/// `CAUDRA_CREDENTIAL` first, so a `--credential` for the same provider wins. Both
+/// `CAUDRA_ACCOUNT` first, so a `--account` for the same provider wins. Both
 /// hold for this process only.
-fn apply_credential_overrides(flags: &[(String, ProviderAccountSelection)]) -> Result<()> {
-    let from_env = match env::var(CREDENTIAL_ENV) {
+fn apply_provider_account_overrides(flags: &[(String, ProviderAccountSelection)]) -> Result<()> {
+    let from_env = match env::var(PROVIDER_ACCOUNT_ENV) {
         Ok(specs) => parse_provider_account_overrides(&specs)
-            .with_context(|| format!("invalid {CREDENTIAL_ENV}"))?,
-        Err(_) => {
-            if env::var_os(RETIRED_CREDENTIAL_ENV).is_some() {
-                tracing::warn!(
-                    variable = RETIRED_CREDENTIAL_ENV,
-                    "{RETIRED_CREDENTIAL_ENV_IGNORED}"
-                );
-                eprintln!("warning: {RETIRED_CREDENTIAL_ENV_IGNORED}");
-            }
-            Vec::new()
-        }
+            .with_context(|| format!("invalid {PROVIDER_ACCOUNT_ENV}"))?,
+        Err(_) => Vec::new(),
     };
     for (provider, selection) in from_env.into_iter().chain(flags.iter().cloned()) {
         set_process_selection(&provider, Some(selection));
@@ -700,7 +687,7 @@ pub fn dispatch(
             install_speed_models(&cli.startup, storage);
         }
     }
-    apply_credential_overrides(&cli.credentials)?;
+    apply_provider_account_overrides(&cli.provider_accounts)?;
     match cli.command.take() {
         Some(Command::Permissions { action, database }) => {
             if cli.ephemeral {
@@ -773,10 +760,14 @@ pub fn dispatch(
                 AuthAction::Status { refresh } => subcmd::auth_status(&storage, refresh)?,
                 AuthAction::Use {
                     provider,
-                    credential,
-                } => credentials::use_credential(&storage, &slugify(&provider), &credential)?,
+                    provider_account,
+                } => provider_accounts::use_provider_account(
+                    &storage,
+                    &slugify(&provider),
+                    &provider_account,
+                )?,
                 AuthAction::Rename { provider, from, to } => {
-                    credentials::rename(&storage, &slugify(&provider), &from, &to)?
+                    provider_accounts::rename(&storage, &slugify(&provider), &from, &to)?
                 }
             }
         }

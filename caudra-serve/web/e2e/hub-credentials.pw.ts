@@ -13,10 +13,10 @@ import { openServerPage } from "./settings"
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
 const GPU = testNodeId("gpu")
-const GPU_HUB_CREDENTIALS = `/api/nodes/${GPU}/hub-credentials`
-const GPU_CREDENTIALS = `/api/n/${GPU}/manage/credentials`
+const GPU_HUB_CREDENTIALS = `/api/nodes/${GPU}/hub-provider-accounts`
+const GPU_CREDENTIALS = `/api/n/${GPU}/manage/provider-accounts`
 const GPU_REFRESH = `${GPU_CREDENTIALS}/refresh`
-const FLEET_REFRESH = "/api/hub-credentials/refresh"
+const FLEET_REFRESH = "/api/hub-provider-accounts/refresh"
 const ACCEPTED = 202
 const API_KEY = "sk-e2e-canary-hub-vault-7731"
 const WARNING = "Sharing one consumer subscription across machines may break the provider's terms."
@@ -101,14 +101,14 @@ test("the hub lists the models of its own providers.toml, and shows why one that
 
 test("a node's Credentials page chooses the hub credentials it may borrow, against the list it read", async ({ page }) => {
   const puts: { ifMatch: string | undefined; body: unknown }[] = []
-  let assigned: { provider: string; credential: string }[] = []
+  let assigned: { provider: string; provider_account: string }[] = []
   let revision = REVISION
   const listing = () => ({
     revision: String(revision),
     managed: true,
-    credentials: [
-      { provider: "anthropic", credential: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.credential === "work"), shared_with: 1, ...THRESHOLDS, ...(assigned.some((held) => held.credential === "work") ? { warning: WARNING } : {}) },
-      { provider: "openai", credential: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.credential === "key"), shared_with: 0, ...THRESHOLDS },
+    provider_accounts: [
+      { provider: "anthropic", provider_account: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.provider_account === "work"), shared_with: 1, ...THRESHOLDS, ...(assigned.some((held) => held.provider_account === "work") ? { warning: WARNING } : {}) },
+      { provider: "openai", provider_account: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.provider_account === "key"), shared_with: 0, ...THRESHOLDS },
     ],
   })
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({
@@ -144,7 +144,7 @@ test("a node's Credentials page chooses the hub credentials it may borrow, again
 
   await expect(form.getByTestId("node-hub-credentials-saved")).toHaveText(ASSIGNMENT_SAVED)
   await expect(form.getByTestId("node-hub-credentials-warning")).toHaveText(WARNING)
-  expect(puts).toEqual([{ ifMatch: `"${REVISION}"`, body: { assigned: [{ provider: "anthropic", credential: "work" }] } }])
+  expect(puts).toEqual([{ ifMatch: `"${REVISION}"`, body: { assigned: [{ provider: "anthropic", provider_account: "work" }] } }])
   await expect(form.locator('[data-credential="anthropic/work"]')).toBeChecked()
 })
 
@@ -154,19 +154,19 @@ const linkedNode = (id: string, label: string, online: boolean) => ({
   id, label, kind: "remote", online, managed: true, no_manage: false, incompatible: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
   created_at: null, last_seen: null, revoked_at: null,
 })
-const WORK = { provider: "openai", credential: "key" }
-const COPILOT = { provider: "copilot", credential: "work" }
+const WORK = { provider: "openai", provider_account: "key" }
+const COPILOT = { provider: "copilot", provider_account: "work" }
 
 /** Serves the hub's credentials page with one credential, `listed` beside who holds it, and answers each Manage nodes save
  * as the hub would, keeping what each save sent. */
-async function serveAssignments(page: Page, credential: { provider: string; credential: string }, listed: Record<string, unknown>, holders: Set<string>) {
+async function serveAssignments(page: Page, credential: { provider: string; provider_account: string }, listed: Record<string, unknown>, holders: Set<string>) {
   const posts: { ifMatch: string | undefined; body: unknown }[] = []
   let revision = REVISION
-  const holding = (node: string, label: string, managed = true) => ({ node, label, managed, credentials: holders.has(node) ? [credential] : [], endpoints: [] })
+  const holding = (node: string, label: string, managed = true) => ({ node, label, managed, provider_accounts: holders.has(node) ? [credential] : [], endpoints: [] })
   const listing = () => ({ revision: String(revision), nodes: [holding(GPU, "gpu"), holding(NAS, "nas"), holding(LAB, "lab", false)] })
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [linkedNode(GPU, "gpu", true), linkedNode(NAS, "nas", false), linkedNode(LAB, "lab", true)] }))
-  await page.route((url) => url.pathname === "/api/hub-credentials", (route) => route.fulfill({
-    json: { credentials: [{ ...credential, ...listed, nodes: [...holders], readings: [], ...THRESHOLDS }], refreshing: false },
+  await page.route((url) => url.pathname === "/api/hub-provider-accounts", (route) => route.fulfill({
+    json: { provider_accounts: [{ ...credential, ...listed, nodes: [...holders], readings: [], ...THRESHOLDS }], refreshing: false },
   }))
   await page.route((url) => url.pathname === "/api/hub-assignments", (route) => {
     const request = route.request()
@@ -190,7 +190,7 @@ test("Manage nodes gives one credential to two nodes in one save, then takes it 
   const main = await openServerPage(page, "nodes")
   await page.getByTestId("fleet-page-credentials").click()
   const card = main.getByTestId("hub-credential")
-  const resource = { kind: "credential", ...WORK, keyless: false }
+  const resource = { kind: "provider_account", ...WORK, keyless: false }
 
   await card.getByTestId("manage-nodes").click()
   const dialog = page.getByTestId("manage-nodes-dialog")
@@ -230,7 +230,7 @@ test("taking the last node off a credential this server cannot lend keeps the re
   await expect(dialog.getByRole("checkbox", { name: "nas" })).toHaveCount(0)
   await dialog.getByRole("checkbox", { name: "gpu" }).uncheck()
   await dialog.getByTestId("manage-nodes-review").click()
-  const reloaded = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/hub-credentials")
+  const reloaded = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/hub-provider-accounts")
   await dialog.getByTestId("manage-nodes-save").click()
 
   await reloaded
@@ -240,7 +240,7 @@ test("taking the last node off a credential this server cannot lend keeps the re
   await expect(card.getByTestId("manage-nodes")).toBeFocused()
 })
 
-const SELF_CREDENTIALS = "/api/n/self/manage/credentials"
+const SELF_CREDENTIALS = "/api/n/self/manage/provider-accounts"
 const OWN_REVISION = "own-1"
 const OWN_READ_FAILED = "The hub's own credentials could not be read."
 
@@ -253,8 +253,8 @@ test("a credential the hub only lends is unchecked on This hub, says Lend only, 
     across: [],
     providers: [{
       provider: WORK.provider, name: "OpenAI", auto: true, overridden: false, ...THRESHOLDS,
-      credentials: [{
-        name: WORK.credential, kind: "api_key", state: "healthy", pinned: false, fallback: false, plan: null, left_percent: null, windows: [],
+      accounts: [{
+        name: WORK.provider_account, kind: "api_key", state: "healthy", pinned: false, fallback: false, plan: null, left_percent: null, windows: [],
         observed_at: null, reading_age_secs: null, rate_limited_until: null, orderable: true, lend_only: lendOnly, takes_lend_only: true,
       }],
     }],
@@ -284,7 +284,7 @@ test("a credential the hub only lends is unchecked on This hub, says Lend only, 
   await dialog.getByTestId("manage-nodes-done").click()
 
   await expect(card.getByTestId("hub-credential-lend-only")).toHaveCount(0)
-  expect(patches).toEqual([{ ifMatch: `"${OWN_REVISION}"`, body: { lend_only: { [WORK.credential]: false } } }])
+  expect(patches).toEqual([{ ifMatch: `"${OWN_REVISION}"`, body: { lend_only: { [WORK.provider_account]: false } } }])
 })
 
 test("a failed read of which credentials the hub uses says why, and Refresh reads it again", async ({ page }) => {

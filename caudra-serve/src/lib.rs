@@ -159,10 +159,10 @@ use lifetime::Lifetime;
 #[cfg(test)]
 use link::NodeDeadlines;
 use link::{HostedSessions, LinkHub, VaultQuota, install_hub_side, node_deadlines};
-#[cfg(test)]
-use manage::credentials::PoolSource;
-use manage::credentials::{self, Credentials};
 use manage::mcp::McpSignIns;
+#[cfg(test)]
+use manage::provider_accounts::PoolSource;
+use manage::provider_accounts::{self, ProviderAccountPools};
 use manage::{library, settings};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
@@ -616,9 +616,9 @@ pub struct Access {
     /// place of the server's links.
     #[cfg(test)]
     pub(crate) releaser: Option<Arc<dyn Releaser>>,
-    /// Where the credentials list reads from, in place of the providers' registry.
+    /// Where the provider accounts list reads from, in place of the providers' registry.
     #[cfg(test)]
-    pub(crate) credentials: Option<Arc<dyn PoolSource>>,
+    pub(crate) provider_accounts: Option<Arc<dyn PoolSource>>,
     /// The global `caudra.toml` the settings routes edit, in place of the
     /// user's.
     #[cfg(test)]
@@ -710,9 +710,11 @@ impl Server {
             }
         };
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
-        let credentials = Arc::new(Credentials::new(credentials::source(&access)));
+        let provider_accounts = Arc::new(ProviderAccountPools::new(provider_accounts::source(
+            &access,
+        )));
         let vault_quota = Arc::new(VaultQuota::new(
-            credentials::source(&access),
+            provider_accounts::source(&access),
             node_deadlines(&access),
         ));
         let config_path = settings::config_path(&access);
@@ -892,7 +894,7 @@ impl Server {
             diffs: Arc::default(),
             pages: Default::default(),
             merges: Arc::default(),
-            credentials,
+            provider_accounts,
             config_path,
             managers: None,
             limits: None,
@@ -902,7 +904,7 @@ impl Server {
             hub_lending: links
                 .as_ref()
                 .ok()
-                .map(|links| Arc::clone(links.hub_credentials())),
+                .map(|links| Arc::clone(links.hub_provider_accounts())),
             hub_links: links.as_ref().ok().map(Arc::downgrade),
             tuis: None,
             library,

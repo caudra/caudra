@@ -43,7 +43,7 @@ function UsageButton({ sessionId, context, quota }: { sessionId: string; context
 function WithQuota({ sessionId, provider, context }: { sessionId: string; provider: string; context: number | null }) {
   const { data, error } = useCredentials(useVisible())
   const group = error ? undefined : data?.providers.find((entry) => entry.provider === provider)
-  const left = group ? lowestLeft(group.credentials) : null
+  const left = group ? lowestLeft(group.accounts) : null
   const quota = group && left !== null ? { name: group.name, left } : null
   if (quota === null && context === null) return null
   return <UsageButton sessionId={sessionId} context={context} quota={quota} />

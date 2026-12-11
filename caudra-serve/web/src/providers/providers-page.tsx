@@ -46,7 +46,7 @@ function Add({ manager, close, added }: { manager: ProviderManager; close: () =>
 function Delete({ entry, manager, close, done }: { entry: Provider; manager: ProviderManager; close: () => void; done: () => void }) {
   const [credentials, setCredentials] = useState(false)
   return <Dialog open onOpenChange={(open) => { if (!open && !manager.busy) close() }}><DialogContent><DialogHeader><DialogHelpTitle topic="providers-editor">{deleteTitle(entry.display_name)}</DialogHelpTitle><DialogDescription>{deleteDetail(entry.slug)}</DialogDescription></DialogHeader>
-    <DialogBody className="space-y-3"><label className="flex items-center gap-2"><Checkbox checked={credentials} disabled={!entry.saved_credentials} onCheckedChange={(c) => setCredentials(c === true)} />{P.deleteCredentials}</label><Problem manager={manager} /></DialogBody>
+    <DialogBody className="space-y-3"><label className="flex items-center gap-2"><Checkbox checked={credentials} disabled={!entry.saved_provider_accounts} onCheckedChange={(c) => setCredentials(c === true)} />{P.deleteCredentials}</label><Problem manager={manager} /></DialogBody>
     <DialogFooter><Button variant="outline" disabled={manager.busy} onClick={close}>{P.cancel}</Button><Button variant="destructive" disabled={manager.busy || manager.stale} onClick={async () => { if (await manager.remove(entry.slug, credentials)) done() }}>{P.delete}</Button></DialogFooter>
   </DialogContent></Dialog>
 }
@@ -59,8 +59,8 @@ interface ProviderUsage {
 function usageFor(slug: string, usage: ProviderUsage | null, label: (id: string) => string) {
   if (!usage?.credentials) return null
   const fleet = usage.credentials.filter((c) => c.provider === slug)
-  const own = usage.own?.providers.find((p) => p.provider === slug)?.credentials
-  const usable = own?.some((c) => c.hub_credential === undefined && !c.lend_only && (c.state === "healthy" || c.state === "low"))
+  const own = usage.own?.providers.find((p) => p.provider === slug)?.accounts
+  const usable = own?.some((c) => c.hub_provider_account === undefined && !c.lend_only && (c.state === "healthy" || c.state === "low"))
   const on = fleet.some((c) => c.kind === "keyless") || (usage.own === null ? null : usable === true)
   return usedBy(on, [...new Set(fleet.flatMap((c) => c.nodes))].map(label))
 }
@@ -83,7 +83,7 @@ export function ProvidersPage({ node, hub }: Props) {
     if (!readUsage) return
     const cancel = new AbortController()
     Promise.all([fleet.fleet(cancel.signal), local.list(SELF_NODE, cancel.signal)]).then(
-      ([read, own]) => { if (!cancel.signal.aborted) { setUsage({ credentials: read.credentials, own }); setUsageError(null) } },
+      ([read, own]) => { if (!cancel.signal.aborted) { setUsage({ credentials: read.provider_accounts, own }); setUsageError(null) } },
       (error) => { if (!cancel.signal.aborted) setUsageError(errorMessage(error)) },
     )
     return () => cancel.abort()

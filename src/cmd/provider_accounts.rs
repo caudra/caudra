@@ -1,4 +1,4 @@
-//! Provider credentials on the command line: where each provider's credentials
+//! Provider accounts on the command line: where each provider's accounts
 //! stand, which one it uses, the name a login lands under, and signing out.
 
 use std::fmt::Write as _;
@@ -34,7 +34,7 @@ const MILLIS_PER_MINUTE: u64 = 60_000;
 const MINUTES_PER_HOUR: u64 = 60;
 const FULL_PERCENT: f32 = 100.0;
 const INPUT_CLOSED: &str = "input closed before an answer was entered";
-const MENU_ADD: &str = "Add a credential";
+const MENU_ADD: &str = "Add an account";
 const MENU_SUBSCRIPTION: &str = "subscription";
 const MENU_API_KEY: &str = "API key";
 const MENU_SIGNED_OUT: &str = "signed out";
@@ -42,18 +42,17 @@ const HUB_SUBSCRIPTION: &str = "hub subscription";
 const HUB_KEY: &str = "hub key";
 const HUB_UNREACHABLE: &str = "hub unreachable";
 
-/// A provider's header line and one line per credential, or `None` when it has
-/// no credential to show: none at all, or only the one a keyless provider
+/// A provider's header line and one line per provider account, or `None` when it has
+/// no provider account to show: none at all, or only the one a keyless provider
 /// stands up by itself.
 pub(super) fn provider_status(slug: &str, display: &str, refresh: bool) -> Result<Option<String>> {
     if refresh {
         refresh_quotas(slug)?;
     }
     let pool = pool_status(slug, None)?;
-    let listed = pool
-        .provider_accounts
-        .iter()
-        .any(|credential| credential.kind != ProviderAccountKind::Keyless || credential.configured);
+    let listed = pool.provider_accounts.iter().any(|provider_account| {
+        provider_account.kind != ProviderAccountKind::Keyless || provider_account.configured
+    });
     Ok(listed.then(|| render_pool(slug, display, &pool, now_millis())))
 }
 
@@ -64,17 +63,17 @@ fn refresh_quotas(slug: &str) -> Result<()> {
     let subscriptions = pool
         .provider_accounts
         .iter()
-        .filter(|credential| credential.reads_own_quota());
-    for credential in subscriptions {
+        .filter(|provider_account| provider_account.reads_own_quota());
+    for provider_account in subscriptions {
         let fetched = smol::block_on(fetch_provider_account_usage(
             slug,
-            &credential.name,
+            &provider_account.name,
             Timeouts::default(),
         ));
         if let Err(error) = fetched {
             eprintln!(
                 "  {slug}:{}: quota refresh failed: {error}",
-                credential.name
+                provider_account.name
             );
         }
     }
@@ -85,7 +84,7 @@ fn render_pool(slug: &str, display: &str, pool: &PoolStatus, now_ms: u64) -> Str
     let signed_in = pool
         .provider_accounts
         .iter()
-        .any(|credential| credential.kind != ProviderAccountKind::SignedOut);
+        .any(|provider_account| provider_account.kind != ProviderAccountKind::SignedOut);
     let badge = if signed_in {
         STATUS_SIGNED_IN
     } else {
@@ -99,11 +98,11 @@ fn render_pool(slug: &str, display: &str, pool: &PoolStatus, now_ms: u64) -> Str
     let width = pool
         .provider_accounts
         .iter()
-        .map(|credential| credential.name.len())
+        .map(|provider_account| provider_account.name.len())
         .max()
         .unwrap_or_default();
-    for credential in &pool.provider_accounts {
-        let pinned = matches!(&pool.selection, ProviderAccountSelection::Pinned(name) if name.as_str() == credential.name);
+    for provider_account in &pool.provider_accounts {
+        let pinned = matches!(&pool.selection, ProviderAccountSelection::Pinned(name) if name.as_str() == provider_account.name);
         let marker = if pinned {
             PINNED_MARKER
         } else {
@@ -112,14 +111,14 @@ fn render_pool(slug: &str, display: &str, pool: &PoolStatus, now_ms: u64) -> Str
         let _ = writeln!(
             output,
             "    {marker} {:<width$}  {}",
-            credential.name,
-            credential_detail(slug, credential, now_ms)
+            provider_account.name,
+            provider_account_detail(slug, provider_account, now_ms)
         );
     }
     output
 }
 
-/// Auto with a single credential has nothing to choose between, so it goes
+/// Auto with a single provider account has nothing to choose between, so it goes
 /// unsaid.
 fn selection_label(pool: &PoolStatus) -> Option<String> {
     let label = match &pool.selection {
@@ -134,19 +133,26 @@ fn selection_label(pool: &PoolStatus) -> Option<String> {
     })
 }
 
-fn credential_detail(slug: &str, credential: &ProviderAccountStatus, now_ms: u64) -> String {
-    let masked = credential.masked_key.as_deref().unwrap_or_default();
-    let mut details = vec![match credential.kind {
+fn provider_account_detail(
+    slug: &str,
+    provider_account: &ProviderAccountStatus,
+    now_ms: u64,
+) -> String {
+    let masked = provider_account.masked_key.as_deref().unwrap_or_default();
+    let mut details = vec![match provider_account.kind {
         ProviderAccountKind::Subscription => "subscription".to_owned(),
         ProviderAccountKind::StoredKey => format!("key {masked}"),
         ProviderAccountKind::ConfigKey => format!("key {masked} from providers.toml"),
         ProviderAccountKind::EnvKey => {
-            format!("via {}", credential.env_var.as_deref().unwrap_or_default())
+            format!(
+                "via {}",
+                provider_account.env_var.as_deref().unwrap_or_default()
+            )
         }
         ProviderAccountKind::Keyless => "no key needed".to_owned(),
         ProviderAccountKind::SignedOut => format!(
             "signed out (run: caudra auth login {slug} --name {})",
-            credential.name
+            provider_account.name
         ),
         ProviderAccountKind::HubSubscription => HUB_SUBSCRIPTION.to_owned(),
         ProviderAccountKind::HubKey => HUB_KEY.to_owned(),
@@ -157,28 +163,28 @@ fn credential_detail(slug: &str, credential: &ProviderAccountStatus, now_ms: u64
         organization,
         plan,
         ..
-    } = &credential.identity;
+    } = &provider_account.identity;
     details.extend(email.as_ref().or(organization.as_ref()).cloned());
     details.extend(plan.clone());
-    if credential.fallback {
+    if provider_account.fallback {
         details.push("fallback".to_owned());
     }
-    if credential.lend_only {
+    if provider_account.lend_only {
         details.push(LEND_ONLY.to_owned());
     }
-    details.extend(credential.windows.iter().map(|window| {
+    details.extend(provider_account.windows.iter().map(|window| {
         let left = (FULL_PERCENT - window.used_percent)
             .round()
             .clamp(0.0, FULL_PERCENT);
         format!("{} {left}% left", window.kind.label())
     }));
-    match credential.blocked_until {
+    match provider_account.blocked_until {
         Some(until_ms) => details.push(format!(
             "blocked for {}",
             format_wait(until_ms.saturating_sub(now_ms))
         )),
-        None if credential.tier == ProviderAccountTier::Spent
-            && credential.kind != ProviderAccountKind::SignedOut =>
+        None if provider_account.tier == ProviderAccountTier::Spent
+            && provider_account.kind != ProviderAccountKind::SignedOut =>
         {
             details.push("spent".to_owned());
         }
@@ -195,9 +201,9 @@ fn format_wait(millis: u64) -> String {
     }
 }
 
-/// `caudra auth use`: a pin must name a credential that is signed in, since
+/// `caudra auth use`: a pin must name a provider account that is signed in, since
 /// every request would fail on one that is not.
-pub(super) fn use_credential(
+pub(super) fn use_provider_account(
     storage: &StateDir,
     slug: &str,
     selection: &ProviderAccountSelection,
@@ -207,17 +213,19 @@ pub(super) fn use_credential(
         match pool
             .provider_accounts
             .iter()
-            .find(|credential| credential.name == name.as_str())
+            .find(|provider_account| provider_account.name == name.as_str())
         {
-            None => bail!("{slug} has no credential named `{name}`; see caudra auth status"),
-            Some(credential) if credential.kind == ProviderAccountKind::SignedOut => {
+            None => bail!("{slug} has no account named `{name}`; see caudra auth status"),
+            Some(provider_account) if provider_account.kind == ProviderAccountKind::SignedOut => {
                 bail!(
-                    "{slug} credential `{name}` is signed out; run: caudra auth login {slug} --name {name}"
+                    "{slug} account `{name}` is signed out; run: caudra auth login {slug} --name {name}"
                 )
             }
-            Some(credential) if credential.kind == ProviderAccountKind::HubUnreachable => {
+            Some(provider_account)
+                if provider_account.kind == ProviderAccountKind::HubUnreachable =>
+            {
                 bail!(
-                    "{slug} credential `{name}` is lent by a hub this machine cannot reach, so it cannot be pinned"
+                    "{slug} account `{name}` is lent by a hub this machine cannot reach, so it cannot be pinned"
                 )
             }
             Some(_) => {}
@@ -226,12 +234,12 @@ pub(super) fn use_credential(
     select_provider_account(storage, slug, selection)?;
     match selection {
         ProviderAccountSelection::Auto => {
-            println!("{slug} now switches credentials automatically.")
+            println!("{slug} now switches accounts automatically.")
         }
-        ProviderAccountSelection::Pinned(name) => println!("{slug} now uses credential `{name}`."),
+        ProviderAccountSelection::Pinned(name) => println!("{slug} now uses account `{name}`."),
     }
     if pool.overridden {
-        println!("--credential or CAUDRA_CREDENTIAL still decides for the run that sets it.");
+        println!("--account or CAUDRA_ACCOUNT still decides for the run that sets it.");
     }
     Ok(())
 }
@@ -243,12 +251,12 @@ pub(super) fn rename(
     to: &ProviderAccountName,
 ) -> Result<()> {
     rename_provider_account(storage, slug, from, to)?;
-    println!("Renamed {slug} credential `{from}` to `{to}`.");
+    println!("Renamed {slug} account `{from}` to `{to}`.");
     Ok(())
 }
 
-/// Signs out of the named credential, of every one with `all`, or of the only
-/// one. A credential read from the environment cannot be signed out of here.
+/// Signs out of the named provider account, of every one with `all`, or of the only
+/// one. A provider account read from the environment cannot be signed out of here.
 pub(super) fn logout(
     storage: &StateDir,
     slug: &str,
@@ -259,21 +267,22 @@ pub(super) fn logout(
     let stored: Vec<&ProviderAccountStatus> = pool
         .provider_accounts
         .iter()
-        .filter(|credential| {
+        .filter(|provider_account| {
             matches!(
-                credential.kind,
+                provider_account.kind,
                 ProviderAccountKind::Subscription | ProviderAccountKind::StoredKey
             )
         })
         .collect();
     let targets: Vec<ProviderAccountName> = match name {
         Some(name) => {
-            if let Some(credential) = pool.provider_accounts.iter().find(|credential| {
-                credential.name == name.as_str() && credential.kind == ProviderAccountKind::EnvKey
+            if let Some(provider_account) = pool.provider_accounts.iter().find(|provider_account| {
+                provider_account.name == name.as_str()
+                    && provider_account.kind == ProviderAccountKind::EnvKey
             }) {
                 bail!(
-                    "{slug} credential `{name}` comes from {}; unset it instead",
-                    credential.env_var.as_deref().unwrap_or_default()
+                    "{slug} account `{name}` comes from {}; unset it instead",
+                    provider_account.env_var.as_deref().unwrap_or_default()
                 );
             }
             vec![name]
@@ -286,15 +295,15 @@ pub(super) fn logout(
             [only] => vec![only.name.parse()?],
             _ if all => stored
                 .iter()
-                .map(|credential| credential.name.parse::<ProviderAccountName>())
+                .map(|provider_account| provider_account.name.parse::<ProviderAccountName>())
                 .collect::<Result<Vec<_>, _>>()?,
             many => {
                 let names: Vec<&str> = many
                     .iter()
-                    .map(|credential| credential.name.as_str())
+                    .map(|provider_account| provider_account.name.as_str())
                     .collect();
                 bail!(
-                    "{slug} has {} signed-in credentials ({}); name one or pass --all",
+                    "{slug} has {} signed-in accounts ({}); name one or pass --all",
                     names.len(),
                     names.join(", ")
                 );
@@ -304,18 +313,18 @@ pub(super) fn logout(
     for name in targets {
         let signed_out = sign_out(storage, slug, &name)?;
         if signed_out.had_credential {
-            println!("Signed out of {slug} credential `{name}`.");
+            println!("Signed out of {slug} account `{name}`.");
         } else {
-            println!("{slug} credential `{name}` was not signed in.");
+            println!("{slug} account `{name}` was not signed in.");
         }
         if signed_out.unpinned {
-            println!("It was pinned, so {slug} switches credentials automatically again.");
+            println!("It was pinned, so {slug} switches accounts automatically again.");
         }
     }
     Ok(())
 }
 
-/// Stores a key a user entered as a credential of the slug.
+/// Stores a key a user entered as a provider account of the slug.
 pub(super) fn save_key(
     storage: &StateDir,
     slug: &str,
@@ -330,7 +339,7 @@ pub(super) fn save_key(
 }
 
 /// Stores `login` under `name`, or where [`login_name`] puts it, and says
-/// which credential it landed in.
+/// which provider account it landed in.
 pub(super) fn save(
     storage: &StateDir,
     slug: &str,
@@ -344,23 +353,23 @@ pub(super) fn save(
     let saved = save_login(storage, slug, login, name.as_ref())?;
     let verb = if saved.refreshed { "Updated" } else { "Added" };
     println!(
-        "  {STATUS_SIGNED_IN} {verb} {} credential `{}`",
+        "  {STATUS_SIGNED_IN} {verb} {} account `{}`",
         saved.id.provider, saved.id.name
     );
     Ok(saved)
 }
 
-/// Which credential a login with no `--name` is for. A provider with credentials a
+/// Which provider account a login with no `--name` is for. A provider with provider accounts a
 /// login can renew asks at a terminal; anywhere else, or with none, the
 /// login lands as [`login_name`] decides.
-pub(super) fn pick_credential(slug: &str) -> Result<Option<ProviderAccountName>> {
+pub(super) fn pick_provider_account(slug: &str) -> Result<Option<ProviderAccountName>> {
     if !io::stdin().is_terminal() {
         return Ok(None);
     }
-    let credentials = pool_status(slug, None)
+    let provider_accounts = pool_status(slug, None)
         .map(|pool| pool.provider_accounts)
         .unwrap_or_default();
-    let mut menu = credential_menu(&credentials);
+    let mut menu = provider_account_menu(&provider_accounts);
     if menu.is_empty() {
         return Ok(None);
     }
@@ -385,16 +394,16 @@ pub(super) fn pick_credential(slug: &str) -> Result<Option<ProviderAccountName>>
     Ok(menu.swap_remove(number - 1).1)
 }
 
-/// "Add a credential" and a way to sign in again to each credential a login can
+/// "Add an account" and a way to sign in again to each provider account a login can
 /// renew, or nothing while there is none.
-fn credential_menu(
-    credentials: &[ProviderAccountStatus],
+fn provider_account_menu(
+    provider_accounts: &[ProviderAccountStatus],
 ) -> Vec<(String, Option<ProviderAccountName>)> {
-    let again: Vec<_> = credentials
+    let again: Vec<_> = provider_accounts
         .iter()
-        .filter_map(|credential| {
-            let detail = match credential.kind {
-                ProviderAccountKind::Subscription => credential
+        .filter_map(|provider_account| {
+            let detail = match provider_account.kind {
+                ProviderAccountKind::Subscription => provider_account
                     .identity
                     .email
                     .clone()
@@ -403,11 +412,11 @@ fn credential_menu(
                 ProviderAccountKind::SignedOut => MENU_SIGNED_OUT.into(),
                 _ => return None,
             };
-            let name = credential.name.parse().ok()?;
+            let name = provider_account.name.parse().ok()?;
             Some((
                 format!(
-                    "Update credential {}{DETAIL_SEPARATOR}{detail}",
-                    credential.name
+                    "Update account {}{DETAIL_SEPARATOR}{detail}",
+                    provider_account.name
                 ),
                 Some(name),
             ))
@@ -421,10 +430,10 @@ fn credential_menu(
         .collect()
 }
 
-/// A login that signs in as a credential already stored refreshes it. Any
-/// other is new: it fills the first credential `providers.toml` lists as signed
+/// A login that signs in as a provider account already stored refreshes it. Any
+/// other is new: it fills the first provider account `providers.toml` lists as signed
 /// out, or else takes a name drawn from who it signs in as. The user confirms
-/// that name at a terminal once the provider has credentials to tell apart.
+/// that name at a terminal once the provider has provider accounts to tell apart.
 fn login_name(
     storage: &StateDir,
     slug: &str,
@@ -433,18 +442,18 @@ fn login_name(
     let LoginTarget::New(suggested) = login_target(storage, slug, login)? else {
         return Ok(None);
     };
-    let credentials = pool_status(slug, None)
+    let provider_accounts = pool_status(slug, None)
         .map(|pool| pool.provider_accounts)
         .unwrap_or_default();
-    let default = credentials
+    let default = provider_accounts
         .iter()
-        .find(|credential| credential.kind == ProviderAccountKind::SignedOut)
-        .and_then(|credential| credential.name.parse().ok())
+        .find(|provider_account| provider_account.kind == ProviderAccountKind::SignedOut)
+        .and_then(|provider_account| provider_account.name.parse().ok())
         .unwrap_or(suggested);
-    if credentials.is_empty() || !io::stdin().is_terminal() {
+    if provider_accounts.is_empty() || !io::stdin().is_terminal() {
         return Ok(Some(default));
     }
-    print!("  Credential name [{default}]: ");
+    print!("  Account name [{default}]: ");
     io::stdout().flush()?;
     let mut input = String::new();
     if io::stdin().read_line(&mut input)? == 0 {
@@ -454,12 +463,13 @@ fn login_name(
     if typed.is_empty() {
         return Ok(Some(default));
     }
-    let name: ProviderAccountName = typed.parse().context("credential name")?;
-    let taken = credentials.iter().any(|credential| {
-        credential.name == name.as_str() && credential.kind != ProviderAccountKind::SignedOut
+    let name: ProviderAccountName = typed.parse().context("account name")?;
+    let taken = provider_accounts.iter().any(|provider_account| {
+        provider_account.name == name.as_str()
+            && provider_account.kind != ProviderAccountKind::SignedOut
     });
     if taken {
-        bail!("{slug} already has a credential named `{name}`; pass --name {name} to replace it");
+        bail!("{slug} already has an account named `{name}`; pass --name {name} to replace it");
     }
     Ok(Some(name))
 }
@@ -497,7 +507,7 @@ mod tests {
     const MASKED: &str = "sk-…a1b2";
     const ENV_VAR: &str = "ANTHROPIC_API_KEY";
 
-    fn credential(name: &str, kind: ProviderAccountKind) -> ProviderAccountStatus {
+    fn provider_account(name: &str, kind: ProviderAccountKind) -> ProviderAccountStatus {
         ProviderAccountStatus {
             name: name.into(),
             hub_provider_account: None,
@@ -522,7 +532,7 @@ mod tests {
 
     fn pool(
         selection: ProviderAccountSelection,
-        credentials: Vec<ProviderAccountStatus>,
+        provider_accounts: Vec<ProviderAccountStatus>,
     ) -> PoolStatus {
         PoolStatus {
             provider: SLUG.into(),
@@ -532,7 +542,7 @@ mod tests {
             switch_below: 5,
             prefer_below: 20,
             windows: None,
-            provider_accounts: credentials,
+            provider_accounts,
             next: None,
         }
     }
@@ -547,42 +557,42 @@ mod tests {
     #[test_case(pinned(PERSONAL), 2, true => Some("pinned to personal for this run".to_owned()) ; "an_override_says_it_is_for_this_run")]
     fn the_selection_is_said_when_it_matters(
         selection: ProviderAccountSelection,
-        credentials: usize,
+        provider_accounts: usize,
         overridden: bool,
     ) -> Option<String> {
         let names = [PERSONAL, WORK];
         let mut pool = pool(
             selection,
-            names[..credentials]
+            names[..provider_accounts]
                 .iter()
-                .map(|name| credential(name, ProviderAccountKind::Subscription))
+                .map(|name| provider_account(name, ProviderAccountKind::Subscription))
                 .collect(),
         );
         pool.overridden = overridden;
         selection_label(&pool)
     }
 
-    #[test_case(&[], &[] ; "no_credentials_asks_nothing")]
+    #[test_case(&[], &[] ; "no_provider_accounts_asks_nothing")]
     #[test_case(&[(WORK, ProviderAccountKind::EnvKey)], &[] ; "an_env_key_cannot_be_renewed")]
     #[test_case(
         &[(WORK, ProviderAccountKind::Subscription)],
-        &[MENU_ADD, "Update credential work · subscription"]
+        &[MENU_ADD, "Update account work · subscription"]
         ; "a_subscription_can_be_signed_in_again"
     )]
     #[test_case(
         &[(WORK, ProviderAccountKind::SignedOut), (PERSONAL, ProviderAccountKind::StoredKey), ("env", ProviderAccountKind::EnvKey)],
-        &[MENU_ADD, "Update credential work · signed out", "Update credential personal · API key"]
+        &[MENU_ADD, "Update account work · signed out", "Update account personal · API key"]
         ; "signed_out_and_stored_keys_are_listed"
     )]
-    fn the_credential_menu_offers_what_a_login_can_renew(
-        credentials: &[(&str, ProviderAccountKind)],
+    fn the_provider_account_menu_offers_what_a_login_can_renew(
+        provider_accounts: &[(&str, ProviderAccountKind)],
         expected: &[&str],
     ) {
-        let credentials: Vec<_> = credentials
+        let provider_accounts: Vec<_> = provider_accounts
             .iter()
-            .map(|(name, kind)| credential(name, *kind))
+            .map(|(name, kind)| provider_account(name, *kind))
             .collect();
-        let labels: Vec<_> = credential_menu(&credentials)
+        let labels: Vec<_> = provider_account_menu(&provider_accounts)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
@@ -600,7 +610,7 @@ mod tests {
                 QuotaWindow::new(WindowKind::FiveHour, 59.4, None),
                 QuotaWindow::new(WindowKind::Weekly, 18.0, None),
             ],
-            ..credential(PERSONAL, ProviderAccountKind::Subscription)
+            ..provider_account(PERSONAL, ProviderAccountKind::Subscription)
         }
     }
 
@@ -610,7 +620,7 @@ mod tests {
             fallback: true,
             blocked_until: Some(NOW_MS + 2 * HOUR_MS + 1),
             tier: ProviderAccountTier::Spent,
-            ..credential(WORK, ProviderAccountKind::StoredKey)
+            ..provider_account(WORK, ProviderAccountKind::StoredKey)
         }
     }
 
@@ -618,26 +628,32 @@ mod tests {
         ProviderAccountStatus {
             env_var: Some(ENV_VAR.into()),
             tier: ProviderAccountTier::Spent,
-            ..credential(WORK, ProviderAccountKind::EnvKey)
+            ..provider_account(WORK, ProviderAccountKind::EnvKey)
         }
     }
 
     #[test_case(subscription_with_quota(), "subscription · me@example.com · Max · 5h 41% left · weekly 82% left" ; "a_subscription_shows_who_and_its_windows")]
     #[test_case(blocked_key(), "key sk-…a1b2 · fallback · blocked for 2h01m" ; "a_blocked_key_says_for_how_long")]
     #[test_case(env_key(), "via ANTHROPIC_API_KEY · spent" ; "a_spent_env_key")]
-    #[test_case(ProviderAccountStatus { lend_only: true, ..credential(WORK, ProviderAccountKind::Subscription) }, "subscription · lend only" ; "a_lend_only_credential_says_so")]
-    #[test_case(credential(WORK, ProviderAccountKind::SignedOut), "signed out (run: caudra auth login anthropic --name work)" ; "a_signed_out_entry_says_how_to_sign_in")]
-    fn each_credential_says_where_it_stands(credential: ProviderAccountStatus, expected: &str) {
-        assert_eq!(credential_detail(SLUG, &credential, NOW_MS), expected);
+    #[test_case(ProviderAccountStatus { lend_only: true, ..provider_account(WORK, ProviderAccountKind::Subscription) }, "subscription · lend only" ; "a_lend_only_provider_account_says_so")]
+    #[test_case(provider_account(WORK, ProviderAccountKind::SignedOut), "signed out (run: caudra auth login anthropic --name work)" ; "a_signed_out_entry_says_how_to_sign_in")]
+    fn each_provider_account_says_where_it_stands(
+        provider_account: ProviderAccountStatus,
+        expected: &str,
+    ) {
+        assert_eq!(
+            provider_account_detail(SLUG, &provider_account, NOW_MS),
+            expected
+        );
     }
 
     #[test]
-    fn a_pool_lists_its_credentials_under_the_provider_and_marks_the_pin() {
+    fn a_pool_lists_its_provider_accounts_under_the_provider_and_marks_the_pin() {
         let pool = pool(
             pinned(WORK),
             vec![
-                credential(PERSONAL, ProviderAccountKind::Subscription),
-                credential(WORK, ProviderAccountKind::SignedOut),
+                provider_account(PERSONAL, ProviderAccountKind::Subscription),
+                provider_account(WORK, ProviderAccountKind::SignedOut),
             ],
         );
 

@@ -78,7 +78,6 @@ pub enum Step {
 #[serde(rename_all = "snake_case")]
 pub enum Split {
     Provider,
-    #[serde(rename = "credential")]
     ProviderAccount,
     #[default]
     Model,
@@ -205,7 +204,6 @@ impl Breakdown {
 #[derive(Debug, Serialize)]
 pub struct Breakdowns {
     pub provider: Breakdown,
-    #[serde(rename = "credential")]
     pub provider_account: Breakdown,
     pub model: Breakdown,
     pub project: Breakdown,

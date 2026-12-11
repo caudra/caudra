@@ -48,14 +48,16 @@ use super::hub_assignments::{
     ASSIGNED, REFUSED, REMOVED, assignments, body, change_now, hold, holding, nodes, outcome,
     outcomes,
 };
-use super::hub_credentials::{leases, managed};
+use super::hub_provider_accounts::{leases, managed};
 use super::{Linked, TestNode, WAIT, eventually};
 use crate::link::LinkHub;
 use crate::link::headless::reread_lent_mcp;
-use crate::link::hub_credentials::{LEASE_SIGNED_OUT, LEASE_TOO_LARGE, Pause, lent_to, tenures};
 use crate::link::hub_mcp::{
     HEADER_UNRESOLVED_KIND, HEADER_VALUES_KIND, HUB_MCP_FILE, SIGNS_IN_TWICE_KIND, STDIO_KIND,
     UNKNOWN_MCP_KIND, URL_UNRESOLVED_KIND, lend,
+};
+use crate::link::hub_provider_accounts::{
+    LEASE_SIGNED_OUT, LEASE_TOO_LARGE, Pause, lent_to, tenures,
 };
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
@@ -698,7 +700,7 @@ fn a_server_the_hub_removes_withdraws_a_bound_call_while_its_providers_do_not_lo
 
     write_mcp(HUB_MCP_FILE.get().unwrap(), "");
     let links = lent.linked.rig.hub.server.links().unwrap();
-    links.hub_credentials().lending_changed();
+    links.hub_provider_accounts().lending_changed();
     lent.until(NEVER_DROPPED, |source| source.is_none());
 
     let called = future::block_on(bound.call(&json!({}), &CallScope::none()));
@@ -980,7 +982,7 @@ fn a_hub_sign_in_lends_only_for_the_definition_that_names_it() {
 
     let granted = lend(&links, &linked.id, OPEN, None, Some(&first));
     let leased = links
-        .hub_credentials
+        .hub_provider_accounts
         .lent_mcp_servers(&linked.id, now_millis());
     let mut again = load_mcp_auth(&links.store, &server, &served.url).unwrap();
     again.sign_in = Some(McpAuthData::new_sign_in());
@@ -1010,7 +1012,7 @@ fn a_hub_sign_in_lends_only_for_the_definition_that_names_it() {
     );
     assert_eq!(
         links
-            .hub_credentials
+            .hub_provider_accounts
             .lent_mcp_servers(&linked.id, now_millis()),
         Vec::<String>::new()
     );
@@ -1060,7 +1062,7 @@ fn a_renewal_for_a_definition_the_hub_replaced_lends_no_token() {
     assert_eq!(served.renewals.try_iter().count(), 1);
     assert_eq!(
         links
-            .hub_credentials
+            .hub_provider_accounts
             .lent_mcp_servers(&linked.id, now_millis()),
         Vec::<String>::new()
     );
@@ -1098,7 +1100,9 @@ fn a_call_bound_before_a_lend_ends_never_reaches_the_server(ending: &str) {
                 lent.linked.rig.remove(&lent.linked.id),
                 StatusCode::NO_CONTENT
             );
-            let held = links.hub_credentials.mcp(&lent.linked.id, Some(&tenure));
+            let held = links
+                .hub_provider_accounts
+                .mcp(&lent.linked.id, Some(&tenure));
             assert!(held.is_ok_and(|held| held.is_empty()));
         }
         _ => lent.linked.open.lose(),
@@ -1157,7 +1161,7 @@ fn an_mcp_assignment_checked_before_a_removal_is_gone_once_the_node_pairs_again(
 
     assert_eq!(removed, StatusCode::NO_CONTENT);
     let held = links
-        .hub_credentials
+        .hub_provider_accounts
         .mcp(&linked.id, Some(&tenure))
         .unwrap();
     assert!(held.is_empty(), "{held:?}");

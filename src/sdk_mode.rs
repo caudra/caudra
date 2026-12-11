@@ -108,8 +108,8 @@ const NO_GOAL: &str = "none";
 pub(crate) const AUTOPILOT_SYSTEM_SUBTYPE: &str = "autopilot";
 pub(crate) const LEARNING_SYSTEM_SUBTYPE: &str = "learning_notice";
 const DECISION_SYSTEM_SUBTYPE: &str = "decision";
-pub(crate) const CREDENTIAL_SWITCH_SYSTEM_SUBTYPE: &str = "account_switch";
-pub(crate) const CREDENTIAL_EXHAUSTED_SYSTEM_SUBTYPE: &str = "account_exhausted";
+pub(crate) const PROVIDER_ACCOUNT_SWITCH_SYSTEM_SUBTYPE: &str = "account_switch";
+pub(crate) const PROVIDER_ACCOUNT_EXHAUSTED_SYSTEM_SUBTYPE: &str = "account_exhausted";
 pub(crate) const MODEL_REROUTED_SYSTEM_SUBTYPE: &str = "model_rerouted";
 const AUTOPILOT_START: &str = "autopilot_start";
 const AUTOPILOT_STOP: &str = "autopilot_stop";
@@ -349,18 +349,18 @@ struct DecisionSystemPayload<'a> {
 
 /// The `system` / `account_switch` body: where requests went and why.
 #[derive(Serialize)]
-pub(crate) struct CredentialSwitchPayload<'a> {
+pub(crate) struct ProviderAccountSwitchPayload<'a> {
     #[serde(rename = "account")]
-    pub(crate) credential: &'a RoutedProviderAccount,
+    pub(crate) provider_account: &'a RoutedProviderAccount,
     pub(crate) switch: &'a ProviderAccountSwitch,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent_tool_use_id: Option<&'a str>,
 }
 
-/// The `system` / `account_exhausted` body: the spent credential, when it
+/// The `system` / `account_exhausted` body: the spent provider account, when it
 /// refills, and where else requests could go.
 #[derive(Serialize)]
-pub(crate) struct CredentialExhaustedPayload<'a> {
+pub(crate) struct ProviderAccountExhaustedPayload<'a> {
     pub(crate) exhaustion: &'a ProviderAccountExhaustion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent_tool_use_id: Option<&'a str>,
@@ -3241,20 +3241,20 @@ impl EventPump {
                 .emit_system(LEARNING_SYSTEM_SUBTYPE, serde_json::to_value(notice)?)?,
             AgentEvent::Autopilot(event) => self.emit_autopilot(event)?,
             AgentEvent::ProviderAccountRouted {
-                provider_account: credential,
+                provider_account,
                 switch: Some(switch),
             } => self.writer.emit_system(
-                CREDENTIAL_SWITCH_SYSTEM_SUBTYPE,
-                serde_json::to_value(CredentialSwitchPayload {
-                    credential,
+                PROVIDER_ACCOUNT_SWITCH_SYSTEM_SUBTYPE,
+                serde_json::to_value(ProviderAccountSwitchPayload {
+                    provider_account,
                     switch,
                     parent_tool_use_id: parent_tool_use_id.as_deref(),
                 })?,
             )?,
             AgentEvent::ProviderAccountRouted { switch: None, .. } => {}
             AgentEvent::ProviderAccountExhausted(exhaustion) => self.writer.emit_system(
-                CREDENTIAL_EXHAUSTED_SYSTEM_SUBTYPE,
-                serde_json::to_value(CredentialExhaustedPayload {
+                PROVIDER_ACCOUNT_EXHAUSTED_SYSTEM_SUBTYPE,
+                serde_json::to_value(ProviderAccountExhaustedPayload {
                     exhaustion,
                     parent_tool_use_id: parent_tool_use_id.as_deref(),
                 })?,

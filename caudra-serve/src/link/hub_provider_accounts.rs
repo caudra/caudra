@@ -1,7 +1,7 @@
-//! `serve/hub-credentials.json`: which of the hub's stored credentials each node
-//! it manages may use. It names credentials and never holds a secret: the
-//! credentials stay in the hub's credential store, and a node only ever holds
-//! a lease in memory. `GET` and `PUT /api/nodes/{id}/hub-credentials` read and
+//! `serve/hub-provider-accounts.json`: which of the hub's stored provider accounts each node
+//! it manages may use. It names provider accounts and never holds a secret: the
+//! credentials stay in the hub's provider account store, and a node only ever holds
+//! a lease in memory. `GET` and `PUT /api/nodes/{id}/hub-provider-accounts` read and
 //! replace one node's list, against the revision it was read at. The same
 //! file names the hub's model endpoints each node may use, which
 //! [`super::hub_endpoints`] serves.
@@ -25,7 +25,7 @@ use caudra_agent::mcp::file::McpFileError;
 use caudra_config::providers::{ProvidersConfig, ProvidersFile, ProvidersFileError};
 use caudra_link::LinkError;
 use caudra_link::control::{
-    HubCredential, HubCredentialKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
+    HubEndpoint, HubMcpServer, HubProvider, HubProviderAccount, HubProviderAccountKind as WireKind,
     HubVariable, LeaseGrant, LeaseOutcome, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_ENDPOINTS,
     MAX_HUB_MCP_SERVERS, MAX_HUB_PROVIDERS, MAX_HUB_VARIABLES, Message, ModelClass,
     QuotaWindowReading, RefusedEndpoint, RefusedMcpServer, RefusedProvider, RefusedVariable,
@@ -58,53 +58,55 @@ use super::library_store::LibraryStoreError;
 use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
-use crate::manage::credentials::CREDENTIALS_REFRESH_PATH;
+use crate::manage::provider_accounts::PROVIDER_ACCOUNTS_REFRESH_PATH;
 use crate::node::{Caller, SELF_NODE};
 use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
 use crate::routes::{AppState, post_to_node};
 
-pub(crate) const HUB_CREDENTIALS_PATH: &str = "/api/nodes/{id}/hub-credentials";
-pub(crate) const FLEET_CREDENTIALS_PATH: &str = "/api/hub-credentials";
-pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-credentials/refresh";
+pub(crate) const HUB_PROVIDER_ACCOUNTS_PATH: &str = "/api/nodes/{id}/hub-provider-accounts";
+pub(crate) const FLEET_PROVIDER_ACCOUNTS_PATH: &str = "/api/hub-provider-accounts";
+pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-provider-accounts/refresh";
 /// The version of the file: 2 adds each node's lent shell variables, which
 /// a file of version 1 holds none of. 3 keys nodes by `node_` ids, which an
 /// older build would not match. 4 adds the library entries each node and the
 /// hub itself hold, which a file of version 3 holds none of: a file that holds
 /// none is still written as 3, so a build before the library reads it.
-pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 4;
-const PRE_VARIABLES_HUB_CREDENTIALS_VERSION: u32 = 1;
-const PRE_NODE_ID_HUB_CREDENTIALS_VERSION: u32 = 2;
-const PRE_LIBRARY_HUB_CREDENTIALS_VERSION: u32 = 3;
-const HUB_CREDENTIALS_FILE: &str = "hub-credentials.json";
-const HUB_CREDENTIALS_FILE_NAME: &str = "serve/hub-credentials.json";
-/// What builds before the credentials rename called [`HUB_CREDENTIALS_FILE`].
-const RETIRED_HUB_CREDENTIALS_FILE: &str = "hub-accounts.json";
-const HUB_CREDENTIALS_LIMIT: usize = 1024 * 1024;
+pub(crate) const HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 4;
+const PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 1;
+const PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 2;
+const PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 3;
+const HUB_PROVIDER_ACCOUNTS_FILE: &str = "hub-provider-accounts.json";
+const HUB_PROVIDER_ACCOUNTS_FILE_NAME: &str = "serve/hub-provider-accounts.json";
+/// What development builds called [`HUB_PROVIDER_ACCOUNTS_FILE`] while provider
+/// accounts were named credentials.
+const RETIRED_HUB_PROVIDER_ACCOUNTS_FILE: &str = "hub-credentials.json";
+const HUB_PROVIDER_ACCOUNTS_LIMIT: usize = 1024 * 1024;
 /// The provider whose consumer subscription a hub warns about sharing.
 const SHARED_WARNING_PROVIDER: &str = "anthropic";
-const COPILOT_SHARED_WARNING: &str = "This Copilot credential is lent to more than one node, so every one of them uses the same GitHub Copilot subscription. GitHub may count that as account sharing.";
+const COPILOT_SHARED_WARNING: &str = "This Copilot account is lent to more than one node, so every one of them uses the same GitHub Copilot subscription. GitHub may count that as account sharing.";
 const NO_NODE: &str = "No node with this id is paired with this server";
 pub(super) const NO_NODE_KIND: &str = "unknown_node";
 const REVISION_REQUIRED: &str = "Send the ETag the list was read with in If-Match";
-const STALE: &str = "The node's hub credentials changed since they were read. Read them again";
-const INVALID_BODY: &str = "Send {\"assigned\": [{\"provider\": ..., \"credential\": ...}]}";
+const STALE: &str =
+    "The node's hub provider accounts changed since they were read. Read them again";
+const INVALID_BODY: &str = "Send {\"assigned\": [{\"provider\": ..., \"provider_account\": ...}]}";
 const INVALID_BODY_KIND: &str = "invalid_body";
-const UNKNOWN_CREDENTIAL: &str = "The hub stores no credential by that name";
-pub(super) const UNKNOWN_CREDENTIAL_KIND: &str = "unknown_credential";
-const UNREADABLE: &str = "The hub could not read its credentials; see the server's log";
+const UNKNOWN_PROVIDER_ACCOUNT: &str = "The hub stores no provider account by that name";
+pub(super) const UNKNOWN_PROVIDER_ACCOUNT_KIND: &str = "unknown_provider_account";
+const UNREADABLE: &str = "The hub could not read its provider accounts; see the server's log";
 const UNREADABLE_KIND: &str = "unreadable";
-const NOT_MANAGING: &str = "This hub does not manage the node, so it lends it no credentials";
+const NOT_MANAGING: &str = "This hub does not manage the node, so it lends it no provider accounts";
 pub(super) const NOT_MANAGING_KIND: &str = "not_managing";
-const NOT_LEASABLE: &str = "This server lends a Copilot credential only when its own GitHub sign-in got the token. Sign in to GitHub again on this server to lend this one";
+const NOT_LEASABLE: &str = "This server lends a Copilot account only when its own GitHub sign-in got the token. Sign in to GitHub again on this server to lend this one";
 pub(super) const NOT_LEASABLE_KIND: &str = "not_leasable";
-const NOT_EXPORTABLE: &str = "This server keeps this custom provider's definition to itself, as its name, base URL, or models read a variable or a file, or its base URL is not one a node takes. Change it in providers.toml to lend its credentials";
+const NOT_EXPORTABLE: &str = "This server keeps this custom provider's definition to itself, as its name, base URL, or models read a variable or a file, or its base URL is not one a node takes. Change it in providers.toml to lend its provider accounts";
 /// What [`unlendable`] says of a Copilot token the hub's own GitHub
 /// sign-in did not get.
 const UNLENDABLE_TOKEN: &str = "token_origin";
 const UNKNOWN_ENDPOINT: &str = "The hub has no model endpoint by that name";
 pub(super) const UNKNOWN_ENDPOINT_KIND: &str = "unknown_endpoint";
-const TOO_MANY: &str = "The list must fit in one link message. Assign fewer credentials";
-pub(super) const TOO_MANY_KIND: &str = "too_many_credentials";
+const TOO_MANY: &str = "The list must fit in one link message. Assign fewer provider accounts";
+pub(super) const TOO_MANY_KIND: &str = "too_many_provider_accounts";
 const LIMIT_FIELD: &str = "limit_bytes";
 pub(crate) const LEASE_NOT_ASSIGNED: &str = "not_assigned";
 pub(crate) const LEASE_NOT_MANAGING: &str = "not_managing";
@@ -120,14 +122,15 @@ const MEASURED_TENURE: Locator = Encoded([0; 16]);
 /// How many nodes a refresh asks at once to read their quota again.
 pub(super) const NODES_AT_ONCE: usize = 4;
 
-/// One credential a node may use, by the hub's provider and credential name.
+/// One provider account a node may use, by the hub's provider and provider account name.
 /// `keyless` names a custom provider's definition alone, which lends no
 /// credential, so a key stored under the same name later never takes its
 /// place.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Assignment {
     pub provider: String,
-    pub credential: ProviderAccountName,
+    #[serde(alias = "credential")]
+    pub provider_account: ProviderAccountName,
     #[serde(default, skip_serializing_if = "is_false")]
     pub keyless: bool,
 }
@@ -137,12 +140,12 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl Assignment {
-    /// What assigning `credential` names.
-    pub(crate) fn of(credential: &VaultProviderAccount) -> Self {
+    /// What assigning `provider_account` names.
+    pub(crate) fn of(provider_account: &VaultProviderAccount) -> Self {
         Self {
-            provider: credential.provider.clone(),
-            credential: credential.provider_account.clone(),
-            keyless: credential.kind == HubProviderAccountKind::Keyless,
+            provider: provider_account.provider.clone(),
+            provider_account: provider_account.provider_account.clone(),
+            keyless: provider_account.kind == HubProviderAccountKind::Keyless,
         }
     }
 }
@@ -158,7 +161,7 @@ struct Stored {
     hub_library: Vec<String>,
 }
 
-/// The credentials, model endpoints, and MCP servers a node was given while it
+/// The provider accounts, model endpoints, and MCP servers a node was given while it
 /// let this hub manage it in the tenure `tenure`, which hold only while
 /// that tenure lasts.
 #[derive(Clone, Serialize, Deserialize)]
@@ -221,7 +224,7 @@ fn give(stored: &mut Stored, id: &str, tenure: Option<&Locator>, change: impl Fn
 /// now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Held {
-    pub credentials: Vec<Assignment>,
+    pub provider_accounts: Vec<Assignment>,
     pub endpoints: Vec<EndpointAssignment>,
     pub mcp: Vec<McpHeld>,
     /// The ids of the hub's shell variables it holds.
@@ -232,8 +235,8 @@ pub(crate) struct Held {
 
 impl Held {
     fn sorted(mut self) -> Self {
-        self.credentials.sort();
-        self.credentials.dedup();
+        self.provider_accounts.sort();
+        self.provider_accounts.dedup();
         self.endpoints.sort();
         self.endpoints.dedup();
         self.mcp.sort_by(|held, other| held.name.cmp(&other.name));
@@ -262,7 +265,7 @@ fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
                 .get(id)
                 .filter(|given| given.tenure == *tenure)
                 .map(|given| Held {
-                    credentials: given.assigned.clone(),
+                    provider_accounts: given.assigned.clone(),
                     endpoints: given.endpoints.clone(),
                     mcp: given.mcp.clone(),
                     variables: given.variables.clone(),
@@ -299,7 +302,7 @@ pub(super) type Tenures = BTreeMap<String, Locator>;
 
 /// The hub's assignments. Every call reads or writes the file, so async
 /// code calls it off the runtime's workers.
-pub(crate) struct HubCredentialsStore {
+pub(crate) struct HubProviderAccountsStore {
     file: PrivateFile,
     /// Held across each save and what it moves on in memory: the nodes'
     /// generations and the readings and leases they lost. A lease is noted
@@ -307,10 +310,10 @@ pub(crate) struct HubCredentialsStore {
     writing: Mutex<()>,
     /// Moves with each saved change, so each link tells its node again.
     changed: watch::Sender<u64>,
-    /// What each node last read of each credential's quota, in memory only:
+    /// What each node last read of each provider account's quota, in memory only:
     /// one reading per node, never summed across machines.
     readings: Mutex<BTreeMap<(String, Assignment), NodeReading>>,
-    /// Moves each time a node's credentials change or are taken off it, so a
+    /// Moves each time a node's provider accounts change or are taken off it, so a
     /// lease authorized before the change is checked again before it goes.
     generations: Mutex<HashMap<String, u64>>,
     /// Moves each time the hub's own MCP servers change, which every
@@ -351,12 +354,12 @@ struct Awaited {
     until: Option<Instant>,
 }
 
-/// What a lease the hub granted lends: one of its credentials, what its MCP
+/// What a lease the hub granted lends: one of its provider accounts, what its MCP
 /// server by that name signs in with, or the value of its shell variable by
 /// that entry id.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Granted {
-    Credential(Assignment),
+    ProviderAccount(Assignment),
     McpServer(String),
     Variable(String),
 }
@@ -369,7 +372,7 @@ struct Grant {
     until_ms: u64,
 }
 
-/// One node's latest reading of a credential's quota.
+/// One node's latest reading of a provider account's quota.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct NodeReading {
@@ -383,22 +386,24 @@ pub(crate) struct NodeReading {
 pub(crate) enum StoreError {
     #[error(transparent)]
     File(#[from] PrivateFileError),
-    #[error("{HUB_CREDENTIALS_FILE_NAME} is not a hub credentials file this server reads")]
+    #[error(
+        "{HUB_PROVIDER_ACCOUNTS_FILE_NAME} is not a hub provider accounts file this server reads"
+    )]
     Corrupt,
-    #[error("{HUB_CREDENTIALS_FILE_NAME} is version {0}, which this server does not read")]
+    #[error("{HUB_PROVIDER_ACCOUNTS_FILE_NAME} is version {0}, which this server does not read")]
     Version(u32),
 }
 
-impl HubCredentialsStore {
+impl HubProviderAccountsStore {
     pub(crate) fn open(serve_directory: &Path) -> Result<Self, LinkError> {
         adopt_retired(
-            &serve_directory.join(RETIRED_HUB_CREDENTIALS_FILE),
-            &serve_directory.join(HUB_CREDENTIALS_FILE),
+            &serve_directory.join(RETIRED_HUB_PROVIDER_ACCOUNTS_FILE),
+            &serve_directory.join(HUB_PROVIDER_ACCOUNTS_FILE),
         );
         Ok(Self {
             file: PrivateFile::new(
-                serve_directory.join(HUB_CREDENTIALS_FILE),
-                HUB_CREDENTIALS_LIMIT,
+                serve_directory.join(HUB_PROVIDER_ACCOUNTS_FILE),
+                HUB_PROVIDER_ACCOUNTS_LIMIT,
             )?,
             writing: Mutex::default(),
             changed: watch::Sender::new(0),
@@ -503,7 +508,7 @@ impl HubCredentialsStore {
             .collect()
     }
 
-    /// The credentials each node holds a lease of at `now_ms`, of those lent
+    /// The provider accounts each node holds a lease of at `now_ms`, of those lent
     /// in the tenure `tenures` names.
     pub(super) fn borrowed(
         &self,
@@ -514,7 +519,7 @@ impl HubCredentialsStore {
         grants.retain(|_, grant| grant.until_ms > now_ms);
         let mut borrowed: BTreeMap<String, Vec<Assignment>> = BTreeMap::new();
         for ((node, granted), grant) in grants.iter() {
-            if let Granted::Credential(assignment) = granted
+            if let Granted::ProviderAccount(assignment) = granted
                 && tenures.get(node) == Some(&grant.tenure)
             {
                 borrowed
@@ -550,7 +555,7 @@ impl HubCredentialsStore {
             .unwrap_or_default()
     }
 
-    /// Where node `id`'s credentials stand: moves with each change to them and
+    /// Where node `id`'s provider accounts stand: moves with each change to them and
     /// to the hub's own MCP servers.
     pub(crate) fn generation(&self, id: &str) -> u64 {
         self.generations
@@ -637,7 +642,7 @@ impl HubCredentialsStore {
             .collect())
     }
 
-    /// The nodes given a credential of `provider`, or its definition alone,
+    /// The nodes given a provider account of `provider`, or its definition alone,
     /// whatever their tenure.
     pub(crate) fn holders_of(&self, provider: &str) -> Result<Vec<String>, StoreError> {
         Ok(self
@@ -698,7 +703,7 @@ impl HubCredentialsStore {
             .or_default() += 1;
     }
 
-    /// Wakes each link to read the hub's credentials again, as a change to a
+    /// Wakes each link to read the hub's provider accounts again, as a change to a
     /// stored key does.
     #[cfg(test)]
     pub(crate) fn vault_changed(&self) {
@@ -751,23 +756,25 @@ impl HubCredentialsStore {
         Ok(given.map(|given| given.variables).unwrap_or_default())
     }
 
-    /// Whether node `id` may be lent `provider`'s `credential` in `tenure`,
+    /// Whether node `id` may be lent `provider`'s `provider_account` in `tenure`,
     /// which no keyless assignment allows.
     pub(crate) fn allows(
         &self,
         id: &str,
         tenure: &Locator,
         provider: &str,
-        credential: &str,
+        provider_account: &str,
     ) -> bool {
         self.assigned(id, Some(tenure)).is_ok_and(|(_, assigned)| {
             assigned.iter().any(|held| {
-                !held.keyless && held.provider == provider && held.credential.as_str() == credential
+                !held.keyless
+                    && held.provider == provider
+                    && held.provider_account.as_str() == provider_account
             })
         })
     }
 
-    /// Keeps node `id`'s reading of a credential it may use, newer than the
+    /// Keeps node `id`'s reading of a provider account it may use, newer than the
     /// one it replaces.
     pub(crate) fn note_reading(&self, id: &str, assignment: Assignment, reading: NodeReading) {
         self.stop_awaiting(id);
@@ -784,24 +791,24 @@ impl HubCredentialsStore {
         }
     }
 
-    /// Every node's latest reading of each credential.
+    /// Every node's latest reading of each provider account.
     fn readings(&self) -> BTreeMap<Assignment, Vec<NodeReading>> {
-        let mut by_credential: BTreeMap<Assignment, Vec<NodeReading>> = BTreeMap::new();
+        let mut by_provider_account: BTreeMap<Assignment, Vec<NodeReading>> = BTreeMap::new();
         for ((_, assignment), reading) in self
             .readings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
         {
-            by_credential
+            by_provider_account
                 .entry(assignment.clone())
                 .or_default()
                 .push(reading.clone());
         }
-        by_credential
+        by_provider_account
     }
 
-    /// The store's revision and node `id`'s credentials, those it was given in
+    /// The store's revision and node `id`'s provider accounts, those it was given in
     /// `tenure` only, none without one.
     pub(crate) fn assigned(
         &self,
@@ -888,7 +895,7 @@ impl HubCredentialsStore {
             .collect())
     }
 
-    /// Each node's credentials, of those given in the tenure `tenures` names.
+    /// Each node's provider accounts, of those given in the tenure `tenures` names.
     fn current(&self, tenures: &Tenures) -> Result<BTreeMap<String, Vec<Assignment>>, StoreError> {
         Ok(self
             .read()?
@@ -900,7 +907,7 @@ impl HubCredentialsStore {
             .collect())
     }
 
-    /// How many nodes besides `id` may use each credential now.
+    /// How many nodes besides `id` may use each provider account now.
     fn shared(
         &self,
         id: &str,
@@ -918,9 +925,9 @@ impl HubCredentialsStore {
         Ok(shared)
     }
 
-    /// Replaces node `id`'s credentials with `assigned`, given in `tenure`,
+    /// Replaces node `id`'s provider accounts with `assigned`, given in `tenure`,
     /// when the store is still at `expected`, answering the new revision,
-    /// `None` when it moved on. No credentials need no tenure.
+    /// `None` when it moved on. No provider accounts need no tenure.
     pub(crate) fn replace(
         &self,
         id: &str,
@@ -951,7 +958,7 @@ impl HubCredentialsStore {
         Ok(saved)
     }
 
-    /// Moves node `id` on after its credentials became `assigned`, its MCP
+    /// Moves node `id` on after its provider accounts became `assigned`, its MCP
     /// servers `mcp`, and its shell variables `variables`, dropping the
     /// readings and leases of those it lost. Runs under `writing`.
     fn settle(&self, id: &str, assigned: &[Assignment], mcp: &[McpHeld], variables: &[String]) {
@@ -963,7 +970,7 @@ impl HubCredentialsStore {
         self.grants().retain(|(node, granted), _| {
             node != id
                 || match granted {
-                    Granted::Credential(held) => assigned.contains(held),
+                    Granted::ProviderAccount(held) => assigned.contains(held),
                     Granted::McpServer(name) => {
                         mcp.iter().any(|held| !held.keyless && held.name == *name)
                     }
@@ -1012,7 +1019,7 @@ impl HubCredentialsStore {
                 match id == SELF_NODE {
                     true => stored.hub_library.clone_from(&held.library),
                     false => give(stored, &id, tenures.get(&id), |given| {
-                        given.assigned = held.credentials.clone();
+                        given.assigned = held.provider_accounts.clone();
                         given.endpoints = held.endpoints.clone();
                         given.mcp = held.mcp.clone();
                         given.variables = held.variables.clone();
@@ -1027,7 +1034,7 @@ impl HubCredentialsStore {
             return Ok(None);
         }
         for (id, held) in &moved {
-            self.settle(id, &held.credentials, &held.mcp, &held.variables);
+            self.settle(id, &held.provider_accounts, &held.mcp, &held.variables);
         }
         self.announce(saved);
         Ok(Some(saved.unwrap_or(expected)))
@@ -1062,13 +1069,13 @@ impl HubCredentialsStore {
         Ok(saved)
     }
 
-    /// Takes every credential and model endpoint off node `id`, as a revoke
+    /// Takes every provider account and model endpoint off node `id`, as a revoke
     /// does.
     pub(crate) fn forget(&self, id: &str) -> Result<(), StoreError> {
         self.forget_unless(id, None)
     }
 
-    /// Takes every credential off node `id` unless it was given them in
+    /// Takes every provider account off node `id` unless it was given them in
     /// `tenure`, as the end of this hub's management or a hand-over and
     /// back does.
     pub(crate) fn forget_unless(
@@ -1146,8 +1153,8 @@ fn encode(stored: &mut Stored) -> Result<Vec<u8>, StoreError> {
     let holds_library = !stored.hub_library.is_empty()
         || stored.nodes.values().any(|given| !given.library.is_empty());
     stored.version = match holds_library {
-        true => HUB_CREDENTIALS_VERSION,
-        false => PRE_LIBRARY_HUB_CREDENTIALS_VERSION,
+        true => HUB_PROVIDER_ACCOUNTS_VERSION,
+        false => PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION,
     };
     serde_json::to_vec(stored).map_err(|_| StoreError::Corrupt)
 }
@@ -1155,19 +1162,19 @@ fn encode(stored: &mut Stored) -> Result<Vec<u8>, StoreError> {
 fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     let Some(data) = data else {
         return Ok(Stored {
-            version: HUB_CREDENTIALS_VERSION,
+            version: HUB_PROVIDER_ACCOUNTS_VERSION,
             ..Stored::default()
         });
     };
     let mut stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
     match stored.version {
-        HUB_CREDENTIALS_VERSION => Ok(stored),
-        PRE_LIBRARY_HUB_CREDENTIALS_VERSION => {
-            stored.version = HUB_CREDENTIALS_VERSION;
+        HUB_PROVIDER_ACCOUNTS_VERSION => Ok(stored),
+        PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION => {
+            stored.version = HUB_PROVIDER_ACCOUNTS_VERSION;
             Ok(stored)
         }
-        PRE_VARIABLES_HUB_CREDENTIALS_VERSION | PRE_NODE_ID_HUB_CREDENTIALS_VERSION => {
-            stored.version = HUB_CREDENTIALS_VERSION;
+        PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION | PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION => {
+            stored.version = HUB_PROVIDER_ACCOUNTS_VERSION;
             stored.nodes = mem::take(&mut stored.nodes)
                 .into_iter()
                 .map(|(node, given)| (canonical_id::<Node>(&node), given))
@@ -1178,9 +1185,9 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     }
 }
 
-/// Moves the file a build before the credentials rename kept at `retired` to
-/// `current`, once, while nothing is at `current` yet.
-pub(super) fn adopt_retired(retired: &Path, current: &Path) {
+/// Moves the file a development build kept at `retired` to `current`, once,
+/// while nothing is at `current` yet.
+fn adopt_retired(retired: &Path, current: &Path) {
     if current.symlink_metadata().is_ok() || retired.symlink_metadata().is_err() {
         return;
     }
@@ -1194,16 +1201,16 @@ pub(super) fn adopt_retired(retired: &Path, current: &Path) {
     }
 }
 
-/// What the hub lends node `id`: the credentials it may use that the hub
+/// What the hub lends node `id`: the provider accounts it may use that the hub
 /// still stores and may lend, with how each signs in, and a digest of each
 /// key, which moves when the key is replaced, in the tenure of this hub's
 /// management of the node.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct Lending {
     pub tenure: Option<Locator>,
-    pub credentials: Vec<HubCredential>,
+    pub provider_accounts: Vec<HubProviderAccount>,
     pub keys: BTreeMap<(String, String), String>,
-    /// The hub's own custom providers `credentials` belong to.
+    /// The hub's own custom providers `provider_accounts` belong to.
     pub providers: Vec<HubProvider>,
     /// The hub's model endpoints the node may use, whose key digests
     /// `keys` holds by class and name.
@@ -1219,7 +1226,7 @@ impl Lending {
     pub(super) fn told(&self) -> Message {
         Message::HubLending {
             tenure: self.tenure.clone(),
-            credentials: self.credentials.clone(),
+            provider_accounts: self.provider_accounts.clone(),
             providers: self.providers.clone(),
             endpoints: self.endpoints.clone(),
             mcp: self.mcp.clone(),
@@ -1229,7 +1236,7 @@ impl Lending {
 
     /// This list with the custom providers that make it too large for one
     /// control message withheld, the largest first, each with its
-    /// credentials, so a definition edited on disk past the bound never
+    /// provider accounts, so a definition edited on disk past the bound never
     /// ends node `id`'s link. The providers routes refuse such an edit
     /// before they save it.
     fn within_one_message(mut self, id: &str) -> Self {
@@ -1246,7 +1253,7 @@ impl Lending {
                 break;
             };
             let withheld = self.providers.remove(largest);
-            self.credentials
+            self.provider_accounts
                 .retain(|held| held.provider != withheld.slug);
             self.keys
                 .retain(|(provider, _), _| *provider != withheld.slug);
@@ -1271,7 +1278,7 @@ pub(crate) enum LendingBreak {
 }
 
 /// Why the hub could no longer lend `slug` as `file` defines it to each node
-/// given one of its credentials or its definition, whatever its tenure:
+/// given one of its provider accounts or its definition, whatever its tenure:
 /// a definition nodes refuse, or one that pushes what a holder is lent
 /// past one control message. `None` while no node holds it, or for a
 /// provider that is not one of the hub's own custom ones.
@@ -1281,7 +1288,7 @@ pub(crate) fn lending_break(
     file: &ProvidersFile,
 ) -> Result<Option<LendingBreak>, String> {
     let holders: Vec<(String, Given)> = links
-        .hub_credentials
+        .hub_provider_accounts
         .read()
         .map_err(|error| error.to_string())?
         .nodes
@@ -1318,7 +1325,7 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
     let Some(tenure) = managed_in(links, id)? else {
         return Ok(Lending::default());
     };
-    let (_, given) = links.hub_credentials.given(id, Some(&tenure))?;
+    let (_, given) = links.hub_provider_accounts.given(id, Some(&tenure))?;
     let (assigned, endpoints, mcp, variables) = given.map_or_else(Default::default, |given| {
         (given.assigned, given.endpoints, given.mcp, given.variables)
     });
@@ -1331,24 +1338,25 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
     let stored = vault(&links.store)?;
     let exports = Exports::read()?;
     for held in assigned {
-        let Some(credential) = stored.iter().find(|credential| {
-            unlendable(credential, &exports).is_none() && Assignment::of(credential) == held
+        let Some(provider_account) = stored.iter().find(|provider_account| {
+            unlendable(provider_account, &exports).is_none()
+                && Assignment::of(provider_account) == held
         }) else {
             continue;
         };
-        if let Some(digest) = &credential.key_digest {
+        if let Some(digest) = &provider_account.key_digest {
             lending.keys.insert(
-                (held.provider.clone(), held.credential.to_string()),
+                (held.provider.clone(), held.provider_account.to_string()),
                 digest.clone(),
             );
         }
-        lending.credentials.push(HubCredential {
+        lending.provider_accounts.push(HubProviderAccount {
             provider: held.provider,
-            credential: held.credential.to_string(),
-            kind: wire_kind(credential.kind),
+            provider_account: held.provider_account.to_string(),
+            kind: wire_kind(provider_account.kind),
         });
     }
-    lending.providers = definitions(&lending.credentials, &exports);
+    lending.providers = definitions(&lending.provider_accounts, &exports);
     let endpoint_exports = EndpointExports::read(&links.store)?;
     for held in &endpoints {
         if let Some((endpoint, digest)) = endpoint_exports.lendable(held) {
@@ -1365,14 +1373,14 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
 }
 
 /// What node `id` may use of the hub's MCP servers in `tenure`, read apart
-/// from the rest it lends, so a hub whose credentials or `providers.toml`
+/// from the rest it lends, so a hub whose provider accounts or `providers.toml`
 /// cannot be read still withdraws a server it no longer lends.
 pub(super) fn lent_mcp_alone(
     links: &LinkHub,
     id: &str,
     tenure: &Locator,
 ) -> Result<Vec<HubMcpServer>, Failure> {
-    let held = links.hub_credentials.mcp(id, Some(tenure))?;
+    let held = links.hub_provider_accounts.mcp(id, Some(tenure))?;
     Ok(lendable_mcp(links, id, &held))
 }
 
@@ -1412,7 +1420,7 @@ pub(super) fn lent_variables(
     id: &str,
     tenure: Option<&Locator>,
 ) -> Result<Vec<HubVariable>, Failure> {
-    let held = links.hub_credentials.variables(id, tenure)?;
+    let held = links.hub_provider_accounts.variables(id, tenure)?;
     Ok(lendable_variables(links, id, &held))
 }
 
@@ -1423,22 +1431,22 @@ pub(super) fn lent_mcp(
     id: &str,
     tenure: Option<&Locator>,
 ) -> Result<Vec<HubMcpServer>, Failure> {
-    let held = links.hub_credentials.mcp(id, tenure)?;
+    let held = links.hub_provider_accounts.mcp(id, tenure)?;
     if held.is_empty() {
         return Ok(Vec::new());
     }
     Ok(McpExports::read(links)?.lendable_all(&held))
 }
 
-/// Why the hub may not lend `credential`: a Copilot token its own GitHub
+/// Why the hub may not lend `provider_account`: a Copilot token its own GitHub
 /// sign-in did not get, or a custom provider whose definition may not
 /// leave the hub. `None` when it may.
 pub(super) fn unlendable(
-    credential: &VaultProviderAccount,
+    provider_account: &VaultProviderAccount,
     exports: &Exports,
 ) -> Option<&'static str> {
-    if credential.leasable {
-        exports.refusal(&credential.provider)
+    if provider_account.leasable {
+        exports.refusal(&provider_account.provider)
     } else {
         Some(UNLENDABLE_TOKEN)
     }
@@ -1453,11 +1461,11 @@ fn wire_kind(kind: HubProviderAccountKind) -> WireKind {
 }
 
 /// The definition of each of the hub's own custom providers that one of
-/// `credentials` belongs to, which a node needs to use it.
-fn definitions(credentials: &[HubCredential], exports: &Exports) -> Vec<HubProvider> {
-    let slugs: BTreeSet<&str> = credentials
+/// `provider_accounts` belongs to, which a node needs to use it.
+fn definitions(provider_accounts: &[HubProviderAccount], exports: &Exports) -> Vec<HubProvider> {
+    let slugs: BTreeSet<&str> = provider_accounts
         .iter()
-        .map(|credential| credential.provider.as_str())
+        .map(|provider_account| provider_account.provider.as_str())
         .collect();
     slugs
         .into_iter()
@@ -1484,7 +1492,7 @@ pub(super) fn managed_in(links: &LinkHub, id: &str) -> Result<Option<Locator>, L
 }
 
 /// Whether node `id`'s list of `assigned`, `endpoints`, `mcp`, and
-/// `variables` fits in one control message, with each credential told as the
+/// `variables` fits in one control message, with each provider account told as the
 /// kind that takes the most room, so a change of kind never pushes it over.
 pub(super) fn fits(
     assigned: &[Assignment],
@@ -1493,22 +1501,22 @@ pub(super) fn fits(
     mcp: Vec<HubMcpServer>,
     variables: Vec<HubVariable>,
 ) -> bool {
-    let credentials: Vec<HubCredential> = assigned
+    let provider_accounts: Vec<HubProviderAccount> = assigned
         .iter()
-        .map(|held| HubCredential {
+        .map(|held| HubProviderAccount {
             provider: held.provider.clone(),
-            credential: held.credential.to_string(),
+            provider_account: held.provider_account.to_string(),
             kind: WireKind::Subscription,
         })
         .collect();
-    let providers = definitions(&credentials, exports);
+    let providers = definitions(&provider_accounts, exports);
     providers.len() <= MAX_HUB_PROVIDERS
         && endpoints.len() <= MAX_HUB_ENDPOINTS
         && mcp.len() <= MAX_HUB_MCP_SERVERS
         && variables.len() <= MAX_HUB_VARIABLES
         && Message::HubLending {
             tenure: Some(MEASURED_TENURE),
-            credentials,
+            provider_accounts,
             providers,
             endpoints,
             mcp,
@@ -1518,22 +1526,22 @@ pub(super) fn fits(
         .is_ok()
 }
 
-/// The name of a credential node `id` may be lent now, with the tenure of
+/// The name of a provider account node `id` may be lent now, with the tenure of
 /// this hub's management it is lent in, or the code that refuses it.
 fn may_lend(
     links: &LinkHub,
     id: &str,
     provider: &str,
-    credential: &str,
+    provider_account: &str,
 ) -> Result<(ProviderAccountName, Locator), &'static str> {
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGING);
     };
-    let name = match ProviderAccountName::new(credential) {
+    let name = match ProviderAccountName::new(provider_account) {
         Ok(name)
             if links
-                .hub_credentials
-                .allows(id, &tenure, provider, credential) =>
+                .hub_provider_accounts
+                .allows(id, &tenure, provider, provider_account) =>
         {
             name
         }
@@ -1547,28 +1555,28 @@ fn may_lend(
     }
 }
 
-/// What the hub lends node `id` for `provider`'s `credential`: refused unless
+/// What the hub lends node `id` for `provider`'s `provider_account`: refused unless
 /// the node may use it now. `rejected` is the token the node saw refused,
 /// and `definition` the digest of the model endpoint a key lease is for.
 pub(super) fn lend(
     links: &LinkHub,
     id: &str,
     provider: &str,
-    credential: &str,
+    provider_account: &str,
     rejected: Option<&LeasedSecret>,
     definition: Option<&str>,
 ) -> LeaseOutcome {
     if let Some(class) = ModelClass::of(provider) {
-        return hub_endpoints::lend(links, id, class, credential, definition);
+        return hub_endpoints::lend(links, id, class, provider_account, definition);
     }
     let refused = |code: &str| LeaseOutcome::Refused {
         code: code.to_owned(),
     };
-    let mut generation = links.hub_credentials.generation(id);
-    let (name, tenure) = match may_lend(links, id, provider, credential) {
+    let mut generation = links.hub_provider_accounts.generation(id);
+    let (name, tenure) = match may_lend(links, id, provider, provider_account) {
         Ok(lendable) => lendable,
         Err(code) => {
-            tracing::warn!(node = %id, %provider, %credential, code, "refused a lease");
+            tracing::warn!(node = %id, %provider, %provider_account, code, "refused a lease");
             return refused(code);
         }
     };
@@ -1586,10 +1594,10 @@ pub(super) fn lend(
             Err(error) => {
                 tracing::warn!(
                     %provider,
-                    %credential,
+                    %provider_account,
                     kind = error.kind(),
                     status = error.status(),
-                    "could not lend a hub credential"
+                    "could not lend a hub provider account"
                 );
                 Lent::Failed
             }
@@ -1609,41 +1617,41 @@ pub(super) fn lend(
     };
     let lent = Assignment {
         provider: provider.to_owned(),
-        credential: name,
+        provider_account: name,
         keyless: false,
     };
     loop {
         #[cfg(test)]
-        links.hub_credentials.paused(Pause::Granting);
+        links.hub_provider_accounts.paused(Pause::Granting);
         let until_ms = now_millis().saturating_add(LEASE_TERM.as_millis() as u64);
-        if links.hub_credentials.note_grant(
+        if links.hub_provider_accounts.note_grant(
             id,
             generation,
-            Granted::Credential(lent.clone()),
+            Granted::ProviderAccount(lent.clone()),
             tenure.clone(),
             until_ms,
         ) {
             return LeaseOutcome::Granted { grant, tenure };
         }
-        generation = links.hub_credentials.generation(id);
-        let code = match may_lend(links, id, provider, credential) {
+        generation = links.hub_provider_accounts.generation(id);
+        let code = match may_lend(links, id, provider, provider_account) {
             Ok((_, still)) if still == tenure => continue,
             Ok(_) => LEASE_NOT_MANAGING,
             Err(code) => code,
         };
-        tracing::info!(node = %id, %provider, %credential, code, "withheld a lease the node lost while it was made");
+        tracing::info!(node = %id, %provider, %provider_account, code, "withheld a lease the node lost while it was made");
         return refused(code);
     }
 }
 
-/// One of the hub's credentials, as a node's page lists it.
+/// One of the hub's provider accounts, as a node's page lists it.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(Deserialize, PartialEq))]
-pub(crate) struct ListedCredential {
+pub(crate) struct ListedProviderAccount {
     pub provider: String,
-    pub credential: String,
+    pub provider_account: String,
     pub kind: HubProviderAccountKind,
-    /// Whether the hub may lend it at all: a Copilot credential only once
+    /// Whether the hub may lend it at all: a Copilot account only once
     /// Caudra's own GitHub sign-in got its token, and a custom provider's
     /// only while its definition may leave the hub.
     pub leasable: bool,
@@ -1671,13 +1679,13 @@ pub(crate) struct ListedCredential {
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
-pub(crate) struct HubCredentialsReply {
+pub(crate) struct HubProviderAccountsReply {
     pub revision: String,
     /// Whether this hub manages the node, without which it lends it nothing.
     pub managed: bool,
-    /// Every credential the hub stores, and credentials the node was given that
+    /// Every provider account the hub stores, and provider accounts the node was given that
     /// the hub no longer stores, which it cannot lease.
-    pub credentials: Vec<ListedCredential>,
+    pub provider_accounts: Vec<ListedProviderAccount>,
     /// The hub's custom providers the node last refused, with why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<RefusedProvider>,
@@ -1691,14 +1699,14 @@ struct Replace {
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route(HUB_CREDENTIALS_PATH, get(read).put(replace))
-        .route(FLEET_CREDENTIALS_PATH, get(fleet))
+        .route(HUB_PROVIDER_ACCOUNTS_PATH, get(read).put(replace))
+        .route(FLEET_PROVIDER_ACCOUNTS_PATH, get(fleet))
         .route(FLEET_REFRESH_PATH, post(refresh_fleet))
         .route(HUB_PROVIDERS_PATH, post(hub_providers::add))
 }
 
 /// The share of quota left below which the hub's switching prefers another
-/// credential of the provider, and below which it leaves one.
+/// account of the provider, and below which it leaves one.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[cfg_attr(test, derive(Deserialize, PartialEq))]
 pub(crate) struct Thresholds {
@@ -1706,13 +1714,14 @@ pub(crate) struct Thresholds {
     pub prefer_below: u8,
 }
 
-fn lend_only(config: &ProvidersConfig, credential: &VaultProviderAccount) -> bool {
-    config.get(&credential.provider).is_some_and(|definition| {
-        definition
-            .accounts
-            .iter()
-            .any(|entry| entry.lend_only && entry.name == credential.provider_account.as_str())
-    })
+fn lend_only(config: &ProvidersConfig, provider_account: &VaultProviderAccount) -> bool {
+    config
+        .get(&provider_account.provider)
+        .is_some_and(|definition| {
+            definition.accounts.iter().any(|entry| {
+                entry.lend_only && entry.name == provider_account.provider_account.as_str()
+            })
+        })
 }
 
 fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
@@ -1726,13 +1735,13 @@ fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
     }
 }
 
-/// One of the hub's credentials across the fleet: the nodes that may use it,
+/// One of the hub's provider accounts across the fleet: the nodes that may use it,
 /// and each one's latest quota reading, never added together.
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
-pub(crate) struct FleetCredential {
+pub(crate) struct FleetProviderAccount {
     pub provider: String,
-    pub credential: String,
+    pub provider_account: String,
     pub kind: HubProviderAccountKind,
     pub leasable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1757,13 +1766,13 @@ pub(crate) struct FleetCredential {
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct FleetReply {
-    pub credentials: Vec<FleetCredential>,
+    pub provider_accounts: Vec<FleetProviderAccount>,
     /// The hub is reading its subscriptions' quota, from before it lists
     /// them until the last provider answers.
     pub refreshing: bool,
 }
 
-/// `GET /api/hub-credentials`: every credential the hub stores, which nodes may
+/// `GET /api/hub-provider-accounts`: every provider account the hub stores, which nodes may
 /// use it, what each of them last read of its quota, and what the hub read
 /// of a subscription's itself.
 async fn fleet(State(state): State<Arc<AppState>>) -> Response {
@@ -1773,44 +1782,45 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     };
     let quota = Arc::clone(&state.vault_quota);
     let answered = blocking(move || -> Result<FleetReply, Failure> {
-        let mut readings = links.hub_credentials.readings();
-        let assigned = links.hub_credentials.current(&tenures(&links)?)?;
+        let mut readings = links.hub_provider_accounts.readings();
+        let assigned = links.hub_provider_accounts.current(&tenures(&links)?)?;
         let config = ProvidersConfig::load();
         let exports = Exports::read()?;
         let now_ms = now_millis();
-        let credentials = vault(&links.store)?
+        let provider_accounts = vault(&links.store)?
             .into_iter()
-            .map(|credential| {
-                let key = Assignment::of(&credential);
-                let unlendable = unlendable(&credential, &exports);
-                FleetCredential {
-                    lend_only: lend_only(&config, &credential),
+            .map(|provider_account| {
+                let key = Assignment::of(&provider_account);
+                let unlendable = unlendable(&provider_account, &exports);
+                FleetProviderAccount {
+                    lend_only: lend_only(&config, &provider_account),
                     nodes: assigned
                         .iter()
                         .filter(|(_, held)| held.contains(&key))
                         .map(|(node, _)| node.clone())
                         .collect(),
                     readings: readings.remove(&key).unwrap_or_default(),
-                    hub_reading: (credential.kind == HubProviderAccountKind::Subscription)
+                    hub_reading: (provider_account.kind == HubProviderAccountKind::Subscription)
                         .then(|| quota.reading(&key, now_ms)),
-                    thresholds: thresholds(&config, &credential.provider),
-                    base_url: base_url(&exports, &credential.provider),
-                    sharing_warning: (credential.kind == HubProviderAccountKind::Subscription)
-                        .then(|| shared_subscription_warning(&credential.provider))
+                    thresholds: thresholds(&config, &provider_account.provider),
+                    base_url: base_url(&exports, &provider_account.provider),
+                    sharing_warning: (provider_account.kind
+                        == HubProviderAccountKind::Subscription)
+                        .then(|| shared_subscription_warning(&provider_account.provider))
                         .flatten()
                         .map(str::to_owned),
                     leasable: unlendable.is_none(),
                     unlendable: unlendable.map(str::to_owned),
-                    provider: credential.provider,
-                    credential: credential.provider_account.to_string(),
-                    kind: credential.kind,
+                    provider: provider_account.provider,
+                    provider_account: provider_account.provider_account.to_string(),
+                    kind: provider_account.kind,
                 }
             })
             .collect();
         Ok(FleetReply {
-            credentials,
+            provider_accounts,
             refreshing: quota.refreshing()
-                || links.hub_credentials.awaiting_reports(Instant::now()),
+                || links.hub_provider_accounts.awaiting_reports(Instant::now()),
         })
     })
     .await;
@@ -1821,7 +1831,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-/// `POST /api/hub-credentials/refresh`: asks the provider of every
+/// `POST /api/hub-provider-accounts/refresh`: asks the provider of every
 /// subscription the hub stores for its quota, and each node it manages that
 /// may use one of them to read its own, and answers before they do. A
 /// request while a refresh reads or asks joins it.
@@ -1841,12 +1851,14 @@ async fn refresh_fleet(
     let listed = blocking(move || -> Result<_, Failure> {
         let subscriptions: Vec<Assignment> = vault(&listing.store)?
             .into_iter()
-            .filter(|credential| credential.kind == HubProviderAccountKind::Subscription)
-            .map(|credential| Assignment::of(&credential))
+            .filter(|provider_account| {
+                provider_account.kind == HubProviderAccountKind::Subscription
+            })
+            .map(|provider_account| Assignment::of(&provider_account))
             .collect();
         let lessees = lessees(
             listing
-                .hub_credentials
+                .hub_provider_accounts
                 .borrowed(&tenures(&listing)?, now_millis()),
             &subscriptions,
         );
@@ -1860,13 +1872,13 @@ async fn refresh_fleet(
     };
     tracing::info!(
         acting = ?principal.acting(),
-        credentials = subscriptions.len(),
+        provider_accounts = subscriptions.len(),
         nodes = lessees.len(),
         "asked for the hub's own quota readings and its nodes'"
     );
     let deadlines = state.vault_quota.deadlines.clone();
     links
-        .hub_credentials
+        .hub_provider_accounts
         .await_reports(&lessees, Instant::now() + deadlines.report);
     let refresh = Arc::new(refresh);
     let reading = Arc::clone(&refresh);
@@ -1895,7 +1907,7 @@ pub(super) fn lessees(
         .into_iter()
         .filter(|(_, held)| {
             held.iter()
-                .any(|credential| subscriptions.contains(credential))
+                .any(|provider_account| subscriptions.contains(provider_account))
         })
         .map(|(node, _)| node)
         .collect()
@@ -1913,7 +1925,7 @@ pub(super) async fn ask_each<Asked: Future<Output = ()>>(
 
 /// Asks `node` to read its subscriptions' quota again `within` its
 /// deadline, for `caller`, which it tells the hub as it reads a hub
-/// credential's. A node that does not start is no longer awaited.
+/// provider account's. A node that does not start is no longer awaited.
 async fn ask_to_read(
     state: &AppState,
     links: &LinkHub,
@@ -1925,18 +1937,18 @@ async fn ask_to_read(
         &state.nodes,
         caller,
         &node,
-        CREDENTIALS_REFRESH_PATH,
+        PROVIDER_ACCOUNTS_REFRESH_PATH,
         within,
     )
     .await;
     if reply.status() != StatusCode::ACCEPTED {
         tracing::info!(%node, status = %reply.status(), "a node did not start reading its quota");
-        links.hub_credentials.stop_awaiting(&node);
+        links.hub_provider_accounts.stop_awaiting(&node);
     }
 }
 
 pub(super) fn unreadable(error: &dyn Display) -> Response {
-    tracing::error!(%error, "could not read the hub's credentials");
+    tracing::error!(%error, "could not read the hub's provider accounts");
     refused(
         StatusCode::INTERNAL_SERVER_ERROR,
         UNREADABLE,
@@ -1966,8 +1978,8 @@ impl IntoResponse for Failure {
             Self::Stale => refused(StatusCode::PRECONDITION_FAILED, STALE, STALE_KIND),
             Self::UnknownProviderAccount => refused(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                UNKNOWN_CREDENTIAL,
-                UNKNOWN_CREDENTIAL_KIND,
+                UNKNOWN_PROVIDER_ACCOUNT,
+                UNKNOWN_PROVIDER_ACCOUNT_KIND,
             ),
             Self::NotManaging => refused(StatusCode::CONFLICT, NOT_MANAGING, NOT_MANAGING_KIND),
             Self::NotLeasable(reason) => refused(
@@ -2050,7 +2062,7 @@ impl From<caudra_providers::AgentError> for Failure {
     }
 }
 
-/// `GET /api/nodes/{id}/hub-credentials`.
+/// `GET /api/nodes/{id}/hub-provider-accounts`.
 async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) -> Response {
     let id = canonical_id::<Node>(&id);
     let links = match super::api::links(&state) {
@@ -2060,9 +2072,9 @@ async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) 
     answer(blocking(move || listing(&links, &id)).await)
 }
 
-/// `PUT /api/nodes/{id}/hub-credentials` with `If-Match`: replaces the
-/// credentials node `id` may use. Each link of the node hears of it at once,
-/// and a credential it lost takes its lease with it.
+/// `PUT /api/nodes/{id}/hub-provider-accounts` with `If-Match`: replaces the
+/// provider accounts node `id` may use. Each link of the node hears of it at once,
+/// and a provider account it lost takes its lease with it.
 async fn replace(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -2093,15 +2105,17 @@ async fn replace(
             let stored = vault(&links.store)?;
             let exports = Exports::read()?;
             for wanted in &assigned {
-                let credential = stored
+                let provider_account = stored
                     .iter()
-                    .find(|credential| Assignment::of(credential) == *wanted)
+                    .find(|provider_account| Assignment::of(provider_account) == *wanted)
                     .ok_or(Failure::UnknownProviderAccount)?;
-                if let Some(reason) = unlendable(credential, &exports) {
+                if let Some(reason) = unlendable(provider_account, &exports) {
                     return Err(Failure::NotLeasable(reason));
                 }
             }
-            let (_, endpoints) = links.hub_credentials.endpoints(&id, tenure.as_ref())?;
+            let (_, endpoints) = links
+                .hub_provider_accounts
+                .endpoints(&id, tenure.as_ref())?;
             let endpoints = EndpointExports::read(&links.store)?.lendable_all(&endpoints);
             let mcp = lent_mcp(&links, &id, tenure.as_ref())?;
             let variables = lent_variables(&links, &id, tenure.as_ref())?;
@@ -2110,14 +2124,14 @@ async fn replace(
             }
             let count = assigned.len();
             links
-                .hub_credentials
+                .hub_provider_accounts
                 .replace(&id, expected, tenure.as_ref(), assigned)?
                 .ok_or(Failure::Stale)?;
             tracing::info!(
                 acting = ?principal.acting(),
                 node = %id,
-                credentials = count,
-                "changed which hub credentials a node may use"
+                provider_accounts = count,
+                "changed which hub provider accounts a node may use"
             );
             listing(&links, &id)
         })
@@ -2125,7 +2139,7 @@ async fn replace(
     )
 }
 
-fn answer(answered: Result<Result<HubCredentialsReply, Failure>, LinkError>) -> Response {
+fn answer(answered: Result<Result<HubProviderAccountsReply, Failure>, LinkError>) -> Response {
     match answered {
         Ok(Ok(reply)) => with_etag(&reply.revision.clone(), Json(reply)),
         Ok(Err(failure)) => failure.into_response(),
@@ -2144,13 +2158,13 @@ pub(super) fn known_node(links: &LinkHub, id: &str) -> Result<(), Failure> {
         .ok_or(Failure::NoNode)
 }
 
-fn listing(links: &LinkHub, id: &str) -> Result<HubCredentialsReply, Failure> {
+fn listing(links: &LinkHub, id: &str) -> Result<HubProviderAccountsReply, Failure> {
     known_node(links, id)?;
     let tenures = tenures(links)?;
-    let (revision, assigned) = links.hub_credentials.assigned(id, tenures.get(id))?;
-    let shared = links.hub_credentials.shared(id, &tenures)?;
+    let (revision, assigned) = links.hub_provider_accounts.assigned(id, tenures.get(id))?;
+    let shared = links.hub_provider_accounts.shared(id, &tenures)?;
     let stored = vault(&links.store)?;
-    let readings = links.hub_credentials.readings();
+    let readings = links.hub_provider_accounts.readings();
     let config = ProvidersConfig::load();
     let exports = Exports::read()?;
     let usage = |key: &Assignment| {
@@ -2159,21 +2173,30 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubCredentialsReply, Failure> {
             .and_then(|readings| readings.iter().find(|reading| reading.node == id))
             .cloned()
     };
-    let mut credentials: Vec<ListedCredential> = stored
+    let mut provider_accounts: Vec<ListedProviderAccount> = stored
         .iter()
-        .map(|credential| listed(credential, &assigned, &shared, usage, &config, &exports))
+        .map(|provider_account| {
+            listed(
+                provider_account,
+                &assigned,
+                &shared,
+                usage,
+                &config,
+                &exports,
+            )
+        })
         .collect();
-    credentials.extend(
+    provider_accounts.extend(
         assigned
             .iter()
             .filter(|held| {
                 !stored
                     .iter()
-                    .any(|credential| Assignment::of(credential) == **held)
+                    .any(|provider_account| Assignment::of(provider_account) == **held)
             })
-            .map(|held| ListedCredential {
+            .map(|held| ListedProviderAccount {
                 provider: held.provider.clone(),
-                credential: held.credential.to_string(),
+                provider_account: held.provider_account.to_string(),
                 kind: if held.keyless {
                     HubProviderAccountKind::Keyless
                 } else {
@@ -2189,44 +2212,45 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubCredentialsReply, Failure> {
                 warning: None,
             }),
     );
-    Ok(HubCredentialsReply {
+    Ok(HubProviderAccountsReply {
         revision: revision.to_string(),
         managed: tenures.contains_key(id),
-        credentials,
-        refused: links.hub_credentials.refused(id).providers,
+        provider_accounts,
+        refused: links.hub_provider_accounts.refused(id).providers,
     })
 }
 
 fn listed(
-    credential: &VaultProviderAccount,
+    provider_account: &VaultProviderAccount,
     assigned: &[Assignment],
     shared: &BTreeMap<Assignment, usize>,
     usage: impl Fn(&Assignment) -> Option<NodeReading>,
     config: &ProvidersConfig,
     exports: &Exports,
-) -> ListedCredential {
-    let key = Assignment::of(credential);
-    let unlendable = unlendable(credential, exports);
+) -> ListedProviderAccount {
+    let key = Assignment::of(provider_account);
+    let unlendable = unlendable(provider_account, exports);
     let (assigned, shared_with) = (
         assigned.contains(&key),
         shared.get(&key).copied().unwrap_or_default(),
     );
-    let warning =
-        (assigned && shared_with > 0 && credential.kind == HubProviderAccountKind::Subscription)
-            .then(|| shared_subscription_warning(&credential.provider))
-            .flatten()
-            .map(str::to_owned);
-    ListedCredential {
-        provider: credential.provider.clone(),
-        credential: credential.provider_account.to_string(),
-        kind: credential.kind,
+    let warning = (assigned
+        && shared_with > 0
+        && provider_account.kind == HubProviderAccountKind::Subscription)
+        .then(|| shared_subscription_warning(&provider_account.provider))
+        .flatten()
+        .map(str::to_owned);
+    ListedProviderAccount {
+        provider: provider_account.provider.clone(),
+        provider_account: provider_account.provider_account.to_string(),
+        kind: provider_account.kind,
         leasable: unlendable.is_none(),
         unlendable: unlendable.map(str::to_owned),
         assigned,
         shared_with,
         usage: usage(&key),
-        thresholds: thresholds(config, &credential.provider),
-        base_url: base_url(exports, &credential.provider),
+        thresholds: thresholds(config, &provider_account.provider),
+        base_url: base_url(exports, &provider_account.provider),
         warning,
     }
 }
@@ -2254,12 +2278,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     use caudra_link::control::HUB_PROVIDER_VERSION;
+    use serde_json::json;
     use test_case::test_case;
 
     use super::{
-        Given, HUB_CREDENTIALS_VERSION, HubCredential, HubProvider, Lending, MAX_CONTROL_MESSAGE,
-        MEASURED_TENURE, PRE_LIBRARY_HUB_CREDENTIALS_VERSION, PRE_NODE_ID_HUB_CREDENTIALS_VERSION,
-        PRE_VARIABLES_HUB_CREDENTIALS_VERSION, Stored, WireKind, decode, encode,
+        Assignment, Given, HUB_PROVIDER_ACCOUNTS_VERSION, HubProvider, HubProviderAccount, Lending,
+        MAX_CONTROL_MESSAGE, MEASURED_TENURE, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION,
+        PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION,
+        Stored, WireKind, decode, encode,
     };
 
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
@@ -2267,7 +2293,7 @@ mod tests {
     const ENTRY: &str = "lib_38phrs88j1p40fz73ewyzqpehv";
     const SMALL: &str = "small";
     const LARGE: &str = "large";
-    const CREDENTIAL: &str = "work";
+    const PROVIDER_ACCOUNT: &str = "work";
     const DIGEST: &str = "digest";
     const PROTOCOL: &str = "openai";
     const BASE_URL: &str = "http://127.0.0.1:8080/v1";
@@ -2288,23 +2314,28 @@ mod tests {
         }
     }
 
-    fn credential(provider: &str) -> HubCredential {
-        HubCredential {
+    fn provider_account(provider: &str) -> HubProviderAccount {
+        HubProviderAccount {
             provider: provider.to_owned(),
-            credential: CREDENTIAL.to_owned(),
+            provider_account: PROVIDER_ACCOUNT.to_owned(),
             kind: WireKind::ApiKey,
         }
     }
 
     /// A definition edited on disk past one control message is withheld
-    /// with its credentials, so the node still hears the rest and its link
+    /// with its provider accounts, so the node still hears the rest and its link
     /// stays up.
     #[test]
     fn a_lending_too_large_for_one_message_withholds_its_largest_provider() {
         let lending = Lending {
-            credentials: vec![credential(SMALL), credential(LARGE)],
+            provider_accounts: vec![provider_account(SMALL), provider_account(LARGE)],
             keys: [SMALL, LARGE]
-                .map(|slug| ((slug.to_owned(), CREDENTIAL.to_owned()), DIGEST.to_owned()))
+                .map(|slug| {
+                    (
+                        (slug.to_owned(), PROVIDER_ACCOUNT.to_owned()),
+                        DIGEST.to_owned(),
+                    )
+                })
                 .into(),
             providers: vec![
                 provider(SMALL, SMALL.to_owned()),
@@ -2318,15 +2349,15 @@ mod tests {
 
         assert!(sent.told().encode().is_ok());
         assert_eq!(sent.providers, [provider(SMALL, SMALL.to_owned())]);
-        assert_eq!(sent.credentials, [credential(SMALL)]);
+        assert_eq!(sent.provider_accounts, [provider_account(SMALL)]);
         assert_eq!(
             sent.keys.into_keys().collect::<Vec<_>>(),
-            [(SMALL.to_owned(), CREDENTIAL.to_owned())]
+            [(SMALL.to_owned(), PROVIDER_ACCOUNT.to_owned())]
         );
     }
 
-    #[test_case(PRE_VARIABLES_HUB_CREDENTIALS_VERSION ; "pre_variables")]
-    #[test_case(PRE_NODE_ID_HUB_CREDENTIALS_VERSION ; "pre_node_id")]
+    #[test_case(PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION ; "pre_variables")]
+    #[test_case(PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION ; "pre_node_id")]
     fn an_older_file_keys_its_nodes_by_node_ids(version: u32) {
         let old = Stored {
             version,
@@ -2337,14 +2368,14 @@ mod tests {
 
         let stored = decode(Some(&serde_json::to_vec(&old).unwrap())).unwrap();
 
-        assert_eq!(stored.version, HUB_CREDENTIALS_VERSION);
+        assert_eq!(stored.version, HUB_PROVIDER_ACCOUNTS_VERSION);
         assert_eq!(stored.nodes.keys().collect::<Vec<_>>(), [NODE]);
     }
 
     #[test]
     fn a_file_from_before_the_library_holds_no_entries() {
         let old = Stored {
-            version: PRE_LIBRARY_HUB_CREDENTIALS_VERSION,
+            version: PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION,
             revision: 0,
             nodes: BTreeMap::from([(NODE.to_owned(), Given::new(MEASURED_TENURE))]),
             hub_library: Vec::new(),
@@ -2352,16 +2383,16 @@ mod tests {
 
         let stored = decode(Some(&serde_json::to_vec(&old).unwrap())).unwrap();
 
-        assert_eq!(stored.version, HUB_CREDENTIALS_VERSION);
+        assert_eq!(stored.version, HUB_PROVIDER_ACCOUNTS_VERSION);
         assert!(stored.hub_library.is_empty());
         assert!(stored.nodes[NODE].library.is_empty());
     }
 
     /// A file that holds no library entries stays readable by a build from
     /// before the library.
-    #[test_case(false, false, PRE_LIBRARY_HUB_CREDENTIALS_VERSION ; "no_entries")]
-    #[test_case(true, false, HUB_CREDENTIALS_VERSION ; "a_node_holds_one")]
-    #[test_case(false, true, HUB_CREDENTIALS_VERSION ; "the_hub_holds_one")]
+    #[test_case(false, false, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION ; "no_entries")]
+    #[test_case(true, false, HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_one")]
+    #[test_case(false, true, HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_one")]
     fn a_file_is_written_at_the_oldest_version_that_holds_it(
         node_holds: bool,
         hub_holds: bool,
@@ -2372,7 +2403,7 @@ mod tests {
             given.library.push(ENTRY.to_owned());
         }
         let mut stored = Stored {
-            version: HUB_CREDENTIALS_VERSION,
+            version: HUB_PROVIDER_ACCOUNTS_VERSION,
             revision: 0,
             nodes: BTreeMap::from([(NODE.to_owned(), given)]),
             hub_library: hub_holds.then(|| ENTRY.to_owned()).into_iter().collect(),
@@ -2383,7 +2414,16 @@ mod tests {
         assert_eq!(stored.version, written);
         assert_eq!(
             decode(Some(&bytes)).unwrap().version,
-            HUB_CREDENTIALS_VERSION
+            HUB_PROVIDER_ACCOUNTS_VERSION
         );
+    }
+
+    #[test]
+    fn an_assignment_a_development_build_saved_as_a_credential_reads() {
+        let assignment: Assignment =
+            serde_json::from_value(json!({ "provider": SMALL, "credential": PROVIDER_ACCOUNT }))
+                .unwrap();
+
+        assert_eq!(assignment.provider_account.as_str(), PROVIDER_ACCOUNT);
     }
 }

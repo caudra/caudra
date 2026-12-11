@@ -41,7 +41,7 @@ export const PAYER_DETAILS: Record<Payer, string> = {
   billed: "Spend billed at API prices",
   covered: "Spend subscriptions covered, at API prices. Nothing was billed. Caudra never adds it to billed spend.",
 }
-export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = { model: "Model", provider: "Provider", credential: "Credential", purpose: "Purpose", project: PROJECT, worktree: WORKTREE, node: "Node" }
+export const BREAKDOWN_LABELS: Record<BreakdownKey, string> = { model: "Model", provider: "Provider", provider_account: "Credential", purpose: "Purpose", project: PROJECT, worktree: WORKTREE, node: "Node" }
 export const SPLIT_LABELS: Record<ChartSplit, string> = { ...BREAKDOWN_LABELS, token_type: "Token type" }
 export const TOKEN_TYPE_LABELS: Record<string, string> = { input: "Input", output: "Output", cache_read: "Cache read", cache_creation: "Cache write" }
 

@@ -15,8 +15,8 @@ export const LEND_ONLY = "Lend only"
 export const LEND_ONLY_DETAIL = "This server's own sessions never use it. It still lends it to the nodes you assign it to."
 
 /** A credential's name as Caudra lists it: a hub credential's own name, marked as the hub's. */
-export function credentialName(credential: Pick<Credential, "name" | "hub_credential">) {
-  return credential.hub_credential === undefined ? credential.name : `${credential.hub_credential} (hub)`
+export function credentialName(credential: Pick<Credential, "name" | "hub_provider_account">) {
+  return credential.hub_provider_account === undefined ? credential.name : `${credential.hub_provider_account} (hub)`
 }
 
 export type QuotaTier = "healthy" | "low" | "spent"

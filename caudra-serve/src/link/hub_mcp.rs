@@ -5,7 +5,7 @@
 //! lease, or an access token of the hub's own OAuth sign-in, which the hub
 //! renews, is leased per request and never written down. `GET /api/hub-mcp` lists every server with the nodes it is lent
 //! to and whether the hub is signed in to it, and `/api/hub-assignments`
-//! gives and takes them, in the file [`super::hub_credentials`] keeps. A stdio
+//! gives and takes them, in the file [`super::hub_provider_accounts`] keeps. A stdio
 //! server never leaves the hub. `enabled` in `mcp.toml` says only whether
 //! the hub's own sessions use a server: a node gets one it is assigned
 //! either way.
@@ -44,11 +44,11 @@ use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::hub_credentials::{
+use super::hub_leases::LEASE_TERM;
+use super::hub_provider_accounts::{
     Failure, Granted, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
     LEASE_SIGNED_OUT, LEASE_TOO_LARGE, managed_in, tenures, unreadable,
 };
-use super::hub_leases::LEASE_TERM;
 use super::lease_work::Lent;
 use super::{LinkHub, blocking};
 use crate::routes::AppState;
@@ -79,7 +79,7 @@ const SIGNS_IN_TWICE: &str =
 const HEADER_VALUES: &str = "A header value holds a line break or a character HTTP does not carry, or the headers are too long to lend";
 const DEFINITION: &str = "Its timeout or header names are not ones a node takes. A lent server may not set a header such as Host or Content-Length, or one the MCP transport sets itself";
 const UNSAFE: &str = "Its name or URL is not one a node takes: the URL must be http or https with no user name, password, query, or fragment";
-/// Keys the hub's renewals of its MCP sign-ins apart from its credentials'
+/// Keys the hub's renewals of its MCP sign-ins apart from its provider accounts'
 /// in the lends its lease work shares, as no provider is named so.
 const MCP_LEND: &str = "mcp:";
 /// Parts the server's name from its definition's digest in what a renewal
@@ -457,7 +457,7 @@ pub(super) fn lend(
             code: code.to_owned(),
         }
     };
-    let mut generation = links.hub_credentials.generation(id);
+    let mut generation = links.hub_provider_accounts.generation(id);
     let lending = match may_lend(links, id, name, definition) {
         Ok(lending) => lending,
         Err(code) => return refused(code),
@@ -507,7 +507,7 @@ pub(super) fn lend(
             Ok(_) => {}
             Err(code) => return refused(code),
         }
-        if links.hub_credentials.note_grant(
+        if links.hub_provider_accounts.note_grant(
             id,
             generation,
             Granted::McpServer(name.to_owned()),
@@ -519,7 +519,7 @@ pub(super) fn lend(
                 tenure: lending.tenure,
             };
         }
-        generation = links.hub_credentials.generation(id);
+        generation = links.hub_provider_accounts.generation(id);
     }
 }
 
@@ -534,7 +534,7 @@ fn may_lend(
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGING);
     };
-    if !links.hub_credentials.allows_mcp(id, &tenure, name) {
+    if !links.hub_provider_accounts.allows_mcp(id, &tenure, name) {
         return Err(LEASE_NOT_ASSIGNED);
     }
     let mut exports = McpExports::read(links).map_err(|_| LEASE_FAILED)?;
@@ -721,7 +721,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
         Err(refusal) => return *refusal,
     };
     let answered = blocking(move || -> Result<FleetMcpReply, Failure> {
-        let lent = links.hub_credentials.current_mcp(&tenures(&links)?)?;
+        let lent = links.hub_provider_accounts.current_mcp(&tenures(&links)?)?;
         let exports = McpExports::read(&links)?;
         let servers = exports
             .servers

@@ -5,9 +5,9 @@ import { nodePrefix, type NodeId } from "@/lib/node"
 import { appliesSchema } from "@/settings/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
-const CREDENTIALS_PATH = "/manage/credentials"
-const CREDENTIALS_REFRESH_PATH = "/manage/credentials/refresh"
-const SWITCHING_PATH = "/manage/credentials/switching"
+const CREDENTIALS_PATH = "/manage/provider-accounts"
+const CREDENTIALS_REFRESH_PATH = "/manage/provider-accounts/refresh"
+const SWITCHING_PATH = "/manage/provider-accounts/switching"
 const JSON_TYPE = "application/json"
 export const STRATEGIES = ["drain", "ordered", "paced"] as const
 export type Strategy = (typeof STRATEGIES)[number]
@@ -31,7 +31,7 @@ const windowSchema = z.object({
 const credentialSchema = z.object({
   name: z.string(),
   /** The hub's name for a credential a hub lends the node. */
-  hub_credential: z.string().optional(),
+  hub_provider_account: z.string().optional(),
   kind: z.enum(["subscription", "api_key", "keyless", "signed_out"]),
   /** `hub_unreachable`: a hub credential with no lease while its hub cannot be reached. */
   state: z.enum(["healthy", "low", "spent", "signed_out", "hub_unreachable"]),
@@ -84,8 +84,8 @@ const providerSchema = z.object({
   windows: z.array(z.string()).nullable().optional(),
   /** The credential Auto gives a new session now, for any model, null while none is usable. `exhausted`: it is spent,
    * so the session waits for its quota to reset. */
-  next: z.object({ credential: z.string(), exhausted: z.boolean() }).nullable().optional(),
-  credentials: z.array(credentialSchema),
+  next: z.object({ provider_account: z.string(), exhausted: z.boolean() }).nullable().optional(),
+  accounts: z.array(credentialSchema),
 })
 
 export const credentialsSchema = z.object({

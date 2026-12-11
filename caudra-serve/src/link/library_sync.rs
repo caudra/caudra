@@ -34,8 +34,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 
 use super::dial::LinkStore;
-use super::hub_credentials::{Tenures, managed_in};
 use super::hub_library::{HolderStatus, library_catalog};
+use super::hub_provider_accounts::{Tenures, managed_in};
 use super::library_store::{LibraryEntry, MAX_ENTRIES};
 use super::{LinkHub, NodeKind, blocking};
 use crate::manage::Managers;
@@ -548,7 +548,7 @@ fn node_manifest(links: &LinkHub, node: &str) -> Result<Option<(Locator, Manifes
     let catalog = library_catalog(links).map_err(library_error)?;
     let tenures = Tenures::from([(node.to_owned(), tenure.clone())]);
     let (_, held) = links
-        .hub_credentials
+        .hub_provider_accounts
         .held(&tenures)
         .map_err(library_error)?;
     let mut ids = held

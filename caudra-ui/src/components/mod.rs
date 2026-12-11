@@ -12,7 +12,6 @@ pub mod commission_watch;
 pub(crate) mod commit_popup;
 pub(crate) mod completion;
 pub(crate) mod context_modal;
-pub(crate) mod credentials_modal;
 pub(crate) mod decision_view;
 pub(crate) mod decisions_modal;
 pub mod docs_link;
@@ -65,6 +64,7 @@ pub(crate) mod progress_bar;
 pub(crate) mod projection_modal;
 pub(crate) mod prompt_profile_picker;
 pub(crate) mod prompt_progress;
+pub(crate) mod providers_modal;
 pub(crate) mod question_form;
 pub(crate) mod queue_actions;
 pub mod queue_panel;
@@ -1226,7 +1226,7 @@ pub enum Action {
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        credential: Option<ProviderAccountName>,
+        provider_account: Option<ProviderAccountName>,
     },
     Bind(ModelPurpose, Binding),
     Unbind(ModelPurpose),

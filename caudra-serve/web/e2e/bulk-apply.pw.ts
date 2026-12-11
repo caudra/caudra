@@ -14,13 +14,13 @@ import { stepBackUnderHeaders } from "./sticky"
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
 const SELF_SETTINGS = "/api/n/self/manage/settings"
-const SELF_CREDENTIALS = "/api/n/self/manage/credentials"
+const SELF_CREDENTIALS = "/api/n/self/manage/provider-accounts"
 const THEME = "ui.theme"
 const LIGHT = "light"
 const INPUT_LINES = "ui.max_input_lines"
 const LINES = 12
 const STALE = 412
-const OPERATIONS = ["settings.read", "settings.write", "credentials.read", "credentials.write"]
+const OPERATIONS = ["settings.read", "settings.write", "provider_accounts.read", "provider_accounts.write"]
 const STALE_READ_CHECK = "agent.stale_read_check"
 
 /** A paired node behind the hub, holding a theme and a strategy, refusing its first `stale` writes as changed, and
@@ -57,7 +57,7 @@ const envelope = (value: string | number) => ({
 
 const provider = (slug: string, name: string, strategy: Strategy) => ({
   provider: slug, name, auto: true, overridden: false, locked_by: null, strategy, switch_below: 5, prefer_below: 20,
-  windows: null, next: null, selection: "auto", effective_selection: "auto", credentials: [],
+  windows: null, next: null, selection: "auto", effective_selection: "auto", accounts: [],
 })
 
 function credentials(node: FakeNode) {

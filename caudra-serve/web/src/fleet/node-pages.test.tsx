@@ -19,8 +19,8 @@ import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
 const HUB = "home"
-const CREDENTIALS_SUFFIX = "/manage/credentials"
-const REFRESH_SUFFIX = "/manage/credentials/refresh"
+const CREDENTIALS_SUFFIX = "/manage/provider-accounts"
+const REFRESH_SUFFIX = "/manage/provider-accounts/refresh"
 const ACCEPTED = 202
 const READING_POLL_MS = 1_000
 const MICROTASK_TURNS = 20
@@ -188,7 +188,7 @@ test("a node's credentials page asks that node alone for new readings as it open
 })
 
 test("while the node reads its quota the page reads its credentials every second, keeping the last ones on screen", async () => {
-  const fresh: Credentials = { providers: [{ ...PROVIDER, credentials: [{ ...PROVIDER.credentials[0]!, windows: [{ label: "5h", used_percent: 40, resets_at: null }] }] }] }
+  const fresh: Credentials = { providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, windows: [{ label: "5h", used_percent: 40, resets_at: null }] }] }] }
   let accepted = () => {}
   let answerSecond = () => {}
   const second = new Promise<void>((resolve) => { answerSecond = resolve })

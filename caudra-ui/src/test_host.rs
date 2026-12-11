@@ -313,9 +313,9 @@ pub(crate) fn stop_barrier() -> (StopGuards, Receiver<()>, Sender<()>) {
 }
 
 /// Signs in to every model, `0` the one sessions open on by default.
-pub(crate) struct ModelCredentials(pub(crate) Model);
+pub(crate) struct ModelProviderAccounts(pub(crate) Model);
 
-impl AcpProviderAccounts for ModelCredentials {
+impl AcpProviderAccounts for ModelProviderAccounts {
     fn check(&self, _: &Model) -> Result<(), String> {
         Ok(())
     }
@@ -695,7 +695,7 @@ fn params(model: Model) -> AcpParams {
         permission_mode: None,
         model_policy: Arc::default(),
         runtime_resolver: Arc::new(|_| Err(TABS_ONLY.to_owned())),
-        provider_accounts: Arc::new(ModelCredentials(model)),
+        provider_accounts: Arc::new(ModelProviderAccounts(model)),
         stored_tools: Arc::default(),
     }
 }

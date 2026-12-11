@@ -35,17 +35,17 @@ const NOTICE_STATUS = 409
 const READING = { observed_at_ms: Date.now(), windows: [{ label: "5h", used_percent: 40 }] }
 const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
 const FLEET: FleetHubCredential[] = [{
-  provider: "anthropic", credential: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS], ...THRESHOLDS,
+  provider: "anthropic", provider_account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS], ...THRESHOLDS,
   readings: [{ node: GPU, ...READING }, { node: NAS, ...READING, windows: [{ label: "5h", used_percent: 70 }] }],
 }]
-const fleetReply = (credentials: FleetHubCredential[], refreshing = false) => ({ credentials, refreshing })
+const fleetReply = (credentials: FleetHubCredential[], refreshing = false) => ({ provider_accounts: credentials, refreshing })
 const LISTING: HubCredentialsReply = {
   revision: "3",
   managed: true,
-  credentials: [
-    { provider: "anthropic", credential: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1, ...THRESHOLDS },
-    { provider: "openai", credential: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING }, ...THRESHOLDS },
-    { provider: "copilot", credential: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0, ...THRESHOLDS },
+  provider_accounts: [
+    { provider: "anthropic", provider_account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1, ...THRESHOLDS },
+    { provider: "openai", provider_account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING }, ...THRESHOLDS },
+    { provider: "copilot", provider_account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0, ...THRESHOLDS },
   ],
 }
 const CHOICES: LoginChoice[] = [
@@ -63,7 +63,7 @@ const SERVER_ERROR = 500
 const NOT_FOUND_STATUS = 404
 const LIST_FAILED = "The hub's credentials could not be read."
 const REFRESH_FAILED = "The hub could not start a read."
-const FAILED_READING = "The provider refused the credential's sign-in. Sign in to it again on this server."
+const FAILED_READING = "The provider refused the account's sign-in. Sign in to it again on this server."
 
 interface Sent {
   path: string
@@ -153,7 +153,7 @@ test("the vault lists each node's quota reading on its own line, never added up"
 })
 
 test("the vault marks a credential the hub only lends, and leaves the rest unmarked", async () => {
-  const spare = { ...FLEET[0]!, credential: "spare", lend_only: true }
+  const spare = { ...FLEET[0]!, provider_account: "spare", lend_only: true }
   await mount(<HubCredentialsPage />, ({ path }) => (path === FLEET_HUB_CREDENTIALS_PATH ? Response.json(fleetReply([...FLEET, spare])) : undefined))
 
   const cards = [...document.querySelectorAll('[data-testid="hub-credential"]')]
@@ -298,7 +298,7 @@ test("an API key login sends the key once, keeps it out of storage, and lists th
   const { sent, stored } = await mount(<HubCredentialsPage />, ({ path, method }) => {
     if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json(fleetReply(listed++ === 0 ? [] : FLEET))
     if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
-    if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { credential: "work" }))
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { provider_account: "work" }))
     return undefined
   })
 
@@ -329,7 +329,7 @@ test("a login and Refresh read again which credentials this hub uses, and a fail
     if (path === FLEET_REFRESH_PATH && method === "POST") return new Response(null, { status: ACCEPTED })
     if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json(fleetReply(FLEET))
     if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
-    if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { credential: "work" }))
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { provider_account: "work" }))
     return undefined
   })
   const opened = ownReads
@@ -386,8 +386,8 @@ test("a node's assignment saves the checked credentials against the revision rea
   const { sent } = await mount(<NodeHubCredentials node={GPU} />, ({ path, method, body }) => {
     if (path !== hubCredentialsPath(GPU)) return undefined
     if (method === "GET") return Response.json(LISTING)
-    const assigned = (body as { assigned: { provider: string; credential: string }[] }).assigned
-    return Response.json({ revision: "4", managed: true, credentials: LISTING.credentials.map((credential) => ({ ...credential, assigned: assigned.some((held) => held.credential === credential.credential), ...(credential.credential === "work" ? { warning: WARNING } : {}) })) })
+    const assigned = (body as { assigned: { provider: string; provider_account: string }[] }).assigned
+    return Response.json({ revision: "4", managed: true, provider_accounts: LISTING.provider_accounts.map((credential) => ({ ...credential, assigned: assigned.some((held) => held.provider_account === credential.provider_account), ...(credential.provider_account === "work" ? { warning: WARNING } : {}) })) })
   })
   expect(testId("node-hub-credentials-warning")).toBeNull()
 
@@ -396,7 +396,7 @@ test("a node's assignment saves the checked credentials against the revision rea
 
   expect(sent).toEqual([{
     path: hubCredentialsPath(GPU), method: "PUT", ifMatch: '"3"',
-    body: { assigned: [{ provider: "anthropic", credential: "work" }, { provider: "openai", credential: "key" }] },
+    body: { assigned: [{ provider: "anthropic", provider_account: "work" }, { provider: "openai", provider_account: "key" }] },
   }])
   expect(testId("node-hub-credentials-saved")?.textContent).toBe(ASSIGNMENT_SAVED)
   expect(testId("node-hub-credentials-warning")?.textContent).toBe(WARNING)
@@ -406,9 +406,9 @@ test("a node's assignment saves the checked credentials against the revision rea
 test("a keyless credential saves as keyless, apart from a key stored under the same name", async () => {
   const listing: HubCredentialsReply = {
     ...LISTING,
-    credentials: [
-      { provider: "ninfer", credential: "default", kind: "keyless", leasable: true, assigned: true, shared_with: 0, ...THRESHOLDS },
-      { provider: "ninfer", credential: "default", kind: "api_key", leasable: true, assigned: false, shared_with: 0, ...THRESHOLDS },
+    provider_accounts: [
+      { provider: "ninfer", provider_account: "default", kind: "keyless", leasable: true, assigned: true, shared_with: 0, ...THRESHOLDS },
+      { provider: "ninfer", provider_account: "default", kind: "api_key", leasable: true, assigned: false, shared_with: 0, ...THRESHOLDS },
     ],
   }
   const { sent } = await mount(<NodeHubCredentials node={GPU} />, ({ path }) => (path === hubCredentialsPath(GPU) ? Response.json(listing) : undefined))
@@ -416,7 +416,7 @@ test("a keyless credential saves as keyless, apart from a key stored under the s
   await act(async () => document.querySelectorAll<HTMLButtonElement>('[data-credential="ninfer/default"]')[1]!.click())
   await click("save-hub-credentials")
 
-  expect(sent[0]?.body).toEqual({ assigned: [{ provider: "ninfer", credential: "default", keyless: true }, { provider: "ninfer", credential: "default" }] })
+  expect(sent[0]?.body).toEqual({ assigned: [{ provider: "ninfer", provider_account: "default", keyless: true }, { provider: "ninfer", provider_account: "default" }] })
 })
 
 test("an assignment saved over another change says to reload", async () => {
@@ -455,8 +455,8 @@ test("a Copilot token the server did not sign in for is listed but never offered
 })
 
 test("a Copilot credential the server signed in to is offered, with what revoking its token does", async () => {
-  const credentials = LISTING.credentials.map((credential) => (credential.provider === "copilot" ? { ...credential, leasable: true } : credential))
-  await mount(<NodeHubCredentials node={GPU} />, ({ path }) => (path === hubCredentialsPath(GPU) ? Response.json({ ...LISTING, credentials }) : undefined))
+  const credentials = LISTING.provider_accounts.map((credential) => (credential.provider === "copilot" ? { ...credential, leasable: true } : credential))
+  await mount(<NodeHubCredentials node={GPU} />, ({ path }) => (path === hubCredentialsPath(GPU) ? Response.json({ ...LISTING, provider_accounts: credentials }) : undefined))
 
   expect(checkbox("copilot/github").disabled).toBe(false)
   expect(testId("node-hub-credential-revoke-note")?.textContent).toBe(COPILOT_REVOKE_NOTE)
@@ -481,7 +481,7 @@ test("a list too large for the link shows the hub's reason", async () => {
   await mount(<NodeHubCredentials node={GPU} />, ({ path, method }) => {
     if (path !== hubCredentialsPath(GPU)) return undefined
     if (method === "GET") return Response.json(LISTING)
-    return Response.json({ error: TOO_MANY, kind: "too_many_credentials", limit_bytes: 65536 }, { status: TOO_MANY_STATUS })
+    return Response.json({ error: TOO_MANY, kind: "too_many_provider_accounts", limit_bytes: 65536 }, { status: TOO_MANY_STATUS })
   })
 
   await act(async () => checkbox("anthropic/work").click())
@@ -494,14 +494,14 @@ test.each([
   { leasable: false, shown: NEVER_LENT_DETAIL },
   { leasable: true, shown: COPILOT_REVOKE_NOTE },
 ])("the vault says whether it lends a Copilot credential (lendable: $leasable)", async ({ leasable, shown }) => {
-  const copilot: FleetHubCredential = { provider: "copilot", credential: "github", kind: "subscription", leasable, nodes: [], readings: [], ...THRESHOLDS }
+  const copilot: FleetHubCredential = { provider: "copilot", provider_account: "github", kind: "subscription", leasable, nodes: [], readings: [], ...THRESHOLDS }
   await mount(<HubCredentialsPage />, ({ path }) => (path === FLEET_HUB_CREDENTIALS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
   expect(testId("hub-credential")?.textContent).toContain(shown)
 })
 
 test("the vault says why it keeps a custom provider's definition to itself", async () => {
-  const gateway: FleetHubCredential = { provider: "gateway", credential: "work", kind: "api_key", leasable: false, unlendable: "reference", nodes: [GPU], readings: [], ...THRESHOLDS }
+  const gateway: FleetHubCredential = { provider: "gateway", provider_account: "work", kind: "api_key", leasable: false, unlendable: "reference", nodes: [GPU], readings: [], ...THRESHOLDS }
   await mount(<HubCredentialsPage />, ({ path }) => (path === FLEET_HUB_CREDENTIALS_PATH ? Response.json(fleetReply([gateway])) : undefined))
 
   expect(testId("hub-credential")?.textContent).toContain(unlendableDetail("reference"))
@@ -553,7 +553,7 @@ test("a custom provider is added with its key saved as a credential, after the f
     if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json(fleetReply([]))
     if (path === HUB_PROVIDERS_PATH) return Response.json({ provider: "ninfer" }, { status: 201 })
     if (path === LOGINS_PATH) return Response.json({ ...apiKeyLogin("pending"), provider: "ninfer" }, { status: 201 })
-    if (path === loginFinishPath(LOGIN_ID)) return Response.json({ ...apiKeyLogin("done"), provider: "ninfer", credential: "default" })
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json({ ...apiKeyLogin("done"), provider: "ninfer", provider_account: "default" })
     return undefined
   })
   await click("hub-add-provider")
@@ -580,9 +580,9 @@ test("a custom provider is added with its key saved as a credential, after the f
 })
 
 test("a credential of a custom provider shows where it sends, and the node's page says why the node refused it", async () => {
-  const custom = { provider: "ninfer", credential: "default", kind: "keyless", leasable: true, ...THRESHOLDS, base_url: CUSTOM_URL } as const
+  const custom = { provider: "ninfer", provider_account: "default", kind: "keyless", leasable: true, ...THRESHOLDS, base_url: CUSTOM_URL } as const
   await mount(<NodeHubCredentials node={GPU} />, ({ path }) => (path === hubCredentialsPath(GPU)
-    ? Response.json({ ...LISTING, credentials: [{ ...custom, assigned: true, shared_with: 0 }], refused: [{ slug: "ninfer", code: "slug_taken" }] })
+    ? Response.json({ ...LISTING, provider_accounts: [{ ...custom, assigned: true, shared_with: 0 }], refused: [{ slug: "ninfer", code: "slug_taken" }] })
     : undefined))
 
   expect(testId("node-hub-credential-base-url")?.textContent).toBe(sendsTo(CUSTOM_URL))

@@ -69,7 +69,7 @@ export interface Plan {
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 function heldBy(holding: NodeHolding, resource: HubResource) {
-  if (resource.kind === "credential") return holding.credentials.find((held) => held.provider === resource.provider && held.credential === resource.credential && (held.keyless ?? false) === (resource.keyless ?? false))
+  if (resource.kind === "provider_account") return holding.provider_accounts.find((held) => held.provider === resource.provider && held.provider_account === resource.provider_account && (held.keyless ?? false) === (resource.keyless ?? false))
   if (resource.kind === "mcp") return holding.mcp?.find((held) => held.name === resource.name)
   if (resource.kind === "variable") return holding.variables?.includes(resource.id) ? { keyless: false } : undefined
   if (resource.kind !== "endpoint") return holding.library?.includes(resource.id) ? { keyless: false } : undefined
@@ -77,7 +77,7 @@ function heldBy(holding: NodeHolding, resource: HubResource) {
 }
 
 function refusalOf(holding: NodeHolding, resource: HubResource) {
-  if (resource.kind === "credential") return holding.refused?.find((refusal) => refusal.slug === resource.provider)?.code
+  if (resource.kind === "provider_account") return holding.refused?.find((refusal) => refusal.slug === resource.provider)?.code
   if (resource.kind === "mcp") return holding.refused_mcp?.find((refusal) => refusal.name === resource.name)?.code
   if (resource.kind === "variable") return holding.refused_variables?.find((refusal) => refusal.id === resource.id)?.code
   if (resource.kind !== "endpoint") return undefined

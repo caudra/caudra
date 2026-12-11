@@ -1,7 +1,7 @@
 //! Hub provider accounts. The hub that manages a node keeps the credentials, as
 //! ordinary stored provider accounts, and lists which of them each node may use. A
 //! node holds only what the hub lends, in memory, through the process-wide
-//! [`HubCredentials`] its link client installs, and only the hub ever
+//! [`HubLeases`] its link client installs, and only the hub ever
 //! refreshes a token.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -387,12 +387,12 @@ pub struct LentMcp {
     pub refused: Vec<RefusedMcp>,
 }
 
-/// What the installed [`HubCredentials`] lends of MCP, none without one.
+/// What the installed [`HubLeases`] lends of MCP, none without one.
 pub fn lent_mcp() -> LentMcp {
     hub_leases().map(|hub| hub.lent_mcp()).unwrap_or_default()
 }
 
-/// [`HubCredentials::lent_mcp_credential`] of the installed one, refused
+/// [`HubLeases::lent_mcp_credential`] of the installed one, refused
 /// without one.
 pub fn lent_mcp_credential(
     server: &str,
@@ -423,14 +423,14 @@ pub struct LentEndpoints {
     pub embeddings: Vec<Lent<EmbeddingEndpoint>>,
 }
 
-/// What the installed [`HubCredentials`] lends, none without one.
+/// What the installed [`HubLeases`] lends, none without one.
 pub fn lent_endpoints() -> LentEndpoints {
     hub_leases()
         .map(|hub| hub.lent_endpoints())
         .unwrap_or_default()
 }
 
-/// [`HubCredentials::rescreen`] of the installed one.
+/// [`HubLeases::rescreen`] of the installed one.
 pub fn rescreen_lent() {
     if let Some(hub) = hub_leases() {
         hub.rescreen();

@@ -40,22 +40,22 @@ use crate::{
     clock::{Clock, SystemClock},
     control::{
         Counter, HUB_ENDPOINT_VERSION, HUB_MCP_URL_MARK_CHARS, HUB_MCP_VERSION,
-        HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubCredential, HubCredentialKind,
-        HubEndpoint, HubMcpAuth, HubMcpServer, HubModel, HubModelFields, HubProvider, HubVariable,
-        HubVariableKind, Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE,
-        LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret, MAX_CONTROL_MESSAGE,
-        MAX_HUB_DEFAULT_MODEL_CHARS, MAX_HUB_EFFORT_VALUE_CHARS, MAX_HUB_EFFORT_VALUES,
-        MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS, MAX_HUB_MCP_TIMEOUT_MS,
-        MAX_HUB_MODEL_ID_CHARS, MAX_HUB_MODEL_TOKENS, MAX_HUB_PROVIDER_MODELS,
-        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_HUB_PURPOSE_MODELS,
-        MAX_HUB_REASONING_OPTIONS, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue,
-        ModelClass, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind,
-        QuotaWindowReading, REFUSED_BASE_URL, REFUSED_DEFAULT_MODEL, REFUSED_DEFINITION,
-        REFUSED_DUPLICATE_NAME, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME, REFUSED_MODEL_FIELDS,
-        REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_PURPOSES, REFUSED_SLUG,
-        REFUSED_TAKEN, REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
-        RefusedVariable, StatusActivity, StatusShell, StatusSubagent, header_value_takes,
-        read_json, write_json,
+        HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubEndpoint, HubMcpAuth, HubMcpServer,
+        HubModel, HubModelFields, HubProvider, HubProviderAccount, HubProviderAccountKind,
+        HubVariable, HubVariableKind, Inventory, InventorySession, LIVENESS_TIMEOUT,
+        LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret,
+        MAX_CONTROL_MESSAGE, MAX_HUB_DEFAULT_MODEL_CHARS, MAX_HUB_EFFORT_VALUE_CHARS,
+        MAX_HUB_EFFORT_VALUES, MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS,
+        MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_MODEL_TOKENS,
+        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
+        MAX_HUB_PURPOSE_MODELS, MAX_HUB_REASONING_OPTIONS, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS,
+        Message, MessageQueue, ModelClass, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy,
+        ProcessKind, QuotaWindowReading, REFUSED_BASE_URL, REFUSED_DEFAULT_MODEL,
+        REFUSED_DEFINITION, REFUSED_DUPLICATE_NAME, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME,
+        REFUSED_MODEL_FIELDS, REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL,
+        REFUSED_PURPOSES, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION, RefusedEndpoint,
+        RefusedMcpServer, RefusedProvider, RefusedVariable, StatusActivity, StatusShell,
+        StatusSubagent, header_value_takes, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -119,7 +119,7 @@ const INVENTORY_PROMPT: &str = "why does the test fail";
 const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
 const LEASED_PROVIDER: &str = "anthropic";
-const LEASED_CREDENTIAL: &str = "work";
+const LEASED_PROVIDER_ACCOUNT: &str = "work";
 const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
 const LEASED_KEY: &str = "sk-leased-key-canary";
 const LEASED_WINDOW: &str = "5h";
@@ -1394,10 +1394,10 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::HubLending {
                 tenure: Some(tenure.clone()),
-                credentials: vec![HubCredential {
+                provider_accounts: vec![HubProviderAccount {
                     provider: LEASED_PROVIDER.into(),
-                    credential: LEASED_CREDENTIAL.into(),
-                    kind: HubCredentialKind::Subscription,
+                    provider_account: LEASED_PROVIDER_ACCOUNT.into(),
+                    kind: HubProviderAccountKind::Subscription,
                 }],
                 providers: Vec::new(),
                 endpoints: Vec::new(),
@@ -1409,10 +1409,10 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::HubLending {
                 tenure: Some(tenure.clone()),
-                credentials: vec![HubCredential {
+                provider_accounts: vec![HubProviderAccount {
                     provider: DEFINED_PROVIDER.into(),
-                    credential: LEASED_CREDENTIAL.into(),
-                    kind: HubCredentialKind::Keyless,
+                    provider_account: LEASED_PROVIDER_ACCOUNT.into(),
+                    kind: HubProviderAccountKind::Keyless,
                 }],
                 providers: vec![defined_provider()],
                 endpoints: vec![lent_endpoint()],
@@ -1446,9 +1446,9 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider: ModelClass::Decisions.as_str().into(),
-                credential: LENT_ENDPOINT.into(),
+                name: LENT_ENDPOINT.into(),
                 rejected: None,
                 definition: Some(lent_endpoint().digest()),
             },
@@ -1457,9 +1457,9 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider: LEASED_PROVIDER.into(),
-                credential: LEASED_CREDENTIAL.into(),
+                name: LEASED_PROVIDER_ACCOUNT.into(),
                 rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
                 definition: None,
             },
@@ -1497,7 +1497,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 request: request.clone(),
                 resource: LeaseResource::McpServer,
                 provider: String::new(),
-                credential: LENT_MCP.into(),
+                name: LENT_MCP.into(),
                 rejected: None,
                 definition: Some(lent_mcp().digest()),
             },
@@ -1520,7 +1520,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 request: request.clone(),
                 resource: LeaseResource::ShellVariable,
                 provider: String::new(),
-                credential: LENT_VARIABLE_ID.into(),
+                name: LENT_VARIABLE_ID.into(),
                 rejected: None,
                 definition: Some(lent_variable().digest),
             },
@@ -1540,16 +1540,16 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         ),
         (
             Message::LeaseRevoked {
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider: LEASED_PROVIDER.into(),
-                credential: LEASED_CREDENTIAL.into(),
+                name: LEASED_PROVIDER_ACCOUNT.into(),
             },
             "lease_revoked",
         ),
         (
             Message::QuotaReading {
                 provider: LEASED_PROVIDER.into(),
-                credential: LEASED_CREDENTIAL.into(),
+                provider_account: LEASED_PROVIDER_ACCOUNT.into(),
                 observed_at_ms: NOW_MS,
                 windows: vec![QuotaWindowReading {
                     label: LEASED_WINDOW.into(),
@@ -1562,7 +1562,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
     ]
 }
 
-/// Each hub credential message round-trips under its own type, and no debug
+/// Each hub provider account message round-trips under its own type, and no debug
 /// output, as a log line prints one, shows a leased credential.
 #[test]
 fn hub_lending_messages_round_trip_and_never_print_a_secret() {

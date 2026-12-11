@@ -29,17 +29,17 @@ const LENT = "lent"
 const HUB_PIN = "hub:hub-id/work"
 const INVALID = "switch_below must be below prefer_below"
 
-const credential = (name: string, overrides: Partial<Credential> = {}): Credential => ({ ...PROVIDER.credentials[0]!, name, orderable: true, takes_fallback: false, ...overrides })
+const credential = (name: string, overrides: Partial<Credential> = {}): Credential => ({ ...PROVIDER.accounts[0]!, name, orderable: true, takes_fallback: false, ...overrides })
 
 const pool: ProviderCredentials = {
   ...PROVIDER,
   strategy: "drain",
-  next: { credential: HOME, exhausted: false },
-  credentials: [
+  next: { provider_account: HOME, exhausted: false },
+  accounts: [
     credential(WORK),
     credential(HOME),
     credential(SPARE, { kind: "api_key", takes_fallback: true }),
-    credential(LENT, { hub_credential: WORK, orderable: false, pin: HUB_PIN }),
+    credential(LENT, { hub_provider_account: WORK, orderable: false, pin: HUB_PIN }),
   ],
 }
 
@@ -72,20 +72,20 @@ test("an order dragged back where it was sends nothing", () => {
 
 test.each([
   ["the credential Auto picks next", pool, HOME],
-  ["the first signed in when Auto has none", { ...pool, next: null, credentials: [credential(WORK, { state: "signed_out" }), credential(HOME)] }, HOME],
-  ["a hub credential by its hub and name", { ...pool, next: { credential: LENT, exhausted: false } }, HUB_PIN],
-  ["one its hub lends now", { ...pool, next: null, credentials: [credential(LENT, { state: "hub_unreachable", hub_credential: WORK }), credential(HOME)] }, HOME],
+  ["the first signed in when Auto has none", { ...pool, next: null, accounts: [credential(WORK, { state: "signed_out" }), credential(HOME)] }, HOME],
+  ["a hub credential by its hub and name", { ...pool, next: { provider_account: LENT, exhausted: false } }, HUB_PIN],
+  ["one its hub lends now", { ...pool, next: null, accounts: [credential(LENT, { state: "hub_unreachable", hub_provider_account: WORK }), credential(HOME)] }, HOME],
 ])("a switch to Pinned starts on %s", (_, provider, expected) => {
   expect(firstPin(provider)).toBe(expected)
 })
 
 test("the draft starts from the saved selection, not the one the serving process holds", () => {
-  expect(poolDraft({ ...pool, selection: HUB_PIN, credentials: pool.credentials.map((listed) => ({ ...listed, pinned: listed.name === WORK })) }).selection).toBe(HUB_PIN)
+  expect(poolDraft({ ...pool, selection: HUB_PIN, accounts: pool.accounts.map((listed) => ({ ...listed, pinned: listed.name === WORK })) }).selection).toBe(HUB_PIN)
 })
 
 test.each([
-  ["a usable credential", { credential: HOME, exhausted: false }, `${NEXT_UP}: ${HOME}`],
-  ["a spent credential", { credential: HOME, exhausted: true }, `${NEXT_UP}: ${HOME}, ${EXHAUSTED}`],
+  ["a usable credential", { provider_account: HOME, exhausted: false }, `${NEXT_UP}: ${HOME}`],
+  ["a spent credential", { provider_account: HOME, exhausted: true }, `${NEXT_UP}: ${HOME}, ${EXHAUSTED}`],
   ["none", null, `${NEXT_UP}: ${NONE_USABLE}`],
 ])("next up names %s", (_, next, expected) => {
   expect(nextUpText(next)).toBe(expected)

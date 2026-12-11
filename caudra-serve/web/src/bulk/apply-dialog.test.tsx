@@ -69,7 +69,7 @@ const STRATEGY: BulkOperation = {
   source: SELF_NODE,
   items: PROVIDER_KEYS.map((key) => ({ key, label: key, fields: ["strategy"], values: { ...DEFAULT_SWITCHING, strategy: "ordered" }, previous: DEFAULT_SWITCHING })),
 }
-const OPERATIONS = ["settings.read", "settings.write", "credentials.read", "credentials.write"]
+const OPERATIONS = ["settings.read", "settings.write", "provider_accounts.read", "provider_accounts.write"]
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []

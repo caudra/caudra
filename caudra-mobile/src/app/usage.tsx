@@ -61,7 +61,7 @@ function Usage({ session }: { session?: string }) {
     {data?.providers.length === 0 && <EmptyState icon={icons.usage} text={NO_CREDENTIALS} />}
     {data?.providers.map(provider => <View key={provider.provider} className="gap-2">
       <Text accessibilityRole="header" className="text-lg font-semibold text-foreground">{provider.name}{provider.auto ? " · Auto" : ""}</Text>
-      {provider.credentials.map(credential => <CredentialRow key={credential.name} credential={credential} />)}
+      {provider.accounts.map(credential => <CredentialRow key={credential.name} credential={credential} />)}
     </View>)}
     {facts.length > 0 && <View className="gap-2">
       <Text accessibilityRole="header" className="text-lg font-semibold text-foreground">{SESSION_USAGE}</Text>

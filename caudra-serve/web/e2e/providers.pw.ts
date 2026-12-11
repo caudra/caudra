@@ -29,7 +29,7 @@ test("the hub edits provider defaults and TOML, and cannot delete a provider len
     await page.getByTestId("provider-base-url").fill("https://gateway.example.com/v1")
     await page.getByTestId("provider-models").fill("example-model")
     await page.getByTestId("provider-key").fill("e2e-provider-test-key")
-    const created = page.waitForResponse((r) => r.url().endsWith("/api/hub-credentials/providers") && r.request().method() === "POST")
+    const created = page.waitForResponse((r) => r.url().endsWith("/api/hub-provider-accounts/providers") && r.request().method() === "POST")
     await page.getByTestId("provider-save").click()
     const { provider: slug } = await (await created).json()
     const row = page.locator(`[data-provider="${slug}"]`)

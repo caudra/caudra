@@ -216,7 +216,7 @@ export function HubLoginDialog({ onSigned }: { onSigned: () => void }) {
           {shown.step === "login" && (
             <>
               <p className="font-medium">{providerName(shown.login.provider)}</p>
-              {done && <p role="status" data-testid="login-done">{signedInAs(shown.login.credential ?? shown.login.provider)}</p>}
+              {done && <p role="status" data-testid="login-done">{signedInAs(shown.login.provider_account ?? shown.login.provider)}</p>}
               {(shown.login.state === "pending" || shown.login.state === "in_progress") && <AnswerForm login={shown.login} answering={answering} answer={(given) => void answer(given)} />}
               {shown.login.state !== "done" && shown.login.state !== "pending" && shown.login.state !== "in_progress" && (
                 <Notice tone="danger" role="alert" data-testid="login-ended">

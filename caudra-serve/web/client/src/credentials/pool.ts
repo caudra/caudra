@@ -50,7 +50,7 @@ export const READ_ONLY_CREDENTIALS = "This node's Caudra cannot change its crede
 export const lockedText = (lockedBy: string, uses: string, saved: string) =>
   `The serving process runs with --credential ${lockedBy}, so it uses ${uses}. This applies to that process only. Every other Caudra process on this node uses the saved selection, ${saved}.`
 export const nextUpText = (next: ProviderCredentials["next"], name: (credential: string) => string = (credential) => credential) =>
-  next == null ? `${NEXT_UP}: ${NONE_USABLE}` : `${NEXT_UP}: ${name(next.credential)}${next.exhausted ? `, ${EXHAUSTED}` : ""}`
+  next == null ? `${NEXT_UP}: ${NONE_USABLE}` : `${NEXT_UP}: ${name(next.provider_account)}${next.exhausted ? `, ${EXHAUSTED}` : ""}`
 export const partlySavedText = (saved: readonly string[]) => `Saved the changes to ${saved.join(", ")}. The rest are still unsaved.`
 export const positionText = (label: string, index: number, count: number) => `${label}, position ${index + 1} of ${count}`
 
@@ -70,21 +70,21 @@ export interface PoolDraft {
 /** `saved`: the providers whose changes the node took before this one failed. */
 export type CredentialsFailure = { kind: "stale" | "invalid" | "failed"; message: string; saved?: string[] }
 
-export const orderable = (provider: ProviderCredentials) => provider.credentials.filter((credential) => credential.orderable === true)
-export const fixedInOrder = (provider: ProviderCredentials) => provider.credentials.filter((credential) => credential.orderable !== true)
+export const orderable = (provider: ProviderCredentials) => provider.accounts.filter((credential) => credential.orderable === true)
+export const fixedInOrder = (provider: ProviderCredentials) => provider.accounts.filter((credential) => credential.orderable !== true)
 
 /** What a change's `selection` names to pin `credential`, which a node older than stable pins names by its name. */
 export const pinOf = (credential: Credential) => credential.pin ?? credential.name
 
 /** The credentials a pin may name: signed in, or lent by a hub that lends them now, as `/credentials` in the TUI allows. */
 export const pinnable = (provider: ProviderCredentials) =>
-  provider.credentials.filter((credential) => credential.pinnable ?? (credential.state !== "signed_out" && credential.state !== "hub_unreachable"))
+  provider.accounts.filter((credential) => credential.pinnable ?? (credential.state !== "signed_out" && credential.state !== "hub_unreachable"))
 
 /** The credential `selection` pins, if any. */
-export const pinnedBy = (provider: ProviderCredentials, selection: string) => provider.credentials.find((credential) => pinOf(credential) === selection)
+export const pinnedBy = (provider: ProviderCredentials, selection: string) => provider.accounts.find((credential) => pinOf(credential) === selection)
 
 const inUse = (provider: ProviderCredentials) => {
-  const pinned = provider.credentials.find((credential) => credential.pinned)
+  const pinned = provider.accounts.find((credential) => credential.pinned)
   return pinned ? pinOf(pinned) : AUTO
 }
 
@@ -101,14 +101,14 @@ export function poolDraft(provider: ProviderCredentials): PoolDraft {
     switchBelow: provider.switch_below,
     preferBelow: provider.prefer_below,
     order: orderable(provider).map((credential) => credential.name),
-    fallback: Object.fromEntries(provider.credentials.filter((credential) => credential.takes_fallback).map((credential) => [credential.name, credential.fallback])),
+    fallback: Object.fromEntries(provider.accounts.filter((credential) => credential.takes_fallback).map((credential) => [credential.name, credential.fallback])),
   }
 }
 
 /** The pin a switch to Pinned starts on: the credential Auto would pick, else the first that can be pinned. */
 export function firstPin(provider: ProviderCredentials): string | undefined {
   const candidates = pinnable(provider)
-  const chosen = candidates.find((credential) => credential.name === provider.next?.credential) ?? candidates[0]
+  const chosen = candidates.find((credential) => credential.name === provider.next?.provider_account) ?? candidates[0]
   return chosen && pinOf(chosen)
 }
 

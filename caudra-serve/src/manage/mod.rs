@@ -1,5 +1,5 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
-//! workloads: which management operations it answers, its credentials, and
+//! workloads: which management operations it answers, its provider accounts, and
 //! its settings, its decision and embedding models, its link limits, its
 //! shell environment and secrets, its skills, profiles and commands, and
 //! the model speeds it measured.
@@ -8,7 +8,6 @@
 //! managing hub, acting for someone. Management is not a workload, so
 //! pausing and the services the link limits leave out keep it open.
 
-pub(crate) mod credentials;
 pub(crate) mod env;
 pub(crate) mod library;
 pub(crate) mod limits;
@@ -16,6 +15,7 @@ pub(crate) mod logins;
 pub(crate) mod mcp;
 pub(crate) mod memory;
 pub(crate) mod models;
+pub(crate) mod provider_accounts;
 pub(crate) mod providers;
 pub(crate) mod settings;
 pub(crate) mod speed;
@@ -44,9 +44,9 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
 const OPERATIONS: [&str; 30] = [
-    credentials::READ_OPERATION,
-    credentials::REFRESH_OPERATION,
-    credentials::WRITE_OPERATION,
+    provider_accounts::READ_OPERATION,
+    provider_accounts::REFRESH_OPERATION,
+    provider_accounts::WRITE_OPERATION,
     logins::CHOICES_OPERATION,
     logins::BEGIN_OPERATION,
     logins::READ_OPERATION,
@@ -90,23 +90,23 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 63] = [
     (Method::DELETE, speed::ENDPOINT_PATH, speed::RESET_OPERATION),
     (
         Method::GET,
-        credentials::CREDENTIALS_PATH,
-        credentials::READ_OPERATION,
+        provider_accounts::PROVIDER_ACCOUNTS_PATH,
+        provider_accounts::READ_OPERATION,
     ),
     (
         Method::POST,
-        credentials::CREDENTIALS_REFRESH_PATH,
-        credentials::REFRESH_OPERATION,
+        provider_accounts::PROVIDER_ACCOUNTS_REFRESH_PATH,
+        provider_accounts::REFRESH_OPERATION,
     ),
     (
         Method::PUT,
-        credentials::SWITCHING_PATH,
-        credentials::WRITE_OPERATION,
+        provider_accounts::SWITCHING_PATH,
+        provider_accounts::WRITE_OPERATION,
     ),
     (
         Method::PATCH,
-        credentials::PROVIDER_PATH,
-        credentials::WRITE_OPERATION,
+        provider_accounts::PROVIDER_PATH,
+        provider_accounts::WRITE_OPERATION,
     ),
     (
         Method::GET,
@@ -356,7 +356,7 @@ pub(crate) struct Capabilities {
 pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
     Router::new()
         .route(CAPABILITIES_PATH, get(capabilities))
-        .merge(credentials::routes())
+        .merge(provider_accounts::routes())
         .merge(usage::routes())
         .merge(speed::routes())
         .merge(logins::routes())
@@ -410,7 +410,7 @@ pub(crate) fn writes_key(operation: &str, key: &str) -> bool {
     match operation {
         settings::WRITE_OPERATION => SettingKey::find(key).is_some(),
         limits::WRITE_OPERATION => link_limits::KEYS.contains(&key),
-        credentials::WRITE_OPERATION => credentials::WRITE_FIELDS.contains(&key),
+        provider_accounts::WRITE_OPERATION => provider_accounts::WRITE_FIELDS.contains(&key),
         mcp::WRITE_OPERATION => mcp::WRITE_FIELDS.contains(&key),
         env::WRITE_OPERATION | env::REVEAL_OPERATION => env::is_audited_name(key),
         library::WRITE_OPERATION => library::is_audited_name(key),
@@ -478,9 +478,9 @@ mod tests {
     use crate::test_server::{TestServer, private_dir, self_path};
 
     const OPERATIONS: [&str; 30] = [
-        "credentials.read",
-        "credentials.refresh",
-        "credentials.write",
+        "provider_accounts.read",
+        "provider_accounts.refresh",
+        "provider_accounts.write",
         "logins.choices",
         "logins.begin",
         "logins.read",
@@ -565,11 +565,11 @@ mod tests {
     #[test_case(Method::DELETE, "manage/speed", "speed.reset" ; "speed_reset_all")]
     #[test_case(Method::DELETE, "manage/speed/endpoints/7", "speed.reset" ; "speed_reset_endpoint")]
     #[test_case(Method::GET, "manage/speed/endpoints/7", "speed.read" ; "speed_endpoint_read")]
-    #[test_case(Method::GET, "/manage/credentials", "credentials.read" ; "credentials")]
-    #[test_case(Method::POST, "manage/credentials/refresh", "credentials.refresh" ; "refresh")]
-    #[test_case(Method::PATCH, "manage/credentials/anthropic", "credentials.write" ; "credentials_change")]
-    #[test_case(Method::PUT, "manage/credentials/switching", "credentials.write" ; "credentials_across")]
-    #[test_case(Method::PATCH, "manage/credentials/refresh/x", UNKNOWN ; "credentials_change_too_deep")]
+    #[test_case(Method::GET, "/manage/provider-accounts", "provider_accounts.read" ; "provider_accounts")]
+    #[test_case(Method::POST, "manage/provider-accounts/refresh", "provider_accounts.refresh" ; "refresh")]
+    #[test_case(Method::PATCH, "manage/provider-accounts/anthropic", "provider_accounts.write" ; "provider_accounts_change")]
+    #[test_case(Method::PUT, "manage/provider-accounts/switching", "provider_accounts.write" ; "provider_accounts_across")]
+    #[test_case(Method::PATCH, "manage/provider-accounts/refresh/x", UNKNOWN ; "provider_accounts_change_too_deep")]
     #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
     #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]
     #[test_case(Method::PATCH, "manage/limits", "limits.write" ; "limits_write")]
@@ -620,7 +620,7 @@ mod tests {
     #[test_case(Method::PUT, "manage/library/skills", UNKNOWN ; "library_save_without_a_name")]
     #[test_case(Method::GET, "manage/env/reveal", UNKNOWN ; "env_reveal_by_the_wrong_method")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
-    #[test_case(Method::GET, "manage/credentials/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
+    #[test_case(Method::GET, "manage/provider-accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
     fn the_audit_names_only_known_operations(method: Method, path: &str, expected: &str) {
         assert_eq!(operation(&method, path), expected);
@@ -693,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hub_serves_credentials_only_under_a_node() {
+    fn the_hub_serves_provider_accounts_only_under_a_node() {
         let server = TestServer::start();
         let token = server.device_token();
 

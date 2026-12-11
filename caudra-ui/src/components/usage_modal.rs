@@ -26,11 +26,11 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::components::credentials_modal::credential_detail;
 use crate::components::docs_link::DocsTopic;
 use crate::components::input::control_tip;
 use crate::components::keybindings::{Bind, key};
 use crate::components::modal::{FooterHits, FooterLine, Modal};
+use crate::components::providers_modal::provider_account_detail;
 use crate::components::scrollbar::{Scrollbar, ScrollbarMouse};
 use crate::components::tooltip::{Tip, TipArea, TipKey, area_tip};
 use crate::components::{ModalScroll, bar_area, hover_style};
@@ -38,7 +38,7 @@ use crate::repaint::{Dirty, Watch};
 use crate::theme::{self, Theme};
 
 const TITLE: &str = " Token usage ";
-const CREDENTIALS_TITLE: &str = "Credentials";
+const PROVIDER_ACCOUNTS_TITLE: &str = "Accounts";
 const PROJECT_TITLE: &str = " Token usage - project ";
 const LIFETIME_TITLE: &str = " Token usage - lifetime ";
 const SLICE_LIMIT: usize = 8;
@@ -123,12 +123,12 @@ const TIP_BILLED: &str = "Billed at API list prices";
 const TIP_COVERED: &str = "What a subscription covered, at API list prices. Nothing was billed";
 const TIP_USED: &str = "Share of this window's quota used, as the provider reports it";
 const TIP_RESETS: &str = "When this window's quota starts over";
-const TIP_QUOTA: &str = "The usage limits of the credential in use, as the provider reports them";
+const TIP_QUOTA: &str = "The usage limits of the account in use, as the provider reports them";
 const TIP_REFRESH_AGE: &str = "Asks the provider for its usage limits again\nClick";
-const TIP_CREDENTIALS: &str = "Where each of this provider's credentials stands as of its latest reading. /credentials manages them";
+const TIP_PROVIDER_ACCOUNTS: &str = "Where each of this provider's accounts stands as of its latest reading. /providers manages them";
 const TIP_PURPOSE: &str = "Why Caudra called the model: chat is the conversation, the rest is work Caudra did on your behalf";
-const TIP_PER_CREDENTIAL: &str =
-    "Turns recorded before Caudra tracked credentials have none and stay out of this list";
+const TIP_PER_PROVIDER_ACCOUNT: &str =
+    "Turns recorded before Caudra tracked provider accounts have none and stay out of this list";
 const TIP_PER_PROJECT: &str = "Spend by repository. Worktrees and subdirectories count toward their repository, and the costliest worktrees are listed under it";
 const TIP_PER_WORKTREE: &str =
     "Spend by checkout of this repository: its main checkout and each linked worktree";
@@ -308,9 +308,9 @@ pub struct UsageModalContext<'a> {
     pub lifetime: Option<&'a LifetimeUsage>,
     /// The session's repository, `None` when the ledger could not be read.
     pub project: Option<&'a ProjectSpend>,
-    /// Every credential of the model's provider, the one requests go to first.
+    /// Every provider account of the model's provider, the one requests go to first.
     /// Listed only once there are two.
-    pub credentials: &'a [ProviderAccountStatus],
+    pub provider_accounts: &'a [ProviderAccountStatus],
     /// Cache-warming episodes for the scope on screen. `None` until read, or
     /// when the table could not be.
     pub warming: Option<&'a WarmingSummary>,
@@ -358,7 +358,7 @@ enum TitleAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LifetimeSection {
     Provider,
-    Credential,
+    ProviderAccount,
     Model,
     Project,
     Worktree,
@@ -847,8 +847,8 @@ fn build_lines(
             lines.tip(row, age, TIP_REFRESH_AGE);
         }
     }
-    if ctx.credentials.len() > 1 {
-        lines.extend(credential_lines(ctx.credentials, theme));
+    if ctx.provider_accounts.len() > 1 {
+        lines.extend(provider_account_lines(ctx.provider_accounts, theme));
     }
 
     if ctx.by_model.is_empty() {
@@ -1171,11 +1171,11 @@ fn ledger_sections<'a>(
             section: Some(LifetimeSection::Provider),
         },
         SliceSection {
-            heading: "Per credential",
-            tip: Some(TIP_PER_CREDENTIAL),
+            heading: "Per provider account",
+            tip: Some(TIP_PER_PROVIDER_ACCOUNT),
             rows: entries(&usage.by_provider_account),
             min_entries: 2,
-            section: Some(LifetimeSection::Credential),
+            section: Some(LifetimeSection::ProviderAccount),
         },
         SliceSection {
             heading: "Per model",
@@ -1901,28 +1901,31 @@ fn quota_lines(
     }
 }
 
-/// Where each credential stands as of its latest reading, which the quota above
+/// Where each provider account stands as of its latest reading, which the quota above
 /// covers for one of them only.
-fn credential_lines(credentials: &[ProviderAccountStatus], theme: &crate::theme::Theme) -> Content {
+fn provider_account_lines(
+    provider_accounts: &[ProviderAccountStatus],
+    theme: &crate::theme::Theme,
+) -> Content {
     let now_ms = u64::try_from(Timestamp::now().as_millisecond()).unwrap_or_default();
     let fg = Style::new().fg(theme.foreground);
-    let width = credentials
+    let width = provider_accounts
         .iter()
-        .map(|credential| credential.name.chars().count())
+        .map(|provider_account| provider_account.name.chars().count())
         .max()
         .unwrap_or_default();
     let mut lines = Content::default();
     lines.push(Line::default());
     lines.push_tipped(section_heading(
-        CREDENTIALS_TITLE,
-        Some(TIP_CREDENTIALS),
+        PROVIDER_ACCOUNTS_TITLE,
+        Some(TIP_PROVIDER_ACCOUNTS),
         theme,
     ));
-    for credential in credentials {
+    for provider_account in provider_accounts {
         lines.push(Line::from(vec![
-            Span::styled(format!("{PREFIX}{:<width$}", credential.name), fg),
+            Span::styled(format!("{PREFIX}{:<width$}", provider_account.name), fg),
             Span::styled(
-                format!("  {}", credential_detail(credential, now_ms)),
+                format!("  {}", provider_account_detail(provider_account, now_ms)),
                 theme.status_dim,
             ),
         ]));
@@ -2983,7 +2986,7 @@ mod tests {
             clock_format: ClockFormat::Hour24,
             lifetime: None,
             project: None,
-            credentials: &[],
+            provider_accounts: &[],
             warming: None,
         };
         let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()).0.lines);
@@ -3049,7 +3052,7 @@ mod tests {
             clock_format: ClockFormat::Hour24,
             lifetime: None,
             project: None,
-            credentials: &[],
+            provider_accounts: &[],
             warming: None,
         };
 
@@ -3448,7 +3451,7 @@ mod tests {
             clock_format: ClockFormat::Hour24,
             lifetime: None,
             project: None,
-            credentials: &[],
+            provider_accounts: &[],
             warming: None,
         };
         line_texts(&build_lines(&ctx, None, &crate::theme::current()).0.lines)
@@ -3877,7 +3880,7 @@ mod tests {
             clock_format: ClockFormat::Hour24,
             lifetime,
             project,
-            credentials: &[],
+            provider_accounts: &[],
             warming: None,
         };
         terminal

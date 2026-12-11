@@ -11,7 +11,7 @@ use http::{HeaderName, Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::hub_credentials::managed;
+use super::hub_provider_accounts::managed;
 use super::{KIND_FIELD, Linked, Rig, TestNode};
 use crate::manage::library::{LIBRARY_PATH, test_library_roots};
 use crate::routes::NODE_OFFLINE;

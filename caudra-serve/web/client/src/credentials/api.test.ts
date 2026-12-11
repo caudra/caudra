@@ -33,8 +33,8 @@ test("a node's credentials are read under its prefix as the signed-in device", a
   const { fetch, asked } = recording(() => Response.json(LISTED))
 
   expect(await fetchCredentials(fetch, STORAGE, LINKED)).toEqual(LISTED)
-  expect(asked).toEqual([{ path: `/api/n/${LINKED}/manage/credentials`, method: "GET", authorization: `Bearer ${TOKEN}` }])
-  expect(credentialsPath(SELF_NODE)).toBe("/api/n/self/manage/credentials")
+  expect(asked).toEqual([{ path: `/api/n/${LINKED}/manage/provider-accounts`, method: "GET", authorization: `Bearer ${TOKEN}` }])
+  expect(credentialsPath(SELF_NODE)).toBe("/api/n/self/manage/provider-accounts")
 })
 
 test("a list of another shape is refused", async () => {

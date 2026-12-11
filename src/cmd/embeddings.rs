@@ -13,11 +13,11 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::{load_embedding_credentials, validate_name};
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 
-use super::credentials::read_key;
 use super::endpoints::{
     self, EndpointKey, INVALID_HOST, StatusLine, active_column, endpoint_choice, render_table,
 };
 use super::images::menu_index;
+use super::provider_accounts::read_key;
 use super::subcmd::{AUTH_STATUS_EMPTY, PROVIDER_SLUG_WIDTH, confirmed, prompt_line};
 use crate::cli::{Cli, EmbeddingAction};
 

@@ -106,7 +106,7 @@ export const endpointRefusedBecause = (name: string, code: string) => `The node 
 export function nodeRefused(resource: HubResource, code: string) {
   if (resource.kind === "mcp") return nodeRefusedMcp(code)
   if (resource.kind === "variable") return variableRefused(code)
-  return `The node refused it: ${(resource.kind === "credential" ? REFUSALS : ENDPOINT_REFUSALS)[code] ?? code}.`
+  return `The node refused it: ${(resource.kind === "provider_account" ? REFUSALS : ENDPOINT_REFUSALS)[code] ?? code}.`
 }
 
 export const OUTCOME_LABELS: Record<NodeOutcome["outcome"], string> = {
@@ -120,12 +120,12 @@ export const OUTCOME_LABELS: Record<NodeOutcome["outcome"], string> = {
 const OUTCOME_REFUSALS: Record<string, string> = {
   not_managing: "This server does not manage the node.",
   unknown_node: "The node is no longer paired with this server.",
-  unknown_credential: "This server no longer stores this credential.",
+  unknown_provider_account: "This server no longer stores this credential.",
   unknown_endpoint: "This server changed this model after the list was read. Close the dialog and open it again.",
   unknown_variable: "This server no longer keeps this entry. Close the dialog and open it again.",
   unknown_entry: "The hub library no longer keeps this entry. Close the dialog and open it again.",
   unknown_mcp_server: "This server removed this MCP server, or changed how it signs in, after the list was read. Close the dialog and open it again.",
-  too_many_credentials: "The node's list would no longer fit in one link message. Take something else off the node first.",
+  too_many_provider_accounts: "The node's list would no longer fit in one link message. Take something else off the node first.",
 }
 const ENDPOINT_KEPT = "This server keeps this model to itself."
 
@@ -137,7 +137,7 @@ export function outcomeReason(result: NodeOutcome): string | null {
   if (code === "node_refused") return nodeRefused(result.resource, result.reason ?? "")
   if (code === "not_leasable") {
     if (result.resource.kind === "mcp") return unlendableText(result.reason, undefined)
-    if (result.resource.kind === "credential") return unlendableDetail(result.reason)
+    if (result.resource.kind === "provider_account") return unlendableDetail(result.reason)
     return result.resource.kind === "variable" ? variableRefused(result.reason ?? "") : ENDPOINT_KEPT
   }
   return OUTCOME_REFUSALS[code] ?? code

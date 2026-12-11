@@ -1,4 +1,4 @@
-//! A hub lends one of its credentials to a linked node, whose agent signs a
+//! A hub lends one of its provider accounts to a linked node, whose agent signs a
 //! real request to a provider with it, and the secret reaches neither the
 //! node's disk, its session database included, nor any log line.
 
@@ -46,17 +46,17 @@ const WORK: &str = "work";
 const LENT_SLOT: &str = "work-hub";
 const CANARY: &str = "sk-fixture-canary-0b5e7f";
 const CREATED_AT: u64 = 1_767_225_600_000;
-const ASKED: &str = "Answer with the hub's credential.";
-const ANSWERED: &str = "Answered on the hub's credential.";
+const ASKED: &str = "Answer with the hub's provider account.";
+const ANSWERED: &str = "Answered on the hub's provider account.";
 const BUFFER_BYTES: usize = 8192;
 const HEAD_END: &[u8] = b"\r\n\r\n";
 const CONTENT_LENGTH: &str = "content-length:";
 const AUTHORIZATION_LINE: &str = "authorization:";
-const NEVER_LENT: &str = "the node never listed the hub's credential as signed in";
+const NEVER_LENT: &str = "the node never listed the hub's provider account as signed in";
 const IO_BUDGET: Duration = Duration::from_secs(5);
 const LOG_FLUSH: Duration = Duration::from_secs(5);
-const HUB_CREDENTIALS_SUFFIX: &str = "/hub-credentials";
-const NODE_CREDENTIALS_SUFFIX: &str = "/manage/credentials";
+const HUB_PROVIDER_ACCOUNTS_SUFFIX: &str = "/hub-provider-accounts";
+const NODE_PROVIDER_ACCOUNTS_SUFFIX: &str = "/manage/provider-accounts";
 const API_KEY_KIND: &str = "api_key";
 const TRACE_LINE: &str = "\"level\":\"TRACE\"";
 /// The node's trace line where it takes the lent key, so the canary search
@@ -156,7 +156,7 @@ base_url = "{base_url}"
     .unwrap();
 }
 
-/// Stores [`CANARY`] in the hub's vault as its [`PROVIDER`] credential.
+/// Stores [`CANARY`] in the hub's vault as its [`PROVIDER`] provider account.
 fn vault(hub_state: &StateDir) {
     save_provider_account(
         hub_state,
@@ -174,9 +174,9 @@ fn vault(hub_state: &StateDir) {
     .unwrap();
 }
 
-/// Lets `node` use the hub's credential, against the list's revision.
+/// Lets `node` use the hub's provider account, against the list's revision.
 fn assign(hub: &Hub, node: &str) {
-    let path = format!("{NODES_PATH}/{node}{HUB_CREDENTIALS_SUFFIX}");
+    let path = format!("{NODES_PATH}/{node}{HUB_PROVIDER_ACCOUNTS_SUFFIX}");
     let listed = hub.json(Method::GET, &path, None);
     let request = Request::put(format!("{HTTP_SCHEME}{}{path}", hub.address))
         .header(AUTHORIZATION, format!("{BEARER}{}", hub.token))
@@ -186,22 +186,30 @@ fn assign(hub: &Hub, node: &str) {
             IF_MATCH,
             format!("\"{}\"", listed["revision"].as_str().unwrap()),
         )
-        .body(json!({ "assigned": [{ "provider": PROVIDER, "credential": WORK }] }).to_string())
+        .body(
+            json!({ "assigned": [{ "provider": PROVIDER, "provider_account": WORK }] }).to_string(),
+        )
         .unwrap();
     let reply = hub.http.send_blocking(request).unwrap();
     assert!(reply.status().is_success(), "{}", reply.status());
 }
 
-/// Whether the node lists the hub's credential signed in with a key, which it
+/// Whether the node lists the hub's provider account signed in with a key, which it
 /// does once it holds the lease.
 fn lent(hub: &Hub, node: &str) -> bool {
-    let listed = hub.json(Method::GET, &hub.at(node, NODE_CREDENTIALS_SUFFIX), None);
+    let listed = hub.json(
+        Method::GET,
+        &hub.at(node, NODE_PROVIDER_ACCOUNTS_SUFFIX),
+        None,
+    );
     listed["providers"]
         .as_array()
         .into_iter()
         .flatten()
-        .flat_map(|provider| provider["credentials"].as_array().into_iter().flatten())
-        .any(|credential| credential["name"] == LENT_SLOT && credential["kind"] == API_KEY_KIND)
+        .flat_map(|provider| provider["accounts"].as_array().into_iter().flatten())
+        .any(|provider_account| {
+            provider_account["name"] == LENT_SLOT && provider_account["kind"] == API_KEY_KIND
+        })
 }
 
 /// Every file under `root`, read whole.

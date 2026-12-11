@@ -55,9 +55,9 @@ use caudra_storage::provider_accounts::{
 };
 use caudra_storage::sessions::StoredMode;
 
-use super::credentials;
 use super::decisions::{self, DecisionRow};
 use super::endpoints::{self, ACTIVE_MARKER, StatusLine};
+use super::provider_accounts;
 use crate::cli::{AuthMethod, Cli, normalize_tool_name};
 use crate::setup::resolve_model;
 
@@ -151,7 +151,7 @@ fn login_slug(
 ) -> Result<()> {
     let route = login_route(slug, decision, method, hostname.is_some())?;
     let name = match name {
-        None if !decision => credentials::pick_credential(slug)?,
+        None if !decision => provider_accounts::pick_provider_account(slug)?,
         name => name,
     };
     let login = match route {
@@ -167,7 +167,7 @@ fn login_slug(
             copilot_auth::import(&copilot_account(identity, hostname)?)?
         }
     };
-    credentials::save(storage, slug, login, name)?;
+    provider_accounts::save(storage, slug, login, name)?;
     Ok(())
 }
 
@@ -316,7 +316,7 @@ fn login_provider(slug: &str, name: Option<ProviderAccountName>, storage: &State
 
     let has_key = !api_key.is_empty();
     if has_key {
-        credentials::save_key(storage, slug, api_key, name)?;
+        provider_accounts::save_key(storage, slug, api_key, name)?;
     }
 
     if plan.is_some() || needs_url || host_url.is_some() || builtin.is_none() {
@@ -449,11 +449,19 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
         }
         LoginChoice::CustomSlug(index) => {
             let slug = custom_slugs[index];
-            login_provider(slug, credentials::pick_credential(slug)?, storage)?
+            login_provider(
+                slug,
+                provider_accounts::pick_provider_account(slug)?,
+                storage,
+            )?
         }
         LoginChoice::Catalog(index) => {
             let entry = &catalog_entries[index];
-            login_catalog_provider(entry, credentials::pick_credential(&entry.slug)?, storage)?
+            login_catalog_provider(
+                entry,
+                provider_accounts::pick_provider_account(&entry.slug)?,
+                storage,
+            )?
         }
         LoginChoice::Decision(choice) => configure_decision(choice, decision_entries, storage)?,
     }
@@ -461,17 +469,17 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
     Ok(())
 }
 
-/// How the login menu marks a provider with a stored credential: OAuth wins,
+/// How the login menu marks a provider with a stored provider account: OAuth wins,
 /// since one subscription is what most users came to sign in with.
 fn stored_badge(storage: &StateDir, slug: &str) -> Option<&'static str> {
-    let credentials = list_provider_accounts(storage, slug).ok()?;
-    if credentials
+    let provider_accounts = list_provider_accounts(storage, slug).ok()?;
+    if provider_accounts
         .iter()
-        .any(|(_, credential)| matches!(credential.secret, StoredSecret::OAuth(_)))
+        .any(|(_, provider_account)| matches!(provider_account.secret, StoredSecret::OAuth(_)))
     {
         return Some(AUTH_STATUS_OAUTH);
     }
-    credentials.first()?;
+    provider_accounts.first()?;
     Some(match CopilotIdentity::from_slug(slug) {
         Some(_) => AUTH_STATUS_TOKEN,
         None => AUTH_STATUS_KEY,
@@ -830,12 +838,12 @@ fn login_catalog_provider(
     } else {
         println!("  Provider: {}", provider.slug);
     }
-    let key = credentials::read_key("  API key: ")?;
+    let key = provider_accounts::read_key("  API key: ")?;
     if key.is_empty() {
         println!("  Skipped (no key entered)");
         return Ok(());
     }
-    credentials::save_key(storage, &provider.slug, key, name)?;
+    provider_accounts::save_key(storage, &provider.slug, key, name)?;
     println!(
         "  You can also set via: {}",
         provider
@@ -887,7 +895,7 @@ fn login_custom(storage: &StateDir) -> Result<()> {
 
     let api_key_env = custom_api_key_env(&slug);
 
-    let api_key = credentials::read_key("  API key (or Enter to skip): ")?;
+    let api_key = provider_accounts::read_key("  API key (or Enter to skip): ")?;
 
     let provider_def = custom_provider_def(
         &slug,
@@ -901,7 +909,7 @@ fn login_custom(storage: &StateDir) -> Result<()> {
 
     let has_key = !api_key.is_empty();
     if has_key {
-        credentials::save_key(storage, &slug, api_key, None)?;
+        provider_accounts::save_key(storage, &slug, api_key, None)?;
     }
 
     println!();
@@ -979,11 +987,11 @@ fn prompt_api_key(url: Option<&str>, display_name: &str, optional: bool) -> Resu
     } else {
         format!("  {display_name} API key: ")
     };
-    credentials::read_key(&prompt)
+    provider_accounts::read_key(&prompt)
 }
 
-/// Signs out of provider credentials and leaves `providers.toml` alone, so a
-/// configured provider and the credentials it lists stay for the next login. A
+/// Signs out of provider accounts and leaves `providers.toml` alone, so a
+/// configured provider and the provider accounts it lists stay for the next login. A
 /// scripted provider with its own sign-in signs out through its script.
 pub fn auth_logout(
     provider: &str,
@@ -998,7 +1006,7 @@ pub fn auth_logout(
         dynamic::logout(&slug)?;
         return Ok(());
     }
-    credentials::logout(storage, &slug, name, all)
+    provider_accounts::logout(storage, &slug, name, all)
 }
 
 pub fn decision_logout(name: &str, storage: &StateDir) -> Result<()> {
@@ -1076,10 +1084,10 @@ pub fn auth_status(storage: &StateDir, refresh: bool) -> Result<()> {
     Ok(())
 }
 
-/// A provider that cannot list its credentials still gets its line, with the
+/// A provider that cannot list its provider accounts still gets its line, with the
 /// reason, so one broken entry leaves the rest of the status readable.
 fn print_provider_status(slug: &str, display: &str, refresh: bool, configured: bool) {
-    match credentials::provider_status(slug, display, refresh) {
+    match provider_accounts::provider_status(slug, display, refresh) {
         Ok(Some(lines)) => print!("{lines}"),
         Ok(None) if configured => {
             println!("  \x1b[34m●\x1b[0m {slug:<PROVIDER_SLUG_WIDTH$} {display} (configured)");

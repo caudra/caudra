@@ -77,7 +77,7 @@ const keptKeyless = (result: NodeOutcome) =>
 
 /** What a node holds of `resource`, said apart from what this server offers now when the two differ by the key. */
 function heldDetail(row: NodeRow, resource: HubResource): string {
-  if (resource.kind !== "credential" && resource.kind !== "endpoint" && resource.kind !== "mcp") return ASSIGNED
+  if (resource.kind !== "provider_account" && resource.kind !== "endpoint" && resource.kind !== "mcp") return ASSIGNED
   if (resource.kind === "mcp") return row.keyless === (resource.keyless === true) ? ASSIGNED : row.keyless ? ASSIGNED_UNSIGNED : ASSIGNED_SIGNED
   if (row.keyless === (resource.keyless === true)) return row.keyless ? ASSIGNED_KEYLESS : ASSIGNED
   return row.keyless ? `${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.` : ASSIGNED_KEYED

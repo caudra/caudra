@@ -59,7 +59,7 @@ function ProvidersList({ providers }: { providers: ProviderCredentials[] }) {
         {provider.auto && <StatusPill size="sm" label="Auto" />}
       </h4>
       <ul className="flex flex-col gap-2">
-        {provider.credentials.map((credential) => (
+        {provider.accounts.map((credential) => (
           <CredentialCard key={credential.name} credential={credential} thresholds={provider} />
         ))}
       </ul>

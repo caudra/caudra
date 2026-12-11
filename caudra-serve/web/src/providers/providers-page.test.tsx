@@ -20,7 +20,7 @@ import { testNodeId } from "@/test/ids"
 const NODE = testNodeId("gpu")
 const PATH = `${nodePrefix(NODE)}/manage/providers`
 const entries = (["custom", "builtin", "hub_defined"] as const).map((kind): Provider => ({
-  kind, slug: kind, display_name: kind, toml: `[${kind}]\n`, api_key: "set", saved_credentials: true, references: [], problems: [], written: kind === "custom", hub: kind === "hub_defined" ? "home" : null,
+  kind, slug: kind, display_name: kind, toml: `[${kind}]\n`, api_key: "set", saved_provider_accounts: true, references: [], problems: [], written: kind === "custom", hub: kind === "hub_defined" ? "home" : null,
   definition: { display_name: kind, protocol: "openai", base_url: "https://example.com/v1", api_key_env: null, default_model: null, discover_models: false, models: [], purposes: {}, model_defaults: null },
 }))
 const field = (name: string) => ({ name, type: "string", default: "", description: `Help for ${name}`, choices: [], secret: name === "api_key", applies_to: "both", min: null, max: null })
@@ -61,11 +61,11 @@ const openEditor = async (kind: string) => {
 }
 
 test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spent"])("this hub's provider tab counts %s credentials and distinct borrowers", async (kind) => {
-  const cred = { ...PROVIDER.credentials[0]!, lend_only: kind === "lend-only", state: kind === "own" || kind === "lend-only" ? "low" : kind === "keyless" ? "signed_out" : kind }
-  const fleet = { provider: "custom", credential: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
+  const cred = { ...PROVIDER.accounts[0]!, lend_only: kind === "lend-only", state: kind === "own" || kind === "lend-only" ? "low" : kind === "keyless" ? "signed_out" : kind }
+  const fleet = { provider: "custom", provider_account: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
   await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
-    if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ credentials: [fleet, { ...fleet, credential: "home" }], refreshing: false })
-    if (path === credentialsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", credentials: [cred, { ...cred, lend_only: false, hub_credential: "borrowed" }] }] })
+    if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ provider_accounts: [fleet, { ...fleet, provider_account: "home" }], refreshing: false })
+    if (path === credentialsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", accounts: [cred, { ...cred, lend_only: false, hub_provider_account: "borrowed" }] }] })
   })
   expect(row("custom").textContent).toContain(usedBy(kind === "own" || kind === "keyless", [shortNodeId(NODE)]))
 })
@@ -110,7 +110,7 @@ test("the hook sequences form, TOML and delete against each reply's revision and
   await mount(<Probe />, (path, init) => {
     sent.push(`${init?.method} ${path} ${new Headers(init?.headers).get("If-Match")}`)
     if (sent.length === 2) return Response.json({ kind: "stale", error: "changed" }, { status: 412 })
-    return Response.json({ revision: String(sent.length), created: false, credentials_deleted: 0 })
+    return Response.json({ revision: String(sent.length), created: false, provider_accounts_deleted: 0 })
   })
   await act(async () => { await manager.save("custom", {}) })
   await act(async () => { await manager.saveToml("custom", "[custom]", false) })

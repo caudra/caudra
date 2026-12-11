@@ -10,9 +10,9 @@ export const USAGE_VERSION = 2
 export class OlderUsageVersion extends Error {}
 export const STEPS = ["hour", "day", "week", "month"] as const
 /** What the ledger splits spend by, as `split` names it. `token_type` splits tokens alone. */
-export const SPLITS = ["provider", "credential", "model", "project", "worktree", "purpose", "token_type"] as const
+export const SPLITS = ["provider", "provider_account", "model", "project", "worktree", "purpose", "token_type"] as const
 /** The ledger's breakdowns, each a filter of the same name. */
-export const DIMENSIONS = ["provider", "credential", "model", "project", "worktree", "purpose"] as const
+export const DIMENSIONS = ["provider", "provider_account", "model", "project", "worktree", "purpose"] as const
 export type Step = (typeof STEPS)[number]
 export type Split = (typeof SPLITS)[number]
 export type Dimension = (typeof DIMENSIONS)[number]
@@ -84,7 +84,7 @@ export const usageReportSchema = z.object({
   totals: totalsSchema,
   /** The equally long period before `from`, null for all time. */
   previous: totalsSchema.nullable(),
-  breakdowns: z.object({ provider: breakdownSchema, credential: breakdownSchema, model: breakdownSchema, project: breakdownSchema, worktree: worktreeBreakdownSchema, purpose: breakdownSchema }),
+  breakdowns: z.object({ provider: breakdownSchema, provider_account: breakdownSchema, model: breakdownSchema, project: breakdownSchema, worktree: worktreeBreakdownSchema, purpose: breakdownSchema }),
   series: z.object({
     step: z.enum(STEPS),
     split: z.enum(SPLITS),

@@ -44,7 +44,7 @@ export function management(node: Pick<LinkedNode, "kind" | "managed" | "no_manag
 /** One line on a machine's quotas: how many credentials it has and the least any has left. Each machine stands
  * alone, so no figure adds subscriptions of two machines. Null while nothing was read. */
 export function quotaSummary(row: NodeCredentials | undefined): string | null {
-  const credentials = row?.credentials?.providers.flatMap((provider) => provider.credentials)
+  const credentials = row?.credentials?.providers.flatMap((provider) => provider.accounts)
   if (credentials === undefined) return row?.problem?.text ?? null
   if (credentials.length === 0) return "No provider credentials"
   const lowest = lowestLeft(credentials)
@@ -54,7 +54,7 @@ export function quotaSummary(row: NodeCredentials | undefined): string | null {
 
 /** Why a machine needs its owner: a version unlike the hub's, a spent or low quota, or credentials that failed to read. */
 export function attention(skew: string | null, row: NodeCredentials | undefined): string[] {
-  const states = new Set<Credential["state"]>(row?.credentials?.providers.flatMap((provider) => provider.credentials.map((credential) => credential.state)))
+  const states = new Set<Credential["state"]>(row?.credentials?.providers.flatMap((provider) => provider.accounts.map((credential) => credential.state)))
   return [
     skew,
     states.has("spent") && CREDENTIAL_SPENT,

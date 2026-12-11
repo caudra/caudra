@@ -2475,7 +2475,7 @@ mod tests {
             .server
             .links()
             .unwrap()
-            .hub_credentials()
+            .hub_provider_accounts()
             .changes();
         lending.borrow_and_update();
 

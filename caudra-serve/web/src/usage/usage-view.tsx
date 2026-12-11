@@ -424,7 +424,7 @@ function QuotaCard({ only, active, included }: { only?: NodeId; active: boolean;
   const { nodes } = useFleetCredentials(active, only)
   const lowest = (nodes ?? [])
     .filter((row) => included.includes(row.node))
-    .flatMap((row) => (row.credentials?.providers ?? []).flatMap((provider) => provider.credentials.map((credential) => ({ row, credential }))))
+    .flatMap((row) => (row.credentials?.providers ?? []).flatMap((provider) => provider.accounts.map((credential) => ({ row, credential }))))
     .reduce<{ node: NodeId; label: string; name: string; left: number } | null>((least, { row, credential }) => {
       const left = lowestLeft([credential])
       return left === null || (least !== null && least.left <= left) ? least : { node: row.node, label: row.label, name: credentialName(credential), left }

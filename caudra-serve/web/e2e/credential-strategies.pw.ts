@@ -8,9 +8,9 @@ import { dropped, moveLabel } from "../src/credentials/reorder-list"
 
 const exec = promisify(execFile)
 const PAGE = "/nodes/self/credentials"
-const CREDENTIALS = "/api/n/self/manage/credentials"
-const PROVIDER = "/api/n/self/manage/credentials/anthropic"
-const REFRESH = "/api/n/self/manage/credentials/refresh"
+const CREDENTIALS = "/api/n/self/manage/provider-accounts"
+const PROVIDER = "/api/n/self/manage/provider-accounts/anthropic"
+const REFRESH = "/api/n/self/manage/provider-accounts/refresh"
 const ACCEPTED = 202
 const STALE = 412
 const WORK = "work"
@@ -29,7 +29,7 @@ interface Pool {
 
 function credential(name: string, used: number, hub?: string) {
   return {
-    name, ...(hub && { hub_credential: hub }), kind: "subscription", state: "healthy", pinned: false, orderable: hub === undefined, fallback: false,
+    name, ...(hub && { hub_provider_account: hub }), kind: "subscription", state: "healthy", pinned: false, orderable: hub === undefined, fallback: false,
     takes_fallback: false, plan: "max", left_percent: 100 - used, windows: [{ label: "5h", used_percent: used, resets_at: null }],
     observed_at: null, reading_age_secs: 30, rate_limited_until: null,
   }
@@ -43,9 +43,9 @@ function listing(pool: Pool) {
     across: [],
     providers: [{
       provider: "anthropic", name: "Anthropic", auto: pool.selection === "auto", overridden: false, locked_by: null, strategy: pool.strategy,
-      switch_below: 5, prefer_below: 20, windows: null, next: { credential: pool.order[LIST_FIRST]!, exhausted: false },
+      switch_below: 5, prefer_below: 20, windows: null, next: { provider_account: pool.order[LIST_FIRST]!, exhausted: false },
       selection: pool.selection, effective_selection: pool.selection,
-      credentials: credentials.map((listed) => ({ ...listed, pin: listed.name, pinnable: true, pinned: listed.name === pool.selection })),
+      accounts: credentials.map((listed) => ({ ...listed, pin: listed.name, pinnable: true, pinned: listed.name === pool.selection })),
     }],
   }
 }
@@ -79,7 +79,7 @@ test("a strategy, a keyboard reorder and a pin taken back each save as one chang
   await signIn(page)
   await page.goto(PAGE)
   const card = page.getByRole("region", { name: "Anthropic" })
-  await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ credential: WORK, exhausted: false }))
+  await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ provider_account: WORK, exhausted: false }))
   await expect(card.getByTestId("quota-tick")).toHaveCount(6)
 
   await card.getByText(STRATEGY_LABELS.ordered).click()
@@ -96,7 +96,7 @@ test("a strategy, a keyboard reorder and a pin taken back each save as one chang
   await expect(card.getByTestId("reorder-announcement")).toHaveText(dropped(WORK, 1, 2))
   await expect(card.getByRole("button", { name: moveLabel(WORK, 1, 2) })).toBeFocused()
   await page.getByTestId("credentials-save").click()
-  await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ credential: HOME, exhausted: false }))
+  await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ provider_account: HOME, exhausted: false }))
 
   await card.getByTestId("selection-pinned").click()
   await expect(card.getByTestId("pinned-credential")).toBeVisible()
@@ -130,7 +130,7 @@ test.describe("on a phone", () => {
     await expect(page.getByTestId("credentials-saved")).toHaveText(CREDENTIALS_SAVED)
 
     expect(changes).toEqual([{ order: [HOME, WORK] }])
-    await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ credential: HOME, exhausted: false }))
+    await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ provider_account: HOME, exhausted: false }))
   })
 
   test("the threshold slider and the number fields move together", async ({ page }) => {

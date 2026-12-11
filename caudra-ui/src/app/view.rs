@@ -31,8 +31,8 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 
-use super::credentials::credential_chip;
 use super::permission_editor::LOCAL_SOURCE_NOTICE;
+use super::provider_accounts::provider_account_chip;
 use super::tooltip::ChordTopic;
 use super::{App, Mode};
 
@@ -680,7 +680,7 @@ impl App {
         render_if_open!(self.session_picker);
         render_if_open!(self.session_relocation_picker);
         render_if_open!(self.worktree_picker);
-        render_if_open!(self.credentials_modal);
+        render_if_open!(self.providers_modal);
         if !self.question_form.is_open() {
             render_if_open!(self.mode_submission);
             render_if_open!(self.update_prompt);
@@ -754,7 +754,7 @@ impl App {
                 clock_format: self.ui_config.clock_format,
                 lifetime: self.lifetime_usage.as_ref(),
                 project: self.project_usage.as_ref(),
-                credentials: &self.usage_credentials,
+                provider_accounts: &self.usage_provider_accounts,
                 warming: self
                     .warming_summary
                     .as_ref()
@@ -975,7 +975,7 @@ impl App {
                     offline: decisions.status().reachable == Some(false),
                 })
             }),
-            credential: credential_chip(
+            provider_account: provider_account_chip(
                 self.routed_provider_account.as_ref(),
                 &self.state.model.provider,
             ),

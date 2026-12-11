@@ -48,7 +48,7 @@ import type { Envelope, SettingField, Stored } from "@/settings/api"
 
 const GPU = testNodeId("gpu")
 const ROW = { id: GPU, label: "gpu" }
-const BUSY = new Refused("busy", 503, { error: "busy", kind: "credentials_busy" })
+const BUSY = new Refused("busy", 503, { error: "busy", kind: "provider_accounts_busy" })
 const OFFLINE = new Refused("This node is paired but not linked now", 503)
 const NO_ANSWER = new TypeError("Failed to fetch")
 const DRAINING = new Refused("The server is shutting down", 503, { error: "draining", kind: "shutting_down" })
@@ -223,8 +223,8 @@ test("a reset says it removes the key, and names a default only where the node s
 
 test("a strategy goes only to a node that says it takes credential changes", async () => {
   const strategy = strategyOperation(SOURCE, PROVIDER)
-  expect(await bulkPort(strategy, clients(["credentials.read"], themed(null)), instantly).read(GPU)).toEqual({ state: "not_attempted", reason: READ_ONLY_CREDENTIALS })
-  expect((await bulkPort(strategy, clients(["credentials.read", "credentials.write"], themed(null)), instantly).read(GPU)).state).toBe("ready")
+  expect(await bulkPort(strategy, clients(["provider_accounts.read"], themed(null)), instantly).read(GPU)).toEqual({ state: "not_attempted", reason: READ_ONLY_CREDENTIALS })
+  expect((await bulkPort(strategy, clients(["provider_accounts.read", "provider_accounts.write"], themed(null)), instantly).read(GPU)).state).toBe("ready")
 })
 
 const providerRead = (key: string): ReadyItem => ({ key, label: key, state: "ready", fit: "change", view: { before: "", after: "", effective: null, applies: null }, patch: { strategy: "ordered" } })

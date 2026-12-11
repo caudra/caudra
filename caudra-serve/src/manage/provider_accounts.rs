@@ -1,13 +1,13 @@
-//! `GET manage/credentials`: every provider credential `/credentials` in the node's
+//! `GET manage/provider_accounts`: every provider account `/provider_accounts` in the node's
 //! TUI lists, with where its quota stands and how Auto chooses among them,
-//! and `POST manage/credentials/refresh`, which asks every subscription whose
-//! reading is [`reading_due`] for a new one, as opening `/credentials` there
-//! does, and answers before they do. `PATCH manage/credentials/{provider}`
-//! changes how Auto chooses among a provider's credentials, and `PUT
-//! manage/credentials/switching` the providers it moves a conversation across,
+//! and `POST manage/provider_accounts/refresh`, which asks every subscription whose
+//! reading is [`reading_due`] for a new one, as opening `/provider_accounts` there
+//! does, and answers before they do. `PATCH manage/provider_accounts/{provider}`
+//! changes how Auto chooses among a provider's accounts, and `PUT
+//! manage/provider accounts/switching` the providers it moves a conversation across,
 //! each against the revision the list was read at, in `If-Match`. The list
 //! never carries a credential, a masked key, an environment variable, or an
-//! credential's email or id at its provider.
+//! provider account's email or id at its provider.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,14 +49,14 @@ use crate::Access;
 use crate::node::NodeState;
 use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 
-pub(crate) const CREDENTIALS_PATH: &str = "/manage/credentials";
-pub(crate) const CREDENTIALS_REFRESH_PATH: &str = "/manage/credentials/refresh";
-pub(crate) const PROVIDER_PATH: &str = "/manage/credentials/{provider}";
-pub(crate) const SWITCHING_PATH: &str = "/manage/credentials/switching";
+pub(crate) const PROVIDER_ACCOUNTS_PATH: &str = "/manage/provider-accounts";
+pub(crate) const PROVIDER_ACCOUNTS_REFRESH_PATH: &str = "/manage/provider-accounts/refresh";
+pub(crate) const PROVIDER_PATH: &str = "/manage/provider-accounts/{provider}";
+pub(crate) const SWITCHING_PATH: &str = "/manage/provider-accounts/switching";
 /// The operations [`super::Capabilities`] lists for these routes.
-pub(super) const READ_OPERATION: &str = "credentials.read";
-pub(super) const REFRESH_OPERATION: &str = "credentials.refresh";
-pub(super) const WRITE_OPERATION: &str = "credentials.write";
+pub(super) const READ_OPERATION: &str = "provider_accounts.read";
+pub(super) const REFRESH_OPERATION: &str = "provider_accounts.refresh";
+pub(super) const WRITE_OPERATION: &str = "provider_accounts.write";
 /// What a write may change, which the hub's audit names without the values.
 pub(super) const WRITE_FIELDS: [&str; 9] = [
     SELECTION_FIELD,
@@ -80,15 +80,15 @@ const LEND_ONLY_FIELD: &str = "lend_only";
 const PROVIDERS_FIELD: &str = "providers";
 const KEYS_SEPARATOR: &str = ",";
 const SELECTION_SEPARATOR: char = ':';
-const REVISION_REQUIRED: &str = "Send the revision the credentials were read at in If-Match";
+const REVISION_REQUIRED: &str = "Send the revision the provider accounts were read at in If-Match";
 const STALE: &str =
-    "The credentials changed since they were read. Read them again and make the change again";
+    "The provider accounts changed since they were read. Read them again and make the change again";
 const INVALID_BODY: &str = "Send any of selection, strategy, switch_below, prefer_below, windows, order, fallback and lend_only";
 const INVALID_ORDER_BODY: &str = "Send {\"providers\": [...]}, the providers first to last";
-const INVALID_SELECTION: &str = "Send auto, or the pin of one of the provider's credentials";
+const INVALID_SELECTION: &str = "Send auto, or the pin of one of the provider's accounts";
 const UNKNOWN_PROVIDER_KIND: &str = "unknown_provider";
-const UNKNOWN_CREDENTIAL_KIND: &str = "unknown_credential";
-const HUB_CREDENTIAL_KIND: &str = "hub_credential";
+const UNKNOWN_PROVIDER_ACCOUNT_KIND: &str = "unknown_provider_account";
+const HUB_PROVIDER_ACCOUNT_KIND: &str = "hub_provider_account";
 const NOT_ORDERABLE_KIND: &str = "not_orderable";
 const SIGNED_OUT_KIND: &str = "signed_out";
 const NOT_A_KEY_KIND: &str = "not_a_key";
@@ -96,52 +96,54 @@ const LEND_ONLY_KIND: &str = "lend_only";
 const PINNED_KIND: &str = "pinned";
 const HUB_UNREACHABLE_KIND: &str = "hub_unreachable";
 const TOO_FEW_PROVIDERS_KIND: &str = "too_few_providers";
-const BUSY: &str = "Another Caudra process on the node is changing its credentials. Try again";
-const BUSY_KIND: &str = "credentials_busy";
-const PARTLY_SAVED: &str = "The node saved the change except the selection, and could not undo the rest. Read the credentials again";
+const BUSY: &str =
+    "Another Caudra process on the node is changing its provider accounts. Try again";
+const BUSY_KIND: &str = "provider_accounts_busy";
+const PARTLY_SAVED: &str = "The node saved the change except the selection, and could not undo the rest. Read the provider accounts again";
 const PARTLY_SAVED_KIND: &str = "partly_saved";
-const SELECTIONS_UNREADABLE: &str = "The node could not read which credential each provider uses";
+const SELECTIONS_UNREADABLE: &str =
+    "The node could not read which provider account each provider uses";
 const SELECTIONS_UNREADABLE_KIND: &str = "selections_unreadable";
-const UNREADABLE: &str = "This node's providers.toml does not load, so its credentials cannot be changed here. Fix it on the node";
+const UNREADABLE: &str = "This node's providers.toml does not load, so its provider accounts cannot be changed here. Fix it on the node";
 const UNREADABLE_KIND: &str = "providers_unreadable";
 const PENDING: &str = "This node's providers.toml waits for a format upgrade. Run caudra once on the node, then try again";
 const PENDING_KIND: &str = "migration_pending";
 const LOCK_UNAVAILABLE: &str = "This node could not lock its providers.toml against other editors, so nothing was saved. Try again";
 const WRITE_FAILED: &str = "The node could not save the change";
-const NOT_SAVED: &str = "credential change not saved";
+const NOT_SAVED: &str = "provider account change not saved";
 const FULL_PERCENT: f32 = 100.0;
 /// What a provider's error logs say, which never quote the provider's
-/// answer: it may echo a credential or a credential's email.
-const LEFT_OUT: &str = "provider left out of the credentials list";
+/// answer: it may echo a credential or a provider account's email.
+const LEFT_OUT: &str = "provider left out of the provider accounts list";
 const NO_NEW_READING: &str = "no new quota reading";
 const NOT_TOLD: &str = "a hub was not told a quota reading";
 const MILLIS_PER_SECOND: u64 = 1_000;
 /// A reading this fresh is kept when a refresh asks again, so a page opened
-/// again and again stays clear of a provider's usage limit, as `/credentials`
+/// again and again stays clear of a provider's usage limit, as `/provider_accounts`
 /// in the TUI does.
 const FRESH_READING: Duration = Duration::from_secs(60);
 
-/// Where the credentials and their quota readings come from.
+/// Where the provider accounts and their quota readings come from.
 pub(crate) trait PoolSource: Send + Sync {
-    /// Every listed provider's credentials. Blocks on storage.
+    /// Every listed provider's accounts. Blocks on storage.
     fn pools(&self) -> Vec<ProviderPool>;
     /// What a remote editor reads, at one revision. Blocks on storage and on
-    /// another process's credential edit.
+    /// another process's provider account edit.
     fn editable(&self, dir: &StateDir) -> Result<Editable, PoolChangeError>;
-    /// Asks the provider for the credential's quota and records what it
+    /// Asks the provider for the provider account's quota and records what it
     /// reports. Blocks until the provider answers.
-    fn read_quota(&self, provider: &str, credential: &str) -> Result<(), AgentError>;
-    /// Asks the provider for the usage limits of `credential` alone, outside
+    fn read_quota(&self, provider: &str, provider_account: &str) -> Result<(), AgentError>;
+    /// Asks the provider for the usage limits of `provider_account` alone, outside
     /// every pool, `None` when the provider reports none. Blocks until the
     /// provider answers.
     fn read_vault_quota(
         &self,
-        credential: &ResolvedProviderAccount,
+        provider_account: &ResolvedProviderAccount,
     ) -> Result<Option<ProviderUsage>, AgentError>;
-    /// Tells the hub that lends the credential the windows this process holds
+    /// Tells the hub that lends the provider account the windows this process holds
     /// of it, read however long ago.
-    fn tell_hub(&self, provider: &str, credential: &str) -> Result<(), AgentError>;
-    /// Makes `change` to `provider`'s credentials while they are still at
+    fn tell_hub(&self, provider: &str, provider_account: &str) -> Result<(), AgentError>;
+    /// Makes `change` to `provider`'s provider accounts while they are still at
     /// `expected`. Blocks on storage.
     fn change(
         &self,
@@ -151,7 +153,7 @@ pub(crate) trait PoolSource: Send + Sync {
         change: &PoolChange,
     ) -> Result<PoolChanged, PoolChangeError>;
     /// Sets the providers Auto moves a conversation across while the
-    /// credentials are still at `expected`, answering the revision after.
+    /// provider accounts are still at `expected`, answering the revision after.
     fn change_across(
         &self,
         dir: &StateDir,
@@ -174,7 +176,7 @@ pub(crate) struct Editable {
     pub across: Vec<String>,
 }
 
-/// The credentials the TUI's `/credentials` reads, in the providers' registry.
+/// The provider accounts the TUI's `/provider_accounts` reads, in the providers' registry.
 struct Registry;
 
 impl PoolSource for Registry {
@@ -222,10 +224,10 @@ impl PoolSource for Registry {
         })
     }
 
-    fn read_quota(&self, provider: &str, credential: &str) -> Result<(), AgentError> {
+    fn read_quota(&self, provider: &str, provider_account: &str) -> Result<(), AgentError> {
         future::block_on(fetch_provider_account_usage(
             provider,
-            credential,
+            provider_account,
             Timeouts::default(),
         ))
         .map(drop)
@@ -233,13 +235,13 @@ impl PoolSource for Registry {
 
     fn read_vault_quota(
         &self,
-        credential: &ResolvedProviderAccount,
+        provider_account: &ResolvedProviderAccount,
     ) -> Result<Option<ProviderUsage>, AgentError> {
-        future::block_on(fetch_quota(credential, Timeouts::default()))
+        future::block_on(fetch_quota(provider_account, Timeouts::default()))
     }
 
-    fn tell_hub(&self, provider: &str, credential: &str) -> Result<(), AgentError> {
-        report_reading_to_hub(provider, credential)
+    fn tell_hub(&self, provider: &str, provider_account: &str) -> Result<(), AgentError> {
+        report_reading_to_hub(provider, provider_account)
     }
 
     fn change(
@@ -264,7 +266,7 @@ impl PoolSource for Registry {
 
 #[cfg(test)]
 pub(crate) fn source(access: &Access) -> Arc<dyn PoolSource> {
-    access.credentials.clone().unwrap_or_else(registry)
+    access.provider_accounts.clone().unwrap_or_else(registry)
 }
 
 #[cfg(not(test))]
@@ -272,18 +274,18 @@ pub(crate) fn source(_: &Access) -> Arc<dyn PoolSource> {
     registry()
 }
 
-/// The credentials of this machine's providers' registry.
+/// The provider accounts of this machine's providers' registry.
 pub(crate) fn registry() -> Arc<dyn PoolSource> {
     Arc::new(Registry)
 }
 
-pub(crate) struct Credentials {
+pub(crate) struct ProviderAccountPools {
     source: Arc<dyn PoolSource>,
     refreshing: AtomicBool,
     pub logins: Logins,
 }
 
-impl Credentials {
+impl ProviderAccountPools {
     pub(crate) fn new(source: Arc<dyn PoolSource>) -> Self {
         Self {
             source,
@@ -318,26 +320,26 @@ pub(crate) fn reading_due(read_at_ms: u64, now_ms: u64) -> bool {
 /// that restarted since holds none of them.
 fn read_subscriptions(source: &dyn PoolSource) {
     let pools = source.pools();
-    for (provider, credential) in subscriptions(&pools, now_millis()) {
-        if let Err(error) = source.read_quota(&provider, &credential) {
+    for (provider, provider_account) in subscriptions(&pools, now_millis()) {
+        if let Err(error) = source.read_quota(&provider, &provider_account) {
             tracing::warn!(
                 %provider,
-                %credential,
+                %provider_account,
                 kind = error.kind(),
                 status = error.status(),
                 "{NO_NEW_READING}"
             );
         }
     }
-    for (provider, credential) in borrowed(&pools) {
-        if let Err(error) = source.tell_hub(&provider, &credential) {
-            tracing::warn!(%provider, %credential, kind = error.kind(), "{NOT_TOLD}");
+    for (provider, provider_account) in borrowed(&pools) {
+        if let Err(error) = source.tell_hub(&provider, &provider_account) {
+            tracing::warn!(%provider, %provider_account, kind = error.kind(), "{NOT_TOLD}");
         }
     }
 }
 
 /// Lets the next refresh start once this one ends, however it ends.
-struct Refreshing(Arc<Credentials>);
+struct Refreshing(Arc<ProviderAccountPools>);
 
 impl Drop for Refreshing {
     fn drop(&mut self) {
@@ -347,11 +349,11 @@ impl Drop for Refreshing {
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
-pub(crate) struct CredentialsList {
+pub(crate) struct ProviderAccountsList {
     /// What a write names in `If-Match`: `providers.toml` and every saved
     /// selection.
     pub revision: String,
-    pub providers: Vec<ProviderCredentials>,
+    pub providers: Vec<ProviderAccounts>,
     /// The providers Auto moves a conversation across once every
     /// subscription of its own is spent, first to last. Empty keeps every
     /// conversation on its provider.
@@ -362,22 +364,22 @@ pub(crate) struct CredentialsList {
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
-pub(crate) struct ProviderCredentials {
+pub(crate) struct ProviderAccounts {
     /// The provider's id, such as `anthropic`.
     pub provider: String,
     pub name: String,
-    /// Auto chooses the credential in the serving process, else one is pinned.
+    /// Auto chooses the provider account in the serving process, else one is pinned.
     pub auto: bool,
     /// The saved selection, as a change's `selection` names it: `auto`, an
-    /// credential's name, or `hub:HUB/CREDENTIAL` for a hub's credential.
+    /// provider account's name, or `hub:HUB/PROVIDER_ACCOUNT` for a hub's provider account.
     pub selection: String,
     /// The selection the serving process uses, named as `selection` is,
-    /// which `--credential` or `CAUDRA_CREDENTIAL` may hold apart from it.
+    /// which `--provider_account` or `CAUDRA_ACCOUNT` may hold apart from it.
     pub effective_selection: String,
-    /// The selection comes from `--credential` or `CAUDRA_CREDENTIAL`.
+    /// The selection comes from `--provider_account` or `CAUDRA_ACCOUNT`.
     pub overridden: bool,
-    /// What `--credential` or `CAUDRA_CREDENTIAL` chose for the serving process,
-    /// as `PROVIDER:CREDENTIAL` or `PROVIDER:auto`, which a saved selection
+    /// What `--provider_account` or `CAUDRA_ACCOUNT` chose for the serving process,
+    /// as `PROVIDER:PROVIDER_ACCOUNT` or `PROVIDER:auto`, which a saved selection
     /// does not change there until it runs without them.
     pub locked_by: Option<String>,
     pub strategy: SwitchStrategy,
@@ -385,37 +387,37 @@ pub(crate) struct ProviderCredentials {
     pub prefer_below: u8,
     /// The windows the thresholds watch, `None` for every window.
     pub windows: Option<Vec<QuotaWindowName>>,
-    /// The credential Auto gives a new conversation now, for any model,
-    /// `None` while no credential is usable.
+    /// The provider account Auto gives a new conversation now, for any model,
+    /// `None` while no provider account is usable.
     pub next: Option<Next>,
-    pub credentials: Vec<Credential>,
+    pub accounts: Vec<ProviderAccount>,
 }
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
 pub(crate) struct Next {
-    pub credential: String,
+    pub provider_account: String,
     /// It is spent, so a new conversation waits for its quota to reset.
     pub exhausted: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
-pub(crate) struct Credential {
+pub(crate) struct ProviderAccount {
     pub name: String,
-    /// The hub's own name for a credential the hub lends, which the page
+    /// The hub's own name for a provider account the hub lends, which the page
     /// shows as `work (hub)`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hub_credential: Option<String>,
+    pub hub_provider_account: Option<String>,
     pub kind: Kind,
-    pub state: CredentialState,
+    pub state: ProviderAccountState,
     /// The serving process uses it.
     pub pinned: bool,
     /// What a change's `selection` names to pin it.
     pub pin: Option<String>,
     /// Signed in, or lent by a hub that lends it now, so a pin may name it.
     pub pinnable: bool,
-    /// Its place in the order can change. A hub's credential and a key no
+    /// Its place in the order can change. A hub's provider account and a key no
     /// `providers.toml` entry names are tried after every one that can.
     pub orderable: bool,
     /// A key Auto may move a conversation onto once every subscription is spent.
@@ -423,7 +425,7 @@ pub(crate) struct Credential {
     /// A saved key, whose `fallback` a write may change.
     pub takes_fallback: bool,
     /// This machine's own sessions never use it. A write may clear it on
-    /// an `orderable` credential.
+    /// an `orderable` provider account.
     pub lend_only: bool,
     /// Saved by `caudra auth login`, so a write may make it lend only.
     pub takes_lend_only: bool,
@@ -451,12 +453,12 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize))]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum CredentialState {
+pub(crate) enum ProviderAccountState {
     Healthy,
     Low,
     Spent,
     SignedOut,
-    /// A hub credential with no lease while its hub is unreachable.
+    /// A hub provider account with no lease while its hub is unreachable.
     HubUnreachable,
 }
 
@@ -470,12 +472,12 @@ pub(crate) struct Window {
     pub resets_at: Option<Timestamp>,
 }
 
-/// A change of one provider's credentials. Each field left out keeps what is
+/// A change of one provider's accounts. Each field left out keeps what is
 /// there.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
-    /// `auto`, or the credential to pin as its `pin` names it.
+    /// `auto`, or the provider account to pin as its `pin` names it.
     #[serde(default)]
     selection: Option<String>,
     #[serde(default)]
@@ -487,7 +489,7 @@ struct Patch {
     /// `null` watches every window.
     #[serde(default, deserialize_with = "sent")]
     windows: Option<Option<Vec<QuotaWindowName>>>,
-    /// Every saved credential, first to last.
+    /// Every saved provider account, first to last.
     #[serde(default)]
     order: Option<Vec<String>>,
     #[serde(default)]
@@ -514,7 +516,7 @@ impl Patch {
         .collect()
     }
 
-    /// `None` when `selection` names no credential.
+    /// `None` when `selection` names no provider account.
     fn into_change(self) -> Option<PoolChange> {
         let selection = match self.selection {
             Some(selection) => Some(selection.parse().ok()?),
@@ -551,7 +553,7 @@ pub(crate) struct Changed {
     pub revision: String,
     /// When the serving process follows the change: at once, for a new
     /// session (the providers to move across, which a running one keeps), or
-    /// for a selection that `--credential` or `CAUDRA_CREDENTIAL` overrides there,
+    /// for a selection that `--provider_account` or `CAUDRA_ACCOUNT` overrides there,
     /// once it restarts without them. Every other process on the node
     /// follows a change of its own pools at its next request.
     pub applies: Applies,
@@ -559,23 +561,23 @@ pub(crate) struct Changed {
 
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route(CREDENTIALS_PATH, get(list))
-        .route(CREDENTIALS_REFRESH_PATH, post(refresh))
+        .route(PROVIDER_ACCOUNTS_PATH, get(list))
+        .route(PROVIDER_ACCOUNTS_REFRESH_PATH, post(refresh))
         .route(SWITCHING_PATH, put(change_across))
         .route(PROVIDER_PATH, patch(change))
 }
 
 async fn list(State(state): State<Arc<NodeState>>) -> Response {
-    let credentials = Arc::clone(&state.credentials);
+    let provider_accounts = Arc::clone(&state.provider_accounts);
     let listed = task::spawn_blocking(move || {
         let Editable {
             revision,
             pools,
             stored,
             across,
-        } = credentials.source.editable(&state.state_dir)?;
-        Ok::<_, PoolChangeError>(CredentialsList {
-            refreshing: credentials.refreshing.load(Ordering::Acquire),
+        } = provider_accounts.source.editable(&state.state_dir)?;
+        Ok::<_, PoolChangeError>(ProviderAccountsList {
+            refreshing: provider_accounts.refreshing.load(Ordering::Acquire),
             providers: listing(pools, &stored, now_millis()),
             across,
             revision,
@@ -586,13 +588,13 @@ async fn list(State(state): State<Arc<NodeState>>) -> Response {
         Ok(Ok(listed)) => with_etag(&listed.revision.clone(), Json(listed)),
         Ok(Err(error)) => unread(error),
         Err(error) => {
-            tracing::error!(%error, "the credentials list did not finish");
+            tracing::error!(%error, "the provider accounts list did not finish");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
 
-/// Why the credentials could not be read at one revision. A list that said
+/// Why the provider accounts could not be read at one revision. A list that said
 /// every provider is on Auto when the selections did not read would let a
 /// change overwrite them.
 fn unread(error: PoolChangeError) -> Response {
@@ -601,7 +603,7 @@ fn unread(error: PoolChangeError) -> Response {
             refused(StatusCode::SERVICE_UNAVAILABLE, BUSY, BUSY_KIND)
         }
         error => {
-            tracing::error!(%error, "the credentials list did not read");
+            tracing::error!(%error, "the provider accounts list did not read");
             refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 SELECTIONS_UNREADABLE,
@@ -632,13 +634,13 @@ async fn change(
         return refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             INVALID_SELECTION,
-            UNKNOWN_CREDENTIAL_KIND,
+            UNKNOWN_PROVIDER_ACCOUNT_KIND,
         );
     };
-    let credentials = Arc::clone(&state.credentials);
+    let provider_accounts = Arc::clone(&state.provider_accounts);
     let answered = task::spawn_blocking(move || {
         let committed = guard.commit(|| {
-            credentials
+            provider_accounts
                 .source
                 .change(&state.state_dir, &provider, &expected, &change)
         });
@@ -647,7 +649,7 @@ async fn change(
             Ok(Err(error)) => return refusal(&provider, error),
             Err(unmanaged) => return unmanaged.into_response(),
         };
-        tracing::info!(%provider, fields = named, "changed a provider's credentials for the hub");
+        tracing::info!(%provider, fields = named, "changed a provider's accounts for the hub");
         let applies = match selected && changed.overridden {
             true => Applies::Restart,
             false => Applies::Now,
@@ -681,10 +683,10 @@ async fn change_across(
             INVALID_BODY_KIND,
         );
     };
-    let credentials = Arc::clone(&state.credentials);
+    let provider_accounts = Arc::clone(&state.provider_accounts);
     let answered = task::spawn_blocking(move || {
         let committed = guard.commit(|| {
-            credentials
+            provider_accounts
                 .source
                 .change_across(&state.state_dir, &expected, &providers)
         });
@@ -714,7 +716,7 @@ fn audited(answered: Result<Response, JoinError>, fields: &[&str]) -> Response {
     let mut response = match answered {
         Ok(response) => response,
         Err(error) => {
-            tracing::error!(%error, "a credentials change did not finish");
+            tracing::error!(%error, "a provider accounts change did not finish");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     };
@@ -724,8 +726,8 @@ fn audited(answered: Result<Response, JoinError>, fields: &[&str]) -> Response {
     response
 }
 
-/// Why a change of `target`'s credentials changed nothing. A refusal names
-/// providers and credentials, never a credential, and an unreadable file is
+/// Why a change of `target`'s provider accounts changed nothing. A refusal names
+/// providers and provider accounts, never a credential, and an unreadable file is
 /// never quoted: its line may hold a key.
 fn refusal(target: &str, error: PoolChangeError) -> Response {
     let message = error.to_string();
@@ -738,11 +740,11 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
         PoolChangeError::UnknownProvider(_) => {
             refused(StatusCode::NOT_FOUND, &message, UNKNOWN_PROVIDER_KIND)
         }
-        PoolChangeError::UnknownProviderAccount { .. } => invalid(UNKNOWN_CREDENTIAL_KIND),
+        PoolChangeError::UnknownProviderAccount { .. } => invalid(UNKNOWN_PROVIDER_ACCOUNT_KIND),
         PoolChangeError::SignedOut { .. } => invalid(SIGNED_OUT_KIND),
         PoolChangeError::Unreachable { .. } => invalid(HUB_UNREACHABLE_KIND),
         PoolChangeError::TooFewProviders => invalid(TOO_FEW_PROVIDERS_KIND),
-        PoolChangeError::HubProviderAccount { .. } => invalid(HUB_CREDENTIAL_KIND),
+        PoolChangeError::HubProviderAccount { .. } => invalid(HUB_PROVIDER_ACCOUNT_KIND),
         PoolChangeError::NotOrderable { .. } | PoolChangeError::Repeated { .. } => {
             invalid(NOT_ORDERABLE_KIND)
         }
@@ -814,8 +816,8 @@ async fn refresh(
     State(state): State<Arc<NodeState>>,
     Extension(guard): Extension<ManageGuard>,
 ) -> Response {
-    let credentials = Arc::clone(&state.credentials);
-    match task::spawn_blocking(move || guard.commit(|| credentials.refresh())).await {
+    let provider_accounts = Arc::clone(&state.provider_accounts);
+    match task::spawn_blocking(move || guard.commit(|| provider_accounts.refresh())).await {
         Ok(Ok(())) => StatusCode::ACCEPTED.into_response(),
         Ok(Err(refusal)) => refusal.into_response(),
         Err(error) => {
@@ -825,13 +827,13 @@ async fn refresh(
     }
 }
 
-/// The providers with a credential, as they stand at `now_ms`, each with the
+/// The providers with a provider account, as they stand at `now_ms`, each with the
 /// selection `stored` saves for it.
 fn listing(
     pools: Vec<ProviderPool>,
     stored: &BTreeMap<String, SavedSelection>,
     now_ms: u64,
-) -> Vec<ProviderCredentials> {
+) -> Vec<ProviderAccounts> {
     pools
         .into_iter()
         .filter(|pool| !pool.pool.provider_accounts.is_empty())
@@ -843,20 +845,20 @@ fn listing(
             let effective_selection = pool
                 .provider_accounts
                 .iter()
-                .find(|credential| Some(credential.name.as_str()) == pinned)
+                .find(|provider_account| Some(provider_account.name.as_str()) == pinned)
                 .and_then(ProviderAccountStatus::pin)
                 .unwrap_or_else(|| SavedSelection::Own(pool.selection.clone()));
-            ProviderCredentials {
+            ProviderAccounts {
                 selection: stored
                     .get(&pool.provider)
                     .cloned()
                     .unwrap_or_default()
                     .to_string(),
                 effective_selection: effective_selection.to_string(),
-                credentials: pool
+                accounts: pool
                     .provider_accounts
                     .iter()
-                    .map(|credential| listed(credential, pinned, now_ms))
+                    .map(|provider_account| listed(provider_account, pinned, now_ms))
                     .collect(),
                 auto: pinned.is_none(),
                 locked_by: pool
@@ -870,7 +872,7 @@ fn listing(
                 prefer_below: pool.prefer_below,
                 windows: pool.windows,
                 next: pool.next.map(|NextUp { name, exhausted }| Next {
-                    credential: name,
+                    provider_account: name,
                     exhausted,
                 }),
             }
@@ -878,8 +880,12 @@ fn listing(
         .collect()
 }
 
-fn listed(credential: &ProviderAccountStatus, pinned: Option<&str>, now_ms: u64) -> Credential {
-    let kind = match credential.kind {
+fn listed(
+    provider_account: &ProviderAccountStatus,
+    pinned: Option<&str>,
+    now_ms: u64,
+) -> ProviderAccount {
+    let kind = match provider_account.kind {
         ProviderAccountKind::Subscription | ProviderAccountKind::HubSubscription => {
             Kind::Subscription
         }
@@ -890,31 +896,31 @@ fn listed(credential: &ProviderAccountStatus, pinned: Option<&str>, now_ms: u64)
         ProviderAccountKind::Keyless => Kind::Keyless,
         ProviderAccountKind::SignedOut | ProviderAccountKind::HubUnreachable => Kind::SignedOut,
     };
-    let state = match (credential.kind, kind, credential.tier) {
-        (ProviderAccountKind::HubUnreachable, ..) => CredentialState::HubUnreachable,
-        (_, Kind::SignedOut, _) => CredentialState::SignedOut,
-        (.., ProviderAccountTier::Healthy) => CredentialState::Healthy,
-        (.., ProviderAccountTier::Low) => CredentialState::Low,
-        (.., ProviderAccountTier::Spent) => CredentialState::Spent,
+    let state = match (provider_account.kind, kind, provider_account.tier) {
+        (ProviderAccountKind::HubUnreachable, ..) => ProviderAccountState::HubUnreachable,
+        (_, Kind::SignedOut, _) => ProviderAccountState::SignedOut,
+        (.., ProviderAccountTier::Healthy) => ProviderAccountState::Healthy,
+        (.., ProviderAccountTier::Low) => ProviderAccountState::Low,
+        (.., ProviderAccountTier::Spent) => ProviderAccountState::Spent,
     };
-    let observed = (credential.observed_at > 0).then_some(credential.observed_at);
-    let pin = credential.pin();
-    Credential {
-        name: credential.name.clone(),
-        hub_credential: credential.hub_provider_account.clone(),
+    let observed = (provider_account.observed_at > 0).then_some(provider_account.observed_at);
+    let pin = provider_account.pin();
+    ProviderAccount {
+        name: provider_account.name.clone(),
+        hub_provider_account: provider_account.hub_provider_account.clone(),
         kind,
         state,
-        pinned: pinned == Some(credential.name.as_str()),
-        pinnable: pinnable(credential) && !credential.lend_only && pin.is_some(),
+        pinned: pinned == Some(provider_account.name.as_str()),
+        pinnable: pinnable(provider_account) && !provider_account.lend_only && pin.is_some(),
         pin: pin.map(|pin| pin.to_string()),
-        orderable: orderable(credential),
-        fallback: credential.fallback,
-        takes_fallback: takes_fallback(credential),
-        lend_only: credential.lend_only,
-        takes_lend_only: takes_lend_only(credential),
-        plan: credential.identity.plan.clone(),
-        left_percent: credential.left_percent,
-        windows: credential
+        orderable: orderable(provider_account),
+        fallback: provider_account.fallback,
+        takes_fallback: takes_fallback(provider_account),
+        lend_only: provider_account.lend_only,
+        takes_lend_only: takes_lend_only(provider_account),
+        plan: provider_account.identity.plan.clone(),
+        left_percent: provider_account.left_percent,
+        windows: provider_account
             .windows
             .iter()
             .map(|reading| window(reading, now_ms))
@@ -922,7 +928,7 @@ fn listed(credential: &ProviderAccountStatus, pinned: Option<&str>, now_ms: u64)
         observed_at: observed.and_then(timestamp),
         reading_age_secs: observed
             .map(|observed_at| now_ms.saturating_sub(observed_at) / MILLIS_PER_SECOND),
-        rate_limited_until: credential.blocked_until.and_then(timestamp),
+        rate_limited_until: provider_account.blocked_until.and_then(timestamp),
     }
 }
 
@@ -936,32 +942,34 @@ fn window(reading: &QuotaWindow, now_ms: u64) -> Window {
 
 /// Every signed-in subscription, a hub's included, whose reading the node
 /// tells that hub and is [`reading_due`] at `now_ms`, as `(provider,
-/// credential)`. Keys report no quota to ask for.
+/// provider account)`. Keys report no quota to ask for.
 fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
             pool.provider_accounts
                 .iter()
-                .filter(move |credential| {
-                    (credential.reads_own_quota()
-                        || credential.kind == ProviderAccountKind::HubSubscription)
-                        && reading_due(credential.read_at, now_ms)
+                .filter(move |provider_account| {
+                    (provider_account.reads_own_quota()
+                        || provider_account.kind == ProviderAccountKind::HubSubscription)
+                        && reading_due(provider_account.read_at, now_ms)
                 })
-                .map(|credential| (pool.provider.clone(), credential.name.clone()))
+                .map(|provider_account| (pool.provider.clone(), provider_account.name.clone()))
         })
         .collect()
 }
 
-/// Every subscription a hub lends, as `(provider, credential)`.
+/// Every subscription a hub lends, as `(provider, provider_account)`.
 fn borrowed(pools: &[ProviderPool]) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
             pool.provider_accounts
                 .iter()
-                .filter(|credential| credential.kind == ProviderAccountKind::HubSubscription)
-                .map(|credential| (pool.provider.clone(), credential.name.clone()))
+                .filter(|provider_account| {
+                    provider_account.kind == ProviderAccountKind::HubSubscription
+                })
+                .map(|provider_account| (pool.provider.clone(), provider_account.name.clone()))
         })
         .collect()
 }
@@ -1015,9 +1023,9 @@ mod tests {
     const REFRESHING_FIELD: &str = "refreshing";
     const FRESH_AGE_SECS: u64 = 30;
     const MINUTE_MS: u64 = 60_000;
-    /// Every field a credential lists. One more is a decision to review, as
+    /// Every field a provider account lists. One more is a decision to review, as
     /// none may carry a credential.
-    const CREDENTIAL_FIELDS: [&str; 17] = [
+    const PROVIDER_ACCOUNT_FIELDS: [&str; 17] = [
         "fallback",
         "kind",
         "left_percent",
@@ -1047,7 +1055,7 @@ mod tests {
     const AUTO: &str = "auto";
     const ACROSS: [&str; 2] = ["anthropic", "openai"];
 
-    /// A provider and one of its credentials, by name.
+    /// A provider and one of its provider accounts, by name.
     type Named = (String, String);
 
     struct Fixture {
@@ -1084,11 +1092,11 @@ mod tests {
             })
         }
 
-        fn read_quota(&self, provider: &str, credential: &str) -> Result<(), AgentError> {
+        fn read_quota(&self, provider: &str, provider_account: &str) -> Result<(), AgentError> {
             self.asked
                 .lock()
                 .unwrap()
-                .send((provider.to_owned(), credential.to_owned()))
+                .send((provider.to_owned(), provider_account.to_owned()))
                 .unwrap();
             Ok(())
         }
@@ -1100,11 +1108,11 @@ mod tests {
             Ok(None)
         }
 
-        fn tell_hub(&self, provider: &str, credential: &str) -> Result<(), AgentError> {
+        fn tell_hub(&self, provider: &str, provider_account: &str) -> Result<(), AgentError> {
             self.told
                 .lock()
                 .unwrap()
-                .send((provider.to_owned(), credential.to_owned()))
+                .send((provider.to_owned(), provider_account.to_owned()))
                 .unwrap();
             Ok(())
         }
@@ -1153,7 +1161,7 @@ mod tests {
         }
     }
 
-    fn credential(
+    fn provider_account(
         name: &str,
         kind: ProviderAccountKind,
         tier: ProviderAccountTier,
@@ -1207,7 +1215,7 @@ mod tests {
             observed_at: NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND,
             read_at: NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND,
             left_percent: Some(LEFT_PERCENT),
-            ..credential(
+            ..provider_account(
                 SUBSCRIPTION,
                 ProviderAccountKind::Subscription,
                 ProviderAccountTier::Healthy,
@@ -1217,7 +1225,7 @@ mod tests {
 
     fn pool(
         selection: ProviderAccountSelection,
-        credentials: Vec<ProviderAccountStatus>,
+        provider_accounts: Vec<ProviderAccountStatus>,
     ) -> PoolStatus {
         PoolStatus {
             provider: PROVIDER.to_owned(),
@@ -1227,7 +1235,7 @@ mod tests {
             switch_below: SWITCH_BELOW,
             prefer_below: PREFER_BELOW,
             windows: None,
-            provider_accounts: credentials,
+            provider_accounts,
             next: None,
         }
     }
@@ -1263,7 +1271,7 @@ mod tests {
             changed: Mutex::default(),
         });
         let server = TestServer::start_with_access(Access {
-            credentials: Some(Arc::clone(&fixture) as _),
+            provider_accounts: Some(Arc::clone(&fixture) as _),
             ..Access::default()
         });
         (server, was_asked, was_told, fixture)
@@ -1292,11 +1300,11 @@ mod tests {
         }
 
         fn list(&self) -> (Reply, Value) {
-            let reply = self
-                .server
-                .send(Method::GET, &self_path(CREDENTIALS_PATH), |request| {
-                    request.bearer_auth(&self.token)
-                });
+            let reply =
+                self.server
+                    .send(Method::GET, &self_path(PROVIDER_ACCOUNTS_PATH), |request| {
+                        request.bearer_auth(&self.token)
+                    });
             let body = serde_json::from_str(&reply.body).unwrap();
             (reply, body)
         }
@@ -1333,11 +1341,11 @@ mod tests {
         }
     }
 
-    fn with_hub_credential() -> Vec<PoolStatus> {
+    fn with_hub_provider_account() -> Vec<PoolStatus> {
         vec![pool(
             ProviderAccountSelection::Auto,
             vec![
-                credential(
+                provider_account(
                     SUBSCRIPTION,
                     ProviderAccountKind::Subscription,
                     ProviderAccountTier::Healthy,
@@ -1345,7 +1353,7 @@ mod tests {
                 ProviderAccountStatus {
                     hub_provider_account: Some(SUBSCRIPTION.to_owned()),
                     hub: Some(HUB.to_owned()),
-                    ..credential(
+                    ..provider_account(
                         HUB_SUBSCRIPTION,
                         ProviderAccountKind::HubSubscription,
                         ProviderAccountTier::Healthy,
@@ -1359,12 +1367,12 @@ mod tests {
         vec![pool(
             ProviderAccountSelection::Auto,
             vec![
-                credential(
+                provider_account(
                     SUBSCRIPTION,
                     ProviderAccountKind::Subscription,
                     ProviderAccountTier::Healthy,
                 ),
-                credential(
+                provider_account(
                     KEY,
                     ProviderAccountKind::EnvKey,
                     ProviderAccountTier::Healthy,
@@ -1373,9 +1381,9 @@ mod tests {
         )]
     }
 
-    #[test_case(Method::GET, CREDENTIALS_PATH ; "list")]
-    #[test_case(Method::POST, CREDENTIALS_REFRESH_PATH ; "refresh")]
-    fn credentials_need_a_sign_in(method: Method, path: &str) {
+    #[test_case(Method::GET, PROVIDER_ACCOUNTS_PATH ; "list")]
+    #[test_case(Method::POST, PROVIDER_ACCOUNTS_REFRESH_PATH ; "refresh")]
+    fn provider_accounts_need_a_sign_in(method: Method, path: &str) {
         let (server, _) = serving(both_kinds());
 
         let refused = server.send(method, &self_path(path), |request| request);
@@ -1384,27 +1392,27 @@ mod tests {
     }
 
     #[test]
-    fn credentials_list_no_credential() {
+    fn provider_accounts_list_no_provider_account() {
         let (server, _) = serving(both_kinds());
         let token = server.device_token();
 
-        let reply = server.send(Method::GET, &self_path(CREDENTIALS_PATH), |request| {
+        let reply = server.send(Method::GET, &self_path(PROVIDER_ACCOUNTS_PATH), |request| {
             request.bearer_auth(&token)
         });
 
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let body: Value = serde_json::from_str(&reply.body).unwrap();
-        let credentials = body["providers"][0]["credentials"].as_array().unwrap();
-        assert_eq!(credentials.len(), 2);
-        for credential in credentials {
-            let mut fields: Vec<&str> = credential
+        let provider_accounts = body["providers"][0]["accounts"].as_array().unwrap();
+        assert_eq!(provider_accounts.len(), 2);
+        for provider_account in provider_accounts {
+            let mut fields: Vec<&str> = provider_account
                 .as_object()
                 .unwrap()
                 .keys()
                 .map(String::as_str)
                 .collect();
             fields.sort_unstable();
-            assert_eq!(fields, CREDENTIAL_FIELDS);
+            assert_eq!(fields, PROVIDER_ACCOUNT_FIELDS);
         }
         for secret in [MASKED_KEY, ENV_VAR, EMAIL, SUBJECT] {
             assert!(!reply.body.contains(secret), "{secret} in {}", reply.body);
@@ -1412,7 +1420,7 @@ mod tests {
     }
 
     fn refreshing(server: &TestServer, token: &str) -> Value {
-        let listed = server.send(Method::GET, &self_path(CREDENTIALS_PATH), |request| {
+        let listed = server.send(Method::GET, &self_path(PROVIDER_ACCOUNTS_PATH), |request| {
             request.bearer_auth(token)
         });
         let body: Value = serde_json::from_str(&listed.body).unwrap();
@@ -1429,7 +1437,7 @@ mod tests {
 
         let reply = server.send(
             Method::POST,
-            &self_path(CREDENTIALS_REFRESH_PATH),
+            &self_path(PROVIDER_ACCOUNTS_REFRESH_PATH),
             |request| request.bearer_auth(&token),
         );
 
@@ -1443,7 +1451,7 @@ mod tests {
 
     #[test]
     fn refresh_asks_for_a_hub_subscriptions_reading() {
-        let lent = credential(
+        let lent = provider_account(
             HUB_SUBSCRIPTION,
             ProviderAccountKind::HubSubscription,
             ProviderAccountTier::Healthy,
@@ -1453,7 +1461,7 @@ mod tests {
 
         let reply = server.send(
             Method::POST,
-            &self_path(CREDENTIALS_REFRESH_PATH),
+            &self_path(PROVIDER_ACCOUNTS_REFRESH_PATH),
             |request| request.bearer_auth(&token),
         );
 
@@ -1464,7 +1472,7 @@ mod tests {
         );
     }
 
-    /// A provider that refuses every reading, saying what the credential is.
+    /// A provider that refuses every reading, saying what the provider account is.
     struct Refusing(Vec<PoolStatus>);
 
     impl PoolSource for Refusing {
@@ -1602,7 +1610,7 @@ mod tests {
 
         let reply = server.send(
             Method::POST,
-            &self_path(CREDENTIALS_REFRESH_PATH),
+            &self_path(PROVIDER_ACCOUNTS_REFRESH_PATH),
             |request| request.bearer_auth(&token),
         );
 
@@ -1630,7 +1638,7 @@ mod tests {
             NOW_MS,
         );
 
-        let expected = [ProviderCredentials {
+        let expected = [ProviderAccounts {
             provider: PROVIDER.to_owned(),
             name: DISPLAY.to_owned(),
             auto: false,
@@ -1643,11 +1651,11 @@ mod tests {
             prefer_below: PREFER_BELOW,
             windows: None,
             next: None,
-            credentials: vec![Credential {
+            accounts: vec![ProviderAccount {
                 name: SUBSCRIPTION.to_owned(),
-                hub_credential: None,
+                hub_provider_account: None,
                 kind: Kind::Subscription,
-                state: CredentialState::Healthy,
+                state: ProviderAccountState::Healthy,
                 pinned: true,
                 pin: Some(SUBSCRIPTION.to_owned()),
                 pinnable: true,
@@ -1678,16 +1686,16 @@ mod tests {
         assert_eq!(listed, expected);
     }
 
-    #[test_case(ProviderAccountKind::Subscription, ProviderAccountTier::Low, Kind::Subscription, CredentialState::Low ; "low_subscription")]
-    #[test_case(ProviderAccountKind::ConfigKey, ProviderAccountTier::Spent, Kind::ApiKey, CredentialState::Spent ; "spent_key")]
-    #[test_case(ProviderAccountKind::SignedOut, ProviderAccountTier::Healthy, Kind::SignedOut, CredentialState::SignedOut ; "signed_out")]
-    fn each_credential_says_its_kind_and_state(
+    #[test_case(ProviderAccountKind::Subscription, ProviderAccountTier::Low, Kind::Subscription, ProviderAccountState::Low ; "low_subscription")]
+    #[test_case(ProviderAccountKind::ConfigKey, ProviderAccountTier::Spent, Kind::ApiKey, ProviderAccountState::Spent ; "spent_key")]
+    #[test_case(ProviderAccountKind::SignedOut, ProviderAccountTier::Healthy, Kind::SignedOut, ProviderAccountState::SignedOut ; "signed_out")]
+    fn each_provider_account_says_its_kind_and_state(
         kind: ProviderAccountKind,
         tier: ProviderAccountTier,
         expected_kind: Kind,
-        expected_state: CredentialState,
+        expected_state: ProviderAccountState,
     ) {
-        let listed = listed(&credential(KEY, kind, tier), None, NOW_MS);
+        let listed = listed(&provider_account(KEY, kind, tier), None, NOW_MS);
 
         assert_eq!(
             (
@@ -1701,7 +1709,7 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_without_credentials_is_left_out() {
+    fn a_provider_without_provider_accounts_is_left_out() {
         let empty = ProviderPool {
             display: DISPLAY.to_owned(),
             pool: pool(ProviderAccountSelection::Auto, Vec::new()),
@@ -1748,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_makes_a_saved_credential_lend_only() {
+    fn a_change_makes_a_saved_provider_account_lend_only() {
         let managed = Managed::start(both_kinds());
         let revision = managed.revision();
 
@@ -1788,14 +1796,14 @@ mod tests {
         assert_eq!(managed.changes(), 0);
     }
 
-    #[test_case(json!({ "order": [SUBSCRIPTION, HUB_SUBSCRIPTION] }), HUB_CREDENTIAL_KIND ; "hub_slot_in_order")]
+    #[test_case(json!({ "order": [SUBSCRIPTION, HUB_SUBSCRIPTION] }), HUB_PROVIDER_ACCOUNT_KIND ; "hub_slot_in_order")]
     #[test_case(json!({ "switch_below": 30, "prefer_below": 20 }), INVALID_KIND ; "switch_above_prefer")]
     #[test_case(json!({ "prefer_below": 101 }), INVALID_KIND ; "prefer_above_full")]
-    #[test_case(json!({ "selection": "nobody" }), UNKNOWN_CREDENTIAL_KIND ; "pin_of_an_unknown_credential")]
+    #[test_case(json!({ "selection": "nobody" }), UNKNOWN_PROVIDER_ACCOUNT_KIND ; "pin_of_an_unknown_provider_account")]
     #[test_case(json!({ "fallback": { SUBSCRIPTION: true } }), NOT_A_KEY_KIND ; "fallback_on_a_subscription")]
-    #[test_case(json!({ "lend_only": { HUB_SUBSCRIPTION: true } }), NOT_ORDERABLE_KIND ; "lend_only_on_a_hub_credential")]
+    #[test_case(json!({ "lend_only": { HUB_SUBSCRIPTION: true } }), NOT_ORDERABLE_KIND ; "lend_only_on_a_hub_provider_account")]
     fn a_change_the_pool_cannot_take_is_refused(change: Value, kind: &str) {
-        let managed = Managed::start(with_hub_credential());
+        let managed = Managed::start(with_hub_provider_account());
         let revision = managed.revision();
 
         let (reply, body) = managed.change(Some(&revision), change);
@@ -1822,7 +1830,7 @@ mod tests {
         );
     }
 
-    /// `--credential` holds the serving process to its choice, so a saved pin
+    /// `--provider_account` holds the serving process to its choice, so a saved pin
     /// reaches it only once it runs without one.
     #[test]
     fn a_selection_the_process_overrides_applies_at_restart() {
@@ -1860,18 +1868,15 @@ mod tests {
         assert_eq!(tuned_body[APPLIES_FIELD], json!(Applies::Now));
     }
 
-    /// A hub's credential is pinned by its hub and the hub's own name, which
+    /// A hub's provider account is pinned by its hub and the hub's own name, which
     /// keep naming it however the pool names its slot.
     #[test_case(HUB_PIN, StatusCode::OK ; "by_its_hub_and_name")]
     #[test_case(HUB_SUBSCRIPTION, StatusCode::UNPROCESSABLE_ENTITY ; "by_the_pools_name")]
-    fn a_hub_credential_is_pinned_by_its_hub_and_name(selection: &str, status: StatusCode) {
+    fn a_hub_provider_account_is_pinned_by_its_hub_and_name(selection: &str, status: StatusCode) {
         let stored = BTreeMap::from([(PROVIDER.to_owned(), HUB_PIN.parse().unwrap())]);
-        let managed = Managed::storing(with_hub_credential(), stored);
+        let managed = Managed::storing(with_hub_provider_account(), stored);
         let (_, listed) = managed.list();
-        assert_eq!(
-            listed["providers"][0]["credentials"][1]["pin"],
-            json!(HUB_PIN)
-        );
+        assert_eq!(listed["providers"][0]["accounts"][1]["pin"], json!(HUB_PIN));
         assert_eq!(listed["providers"][0][SELECTION_FIELD_NAME], json!(HUB_PIN));
 
         let (reply, _) = managed.change(
@@ -1887,12 +1892,12 @@ mod tests {
     #[test]
     fn a_list_whose_selections_do_not_read_fails() {
         let server = TestServer::start_with_access(Access {
-            credentials: Some(Arc::new(Refusing(both_kinds()))),
+            provider_accounts: Some(Arc::new(Refusing(both_kinds()))),
             ..Access::default()
         });
         let token = server.device_token();
 
-        let reply = server.send(Method::GET, &self_path(CREDENTIALS_PATH), |request| {
+        let reply = server.send(Method::GET, &self_path(PROVIDER_ACCOUNTS_PATH), |request| {
             request.bearer_auth(&token)
         });
 
@@ -1924,7 +1929,7 @@ mod tests {
         assert_eq!(body[APPLIES_FIELD], json!(Applies::NewSession));
     }
 
-    /// Once every credential is spent, a new conversation still goes to one
+    /// Once every provider account is spent, a new conversation still goes to one
     /// and waits for its reset, which the list says.
     #[test]
     fn next_up_says_when_it_waits_for_a_reset() {
@@ -1948,7 +1953,7 @@ mod tests {
         assert_eq!(
             listed[0].next,
             Some(Next {
-                credential: SUBSCRIPTION.to_owned(),
+                provider_account: SUBSCRIPTION.to_owned(),
                 exhausted: true,
             })
         );

@@ -23,7 +23,7 @@ const UNREAD = "the node did not answer"
 
 afterEach(cleanup)
 
-const credential = (name: string, overrides: Partial<Credential> = {}): Credential => ({ ...PROVIDER.credentials[0]!, name, orderable: true, takes_fallback: false, ...overrides })
+const credential = (name: string, overrides: Partial<Credential> = {}): Credential => ({ ...PROVIDER.accounts[0]!, name, orderable: true, takes_fallback: false, ...overrides })
 
 function listed(overrides: Partial<Credentials["providers"][number]> = {}): Credentials {
   return {
@@ -32,8 +32,8 @@ function listed(overrides: Partial<Credentials["providers"][number]> = {}): Cred
     providers: [{
       ...PROVIDER,
       strategy: "drain",
-      next: { credential: WORK, exhausted: false },
-      credentials: [credential(WORK), credential(HOME), credential(LENT, { hub_credential: WORK, orderable: false })],
+      next: { provider_account: WORK, exhausted: false },
+      accounts: [credential(WORK), credential(HOME), credential(LENT, { hub_provider_account: WORK, orderable: false })],
       ...overrides,
     }],
   }
@@ -82,7 +82,7 @@ const key = (element: HTMLElement, pressed: string) => act(async () => { element
 const save = (container: HTMLElement) => click(byTestId(container, "credentials-save")!)
 
 test.each([true, false])("changing local use saves the opposite of lend-only %p at the listed revision", async (lendOnly) => {
-  const { sent, container, reloads } = await pools(listed({ credentials: [credential(WORK, { lend_only: lendOnly, takes_lend_only: !lendOnly })] }))
+  const { sent, container, reloads } = await pools(listed({ accounts: [credential(WORK, { lend_only: lendOnly, takes_lend_only: !lendOnly })] }))
   const box = byTestId(container, "pool-use-here")!
   expect(box.getAttribute("aria-checked")).toBe(String(!lendOnly))
   await click(box)
@@ -102,7 +102,7 @@ test("unsaved credentials have a fixed checkbox, borrowed and remote credentials
 
 test("rapid clicks on a named hub-use checkbox send a single PATCH", async () => {
   let release = () => {}
-  const { container, sent } = await pools(listed({ credentials: [credential(WORK, { takes_lend_only: true })] }), { gate: new Promise<void>((resolve) => { release = resolve }) })
+  const { container, sent } = await pools(listed({ accounts: [credential(WORK, { takes_lend_only: true })] }), { gate: new Promise<void>((resolve) => { release = resolve }) })
   const box = byTestId(container, "pool-use-here") as HTMLButtonElement
   expect(box.getAttribute("aria-label")).toBe(useOnHubLabel(WORK))
   await act(async () => { box.click(); box.click() })
@@ -113,7 +113,7 @@ test("rapid clicks on a named hub-use checkbox send a single PATCH", async () =>
 })
 
 test("a stale local use change reloads credentials and says they changed", async () => {
-  const { container, reloads } = await pools(listed({ credentials: [credential(WORK, { takes_lend_only: true })] }), { status: STALE_STATUS })
+  const { container, reloads } = await pools(listed({ accounts: [credential(WORK, { takes_lend_only: true })] }), { status: STALE_STATUS })
   await click(byTestId(container, "pool-use-here")!)
   expect(reloads()).toBe(1)
   expect(byTestId(container, "credentials-conflict")?.textContent).toContain(STALE_CREDENTIALS)
@@ -122,7 +122,7 @@ test("a stale local use change reloads credentials and says they changed", async
 test("a card says which credential comes next, how Auto chooses, and marks both thresholds on each bar", async () => {
   const { container } = await pools(listed())
 
-  expect(byTestId(container, "next-up")?.textContent).toBe(nextUpText({ credential: WORK, exhausted: false }))
+  expect(byTestId(container, "next-up")?.textContent).toBe(nextUpText({ provider_account: WORK, exhausted: false }))
   const strategies = [...container.querySelectorAll<HTMLInputElement>('[data-testid="strategy"] input')]
   expect(strategies.map((radio) => [radio.parentElement?.textContent, radio.checked])).toEqual([
     [STRATEGY_LABELS.drain, true],
@@ -135,7 +135,7 @@ test("a card says which credential comes next, how Auto chooses, and marks both 
 })
 
 test("a lend-only credential keeps its place in the order, greyed with the reason Auto skips it", async () => {
-  const { container } = await pools(listed({ credentials: [credential(WORK), credential(HOME, { lend_only: true })] }))
+  const { container } = await pools(listed({ accounts: [credential(WORK), credential(HOME, { lend_only: true })] }))
   const rows = [...container.querySelectorAll<HTMLElement>('[data-testid="pool-credential"]')]
 
   expect(rows.map((row) => row.querySelector('[data-testid="pool-lend-only"]')?.textContent ?? null)).toEqual([null, LEND_ONLY])
@@ -205,7 +205,7 @@ test("thresholds out of order cannot be saved", async () => {
 
 test("a pin the serving process overrides says it holds there alone, beside the saved selection", async () => {
   const overridden = listed({ overridden: true, auto: false, locked_by: LOCKED_BY, selection: AUTO, effective_selection: WORK })
-  overridden.providers[0]!.credentials[0]!.pinned = true
+  overridden.providers[0]!.accounts[0]!.pinned = true
   const { container } = await pools(overridden, { applies: "restart" })
 
   expect(byTestId(container, "locked-by")?.textContent).toBe(lockedText(LOCKED_BY, WORK, "Auto"))

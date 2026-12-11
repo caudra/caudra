@@ -10,7 +10,7 @@ import { openSettings } from "./settings"
 
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
-const NODE_CREDENTIALS = /^\/api\/n\/(node_[0-9a-z]{26})\/manage\/credentials(\/refresh)?$/
+const NODE_CREDENTIALS = /^\/api\/n\/(node_[0-9a-z]{26})\/manage\/provider-accounts(\/refresh)?$/
 const GPU = testNodeId("gpu")
 const OLD = testNodeId("old")
 const NAS = testNodeId("nas")
@@ -20,7 +20,7 @@ const WINDOW_USED = "5h · 40% used"
 const PROVIDERS = {
   providers: [{
     provider: "anthropic", name: "Anthropic", auto: true, overridden: false, switch_below: 5, prefer_below: 20,
-    credentials: [{
+    accounts: [{
       name: "gpu-max", kind: "subscription", state: "healthy", pinned: false, fallback: false, plan: "max", left_percent: 60,
       windows: [{ label: "5h", used_percent: 40, resets_at: null }], observed_at: null, reading_age_secs: 30, rate_limited_until: null,
     }],

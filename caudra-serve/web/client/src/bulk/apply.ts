@@ -14,8 +14,8 @@ const STALE_STATUS = 412
 const UNAVAILABLE_STATUS = 503
 const PARTLY_SAVED_KIND = "partly_saved"
 const NOT_MANAGING_KIND = "not_managing"
-const BUSY_KIND = "credentials_busy"
-const CREDENTIALS_WRITE_OPERATION = "credentials.write"
+const BUSY_KIND = "provider_accounts_busy"
+const CREDENTIALS_WRITE_OPERATION = "provider_accounts.write"
 /** How many names a run's title lists before it counts the rest. */
 const TITLE_NAMES = 3
 /** How many times a node whose credentials are busy is asked in all, and how long the first wait before asking again is. */

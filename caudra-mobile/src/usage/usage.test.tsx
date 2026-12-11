@@ -30,9 +30,9 @@ function setup(model = "anthropic/model", node = SELF_NODE) {
   const session = emptySession(SESSION, null, node)
   session.configOptions = [{ type: "select", id: "model", name: "Model", options: [], currentValue: model }]
   session.totals = { ...session.totals, reports: 1, priced: 1, costUsd: 0.32, inputTokens: 123, outputTokens: 42 }
-  const credential = PROVIDER.credentials[0]!
+  const credential = PROVIDER.accounts[0]!
   const client = {
-    list: jest.fn(async () => ({ providers: [{ ...PROVIDER, credentials: [{ ...credential, name: "home", left_percent: 72 }, credential] }] })),
+    list: jest.fn(async () => ({ providers: [{ ...PROVIDER, accounts: [{ ...credential, name: "home", left_percent: 72 }, credential] }] })),
     refresh: jest.fn(async () => {}),
   }
   store.setState({ credentialsClient: client, sessions: { [SESSION]: session } })

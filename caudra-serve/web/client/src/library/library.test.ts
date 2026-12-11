@@ -107,7 +107,7 @@ test("the hub library's entries group by kind, by name", () => {
 test("a node holds a library entry by id, and the hub rides in the change as self", () => {
   const reply: AssignmentsReply = {
     revision: "3",
-    nodes: [{ node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [], library: ["lib_1"] }, { node: NAS, label: "nas", managed: true, credentials: [], endpoints: [] }],
+    nodes: [{ node: GPU, label: "gpu", managed: true, provider_accounts: [], endpoints: [], library: ["lib_1"] }, { node: NAS, label: "nas", managed: true, provider_accounts: [], endpoints: [] }],
     hub_library: [],
   }
   const resource = { kind: "skill", id: "lib_1" } as const

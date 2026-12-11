@@ -263,7 +263,7 @@ fn host_params(config: &Config, model: &Model, storage: &StateDir) -> AcpParams 
         permission_mode: None,
         model_policy: Arc::new(config.provider.model_policy.clone()),
         runtime_resolver: Arc::new(|_| Err(NATIVE_ONLY.to_owned())),
-        provider_accounts: acp::credentials(Some(&model.spec()), &config.provider, storage),
+        provider_accounts: acp::provider_accounts(Some(&model.spec()), &config.provider, storage),
         stored_tools: Arc::clone(ToolRegistry::global_arc()),
     }
 }

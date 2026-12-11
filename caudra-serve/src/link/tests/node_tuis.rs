@@ -44,7 +44,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::headless::{StopOnDrop, parts, run, state_dir};
-use super::hub_credentials::{
+use super::hub_provider_accounts::{
     ACCESS, SUBSCRIPTION_PROVIDER, etag, put, read, vault, work, work_name,
 };
 use super::mail::{

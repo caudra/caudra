@@ -23,9 +23,9 @@ export const KEY_NOT_SAVED = "The provider was added, but its key was not saved.
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const unpaired = (error: unknown) => error instanceof Refused && error.status === NOT_FOUND_STATUS && (error.details as { kind?: unknown } | undefined)?.kind === UNKNOWN_NODE_KIND
-type Assignable = Pick<ListedHubCredential, "provider" | "credential" | "kind">
-const assignmentOf = ({ provider, credential, kind }: Assignable): Assignment => (kind === "keyless" ? { provider, credential, keyless: true } : { provider, credential })
-const keyOf = (credential: Assignable) => `${credential.kind === "keyless" ? "keyless" : "credential"}:${credential.provider}/${credential.credential}`
+type Assignable = Pick<ListedHubCredential, "provider" | "provider_account" | "kind">
+const assignmentOf = ({ provider, provider_account, kind }: Assignable): Assignment => (kind === "keyless" ? { provider, provider_account, keyless: true } : { provider, provider_account })
+const keyOf = (credential: Assignable) => `${credential.kind === "keyless" ? "keyless" : "credential"}:${credential.provider}/${credential.provider_account}`
 
 /** Every credential the hub stores, the nodes that may use each, and what each node and the hub itself last read of
  * its quota. `refresh` asks the hub to read its subscriptions and its nodes to read theirs, and runs once per mount,
@@ -49,7 +49,7 @@ export function useFleetHubCredentials(pollMs = READING_POLL_MS) {
     return () => cancel.abort()
   }, [client, generation])
   const reload = useCallback(() => setGeneration((current) => current + 1), [])
-  const polling = reply !== null && failure === null && (reply.refreshing || reply.credentials.some((credential) => credential.hub_reading?.reading))
+  const polling = reply !== null && failure === null && (reply.refreshing || reply.provider_accounts.some((credential) => credential.hub_reading?.reading))
   useEffect(() => {
     if (!polling) return
     const timer = setTimeout(reload, pollMs)
@@ -72,7 +72,7 @@ export function useFleetHubCredentials(pollMs = READING_POLL_MS) {
     void Promise.resolve().then(() => { if (mounted) void refresh() })
     return () => { mounted = false }
   }, [refresh])
-  return { credentials: reply?.credentials ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
+  return { credentials: reply?.provider_accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }
 
 /** Whether the hub's own sessions use each of its credentials, as its own Credentials list says. `hubSide` sets that against
@@ -105,7 +105,7 @@ export function useHubOwnCredentials(onChanged: () => void) {
     onChanged()
   }
   const hubSide = (provider: string, name: string): HubSide | undefined => {
-    const credential = own?.providers.find((listed) => listed.provider === provider)?.credentials.find((listed) => listed.name === name && listed.hub_credential === undefined)
+    const credential = own?.providers.find((listed) => listed.provider === provider)?.accounts.find((listed) => listed.name === name && listed.hub_provider_account === undefined)
     if (failure !== null || own === null || credential === undefined) return undefined
     const { revision } = own
     const saved = canSetLendOnly(credential)
@@ -219,7 +219,7 @@ interface Lending<Reply extends { revision: string }, Item extends { assigned: b
 const CREDENTIALS: Lending<HubCredentialsReply, ListedHubCredential, Assignment> = {
   read: (client, node, signal) => client.read(node, signal),
   write: (client, node, revision, assigned) => client.write(node, revision, assigned),
-  items: (reply) => reply.credentials,
+  items: (reply) => reply.provider_accounts,
   keyOf,
   sentOf: (credential) => assignmentOf(credential),
   saved: ASSIGNMENT_SAVED,

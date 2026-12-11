@@ -44,7 +44,7 @@ pub(crate) enum Scope {
     /// Global memory collections the hub shares with the node.
     #[serde(rename = "memory")]
     Memory,
-    /// Its settings and credentials. No owner grants it: a node holds it while
+    /// Its settings and provider accounts. No owner grants it: a node holds it while
     /// it names this hub its managing hub, and the hub's own node always.
     #[serde(rename = "manage", skip_deserializing)]
     Manage,
@@ -158,7 +158,7 @@ pub(crate) enum Resource {
     Memory,
     /// Its projects channel, by which the hub's operator binds its folders.
     Projects,
-    /// Its management routes: its settings and credentials.
+    /// Its management routes: its settings and provider accounts.
     Manage,
 }
 
@@ -185,7 +185,7 @@ impl Resource {
             Self::Wake => "the node's agents to wake them",
             Self::Memory => "the node's memory channel",
             Self::Projects => "the node's project folders",
-            Self::Manage => "the node's settings and credentials",
+            Self::Manage => "the node's settings and provider accounts",
         }
     }
 }

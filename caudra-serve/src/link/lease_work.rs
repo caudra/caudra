@@ -1,7 +1,7 @@
-//! What the hub works on for its nodes' hub credentials, bounded: the lease
+//! What the hub works on for its nodes' hub provider accounts, bounded: the lease
 //! requests and quota readings each link, and every link together, may
 //! have in flight, and one vault lend shared by every request that asks
-//! the same of a credential at once, so one refresh serves them.
+//! the same of a provider account at once, so one refresh serves them.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,7 +60,7 @@ pub(super) enum Lent {
     Failed,
 }
 
-/// The provider, the credential, and the token the node saw refused.
+/// The provider, the provider account, and the token the node saw refused.
 type LendKey = (String, String, Option<String>);
 
 #[derive(Default)]
@@ -116,20 +116,20 @@ impl LeaseWork {
         ])
     }
 
-    /// What `lend` came to for `provider`'s `credential` and the token
+    /// What `lend` came to for `provider`'s `provider_account` and the token
     /// `rejected`: run here, or, while a lend of the same is running,
     /// that one's answer. Blocks, so async code calls it off the runtime's
     /// workers.
     pub(super) fn lend(
         &self,
         provider: &str,
-        credential: &str,
+        provider_account: &str,
         rejected: Option<&str>,
         lend: impl FnOnce() -> Lent,
     ) -> Lent {
         let key = (
             provider.to_owned(),
-            credential.to_owned(),
+            provider_account.to_owned(),
             rejected.map(str::to_owned),
         );
         let (flight, leading) = {
@@ -178,7 +178,7 @@ mod tests {
     use super::{LeaseWork, Lent, LinkWork, MAX_LEASES, MAX_LEASES_PER_LINK};
 
     const PROVIDER: &str = "openrouter";
-    const CREDENTIAL: &str = "work";
+    const PROVIDER_ACCOUNT: &str = "work";
     const KEY: &str = "sk-canary-key";
     const ASKING: usize = 4;
     /// The flight's holders besides its waiters: the map, the leader, and
@@ -208,10 +208,10 @@ mod tests {
         assert!(work.lease(&LinkWork::default()).is_none());
     }
 
-    /// Requests that ask the same of a credential while its lend runs wait
+    /// Requests that ask the same of a provider account while its lend runs wait
     /// for that lend's answer instead of running their own.
     #[test]
-    fn concurrent_lends_of_one_credential_run_once() {
+    fn concurrent_lends_of_one_provider_account_run_once() {
         let work = LeaseWork::default();
         let (ran, release) = (AtomicUsize::new(0), Barrier::new(2));
         let lend = || {
@@ -224,7 +224,7 @@ mod tests {
 
         let answers: Vec<Lent> = thread::scope(|scope| {
             let leader = scope.spawn(|| {
-                work.lend(PROVIDER, CREDENTIAL, None, || {
+                work.lend(PROVIDER, PROVIDER_ACCOUNT, None, || {
                     release.wait();
                     lend()
                 })
@@ -236,7 +236,7 @@ mod tests {
                 thread::yield_now();
             };
             let followers: Vec<_> = (0..ASKING)
-                .map(|_| scope.spawn(|| work.lend(PROVIDER, CREDENTIAL, None, lend)))
+                .map(|_| scope.spawn(|| work.lend(PROVIDER, PROVIDER_ACCOUNT, None, lend)))
                 .collect();
             while Arc::strong_count(&flight) < LEADER_HOLDS + ASKING {
                 thread::yield_now();
