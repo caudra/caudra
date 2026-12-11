@@ -14,6 +14,9 @@ const EDITED = "Fix the login form on Safari"
 const SECOND = "Write the release notes"
 const LABEL = "bug"
 const DESCRIPTION = "Safari drops the **cookie**."
+const LONG_DESCRIPTION = Array.from({ length: 200 }, (_, line) => `Step ${line + 1}`).join("\n")
+const WHEEL_STEP_PX = 600
+const WHEEL_INTERVAL_MS = 300
 const RENAMED = "QA"
 const ADDED = "Blocked"
 const PINNED = "Add the login form"
@@ -235,6 +238,29 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await archived.click()
   await page.keyboard.press("Escape")
   await expect(card(lane("Done"), SECOND)).toBeVisible()
+
+  await card(lane("Done"), SECOND).getByRole("button", { name: SECOND, exact: true }).click()
+  await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(LONG_DESCRIPTION)
+  const editor = dialog.getByTestId("card-description").locator(".cm-scroller")
+  const cap = await page.evaluate(() => Math.min(24 * parseFloat(getComputedStyle(document.documentElement).fontSize), 0.45 * innerHeight))
+  expect((await editor.boundingBox())!.height).toBeLessThanOrEqual(cap + 1)
+  const body = dialog.locator("[data-slot=dialog-body]")
+  const commits = dialog.getByRole("region", { name: "Commits", exact: true })
+  if (info.project.name === "desktop") {
+    await editor.hover()
+    await editor.evaluate(element => element.scrollTo({ top: element.scrollHeight }))
+    await expect.poll(async () => {
+      await page.mouse.wheel(0, WHEEL_STEP_PX)
+      return body.evaluate(element => element.scrollTop)
+    }, { intervals: [WHEEL_INTERVAL_MS] }).toBeGreaterThan(0)
+  } else {
+    await commits.scrollIntoViewIfNeeded()
+  }
+  await expect(commits).toBeInViewport()
+  await expect(dialog.getByRole("button", { name: "Save", exact: true })).toBeInViewport()
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await asking.getByRole("button", { name: "Don't save", exact: true }).click()
+  await expect(dialog).toBeHidden()
 
   await closeTab(page, "board-tab")
   expect(errors).toEqual([])
