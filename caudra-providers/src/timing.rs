@@ -16,7 +16,7 @@ use futures_lite::future;
 use serde_json::Value;
 use url::Url;
 
-use crate::credentials::{Failover, QuotaWindow};
+use crate::credentials::Failover;
 use crate::model::{Model, ModelInfo, TokenUsage};
 use crate::model_data::Current;
 use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, WireRequest};
@@ -419,7 +419,7 @@ impl Provider for Timed {
         self.inner.fetch_usage()
     }
 
-    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<Vec<QuotaWindow>>, AgentError>> {
+    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         self.inner.fetch_quota()
     }
 

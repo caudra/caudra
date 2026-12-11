@@ -1504,13 +1504,13 @@ pub fn report_reading_to_hub(provider: &str, credential: &str) -> Result<(), Age
     Ok(())
 }
 
-/// Asks the provider for the quota windows of `credential` alone, outside
+/// Asks the provider for the usage limits of `credential` alone, outside
 /// every pool, so nothing it answers reaches switching or persisted health.
 /// `None` when the provider reports no quota.
 pub async fn fetch_quota(
     credential: &ResolvedCredential,
     timeouts: Timeouts,
-) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+) -> Result<Option<ProviderUsage>, AgentError> {
     create_for_credential(&credential.id.provider, credential, timeouts, &current())?
         .fetch_quota()
         .await

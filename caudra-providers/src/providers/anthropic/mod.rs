@@ -1362,16 +1362,8 @@ impl Provider for Anthropic {
         })
     }
 
-    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<Vec<QuotaWindow>>, AgentError>> {
-        Box::pin(async move {
-            Ok(self.usage_without_plan().await?.map(|usage| {
-                usage
-                    .limits
-                    .iter()
-                    .filter_map(UsageLimit::quota_window)
-                    .collect()
-            }))
-        })
+    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
+        Box::pin(self.usage_without_plan())
     }
 
     fn adjust_model(&self, model: &mut Model) {
