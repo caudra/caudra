@@ -87,7 +87,7 @@ pub(super) const OTHER_DESCRIPTION: &str = "How the team ships";
 const CHANGES_FIELD: &str = "changes";
 const COLLECTION_FIELD: &str = "collection";
 const ADD_FIELD: &str = "add";
-const REMOVE_FIELD: &str = "remove";
+pub(super) const REMOVE_FIELD: &str = "remove";
 
 pub(super) fn collection(name: &str) -> Collection {
     Collection::new(name).unwrap()

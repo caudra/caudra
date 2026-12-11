@@ -805,6 +805,18 @@ impl MemoryAdmin {
             .is_some())
     }
 
+    /// Has this machine's own sessions use shared `collection`, or hides it
+    /// from them, as `used` says. True when this changed it.
+    pub(crate) fn set_used_here(
+        &self,
+        collection: &Collection,
+        used: bool,
+    ) -> Result<bool, CollectionStoreError> {
+        MemoryJournal::open(&self.state)?
+            .collections()
+            .set_used_here(&collection.scope(), used)
+    }
+
     fn counted(
         &self,
         journal: &MemoryJournal,
@@ -1125,12 +1137,16 @@ fn mirrors(journal: &MemoryJournal, address: &Address) -> Result<bool, AdminErro
     })
 }
 
-/// A digest of every row's revision and every membership, which moves
-/// whenever a collection comes, goes or changes, or its members do.
+/// A digest of every row's revision, whether this machine uses it, and
+/// every membership, which moves whenever a collection comes, goes or
+/// changes, or its members do.
 fn catalog_revision(journal: &MemoryJournal) -> Result<String, AdminError> {
     let mut digest = Sha256::new();
     for meta in journal.collections().list()? {
-        digest.update(format!("{}\0{}\n", meta.scope, meta.revision));
+        digest.update(format!(
+            "{}\0{}\0{}\n",
+            meta.scope, meta.revision, meta.used_here
+        ));
     }
     for (collection, node) in journal.sync_shared()? {
         digest.update(format!("{collection}\0{node}\n"));

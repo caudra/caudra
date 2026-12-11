@@ -779,6 +779,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_collection_this_machine_stopped_using_leaves_its_sessions() {
+        let (_dir, state) = state();
+        let journal = MemoryJournal::open(&state).unwrap();
+        let team = Collection::new(TEAM).unwrap();
+        journal
+            .collections()
+            .ensure_shared(&team, CreatedBy::System, None)
+            .unwrap();
+        let mut revisited = open(&state);
+        assert_eq!(names(&revisited), [DEFAULT_COLLECTION, TEAM]);
+
+        journal
+            .collections()
+            .set_used_here(&team.scope(), false)
+            .unwrap();
+        revisited.revisit();
+
+        assert_eq!(names(&open(&state)), [DEFAULT_COLLECTION]);
+        assert_eq!(names(&revisited), [DEFAULT_COLLECTION]);
+    }
+
+    #[test]
     fn the_catalog_lists_local_first_with_its_description() {
         let (dir, state) = state();
         let local = local_store(&state, dir.path());
