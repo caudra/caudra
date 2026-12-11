@@ -67,7 +67,7 @@ A machine that is not linked keeps its own list of projects and makes the ids it
 - A project that matches nothing joins the hub's list under the id the node gave it.
 - A project that matches several, or comes from a repository the user does not own, joins the hub's list too, and the Projects page suggests the merge for you to decide.
 
-A node tells its hub the remotes, root commits, and names of its projects, and which of its folders are bound to which project. It sends the folder name and never the full path. The hub sends a node only the projects and aliases it needs, never another node's evidence.
+A node tells its hub the remotes, root commits, and names of its projects, and which of its folders are bound to which project. It sends each folder's full path, which the hub's Projects page shows. The hub sends a node only the projects and aliases it needs, never another node's evidence.
 
 ## The command line
 
