@@ -220,6 +220,8 @@ const = "MAIL_VERSION"
 # and marks an answer the hub replayed from the first request under that key.
 # v5 adds the `failed` ledger failure, for a hub that keeps no history or whose
 # storage failed, which an older node cannot decode.
+# v6 marks a roster entry whose name Caudra derived, which the hub pins as
+# generated and a node moves off when another machine holds it.
 kind = "protocol"
 
 [[tracked]]

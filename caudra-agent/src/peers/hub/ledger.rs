@@ -30,7 +30,8 @@ use super::super::{
     STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
     STATUS_REJECTED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, THREAD_FULL,
     THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_THREAD, WorkAction, audience_members,
-    check_publication, forget_shared_handles, handle_address, lock, recipient_room, subscribed,
+    check_publication, forget_shared_handles, handle_address, lock, parse_handle_address,
+    recipient_room, subscribed,
 };
 use super::command::{HubHistory, NO_HUB_HISTORY, rows};
 use super::requests::{
@@ -1015,15 +1016,15 @@ impl<S: MailStore> RouterState<S> {
     /// `target` naming the persistent agent an `@alias` resolves to now, so
     /// a resend reaches that agent even once the alias changes hands.
     pub(super) fn qualified(&mut self, target: &str) -> String {
-        let Some(alias) = target.strip_prefix(HANDLE_PREFIX) else {
+        let Some(Ok(alias)) = target.strip_prefix(HANDLE_PREFIX).map(parse_handle_address) else {
             return target.to_owned();
         };
         if alias.contains(AGENT_SEPARATOR) {
-            return target.to_owned();
+            return handle_address(&alias);
         }
-        match self.store.resolve(alias, None) {
-            Ok(Resolution::Agent { agent, .. }) => Destination::durable_target(alias, agent.id),
-            _ => target.to_owned(),
+        match self.store.resolve(&alias, None) {
+            Ok(Resolution::Agent { agent, .. }) => Destination::durable_target(&alias, agent.id),
+            _ => handle_address(&alias),
         }
     }
 }

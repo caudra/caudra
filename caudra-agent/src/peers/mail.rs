@@ -1,5 +1,5 @@
 //! The mail channel between a node and its hub: `u32be length || JSON`
-//! frames tagged `{"v":5,"type":...}`, the node's client that sends through
+//! frames tagged `{"v":6,"type":...}`, the node's client that sends through
 //! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
@@ -39,7 +39,7 @@ use super::{
 };
 use crate::native::{FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 
-pub const MAIL_VERSION: u64 = 5;
+pub const MAIL_VERSION: u64 = 6;
 /// A 32 KiB body with its metadata, JSON escaping included.
 pub const MAX_MAIL_FRAME: usize = 128 * 1024;
 /// Frames either side queues for the other before it waits.
@@ -1032,7 +1032,28 @@ async fn read(
                 session,
                 handle,
                 holder,
-            } => warn!(%session, handle, holder, "messaging name is pinned to another machine"),
+            } => match host
+                .upgrade()
+                .map(|host| host.yield_handle(session, &handle))
+            {
+                Some(Ok(Some(renamed))) => warn!(
+                    %session,
+                    handle,
+                    holder,
+                    renamed,
+                    "messaging name is pinned to another machine; the session answers to another"
+                ),
+                Some(Err(error)) => warn!(
+                    %session,
+                    handle,
+                    holder,
+                    %error,
+                    "messaging name is pinned to another machine and the session kept it"
+                ),
+                Some(Ok(None)) | None => {
+                    warn!(%session, handle, holder, "messaging name is pinned to another machine")
+                }
+            },
             MailFrame::Hello { .. }
             | MailFrame::Welcome { .. }
             | MailFrame::Roster { .. }
@@ -1737,15 +1758,16 @@ mod tests {
     #[test_case(r#"{"v":1,"type":"list","id":3}"#; "older_version")]
     #[test_case(r#"{"v":2,"type":"list","id":3}"#; "second_version")]
     #[test_case(r#"{"v":3,"type":"list","id":3}"#; "third_version")]
-    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "previous_version")]
-    #[test_case(r#"{"v":6,"type":"list","id":3}"#; "future_version")]
+    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "fourth_version")]
+    #[test_case(r#"{"v":5,"type":"list","id":3}"#; "previous_version")]
+    #[test_case(r#"{"v":7,"type":"list","id":3}"#; "future_version")]
     fn other_versions_are_refused(body: &str) {
         assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
     }
 
-    #[test_case(r#"{"v":5,"type":"gossip","id":3}"#; "unknown_type")]
-    #[test_case(r#"{"v":5,"type":"list","id":3,"extra":true}"#; "unknown_field")]
-    #[test_case(r#"{"v":5,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
+    #[test_case(r#"{"v":6,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":6,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":6,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
     #[test_case(r#"[1]"#; "not_an_object")]
     fn malformed_frames_are_refused(body: &str) {
         assert!(matches!(

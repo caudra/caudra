@@ -84,7 +84,7 @@ pub use types::PermissionMode;
 const SESSION_VERSION: u32 = 1;
 const LOG_FORMAT_VERSION: u32 = 3;
 pub const SESSIONS_DIR: &str = "sessions";
-const DEFAULT_TITLE: &str = "New session";
+pub const DEFAULT_TITLE: &str = "New session";
 pub const DEFAULT_SUBAGENT_PROFILE_NAME: &str = "builtin";
 const MAX_TITLE_LEN: usize = 100;
 /// What a fork's title adds to its source's base title, around the fork's
@@ -470,6 +470,10 @@ pub struct StoredPeerControls {
     pub inbound: Option<StoredInboundPolicy>,
     /// The unique messaging name this session reclaims whenever it registers.
     pub handle: Option<String>,
+    /// The messaging name the session took from its title, which it keeps
+    /// through later titles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derived_handle: Option<String>,
     /// Topic patterns whose publications this session receives.
     pub topics: Vec<String>,
     /// Whether broadcasts reach this session.
@@ -1366,6 +1370,12 @@ fn derived_title(first_user_text: Option<&str>) -> String {
         return DEFAULT_TITLE.into();
     };
     truncate_title(&normalize_title(text))
+}
+
+/// Whether `title` is the one a session has before anything names it.
+pub fn is_default_title(title: &str) -> bool {
+    let title = title.trim();
+    title.is_empty() || title == DEFAULT_TITLE
 }
 
 /// A fork's title as its base title and its number, else `title` itself and
@@ -2307,7 +2317,8 @@ mod tests {
         StoredPasteRange, StoredPauseLatch, StoredPauseSource, StoredPeerControls,
         StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
         StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredTurnWindow,
-        StoredUnattendedTurns, generate_title, meta_record, next_epoch, write_full_session,
+        StoredUnattendedTurns, generate_title, is_default_title, meta_record, next_epoch,
+        write_full_session,
     };
     use super::{
         HistorySnapshot, MAX_UNRECORDED_CALLS, PendingConversationRevert, PermissionMode, Session,
@@ -2461,6 +2472,7 @@ mod tests {
     const QUEUED_PROMPT: &str = "queued prompt";
     const WAKE_SUPPRESSION_FIELD: &str = "automatic_wakes_suppressed";
     const PEER_HANDLE: &str = "ci-watcher";
+    const PEER_DERIVED_HANDLE: &str = "peer_nightly-triage";
     const PEER_TOPIC: &str = "ci.*";
     const PEER_GROUP: &str = "reviewers";
     const HOOKS_FIELD: &str = "hooks";
@@ -2537,6 +2549,7 @@ mod tests {
         let controls = StoredPeerControls {
             inbound,
             handle: Some(PEER_HANDLE.into()),
+            derived_handle: Some(PEER_DERIVED_HANDLE.into()),
             topics: vec![PEER_TOPIC.into()],
             broadcasts: true,
             groups: vec![PEER_GROUP.into()],
@@ -2551,6 +2564,10 @@ mod tests {
         assert_eq!(
             serialized["peer_controls"]["handle"].as_str(),
             Some(PEER_HANDLE)
+        );
+        assert_eq!(
+            serialized["peer_controls"]["derived_handle"].as_str(),
+            Some(PEER_DERIVED_HANDLE)
         );
         assert_eq!(serialized["peer_controls"]["topics"][0], PEER_TOPIC);
         assert_eq!(serialized["peer_controls"]["broadcasts"], true);
@@ -3807,6 +3824,14 @@ mod tests {
             vec![user_message(input)]
         };
         assert_eq!(generate_title(&messages), expected);
+    }
+
+    #[test_case("", true ; "empty")]
+    #[test_case(" \t", true ; "blank")]
+    #[test_case(DEFAULT_TITLE, true ; "the_default")]
+    #[test_case(RENAMED_TITLE, false ; "a_title")]
+    fn the_default_title_names_nothing(title: &str, default: bool) {
+        assert_eq!(is_default_title(title), default);
     }
 
     #[test_case(DEFAULT_TITLE, MODEL_TITLE ; "replaces_default")]

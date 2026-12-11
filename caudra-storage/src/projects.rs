@@ -64,6 +64,11 @@ fn root_basename(root: &Path) -> &str {
         .unwrap_or("root")
 }
 
+/// The name of the checkout `cwd` works in, as its directory spells it.
+pub fn project_label(cwd: &Path) -> String {
+    root_basename(&project_root(cwd)).to_owned()
+}
+
 /// Readable prefix plus a hash: two checkouts of the same repo need different
 /// directories, and the user still wants to recognize theirs on disk.
 ///

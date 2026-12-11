@@ -1045,7 +1045,7 @@ mod tests {
     const HOSTILE_LINES: &str = "first\nsecond\u{1b}[31m";
     const MESSAGE_NAME: &str = "brisk-calm-otter";
     const TOPIC: &str = "ci.failures";
-    const HANDLE: &str = "ci-watcher";
+    const HANDLE: &str = "peer_ci-watcher";
     const LABEL: &str = "nightly-ci";
     const TITLE: &str = "Parser review";
     const SESSION: &str = "0193a5f6-0000-7000-8000-000000000001";

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
-use caudra_storage::id::{AgentId, MailTokenId};
+use caudra_storage::id::{AgentId, MailTokenId, PeerName, canonical_slug};
 use caudra_storage::messages::{
     HistoryChannel, MessageLog, MessageLogError, MessageRecipient, WorkItem,
 };
@@ -446,12 +446,9 @@ fn read_log(
                 .filter(|topic| pattern_matches(&pattern, topic))
                 .collect(),
         ),
-        LogChannel::With { handle } => HistoryChannel::Named(
-            handle
-                .strip_prefix(HANDLE_PREFIX)
-                .unwrap_or(&handle)
-                .to_owned(),
-        ),
+        LogChannel::With { handle } => HistoryChannel::Named(canonical_slug::<PeerName>(
+            handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle),
+        )),
     };
     let messages = log.history(&channel, None, rows(limit))?;
     let seqs: Vec<i64> = messages.iter().map(|message| message.seq).collect();

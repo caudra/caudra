@@ -3792,7 +3792,7 @@ fn peer_message_copies_as_its_own_fenced_section() {
 
 #[test]
 fn a_click_on_a_reports_watch_row_asks_for_the_assignees_live_view() {
-    const ASSIGNEE: &str = "builder";
+    const ASSIGNEE: &str = "peer_builder";
     const NO_WATCH_ROW: &str = "the report drew no watch row";
     let commission = CommissionId::generate();
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
@@ -3844,7 +3844,7 @@ fn a_click_on_a_reports_watch_row_asks_for_the_assignees_live_view() {
 
 #[test]
 fn the_commissions_an_agent_requested_keep_its_target_and_their_latest_state() {
-    const ASSIGNEE: &str = "builder";
+    const ASSIGNEE: &str = "peer_builder";
     fn commission_card(id: &str, commission: &Commission, alias: Option<&str>) -> DisplayMessage {
         let mut message = first_render_card(
             id,
