@@ -6,7 +6,11 @@ import { createRoot, type Root } from "react-dom/client"
 import { ProvidersPage } from "#web/providers/providers-page"
 import { appRouter } from "#web/router"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
-import { nodePrefix } from "@/lib/node"
+import { nodePrefix, SELF_NODE, shortNodeId } from "@/lib/node"
+import { FLEET_HUB_CREDENTIALS_PATH } from "@/hub-credentials/api"
+import { usedBy } from "@/hub-credentials/text"
+import { credentialsPath } from "@/credentials/api"
+import { PROVIDER } from "@/credentials/fixture"
 import { KEY_FOR_OLD_ORIGIN, PROVIDER_SCHEMA_PATH, type Provider } from "@/providers/api"
 import { P, reasoningLabel } from "@/providers/text"
 import { capabilitiesPath } from "@/settings/api"
@@ -25,19 +29,21 @@ let root: Root
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 afterEach(() => { act(() => root.unmount()); document.body.replaceChildren() })
 
-async function mount(ui: ReactNode, write?: (path: string, init?: RequestInit) => Response) {
+async function mount(ui: ReactNode, write?: (path: string, init?: RequestInit) => Response, node = NODE, read?: (path: string) => Response | undefined) {
   const store = createAppStore({
     fetch: async (url, init) => {
       const path = String(url)
       if (init?.method && init.method !== "GET") return write!(path, init)
-      if (path === capabilitiesPath(NODE)) return Response.json({ version: 1, operations: ["providers.read", "providers.write"] })
-      if (path === PATH) return Response.json({ providers: entries, revision: "first" })
-      if (path === `${nodePrefix(NODE)}${PROVIDER_SCHEMA_PATH}`) return Response.json(schema)
+      if (path === capabilitiesPath(node)) return Response.json({ version: 1, operations: ["providers.read", "providers.write"] })
+      if (path === `${nodePrefix(node)}/manage/providers`) return Response.json({ providers: entries, revision: "first" })
+      if (path === `${nodePrefix(node)}${PROVIDER_SCHEMA_PATH}`) return Response.json(schema)
+      const reply = read?.(path)
+      if (reply) return reply
       throw new Error(path)
     },
     storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, openSocket: () => new Promise(() => {}), route: { read: () => null, write: () => {} }, schedule: queueMicrotask, newPromptId: () => crypto.randomUUID(), setTimeout: () => () => {},
   })
-  const router = appRouter(createMemoryHistory({ initialEntries: [`/nodes/${NODE}/providers`] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/nodes/${node}/providers`] }))
   await router.load()
   root = createRoot(document.body.appendChild(document.createElement("div")))
   await act(async () => root.render(<RouterContextProvider router={router}><StoreContext.Provider value={store}>{ui}</StoreContext.Provider></RouterContextProvider>))
@@ -53,6 +59,16 @@ const row = (kind: string) => document.querySelector(`[data-provider="${kind}"]`
 const openEditor = async (kind: string) => {
   await act(async () => { button(row(kind), kind === "hub_defined" ? P.view : P.edit).click(); await import("#web/providers/provider-editor") })
 }
+
+test.each(["own", "lend-only", "keyless"])("this hub's provider tab counts %s credentials and distinct borrowers", async (kind) => {
+  const cred = { ...PROVIDER.credentials[0]!, lend_only: kind !== "own" }
+  const fleet = { provider: "custom", credential: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
+  await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
+    if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ credentials: [fleet, { ...fleet, credential: "home" }], refreshing: false })
+    if (path === credentialsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", credentials: [cred, { ...cred, lend_only: false, hub_credential: "borrowed" }] }] })
+  })
+  expect(row("custom").textContent).toContain(usedBy(kind !== "lend-only", [shortNodeId(NODE)]))
+})
 
 test("groups by source and opens the hub definition without write actions", async () => {
   await mount(<ProvidersPage node={NODE} />)

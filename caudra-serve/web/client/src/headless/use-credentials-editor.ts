@@ -37,6 +37,7 @@ export interface CredentialsEditor {
   /** How Auto chose for each provider saved from this page before its last save, which tells other nodes still on it apart. */
   previous: Readonly<Record<string, StrategyValues>>
   save: () => Promise<void>
+  useHere?: (provider: string, credential: string, on: boolean) => Promise<void>
   /** Drops every edit. */
   discard: () => void
   /** Drops every edit and reads the credentials again, as after a change elsewhere. */
@@ -160,6 +161,24 @@ export function useCredentialsEditor(node: NodeId, credentials: Credentials | nu
     notice,
     previous,
     save,
+    useHere: read === undefined ? undefined : async (provider, credential, on) => {
+      if (saving) return
+      setSaving(true)
+      setFailure(null)
+      setNotice(null)
+      try {
+        const change = await writer.change(node, provider, read, { lend_only: { [credential]: !on } })
+        setRevision((held) => held === read ? change.revision : held)
+        setNotice(CREDENTIALS_SAVED)
+        await reload().catch(() => {})
+      } catch (error) {
+        const failed = credentialsFailure(error)
+        setFailure(failed)
+        if (failed.kind === "stale") await reload().catch(() => {})
+      } finally {
+        setSaving(false)
+      }
+    },
     discard,
     reload: () => {
       discard()

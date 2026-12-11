@@ -8,11 +8,14 @@ import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, Dial
 import { Label } from "#web/components/ui/label"
 import { SHEET } from "#web/memory/move-dialog"
 import { DEFAULT_COLLECTION, type MemoryCollection } from "@/memory/api"
-import { changeable, useMemoryAssignments, type MemberRow, type MemoryAssignmentsFlow } from "@/headless/use-memory-assignments"
+import { changeable, showMemberResults, useMemoryAssignments, type MemberRow, type MemoryAssignmentsFlow } from "@/headless/use-memory-assignments"
+import { SELF_NODE } from "@/lib/node"
+import { THIS_HUB } from "@/library/text"
 import {
   adds,
   CANCEL,
   DONE,
+  hubVisibility,
   LOADING_NODES,
   MANAGE_DETAIL,
   manageTitle,
@@ -65,11 +68,12 @@ function Targets({ flow }: { flow: MemoryAssignmentsFlow }) {
 
 /** What saving changes: the nodes it adds and removes, and the notes already in the collection that sync to the ones
  * added. */
-function Plan({ flow, notes }: { flow: MemoryAssignmentsFlow; notes: number }) {
+function Plan({ flow, notes, name }: { flow: MemoryAssignmentsFlow; notes: number; name: string }) {
   const labels = (rows: readonly MemberRow[]) => rows.map((row) => row.label)
   if (flow.changes === 0) return null
   return (
     <div role="status" className="flex flex-col gap-1 text-sm" data-testid="memory-members-plan">
+      {flow.hubChanged && <p>{hubVisibility(name, flow.hubChosen)}</p>}
       {flow.plan.add.length > 0 && <p data-testid="memory-members-adds">{adds(labels(flow.plan.add))}</p>}
       {flow.plan.remove.length > 0 && <p data-testid="memory-members-removes">{removes(labels(flow.plan.remove))}</p>}
       {flow.plan.add.length > 0 && notes > 0 && <p className="text-muted-foreground" data-testid="memory-members-impact">{syncsExisting(notes, labels(flow.plan.add))}</p>}
@@ -85,7 +89,7 @@ function Results({ flow }: { flow: MemoryAssignmentsFlow }) {
         return (
           <li key={result.node} className="flex flex-col gap-1 py-2.5" data-testid="memory-members-result" data-node={result.node} data-outcome={result.outcome}>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium break-words">{flow.label(result.node)}</span>
+              <span className="font-medium break-words">{result.node === SELF_NODE ? THIS_HUB : flow.label(result.node)}</span>
               <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : "ok"} label={MEMBER_OUTCOMES[result.outcome]} />
             </div>
             {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
@@ -96,17 +100,16 @@ function Results({ flow }: { flow: MemoryAssignmentsFlow }) {
   )
 }
 
-/** Which nodes sync one shared collection, saved in one step. A save the hub took whole closes and says so through
- * `onChanged`. One it refused for some node lists what it did for each. A node without the hub's memory grant shows
- * but cannot join. */
+/** Local session visibility and the nodes that sync one shared collection, saved in one step. */
 export function MembersDialog({ collection, onClose, onChanged }: { collection: MemoryCollection; onClose: () => void; onChanged: (notice: string | null) => void }) {
   const flow = useMemoryAssignments(collection.id)
+  const hubId = useId()
   const save = async () => {
     const results = await flow.save()
     if (results === null) return
     const refused = results.some((result) => result.outcome === "refused")
     onChanged(refused ? null : membersSaved(collection.id))
-    if (!refused) onClose()
+    if (!showMemberResults(results)) onClose()
   }
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !flow.saving) onClose() }}>
@@ -122,8 +125,12 @@ export function MembersDialog({ collection, onClose, onChanged }: { collection: 
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}
           {flow.reply !== null && flow.step === "targets" && (
             <>
+              <div className="flex items-center gap-3 border-b pb-3">
+                <Checkbox id={hubId} checked={flow.hubChosen} disabled={flow.saving} onCheckedChange={(on) => flow.chooseHub(on === true)} data-testid="memory-members-hub" />
+                <Label htmlFor={hubId}>{THIS_HUB}</Label>
+              </div>
               <Targets flow={flow} />
-              <Plan flow={flow} notes={collection.note_count} />
+              <Plan flow={flow} notes={collection.note_count} name={collection.id} />
             </>
           )}
           {flow.step === "results" && <Results flow={flow} />}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { Credentials } from "@/credentials/api"
+import { canSetLendOnly, NOT_SAVED_HERE } from "@/credentials/pool"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -74,9 +75,6 @@ export function useFleetHubCredentials(pollMs = READING_POLL_MS) {
   return { credentials: reply?.credentials ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }
 
-/** Why the hub's own row of a credential cannot change: only a credential `caudra auth login` saved can be lend only. */
-export const NOT_SAVED_HERE = "Only a credential saved with caudra auth login can be lend only."
-
 /** Whether the hub's own sessions use each of its credentials, as its own Credentials list says. `hubSide` sets that against
  * the revision the list was read at, and `onChanged` hears each change. It answers nothing for a credential the list
  * does not hold, or before the list is read. `reload` reads the list again, and `failure` is why the last read
@@ -110,7 +108,7 @@ export function useHubOwnCredentials(onChanged: () => void) {
     const credential = own?.providers.find((listed) => listed.provider === provider)?.credentials.find((listed) => listed.name === name && listed.hub_credential === undefined)
     if (own === null || credential === undefined) return undefined
     const { revision } = own
-    const saved = credential.takes_lend_only === true || (credential.lend_only === true && credential.orderable === true)
+    const saved = canSetLendOnly(credential)
     return {
       on: credential.lend_only !== true,
       changeable: revision !== undefined && saved,
@@ -129,7 +127,7 @@ export function useHubOwnCredentials(onChanged: () => void) {
       reread,
     }
   }
-  return { hubSide, failure, reload }
+  return { own, hubSide, failure, reload }
 }
 
 /** Whether the hub's own sessions use each decision and embedding model it defines, as its own Models tab says: a

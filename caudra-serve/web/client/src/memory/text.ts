@@ -230,8 +230,10 @@ export const bulkSummary = (outcomes: readonly BulkOutcome[]) => {
   return [...counts].map(([outcome, count]) => `${count} ${BULK_OUTCOMES[outcome].toLowerCase()}`).join(", ")
 }
 
-export const manageTitle = (name: string) => `Nodes that sync ${name}`
-export const MANAGE_DETAIL = "A node added mirrors the collection the next time it links. A node removed deletes its copy."
+export const manageTitle = (name: string) => `Who uses ${name}`
+export const MANAGE_DETAIL = "This hub's sessions see the collection while This hub is checked. A node added mirrors the collection the next time it links. A node removed deletes its copy."
+export const HIDDEN_HERE = "Hidden from this hub's sessions"
+export const hubVisibility = (name: string, on: boolean) => `This hub's sessions ${on ? "start" : "stop"} seeing ${name}`
 export const LOADING_NODES = "Loading nodes…"
 export const NO_NODES = "No node is paired with this server yet."
 export const NO_GRANT_DETAIL = "This server does not grant it the memory scope. Change its scopes on the Nodes page."
@@ -240,7 +242,7 @@ export const adds = (labels: readonly string[]) => `Adds: ${labels.join(", ")}`
 export const removes = (labels: readonly string[]) => `Removes: ${labels.join(", ")}`
 export const syncsExisting = (count: number, labels: readonly string[]) =>
   `${count === 1 ? "The 1 existing note" : `The ${COUNT.format(count)} existing notes`} will sync to ${labels.join(", ")}.`
-export const membersSaved = (name: string) => `Saved the nodes that sync ${name}.`
+export const membersSaved = (name: string) => `Saved who uses ${name}.`
 export const MEMBER_OUTCOMES: Record<MemberOutcome, string> = { added: "Added", removed: "Removed", unchanged: "Unchanged", refused: "Refused" }
 const MEMBER_REASONS: Record<string, string> = {
   unknown_collection: "The collection is gone.",

@@ -44,6 +44,10 @@ import {
   deleted,
   deletedCollection,
   destinationText,
+  HIDDEN_HERE,
+  hubVisibility,
+  memberReason,
+  MEMBER_OUTCOMES,
   MEMORY_UNSUPPORTED,
   membersSaved,
   missingProject,
@@ -64,6 +68,7 @@ import {
   syncsExisting,
 } from "@/memory/text"
 import { NODES_PATH } from "@/nodes/api"
+import { SELF_NODE } from "@/lib/node"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
@@ -794,6 +799,29 @@ test("Manage nodes lists each node the hub refused, and warns inline on default"
   await click(document.querySelector<HTMLElement>(`[data-testid="memory-members-row"][data-node="${NAS}"] button`))
   await click(testId("memory-members-save"))
   expect(testId("memory-members-result")!.dataset.outcome).toBe("refused")
+})
+
+test.each(["added", "removed", "refused"] as const)("This hub reviews a self-only memory change and shows its %s result", async (outcome) => {
+  const held = outcome === "removed"
+  const reason = outcome === "refused" ? "mirrored" : undefined
+  const { sent } = await mount(<HubMemoryPage />, {
+    read: (path) => path === HUB_MEMORY_ASSIGNMENTS_PATH ? Response.json({ ...ASSIGNMENTS, nodes: [], assignments: [{ collection: WORK.id, nodes: held ? [SELF_NODE] : [] }] })
+      : path === collectionsPath(HUB_MEMORY) ? Response.json({ ...CATALOG, collections: [{ ...WORK, used_here: held }] }) : null,
+    write: () => Response.json({ revision: "cat-2", results: [{ collection: WORK.id, node: SELF_NODE, outcome, reason }] }),
+  })
+  expect(testId("memory-collection")!.textContent!.includes(HIDDEN_HERE)).toBe(!held)
+  await menu(actionsFor(WORK.id), "memory-manage-nodes")
+  expect(testId("memory-members-hub")!.getAttribute("aria-checked")).toBe(String(held))
+  await click(testId("memory-members-hub"))
+  expect(testId("memory-members-plan")!.textContent).toBe(hubVisibility(WORK.id, !held))
+  expect(testId("memory-members-impact")).toBeNull()
+  await click(testId("memory-members-save"))
+  expect(sent).toEqual([{ path: HUB_MEMORY_ASSIGNMENTS_PATH, method: "POST", ifMatch: '"cat-1"', ifNoneMatch: null, body: { changes: [{ collection: WORK.id, add: held ? [] : [SELF_NODE], remove: held ? [SELF_NODE] : [] }] } }])
+  const result = testId("memory-members-result")!
+  expect(result.dataset.node).toBe(SELF_NODE)
+  expect(result.textContent).toContain("This hub")
+  expect(result.textContent).toContain(MEMBER_OUTCOMES[outcome])
+  if (reason) expect(result.textContent).toContain(memberReason(reason)!)
 })
 
 test("a stale note save keeps the edit and offers a reload", async () => {

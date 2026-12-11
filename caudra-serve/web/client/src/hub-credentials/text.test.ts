@@ -1,9 +1,16 @@
 import { expect, test } from "bun:test"
 
-import { BASE_URL_EMPTY, BASE_URL_SCHEME, BASE_URL_SECRET, baseUrlProblem, ENTERPRISE_HOST_EMPTY, ENTERPRISE_HOST_INSECURE, ENTERPRISE_HOST_MALFORMED, ENTERPRISE_HOST_PUBLIC, enterpriseHostProblem, parsedModels, readingAgeOf, resetsAt, sharedWith } from "@/hub-credentials/text"
+import { BASE_URL_EMPTY, BASE_URL_SCHEME, BASE_URL_SECRET, baseUrlProblem, ENTERPRISE_HOST_EMPTY, ENTERPRISE_HOST_INSECURE, ENTERPRISE_HOST_MALFORMED, ENTERPRISE_HOST_PUBLIC, enterpriseHostProblem, parsedModels, readingAgeOf, resetsAt, sharedWith, usedBy } from "@/hub-credentials/text"
 
 const NOW = Date.parse("2026-11-30T12:00:00Z")
 const HOUR_MS = 3_600_000
+
+test.each([
+  [true, ["gpu", "nas"], "Used on this hub, lent to gpu, nas"],
+  [true, [], "Used on this hub, lent to no node"],
+  [false, ["gpu", "nas"], "Lent to gpu, nas"],
+  [false, [], "Not used on this hub or lent to any node"],
+] as const)("summarizes hub use %p and nodes %p", (hub, nodes, expected) => expect(usedBy(hub, nodes)).toBe(expected))
 
 test("a reading says its age, and each window when it resets", () => {
   const reading = { node: "gpu", observed_at_ms: NOW - 2 * HOUR_MS, windows: [{ label: "5h", used_percent: 40, resets_at_ms: NOW + 3 * HOUR_MS }, { label: "weekly", used_percent: 12.5 }] }

@@ -11,7 +11,7 @@ import { COPILOT_REVOKE_NOTE, HUB_READER, hubOwnCredentialsFailed, NEVER_LENT, N
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-credentials"
 import { FLEET_HUB_CREDENTIALS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubEndpoint, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubCredentialsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubCredential, type HubCredentialsReply, type Login, type LoginChoice } from "@/hub-credentials/api"
 import { signedInAs } from "#web/hub-credentials/login-dialog"
-import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo } from "@/hub-credentials/text"
+import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo, usedBy } from "@/hub-credentials/text"
 import { LEND_ONLY } from "@/credentials/usage"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
@@ -149,7 +149,7 @@ test("the vault lists each node's quota reading on its own line, never added up"
   expect(readings[0]).toContain("gpu")
   expect(readings[0]).toContain("40% used")
   expect(readings[1]).toContain("70% used")
-  expect(testId("hub-credential")?.textContent).toContain("Lent to gpu")
+  expect(testId("hub-credential")?.textContent).toContain(usedBy(true, ["gpu"]))
 })
 
 test("the vault marks a credential the hub only lends, and leaves the rest unmarked", async () => {
@@ -169,7 +169,7 @@ test("the vault lists the hub's models with the nodes each is lent to, and why i
   await mount(<HubCredentialsPage />, ({ path }) => (path === FLEET_HUB_MODELS_PATH ? Response.json({ endpoints }) : undefined))
 
   const card = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="hub-model"][data-endpoint="${endpoint}"]`)!
-  expect(card("decisions/judge").textContent).toContain("Lent to gpu")
+  expect(card("decisions/judge").textContent).toContain(usedBy(false, ["gpu"]))
   expect(testId("hub-model-base-url")?.textContent).toContain(sendsTo("https://judge.example/v1"))
   const kept = card("embeddings/secret-embed")
   expect(kept.textContent).toContain(NEVER_LENT)
@@ -230,7 +230,7 @@ test("the vault keeps the credentials it read on screen while it reads them agai
   })
 
   expect(reads).toBe(2)
-  expect(testId("hub-credential")?.textContent).toContain("Lent to gpu")
+  expect(testId("hub-credential")?.textContent).toContain(usedBy(true, ["gpu"]))
   expect(document.body.textContent).not.toContain(LOADING_HUB_CREDENTIALS)
 })
 

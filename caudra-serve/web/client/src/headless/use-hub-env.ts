@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 
 import type { EntryChange, HubEntry, HubEnvReply, HubName, NewEntry } from "@/env/api"
 import { changedEntry, createdEntry, deletedEntry, hubEntryWords, STALE_HUB_ENV } from "@/env/text"
-import type { HubSide, Sibling } from "@/headless/use-hub-assignments"
+import type { HubSet, HubSide, Sibling } from "@/headless/use-hub-assignments"
 import { envRefusal, refusedStale, type EnvOutcome } from "@/headless/use-node-env"
 import { useApp } from "@/store"
 
@@ -70,26 +70,25 @@ export function useHubEnv(onChanged?: () => void) {
     }
   }
 
-  /** This hub's row of Manage nodes for `entry`: whether its own shell commands use it, one entry per name. Turning
-   * it on makes it the hub's choice for the name, and turning the current one off leaves the name unused. */
+  const selectEntry = async (name: string, id: string | null): Promise<HubSet> => {
+    const revision = reply?.revision
+    if (revision === undefined) return { outcome: "stale" }
+    try {
+      await client.useOnHub(revision, name, id)
+      return { outcome: "done" }
+    } catch (error) {
+      return refusedStale(error) ? { outcome: "stale" } : { outcome: "refused", reason: envRefusal(error, STALE_HUB_ENV) }
+    } finally {
+      await changed()
+    }
+  }
   const hubSide = (group: HubName, entry: HubEntry): HubSide & ReturnType<typeof hubEntryWords> => {
     const current = inUse(group)
-    const revision = reply?.revision
     return {
       on: entry.used_on_hub,
-      changeable: revision !== undefined,
+      changeable: reply !== null,
       ...hubEntryWords(entry.label, current === undefined || current.id === entry.id ? null : current.label),
-      set: async (on) => {
-        if (revision === undefined) return { outcome: "stale" }
-        try {
-          await client.useOnHub(revision, entry.name, on ? entry.id : null)
-          return { outcome: "done" }
-        } catch (error) {
-          return refusedStale(error) ? { outcome: "stale" } : { outcome: "refused", reason: envRefusal(error, STALE_HUB_ENV) }
-        } finally {
-          await changed()
-        }
-      },
+      set: (on) => selectEntry(entry.name, on ? entry.id : null),
       reread: reload,
     }
   }
@@ -100,6 +99,7 @@ export function useHubEnv(onChanged?: () => void) {
     notice,
     reload,
     hubSide,
+    selectEntry,
     create: (entry: NewEntry) => run((at) => client.createEntry(at, entry), createdEntry(entry.label)),
     change: (entry: HubEntry, change: EntryChange) => run((at) => client.changeEntry(at, entry.id, change), changedEntry(change.label ?? entry.label)),
     remove: async (entry: HubEntry) => {
