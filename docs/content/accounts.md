@@ -221,6 +221,8 @@ Save your changes together in the bar at the bottom of the page. It counts unsav
 
 Other changes apply at once. If `--account` or `CAUDRA_ACCOUNT` overrides the selection for the server process, the card shows both the override and the saved selection. Other processes without an override use the saved selection. The server uses it when you restart without the override.
 
+**Rename account**, the pencil on the row of an account the machine saved or `providers.toml` lists, [renames it](#rename-and-sign-out) at once, and its pin, usage history, and lending to nodes follow. Save or discard the bar's changes first. If a hub cannot move the lending, the page says so, and you assign the account to its nodes again on the hub's **Providers** page.
+
 ## Configuration
 
 Accounts and switching live in the global `providers.toml`, next to the provider's other settings:

@@ -196,7 +196,7 @@ export function ProvidersPage({ node }: { node: NodeId }) {
     {!data && !manager.unsupported && !manager.error && <p role="status" className="text-muted-foreground">{P.loading}</p>}
     {unread && changeable && <Notice tone="warning" data-testid="provider-accounts-not-read-again">{PROVIDER_ACCOUNTS_NOT_READ_AGAIN}</Notice>}
     {!changeable && (row ? <MachineProviderAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-provider-accounts-status">{status}</p>)}
-    <ProviderAccountPools node={node} providerAccounts={changeable} reload={reload}>{providers}</ProviderAccountPools>
+    <ProviderAccountPools node={node} providerAccounts={changeable} reload={reload} renamed={() => void manager.reload()}>{providers}</ProviderAccountPools>
     {node !== SELF_NODE && !revoked && <NodeHubProviderAccounts node={node} />}
     {dialogs}
   </section>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { ProviderAccounts, ProviderAccountPool } from "@/provider-accounts/api"
+import { renamedText, renameFailure, SAVE_BEFORE_RENAMING, type RenameFailure } from "@/provider-accounts/rename"
 import {
   PROVIDER_ACCOUNTS_SAVED,
   PROVIDER_ACCOUNTS_SAVED_NEW_SESSION,
@@ -38,6 +39,10 @@ export interface ProviderAccountsEditor {
   previous: Readonly<Record<string, StrategyValues>>
   save: () => Promise<void>
   useHere?: (provider: string, providerAccount: string, on: boolean) => Promise<void>
+  /** Renames `provider`'s account `from` to `to` and reads the accounts again, refused while edits are unsaved, as the
+   * read after it would drop them. Answers why it fell short, null once it is renamed, even when its lending to nodes
+   * kept the old name, which `failure` then says. Absent while the node takes no changes. */
+  rename?: (provider: ProviderAccountPool, from: string, to: string) => Promise<RenameFailure | null>
   /** Drops every edit. */
   discard: () => void
   /** Drops every edit and reads the accounts again, as after a change elsewhere. */
@@ -179,6 +184,32 @@ export function useProviderAccountsEditor(node: NodeId, providerAccounts: Provid
         const failed = providerAccountsFailure(error)
         setFailure(failed)
         if (failed.kind === "stale") await reload().catch(() => {})
+      } finally {
+        inFlight.current = false
+        setSaving(false)
+      }
+    },
+    rename: read === undefined ? undefined : async (provider, from, to) => {
+      if (inFlight.current || changes > 0) return { kind: "refused", message: SAVE_BEFORE_RENAMING }
+      inFlight.current = true
+      setSaving(true)
+      setFailure(null)
+      setNotice(null)
+      try {
+        await writer.rename(node, provider.provider, read, from, to)
+        discard()
+        setNotice(renamedText(from, to))
+        await reload().catch(() => {})
+        return null
+      } catch (error) {
+        const failed = renameFailure(error, provider.name, from, to)
+        if (failed.kind === "refused") return failed
+        if (failed.kind === "renamed") {
+          discard()
+          setFailure({ kind: "lending_kept", message: failed.message })
+        }
+        await reload().catch(() => {})
+        return failed.kind === "renamed" ? null : failed
       } finally {
         inFlight.current = false
         setSaving(false)

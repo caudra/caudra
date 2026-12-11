@@ -14,6 +14,7 @@ export const STRATEGY_LABELS: Record<Strategy, string> = {
   paced: "Spread use evenly",
 }
 export const NEXT_UP = "Next new session"
+export const PINNED = "Pinned"
 export const NONE_USABLE = "no usable account"
 export const EXHAUSTED = "out of quota until it resets"
 export const NEXT_UP_DETAIL = "The account Auto gives a new session now. It ignores limits that apply to one model only."
@@ -67,8 +68,9 @@ export interface PoolDraft {
   fallback: Record<string, boolean>
 }
 
-/** `saved`: the providers whose changes the node took before this one failed. */
-export type ProviderAccountsFailure = { kind: "stale" | "invalid" | "failed"; message: string; saved?: string[] }
+/** `saved`: the providers whose changes the node took before this one failed. `lending_kept`: a rename that the hub's
+ * lending to nodes did not follow. */
+export type ProviderAccountsFailure = { kind: "stale" | "invalid" | "failed" | "lending_kept"; message: string; saved?: string[] }
 
 export const orderable = (provider: ProviderAccountPool) => provider.accounts.filter((providerAccount) => providerAccount.orderable === true)
 export const fixedInOrder = (provider: ProviderAccountPool) => provider.accounts.filter((providerAccount) => providerAccount.orderable !== true)

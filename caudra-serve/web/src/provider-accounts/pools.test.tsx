@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
-import { providerAccountPoolPath, switchingPath, type ProviderAccount, type ProviderAccounts } from "@/provider-accounts/api"
+import { providerAccountPoolPath, providerAccountRenamePath, switchingPath, type ProviderAccount, type ProviderAccounts } from "@/provider-accounts/api"
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { PROVIDER_ACCOUNTS_SAVED, PROVIDER_ACCOUNTS_SAVED_RESTART, AUTO, HUB_ORDER, LEND_ONLY_ORDER, lockedText, nextUpText, partlySavedText, STALE_PROVIDER_ACCOUNTS, STRATEGY_LABELS } from "@/provider-accounts/pool"
 import { LEND_ONLY } from "@/provider-accounts/usage"
 import { NOT_SAVED_HERE, useOnHubLabel } from "@/provider-accounts/pool"
+import { AUTO_RESERVED, existsText, HUB_PROVIDERS, lendingKeptText, NAME_RULES, renamedText, renameLabel, SAVE_BEFORE_RENAMING, STALE_RENAME } from "@/provider-accounts/rename"
 import { testNodeId } from "@/test/ids"
 import { SELF_NODE } from "@/lib/node"
 import { ProviderAccountPools } from "#web/provider-accounts/pools"
@@ -18,6 +19,9 @@ const WORK = "work"
 const HOME = "home"
 const LENT = "lent"
 const STALE_STATUS = 412
+const CONFLICT_STATUS = 409
+const SERVER_ERROR_STATUS = 500
+const TEAM = "team"
 const LOCKED_BY = `anthropic:${WORK}`
 const UNREAD = "the node did not answer"
 
@@ -49,10 +53,12 @@ interface Answers {
   gate?: Promise<void>
   /** A read of the accounts again fails. */
   unread?: boolean
+  /** The `kind` a refused change names. */
+  kind?: string
 }
 
 /** The pools of `providerAccounts`, answering each change as `answers` say, and what the page sent and read again. */
-async function pools(providerAccounts: ProviderAccounts, { status = 200, applies = "now", gate, unread = false }: Answers = {}, node = SELF_NODE) {
+async function pools(providerAccounts: ProviderAccounts, { status = 200, applies = "now", gate, unread = false, kind = "stale_revision" }: Answers = {}, node = SELF_NODE) {
   const sent: Sent[] = []
   let reloads = 0
   const reload = async () => {
@@ -65,7 +71,7 @@ async function pools(providerAccounts: ProviderAccounts, { status = 200, applies
     sent.push({ method, path, match: headers.get("If-Match"), body: JSON.parse(String(init?.body)) })
     await gate
     const answered = typeof status === "number" ? status : status(method)
-    if (answered !== 200) return Response.json({ error: "changed", kind: "stale_revision" }, { status: answered })
+    if (answered !== 200) return Response.json({ error: "changed", kind }, { status: answered })
     return Response.json({ revision: NEXT_REVISION, applies })
   })
   return { container, sent, reloads: () => reloads }
@@ -266,4 +272,88 @@ test("a change the node took stays on the page when the next one is refused and 
   expect(byTestId(container, "provider-accounts-save-bar")?.textContent).toContain("1 unsaved change")
   expect(container.querySelector<HTMLInputElement>('input[value="ordered"]')!.checked).toBe(true)
   expect([...across.querySelectorAll('button[role="checkbox"]')].map((box) => box.getAttribute("aria-checked"))).toEqual(["true", "true"])
+})
+
+const renameButton = (name: string) => document.querySelector<HTMLButtonElement>(`[aria-label="${renameLabel(name)}"]`)
+const renameDialog = () => document.querySelector<HTMLElement>('[data-testid="rename-provider-account-dialog"]')
+const submitRename = () => document.querySelector<HTMLButtonElement>('[data-testid="rename-provider-account-submit"]')!
+
+/** Opens the rename of `from` and types `to` as its new name. */
+async function typeRename(from: string, to: string) {
+  await click(renameButton(from)!)
+  const field = document.querySelector<HTMLInputElement>('[data-testid="rename-provider-account-name"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, to)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+test("only the node's own accounts can be renamed", async () => {
+  await pools(listed())
+  expect(renameButton(WORK)).not.toBeNull()
+  expect(renameButton(HOME)).not.toBeNull()
+  expect(document.querySelectorAll('[data-testid="rename-provider-account"]')).toHaveLength(2)
+})
+
+test("a rename is sent against the listed revision, reads the accounts again and says what it renamed", async () => {
+  const { container, sent, reloads } = await pools(listed())
+  await typeRename(WORK, TEAM)
+  await click(submitRename())
+
+  expect(sent).toEqual([{ method: "POST", path: providerAccountRenamePath(SELF_NODE, "anthropic", WORK), match: `"${REVISION}"`, body: { to: TEAM } }])
+  expect(reloads()).toBe(1)
+  expect(byTestId(container, "provider-accounts-saved")?.textContent).toBe(renamedText(WORK, TEAM))
+  expect(renameDialog()).toBeNull()
+})
+
+test.each([["Team", NAME_RULES], ["auto", AUTO_RESERVED]])("the name %p is refused before anything is sent", async (name, problem) => {
+  const { sent } = await pools(listed())
+  await typeRename(WORK, name)
+
+  expect(document.querySelector('[data-testid="rename-provider-account-problem"]')?.textContent).toBe(problem)
+  expect(submitRename().disabled).toBe(true)
+  await act(async () => { submitRename().form!.requestSubmit() })
+  expect(sent).toEqual([])
+})
+
+test("a name taken on the node keeps the dialog open and says so", async () => {
+  const { reloads } = await pools(listed(), { status: CONFLICT_STATUS, kind: "provider_account_exists" })
+  await typeRename(WORK, HOME)
+  await click(submitRename())
+
+  expect(document.querySelector('[data-testid="rename-provider-account-failure"]')?.textContent).toBe(existsText(PROVIDER.name, HOME))
+  expect(renameDialog()).not.toBeNull()
+  expect(reloads()).toBe(0)
+})
+
+test("a rename against accounts changed elsewhere reads them again and asks to rename again", async () => {
+  const { reloads } = await pools(listed(), { status: STALE_STATUS })
+  await typeRename(WORK, TEAM)
+  await click(submitRename())
+
+  expect(reloads()).toBe(1)
+  expect(document.querySelector('[data-testid="rename-provider-account-failure"]')?.textContent).toBe(STALE_RENAME)
+  expect(submitRename().disabled).toBe(false)
+})
+
+test("a rename whose lending kept the old name closes and warns, with a way to the hub's providers", async () => {
+  const { container, reloads } = await pools(listed(), { status: SERVER_ERROR_STATUS, kind: "lending_kept" })
+  await typeRename(WORK, TEAM)
+  await click(submitRename())
+
+  expect(reloads()).toBe(1)
+  expect(renameDialog()).toBeNull()
+  const warning = byTestId(container, "provider-accounts-lending-kept")!
+  expect(warning.textContent).toBe(lendingKeptText(WORK, TEAM))
+  expect(warning.parentElement!.querySelector("a")?.textContent).toBe(HUB_PROVIDERS)
+})
+
+test("unsaved edits hold a rename back until they are saved or discarded", async () => {
+  const { container, sent } = await pools(listed())
+  await click(container.querySelector<HTMLInputElement>('input[value="paced"]')!)
+  await typeRename(WORK, TEAM)
+
+  expect(document.querySelector('[data-testid="rename-provider-account-unsaved"]')?.textContent).toBe(SAVE_BEFORE_RENAMING)
+  expect(submitRename().disabled).toBe(true)
+  expect(sent).toEqual([])
 })

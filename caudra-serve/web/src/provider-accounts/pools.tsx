@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type ReactNode } from "react"
-import { ArrowRightIcon, LockIcon, PinIcon, Share2Icon } from "lucide-react"
+import { ArrowRightIcon, LockIcon, PencilIcon, PinIcon, Share2Icon } from "lucide-react"
+import { Link } from "@tanstack/react-router"
 import { cn } from "cn"
 
 import { STRATEGIES, type ProviderAccount, type ProviderAccounts, type ProviderAccountPool } from "@/provider-accounts/api"
@@ -20,6 +21,7 @@ import {
   nextUpText,
   partlySavedText,
   pinnable,
+  PINNED,
   pinnedBy,
   pinOf,
   PREFER_LABEL,
@@ -35,6 +37,7 @@ import {
   useOnHubLabel,
 } from "@/provider-accounts/pool"
 import { USE_ON_HUB } from "@/env/text"
+import { HUB_PROVIDERS, RENAME_PROVIDER_ACCOUNT, renameLabel } from "@/provider-accounts/rename"
 import { providerAccountName, providerAccountStates, LEND_ONLY, readingAge } from "@/provider-accounts/usage"
 import { strategyOperation } from "@/bulk/apply"
 import { APPLY_TO_OTHERS } from "@/bulk/words"
@@ -43,6 +46,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { QuotaWindowRow } from "#web/provider-accounts/quota-bar"
 import { BulkApply } from "#web/bulk/bulk-apply"
 import { ReorderList } from "#web/provider-accounts/reorder-list"
+import { RenameProviderAccountDialog } from "#web/provider-accounts/rename-dialog"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Badge } from "#web/components/ui/badge"
@@ -59,7 +63,6 @@ import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 import { DISCARD, RELOAD, SAVE, unsaved } from "#web/settings/save-words"
 import { listedNodes, useApp } from "@/store"
 
-export const PINNED = "Pinned"
 export const SELECTION = "Selection"
 export const PINNED_PROVIDER_ACCOUNT = "Pinned account"
 export const STRATEGY = "How Auto chooses"
@@ -100,22 +103,24 @@ export type PoolCardSlot = (provider: ProviderAccountPool, definition?: PoolDefi
  * Every provider's card and the providers to move across, which the page saves together as node settings are, from
  * a bar that holds the unsaved changes. A reorder or a threshold is often tried a few times before it is right, and one
  * save sends them as one change. `children` places the cards among what else the page lists, each card once.
+ * `renamed` hears each account the node renamed.
  */
-export function ProviderAccountPools({ node, providerAccounts, reload, children = (card) => providerAccounts?.providers.map((provider) => card(provider)) }: { node: NodeId; providerAccounts: ProviderAccounts | null; reload: () => Promise<void>; children?: (card: PoolCardSlot) => ReactNode }) {
+export function ProviderAccountPools({ node, providerAccounts, reload, renamed = () => {}, children = (card) => providerAccounts?.providers.map((provider) => card(provider)) }: { node: NodeId; providerAccounts: ProviderAccounts | null; reload: () => Promise<void>; renamed?: () => void; children?: (card: PoolCardSlot) => ReactNode }) {
   const editor = useProviderAccountsEditor(node, providerAccounts, reload)
-  const card: PoolCardSlot = (provider, definition) => <PoolCard key={provider.provider} node={node} provider={provider} editor={editor} definition={definition} />
+  const card: PoolCardSlot = (provider, definition) => <PoolCard key={provider.provider} node={node} provider={provider} editor={editor} definition={definition} renamed={renamed} />
   return (
     <div className="flex flex-col gap-4" data-testid="provider-account-pools">
       <fieldset disabled={editor.saving} aria-busy={editor.saving} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
         {children(card)}
         {providerAccounts && providerAccounts.providers.length > 1 && <AcrossCard providerAccounts={providerAccounts} editor={editor} />}
       </fieldset>
-      <SaveBar editor={editor} />
+      <SaveBar node={node} editor={editor} />
     </div>
   )
 }
 
-function PoolCard({ node, provider, editor, definition }: { node: NodeId; provider: ProviderAccountPool; editor: ProviderAccountsEditor; definition?: PoolDefinition }) {
+function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeId; provider: ProviderAccountPool; editor: ProviderAccountsEditor; definition?: PoolDefinition; renamed: () => void }) {
+  const [renaming, setRenaming] = useState<string | null>(null)
   const draft = editor.draft(provider)
   const edit = (change: Partial<PoolDraft>) => editor.edit(provider, change)
   const ids = useId()
@@ -126,7 +131,8 @@ function PoolCard({ node, provider, editor, definition }: { node: NodeId; provid
   const useHere = editor.saving ? undefined : editor.useHere
   const row = (providerAccount: ProviderAccount, note?: string) => (
     <ProviderAccountRow providerAccount={providerAccount} thresholds={thresholds} draft={draft} edit={edit} note={note}
-      hub={node === SELF_NODE && providerAccount.hub_provider_account === undefined} useHere={useHere && ((on) => useHere(provider.provider, providerAccount.name, on))} />
+      hub={node === SELF_NODE && providerAccount.hub_provider_account === undefined} useHere={useHere && ((on) => useHere(provider.provider, providerAccount.name, on))}
+      rename={editor.rename && providerAccount.orderable === true ? () => setRenaming(providerAccount.name) : undefined} />
   )
   const nameOf = (providerAccount: string) => {
     const listed = byName.get(providerAccount)
@@ -230,6 +236,7 @@ function PoolCard({ node, provider, editor, definition }: { node: NodeId; provid
         </Group>
         <ApplyToOthers node={node} provider={provider} editor={editor} />
       </CardContent>
+      <RenameProviderAccountDialog provider={provider} from={renaming} editor={editor} close={() => setRenaming(null)} renamed={renamed} />
     </Card>
   )
 }
@@ -270,9 +277,9 @@ function Threshold({ id, label, value, invalid, onChange }: { id: string; label:
   )
 }
 
-/** One account: its state, plan and reading, its windows against the thresholds being edited, and the switch that lets
- * a saved key take over. */
-function ProviderAccountRow({ providerAccount, thresholds, draft, edit, note, hub, useHere }: { providerAccount: ProviderAccount; thresholds: { switch_below: number; prefer_below: number }; draft: PoolDraft; edit: (change: Partial<PoolDraft>) => void; note?: string; hub: boolean; useHere?: (on: boolean) => void }) {
+/** One account: its state, plan and reading, its windows against the thresholds being edited, the switch that lets
+ * a saved key take over, and `rename` for one the node can rename. */
+function ProviderAccountRow({ providerAccount, thresholds, draft, edit, note, hub, useHere, rename }: { providerAccount: ProviderAccount; thresholds: { switch_below: number; prefer_below: number }; draft: PoolDraft; edit: (change: Partial<PoolDraft>) => void; note?: string; hub: boolean; useHere?: (on: boolean) => void; rename?: () => void }) {
   const name = providerAccountName(providerAccount)
   const switchId = useId()
   const fallback = draft.fallback[providerAccount.name]
@@ -287,6 +294,11 @@ function ProviderAccountRow({ providerAccount, thresholds, draft, edit, note, hu
         {providerAccount.kind === "api_key" && <Badge variant="outline" className="text-muted-foreground">Key</Badge>}
         {providerAccount.lend_only && <StatusPill size="sm" label={LEND_ONLY} data-testid="pool-lend-only" />}
         <span className="ml-auto text-xs text-muted-foreground">{[providerAccount.plan, readingAge(providerAccount.reading_age_secs)].filter(Boolean).join(" · ")}</span>
+        {rename && (
+          <Button type="button" size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={renameLabel(name)} title={RENAME_PROVIDER_ACCOUNT} onClick={rename} data-testid="rename-provider-account" data-name={providerAccount.name}>
+            <PencilIcon />
+          </Button>
+        )}
       </div>
       {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
       {hub && <div className="flex flex-wrap items-center gap-2">
@@ -366,7 +378,7 @@ function AcrossRow({ label, included, onChange }: { label: string; included: boo
 
 /** The unsaved changes and what the last save did, held at the bottom of the page while there are any, as on a node's
  * settings pages. */
-function SaveBar({ editor }: { editor: ProviderAccountsEditor }) {
+function SaveBar({ node, editor }: { node: NodeId; editor: ProviderAccountsEditor }) {
   const { changes, failure, notice, saving } = editor
   if (changes === 0 && !failure && !notice) return null
   return (
@@ -376,6 +388,10 @@ function SaveBar({ editor }: { editor: ProviderAccountsEditor }) {
           <Notice tone="warning" data-testid="provider-accounts-conflict" action={<Button size="sm" variant="outline" onClick={editor.reload} className="pointer-coarse:min-h-11">{RELOAD}</Button>}>
             {failure.message}
             {failure.saved && <span className="block" data-testid="provider-accounts-partly-saved">{partlySavedText(failure.saved)}</span>}
+          </Notice>
+        ) : failure.kind === "lending_kept" ? (
+          <Notice tone="warning" data-testid="provider-accounts-lending-kept" action={node === SELF_NODE && <Button size="sm" variant="outline" asChild className="pointer-coarse:min-h-11"><Link to="/hub/providers">{HUB_PROVIDERS}</Link></Button>}>
+            {failure.message}
           </Notice>
         ) : (
           <Notice tone="danger" data-testid="provider-accounts-error">
