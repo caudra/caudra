@@ -204,7 +204,7 @@ pub struct Cli {
     )]
     pub attach: Vec<SessionAddress>,
 
-    /// Give the initial session this messaging name instead of a generated one; a new session also takes it as its title
+    /// Give the initial session this messaging name instead of one derived from its title or worktree; `peer_` is added when missing, and a new session also takes the name as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
     pub name: Option<String>,
 
