@@ -755,7 +755,7 @@ impl LoginPicker {
         for (slug, def) in &config.providers {
             if slug == "opencode"
                 || providers::builtin_provider(slug).is_some()
-                || def.is_credentials_only()
+                || def.is_accounts_only()
             {
                 continue;
             }
@@ -1789,7 +1789,7 @@ fn credential_choices(
     let stored = list_credentials(storage, slug).unwrap_or_default();
     let signed_out = def
         .into_iter()
-        .flat_map(|def| &def.credentials)
+        .flat_map(|def| &def.accounts)
         .filter(|entry| entry.api_key_env.is_none())
         .filter(|entry| stored.iter().all(|(name, _)| name.as_str() != entry.name))
         .filter_map(|entry| CredentialName::new(&entry.name).ok())
@@ -2650,9 +2650,9 @@ mod tests {
 
     fn listing(names: &[&str]) -> ProviderDef {
         ProviderDef {
-            credentials: names
+            accounts: names
                 .iter()
-                .map(|name| providers::CredentialDef {
+                .map(|name| providers::ProviderAccountDef {
                     name: (*name).into(),
                     api_key_env: None,
                     fallback: false,

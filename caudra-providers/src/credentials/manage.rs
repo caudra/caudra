@@ -11,8 +11,8 @@ use std::fmt::Write;
 
 use caudra_config::atomic_file::Locking;
 use caudra_config::providers::{
-    CredentialDef, CredentialsConfigError, MIN_PROVIDER_ORDER, ProvidersConfig, ProvidersFile,
-    ProvidersFileError, QuotaWindowName, SwitchStrategy, SwitchingDef,
+    MIN_PROVIDER_ORDER, ProviderAccountDef, ProviderAccountsConfigError, ProvidersConfig,
+    ProvidersFile, ProvidersFileError, QuotaWindowName, SwitchStrategy, SwitchingDef,
 };
 use caudra_storage::credentials::{
     CredentialId, CredentialName, CredentialSelection, SavedSelection, delete_credential,
@@ -221,7 +221,7 @@ pub enum PoolChangeError {
     )]
     NotSaved { provider: String, name: String },
     #[error(transparent)]
-    Switching(#[from] CredentialsConfigError),
+    Switching(#[from] ProviderAccountsConfigError),
     #[error(transparent)]
     File(#[from] ProvidersFileError),
     #[error(transparent)]
@@ -324,12 +324,12 @@ fn change_pool_with(
                 .get(provider)
                 .and_then(|definition| {
                     definition
-                        .credentials
+                        .accounts
                         .iter()
                         .position(|credential| &credential.name == name)
                 })
                 .unwrap_or(index);
-            file.move_credential(provider, name, offset(at, index));
+            file.move_provider_account(provider, name, offset(at, index));
         }
     }
     for (name, fallback) in &change.fallback {
@@ -386,13 +386,13 @@ fn edit_entry(
     file: &mut ProvidersFile,
     provider: &str,
     name: &str,
-    edit: impl FnOnce(&mut CredentialDef),
+    edit: impl FnOnce(&mut ProviderAccountDef),
 ) -> Result<(), ProvidersFileError> {
     let Some(mut entry) = file
         .get(provider)
         .and_then(|definition| {
             definition
-                .credentials
+                .accounts
                 .iter()
                 .find(|credential| credential.name == name)
         })
@@ -401,7 +401,7 @@ fn edit_entry(
         return Ok(());
     };
     edit(&mut entry);
-    file.upsert_credential(provider, &entry)
+    file.upsert_provider_account(provider, &entry)
 }
 
 fn check_revision(
@@ -506,7 +506,7 @@ pub fn rename_credential(
     let mut file = ProvidersFile::load().map_err(config_error)?;
     let configured = file.get(provider).is_some_and(|definition| {
         definition
-            .credentials
+            .accounts
             .iter()
             .any(|credential| credential.name == from.as_str())
     });
@@ -519,7 +519,7 @@ pub fn rename_credential(
         rename_credential_health(dir, provider, from.as_str(), to.as_str())?;
     }
     if configured {
-        file.rename_credential(provider, from.as_str(), to.as_str())
+        file.rename_provider_account(provider, from.as_str(), to.as_str())
             .and_then(|()| file.save())
             .map_err(config_error)?;
     }
@@ -570,7 +570,7 @@ pub fn forget_credential(
 ) -> Result<SignedOut, AgentError> {
     let _edits = lock_credential_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
-    if file.remove_credential(provider, name.as_str()) {
+    if file.remove_provider_account(provider, name.as_str()) {
         file.save().map_err(config_error)?;
     }
     sign_out_locked(dir, provider, name)
@@ -602,7 +602,7 @@ pub fn move_credential(
     }
     let mut file = ProvidersFile::load().map_err(config_error)?;
     list_saved_credentials(&mut file, &pool).map_err(config_error)?;
-    let moved = file.move_credential(provider, name.as_str(), offset);
+    let moved = file.move_provider_account(provider, name.as_str(), offset);
     if moved {
         file.save().map_err(config_error)?;
         invalidate(Some(provider));
@@ -688,13 +688,13 @@ fn list_saved_credentials(
         .iter()
         .filter(|credential| orderable(credential) && !credential.configured)
     {
-        let entry = CredentialDef {
+        let entry = ProviderAccountDef {
             name: credential.name.clone(),
             api_key_env: None,
             fallback: false,
             lend_only: false,
         };
-        file.upsert_credential(&pool.provider, &entry)?;
+        file.upsert_provider_account(&pool.provider, &entry)?;
     }
     Ok(())
 }
@@ -1121,13 +1121,13 @@ mod tests {
             };
             let mut file = ProvidersFile::load().unwrap();
             for name in [WORK, PERSONAL] {
-                let entry = CredentialDef {
+                let entry = ProviderAccountDef {
                     name: name.to_owned(),
                     api_key_env: Some(KEY_ENV.to_owned()),
                     fallback: false,
                     lend_only: false,
                 };
-                file.upsert_credential(PROVIDER, &entry).unwrap();
+                file.upsert_provider_account(PROVIDER, &entry).unwrap();
             }
             file.save().unwrap();
             body(&StateDir::from_path(PathBuf::from(root).join("state")));
@@ -1227,10 +1227,10 @@ mod tests {
                         ..PoolChange::default()
                     };
                     let mut file = ProvidersFile::load().unwrap();
-                    let entry = file.get(PROVIDER).unwrap().credentials[0].clone();
-                    file.upsert_credential(
+                    let entry = file.get(PROVIDER).unwrap().accounts[0].clone();
+                    file.upsert_provider_account(
                         PROVIDER,
-                        &CredentialDef {
+                        &ProviderAccountDef {
                             lend_only: true,
                             ..entry
                         },

@@ -751,7 +751,7 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
         PoolChangeError::PinnedLendOnly { .. } => invalid(PINNED_KIND),
         PoolChangeError::NotSaved { .. } => invalid(NOT_ORDERABLE_KIND),
         PoolChangeError::Switching(_)
-        | PoolChangeError::File(ProvidersFileError::Credentials(_)) => invalid(INVALID_KIND),
+        | PoolChangeError::File(ProvidersFileError::ProviderAccounts(_)) => invalid(INVALID_KIND),
         PoolChangeError::File(ProvidersFileError::File(AtomicFileError::LockUnavailable {
             ..
         })) => {

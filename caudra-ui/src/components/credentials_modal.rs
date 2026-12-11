@@ -1411,7 +1411,7 @@ fn card_footer() -> Vec<Hint> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use caudra_config::providers::CredentialsConfigError;
+    use caudra_config::providers::ProviderAccountsConfigError;
     use caudra_providers::credentials::{CredentialAlternative, WindowKind};
     use crossterm::event::{KeyEvent, MouseEventKind};
     use test_case::test_case;
@@ -1779,7 +1779,7 @@ pub(crate) mod tests {
     #[test_case("abc", THRESHOLDS_FORMAT.to_owned() ; "not_numbers")]
     #[test_case("5", THRESHOLDS_FORMAT.to_owned() ; "one_number")]
     #[test_case("300 400", THRESHOLDS_FORMAT.to_owned() ; "too_large")]
-    #[test_case("20 5", CredentialsConfigError::Thresholds { provider: PROVIDER.into(), switch_below: 20, prefer_below: 5 }.to_string() ; "crossed")]
+    #[test_case("20 5", ProviderAccountsConfigError::Thresholds { provider: PROVIDER.into(), switch_below: 20, prefer_below: 5 }.to_string() ; "crossed")]
     fn bad_thresholds_are_refused_in_place(text: &str, expected: String) {
         let (modal, action) = typed_thresholds(text);
 

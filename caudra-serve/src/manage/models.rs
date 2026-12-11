@@ -1168,7 +1168,7 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
         ProvidersFileError::Read { .. }
         | ProvidersFileError::File(_)
         | ProvidersFileError::Render(_)
-        | ProvidersFileError::Credentials(_) => {
+        | ProvidersFileError::ProviderAccounts(_) => {
             tracing::error!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::INTERNAL_SERVER_ERROR,

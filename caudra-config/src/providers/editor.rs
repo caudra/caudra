@@ -14,7 +14,7 @@ use toml_edit::{
 };
 use url::Url;
 
-use super::credentials::{CREDENTIALS_KEY, SWITCHING_KEY};
+use super::provider_accounts::{ACCOUNTS_KEY, SWITCHING_KEY};
 use super::{
     BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, ModelDef, ModelFields, ModelPurpose,
     PROVIDERS_FORMAT, PURPOSE_FIELDS, Protocol, ProviderDef, ProvidersConfig, ProvidersFile,
@@ -35,11 +35,11 @@ const COMMENT_START: char = '#';
 const MODEL_DEFAULTS_FIELD: &str = "model_defaults";
 const MODELS_FIELD: &str = "models";
 const PURPOSES_FIELD: &str = "purposes";
-/// Keys the form leaves to others: the credentials page edits the first
+/// Keys the form leaves to others: the accounts page edits the first
 /// two, and each of the rest serves only Aperture, opencode, or a built-in
 /// plan, so the text alone edits them.
 const NOT_IN_FORM: [&str; 5] = [
-    CREDENTIALS_KEY,
+    ACCOUNTS_KEY,
     SWITCHING_KEY,
     "overrides",
     "enable_free_models",
@@ -280,7 +280,7 @@ impl ProviderForm {
             purposes: _,
             models: _,
             switching,
-            credentials,
+            accounts,
         } = existing.cloned().unwrap_or_default();
         ProviderDef {
             display_name: filled(self.display_name),
@@ -300,7 +300,7 @@ impl ProviderForm {
             purposes: self.purposes,
             models: self.models,
             switching,
-            credentials,
+            accounts,
         }
     }
 }
@@ -329,7 +329,7 @@ pub enum ProviderTextError {
     Missing,
     #[error("The text may hold only this provider's tables, and `{key}` is not one of them")]
     Foreign { key: String },
-    #[error("`{key}` is edited with the provider's credentials, so leave it out of the text")]
+    #[error("`{key}` is edited with the provider's accounts, so leave it out of the text")]
     Elsewhere { key: &'static str },
     #[error("`{key}` is not a key a provider table takes")]
     Unknown { key: String },
@@ -489,12 +489,12 @@ impl ProvidersFile {
     }
 
     /// `slug`'s tables as written, comments included, but for its
-    /// credentials and switching and with an `api_key` shown as
+    /// accounts and switching and with an `api_key` shown as
     /// [`HIDDEN_API_KEY`] unless it is one whole reference. `None` when the
     /// file has no such table.
     pub fn provider_text(&self, slug: &str) -> Option<String> {
         let mut table = self.document.get(slug)?.clone().into_table().ok()?;
-        table.remove(CREDENTIALS_KEY);
+        table.remove(ACCOUNTS_KEY);
         table.remove(SWITCHING_KEY);
         if ApiKeyState::of_item(table.get(API_KEY_FIELD)) == ApiKeyState::Set {
             set_value(&mut table, API_KEY_FIELD, Value::from(HIDDEN_API_KEY));
@@ -541,7 +541,7 @@ impl ProvidersFile {
 
     /// Replaces `slug`'s tables with `text` as written, comments included,
     /// in the place the old ones stood. The text holds `slug`'s tables and
-    /// nothing else, without credentials or switching, which stay as
+    /// nothing else, without accounts or switching, which stay as
     /// written. An `api_key` of [`HIDDEN_API_KEY`] keeps the key written, and
     /// no other value may be it. A comment after the text's last key stays
     /// in the file before the table that follows. Answers what the text
@@ -566,7 +566,7 @@ impl ProvidersFile {
             .remove(slug)
             .and_then(|item| item.into_table().ok())
             .ok_or(ProviderTextError::Missing)?;
-        if let Some(key) = [CREDENTIALS_KEY, SWITCHING_KEY]
+        if let Some(key) = [ACCOUNTS_KEY, SWITCHING_KEY]
             .into_iter()
             .find(|key| table.contains_key(key))
         {
@@ -594,7 +594,7 @@ impl ProvidersFile {
             }
             Some(_) => KeyEdit::Given,
         };
-        for key in [CREDENTIALS_KEY, SWITCHING_KEY] {
+        for key in [ACCOUNTS_KEY, SWITCHING_KEY] {
             if let Some(kept) = previous.and_then(|previous| previous.get(key)) {
                 table.insert(key, kept.clone());
             }
@@ -938,7 +938,7 @@ mod tests {
 
     const SLUG: &str = "ninfer-4090";
     const KEY: &str = "sk-written-key";
-    const NINFER: &str = r#"version = 4
+    const NINFER: &str = r#"version = 5
 
 [other]
 protocol = "openai"
@@ -966,7 +966,7 @@ supports_cache_breakpoints = true
 type = "effort"
 values = ["none", "low", "medium", "xhigh"]
 
-[[ninfer-4090.credentials]]
+[[ninfer-4090.accounts]]
 name = "work"
 
 [ninfer-4090.switching]
@@ -997,7 +997,7 @@ supports_cache_breakpoints = true
 type = "effort"
 values = ["none", "low", "medium", "xhigh"]
 "#;
-    const MODELS: &str = r#"version = 4
+    const MODELS: &str = r#"version = 5
 
 [ninfer-4090]
 protocol = "openai"
@@ -1018,8 +1018,8 @@ context_window = 2000
     const SECOND_MODEL: &str = "second";
     const ADDED_MODEL: &str = "added";
     const INLINE_URL: &str = "http://127.0.0.1:8080/v1";
-    const INLINE: &str = "version = 4\nninfer-4090 = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\" }\n";
-    const DOTTED: &str = "version = 4\nninfer-4090.protocol = \"openai\"\nninfer-4090.base_url = \"http://127.0.0.1:8080/v1\"\n";
+    const INLINE: &str = "version = 5\nninfer-4090 = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\" }\n";
+    const DOTTED: &str = "version = 5\nninfer-4090.protocol = \"openai\"\nninfer-4090.base_url = \"http://127.0.0.1:8080/v1\"\n";
     const LAST: &str = "last";
     const DISCOVER: &str = "discover_models = true\n";
     const HIDDEN_KEY_LINE: &str = "api_key = \"<hidden>\"";
@@ -1037,7 +1037,7 @@ context_window = 2000
     }
 
     #[test]
-    fn the_text_holds_the_provider_as_written_without_credentials() {
+    fn the_text_holds_the_provider_as_written_without_accounts() {
         let text = file(NINFER).provider_text(SLUG).unwrap();
 
         assert_eq!(text, format!("{}{NINFER_TEXT}", header()));
@@ -1246,7 +1246,7 @@ context_window = 2000
     }
 
     #[test]
-    fn a_changed_model_default_keeps_every_comment_and_the_credentials() {
+    fn a_changed_model_default_keeps_every_comment_and_the_accounts() {
         let mut edited = file(NINFER);
         let mut def = edited.get(SLUG).unwrap().clone();
         def.model_defaults.as_mut().unwrap().max_output_tokens = Some(16384);
@@ -1285,7 +1285,7 @@ context_window = 2000
                 .max_output_tokens,
             Some(16384)
         );
-        assert_eq!(edited.get(SLUG).unwrap().credentials.len(), 1);
+        assert_eq!(edited.get(SLUG).unwrap().accounts.len(), 1);
     }
 
     #[test]
@@ -1318,7 +1318,7 @@ context_window = 2000
     #[test_case("top = 1\n", |error| matches!(error, ProviderTextError::Foreign { .. }) ; "a_top_level_key")]
     #[test_case("[ninfer-4090\n", |error| matches!(error, ProviderTextError::Syntax { .. }) ; "not_toml")]
     #[test_case("", |error| matches!(error, ProviderTextError::Missing) ; "nothing")]
-    #[test_case("[[ninfer-4090.credentials]]\nname = \"work\"\n", |error| matches!(error, ProviderTextError::Elsewhere { .. }) ; "credentials")]
+    #[test_case("[[ninfer-4090.accounts]]\nname = \"work\"\n", |error| matches!(error, ProviderTextError::Elsewhere { .. }) ; "accounts")]
     #[test_case("[ninfer-4090]\nprotocl = \"openai\"\n", |error| matches!(error, ProviderTextError::Unknown { .. }) ; "a_misspelt_key")]
     #[test_case("[ninfer-4090.model_defaults]\ncontext_windw = 1\n", |error| matches!(error, ProviderTextError::Unknown { .. }) ; "a_misspelt_model_key")]
     #[test_case("[[ninfer-4090.model_defaults.reasoning_options]]\ntype = \"loud\"\n", |error| matches!(error, ProviderTextError::Invalid(_)) ; "invalid_reasoning_options")]
@@ -1359,7 +1359,7 @@ context_window = 2000
 
         assert_eq!(kept.api_key.as_deref(), Some(KEY));
         assert_eq!(hidden.api_key.as_deref(), Some(KEY));
-        assert_eq!(kept.credentials.len(), 1);
+        assert_eq!(kept.accounts.len(), 1);
         assert!(kept.switching.is_some());
         assert_eq!(removed.api_key, None);
         assert_eq!(removed.display_name, None);
@@ -1394,7 +1394,7 @@ context_window = 2000
     }
 
     #[test]
-    fn the_schema_leaves_credentials_to_their_page_and_says_what_a_builtin_reads() {
+    fn the_schema_leaves_accounts_to_their_page_and_says_what_a_builtin_reads() {
         let schema = provider_schema();
         let applies = |fields: &[FieldSchema], name: &str| {
             fields
@@ -1403,7 +1403,7 @@ context_window = 2000
                 .map(|field| field.applies_to)
         };
 
-        assert_eq!(applies(&schema.provider, CREDENTIALS_KEY), None);
+        assert_eq!(applies(&schema.provider, ACCOUNTS_KEY), None);
         assert_eq!(applies(&schema.provider, SWITCHING_KEY), None);
         assert_eq!(
             applies(&schema.provider, "protocol"),

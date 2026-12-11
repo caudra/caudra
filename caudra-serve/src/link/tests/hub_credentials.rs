@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use caudra_config::providers::{CredentialDef, PROVIDERS_FILE, ProviderDef, ProvidersFile};
+use caudra_config::providers::{PROVIDERS_FILE, ProviderAccountDef, ProviderDef, ProvidersFile};
 use caudra_link::control::{
     HubCredential, HubCredentialKind as WireKind, LeaseGrant, LeaseOutcome,
     Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
@@ -1878,13 +1878,13 @@ fn a_lend_only_credential_is_still_lent_to_its_node() {
         return;
     }
     let mut file = ProvidersFile::load().unwrap();
-    let entry = CredentialDef {
+    let entry = ProviderAccountDef {
         name: WORK.to_owned(),
         api_key_env: None,
         fallback: false,
         lend_only: true,
     };
-    file.upsert_credential(SUBSCRIPTION_PROVIDER, &entry)
+    file.upsert_provider_account(SUBSCRIPTION_PROVIDER, &entry)
         .unwrap();
     file.save().unwrap();
 

@@ -1077,7 +1077,7 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
         ProvidersFileError::Read { .. }
         | ProvidersFileError::File(_)
         | ProvidersFileError::Render(_)
-        | ProvidersFileError::Credentials(_)
+        | ProvidersFileError::ProviderAccounts(_)
         | ProvidersFileError::Reference { .. } => {
             tracing::error!(error = %error.redacted(), "{NOT_SAVED}");
             refused(
@@ -1143,7 +1143,7 @@ supports_cache_breakpoints = true
 type = "effort"
 values = ["none", "low", "medium", "xhigh"]
 
-[[ninfer-4090.credentials]]
+[[ninfer-4090.accounts]]
 name = "work"
 
 [ninfer-4090.switching]
@@ -1435,7 +1435,7 @@ strategy = "drain"
 
     #[test_case("[other]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:9000/v1\"\n", FOREIGN_TABLE_KIND ; "another_table")]
     #[test_case("[ninfer-4090]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n[[ninfer-4090.model_defaults.reasoning_options]]\ntype = \"loud\"\n", INVALID_KIND ; "invalid_reasoning_options")]
-    #[test_case("[[ninfer-4090.credentials]]\nname = \"home\"\n", ELSEWHERE_KIND ; "credentials")]
+    #[test_case("[[ninfer-4090.accounts]]\nname = \"home\"\n", ELSEWHERE_KIND ; "accounts")]
     #[test_case("[ninfer-4090]\napi_key = \"sk-canary-providers-5e1b\" stray\n", SYNTAX_KIND ; "a_syntax_error_on_the_key_line")]
     #[test_case("[ninfer-4090]\nprotocol = \"openai\"\nbase_url = \"<hidden>\"\n", HIDDEN_KEY_KIND ; "the_hidden_key_as_the_base_url")]
     #[test_case("[ninfer-4090]\napi_key = \"<hidden>\"\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n", HIDDEN_KEY_KIND ; "the_hidden_key_without_one_written")]

@@ -1705,7 +1705,7 @@ pub(crate) struct Thresholds {
 fn lend_only(config: &ProvidersConfig, credential: &VaultCredential) -> bool {
     config.get(&credential.provider).is_some_and(|definition| {
         definition
-            .credentials
+            .accounts
             .iter()
             .any(|entry| entry.lend_only && entry.name == credential.credential.as_str())
     })

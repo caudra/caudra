@@ -465,7 +465,7 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultCredential>, AgentError> {
         .filter(|(slug, definition)| {
             definition.api_key.is_none()
                 && definition.api_key_env.is_none()
-                && definition.credentials.is_empty()
+                && definition.accounts.is_empty()
                 && !stored.contains(slug)
                 && custom::own_definition(slug, &config).is_some()
         })

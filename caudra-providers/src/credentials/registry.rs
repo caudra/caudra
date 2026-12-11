@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use caudra_config::providers::{
-    CredentialDef, ProviderDef, ProvidersConfig, QuotaWindowName, SwitchStrategy, SwitchingDef,
+    ProviderAccountDef, ProviderDef, ProvidersConfig, QuotaWindowName, SwitchStrategy, SwitchingDef,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
@@ -506,7 +506,7 @@ pub fn listed_providers() -> Vec<String> {
     let mut configured: Vec<&String> = config
         .providers
         .iter()
-        .filter(|(_, definition)| !definition.credentials.is_empty())
+        .filter(|(_, definition)| !definition.accounts.is_empty())
         .map(|(slug, _)| slug)
         .collect();
     configured.sort();
@@ -587,7 +587,7 @@ fn build_snapshot(
             })
         })
         .unwrap_or_default();
-    let configured = definition.map_or(&[][..], |definition| definition.credentials.as_slice());
+    let configured = definition.map_or(&[][..], |definition| definition.accounts.as_slice());
     let mut credentials = if config.is_hub_defined(slug) {
         Vec::new()
     } else {
@@ -774,7 +774,7 @@ fn thresholds(switching: &SwitchingDef) -> Thresholds {
 fn union(
     slug: &str,
     spec: &CredentialSpec,
-    configured: &[CredentialDef],
+    configured: &[ProviderAccountDef],
     mut stored: Vec<(CredentialName, StoredCredential)>,
 ) -> Vec<CredentialSlot> {
     let mut slots: Vec<CredentialSlot> = Vec::new();
@@ -1103,7 +1103,7 @@ pub fn select_credential(
             .get(provider)
             .is_some_and(|definition| {
                 definition
-                    .credentials
+                    .accounts
                     .iter()
                     .any(|credential| credential.lend_only && credential.name == name.as_str())
             })
@@ -1597,8 +1597,8 @@ mod tests {
         }
     }
 
-    fn definition(name: &str, api_key_env: Option<&str>) -> CredentialDef {
-        CredentialDef {
+    fn definition(name: &str, api_key_env: Option<&str>) -> ProviderAccountDef {
+        ProviderAccountDef {
             name: name.to_owned(),
             api_key_env: api_key_env.map(str::to_owned),
             fallback: false,
@@ -1692,7 +1692,7 @@ mod tests {
         let slots = union(
             SLUG,
             &spec(&[], false, None),
-            &[CredentialDef {
+            &[ProviderAccountDef {
                 lend_only: true,
                 ..definition(WORK, Some(&var))
             }],
