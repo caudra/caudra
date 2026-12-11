@@ -87,7 +87,8 @@ pub(super) fn install(lan: Option<IpAddr>, port: Option<u16>, yes: bool) -> Resu
         return Ok(());
     }
     let storage = StateDir::resolve()?;
-    service::install(lan, port, || stop(&storage))?;
+    let service = service::install(lan, port, || stop(&storage))?;
+    println!("{}", service.installed_help());
     Ok(())
 }
 

@@ -536,6 +536,9 @@ pub enum Command {
         /// Do not mint or print a sign-in link at startup
         #[arg(long)]
         no_startup_link: bool,
+        /// Do not open the sign-in link in a browser at startup
+        #[arg(long)]
+        no_open: bool,
     },
     /// Serve this machine's sessions, files, and terminals to the hubs it
     /// paired with, until stopped
@@ -2356,7 +2359,7 @@ mod tests {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Serve { action: None, bind, port, replace: false, no_startup_link: false }) if bind == ip && port == expected_port
+            Some(Command::Serve { action: None, bind, port, replace: false, no_startup_link: false, no_open: false }) if bind == ip && port == expected_port
         ));
     }
 

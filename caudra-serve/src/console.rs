@@ -3,17 +3,19 @@
 //! below it, so a link that signs a device in, runs out, or is spent by
 //! signing out every device says so in its place.
 
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::{self, IsTerminal, Stdout, Write};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crossterm::QueueableCommand;
 use crossterm::cursor::MoveToPreviousLine;
+use crossterm::style::Stylize;
 use crossterm::terminal::{self, Clear, ClearType};
 
 use crate::auth::{PairingId, PairingState};
 use crate::interfaces::PairChoice;
-use crate::{PAIR_HINT, READY_LINE, SIGNED_IN_LINE, qr};
+use crate::{PAIR_HINT, READY_LINE, SIGNED_IN_LINE, VERSION, qr};
 
 const ESCAPE: char = '\x1b';
 /// The last character of the colour escapes a QR code prints.
@@ -28,11 +30,63 @@ const PAIR_ANOTHER: &str = "Run caudra serve pair to sign in another device.";
 pub(crate) const INDENT: &str = "  ";
 const COLUMN_GAP: &str = "  ";
 const LOCAL_LABEL: &str = "Local";
+const OPEN_LABEL: &str = "Open";
+const BOOKMARK_LABEL: &str = "Bookmark";
+const VERSION_SEPARATOR: &str = " · ";
+const OPENED: &str = "Opened in your browser";
+const ONE_BROWSER: &str = "The link signs in one browser, once, within 5 minutes.";
+const KEYS: &str = "o open in browser · p sign in another device · r restart · q quit";
+const STARTING: &str = "Starting Caudra server…";
+/// Set to anything but empty, turns colour off.
+const NO_COLOR: &str = "NO_COLOR";
 const OTHER_DEVICES_LINE: &str =
     "Links for other devices. Each signs in one device, once, within 5 minutes:";
 const QR_CODE_FOR: &str = "QR code for";
 /// What a server on an address beyond loopback warns of.
 pub const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a trusted network such as a tailnet, use caudra connect, ssh -L, or a TLS proxy such as tailscale serve.";
+
+/// How a started server's block looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// What scripts read, with no colour, QR code, or key hint.
+    Plain,
+    /// A terminal's: the version, a link to bookmark, a QR code for other
+    /// devices, and with `keys`, the keys that drive the server.
+    Styled { colour: bool, keys: bool },
+}
+
+/// Whether a terminal shows colour, which a non-empty `NO_COLOR` in `env`
+/// turns off.
+pub fn colour(env: impl Fn(&str) -> Option<OsString>) -> bool {
+    env(NO_COLOR).is_none_or(|value| value.is_empty())
+}
+
+/// Styles text, or with colour off, leaves it as it is.
+#[derive(Clone, Copy)]
+struct Paint {
+    colour: bool,
+}
+
+impl Paint {
+    fn bold(self, text: &str) -> String {
+        self.styled(text, |text| text.bold().to_string())
+    }
+
+    fn dim(self, text: &str) -> String {
+        self.styled(text, |text| text.dim().to_string())
+    }
+
+    fn warning(self, text: &str) -> String {
+        self.styled(text, |text| text.yellow().to_string())
+    }
+
+    fn styled(self, text: &str, style: impl FnOnce(&str) -> String) -> String {
+        match self.colour {
+            true => style(text),
+            false => text.to_owned(),
+        }
+    }
+}
 
 static CONSOLE: Mutex<Console> = Mutex::new(Console {
     ready: None,
@@ -49,12 +103,16 @@ struct Console {
 /// What a started server prints: [`READY_LINE`], the link for a browser on
 /// this machine, and on an address beyond loopback, the links for other
 /// devices, each set with a code of its own, so signing in here spends none
-/// of them. With `qr_codes`, the QR code of the likeliest of those links and
-/// [`PAIR_HINT`], or on loopback alone, the code of this machine's link.
+/// of them, and [`PAIR_HINT`]. [`Look::Styled`] adds the server's address to
+/// bookmark and the QR code of the likeliest link for other devices.
 pub struct ReadyScreen {
     local: ShownLink,
+    /// The server's address, without a code.
+    bookmark: String,
+    /// Whether a browser was sent the local link.
+    opened: bool,
     pair: Option<PairLinks>,
-    qr_codes: bool,
+    look: Look,
 }
 
 struct ShownLink {
@@ -65,38 +123,45 @@ struct ShownLink {
 
 struct PairLinks {
     links: Vec<PairChoice>,
-    /// The interface and address of the first link, which the QR code shows.
-    likeliest: String,
     pairing: PairingId,
     state: PairingState,
 }
 
 impl ReadyScreen {
-    pub(crate) fn new(url: String, pairing: PairingId, qr_codes: bool) -> Self {
+    pub(crate) fn new(url: String, bookmark: String, pairing: PairingId, look: Look) -> Self {
         Self {
             local: ShownLink {
                 url,
                 pairing,
                 state: PairingState::Pending,
             },
+            bookmark,
+            opened: false,
             pair: None,
-            qr_codes,
+            look,
         }
     }
 
-    pub(crate) fn with_pair_links(
-        self,
-        links: Vec<PairChoice>,
-        likeliest: String,
-        pairing: PairingId,
-    ) -> Self {
+    pub(crate) fn with_pair_links(self, links: Vec<PairChoice>, pairing: PairingId) -> Self {
         Self {
             pair: Some(PairLinks {
                 links,
-                likeliest,
                 pairing,
                 state: PairingState::Pending,
             }),
+            ..self
+        }
+    }
+
+    /// The link that signs a browser on this machine in.
+    pub fn local_url(&self) -> &str {
+        &self.local.url
+    }
+
+    /// Notes that a browser was sent the local link.
+    pub fn opened(self) -> Self {
+        Self {
+            opened: true,
             ..self
         }
     }
@@ -111,48 +176,50 @@ impl ReadyScreen {
     }
 
     pub fn render(&self) -> String {
-        let mut lines = vec![READY_LINE.to_owned()];
+        match self.look {
+            Look::Plain => self.plain(),
+            Look::Styled { colour, keys } => self.styled(Paint { colour }, keys),
+        }
+    }
+
+    fn plain(&self) -> String {
         let local = &self.local;
         let shown = match &local.state {
             PairingState::Pending => local.url.clone(),
             settled => local_line(settled),
         };
+        let mut lines = vec![READY_LINE.to_owned()];
         lines.extend(aligned(&[(LOCAL_LABEL, vec![shown])]));
-        let Some(pair) = &self.pair else {
-            if self.qr_codes
-                && local.state == PairingState::Pending
-                && let Some(code) = qr::terminal(&local.url)
-            {
-                lines.push(code);
-            }
-            return lines.join("\n");
-        };
-        if pair.state == PairingState::Pending {
-            lines.push(format!("{INDENT}{OTHER_DEVICES_LINE}"));
-            let rows: Vec<_> = pair
-                .links
-                .iter()
-                .map(|link| (link.interface.as_str(), vec![link.url.clone()]))
-                .collect();
-            lines.extend(
-                aligned(&rows)
-                    .into_iter()
-                    .map(|row| format!("{INDENT}{row}")),
-            );
-            if self.qr_codes
-                && let Some(code) = qr::terminal(&pair.links[0].url)
-            {
-                lines.push(format!("{INDENT}{QR_CODE_FOR} {}:\n{code}", pair.likeliest));
-            }
-            lines.push(format!("{INDENT}{PAIR_HINT}"));
-        } else {
-            lines.extend(
-                pair_line(&pair.state)
-                    .lines()
-                    .map(|line| format!("{INDENT}{line}")),
-            );
+        if let Some(pair) = &self.pair {
+            lines.extend(pair_lines(pair, false));
+            lines.push(format!("{INDENT}{PLAIN_HTTP}"));
         }
-        lines.push(format!("{INDENT}{PLAIN_HTTP}"));
+        lines.join("\n")
+    }
+
+    fn styled(&self, paint: Paint, keys: bool) -> String {
+        let local = &self.local;
+        let open = match &local.state {
+            PairingState::Pending if self.opened => vec![local.url.clone(), paint.dim(OPENED)],
+            PairingState::Pending => vec![local.url.clone()],
+            settled => vec![local_line(settled)],
+        };
+        let mut lines = vec![paint.bold(&format!("{READY_LINE}{VERSION_SEPARATOR}{VERSION}"))];
+        lines.extend(aligned(&[
+            (OPEN_LABEL, open),
+            (BOOKMARK_LABEL, vec![paint.dim(&self.bookmark)]),
+        ]));
+        if local.state == PairingState::Pending {
+            lines.push(format!("{INDENT}{}", paint.dim(ONE_BROWSER)));
+        }
+        if let Some(pair) = &self.pair {
+            lines.extend(pair_lines(pair, true));
+            lines.push(format!("{INDENT}{}", paint.warning(PLAIN_HTTP)));
+        }
+        if keys {
+            lines.push(String::new());
+            lines.push(format!("{INDENT}{}", paint.dim(KEYS)));
+        }
         lines.join("\n")
     }
 
@@ -170,6 +237,51 @@ impl ReadyScreen {
         pair.state = state.clone();
         Some(pair_line(state))
     }
+}
+
+/// The links for other devices while pending, else how they settled.
+fn pair_lines(pair: &PairLinks, qr_code: bool) -> Vec<String> {
+    let lines = match pair.state {
+        PairingState::Pending => other_devices(&pair.links, qr_code),
+        _ => pair_line(&pair.state).lines().map(str::to_owned).collect(),
+    };
+    indented(lines)
+}
+
+/// The lines that offer `links` to other devices, with `qr_code`, the QR
+/// code of the first.
+fn other_devices(links: &[PairChoice], qr_code: bool) -> Vec<String> {
+    let rows: Vec<_> = links
+        .iter()
+        .map(|link| (link.interface.as_str(), vec![link.url.clone()]))
+        .collect();
+    let mut lines = vec![OTHER_DEVICES_LINE.to_owned()];
+    lines.extend(aligned(&rows));
+    if qr_code
+        && let Some(first) = links.first()
+        && let Some(code) = qr::terminal(&first.url)
+    {
+        lines.push(format!(
+            "{QR_CODE_FOR} {} ({}):\n{code}",
+            first.interface,
+            first.host()
+        ));
+    }
+    lines.push(PAIR_HINT.to_owned());
+    lines
+}
+
+fn indented(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| format!("{INDENT}{line}"))
+        .collect()
+}
+
+/// What the server's terminal shows when asked for links for other
+/// devices: each of `links` and the QR code of the first.
+pub fn pair_block(links: &[PairChoice]) -> String {
+    indented(other_devices(links, true)).join("\n")
 }
 
 fn signed_in_line(label: &str, address: &str) -> String {
@@ -229,12 +341,27 @@ impl Console {
     }
 }
 
+/// Says on a terminal that the server is starting, a line the started
+/// server's block takes the place of while nothing printed below it.
+pub fn show_starting(colour: bool) {
+    let line = Paint { colour }.dim(STARTING);
+    let mut console = console();
+    write_line(&mut io::stdout(), &line);
+    console.pinned = Some(line);
+}
+
 /// Prints the started server's block, kept redrawable on a terminal until
 /// anything else is printed.
 pub(crate) fn show_ready(ready: ReadyScreen) {
     let rendered = ready.render();
     let mut console = console();
-    write_line(&mut io::stdout(), &rendered);
+    let mut stdout = io::stdout();
+    if let Some(starting) = console.pinned.take()
+        && let Err(error) = erase(&mut stdout, &starting)
+    {
+        tracing::debug!(%error, "terminal output lost");
+    }
+    write_line(&mut stdout, &rendered);
     console.pinned = io::stdout().is_terminal().then_some(rendered);
     console.ready = Some(ready);
 }
@@ -275,18 +402,12 @@ pub fn print_line(line: impl Display) {
 
 /// Prints a warning the user must see on the server's terminal, not only in
 /// its log.
-pub(crate) fn print_warning(line: impl Display) {
+pub fn print_warning(line: impl Display) {
     let mut console = console();
     console.pinned = None;
     if let Err(error) = writeln!(io::stderr(), "{line}") {
         tracing::debug!(%error, "terminal output lost");
     }
-}
-
-/// Stops redrawing the started server's block, so a question asked below it
-/// stays on the terminal.
-pub(crate) fn unpin() {
-    console().pinned = None;
 }
 
 /// `rows` as indented lines, each label padded to the widest, and each value
@@ -424,10 +545,21 @@ mod tests {
             .join("\n")
     }
 
-    fn screen(pair: bool, qr_codes: bool) -> ReadyScreen {
-        let screen = ReadyScreen::new(LOCAL_URL.to_owned(), pairing("local"), qr_codes);
+    const BOOKMARK: &str = "http://127.0.0.1:22838";
+    const UNCOLOURED: Look = Look::Styled {
+        colour: false,
+        keys: true,
+    };
+
+    fn screen(pair: bool, look: Look) -> ReadyScreen {
+        let screen = ReadyScreen::new(
+            LOCAL_URL.to_owned(),
+            BOOKMARK.to_owned(),
+            pairing("local"),
+            look,
+        );
         match pair {
-            true => screen.with_pair_links(links(), LIKELIEST.to_owned(), pairing("pair")),
+            true => screen.with_pair_links(links(), pairing("pair")),
             false => screen,
         }
     }
@@ -441,7 +573,7 @@ mod tests {
 
     #[test]
     fn pending_links_line_up_under_their_interfaces() {
-        let printed = screen(true, false).render();
+        let printed = screen(true, Look::Plain).render();
 
         assert_eq!(
             printed,
@@ -459,36 +591,162 @@ mod tests {
 
     #[test]
     fn a_loopback_server_prints_its_own_link_alone() {
-        let printed = screen(false, false).render();
+        let printed = screen(false, Look::Plain).render();
 
         assert_eq!(printed, format!("{READY_LINE}\n  Local  {LOCAL_URL}"));
     }
 
+    #[test]
+    fn a_terminal_shows_the_link_to_open_the_address_to_bookmark_and_the_keys() {
+        let printed = screen(false, UNCOLOURED).render();
+
+        assert_eq!(
+            printed,
+            [
+                format!("{READY_LINE} · {VERSION}"),
+                format!("  Open      {LOCAL_URL}"),
+                format!("  Bookmark  {BOOKMARK}"),
+                format!("  {ONE_BROWSER}"),
+                String::new(),
+                format!("  {KEYS}"),
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_terminal_without_keys_shows_no_key_hint() {
+        let printed = screen(
+            false,
+            Look::Styled {
+                colour: false,
+                keys: false,
+            },
+        )
+        .render();
+
+        assert!(printed.ends_with(ONE_BROWSER), "{printed}");
+    }
+
+    #[test]
+    fn an_opened_link_says_so_under_it_until_it_settles() {
+        let mut ready = screen(false, UNCOLOURED).opened();
+        assert!(
+            ready
+                .render()
+                .contains(&format!("  Open      {LOCAL_URL}\n            {OPENED}\n")),
+            "{}",
+            ready.render()
+        );
+
+        ready.settle(&pairing("local"), &signed_in());
+
+        let printed = ready.render();
+        assert!(
+            printed.contains(&format!("  Open      {}\n", signed_in_line(LABEL, ADDRESS))),
+            "{printed}"
+        );
+        assert!(!printed.contains(OPENED) && !printed.contains(ONE_BROWSER));
+    }
+
+    #[test]
+    fn a_terminal_adds_a_qr_code_and_the_warning_for_other_devices() {
+        let printed = screen(true, UNCOLOURED).render();
+
+        let code = qr::terminal(OTHER_URL).unwrap();
+        assert!(
+            printed.contains(&format!("  {QR_CODE_FOR} {LIKELIEST}:\n{code}")),
+            "{printed}"
+        );
+        assert!(printed.contains(&format!("  {PLAIN_HTTP}\n\n  {KEYS}")));
+    }
+
+    #[test]
+    fn a_settled_link_for_other_devices_drops_its_qr_code() {
+        let mut ready = screen(true, UNCOLOURED);
+
+        ready.settle(&pairing("pair"), &PairingState::Expired);
+
+        let printed = ready.render();
+        assert!(!printed.contains(QR_CODE_FOR), "{printed}");
+        assert!(
+            printed.contains(&format!("  {PAIR_EXPIRED}\n")),
+            "{printed}"
+        );
+    }
+
     #[test_case(false ; "loopback_alone")]
     #[test_case(true ; "other_interfaces")]
-    fn a_qr_code_shows_while_its_link_is_pending(pair: bool) {
-        let mut ready = screen(pair, true);
-        let shown = match pair {
-            true => OTHER_URL,
-            false => LOCAL_URL,
-        };
-        let code = qr::terminal(shown).unwrap();
-        assert!(ready.render().contains(&code));
+    fn the_plain_block_never_shows_a_qr_code(pair: bool) {
+        let printed = screen(pair, Look::Plain).render();
 
-        let settled = match pair {
-            true => pairing("pair"),
-            false => pairing("local"),
-        };
-        ready.settle(&settled, &PairingState::Expired);
+        assert!(!printed.contains(QR_CODE_FOR) && !printed.contains(ESCAPE));
+    }
 
-        assert!(!ready.render().contains(&code));
+    #[test]
+    fn colour_styles_the_title_and_dims_the_rest() {
+        let paint = Paint { colour: true };
+        let printed = screen(
+            true,
+            Look::Styled {
+                colour: true,
+                keys: true,
+            },
+        )
+        .render();
+
+        let title = format!("{READY_LINE} · {VERSION}");
+        assert!(printed.starts_with(&paint.bold(&title)), "{printed}");
+        for styled in [
+            paint.dim(BOOKMARK),
+            paint.dim(ONE_BROWSER),
+            paint.warning(PLAIN_HTTP),
+            paint.dim(KEYS),
+        ] {
+            assert!(printed.contains(&styled), "{printed}");
+        }
+    }
+
+    #[test_case(None, true ; "unset")]
+    #[test_case(Some(""), true ; "empty")]
+    #[test_case(Some("1"), false ; "set")]
+    fn no_color_set_to_anything_turns_colour_off(no_color: Option<&str>, shown: bool) {
+        let env = |name: &str| {
+            (name == NO_COLOR)
+                .then_some(no_color)
+                .flatten()
+                .map(OsString::from)
+        };
+
+        assert_eq!(colour(env), shown);
+    }
+
+    #[test]
+    fn without_colour_nothing_is_styled() {
+        let paint = Paint { colour: false };
+
+        assert_eq!(
+            [paint.bold(KEYS), paint.dim(KEYS), paint.warning(KEYS)],
+            [KEYS; 3]
+        );
+    }
+
+    #[test]
+    fn the_pair_block_offers_every_link_and_the_first_ones_qr_code() {
+        let printed = pair_block(&links());
+
+        let code = qr::terminal(OTHER_URL).unwrap();
+        assert!(printed.starts_with(&format!("  {OTHER_DEVICES_LINE}")));
+        assert!(printed.contains(&format!("  tailscale0  {TAILNET_URL}")));
+        assert!(printed.contains(&code));
+        assert!(printed.ends_with(PAIR_HINT));
     }
 
     #[test_case(signed_in(), signed_in_line(LABEL, ADDRESS) ; "signed_in")]
     #[test_case(PairingState::Expired, LOCAL_EXPIRED.to_owned() ; "expired")]
     #[test_case(PairingState::Cancelled, LOCAL_CANCELLED.to_owned() ; "cancelled")]
     fn a_settled_local_link_says_how_in_its_place(state: PairingState, line: String) {
-        let mut ready = screen(true, false);
+        let mut ready = screen(true, Look::Plain);
 
         let told = ready.settle(&pairing("local"), &state);
 
@@ -509,7 +767,7 @@ mod tests {
         state: PairingState,
         lines: &[&str],
     ) {
-        let mut ready = screen(true, true);
+        let mut ready = screen(true, Look::Plain);
 
         ready.settle(&pairing("pair"), &state);
 
@@ -518,7 +776,7 @@ mod tests {
 
     #[test]
     fn a_link_settles_once_and_others_never() {
-        let mut ready = screen(true, false);
+        let mut ready = screen(true, Look::Plain);
 
         assert!(ready.settle(&pairing("other"), &signed_in()).is_none());
         assert!(ready.settle(&pairing("local"), &signed_in()).is_some());

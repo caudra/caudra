@@ -1,5 +1,6 @@
 mod acp;
 mod agents;
+mod browser_open;
 mod browser_profiles;
 mod commissions;
 mod config;
@@ -20,9 +21,12 @@ mod node;
 mod open;
 mod permissions;
 mod project;
+#[cfg(unix)]
 mod prompt;
 mod restart;
 mod serve;
+#[cfg(unix)]
+mod serve_keys;
 mod service;
 mod speed;
 mod storage;
@@ -838,7 +842,8 @@ pub fn dispatch(
             bind,
             replace,
             no_startup_link,
-        }) => return serve::run(port, bind, replace, no_startup_link, &cli, held),
+            no_open,
+        }) => return serve::run(port, bind, replace, no_startup_link, no_open, &cli, held),
         Some(Command::Node {
             roots,
             hubs,

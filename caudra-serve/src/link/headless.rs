@@ -678,7 +678,6 @@ impl LinkedProcess {
                 stop.clone(),
                 Arc::clone(&changing),
                 cause.clone(),
-                None,
             ));
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
