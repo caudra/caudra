@@ -3,21 +3,25 @@ import { RouterContextProvider, createMemoryHistory } from "@tanstack/react-rout
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ProvidersPage } from "#web/providers/providers-page"
 import { appRouter } from "#web/router"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
 import { nodePrefix, SELF_NODE, shortNodeId } from "@/lib/node"
 import { FLEET_HUB_PROVIDER_ACCOUNTS_PATH } from "@/hub-provider-accounts/api"
 import { usedBy } from "@/hub-provider-accounts/text"
-import { providerAccountsPath } from "@/provider-accounts/api"
+import { providerAccountsPath, providerAccountsRefreshPath } from "@/provider-accounts/api"
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { KEY_FOR_OLD_ORIGIN, PROVIDER_SCHEMA_PATH, type Provider } from "@/providers/api"
 import { P, reasoningLabel } from "@/providers/text"
+import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
 
 const NODE = testNodeId("gpu")
+const ACCEPTED = 202
+const POOL = "provider-pool"
 const PATH = `${nodePrefix(NODE)}/manage/providers`
 const entries = (["custom", "builtin", "hub_defined"] as const).map((kind): Provider => ({
   kind, slug: kind, display_name: kind, toml: `[${kind}]\n`, api_key: "set", saved_provider_accounts: true, references: [], problems: [], written: kind === "custom", hub: kind === "hub_defined" ? "home" : null,
@@ -33,20 +37,21 @@ async function mount(ui: ReactNode, write?: (path: string, init?: RequestInit) =
   const store = createAppStore({
     fetch: async (url, init) => {
       const path = String(url)
+      if (path === NODES_PATH) return Response.json([])
+      if (path === providerAccountsRefreshPath(node)) return new Response(null, { status: ACCEPTED })
       if (init?.method && init.method !== "GET") return write!(path, init)
       if (path === capabilitiesPath(node)) return Response.json({ version: 1, operations: ["providers.read", "providers.write"] })
       if (path === `${nodePrefix(node)}/manage/providers`) return Response.json({ providers: entries, revision: "first" })
       if (path === `${nodePrefix(node)}${PROVIDER_SCHEMA_PATH}`) return Response.json(schema)
-      const reply = read?.(path)
-      if (reply) return reply
-      throw new Error(path)
+      return read?.(path) ?? new Promise<Response>(() => undefined)
     },
     storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, openSocket: () => new Promise(() => {}), route: { read: () => null, write: () => {} }, schedule: queueMicrotask, newPromptId: () => crypto.randomUUID(), setTimeout: () => () => {},
   })
   const router = appRouter(createMemoryHistory({ initialEntries: [`/nodes/${node}/providers`] }))
   await router.load()
   root = createRoot(document.body.appendChild(document.createElement("div")))
-  await act(async () => root.render(<RouterContextProvider router={router}><StoreContext.Provider value={store}>{ui}</StoreContext.Provider></RouterContextProvider>))
+  await act(async () => root.render(<RouterContextProvider router={router}><StoreContext.Provider value={store}><TooltipProvider>{ui}</TooltipProvider></StoreContext.Provider></RouterContextProvider>))
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 }
 const button = (parent: ParentNode, label: string) => [...parent.querySelectorAll("button")].find((b) => b.textContent === label)!
 const click = (el: HTMLElement) => act(async () => el.click())
@@ -68,6 +73,25 @@ test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spen
     if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", accounts: [cred, { ...cred, lend_only: false, hub_provider_account: "borrowed" }] }] })
   })
   expect(row("custom").textContent).toContain(usedBy(kind === "own" || kind === "keyless", [shortNodeId(NODE)]))
+})
+
+test("each provider with accounts shows them on a card beside its definition, one with no definition too, and the rest stay in their groups", async () => {
+  const pools = [{ ...PROVIDER, provider: "custom", name: "custom" }, { ...PROVIDER, provider: "lent", name: "Lent" }]
+  await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json({ provider_accounts: [], refreshing: false })
+    if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: pools, revision: "r1" })
+  })
+  const custom = row("custom")
+  expect(custom.getAttribute("data-testid")).toBe(POOL)
+  expect(custom.textContent).toContain(P.custom)
+  expect(custom.textContent).toContain(PROVIDER.accounts[0]!.name)
+  expect(button(custom, P.edit)).toBeDefined()
+  expect(button(custom, P.delete)).toBeDefined()
+  expect(row("lent").getAttribute("data-testid")).toBe(POOL)
+  expect(row("builtin").closest("section")?.getAttribute("aria-label")).toBe(P.builtin)
+  expect(document.querySelector(`section[aria-label="${P.custom}"]`)).toBeNull()
+  await openEditor("custom")
+  expect(dialog().textContent).toContain(P.toml)
 })
 
 test("groups by source and opens the hub definition without write actions", async () => {

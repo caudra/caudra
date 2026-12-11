@@ -7,7 +7,7 @@ import { PROVIDER_ACCOUNTS_SAVED, nextUpText, STRATEGY_LABELS, SWITCH_LABEL } fr
 import { dropped, moveLabel } from "../src/provider-accounts/reorder-list"
 
 const exec = promisify(execFile)
-const PAGE = "/nodes/self/credentials"
+const PAGE = "/nodes/self/providers"
 const PROVIDER_ACCOUNTS = "/api/n/self/manage/provider-accounts"
 const PROVIDER = "/api/n/self/manage/provider-accounts/anthropic"
 const REFRESH = "/api/n/self/manage/provider-accounts/refresh"

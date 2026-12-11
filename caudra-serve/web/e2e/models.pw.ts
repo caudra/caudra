@@ -168,7 +168,7 @@ test("This hub's row of Manage nodes switches the hub's own decisions to a model
     await chooseActive(page, "decisions", first)
     await expect(page.getByTestId("models-notice")).toContainText(NOW_IN_USE)
 
-    await page.goto("/hub/credentials")
+    await page.goto("/hub/providers")
     await expect(card(first).getByTestId("hub-model-used-here")).toHaveText(usedBy(true, []))
     await manage(second, true, hubModelWords("decisions", first).review.on, "on")
     await expect(card(second).getByTestId("hub-model-used-here")).toHaveText(usedBy(true, []))

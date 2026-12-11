@@ -54,8 +54,8 @@ test("an API key login from the browser lands in the hub's vault, and the key ne
   })
   await signIn(page)
   const main = await openServerPage(page, "nodes")
-  await page.getByTestId("fleet-page-provider-accounts").click()
-  await expect(main.getByRole("heading", { level: 1, name: "Provider accounts", exact: true })).toBeVisible()
+  await page.getByTestId("fleet-page-providers").click()
+  await expect(main.getByRole("heading", { level: 1, name: "Providers", exact: true })).toBeVisible()
   await expect.poll(() => refreshes).toBe(1)
 
   await main.getByTestId("hub-sign-in").click()
@@ -84,7 +84,7 @@ test("the hub lists the models of its own providers.toml, and shows why one that
     await writeFile(providers, `${written}\n${HUB_ENDPOINTS}`)
     await signIn(page)
     const main = await openServerPage(page, "nodes")
-    await page.getByTestId("fleet-page-provider-accounts").click()
+    await page.getByTestId("fleet-page-providers").click()
 
     const models = main.getByTestId("hub-models")
     const lent = models.locator('[data-endpoint="embeddings/e2e-vectors"]')
@@ -99,7 +99,7 @@ test("the hub lists the models of its own providers.toml, and shows why one that
   }
 })
 
-test("a node's Accounts page chooses the hub accounts it may borrow, against the list it read", async ({ page }) => {
+test("a node's Providers page chooses the hub accounts it may borrow, against the list it read", async ({ page }) => {
   const puts: { ifMatch: string | undefined; body: unknown }[] = []
   let assigned: { provider: string; provider_account: string }[] = []
   let revision = REVISION
@@ -135,7 +135,7 @@ test("a node's Accounts page chooses the hub accounts it may borrow, against the
   await signIn(page)
   const main = await openServerPage(page, "nodes")
   await main.getByTestId("node-card").filter({ hasText: "gpu" }).getByRole("button", { name: "gpu", exact: true }).click()
-  await main.getByTestId("node-section-credentials").click()
+  await main.getByTestId("node-section-providers").click()
   await expect.poll(() => nodeRefreshes).toBe(1)
 
   const form = main.getByTestId("node-hub-provider-accounts")
@@ -188,7 +188,7 @@ test("Manage nodes gives one account to two nodes in one save, then takes it off
   const posts = await serveAssignments(page, WORK, { kind: "api_key", leasable: true }, holders)
   await signIn(page)
   const main = await openServerPage(page, "nodes")
-  await page.getByTestId("fleet-page-provider-accounts").click()
+  await page.getByTestId("fleet-page-providers").click()
   const card = main.getByTestId("hub-provider-account")
   const resource = { kind: "provider_account", ...WORK, keyless: false }
 
@@ -221,7 +221,7 @@ test("taking the last node off an account this server cannot lend keeps the resu
   await serveAssignments(page, COPILOT, { kind: "subscription", leasable: false, unlendable: "token_origin" }, new Set([GPU]))
   await signIn(page)
   const main = await openServerPage(page, "nodes")
-  await page.getByTestId("fleet-page-provider-accounts").click()
+  await page.getByTestId("fleet-page-providers").click()
   const card = main.getByTestId("hub-provider-account")
 
   await expect(card).toContainText(NO_READING)
@@ -268,7 +268,7 @@ test("an account the hub only lends is unchecked on This hub, says Lend only, an
   })
   await signIn(page)
   const main = await openServerPage(page, "nodes")
-  await page.getByTestId("fleet-page-provider-accounts").click()
+  await page.getByTestId("fleet-page-providers").click()
   const card = main.getByTestId("hub-provider-account")
 
   await expect(card.getByTestId("hub-provider-account-lend-only")).toHaveText(LEND_ONLY)
@@ -295,7 +295,7 @@ test("a failed read of which accounts the hub uses says why, and Refresh reads i
     : route.fulfill({ json: { revision: OWN_REVISION, across: [], providers: [] } })))
   await signIn(page)
   const main = await openServerPage(page, "nodes")
-  await page.getByTestId("fleet-page-provider-accounts").click()
+  await page.getByTestId("fleet-page-providers").click()
 
   await expect(main.getByTestId("hub-own-provider-accounts-failed")).toHaveText(hubOwnProviderAccountsFailed(OWN_READ_FAILED))
   failing = false

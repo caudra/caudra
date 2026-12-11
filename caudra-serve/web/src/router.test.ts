@@ -82,7 +82,7 @@ test.each([
   ["/usage", true],
   ["/nodes/self/overview", true],
   ["/nodes/self/usage", true],
-  [`/nodes/${testNodeId("g")}/credentials`, true],
+  [`/nodes/${testNodeId("g")}/providers`, true],
   ["/hub/devices", true],
   ["/hub/integrations", true],
   ["/hub/apps", true],

@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { providerAccountsPath, providerAccountPoolPath, type ProviderAccounts } from "@/provider-accounts/api"
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { HubProviderAccountsPage } from "#web/hub-provider-accounts/provider-accounts-page"
+import { HubProvidersPage } from "#web/hub-provider-accounts/providers-page"
 import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_LENDABLE, NOT_MANAGED, removesFrom, signsInAsHub, WHEN_ONLINE } from "#web/hub-provider-accounts/manage-nodes"
 import { NOT_SAVED_HERE } from "@/provider-accounts/pool"
 import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
@@ -104,14 +104,14 @@ async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/credentials"] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/providers"] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
-        <TooltipProvider><HubProviderAccountsPage /></TooltipProvider>
+        <TooltipProvider><HubProvidersPage /></TooltipProvider>
       </StoreContext.Provider>
     </RouterContextProvider>,
   ))

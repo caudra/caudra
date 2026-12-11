@@ -181,7 +181,7 @@ test("a key on a node's Settings page goes to the nodes chosen, replacing a diff
 test("a provider's strategy goes to other nodes without their pins or order", async ({ page }) => {
   const writes = await fleet(page, [{ ...GPU }])
   await signIn(page)
-  await page.goto("/nodes/self/credentials")
+  await page.goto("/nodes/self/providers")
   await page.getByRole("region", { name: "Anthropic" }).getByTestId("strategy-apply-others").click()
   const dialog = page.getByTestId("bulk-apply-dialog")
   await dialog.getByRole("checkbox", { name: GPU.label, exact: true }).click()

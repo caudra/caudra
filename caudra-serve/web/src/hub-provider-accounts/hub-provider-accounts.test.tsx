@@ -4,7 +4,7 @@ import { act, type ReactNode, StrictMode, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { HubProviderAccountsPage, LOADING_HUB_PROVIDER_ACCOUNTS } from "#web/hub-provider-accounts/provider-accounts-page"
+import { HubProvidersPage, LOADING_HUB_PROVIDER_ACCOUNTS } from "#web/hub-provider-accounts/providers-page"
 import { NodeHubProviderAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-provider-accounts/node-assignment"
 import { providerAccountsPath } from "@/provider-accounts/api"
 import { COPILOT_REVOKE_NOTE, HUB_READER, hubOwnProviderAccountsFailed, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, noteText, unlendableDetail } from "@/hub-provider-accounts/text"
@@ -111,7 +111,7 @@ async function mount(page: ReactNode, answer: (sent: Sent) => Response | Promise
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/credentials"] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/providers"] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
@@ -142,7 +142,7 @@ async function type(text: string, id = "login-secret") {
 }
 
 test("the vault lists each node's quota reading on its own line, never added up", async () => {
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply(FLEET)) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply(FLEET)) : undefined))
 
   const readings = [...document.querySelectorAll('[data-testid="hub-provider-account-reading"]')].map((reading) => reading.textContent)
   expect(readings).toHaveLength(2)
@@ -154,7 +154,7 @@ test("the vault lists each node's quota reading on its own line, never added up"
 
 test("the vault marks an account the hub only lends, and leaves the rest unmarked", async () => {
   const spare = { ...FLEET[0]!, provider_account: "spare", lend_only: true }
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([...FLEET, spare])) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([...FLEET, spare])) : undefined))
 
   const cards = [...document.querySelectorAll('[data-testid="hub-provider-account"]')]
   expect(cards.map((card) => card.querySelector('[data-testid="hub-provider-account-lend-only"]')?.textContent ?? null)).toEqual([null, LEND_ONLY])
@@ -166,7 +166,7 @@ test("the vault lists the hub's models with the nodes each is lent to, and why i
     { class: "decisions", name: "judge", protocol: "openai", model: "gpt-judge", base_url: "https://judge.example/v1", keyed: true, lendable: true, nodes: [GPU] },
     { class: "embeddings", name: "secret-embed", protocol: "openai", model: "embed", keyed: false, lendable: false, unlendable: "reference", reason, nodes: [] },
   ]
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_MODELS_PATH ? Response.json({ endpoints }) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_MODELS_PATH ? Response.json({ endpoints }) : undefined))
 
   const card = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="hub-model"][data-endpoint="${endpoint}"]`)!
   expect(card("decisions/judge").textContent).toContain(usedBy(false, ["gpu"]))
@@ -180,7 +180,7 @@ test("the vault lists the hub's models with the nodes each is lent to, and why i
 test("opening the vault asks the hub once to read its own subscriptions, with no node linked, and shows the reading", async () => {
   const own = (hub_reading: FleetHubProviderAccount["hub_reading"]): FleetHubProviderAccount => ({ ...FLEET[0]!, nodes: [], readings: [], hub_reading })
   let refreshed = false
-  const { refreshes } = await mount(<HubProviderAccountsPage />, ({ path, method }) => {
+  const { refreshes } = await mount(<HubProvidersPage />, ({ path, method }) => {
     if (path === FLEET_REFRESH_PATH && method === "POST") {
       refreshed = true
       return new Response(null, { status: ACCEPTED })
@@ -206,7 +206,7 @@ test("the vault asks for new readings once as it opens under StrictMode, and aga
   function Reopened() {
     const [opened, setOpened] = useState(0)
     reopen = () => setOpened((count) => count + 1)
-    return <HubProviderAccountsPage key={opened} />
+    return <HubProvidersPage key={opened} />
   }
   const { refreshes } = await mount(<StrictMode><Reopened /></StrictMode>, ({ path, method }) => {
     if (path === FLEET_REFRESH_PATH && method === "POST") return new Response(null, { status: ACCEPTED })
@@ -222,7 +222,7 @@ test("the vault asks for new readings once as it opens under StrictMode, and aga
 
 test("the vault keeps the accounts it read on screen while it reads them again", async () => {
   let reads = 0
-  await mount(<HubProviderAccountsPage />, ({ path, method }) => {
+  await mount(<HubProvidersPage />, ({ path, method }) => {
     if (path === FLEET_REFRESH_PATH && method === "POST") return new Response(null, { status: ACCEPTED })
     if (path !== FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return undefined
     reads++
@@ -236,7 +236,7 @@ test("the vault keeps the accounts it read on screen while it reads them again",
 
 test("a failed hub reading shows its reason", async () => {
   const failed: FleetHubProviderAccount = { ...FLEET[0]!, hub_reading: { state: "failed", reading: false, reason: FAILED_READING } }
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([failed])) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([failed])) : undefined))
 
   expect(testId("hub-own-reading")?.textContent).toContain(FAILED_READING)
 })
@@ -244,7 +244,7 @@ test("a failed hub reading shows its reason", async () => {
 test("the hub's own reading shows a credit balance beside its windows", async () => {
   const note = { label: "Credits", detail: "21,103 left, in use" }
   const read: FleetHubProviderAccount = { ...FLEET[0]!, hub_reading: { state: "read", reading: false, stale: false, ...READING, notes: [note] } }
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([read])) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([read])) : undefined))
 
   expect(testId("hub-reading-note")?.textContent).toBe(noteText(note))
 })
@@ -254,7 +254,7 @@ test("a failed read while the hub reads its quota stops reading the list and lea
   let reads = 0
   let failing = false
   let accept = () => {}
-  await mount(<HubProviderAccountsPage />, ({ path, method }) => {
+  await mount(<HubProvidersPage />, ({ path, method }) => {
     if (path === FLEET_REFRESH_PATH && method === "POST") return new Promise<Response>((resolve) => { accept = () => resolve(new Response(null, { status: ACCEPTED })) })
     if (path !== FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return undefined
     reads++
@@ -281,7 +281,7 @@ test("a failed read while the hub reads its quota stops reading the list and lea
 
 test("a refused refresh as the vault opens keeps its reason after the list is read again", async () => {
   let reads = 0
-  await mount(<HubProviderAccountsPage />, ({ path, method }) => {
+  await mount(<HubProvidersPage />, ({ path, method }) => {
     if (path === FLEET_REFRESH_PATH && method === "POST") return Response.json({ error: REFRESH_FAILED }, { status: SERVER_ERROR })
     if (path !== FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return undefined
     reads++
@@ -295,7 +295,7 @@ test("a refused refresh as the vault opens keeps its reason after the list is re
 
 test("an API key login sends the key once, keeps it out of storage, and lists the saved account", async () => {
   let listed = 0
-  const { sent, stored } = await mount(<HubProviderAccountsPage />, ({ path, method }) => {
+  const { sent, stored } = await mount(<HubProvidersPage />, ({ path, method }) => {
     if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply(listed++ === 0 ? [] : FLEET))
     if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
     if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { provider_account: "work" }))
@@ -321,7 +321,7 @@ test("an API key login sends the key once, keeps it out of storage, and lists th
 test("a login and Refresh read again which accounts this hub uses, and a failed read says why", async () => {
   let ownReads = 0
   let failing = false
-  await mount(<HubProviderAccountsPage />, ({ path, method }) => {
+  await mount(<HubProvidersPage />, ({ path, method }) => {
     if (path === providerAccountsPath(SELF_NODE)) {
       ownReads++
       return failing ? Response.json({ error: LIST_FAILED }, { status: SERVER_ERROR }) : Response.json({ revision: "r1", across: [], providers: [] })
@@ -350,7 +350,7 @@ test("a login and Refresh read again which accounts this hub uses, and a failed 
 })
 
 test("a login with a provider notice begins only once the notice is accepted", async () => {
-  const { sent } = await mount(<HubProviderAccountsPage />, ({ path, body }) => {
+  const { sent } = await mount(<HubProvidersPage />, ({ path, body }) => {
     if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path !== LOGINS_PATH) return undefined
     if (!(body as { notice_accepted: boolean }).notice_accepted) return Response.json({ error: "notice", kind: "notice_required", notice: NOTICE }, { status: NOTICE_STATUS })
@@ -368,7 +368,7 @@ test("a login with a provider notice begins only once the notice is accepted", a
 })
 
 test("starting again cancels the login still waiting", async () => {
-  const { sent } = await mount(<HubProviderAccountsPage />, ({ path, method }) => {
+  const { sent } = await mount(<HubProvidersPage />, ({ path, method }) => {
     if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path === LOGINS_PATH) return Response.json(apiKeyLogin("pending"), { status: 201 })
     if (path === loginPath(LOGIN_ID) && method === "DELETE") return new Response(null, { status: 204 })
@@ -495,14 +495,14 @@ test.each([
   { leasable: true, shown: COPILOT_REVOKE_NOTE },
 ])("the vault says whether it lends a Copilot account (lendable: $leasable)", async ({ leasable, shown }) => {
   const copilot: FleetHubProviderAccount = { provider: "copilot", provider_account: "github", kind: "subscription", leasable, nodes: [], readings: [], ...THRESHOLDS }
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
   expect(testId("hub-provider-account")?.textContent).toContain(shown)
 })
 
 test("the vault says why it keeps a custom provider's definition to itself", async () => {
   const gateway: FleetHubProviderAccount = { provider: "gateway", provider_account: "work", kind: "api_key", leasable: false, unlendable: "reference", nodes: [GPU], readings: [], ...THRESHOLDS }
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([gateway])) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([gateway])) : undefined))
 
   expect(testId("hub-provider-account")?.textContent).toContain(unlendableDetail("reference"))
   expect(testId("hub-provider-account")?.textContent).toContain(usedBy(null, ["gpu"]))
@@ -510,7 +510,7 @@ test("the vault says why it keeps a custom provider's definition to itself", asy
 })
 
 test("the sign-in picker lists built-in providers first and narrows to what the search names", async () => {
-  await mount(<HubProviderAccountsPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([])) : undefined))
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([])) : undefined))
   await click("hub-sign-in")
   const listed = () => [...document.querySelectorAll('[data-testid="login-choice"]')].map((row) => row.querySelector(".font-mono")?.textContent)
   expect(listed()).toEqual(CHOICES.map((choice) => choice.provider))
@@ -524,7 +524,7 @@ test("the sign-in picker lists built-in providers first and narrows to what the 
 })
 
 test("a GitHub Enterprise login asks for its host, refuses public GitHub, and sends the host it was given", async () => {
-  const { sent } = await mount(<HubProviderAccountsPage />, ({ path }) => {
+  const { sent } = await mount(<HubProvidersPage />, ({ path }) => {
     if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path === LOGINS_PATH) return Response.json({ id: LOGIN_ID, provider: "copilot-enterprise", state: "pending", challenge: { kind: "device_code", verification_uri: `https://${ENTERPRISE_HOST}/login/device`, user_code: "ABCD-1234" } }, { status: 201 })
     return undefined
@@ -549,7 +549,7 @@ test("a GitHub Enterprise login asks for its host, refuses public GitHub, and se
 const CUSTOM_URL = "https://ninfer.example.com/v1"
 
 test("a custom provider is added with its key saved as an account, after the form refuses a URL that would carry a secret", async () => {
-  const { sent } = await mount(<HubProviderAccountsPage />, ({ path }) => {
+  const { sent } = await mount(<HubProvidersPage />, ({ path }) => {
     if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path === HUB_PROVIDERS_PATH) return Response.json({ provider: "ninfer" }, { status: 201 })
     if (path === LOGINS_PATH) return Response.json({ ...apiKeyLogin("pending"), provider: "ninfer" }, { status: 201 })

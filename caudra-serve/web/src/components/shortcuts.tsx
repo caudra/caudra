@@ -483,7 +483,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       <PageTitle />
       <SeenSessions />
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
-      {sheet === "provider-accounts" && <Suspense fallback={null}><ProviderAccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} openNodes={shell.openNodes} openNode={(node) => { setSheet(null); void router.navigate({ to: "/nodes/$node/credentials", params: { node } }) }} /></Suspense>}
+      {sheet === "provider-accounts" && <Suspense fallback={null}><ProviderAccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} openNodes={shell.openNodes} openNode={(node) => { setSheet(null); void router.navigate({ to: "/nodes/$node/providers", params: { node } }) }} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
           className="sm:max-w-lg"

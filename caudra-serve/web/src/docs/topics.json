@@ -13,7 +13,6 @@
   "node-scopes": "serve#node-scopes",
   "link-limits": "serve#link-limits",
   "quota-readings": "accounts#quota-readings",
-  "node-provider-accounts": "accounts#in-the-web-ui",
   "provider-account-selection": "accounts#choose-the-account",
   "provider-account-thresholds": "accounts#how-auto-switches",
   "provider-account-strategies": "accounts#strategies",

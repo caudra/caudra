@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { providerAccountsPath, providerAccountsRefreshPath, type ProviderAccounts } from "@/provider-accounts/api"
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { NO_SUCH_NODE, NodeProviderAccountsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
+import { NO_SUCH_NODE, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
 import { LOADING_PROVIDER_ACCOUNTS, LOADING_SETTINGS, REVOKED_PROVIDER_ACCOUNTS, selectAll } from "@/nodes/fleet"
 import { PAGE_SIZE } from "@/lib/pages"
 import { SELF_NODE } from "@/lib/node"
@@ -15,6 +15,7 @@ import { LIBRARY_READ_OPERATION } from "@/library/api"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath, schemaPath, settingsPath, type SettingField } from "@/settings/api"
 import { USES_REFERENCE } from "@/settings/form"
+import { ProvidersPage } from "#web/providers/providers-page"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
@@ -120,14 +121,14 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
 }
 
 test("a node's pages name it and mark the section shown", async () => {
-  await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [LIBRARY_READ_OPERATION] } })
+  await mountAt(`/nodes/${GPU}/providers`, <NodePage>{null}</NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [LIBRARY_READ_OPERATION] } })
 
   expect(document.querySelector("h1")?.textContent).toBe(NODE.label)
   const tabs = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Node pages"] a')]
   expect(tabs.map((tab) => [tab.getAttribute("href"), tab.getAttribute("aria-current")])).toEqual([
     [`/nodes/${GPU}/overview`, null],
     [`/nodes/${GPU}/usage`, null],
-    [`/nodes/${GPU}/credentials`, "page"],
+    [`/nodes/${GPU}/providers`, "page"],
     [`/nodes/${GPU}/models`, null],
     [`/nodes/${GPU}/mcp`, null],
     [`/nodes/${GPU}/env`, null],
@@ -137,7 +138,7 @@ test("a node's pages name it and mark the section shown", async () => {
 })
 
 test.each([
-  ["hides it elsewhere", "credentials", false],
+  ["hides it elsewhere", "providers", false],
   ["keeps it on its own address", "library", true],
 ] as const)("a node that does not let the page read its library %s", async (_, section, shown) => {
   await mountAt(`/nodes/${GPU}/${section}`, <NodePage>{null}</NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [] } })
@@ -153,7 +154,7 @@ test("a settings section's address marks the Settings tab", async () => {
 })
 
 test("the keyboard lands on a node page's heading when it appears and at each section it goes on showing", async () => {
-  const { router } = await mountAt(`/nodes/${GPU}/credentials`, <NodePage>{null}</NodePage>)
+  const { router } = await mountAt(`/nodes/${GPU}/providers`, <NodePage>{null}</NodePage>)
   const heading = document.querySelector("h1")
   expect(document.activeElement === heading).toBe(true)
 
@@ -179,12 +180,12 @@ test.each([
   expect(document.querySelector("h1")).toBeNull()
 })
 
-test("a node's accounts page asks that node alone for new readings as it opens, then reads its accounts", async () => {
-  const { asked, refreshes } = await mountAt(`/nodes/${GPU}/credentials`, <NodeProviderAccountsPage />)
+test("a node's Providers page asks that node alone for new readings as it opens, then reads its accounts", async () => {
+  const { asked, refreshes } = await mountAt(`/nodes/${GPU}/providers`, <ProvidersPage node={GPU} />)
 
   expect(refreshes).toEqual([providerAccountsRefreshPath(GPU)])
   expect(asked).toEqual([providerAccountsPath(GPU)])
-  expect(document.querySelector('[data-testid="node-provider-accounts"]')?.textContent).toContain(FIRST_READING)
+  expect(document.querySelector('[data-testid="node-providers"]')?.textContent).toContain(FIRST_READING)
 })
 
 test("while the node reads its quota the page reads its accounts every second, keeping the last ones on screen", async () => {
@@ -197,11 +198,11 @@ test("while the node reads its quota the page reads its accounts every second, k
     await second
     return { ...fresh, refreshing: false }
   }
-  const { asked } = await mountAt(`/nodes/${GPU}/credentials`, <NodeProviderAccountsPage />, [NODE], listed, () => new Promise((resolve) => {
+  const { asked } = await mountAt(`/nodes/${GPU}/providers`, <ProvidersPage node={GPU} />, [NODE], listed, () => new Promise((resolve) => {
     accepted = () => resolve(new Response(null, { status: ACCEPTED }))
   }))
-  const shown = () => document.querySelector('[data-testid="node-provider-accounts"]')?.textContent ?? ""
-  const refresh = () => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="node-provider-accounts"] button')].find((button) => button.textContent === "Refresh")!
+  const shown = () => document.querySelector('[data-testid="node-providers"]')?.textContent ?? ""
+  const refresh = () => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="node-providers"] button')].find((button) => button.textContent === "Refresh")!
   jest.useFakeTimers()
   accepted()
   await drained()
@@ -223,8 +224,8 @@ test("while the node reads its quota the page reads its accounts every second, k
   expect(asked).toHaveLength(2)
 })
 
-test("a revoked node's accounts page says it is revoked and reads nothing", async () => {
-  const { asked, refreshes } = await mountAt(`/nodes/${REVOKED.id}/credentials`, <NodeProviderAccountsPage />, [NODE, REVOKED])
+test("a revoked node's Providers page says it is revoked and reads nothing", async () => {
+  const { asked, refreshes } = await mountAt(`/nodes/${REVOKED.id}/providers`, <ProvidersPage node={REVOKED.id} />, [NODE, REVOKED])
 
   expect(refreshes).toEqual([])
   expect(asked).toEqual([])

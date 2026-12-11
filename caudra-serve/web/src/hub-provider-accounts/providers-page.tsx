@@ -17,14 +17,16 @@ import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/provider-account
 import { useFleetHubProviderAccounts, useFleetHubModels, useHubOwnProviderAccounts, useHubOwnModels } from "@/headless/use-hub-provider-accounts"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubProviderAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-provider-accounts/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_PROVIDER_ACCOUNT_WORDS, HUB_PROVIDER_ACCOUNTS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_PROVIDER_ACCOUNT_WORDS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
+import { PROVIDERS } from "@/providers/text"
 import { listedNodes, useApp } from "@/store"
 
-export const HUB_PROVIDER_ACCOUNTS_DETAIL =
-  "Choose which nodes can borrow each account under Manage nodes or on the node's Accounts page. The hub and each node report quota separately."
+export const HUB_PROVIDERS_DETAIL =
+  "This server keeps these accounts and lends each one to the nodes you choose under Manage nodes or on a node's Providers page. This server and each node report quota separately."
+const ACCOUNTS = "Accounts"
 export const NO_HUB_PROVIDER_ACCOUNTS = "No accounts yet. Sign in to a provider to add one."
 export const LOADING_HUB_PROVIDER_ACCOUNTS = "Loading accounts…"
 export const HUB_MODELS = "Decision and embedding models"
@@ -35,7 +37,7 @@ const LOADING_HUB_MODELS = "Loading models…"
 const REFRESH = "Refresh"
 export const MANAGE_NODES = "Manage nodes…"
 const ManageNodesDialog = lazy(() => import("#web/hub-provider-accounts/manage-nodes").then((module) => ({ default: module.ManageNodesDialog })))
-const ProvidersPage = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.ProvidersPage })))
+const HubCustomProviders = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.HubCustomProviders })))
 const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
@@ -214,8 +216,9 @@ function FleetModels({ label }: { label: (node: string) => string }) {
   )
 }
 
-/** The hub's vault: every account it stores, which nodes borrow each, and what the hub and each node read of its quota. */
-export function HubProviderAccountsPage() {
+/** The hub's providers: every account it stores under each, which nodes borrow each, what the hub and each node read
+ * of its quota, and the custom providers it defines. */
+export function HubProvidersPage() {
   const [added, setAdded] = useState<string | null>(null)
   const { providerAccounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubProviderAccounts()
   const own = useHubOwnProviderAccounts(reload)
@@ -229,9 +232,9 @@ export function HubProviderAccountsPage() {
   return (
     <>
       <PageHeader
-        title={HUB_PROVIDER_ACCOUNTS}
+        title={PROVIDERS}
         topic="hub-provider-accounts"
-        description={HUB_PROVIDER_ACCOUNTS_DETAIL}
+        description={HUB_PROVIDERS_DETAIL}
         actions={
           <>
             <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => { void refresh(); reloadOwn() }} title={REFRESH} data-testid="hub-provider-accounts-refresh">
@@ -251,16 +254,14 @@ export function HubProviderAccountsPage() {
       {providers.map((provider) => (
         <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
           <h2 className="font-medium">{providerName(provider)}</h2>
+          <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>
           <ul className="flex flex-col gap-2">
             {providerAccounts?.filter((providerAccount) => providerAccount.provider === provider).map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} />)}
           </ul>
         </section>
       ))}
       <Suspense fallback={null}>
-        <ProvidersPage key={added} node={SELF_NODE} hub={{
-          added, changed: () => { setAdded(null); reloadBoth() },
-          providerAccounts, own: own.own,
-        }} />
+        <HubCustomProviders key={added} added={added} changed={() => { setAdded(null); reloadBoth() }} usage={{ providerAccounts, own: own.own }} />
       </Suspense>
       <FleetModels label={label} />
     </>

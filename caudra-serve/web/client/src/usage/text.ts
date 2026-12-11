@@ -120,7 +120,6 @@ export const COVERAGE_DETAIL = "Each machine is read live. One that is offline o
 export const QUOTA = "Quota"
 export const lowestQuota = (percent: string) => `Lowest quota left: ${percent}`
 export const quotaOf = (providerAccount: string, node: string | null) => (node === null ? providerAccount : `${providerAccount} on ${node}`)
-export const PROVIDER_ACCOUNTS = "Accounts"
 
 /** The words a chart's summary reads to a screen reader. */
 export const chartSummary = (title: string, range: string, total: string, peak: string | null) =>

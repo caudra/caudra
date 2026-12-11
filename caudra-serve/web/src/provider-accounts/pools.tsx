@@ -87,25 +87,35 @@ function Group({ title, topic, id, children }: { title: string; topic: HelpTopic
   )
 }
 
+/** What a provider's card shows of its definition: lines under its name, and the buttons that change it. */
+export interface PoolDefinition {
+  details: ReactNode
+  actions: ReactNode
+}
+
+/** A provider's card, bound to the page's unsaved changes. */
+export type PoolCardSlot = (provider: ProviderAccountPool, definition?: PoolDefinition) => ReactNode
+
 /**
  * Every provider's card and the providers to move across, which the page saves together as node settings are, from
  * a bar that holds the unsaved changes. A reorder or a threshold is often tried a few times before it is right, and one
- * save sends them as one change.
+ * save sends them as one change. `children` places the cards among what else the page lists, each card once.
  */
-export function ProviderAccountPools({ node, providerAccounts, reload }: { node: NodeId; providerAccounts: ProviderAccounts; reload: () => Promise<void> }) {
+export function ProviderAccountPools({ node, providerAccounts, reload, children = (card) => providerAccounts?.providers.map((provider) => card(provider)) }: { node: NodeId; providerAccounts: ProviderAccounts | null; reload: () => Promise<void>; children?: (card: PoolCardSlot) => ReactNode }) {
   const editor = useProviderAccountsEditor(node, providerAccounts, reload)
+  const card: PoolCardSlot = (provider, definition) => <PoolCard key={provider.provider} node={node} provider={provider} editor={editor} definition={definition} />
   return (
     <div className="flex flex-col gap-4" data-testid="provider-account-pools">
       <fieldset disabled={editor.saving} aria-busy={editor.saving} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
-        {providerAccounts.providers.map((provider) => <PoolCard key={provider.provider} node={node} provider={provider} editor={editor} />)}
-        {providerAccounts.providers.length > 1 && <AcrossCard providerAccounts={providerAccounts} editor={editor} />}
+        {children(card)}
+        {providerAccounts && providerAccounts.providers.length > 1 && <AcrossCard providerAccounts={providerAccounts} editor={editor} />}
       </fieldset>
       <SaveBar editor={editor} />
     </div>
   )
 }
 
-function PoolCard({ node, provider, editor }: { node: NodeId; provider: ProviderAccountPool; editor: ProviderAccountsEditor }) {
+function PoolCard({ node, provider, editor, definition }: { node: NodeId; provider: ProviderAccountPool; editor: ProviderAccountsEditor; definition?: PoolDefinition }) {
   const draft = editor.draft(provider)
   const edit = (change: Partial<PoolDraft>) => editor.edit(provider, change)
   const ids = useId()
@@ -128,16 +138,18 @@ function PoolCard({ node, provider, editor }: { node: NodeId; provider: Provider
     return providerAccount ? providerAccountName(providerAccount) : selection
   }
   return (
-    <Card role="region" aria-label={provider.name} data-testid="provider-pool" className="gap-4">
+    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className="gap-4">
       <CardHeader>
         <CardTitle className="text-base">{provider.name}</CardTitle>
+        {definition && <div className="col-start-1 flex min-w-0 flex-col text-xs text-muted-foreground">{definition.details}</div>}
         {provider.auto && <CardDescription className="text-xs">{NEXT_UP_DETAIL}</CardDescription>}
-        <CardAction>
+        <CardAction className="flex flex-wrap items-center justify-end gap-2">
           {provider.auto ? (
             <StatusPill size="sm" tone={provider.next?.exhausted ? "warn" : "busy"} icon={ArrowRightIcon} label={nextUpText(provider.next, nameOf)} data-testid="next-up" />
           ) : (
             <StatusPill size="sm" icon={PinIcon} label={`${PINNED}: ${selectionName(effectiveSelection(provider))}`} data-testid="next-up" />
           )}
+          {definition?.actions}
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-5">

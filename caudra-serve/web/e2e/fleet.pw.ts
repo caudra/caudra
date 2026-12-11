@@ -43,9 +43,9 @@ test("the server's pages open from Settings, follow Back, and return to the work
   await main.getByTestId("hub-card").getByRole("button", { name: await main.getByTestId("hub-label").innerText(), exact: true }).click()
   await expect.poll(() => path(page)).toBe("/nodes/self/overview")
   await expect(main.getByTestId("hub-details")).toBeVisible()
-  await main.getByTestId("node-section-credentials").click()
-  await expect.poll(() => path(page)).toBe("/nodes/self/credentials")
-  await expect(main.getByTestId("node-provider-accounts")).toBeVisible()
+  await main.getByTestId("node-section-providers").click()
+  await expect.poll(() => path(page)).toBe("/nodes/self/providers")
+  await expect(main.getByTestId("node-providers")).toBeVisible()
 
   await page.getByTestId("fleet-page-devices").click()
   await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeFocused()
@@ -57,7 +57,7 @@ test("the server's pages open from Settings, follow Back, and return to the work
   await page.getByTestId("fleet-page-push").click()
   await expect(main.getByRole("heading", { level: 1, name: "Notifications", exact: true })).toBeFocused()
 
-  for (const expected of ["/hub/connect", "/hub/integrations", "/hub/devices", "/nodes/self/credentials", "/nodes/self/overview", "/nodes"]) {
+  for (const expected of ["/hub/connect", "/hub/integrations", "/hub/devices", "/nodes/self/providers", "/nodes/self/overview", "/nodes"]) {
     await page.goBack()
     await expect.poll(() => path(page)).toBe(expected)
   }
@@ -76,15 +76,15 @@ test("a node's address opens its overview, survives a reload, and the picker kee
   const main = page.getByRole("main")
   await expect(main.getByTestId("hub-details")).toBeVisible()
 
-  await page.goto("/nodes/self/credentials")
-  await expect(main.getByTestId("node-provider-accounts")).toBeVisible()
+  await page.goto("/nodes/self/providers")
+  await expect(main.getByTestId("node-providers")).toBeVisible()
   await page.reload()
-  await expect(main.getByTestId("node-provider-accounts")).toBeVisible()
-  await expect(page.getByTestId("node-section-credentials")).toHaveAttribute("aria-current", "page")
+  await expect(main.getByTestId("node-providers")).toBeVisible()
+  await expect(page.getByTestId("node-section-providers")).toHaveAttribute("aria-current", "page")
 
   await page.getByTestId("node-picker").click()
   await page.getByRole("option").first().click()
-  await expect.poll(() => path(page)).toBe("/nodes/self/credentials")
+  await expect.poll(() => path(page)).toBe("/nodes/self/providers")
 
   await page.goto("/nodes/missing-node/overview")
   await expect(main.getByTestId("no-such-node")).toBeVisible()
@@ -173,7 +173,7 @@ test("a rename left open on one node never reaches another, and a revoked node's
   await expect(main.getByRole("textbox", { name: "Node name", exact: true })).toHaveValue("nas")
   expect(renamed).toEqual([])
 
-  await page.goto(`/nodes/${OLD}/credentials`)
+  await page.goto(`/nodes/${OLD}/providers`)
   await expect(main.getByTestId("node-provider-accounts-status")).toHaveText(REVOKED_PROVIDER_ACCOUNTS)
 })
 

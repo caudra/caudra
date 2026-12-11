@@ -21,6 +21,7 @@ import { providerAccountName, lowestLeft } from "@/provider-accounts/usage"
 import { useFleetProviderAccounts } from "@/headless/use-provider-accounts"
 import { useUsage } from "@/headless/use-usage"
 import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
+import { PROVIDERS } from "@/providers/text"
 import { hubName, listedNodes, useApp } from "@/store"
 import { DIMENSIONS } from "@/usage/api"
 import { sliceTokens, USAGE_OFFLINE, type FleetUsage, type UsageRow } from "@/usage/fleet"
@@ -57,7 +58,6 @@ import {
   coverageSummary,
   COVERED,
   COVERED_DETAIL,
-  PROVIDER_ACCOUNTS,
   INCLUDED,
   LOADING_USAGE,
   lowestQuota,
@@ -419,7 +419,7 @@ function Kpis({ data }: { data: FleetUsage }) {
 }
 
 /** The lowest share of quota any account of the `included` machines has left, read while `active`, which links to
- * the Accounts page that shows them all. */
+ * the Providers page that shows them all. */
 function QuotaCard({ only, active, included }: { only?: NodeId; active: boolean; included: readonly NodeId[] }) {
   const { nodes } = useFleetProviderAccounts(active, only)
   const lowest = (nodes ?? [])
@@ -438,7 +438,7 @@ function QuotaCard({ only, active, included }: { only?: NodeId; active: boolean;
       <CardContent className="flex flex-col gap-1">
         <span>{lowestQuota(formatPercent(lowest.left))}</span>
         <span className="text-xs text-muted-foreground">{quotaOf(lowest.name, only === undefined ? lowest.label : null)}</span>
-        <Link to="/nodes/$node/credentials" params={{ node: lowest.node }} className="text-sm underline underline-offset-2 hover:no-underline">{PROVIDER_ACCOUNTS}</Link>
+        <Link to="/nodes/$node/providers" params={{ node: lowest.node }} className="text-sm underline underline-offset-2 hover:no-underline">{PROVIDERS}</Link>
       </CardContent>
     </Card>
   )

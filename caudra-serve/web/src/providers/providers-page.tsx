@@ -1,4 +1,6 @@
-import { lazy, Suspense, useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react"
+import { RefreshCwIcon } from "lucide-react"
+import { cn } from "cn"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
@@ -6,18 +8,27 @@ import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { DialogHelpTitle } from "#web/docs/help-button"
+import { NodeHubProviderAccounts } from "#web/hub-provider-accounts/node-assignment"
+import { MachineProviderAccounts } from "#web/provider-accounts/panel"
+import { ProviderAccountPools, type PoolCardSlot, type PoolDefinition } from "#web/provider-accounts/pools"
+import { useFleetProviderAccounts } from "@/headless/use-provider-accounts"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
 import type { ProviderAccounts } from "@/provider-accounts/api"
 import type { FleetHubProviderAccount } from "@/hub-provider-accounts/api"
 import { usedBy } from "@/hub-provider-accounts/text"
 import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
+import { LOADING_PROVIDER_ACCOUNTS, PROVIDER_ACCOUNTS_NOT_READ, REVOKED_PROVIDER_ACCOUNTS } from "@/nodes/fleet"
 import { listedNodes, useApp } from "@/store"
 import type { Provider, FormBody } from "@/providers/api"
 import { definedBy, deleteDetail, deleteTitle, fieldLabel, P, PROVIDERS } from "@/providers/text"
 
+export const PROVIDER_ACCOUNTS_NOT_READ_AGAIN = "Caudra could not read the accounts again. The page shows them as last read and keeps your unsaved changes."
+const REFRESH = "Refresh"
 const Editor = lazy(() => import("#web/providers/provider-editor").then((m) => ({ default: m.ProviderEditor })))
 const kinds = ["custom", "builtin", "hub_defined"] as const
+
+type Action = { type: "edit" | "delete"; slug: string } | { type: "add" } | null
 
 function Problem({ manager }: { manager: ProviderManager }) {
   return manager.error && <Notice role="alert" tone="danger">{manager.error} <Button size="sm" variant="outline" disabled={manager.busy} onClick={() => void manager.reload()}>{P.reload}</Button></Notice>
@@ -51,6 +62,46 @@ function Delete({ entry, manager, close, done }: { entry: Provider; manager: Pro
   </DialogContent></Dialog>
 }
 
+/** The dialogs that add, edit and delete definitions, `open` to show one, and whether the page should show the
+ * manager's error itself, as no open dialog does. */
+function useDefinitionDialogs(manager: ProviderManager, onChanged?: () => void) {
+  const [action, setAction] = useState<Action>(null)
+  const open = (next: Action) => { manager.clearError(); setAction(next) }
+  const close = () => open(null)
+  const changed = () => { close(); void manager.reload(); onChanged?.() }
+  const selected = action && action.type !== "add" ? manager.data?.providers.find((p) => p.slug === action.slug) : undefined
+  const dialogs = <>
+    {action?.type === "add" && <Add manager={manager} close={close} added={(slug) => { void manager.reload(); open({ type: "edit", slug }) }} />}
+    {selected && action?.type === "edit" && <Suspense fallback={null}><Editor key={selected.slug} manager={manager} entry={selected} close={close} saved={changed} /></Suspense>}
+    {selected && action?.type === "delete" && <Delete manager={manager} entry={selected} close={close} done={changed} />}
+  </>
+  return { open, dialogs, pageProblem: !action || (action.type !== "add" && !selected) }
+}
+
+/** A definition's lines under its name and its buttons: Edit and Delete where the machine writes it, View where not. */
+function definitionOf(entry: Provider, manager: ProviderManager, open: (action: Action) => void, summary: string | null, editLabel = P.edit): PoolDefinition {
+  const writable = manager.data?.writable === true && entry.kind !== "hub_defined"
+  return {
+    details: <>
+      <span className="break-all font-mono">{entry.slug}</span>
+      {entry.kind === "hub_defined" && <span>{definedBy(entry.hub)}</span>}
+      {summary && <span>{summary}</span>}
+    </>,
+    actions: <>
+      <Button size="sm" variant="outline" disabled={manager.busy} onClick={() => open({ type: "edit", slug: entry.slug })}>{writable ? editLabel : P.view}</Button>
+      {entry.kind === "custom" && writable && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => open({ type: "delete", slug: entry.slug })}>{P.delete}</Button>}
+    </>,
+  }
+}
+
+/** A provider with no accounts on this machine: its name, definition, and buttons on one line. */
+function DefinitionRow({ entry, definition }: { entry: Provider; definition: PoolDefinition }) {
+  return <div data-provider={entry.slug} className="flex flex-wrap items-center gap-2 border-b py-2">
+    <div className="mr-auto flex min-w-0 flex-col"><p className="font-medium">{entry.display_name}</p><div className="flex flex-col text-xs text-muted-foreground">{definition.details}</div></div>
+    {definition.actions}
+  </div>
+}
+
 interface ProviderUsage {
   own: ProviderAccounts | null
   providerAccounts: FleetHubProviderAccount[] | null
@@ -65,55 +116,106 @@ function usageFor(slug: string, usage: ProviderUsage | null, label: (id: string)
   return usedBy(on, [...new Set(fleet.flatMap((c) => c.nodes))].map(label))
 }
 
-interface Props {
-  node: NodeId
-  hub?: ProviderUsage & { added: string | null; changed: () => void }
+function useNodeLabel() {
+  const nodes = useApp(listedNodes)
+  return (id: string) => nodes.find((n) => n.id === id)?.label ?? shortNodeId(id)
 }
 
-/** On the accounts page the same list shows just custom providers, including ones with no saved account. */
-export function ProvidersPage({ node, hub }: Props) {
+/** The custom providers the hub defines, which its Providers page lists after the accounts it lends. */
+export function HubCustomProviders({ usage, added, changed }: { usage: ProviderUsage; added: string | null; changed: () => void }) {
+  const manager = useProviders(SELF_NODE)
+  const { open, dialogs, pageProblem } = useDefinitionDialogs(manager, changed)
+  const label = useNodeLabel()
+  const data = manager.data
+  if (!data) return manager.unsupported ? null : manager.error ? <Problem manager={manager} /> : <p role="status">{P.loading}</p>
+  const entries = data.providers.filter((p) => p.kind === "custom")
+  return <section aria-label={P.customProviders} className="flex flex-col gap-4">
+    {pageProblem && <Problem manager={manager} />}
+    <section aria-label={P.custom}><h2 className="mb-1 font-semibold">{P.customProviders}</h2>
+      {entries.length === 0 && <p className="text-sm text-muted-foreground">{P.empty}</p>}
+      {entries.map((entry) => <DefinitionRow key={entry.slug} entry={entry} definition={definitionOf(entry, manager, open, usageFor(entry.slug, usage, label), added === entry.slug ? P.options : P.edit)} />)}
+    </section>
+    {dialogs}
+  </section>
+}
+
+/**
+ * A machine's providers, each with its accounts: a card for each provider that has accounts, which also chooses how
+ * Auto picks among them, then the definitions of its `providers.toml` that have none, in three groups. The accounts are
+ * read again with new readings as the page opens, and polled while it shows them. A read that fails keeps the accounts
+ * last read, and with them every unsaved change. A machine that does not share its definitions still shows its
+ * accounts.
+ */
+export function ProvidersPage({ node }: { node: NodeId }) {
   const manager = useProviders(node)
+  const { nodes, busy, refresh, reload } = useFleetProviderAccounts(true, node, true)
+  const revoked = useApp((state) => listedNodes(state).some((listed) => listed.id === node && listed.revoked_at !== null))
+  const row = nodes?.find((shown) => shown.node === node)
+  const read = row?.problem === null && row.providerAccounts?.revision !== undefined && row.providerAccounts.providers.length > 0 ? row.providerAccounts : null
+  const [held, setHeld] = useState<ProviderAccounts | null>(null)
+  if (read !== null && read !== held) setHeld(read)
+  const unread = row !== undefined && row.problem !== null
+  const changeable = revoked ? null : (read ?? (unread ? held : null))
+  const status = nodes === null ? LOADING_PROVIDER_ACCOUNTS : revoked ? REVOKED_PROVIDER_ACCOUNTS : PROVIDER_ACCOUNTS_NOT_READ
+  const { open, dialogs, pageProblem } = useDefinitionDialogs(manager)
+  const usage = useHubUsage(node === SELF_NODE && manager.data !== null, manager.data?.revision, row?.providerAccounts ?? null)
+  const label = useNodeLabel()
+  const data = manager.data
+  const definition = (entry: Provider) => definitionOf(entry, manager, open, node === SELF_NODE && entry.kind === "custom" ? usageFor(entry.slug, usage.read, label) : null)
+  const defined = new Map(data?.providers.map((entry) => [entry.slug, entry]))
+  const cardDefinition = (slug: string): PoolDefinition | undefined => {
+    const entry = defined.get(slug)
+    if (!entry) return undefined
+    const { details, actions } = definition(entry)
+    return { details: <>{details}{entry.kind !== "hub_defined" && <span>{P[entry.kind]}</span>}</>, actions }
+  }
+  /** Cards first, in the order the accounts list them, so a card keeps its place once the definitions arrive. */
+  const providers = (card: PoolCardSlot): ReactNode => <>
+    {changeable?.providers.map((pool) => card(pool, cardDefinition(pool.provider)))}
+    {data && kinds.map((kind) => {
+      const entries = data.providers.filter((entry) => entry.kind === kind)
+      const rest = entries.filter((entry) => !changeable?.providers.some((pool) => pool.provider === entry.slug))
+      if (entries.length > 0 && rest.length === 0) return null
+      return <section key={kind} aria-label={P[kind]}><h2 className="mb-1 font-semibold">{P[kind]}</h2>
+        {entries.length === 0 && <p className="text-sm text-muted-foreground">{P.empty}</p>}
+        {rest.map((entry) => <DefinitionRow key={entry.slug} entry={entry} definition={definition(entry)} />)}
+      </section>
+    })}
+  </>
+  return <section aria-label={PROVIDERS} className="flex flex-col gap-4" data-testid="node-providers">
+    <div className="flex flex-wrap items-center justify-end gap-2">
+      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={refresh}>
+        <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
+        {REFRESH}
+      </Button>
+      {data?.writable && <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={manager.busy} onClick={() => open({ type: "add" })}>{P.add}</Button>}
+    </div>
+    {usage.error && <Notice tone="warning" role="alert">{usage.error}</Notice>}
+    {pageProblem && <Problem manager={manager} />}
+    {manager.unsupported && <p className="text-sm text-muted-foreground">{P.unsupported}</p>}
+    {!data && !manager.unsupported && !manager.error && <p role="status" className="text-muted-foreground">{P.loading}</p>}
+    {unread && changeable && <Notice tone="warning" data-testid="provider-accounts-not-read-again">{PROVIDER_ACCOUNTS_NOT_READ_AGAIN}</Notice>}
+    {!changeable && (row ? <MachineProviderAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-provider-accounts-status">{status}</p>)}
+    <ProviderAccountPools node={node} providerAccounts={changeable} reload={reload}>{providers}</ProviderAccountPools>
+    {node !== SELF_NODE && !revoked && <NodeHubProviderAccounts node={node} />}
+    {dialogs}
+  </section>
+}
+
+/** On the hub's own page, who uses each custom provider's accounts: the hub's accounts that `own` lists, and the
+ * nodes the hub lends them to, read once `active` and again at each new `revision` of the definitions. */
+function useHubUsage(active: boolean, revision: string | undefined, own: ProviderAccounts | null) {
   const fleet = useApp((s) => s.hubProviderAccountsClient)
-  const local = useApp((s) => s.providerAccountsClient)
-  const nodes = useApp(listedNodes)
-  const [usage, setUsage] = useState<ProviderUsage | null>(null)
-  const [usageError, setUsageError] = useState<string | null>(null)
-  const readUsage = node === SELF_NODE && !hub && manager.data !== null
+  const [lent, setLent] = useState<FleetHubProviderAccount[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
   useEffect(() => {
-    if (!readUsage) return
+    if (!active) return
     const cancel = new AbortController()
-    Promise.all([fleet.fleet(cancel.signal), local.list(SELF_NODE, cancel.signal)]).then(
-      ([read, own]) => { if (!cancel.signal.aborted) { setUsage({ providerAccounts: read.provider_accounts, own }); setUsageError(null) } },
-      (error) => { if (!cancel.signal.aborted) setUsageError(errorMessage(error)) },
+    fleet.fleet(cancel.signal).then(
+      (read) => { if (!cancel.signal.aborted) { setLent(read.provider_accounts); setError(null) } },
+      (cause) => { if (!cancel.signal.aborted) setError(errorMessage(cause)) },
     )
     return () => cancel.abort()
-  }, [fleet, local, readUsage, manager.data?.revision])
-  const [action, setAction] = useState<{ type: "edit" | "delete"; slug: string } | { type: "add" } | null>(null)
-  const open = (next: typeof action) => { manager.clearError(); setAction(next) }
-  const close = () => open(null)
-  const changed = () => { close(); void manager.reload(); hub?.changed() }
-  const data = manager.data
-  if (!data) return manager.unsupported ? (hub ? null : <p>{P.unsupported}</p>) : manager.error ? <Problem manager={manager} /> : <p role="status">{P.loading}</p>
-  const selected = action && action.type !== "add" ? data.providers.find((p) => p.slug === action.slug) : null
-  return <section aria-label={hub ? P.customProviders : PROVIDERS} className="flex flex-col gap-4">
-    {usageError && <Notice tone="warning" role="alert">{usageError}</Notice>}
-    {!hub && data.writable && <Button className="self-end" variant="outline" disabled={manager.busy} onClick={() => open({ type: "add" })}>{P.add}</Button>}
-    {(!action || (action.type !== "add" && !selected)) && <Problem manager={manager} />}
-    {(hub ? ["custom"] as const : kinds).map((kind) => {
-      const entries = data.providers.filter((p) => p.kind === kind)
-      return <section key={kind} aria-label={P[kind]}><h2 className="mb-1 font-semibold">{hub ? P.customProviders : P[kind]}</h2>
-        {entries.length === 0 && <p className="text-sm text-muted-foreground">{P.empty}</p>}
-        {entries.map((entry) => {
-          const writable = data.writable && kind !== "hub_defined"
-          const summary = node === SELF_NODE && kind === "custom" && usageFor(entry.slug, hub ?? usage, (id) => nodes.find((n) => n.id === id)?.label ?? shortNodeId(id))
-          return <div key={entry.slug} data-provider={entry.slug} className="flex flex-wrap items-center gap-2 border-b py-2"><div className="mr-auto min-w-0"><p className="font-medium">{entry.display_name}</p><p className="break-all font-mono text-xs text-muted-foreground">{entry.slug}</p>{kind === "hub_defined" && <p>{definedBy(entry.hub)}</p>}{summary && <p className="text-xs text-muted-foreground">{summary}</p>}</div>
-            <Button size="sm" variant="outline" disabled={manager.busy} onClick={() => open({ type: "edit", slug: entry.slug })}>{!writable ? P.view : hub?.added === entry.slug ? P.options : P.edit}</Button>
-            {kind === "custom" && writable && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => open({ type: "delete", slug: entry.slug })}>{P.delete}</Button>}
-          </div>
-        })}</section>
-    })}
-    {action?.type === "add" && <Add manager={manager} close={close} added={(slug) => { void manager.reload(); open({ type: "edit", slug }) }} />}
-    {selected && action?.type === "edit" && <Suspense fallback={null}><Editor key={selected.slug} manager={manager} entry={selected} close={close} saved={changed} /></Suspense>}
-    {selected && action?.type === "delete" && <Delete manager={manager} entry={selected} close={close} done={changed} />}
-  </section>
+  }, [fleet, active, revision])
+  return { read: { providerAccounts: lent, own }, error }
 }

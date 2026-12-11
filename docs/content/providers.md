@@ -686,7 +686,7 @@ With the experimental [web server](/docs/serve/), a machine's **Providers** tab 
 - `api_key` goes one way. The form keeps the saved key while its field stays empty, and the text shows a written key as `api_key = "<hidden>"`, which keeps it. Only a key that is one whole `{env:}` or `{file:}` reference shows as written.
 - The machine refuses a save that moves `base_url` to another origin while the written key stays. A saved credential or a key read from a variable goes to the new origin only once you allow it.
 - On a hub, the machine refuses a save that would stop the hub lending a provider to the nodes that hold it.
-- `accounts` and `switching` stay as written. Change them with [`/providers`](/docs/accounts/) or a machine's **Accounts** tab.
+- `accounts` and `switching` stay as written. Change them with [`/providers`](/docs/accounts/) or the provider's card on a machine's **Providers** tab.
 - A custom provider the managing hub lends shows read-only. The node holds it in memory and never writes it to this file.
 
 ### Decision endpoints

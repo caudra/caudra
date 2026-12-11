@@ -5,7 +5,6 @@ import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
 import type { ModelClass } from "@/models/api"
 
 const MS_PER_SECOND = 1000
-export const HUB_PROVIDER_ACCOUNTS = "Provider accounts"
 
 /** Names for the providers whose slug reads poorly on its own. Every other provider shows its slug. */
 const PROVIDER_NAMES: Record<string, string> = {
