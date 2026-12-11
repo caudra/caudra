@@ -8,9 +8,7 @@ use std::convert::Infallible;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
 use std::mem;
-#[cfg(debug_assertions)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,7 +25,8 @@ use caudra_storage::StateDir;
 use caudra_storage::chains::{ChainStamp, MAX_CHAIN_ID_BYTES, MICROS_PER_USD};
 use caudra_storage::commission_spans::SpanKind;
 use caudra_storage::id::{
-    AgentId, CommissionId, PeerMessage, PeerMessageId, SessionId, canonical_slug,
+    AgentId, CommissionId, PREFIX_SEPARATOR, PeerMessage, PeerMessageId, PeerName, PeerNameId,
+    SessionId, SlugKind, canonical_slug,
 };
 use caudra_storage::mail_journal::{JournalEntry, JournalStatus};
 pub use caudra_storage::messages::{
@@ -38,8 +37,11 @@ use caudra_storage::messages::{
     MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, REQUEST_RETENTION_MS,
     StoredMessage, check_request_key,
 };
-use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
-use caudra_storage::{derived_phrase, random_task_id};
+use caudra_storage::projects::project_label;
+use caudra_storage::sessions::{
+    PermissionMode, StoredInboundPolicy, StoredPeerControls, is_default_title, split_fork_title,
+};
+use caudra_storage::{DescriptiveIdCandidates, derived_phrase, random_task_id};
 use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
 use caudra_terminal_host::todos::TodoSummary;
 use event_listener::Event;
@@ -137,7 +139,7 @@ pub const MAX_LABEL_BYTES: usize = 256;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CORRELATION_BYTES: usize = 256;
 const MAX_TARGET_BYTES: usize = 128;
-const MAX_HANDLE_BYTES: usize = 32;
+const MAX_GROUP_BYTES: usize = 32;
 const HANDLE_PREFIX: char = '@';
 const ROUTE_SCHEME: &str = "p1";
 /// Sets a retry key's entry in the retry tables apart from a call's.
@@ -150,6 +152,9 @@ const HANDLE_DOMAIN: &str = "caudra.messaging-name.v1";
 const MAX_PEER_NAMES: usize = 4096;
 const MAX_MESSAGE_NAMES: usize = MAX_DEDUP * 3;
 const MAX_NAME_ATTEMPTS: usize = 32;
+/// The longest stem a messaging name takes from a title or a worktree, which
+/// leaves room for the number that tells colliding names apart.
+const MAX_DERIVED_BASE: usize = 24;
 const MESSAGE_WORDS: usize = 3;
 const PEER_WORDS: usize = MESSAGE_WORDS * 2;
 const CLAIM_BATCH: usize = 4;
@@ -206,7 +211,7 @@ const UNKNOWN_REPLY: &str =
     "Unknown or expired peer message name for this target; send without reply_to";
 const AMBIGUOUS_REPLY: &str = "Peer reply identity is ambiguous without its original sender";
 const NAME_COLLISION: &str = "Unable to allocate a unique peer name within the attempt limit";
-pub const INVALID_HANDLE: &str = "Messaging names use 1 to 32 lowercase letters, digits, and hyphens, starting with a letter or digit";
+pub const INVALID_HANDLE: &str = "A messaging name is `peer_` followed by 1 to 32 lowercase letters, digits, and single hyphens. A name without the prefix gets it";
 pub const INVALID_AGENT: &str =
     "An agent after a messaging name is its id as the hub shows it: name#agt_...";
 const FOREIGN_SETTLEMENT: &str = "The hub's queue entry names another message";
@@ -279,6 +284,10 @@ pub struct PeerInfo {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// Caudra gave the session `handle` rather than its user, so the session
+    /// moves to another when a session on another machine holds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
     pub cwd: PathBuf,
     pub busy: bool,
     pub blocked: bool,
@@ -771,7 +780,12 @@ struct SessionState {
     floor: InboundPolicy,
     inbound_override: Option<InboundPolicy>,
     handle: Option<String>,
+    /// The name the session took from its title, which it keeps.
+    derived_handle: Option<String>,
     claim: Option<HandleClaim>,
+    /// Names Caudra gave the registration that sessions on other machines
+    /// hold, which it never claims again.
+    conflicted: HashSet<String>,
     open: bool,
     wakes_suppressed: bool,
     /// The hub-chained peer message the current turn took in last, which
@@ -822,6 +836,36 @@ struct Arrival {
 /// A messaging name a session of this host holds, unique within the host.
 struct HandleClaim {
     handle: String,
+    /// Caudra named the session, not its user.
+    derived: bool,
+    /// The session answers to it only until its title names it.
+    provisional: bool,
+}
+
+impl HandleClaim {
+    fn chosen(handle: String) -> Self {
+        Self {
+            handle,
+            derived: false,
+            provisional: false,
+        }
+    }
+
+    fn sourced(self, source: NameSource) -> Self {
+        Self {
+            derived: true,
+            provisional: source != NameSource::Title,
+            ..self
+        }
+    }
+}
+
+/// Where a messaging name Caudra gives a session comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameSource {
+    Title,
+    Worktree,
+    Phrase,
 }
 
 /// How a message enters a session's inbox.
@@ -1742,8 +1786,18 @@ fn valid_name(value: &str, words: usize) -> bool {
             .all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()))
 }
 
+/// Whether `value` is a messaging name spelled canonically, with its `peer_`
+/// prefix, as the hub and rosters carry it.
 fn valid_handle(value: &str) -> bool {
-    value.len() <= MAX_HANDLE_BYTES
+    value
+        .parse::<PeerNameId>()
+        .is_ok_and(|name| name.as_str() == value)
+}
+
+/// Whether `value` is a consumer group name: 1 to [`MAX_GROUP_BYTES`]
+/// lowercase letters, digits and hyphens, starting with a letter or digit.
+fn valid_label(value: &str) -> bool {
+    value.len() <= MAX_GROUP_BYTES
         && value
             .bytes()
             .next()
@@ -1753,13 +1807,13 @@ fn valid_handle(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// Validates a unique messaging name, as `--name` and `@name` spell it.
+/// The canonical spelling of a unique messaging name, as `--name` and
+/// `@name` spell it: bare input gains the `peer_` prefix.
 pub fn parse_handle(value: &str) -> Result<String, String> {
-    if valid_handle(value) {
-        Ok(value.to_owned())
-    } else {
-        Err(INVALID_HANDLE.into())
-    }
+    value
+        .parse::<PeerNameId>()
+        .map(PeerNameId::into_string)
+        .map_err(|_| INVALID_HANDLE.into())
 }
 
 /// Validates a messaging name written with or without its `@`, alone or
@@ -1782,25 +1836,49 @@ fn handle_in_use(handle: &str) -> String {
     format!("Messaging name {HANDLE_PREFIX}{handle} {HANDLE_IN_USE}")
 }
 
-/// The messaging name a session that never stored one answers to while it
-/// is free: the first it tries, the same on every run.
-pub fn default_handle(session: SessionId) -> String {
-    generated_handle(session, 0)
+/// The names a session without a free stored name tries, in order: those
+/// its title `label` spells while it has a real one, else those the name of
+/// its `worktree` spells, then those its id derives, for a title and a
+/// worktree that spell nothing a name may hold.
+fn derived_handles(
+    label: Option<&str>,
+    worktree: &str,
+    session: SessionId,
+) -> impl Iterator<Item = (String, NameSource)> + use<> {
+    label
+        .filter(|label| !is_default_title(label))
+        .and_then(|label| spelled_handles(split_fork_title(label).0, NameSource::Title))
+        .or_else(|| spelled_handles(worktree, NameSource::Worktree))
+        .into_iter()
+        .flatten()
+        .chain(phrase_handles(session).map(|handle| (handle, NameSource::Phrase)))
 }
 
-/// The names a session without a free stored name tries, in order. The
-/// first is its [`default_handle`], so it needs no saving; the rest only
-/// matter while the same session is open twice.
-fn generated_handles(session: SessionId) -> impl Iterator<Item = String> {
-    iter::once(default_handle(session))
-        .chain((1..MAX_NAME_ATTEMPTS as u64).map(move |attempt| generated_handle(session, attempt)))
+/// The names `label` spells: its meaningful words cut to
+/// [`MAX_DERIVED_BASE`], then the same numbered. `None` when it spells none.
+fn spelled_handles(
+    label: &str,
+    source: NameSource,
+) -> Option<impl Iterator<Item = (String, NameSource)> + use<>> {
+    let candidates = DescriptiveIdCandidates::short(label, MAX_DERIVED_BASE)?;
+    Some(
+        candidates
+            .take(MAX_NAME_ATTEMPTS)
+            .filter_map(move |candidate| Some((parse_handle(&candidate).ok()?, source))),
+    )
+}
+
+/// The names a session's id derives, the same on every run.
+fn phrase_handles(session: SessionId) -> impl Iterator<Item = String> {
+    (0..MAX_NAME_ATTEMPTS as u64).map(move |attempt| generated_handle(session, attempt))
 }
 
 fn generated_handle(session: SessionId, attempt: u64) -> String {
-    derived_phrase(
+    let phrase = derived_phrase(
         HANDLE_DOMAIN,
         &[session.as_bytes().as_slice(), &attempt.to_be_bytes()].concat(),
-    )
+    );
+    format!("{}{PREFIX_SEPARATOR}{phrase}", PeerName::PREFIX)
 }
 
 fn words() -> Result<String, String> {
@@ -2438,7 +2516,9 @@ impl PeerHost {
                 floor,
                 inbound_override,
                 handle: controls.handle,
+                derived_handle: controls.derived_handle,
                 claim: None,
+                conflicted: HashSet::new(),
                 descriptor,
                 open: true,
                 wakes_suppressed: false,
@@ -2505,8 +2585,9 @@ impl PeerHost {
     /// Claims `handle` for `session` before it registers, so a conflict can stop
     /// startup. The session's [`PeerSession::claim_handle`] takes the claim over.
     pub async fn reserve_handle(&self, session: SessionId, handle: &str) -> Result<(), String> {
+        let handle = &parse_handle(handle)?;
         let refusal = match self.0.mail() {
-            Some((link, _)) => link.claim(session, parse_handle(handle)?).await.err(),
+            Some((link, _)) => link.claim(session, handle.clone()).await.err(),
             None => None,
         };
         if refusal.is_none()
@@ -2638,6 +2719,16 @@ impl PeerHost {
         self.registered(session)?.decide_held(token, decision)
     }
 
+    /// Moves `session` off `handle`, which a session on another machine
+    /// holds, as [`PeerSession::yield_handle`] does.
+    pub(super) fn yield_handle(
+        &self,
+        session: SessionId,
+        handle: &str,
+    ) -> Result<Option<String>, String> {
+        self.registered(session)?.yield_handle(handle)
+    }
+
     fn registered(&self, session: SessionId) -> Result<PeerSession, String> {
         lock(&self.0.sessions)
             .get(&session)
@@ -2764,6 +2855,7 @@ impl PeerSession {
         StoredPeerControls {
             inbound: state.inbound_override.as_ref().map(stored_policy),
             handle: state.handle.clone(),
+            derived_handle: state.derived_handle.clone(),
             topics: state.topics.clone(),
             broadcasts: state.broadcasts,
             groups: state.groups.clone(),
@@ -2785,33 +2877,62 @@ impl PeerSession {
 
     /// Claims the messaging name this registration answers to: the stored
     /// name from `--name` while no other live session holds it, else the
-    /// first free name generated from the session ID. A stored name passed
+    /// name the session took from its title while free, else the first free
+    /// name its title, its worktree or its id spells. A stored name passed
     /// over stays stored, so a later registration reclaims it once it is
     /// free, and the error names the one the session answers to meanwhile.
+    /// The first name the session's title gives it is stored and kept.
     pub fn claim_handle(&self) -> Result<(), String> {
-        let stored = {
+        let (chosen, derived, label, cwd) = {
             let state = lock(&self.0.state);
             state.ensure_open()?;
             if state.claim.is_some() {
                 return Ok(());
             }
-            state.handle.clone()
+            (
+                state.handle.clone(),
+                state.derived_handle.clone(),
+                state.descriptor.name.clone(),
+                state.descriptor.cwd.clone(),
+            )
         };
         let session = self.session_id();
-        let passed_over = match stored {
-            Some(stored) => match self.0.host.claim(session, &stored) {
-                Ok(Some(claim)) => return self.hold(claim),
-                Ok(None) => Some(handle_in_use(&stored)),
-                Err(error) => Some(error),
-            },
-            None => None,
-        };
-        let claim = match generated_handles(session)
-            .find_map(|handle| self.0.host.claim(session, &handle).transpose())
+        let stored = [(chosen, None), (derived, Some(NameSource::Title))];
+        let mut passed_over = None;
+        let mut claimed = None;
+        for (handle, source) in stored
+            .into_iter()
+            .filter_map(|(handle, source)| Some((handle?, source)))
         {
-            Some(Ok(claim)) => claim,
-            Some(Err(error)) => return Err(format!("{error}; {UNNAMED}")),
-            None => return Err(format!("{NAME_COLLISION}; {UNNAMED}")),
+            match self.0.host.claim(session, &handle) {
+                Ok(Some(claim)) => {
+                    claimed = Some(match source {
+                        Some(source) => claim.sourced(source),
+                        None => claim,
+                    });
+                    break;
+                }
+                Ok(None) => passed_over = passed_over.or_else(|| Some(handle_in_use(&handle))),
+                Err(error) => passed_over = passed_over.or(Some(error)),
+            }
+        }
+        let claim = match claimed {
+            Some(claim) => claim,
+            None => {
+                match derived_handles(Some(&label), &project_label(&cwd), session).find_map(
+                    |(handle, source)| {
+                        self.0
+                            .host
+                            .claim(session, &handle)
+                            .map(|claim| claim.map(|claim| claim.sourced(source)))
+                            .transpose()
+                    },
+                ) {
+                    Some(Ok(claim)) => claim,
+                    Some(Err(error)) => return Err(format!("{error}; {UNNAMED}")),
+                    None => return Err(format!("{NAME_COLLISION}; {UNNAMED}")),
+                }
+            }
         };
         let address = handle_address(&claim.handle);
         self.hold(claim)?;
@@ -2821,9 +2942,100 @@ impl PeerSession {
         }
     }
 
+    /// Answers to a name the session's real title `label` spells in place
+    /// of the one its worktree or its id gave it, and keeps it from then on.
+    /// Nothing changes for a session that holds a name its user chose or its
+    /// title already gave it.
+    pub fn adopt_title(&self, label: &str) -> Result<(), String> {
+        let current = {
+            let state = lock(&self.0.state);
+            let provisional = state.claim.as_ref().is_some_and(|claim| claim.provisional);
+            if !state.open
+                || !provisional
+                || state.handle.is_some()
+                || state.derived_handle.is_some()
+                || is_default_title(label)
+            {
+                return Ok(());
+            }
+            state.claimed_handle()
+        };
+        let Some(candidates) = spelled_handles(split_fork_title(label).0, NameSource::Title) else {
+            return Ok(());
+        };
+        let session = self.session_id();
+        let conflicted = lock(&self.0.state).conflicted.clone();
+        let candidates = candidates.filter(|(handle, _)| !conflicted.contains(handle));
+        for (handle, source) in candidates {
+            let claim = if current.as_deref() == Some(handle.as_str()) {
+                Some(HandleClaim::chosen(handle))
+            } else {
+                self.0.host.claim(session, &handle)?
+            };
+            if let Some(claim) = claim {
+                return self.hold(claim.sourced(source));
+            }
+        }
+        Err(NAME_COLLISION.into())
+    }
+
+    /// Moves off `handle`, which a session on another machine holds, when
+    /// Caudra gave it: to the next free name the session's title, worktree or
+    /// id spells, which it stores in place of `handle` when its title spells
+    /// it. Answers the name it moved to, and `None` for a name its user
+    /// chose, which it keeps.
+    fn yield_handle(&self, handle: &str) -> Result<Option<String>, String> {
+        let (label, cwd, conflicted) = {
+            let mut state = lock(&self.0.state);
+            state.ensure_open()?;
+            if !state
+                .claim
+                .as_ref()
+                .is_some_and(|claim| claim.derived && claim.handle == handle)
+            {
+                return Ok(None);
+            }
+            if state.conflicted.len() < MAX_NAME_ATTEMPTS {
+                state.conflicted.insert(handle.to_owned());
+            }
+            (
+                state.descriptor.name.clone(),
+                state.descriptor.cwd.clone(),
+                state.conflicted.clone(),
+            )
+        };
+        let session = self.session_id();
+        let claim = derived_handles(Some(&label), &project_label(&cwd), session)
+            .filter(|(candidate, _)| candidate != handle && !conflicted.contains(candidate))
+            .find_map(|(candidate, source)| {
+                self.0
+                    .host
+                    .claim(session, &candidate)
+                    .map(|claim| claim.map(|claim| claim.sourced(source)))
+                    .transpose()
+            })
+            .ok_or(NAME_COLLISION)??;
+        let renamed = claim.handle.clone();
+        {
+            let mut state = lock(&self.0.state);
+            if state.derived_handle.as_deref() == Some(handle) {
+                state.derived_handle = None;
+            }
+        }
+        self.hold(claim)?;
+        Ok(Some(renamed))
+    }
+
+    /// Answers to `claim`, storing a name the session's title gave it unless
+    /// it stores one already.
     fn hold(&self, claim: HandleClaim) -> Result<(), String> {
         let mut state = lock(&self.0.state);
         state.ensure_open()?;
+        if claim.derived && !claim.provisional {
+            state
+                .derived_handle
+                .get_or_insert_with(|| claim.handle.clone());
+        }
         state.claim = Some(claim);
         self.0.host.changed.notify(usize::MAX);
         Ok(())
@@ -2836,7 +3048,11 @@ impl PeerSession {
         if lock(&self.0.state).claimed_handle().as_deref() == Some(handle.as_str()) {
             return Ok(());
         }
-        self.hold(HandleClaim { handle })
+        self.hold(HandleClaim {
+            handle,
+            derived: true,
+            provisional: true,
+        })
     }
 
     /// The messaging name this registration answers to, which may differ
@@ -5296,7 +5512,7 @@ impl HostInner {
         }
         Ok(self
             .unclaimed_here(&handle)
-            .then_some(HandleClaim { handle }))
+            .then_some(HandleClaim::chosen(handle)))
     }
 
     /// Whether no session of this host holds or reserved `handle`.
@@ -5391,6 +5607,7 @@ impl HostInner {
                     session_id: session.route.session,
                     name: state.descriptor.name.clone(),
                     handle: state.claimed_handle(),
+                    derived: state.claim.as_ref().is_some_and(|claim| claim.derived),
                     cwd: state.descriptor.cwd.clone(),
                     busy: state.descriptor.busy,
                     blocked: state.wakes_suppressed || state.descriptor.blocked,
@@ -5547,11 +5764,14 @@ mod tests {
     use caudra_hooks::meta::INVALID_NAME;
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::agents::DEFAULT_MAX_HOPS;
-    use caudra_storage::id::{CommissionId, SessionId};
+    use caudra_storage::id::{AgentId, CommissionId, MAX_PEER_NAME_BODY, PeerNameId, SessionId};
     use caudra_storage::messages::{
         CommissionState, HistoryChannel, MessageRef, MessageThread, ReportKind,
     };
-    use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
+    use caudra_storage::projects::project_label;
+    use caudra_storage::sessions::{
+        DEFAULT_TITLE, PermissionMode, StoredInboundPolicy, StoredPeerControls,
+    };
     use caudra_terminal_host::status::{PaneShell, PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
     use tempfile::{Builder, TempDir};
@@ -5570,14 +5790,14 @@ mod tests {
     use super::script::tests::{hosted, script, script_hub, script_publish, script_send};
     use super::setup::HubReach;
     use super::{
-        AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED, DIRECT_PUBLICATION,
-        DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX, HELD_BLOCKED,
-        HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HISTORY_HELD, HandleClaim, INVALID_HANDLE,
-        INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HANDLE_BYTES,
-        MAX_HELD, MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES,
-        MAX_PROCESS_BYTES, MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel,
-        MessageIdentity, MessageKey, MessageObserver, NAME_COLLISION, NO_HUB, NOT_HELD,
-        NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage, ObservedSender, ObservedThread,
+        AGENT_SEPARATOR, AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOCK_SKEW, CLOSED,
+        DIRECT_PUBLICATION, DUPLICATE, DedupEntry, Delivery, EXPIRED_DELIVERY, FULL, HANDLE_PREFIX,
+        HELD_BLOCKED, HELD_EXTERNAL, HELD_INGRESS, HELD_POLICY, HISTORY_HELD, HandleClaim,
+        INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
+        MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
+        MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
+        MessageKey, MessageObserver, NAME_COLLISION, NO_HUB, NOT_HELD, NOT_RECORDED,
+        NOT_SUBSCRIBED, NameSource, NameTable, ObservedMessage, ObservedSender, ObservedThread,
         Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
         PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession,
         PeerStatus, PeerSummary, PublishReceipt, QueuedSummary, RATE_EXCEEDED, RATE_WINDOW,
@@ -5586,8 +5806,9 @@ mod tests {
         STALE_TARGET, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED,
         STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendFailure, SendFailureKind,
         SendOrigin, SendReceipt, Sender, SenderNode, ThreadStamp, UNKNOWN_HANDLE, UNKNOWN_REPLY,
-        UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, automatically_readable, generated_handles,
-        handle_address, handle_in_use, literal, lock, message_name, token,
+        UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, automatically_readable, derived_handles,
+        handle_address, handle_in_use, literal, lock, message_name, parse_handle,
+        parse_handle_address, phrase_handles, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -5618,15 +5839,30 @@ mod tests {
     const OWN_HUB_NODE: &str = "own-hub";
     const BUILD_MODE: &str = "build";
     const PLAN_MODE: &str = "plan";
-    const HANDLE: &str = "ci-watcher";
-    const SENDER_HANDLE: &str = "deployer";
-    const MISSING_HANDLE: &str = "nobody-here";
+    const HANDLE: &str = "peer_ci-watcher";
+    const SENDER_HANDLE: &str = "peer_deployer";
+    const MISSING_HANDLE: &str = "peer_nobody-here";
     const MALFORMED_HANDLE: &str = "CI_Watcher";
     /// Pinned, not computed. A resumed session answers to the name derived
     /// from its id, so drift here renames every session out from under the
     /// agents and scripts that know it.
-    const GENERATED_HANDLE: &str = "charmed-logical-mudfish";
+    const GENERATED_HANDLE: &str = "peer_charmed-logical-mudfish";
     const PINNED_SESSION: [u8; 16] = [7; 16];
+    const TITLE: &str = "Nightly triage";
+    const TITLED_HANDLE: &str = "peer_nightly-triage";
+    const SECOND_TITLED_HANDLE: &str = "peer_nightly-triage-2";
+    const OTHER_TITLE: &str = "Release checklist";
+    const FORK_TITLE: &str = "Nightly triage (fork #2)";
+    const FILLER_TITLE: &str = "Write the notes for the release";
+    const FILLER_HANDLE: &str = "peer_write-notes-release";
+    const LONG_TITLE: &str = "Investigate flaky integration tests on CI";
+    const LONG_HANDLE: &str = "peer_investigate-flaky";
+    const LONG_WORD_TITLE: &str = "Supercalifragilisticexpialidocious";
+    const LONG_WORD_HANDLE: &str = "peer_supercalifragilisticexpi";
+    const UNSPELLED_TITLE: &str = "日本語";
+    const WORKTREE: &str = "a2a";
+    const WORKTREE_HANDLE: &str = "peer_a2a";
+    const UNSPELLED_WORKTREE: &str = "__";
     const LOW_RATE: usize = 2;
     const LOW_FANOUT: usize = 1;
     const TOPIC: &str = "ci.failures";
@@ -7902,6 +8138,16 @@ mod tests {
         .unwrap()
     }
 
+    /// The names `descriptor`'s session tries without a stored one, in order.
+    fn derived_names(descriptor: &PeerDescriptor) -> impl Iterator<Item = String> {
+        derived_handles(
+            Some(&descriptor.name),
+            &project_label(&descriptor.cwd),
+            descriptor.session_id,
+        )
+        .map(|(handle, _)| handle)
+    }
+
     fn advertised(peers: &[PeerInfo], session: &PeerSession) -> Option<String> {
         peers
             .iter()
@@ -7913,33 +8159,56 @@ mod tests {
     fn generated_names_are_pinned_to_their_session() {
         let session = SessionId::from_bytes(PINNED_SESSION);
         assert_eq!(
-            generated_handles(session).next().as_deref(),
+            phrase_handles(session).next().as_deref(),
             Some(GENERATED_HANDLE)
         );
     }
 
     #[test]
     fn generated_names_are_distinct_three_word_messaging_names() {
-        let names: Vec<_> = generated_handles(SessionId::from_bytes(PINNED_SESSION)).collect();
+        let names: Vec<_> = phrase_handles(SessionId::from_bytes(PINNED_SESSION)).collect();
         assert_eq!(names.len(), MAX_NAME_ATTEMPTS);
-        assert!(
-            names
-                .iter()
-                .all(|name| valid_handle(name) && valid_name(name, MESSAGE_WORDS))
-        );
+        assert!(names.iter().all(|name| {
+            valid_handle(name)
+                && name
+                    .parse::<PeerNameId>()
+                    .is_ok_and(|id| valid_name(id.body(), MESSAGE_WORDS))
+        }));
         assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
     }
 
-    #[test_case("ci-watch" ; "a_name")]
-    #[test_case("0ops" ; "a_leading_digit")]
-    #[test_case("-ci" ; "a_leading_hyphen")]
-    #[test_case("CI" ; "upper_case")]
-    #[test_case("ci_watch" ; "an_underscore")]
+    #[test_case("peer_ci-watch" ; "a_name")]
+    #[test_case("peer_0ops" ; "a_leading_digit")]
+    #[test_case("ci-watch" ; "a_bare_name")]
+    #[test_case("peer_-ci" ; "a_leading_hyphen")]
+    #[test_case("peer_ci--watch" ; "a_double_hyphen")]
+    #[test_case("peer_CI" ; "upper_case")]
+    #[test_case("peer_ci_watch" ; "an_underscore")]
+    #[test_case("tsk_ci-watch" ; "another_kind")]
     #[test_case("" ; "empty")]
-    #[test_case(&"a".repeat(MAX_HANDLE_BYTES) ; "the_longest")]
-    #[test_case(&"a".repeat(MAX_HANDLE_BYTES + 1) ; "past_the_longest")]
+    #[test_case(&format!("peer_{}", "a".repeat(MAX_PEER_NAME_BODY)) ; "the_longest")]
+    #[test_case(&format!("peer_{}", "a".repeat(MAX_PEER_NAME_BODY + 1)) ; "past_the_longest")]
     fn an_app_header_takes_the_messaging_names_a_session_may_hold(name: &str) {
         assert_eq!(is_messaging_name(&handle_address(name)), valid_handle(name));
+    }
+
+    #[test_case("ci-watcher", Ok(HANDLE) ; "bare")]
+    #[test_case("@ci-watcher", Ok(HANDLE) ; "bare_with_at")]
+    #[test_case(HANDLE, Ok(HANDLE) ; "prefixed")]
+    #[test_case("@peer_ci-watcher", Ok(HANDLE) ; "prefixed_with_at")]
+    #[test_case(MALFORMED_HANDLE, Err(INVALID_HANDLE) ; "malformed")]
+    #[test_case("tsk_ci-watcher", Err(INVALID_HANDLE) ; "another_kind")]
+    fn bare_name_input_gains_the_prefix(input: &str, expected: Result<&str, &str>) {
+        let expected = expected.map(str::to_owned).map_err(str::to_owned);
+        assert_eq!(parse_handle_address(input), expected);
+        let agent = AgentId::generate();
+        assert_eq!(
+            parse_handle_address(&format!("{input}{AGENT_SEPARATOR}{agent}")),
+            expected.map(|handle| format!("{handle}{AGENT_SEPARATOR}{agent}"))
+        );
+        if !input.starts_with(HANDLE_PREFIX) {
+            assert_eq!(parse_handle(input), parse_handle_address(input), "{input}");
+        }
     }
 
     #[test]
@@ -7948,12 +8217,12 @@ mod tests {
     }
 
     #[test]
-    fn sessions_answer_to_their_generated_name_while_it_is_free() {
+    fn sessions_answer_to_their_derived_name_while_it_is_free() {
         smol::block_on(async {
             let directory = directory();
             let host = host(directory.path());
             let session = descriptor(directory.path(), InboundPolicy::Auto);
-            let generated: Vec<_> = generated_handles(session.session_id).collect();
+            let generated: Vec<_> = derived_names(&session).collect();
             let register = || {
                 let registered = host.register(session.clone()).unwrap();
                 registered.claim_handle().unwrap();
@@ -7994,7 +8263,7 @@ mod tests {
             );
             holder.claim_handle().unwrap();
             let session = descriptor(directory.path(), InboundPolicy::Auto);
-            let generated = generated_handles(session.session_id).next().unwrap();
+            let generated = derived_names(&session).next().unwrap();
             let waiting = named(&host, session.clone(), HANDLE);
             assert_eq!(
                 waiting.claim_handle().unwrap_err(),
@@ -8020,6 +8289,218 @@ mod tests {
             let peers = observer.list().await.unwrap();
             assert_eq!(advertised(&peers, &resumed).as_deref(), Some(HANDLE));
         });
+    }
+
+    fn titled(cwd: &Path, title: &str) -> PeerDescriptor {
+        PeerDescriptor {
+            name: title.into(),
+            ..descriptor(cwd, InboundPolicy::Auto)
+        }
+    }
+
+    fn claimed(
+        host: &PeerHost,
+        descriptor: PeerDescriptor,
+        controls: Option<StoredPeerControls>,
+    ) -> PeerSession {
+        let session = host
+            .register_with_controls(descriptor, &MessagingConfig::default(), controls)
+            .unwrap();
+        session.claim_handle().unwrap();
+        session
+    }
+
+    fn stored_names(chosen: Option<&str>, derived: Option<&str>) -> Option<StoredPeerControls> {
+        Some(StoredPeerControls {
+            handle: chosen.map(str::to_owned),
+            derived_handle: derived.map(str::to_owned),
+            ..StoredPeerControls::default()
+        })
+    }
+
+    #[test_case(Some(TITLE), TITLED_HANDLE, NameSource::Title ; "a_title")]
+    #[test_case(Some(FORK_TITLE), TITLED_HANDLE, NameSource::Title ; "a_fork_title_by_its_base")]
+    #[test_case(Some(FILLER_TITLE), FILLER_HANDLE, NameSource::Title ; "a_title_without_its_filler_words")]
+    #[test_case(Some(LONG_TITLE), LONG_HANDLE, NameSource::Title ; "a_long_title_cut_at_a_word")]
+    #[test_case(Some(LONG_WORD_TITLE), LONG_WORD_HANDLE, NameSource::Title ; "a_long_word_cut_mid_word")]
+    #[test_case(Some(DEFAULT_TITLE), WORKTREE_HANDLE, NameSource::Worktree ; "the_default_title")]
+    #[test_case(None, WORKTREE_HANDLE, NameSource::Worktree ; "no_title")]
+    #[test_case(Some(UNSPELLED_TITLE), WORKTREE_HANDLE, NameSource::Worktree ; "a_title_that_spells_nothing")]
+    fn derived_names_come_from_the_title_else_the_worktree(
+        label: Option<&str>,
+        expected: &str,
+        source: NameSource,
+    ) {
+        let session = SessionId::from_bytes(PINNED_SESSION);
+        let mut names = derived_handles(label, WORKTREE, session);
+        assert_eq!(names.next(), Some((expected.to_owned(), source)));
+        assert_eq!(names.next(), Some((format!("{expected}-2"), source)));
+    }
+
+    #[test]
+    fn derived_names_fall_back_to_the_phrase_when_nothing_spells_one() {
+        let session = SessionId::from_bytes(PINNED_SESSION);
+        let names: Vec<_> =
+            derived_handles(Some(UNSPELLED_TITLE), UNSPELLED_WORKTREE, session).collect();
+        assert_eq!(
+            names.first(),
+            Some(&(GENERATED_HANDLE.to_owned(), NameSource::Phrase))
+        );
+        assert_eq!(names.len(), MAX_NAME_ATTEMPTS);
+    }
+
+    #[test]
+    fn fresh_session_answers_to_its_worktree_name() {
+        let directory = directory();
+        let host = host(directory.path());
+        let session = claimed(
+            &host,
+            titled(&directory.path().join(WORKTREE), DEFAULT_TITLE),
+            None,
+        );
+        assert_eq!(session.handle().as_deref(), Some(WORKTREE_HANDLE));
+        assert_eq!(session.controls().derived_handle, None);
+    }
+
+    #[test]
+    fn first_real_title_renames_once_and_pins() {
+        let directory = directory();
+        let host = host(directory.path());
+        let session = claimed(
+            &host,
+            titled(&directory.path().join(WORKTREE), DEFAULT_TITLE),
+            None,
+        );
+        session.adopt_title(TITLE).unwrap();
+        assert_eq!(session.handle().as_deref(), Some(TITLED_HANDLE));
+        assert_eq!(
+            session.controls().derived_handle.as_deref(),
+            Some(TITLED_HANDLE)
+        );
+    }
+
+    #[test_case(OTHER_TITLE ; "a_new_title")]
+    #[test_case(DEFAULT_TITLE ; "the_default_title")]
+    fn later_title_change_keeps_the_pinned_name(later: &str) {
+        let directory = directory();
+        let host = host(directory.path());
+        let session = claimed(&host, titled(directory.path(), DEFAULT_TITLE), None);
+        session.adopt_title(TITLE).unwrap();
+        session.adopt_title(later).unwrap();
+        assert_eq!(session.handle().as_deref(), Some(TITLED_HANDLE));
+        assert_eq!(
+            session.controls().derived_handle.as_deref(),
+            Some(TITLED_HANDLE)
+        );
+    }
+
+    #[test_case(DEFAULT_TITLE ; "the_default")]
+    #[test_case("" ; "an_empty_one")]
+    fn default_title_keeps_the_worktree_name(title: &str) {
+        let directory = directory();
+        let host = host(directory.path());
+        let session = claimed(
+            &host,
+            titled(&directory.path().join(WORKTREE), DEFAULT_TITLE),
+            None,
+        );
+        session.adopt_title(title).unwrap();
+        assert_eq!(session.handle().as_deref(), Some(WORKTREE_HANDLE));
+        assert_eq!(session.controls().derived_handle, None);
+    }
+
+    #[test_case(true ; "at_registration")]
+    #[test_case(false ; "on_the_first_title")]
+    fn colliding_titles_take_a_numbered_suffix(at_registration: bool) {
+        let directory = directory();
+        let host = host(directory.path());
+        let first = claimed(&host, titled(directory.path(), TITLE), None);
+        let second = if at_registration {
+            claimed(&host, titled(directory.path(), TITLE), None)
+        } else {
+            let second = claimed(&host, titled(directory.path(), DEFAULT_TITLE), None);
+            second.adopt_title(TITLE).unwrap();
+            second
+        };
+        assert_eq!(first.handle().as_deref(), Some(TITLED_HANDLE));
+        assert_eq!(second.handle().as_deref(), Some(SECOND_TITLED_HANDLE));
+        assert_eq!(
+            second.controls().derived_handle.as_deref(),
+            Some(SECOND_TITLED_HANDLE)
+        );
+    }
+
+    #[test_case(None ; "over_the_title")]
+    #[test_case(Some(TITLED_HANDLE) ; "over_a_stored_derived_name")]
+    fn chosen_name_wins_over_derived(derived: Option<&str>) {
+        let directory = directory();
+        let host = host(directory.path());
+        let session = claimed(
+            &host,
+            titled(directory.path(), DEFAULT_TITLE),
+            stored_names(Some(HANDLE), derived),
+        );
+        session.adopt_title(TITLE).unwrap();
+        assert_eq!(session.handle().as_deref(), Some(HANDLE));
+        assert_eq!(session.controls().derived_handle.as_deref(), derived);
+    }
+
+    #[test]
+    fn resume_reclaims_the_stored_derived_name() {
+        let directory = directory();
+        let host = host(directory.path());
+        let session = claimed(
+            &host,
+            titled(directory.path(), OTHER_TITLE),
+            stored_names(None, Some(TITLED_HANDLE)),
+        );
+        assert_eq!(session.handle().as_deref(), Some(TITLED_HANDLE));
+        session.adopt_title(OTHER_TITLE).unwrap();
+        assert_eq!(session.handle().as_deref(), Some(TITLED_HANDLE));
+    }
+
+    /// A stored derived name another session holds is passed over like a chosen one: the
+    /// session answers to another until a later registration finds it free.
+    #[test]
+    fn a_taken_derived_name_stays_stored() {
+        let directory = directory();
+        let host = host(directory.path());
+        let _holder = claimed(
+            &host,
+            titled(directory.path(), DEFAULT_TITLE),
+            stored_names(Some(TITLED_HANDLE), None),
+        );
+        let session = host
+            .register_with_controls(
+                titled(directory.path(), TITLE),
+                &MessagingConfig::default(),
+                stored_names(None, Some(TITLED_HANDLE)),
+            )
+            .unwrap();
+        assert_eq!(
+            session.claim_handle().unwrap_err(),
+            format!(
+                "{}; {ANSWERS_TO} {} {UNTIL_RESUMED}",
+                handle_in_use(TITLED_HANDLE),
+                handle_address(SECOND_TITLED_HANDLE)
+            )
+        );
+        assert_eq!(
+            session.controls().derived_handle.as_deref(),
+            Some(TITLED_HANDLE)
+        );
+    }
+
+    #[test]
+    fn titled_session_pins_at_registration() {
+        let directory = directory();
+        let host = host(directory.path());
+        let session = claimed(&host, titled(directory.path(), TITLE), None);
+        assert_eq!(session.handle().as_deref(), Some(TITLED_HANDLE));
+        assert_eq!(
+            session.controls().derived_handle.as_deref(),
+            Some(TITLED_HANDLE)
+        );
     }
 
     #[test]
@@ -8157,9 +8638,7 @@ mod tests {
                     let receiver = host
                         .register(descriptor(directory.path(), InboundPolicy::Auto))
                         .unwrap();
-                    lock(&receiver.0.state).claim = Some(HandleClaim {
-                        handle: HANDLE.into(),
-                    });
+                    lock(&receiver.0.state).claim = Some(HandleClaim::chosen(HANDLE.into()));
                     receiver
                 })
                 .collect();

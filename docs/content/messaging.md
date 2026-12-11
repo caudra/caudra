@@ -61,7 +61,15 @@ The hub is the only way sessions reach each other, so two sessions on one machin
 
 ## Messaging names
 
-Every live session has a unique messaging name. Caudra generates it from three words, such as `@calm-proud-otter`, in the same style as plan names. A three-word name costs an agent fewer tokens to read and write than a word-based target. The name comes from the session id, so a resumed session answers to the same name without saving it.
+Every live session has a unique messaging name, such as `@peer_fix-login-bug`. A name is `peer_` followed by 1 to 32 lowercase letters, digits, and single hyphens. You can leave out the prefix wherever you type a name: `@fix-login-bug`, `--name fix-login-bug`, and `--to fix-login-bug` all mean `@peer_fix-login-bug`.
+
+Caudra derives a name from what the session is about:
+
+1. A new session has no title yet, so it answers to the name of its worktree, such as `@peer_payments` in a checkout named `payments`.
+2. After its first run under a real title, the session takes a name from that title once, such as `@peer_fix-login-bug` for "Fix the login bug". Filler words drop out, and the name keeps at most 24 characters of the title.
+3. The session saves that name and keeps it. `/rename` and later titles change only the title, and a resumed session answers to the same name.
+
+When another session already holds a derived name, the session adds a number, such as `@peer_fix-login-bug-2`. This also happens when a session on another machine holds the name at the hub. A title and a worktree that spell nothing usable give a three-word name from the session id, such as `@peer_calm-proud-otter`. A fork derives a name from its own title.
 
 Start a TUI session with `--name` to choose its name:
 
@@ -69,11 +77,11 @@ Start a TUI session with `--name` to choose its name:
 caudra --name ci-watcher
 ```
 
-A chosen name suits a fixed role. Scripts and other agents keep reaching `@ci-watcher` after you replace the session with a new one that uses the same name. A name has 1 to 32 lowercase letters, digits, and hyphens, and starts with a letter or digit. Only one live session can hold a name at a time. Startup fails while another live session holds the name you chose, and the error identifies that session when discovery can find it. A new session also takes the chosen name as its title.
+The session answers to `@peer_ci-watcher`. A chosen name suits a fixed role. Scripts and other agents keep reaching it after you replace the session with a new one that uses the same name. Only one live session can hold a name at a time. Startup fails while another live session holds the name you chose, and the error identifies that session when discovery can find it. A new session also takes the chosen name as its title, without the prefix.
 
-Agents address a session as `@ci-watcher` in `messaging.send`, and scripts use `caudra message send --to ci-watcher`. Each send looks the name up again, so the message reaches whichever live session holds the name at that moment.
+Agents address a session as `@peer_ci-watcher` in `messaging.send`, and scripts use `caudra message send --to ci-watcher`. Each send looks the name up again, so the message reaches whichever live session holds the name at that moment.
 
-The session saves a chosen name and claims it again when you resume it, even if it has received nothing yet. If another live session of the same Caudra process holds the name by then, the resumed session answers to its generated name and shows a warning. This session in the peer manager lists both names. When a session in another process holds the name, the hub lists the resumed session without a name, under its word-based target, and the resumed session's process logs a warning. The session tries the chosen name again the next time you resume it. A session open twice at once answers to a second generated name in its second copy. `/rename` changes only the title, so renaming a session never changes its name. Forks and new sessions get a generated name of their own.
+The session saves a chosen name and claims it again when you resume it, even if it has received nothing yet. If another live session of the same Caudra process holds the name by then, the resumed session answers to a derived name and shows a warning. This session in the peer manager lists both names. When a session in another process holds the name, the hub lists the resumed session without a name, under its word-based target, and the resumed session's process logs a warning. The session tries the chosen name again the next time you resume it. A session open twice at once answers to a second derived name in its second copy.
 
 ## Persistent agents
 
@@ -344,7 +352,7 @@ A missing or blank `reason` gets `400` with `reason_required`, an unknown commis
 
 The requester also reaches its commissions through the [`task_control`](/docs/tools/#task_control) tool. Its `list` adds a separate commissions section with the commissions the session's agent requested, newest first. When the hub cannot answer, the section gives the reason and the local task list still answers. A commission's `com_` id works with `status`, `cancel`, and `guide`, which ask and refuse exactly as `messaging.show_commission`, `messaging.cancel_commission`, and `messaging.guide_commission` do. `background` answers that a commission always runs in the background.
 
-The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub generates it from the session id, as it generates other names, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a generated name 30 days after its session was last seen, unless mail still waits for it.
+The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub derives it from the session's title, else its folder name, else its id, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a derived name 30 days after its session was last seen, unless mail still waits for it. A name you chose stays pinned.
 
 ### Repeated requests
 

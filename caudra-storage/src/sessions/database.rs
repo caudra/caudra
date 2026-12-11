@@ -182,6 +182,39 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 82, stripping the prefix from every messaging name it gave one.
+#[cfg(test)]
+macro_rules! peer_names_downgrade {
+    () => {
+        "UPDATE agent_aliases SET alias = substr(alias, 6) WHERE alias LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE messages SET sender_handle = substr(sender_handle, 6) \
+             WHERE sender_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE deliveries SET recipient_handle = substr(recipient_handle, 6) \
+             WHERE recipient_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE group_work SET owner_handle = substr(owner_handle, 6) \
+             WHERE owner_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE work_attempts SET owner_handle = substr(owner_handle, 6) \
+             WHERE owner_handle LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE app_bindings SET role = '@' || substr(role, 7) \
+             WHERE service = 'session' AND role LIKE '@peer!_%' ESCAPE '!';\n\
+         UPDATE sessions SET metadata = json_set(metadata, '$.peer_controls.handle', \
+             substr(metadata ->> '$.peer_controls.handle', 6)) \
+             WHERE metadata ->> '$.peer_controls.handle' LIKE 'peer!_%' ESCAPE '!';\n\
+         UPDATE mail_tokens SET scopes = json_set(scopes, '$.aliases', json((\
+             SELECT json_group_array(CASE \
+                 WHEN value LIKE '@peer!_%' ESCAPE '!' THEN '@' || substr(value, 7) \
+                 WHEN value LIKE 'peer!_%' ESCAPE '!' THEN substr(value, 6) ELSE value END) \
+             FROM json_each(scopes, '$.aliases')))) \
+             WHERE json_type(scopes, '$.aliases') = 'array';\n\
+         UPDATE mail_subscriptions SET filter = json_set(filter, '$.agents', json((\
+             SELECT json_group_array(CASE \
+                 WHEN value LIKE '@peer!_%' ESCAPE '!' THEN '@' || substr(value, 7) \
+                 WHEN value LIKE 'peer!_%' ESCAPE '!' THEN substr(value, 6) ELSE value END) \
+             FROM json_each(filter, '$.agents')))) \
+             WHERE json_type(filter, '$.agents') = 'array';\n"
+    };
+}
+
 /// Undoes schema 81.
 #[cfg(test)]
 macro_rules! memory_used_here_downgrade {
@@ -199,13 +232,13 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 81 to 78 in a migration fixture.
+/// Undoes schemas 82 to 78 in a migration fixture.
 #[cfg(test)]
 macro_rules! memory_placement_downgrade {
-    () => { concat!(memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
+    () => { concat!(peer_names_downgrade!(), memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
 }
 
-/// Undoes schemas 81 to 77.
+/// Undoes schemas 82 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -579,6 +612,8 @@ mod local_sessions;
 mod media_payloads;
 #[path = "node_ids.rs"]
 mod node_ids;
+#[path = "peer_names.rs"]
+mod peer_names;
 #[path = "prefixed_ids.rs"]
 mod prefixed_ids;
 #[path = "runtime_pool.rs"]
@@ -658,7 +693,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, pu
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 81;
+const SCHEMA_VERSION: i64 = peer_names::VERSION;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1684,6 +1719,11 @@ const MIGRATIONS: &[Migration] = &[
         from: 80,
         to: 81,
         sql: crate::memory_collections::USED_HERE,
+    },
+    Migration {
+        from: 81,
+        to: peer_names::VERSION,
+        sql: "",
     },
 ];
 
@@ -7569,6 +7609,9 @@ fn migrate_to_current(
         }
         if step.to == node_ids::VERSION {
             node_ids::rename_stored(&transaction)?;
+        }
+        if step.to == peer_names::VERSION {
+            peer_names::prefix_stored(&transaction)?;
         }
         if step.to == 77 {
             if transaction.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('memory_sync_forgotten') WHERE name = 'folder')", [], |row| row.get::<_,bool>(0))? {
@@ -17312,7 +17355,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
-            .execute_batch(memory_used_here_downgrade!())
+            .execute_batch(concat!(
+                peer_names_downgrade!(),
+                memory_used_here_downgrade!()
+            ))
             .unwrap();
         db.connection
             .execute(

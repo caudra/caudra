@@ -17,7 +17,7 @@ use std::time::Instant;
 use caudra_apps::bindings::{
     self, BindingError, Holder, MCP_SERVICE, McpServer, Plan, SESSION_SERVICE,
 };
-use caudra_apps::meta::{McpRole, is_messaging_name};
+use caudra_apps::meta::{McpRole, is_messaging_name, messaging_target};
 use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, TriggerKind, TriggerSpec, parse_app, run_tests, validate_dir,
@@ -915,6 +915,7 @@ impl AppsModule {
             let arguments = bind(&helper, BIND_PARAMS, call)?;
             let name = required_text(&arguments, &helper, NAME_PARAM)?;
             let role = required_text(&arguments, &helper, ROLE_PARAM)?;
+            let role = messaging_target(&role).unwrap_or(role);
             let given = required_text(&arguments, &helper, CONNECTION_PARAM)?;
             Ok::<_, ScriptError>((arguments, name, role, given, self.service()?))
         })();
@@ -2428,8 +2429,8 @@ mod tests {
     const HOURLY: &str = "@hourly";
     const ROOT: &str = "/srv/work";
     const OTHER_ROOT: &str = "/srv/other";
-    const TARGET: &str = "@ci-watch";
-    const OTHER_TARGET: &str = "@deploys";
+    const TARGET: &str = "@peer_ci-watch";
+    const OTHER_TARGET: &str = "@peer_deploys";
     const DIGEST: &str = "0123456789abcdef0123456789abcdef";
     const NEXT_DIGEST: &str = "fedcba9876543210fedcba9876543210";
     const ORIGIN: &str = "https://status.example.com";
@@ -3048,7 +3049,7 @@ export async function noop(_input: {}, _ctx: AppContext) {}
         const ALICE: &str = "alice";
         const BOB: &str = "bob";
         const WATCHER: &str = "watcher";
-        const BUILDER: &str = "@builder";
+        const BUILDER: &str = "@peer_builder";
         const WATCHER_SOURCE: &str = r#"export const meta = {
   name: "watcher",
   description: "Tells the builder when a hook fires.",

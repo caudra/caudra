@@ -204,7 +204,7 @@ pub struct Cli {
     )]
     pub attach: Vec<SessionAddress>,
 
-    /// Give the initial session this messaging name instead of a generated one; a new session also takes it as its title
+    /// Give the initial session this messaging name instead of one derived from its title or worktree; `peer_` is added when missing, and a new session also takes the name as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
     pub name: Option<String>,
 
@@ -2296,7 +2296,7 @@ mod tests {
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
     const MESSAGE_NOT_PARSED: &str = "expected a message subcommand";
-    const MESSAGING_NAME: &str = "ci-watcher";
+    const MESSAGING_NAME: &str = "peer_ci-watcher";
     const MESSAGE_TEXT: &str = "Nightly build failed";
     const SENDER_LABEL: &str = "nightly-ci";
     const GROUP_NAME: &str = "reviewers";
@@ -2987,20 +2987,18 @@ mod tests {
         );
     }
 
-    #[test_case("ci-watcher", true; "lowercase_words")]
-    #[test_case("9lives", true; "leading_digit")]
-    #[test_case("CI-watcher", false; "uppercase")]
-    #[test_case("-watcher", false; "leading_hyphen")]
-    #[test_case("@ci-watcher", false; "address_prefix")]
-    fn messaging_name_is_validated_while_parsing(name: &str, valid: bool) {
+    #[test_case("ci-watcher", Some(MESSAGING_NAME); "bare")]
+    #[test_case(MESSAGING_NAME, Some(MESSAGING_NAME); "prefixed")]
+    #[test_case("9lives", Some("peer_9lives"); "leading_digit")]
+    #[test_case("CI-watcher", None; "uppercase")]
+    #[test_case("-watcher", None; "leading_hyphen")]
+    #[test_case("@ci-watcher", None; "address_prefix")]
+    fn messaging_name_is_validated_while_parsing(name: &str, parsed: Option<&str>) {
         let flag = format!("--name={name}");
         match Cli::try_parse_from(["caudra", flag.as_str()]) {
-            Ok(cli) => {
-                assert!(valid);
-                assert_eq!(cli.name.as_deref(), Some(name));
-            }
+            Ok(cli) => assert_eq!(cli.name.as_deref(), parsed),
             Err(error) => {
-                assert!(!valid);
+                assert_eq!(parsed, None);
                 assert!(error.to_string().contains(INVALID_HANDLE), "{error}");
             }
         }
@@ -3205,7 +3203,8 @@ mod tests {
         }
     }
 
-    #[test_case(MESSAGING_NAME; "bare_name")]
+    #[test_case("ci-watcher"; "bare_name")]
+    #[test_case(MESSAGING_NAME; "prefixed_name")]
     #[test_case("@ci-watcher"; "address")]
     fn message_send_takes_a_name_with_or_without_its_prefix(to: &str) {
         let args = ["caudra", "message", "send", "--to", to, MESSAGE_TEXT];
