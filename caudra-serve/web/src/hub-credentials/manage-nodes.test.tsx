@@ -387,10 +387,13 @@ test.each([
 })
 
 test("a model the hub keeps to itself still opens Manage nodes for This hub's row", async () => {
-  await mount(() => Response.json(ASSIGNMENTS), [{ ...MODEL, lendable: false, nodes: [], reason: "its key comes from a variable" }], undefined, OWN_CHANGED, () => ownModels(null))
+  const reason = "its key comes from a variable"
+  await mount(() => Response.json(ASSIGNMENTS), [{ ...MODEL, lendable: false, nodes: [], reason }], undefined, OWN_CHANGED, () => ownModels(VECTORS.name))
 
-  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["false", false])
-  expect(testId("manage-nodes-none").textContent).toBe("its key comes from a variable")
+  expect([hubBox().getAttribute("aria-checked"), hubBox().disabled]).toEqual(["true", false])
+  expect(testId("hub-model-used-here").textContent).toBe(usedBy(true, []))
+  expect(testId("hub-model").textContent).toContain(reason)
+  expect(testId("manage-nodes-none").textContent).toBe(reason)
 })
 
 test("lend only is cleared on any entry, so this hub can use one that no longer takes it again", async () => {

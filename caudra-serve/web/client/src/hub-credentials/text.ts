@@ -94,9 +94,10 @@ export const hubModelWords = (kind: ModelClass, current: string | null) => ({
 })
 export const hubOwnModelsFailed = (reason: string) => `Could not read which models this hub uses, so Manage nodes shows no This hub row: ${reason}`
 export const REFUSED = "Refused"
-export function usedBy(hub: boolean, nodes: readonly string[]) {
+export function usedBy(hub: boolean | null, nodes: readonly string[]) {
   if (hub) return `${USED_ON_THIS_HUB}, lent to ${nodes.length ? nodes.join(", ") : "no node"}`
-  return nodes.length ? `Lent to ${nodes.join(", ")}` : "Not used on this hub or lent to any node"
+  if (nodes.length) return `Lent to ${nodes.join(", ")}`
+  return hub === null ? "Not lent to any node" : "Not used on this hub or lent to any node"
 }
 /** Why the node refused one of the hub's model endpoints, for the node's Models tab. */
 export const endpointRefusedBecause = (name: string, code: string) => `The node refused ${name}: ${ENDPOINT_REFUSALS[code] ?? code}.`

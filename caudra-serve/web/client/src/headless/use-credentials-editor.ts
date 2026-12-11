@@ -58,6 +58,7 @@ export function useCredentialsEditor(node: NodeId, credentials: Credentials | nu
   const [saved, setSaved] = useState<{ drafts: Record<string, PoolDraft>; across: string[] | null }>({ drafts: {}, across: null })
   const [revision, setRevision] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const inFlight = useRef(false)
   const [failure, setFailure] = useState<CredentialsFailure | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [previous, setPrevious] = useState<Readonly<Record<string, StrategyValues>>>({})
@@ -114,7 +115,8 @@ export function useCredentialsEditor(node: NodeId, credentials: Credentials | nu
 
   const save = async () => {
     let current = revision ?? read
-    if (current === undefined || changes === 0 || invalid || saving) return
+    if (current === undefined || changes === 0 || invalid || inFlight.current) return
+    inFlight.current = true
     setSaving(true)
     setFailure(null)
     let restart = false
@@ -144,9 +146,10 @@ export function useCredentialsEditor(node: NodeId, credentials: Credentials | nu
     } catch (error) {
       setFailure({ ...credentialsFailure(error), ...(done.length > 0 && { saved: done }) })
     } finally {
+      if (wrote) await reload().catch(() => {})
+      inFlight.current = false
       setSaving(false)
     }
-    if (wrote) await reload().catch(() => {})
   }
 
   return {
@@ -162,7 +165,8 @@ export function useCredentialsEditor(node: NodeId, credentials: Credentials | nu
     previous,
     save,
     useHere: read === undefined ? undefined : async (provider, credential, on) => {
-      if (saving) return
+      if (inFlight.current) return
+      inFlight.current = true
       setSaving(true)
       setFailure(null)
       setNotice(null)
@@ -176,6 +180,7 @@ export function useCredentialsEditor(node: NodeId, credentials: Credentials | nu
         setFailure(failed)
         if (failed.kind === "stale") await reload().catch(() => {})
       } finally {
+        inFlight.current = false
         setSaving(false)
       }
     },

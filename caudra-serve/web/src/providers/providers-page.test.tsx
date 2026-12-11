@@ -60,14 +60,14 @@ const openEditor = async (kind: string) => {
   await act(async () => { button(row(kind), kind === "hub_defined" ? P.view : P.edit).click(); await import("#web/providers/provider-editor") })
 }
 
-test.each(["own", "lend-only", "keyless"])("this hub's provider tab counts %s credentials and distinct borrowers", async (kind) => {
-  const cred = { ...PROVIDER.credentials[0]!, lend_only: kind !== "own" }
+test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spent"])("this hub's provider tab counts %s credentials and distinct borrowers", async (kind) => {
+  const cred = { ...PROVIDER.credentials[0]!, lend_only: kind === "lend-only", state: kind === "own" || kind === "lend-only" ? "low" : kind === "keyless" ? "signed_out" : kind }
   const fleet = { provider: "custom", credential: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
   await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
     if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ credentials: [fleet, { ...fleet, credential: "home" }], refreshing: false })
     if (path === credentialsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", credentials: [cred, { ...cred, lend_only: false, hub_credential: "borrowed" }] }] })
   })
-  expect(row("custom").textContent).toContain(usedBy(kind !== "lend-only", [shortNodeId(NODE)]))
+  expect(row("custom").textContent).toContain(usedBy(kind === "own" || kind === "keyless", [shortNodeId(NODE)]))
 })
 
 test("groups by source and opens the hub definition without write actions", async () => {

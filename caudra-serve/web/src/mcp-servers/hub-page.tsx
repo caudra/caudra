@@ -61,7 +61,7 @@ function Lending({ server, label, signIn, offersSignIn, hub, onChanged }: { serv
   const signing = server.sign_in === "signed_out" || server.sign_in === "refused" ? server.sign_in : null
   return (
     <>
-      {(server.lendable || hub?.on || server.nodes.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{usedBy(hub?.on ?? false, server.nodes.map(label))}</p>}
+      {(server.lendable || hub?.on || server.nodes.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{usedBy(hub?.on ?? null, server.nodes.map(label))}</p>}
       {!server.lendable && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unlendable">{unlendableText(server.unlendable, server.reason)}</p>}
       {server.unresolved.length > 0 && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unresolved">{unresolvedHeaders(server.unresolved)}</p>}
       {signing && <p className="mt-1 text-xs text-muted-foreground">{SIGN_IN_DETAILS[signing]}</p>}

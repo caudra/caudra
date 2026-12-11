@@ -10,6 +10,8 @@ test.each([
   [true, [], "Used on this hub, lent to no node"],
   [false, ["gpu", "nas"], "Lent to gpu, nas"],
   [false, [], "Not used on this hub or lent to any node"],
+  [null, [], "Not lent to any node"],
+  [null, ["gpu", "nas"], "Lent to gpu, nas"],
 ] as const)("summarizes hub use %p and nodes %p", (hub, nodes, expected) => expect(usedBy(hub, nodes)).toBe(expected))
 
 test("a reading says its age, and each window when it resets", () => {

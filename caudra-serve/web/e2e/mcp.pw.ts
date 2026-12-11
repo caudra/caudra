@@ -272,7 +272,7 @@ test("the hub's MCP page assigns a server to two nodes, warns they share its sig
 
   await expect(local.getByTestId("hub-mcp-unlendable")).toBeVisible()
   await expect(local.getByTestId("manage-nodes")).toHaveCount(0)
-  await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(usedBy(false, []))
+  await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(usedBy(null, []))
 
   await wiki.getByTestId("manage-nodes").click()
   const dialog = page.getByTestId("manage-nodes-dialog")

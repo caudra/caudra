@@ -5,7 +5,7 @@ import { providerCredentialsPath, switchingPath, type Credential, type Credentia
 import { PROVIDER } from "@/credentials/fixture"
 import { CREDENTIALS_SAVED, CREDENTIALS_SAVED_RESTART, AUTO, HUB_ORDER, LEND_ONLY_ORDER, lockedText, nextUpText, partlySavedText, STALE_CREDENTIALS, STRATEGY_LABELS } from "@/credentials/pool"
 import { LEND_ONLY } from "@/credentials/usage"
-import { NOT_SAVED_HERE } from "@/credentials/pool"
+import { NOT_SAVED_HERE, useOnHubLabel } from "@/credentials/pool"
 import { testNodeId } from "@/test/ids"
 import { SELF_NODE } from "@/lib/node"
 import { CredentialPools } from "#web/credentials/pools"
@@ -98,6 +98,18 @@ test("unsaved credentials have a fixed checkbox, borrowed and remote credentials
   expect(boxes[0]!.parentElement!.textContent).toContain(NOT_SAVED_HERE)
   const remote = await pools(listed(), {}, testNodeId("gpu"))
   expect(byTestId(remote.container, "pool-use-here")).toBeNull()
+})
+
+test("rapid clicks on a named hub-use checkbox send a single PATCH", async () => {
+  let release = () => {}
+  const { container, sent } = await pools(listed({ credentials: [credential(WORK, { takes_lend_only: true })] }), { gate: new Promise<void>((resolve) => { release = resolve }) })
+  const box = byTestId(container, "pool-use-here") as HTMLButtonElement
+  expect(box.getAttribute("aria-label")).toBe(useOnHubLabel(WORK))
+  await act(async () => { box.click(); box.click() })
+  expect(box.disabled).toBe(true)
+  expect(sent.map((request) => request.method)).toEqual(["PATCH"])
+  await act(async () => release())
+  expect(box.disabled).toBe(false)
 })
 
 test("a stale local use change reloads credentials and says they changed", async () => {

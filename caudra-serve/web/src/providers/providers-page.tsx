@@ -60,7 +60,8 @@ function usageFor(slug: string, usage: ProviderUsage | null, label: (id: string)
   if (!usage?.credentials) return null
   const fleet = usage.credentials.filter((c) => c.provider === slug)
   const own = usage.own?.providers.find((p) => p.provider === slug)?.credentials
-  const on = fleet.some((c) => c.kind === "keyless") || (own?.some((c) => c.hub_credential === undefined && !c.lend_only) ?? fleet.some((c) => !c.lend_only))
+  const usable = own?.some((c) => c.hub_credential === undefined && !c.lend_only && (c.state === "healthy" || c.state === "low"))
+  const on = fleet.some((c) => c.kind === "keyless") || (usage.own === null ? null : usable === true)
   return usedBy(on, [...new Set(fleet.flatMap((c) => c.nodes))].map(label))
 }
 

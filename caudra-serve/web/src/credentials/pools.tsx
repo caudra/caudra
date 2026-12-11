@@ -32,6 +32,7 @@ import {
   type PoolDraft,
   canSetLendOnly,
   NOT_SAVED_HERE,
+  useOnHubLabel,
 } from "@/credentials/pool"
 import { USE_ON_HUB } from "@/env/text"
 import { credentialName, credentialStates, LEND_ONLY, readingAge } from "@/credentials/usage"
@@ -112,7 +113,7 @@ function PoolCard({ node, provider, editor }: { node: NodeId; provider: Provider
   const problem = thresholdProblem(draft)
   const byName = new Map(provider.credentials.map((credential) => [credential.name, credential]))
   const pinned = draft.selection !== AUTO
-  const { useHere } = editor
+  const useHere = editor.saving ? undefined : editor.useHere
   const row = (credential: Credential, note?: string) => (
     <CredentialRow credential={credential} thresholds={thresholds} draft={draft} edit={edit} note={note}
       hub={node === SELF_NODE && credential.hub_credential === undefined} useHere={useHere && ((on) => useHere(provider.provider, credential.name, on))} />
@@ -277,7 +278,7 @@ function CredentialRow({ credential, thresholds, draft, edit, note, hub, useHere
       </div>
       {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
       {hub && <div className="flex flex-wrap items-center gap-2">
-        <Checkbox id={`${switchId}-hub`} data-testid="pool-use-here" checked={credential.lend_only !== true} disabled={!useHere || !saved} aria-describedby={!saved ? `${switchId}-fixed` : undefined} onCheckedChange={(on) => useHere?.(on === true)} />
+        <Checkbox id={`${switchId}-hub`} data-testid="pool-use-here" aria-label={useOnHubLabel(name)} checked={credential.lend_only !== true} disabled={!useHere || !saved} aria-describedby={!saved ? `${switchId}-fixed` : undefined} onCheckedChange={(on) => useHere?.(on === true)} />
         <Label htmlFor={`${switchId}-hub`}>{USE_ON_HUB}</Label>
         {!saved && <span id={`${switchId}-fixed`} className="text-xs text-muted-foreground">{NOT_SAVED_HERE}</span>}
       </div>}

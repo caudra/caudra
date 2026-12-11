@@ -106,7 +106,7 @@ export function useHubOwnCredentials(onChanged: () => void) {
   }
   const hubSide = (provider: string, name: string): HubSide | undefined => {
     const credential = own?.providers.find((listed) => listed.provider === provider)?.credentials.find((listed) => listed.name === name && listed.hub_credential === undefined)
-    if (own === null || credential === undefined) return undefined
+    if (failure !== null || own === null || credential === undefined) return undefined
     const { revision } = own
     const saved = canSetLendOnly(credential)
     return {
@@ -127,7 +127,7 @@ export function useHubOwnCredentials(onChanged: () => void) {
       reread,
     }
   }
-  return { own, hubSide, failure, reload }
+  return { own: failure === null ? own : null, hubSide, failure, reload }
 }
 
 /** Whether the hub's own sessions use each decision and embedding model it defines, as its own Models tab says: a
@@ -159,7 +159,7 @@ export function useHubOwnModels(onChanged: () => void) {
   }
   const hubSide = (kind: ModelClass, name: string): (HubSide & { current: string | null }) | undefined => {
     const models = own?.[kind]
-    if (own === null || models === undefined || !models.endpoints.some((endpoint) => endpoint.name === name && endpoint.source === "own")) return undefined
+    if (failure !== null || own === null || models === undefined || !models.endpoints.some((endpoint) => endpoint.name === name && endpoint.source === "own")) return undefined
     const current = models.active !== null && (models.active_source ?? "own") === "own" ? models.active : null
     const { revision } = own
     return {

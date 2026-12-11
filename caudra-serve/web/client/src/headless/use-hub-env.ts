@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { EntryChange, HubEntry, HubEnvReply, HubName, NewEntry } from "@/env/api"
 import { changedEntry, createdEntry, deletedEntry, hubEntryWords, STALE_HUB_ENV } from "@/env/text"
@@ -29,14 +29,16 @@ export function useHubEnv(onChanged?: () => void) {
   const [reply, setReply] = useState<HubEnvReply | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const generation = useRef(0)
 
   const load = useCallback(async (signal?: AbortSignal) => {
+    const request = ++generation.current
     try {
       const read = await client.hub(signal)
-      if (signal?.aborted) return
+      if (signal?.aborted || request !== generation.current) return
       setReply(read)
     } catch (error) {
-      if (!signal?.aborted) setFailure(envRefusal(error, STALE_HUB_ENV))
+      if (!signal?.aborted && request === generation.current) setFailure(envRefusal(error, STALE_HUB_ENV))
     }
   }, [client])
 
