@@ -2,11 +2,9 @@ import { useRef, useState } from "react"
 
 import { memoryRefusal } from "@/headless/use-memory-collections"
 import type { MemoryCollectionPage } from "@/headless/use-memory-collection"
-import type { BulkItem, MemoryBulkResult, MemoryCollection, MemoryCollectionDetail, MemoryNode, MemoryOwner } from "@/memory/api"
+import type { BulkItem, BulkRequest, MemoryBulkResult, MemoryCatalog, MemoryClient, MemoryCollection, MemoryCollectionDetail, MemoryNode, MemoryNote, MemoryOwner } from "@/memory/api"
 import { STALE_CATALOG } from "@/memory/text"
-
-/** Where a bulk move stands: choosing the target, reviewing what it does, or waiting for the machine. */
-export type MoveStep = "choose" | "review" | "running"
+import { useApp } from "@/store"
 
 /** The nodes that gain and lose notes moved from `source` to `target`: the target's members the source lacks, and
  * the other way round. */
@@ -23,99 +21,123 @@ export const collisionsOf = (names: readonly string[], target: Pick<MemoryCollec
   return names.filter((name) => held.has(name))
 }
 
-/** The notes chosen on a collection's page, and one bulk action over them at a time, sent against the catalog revision
- * the page read: a move to a collection chosen and reviewed first, its name collisions left where they are, or a
- * delete. A catalog changed since says so and reads the page again, changing nothing. */
-export function useMemoryBulk(owner: MemoryOwner, page: MemoryCollectionPage) {
-  const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set())
-  const [moving, setMoving] = useState(false)
-  const [step, setStep] = useState<MoveStep>("choose")
+/** How a bulk action ended: what the machine did with each note, or why it did nothing. */
+export type BulkReport = { results: MemoryBulkResult[] } | { failure: string }
+
+const itemsOf = (collection: string, notes: readonly MemoryNote[]): BulkItem[] => notes.map((note) => ({ collection, name: note.name, revision: note.revision }))
+
+/** Sends `request` against the catalog revision read. A catalog changed since changes nothing and says so. */
+async function sendBulk(client: MemoryClient, owner: MemoryOwner, catalog: MemoryCatalog, request: BulkRequest): Promise<BulkReport> {
+  try {
+    return { results: await client.bulk(owner, catalog.revision, request) }
+  } catch (error) {
+    return { failure: memoryRefusal(error, STALE_CATALOG) }
+  }
+}
+
+/** A move of some notes out of collection `from` while the catalog reads as `catalog`. The target picked is read at
+ * once, to show the names it holds already, which stay where they are, and the nodes that gain or lose the notes. An
+ * answer for a target no longer picked is dropped. `onDone` hears how the move ended and where it went. */
+export function useMemoryMove(owner: MemoryOwner, from: string, catalog: MemoryCatalog | null, onDone: (report: BulkReport, to: string) => void) {
+  const client = useApp((state) => state.memoryClient)
+  const [notes, setNotes] = useState<readonly MemoryNote[] | null>(null)
   const [to, setTo] = useState<string | null>(null)
   const [target, setTarget] = useState<MemoryCollectionDetail | null>(null)
-  const [results, setResults] = useState<MemoryBulkResult[]>([])
   const [failure, setFailure] = useState<string | null>(null)
+  const [running, setRunning] = useState(false)
   const asked = useRef(0)
-  const notes = (page.detail?.notes ?? []).filter((note) => chosen.has(note.name))
-  const names = notes.map((note) => note.name)
-  const collisions = target === null ? [] : collisionsOf(names, target)
-
-  const choose = (picked: readonly string[], on: boolean) => {
-    const next = new Set(chosen)
-    for (const name of picked) {
-      if (on) next.add(name)
-      else next.delete(name)
-    }
-    setChosen(next)
-  }
-
-  const run = async (request: { action: "move"; to: string } | { action: "delete" }, skipped: readonly string[]) => {
-    const { detail, catalog } = page
-    if (detail === null || catalog === null) return
-    const items: BulkItem[] = notes.filter((note) => !skipped.includes(note.name)).map((note) => ({ collection: detail.id, name: note.name, revision: note.revision }))
-    if (items.length === 0) return
-    setFailure(null)
-    setResults([])
-    setStep("running")
-    try {
-      const answered = await page.client.bulk(owner, catalog.revision, { ...request, items })
-      setResults(answered)
-      choose(answered.filter((result) => result.outcome === "moved" || result.outcome === "deleted").map((result) => result.name), false)
-      setMoving(false)
-    } catch (error) {
-      setFailure(memoryRefusal(error, STALE_CATALOG))
-      setMoving(false)
-    } finally {
-      setStep("choose")
-      page.reload()
-    }
-  }
+  const collisions = target === null || notes === null ? [] : collisionsOf(notes.map((note) => note.name), target)
+  const movable = target === null ? [] : (notes ?? []).filter((note) => !collisions.includes(note.name))
+  const source = catalog?.collections.find((collection) => collection.id === from)
 
   return {
-    chosen,
-    notes,
-    choose,
-    clear: () => setChosen(new Set()),
-    results,
-    failure,
-    moving,
-    step,
+    open: notes !== null,
+    notes: notes ?? [],
     to,
     target,
+    failure,
+    running,
+    loading: to !== null && target === null && failure === null,
     collisions,
-    access: page.detail !== null && target !== null ? accessChange(page.detail, target) : null,
-    startMove: () => {
+    movable: movable.length,
+    access: source !== undefined && target !== null ? accessChange(source, target) : null,
+    start: (picked: readonly MemoryNote[]) => {
       asked.current += 1
-      setMoving(true)
-      setStep("choose")
+      setNotes(picked)
       setTo(null)
       setTarget(null)
       setFailure(null)
     },
-    /** Picks another target, which drops the review of the one before and any read of it still under way. */
-    setTo: (picked: string | null) => {
+    close: () => {
       asked.current += 1
+      setNotes(null)
+    },
+    pick: async (picked: string) => {
+      const ask = ++asked.current
       setTo(picked)
       setTarget(null)
-      setStep("choose")
-    },
-    /** Reads the target, to review what the move does. An answer for a target no longer picked is dropped. */
-    review: async () => {
-      if (to === null) return
-      const ask = ++asked.current
+      setFailure(null)
       try {
-        const read = await page.client.collection(owner, to)
-        if (ask !== asked.current) return
-        setTarget(read)
-        setStep("review")
+        const read = await client.collection(owner, picked)
+        if (ask === asked.current) setTarget(read)
       } catch (error) {
         if (ask === asked.current) setFailure(memoryRefusal(error))
       }
     },
-    back: () => setStep("choose"),
-    /** Moves the notes to the target reviewed, never to one picked after it. */
-    move: () => (target === null ? Promise.resolve() : run({ action: "move", to: target.id }, collisions)),
-    remove: () => run({ action: "delete" }, []),
-    close: () => setMoving(false),
+    /** Moves the notes to the target read, never to one picked after it. */
+    move: async () => {
+      if (target === null || catalog === null || movable.length === 0) return
+      setRunning(true)
+      const report = await sendBulk(client, owner, catalog, { action: "move", to: target.id, items: itemsOf(from, movable) })
+      setRunning(false)
+      setNotes(null)
+      onDone(report, target.id)
+    },
+  }
+}
+
+export type MemoryMove = ReturnType<typeof useMemoryMove>
+
+/** The notes chosen on a collection's page, and one action at a time over them or over one note: a move, or a delete,
+ * each sent against the catalog revision the page read. */
+export function useMemoryBulk(owner: MemoryOwner, page: MemoryCollectionPage) {
+  const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set())
+  const [report, setReport] = useState<BulkReport | null>(null)
+  const notes = page.detail?.notes ?? []
+  const named = (names: readonly string[]) => notes.filter((note) => names.includes(note.name))
+
+  const choose = (picked: readonly string[], on: boolean) => setChosen((current) => {
+    const next = new Set(current)
+    for (const name of picked) {
+      if (on) next.add(name)
+      else next.delete(name)
+    }
+    return next
+  })
+
+  const finish = (done: BulkReport) => {
+    setReport(done)
+    if ("results" in done) choose(done.results.filter((result) => result.outcome === "moved" || result.outcome === "deleted").map((result) => result.name), false)
+    page.reload()
+  }
+
+  const move = useMemoryMove(owner, page.detail?.id ?? "", page.catalog, finish)
+
+  return {
+    chosen,
+    selected: notes.filter((note) => chosen.has(note.name)),
+    choose,
+    clear: () => setChosen(new Set()),
+    results: report !== null && "results" in report ? report.results : [],
+    failure: report !== null && "failure" in report ? report.failure : null,
+    move,
+    startMove: (names: readonly string[]) => move.start(named(names)),
+    remove: async (names: readonly string[]) => {
+      const { detail, catalog } = page
+      if (detail === null || catalog === null || names.length === 0) return
+      setReport(null)
+      finish(await sendBulk(page.client, owner, catalog, { action: "delete", items: itemsOf(detail.id, named(names)) }))
+    },
   }
 }
 

@@ -1,13 +1,32 @@
 import { expect, test } from "bun:test"
 
 import { accessChange, collisionsOf } from "@/headless/use-memory-bulk"
-import { draftOf, patchOf, projectChoices, targetProblems, targetsOf } from "@/headless/use-memory-collection"
+import { addedTargets, draftOf, matchingNotes, patchOf, projectChoices, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
 import { localGroups, refusedOutcome } from "@/headless/use-memory-collections"
 import { memberPlan, memberRows } from "@/headless/use-memory-assignments"
 import { shortProjectId } from "@/hub-projects/model"
 import { Refused } from "@/lib/api"
-import { HUB_MEMORY, memoryClient, type MemoryCollection, type MemoryNode } from "@/memory/api"
-import { collectionNameProblem, INVALID_NAME, INVALID_PROJECT, INVALID_SUBPATH, missingProject, noteNameProblem, NOTE_NAME_REQUIRED, PROJECT_REQUIRED, projectName, RESERVED_NAME, STALE_COLLECTION, whereShown } from "@/memory/text"
+import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote } from "@/memory/api"
+import {
+  activityActor,
+  collectionNameProblem,
+  INVALID_NAME,
+  INVALID_PROJECT,
+  INVALID_SUBPATH,
+  missingProject,
+  noteNameProblem,
+  NOTE_NAME_REQUIRED,
+  originLabel,
+  outsideConfirmed,
+  placementProgress,
+  PROJECT_REQUIRED,
+  projectName,
+  RESERVED_NAME,
+  STALE_COLLECTION,
+  visibleEverywhere,
+  visibleTo,
+  whereShown,
+} from "@/memory/text"
 import { testNodeId } from "@/test/ids"
 
 const GPU = testNodeId("gpu")
@@ -144,4 +163,52 @@ test("a collection name keeps to its alphabet and never takes local, which names
   expect(collectionNameProblem("team-notes")).toBeNull()
   expect(collectionNameProblem("Team")).toBe(INVALID_NAME)
   expect(collectionNameProblem("local")).toBe(RESERVED_NAME)
+})
+
+test.each([
+  ["a folder inside a bound one", { targets: [{ project: "prj_1", subpath: "api/v2/" }] }, null],
+  ["a new project", { targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, visibleTo(3, "work", [{ project: "prj_2" }])],
+  ["every project", { everywhere: true, targets: [] }, visibleEverywhere(3, "work")],
+  ["sensitive cleared", { sensitive: false }, outsideConfirmed(3, "work")],
+  ["sensitive cleared with a new project", { sensitive: false, targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, `${visibleTo(3, "work", [{ project: "prj_2" }])} ${outsideConfirmed(3, "work")}`],
+  ["sensitive cleared and every project", { sensitive: false, everywhere: true, targets: [] }, `${visibleEverywhere(3, "work")} ${outsideConfirmed(3, "work")}`],
+] satisfies [string, CollectionPatch, string | null][])("saving %s names who newly sees the notes", (_, patch, impact) => {
+  expect(saveImpact(collection("work", { note_count: 3, sensitive: true, targets: [{ project: "prj_1", subpath: "api" }] }), patch)).toBe(impact)
+})
+
+test("an empty collection's save names no impact, and one shown everywhere adds no target", () => {
+  expect(saveImpact(collection("work"), { everywhere: true })).toBeNull()
+  expect(addedTargets({ everywhere: true, targets: [] }, [{ project: "prj_2" }])).toEqual([])
+})
+
+test("notes search their writer and model, and sort newest first or by name", () => {
+  const written = (name: string, updated_ms: number, extra: Partial<MemoryNote> = {}): MemoryNote => ({ name, bytes: 1, revision: 1, updated_ms, origin: { kind: "learner" }, ...extra })
+  const notes = [written("b.md", 1), written("a.md", 2, { origin: { kind: "dream" }, model: "sonnet" }), written("c.md", 3)]
+  expect(matchingNotes(notes, "", "updated").map(({ name }) => name)).toEqual(["c.md", "a.md", "b.md"])
+  expect(matchingNotes(notes, "", "name").map(({ name }) => name)).toEqual(["a.md", "b.md", "c.md"])
+  expect(matchingNotes(notes, "SONNET", "name").map(({ name }) => name)).toEqual(["a.md"])
+})
+
+test("an activity entry from a server that does not say whether its note is present reads as absent", async () => {
+  const entry = { at_ms: 0, collection: "work", name: "deploy.md", action: "edited", origin: { kind: "learner" } }
+  const { client } = recording(() => Response.json({ entries: [entry, { ...entry, present: true }], next: null }))
+  const page = await client.activity(HUB_MEMORY, { collection: null, action: null, by: null, before: null, limit: 50 })
+  expect(page.entries.map(({ present }) => present)).toEqual([false, true])
+})
+
+test("activity names a placement review, a dream run and the operator, with the model that wrote it", () => {
+  expect(activityActor({ origin: { kind: "learner" }, placement: true, model: "sonnet" })).toBe("Placement review · sonnet")
+  expect(activityActor({ origin: { kind: "dream", run: 4 } })).toBe("Dream run 4")
+  expect(activityActor({ origin: { kind: "import" } })).toBe("You")
+  expect(activityActor({ origin: { kind: "learner" }, model: "sonnet" })).toBe(`${originLabel({ kind: "learner" })} · sonnet`)
+})
+
+test("activity pages by cursor, scoped to a collection, an action and a writer when each is named", () => {
+  expect(activityPath(HUB_MEMORY, { collection: "local:a b", action: "moved", by: "placement", before: "c1", limit: 50 })).toBe("/api/memory/activity?collection=local%3Aa+b&action=moved&by=placement&before=c1&limit=50")
+  expect(activityPath(GPU, { collection: null, action: null, by: null, before: null, limit: 50 })).toBe(`/api/n/${GPU}/manage/memory/activity?limit=50`)
+})
+
+test("placement progress names only the counts that happened", () => {
+  const review = { id: 1, status: "running", total: 1200, reviewed: 1000, moved: 3, proposed: 0, skipped: 0, failed: 2 } as const
+  expect(placementProgress(review)).toBe("1,000 of 1,200 reviewed · 3 moved · 2 failed")
 })

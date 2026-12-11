@@ -4,7 +4,8 @@ import { refusalKind, refusedStale } from "@/headless/use-node-library"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { HUB_MEMORY, MEMORY_READ_OPERATION, MEMORY_WRITE_OPERATION, type CollectionDraft, type MemoryCollection, type MemoryOwner } from "@/memory/api"
-import { created, projectName, refusalWords, STALE_CATALOG } from "@/memory/text"
+import { startReview } from "@/memory/placement"
+import { createdChoosing, createdReviewing, createdUnreviewed, NO_CHECKOUT, projectName, refusalWords, STALE_CATALOG } from "@/memory/text"
 import { useApp } from "@/store"
 
 /** Some of a machine's memory as a page shows it: not read yet, not served by the node, unreadable, or read, with
@@ -71,12 +72,13 @@ export function useMemoryRead<T>(owner: MemoryOwner, read: (signal?: AbortSignal
   return { view, reload }
 }
 
-/** Every collection of `owner`'s memory, shared and local, read again after each change. */
-export function useMemoryCollections(owner: MemoryOwner) {
+/** Every collection of `owner`'s memory, shared and local, read again after each change. `initialNotice` says what
+ * another page did before it came here. */
+export function useMemoryCollections(owner: MemoryOwner, initialNotice: string | null = null) {
   const client = useApp((state) => state.memoryClient)
   const read = useCallback((signal?: AbortSignal) => client.collections(owner, signal), [client, owner])
   const { view, reload } = useMemoryRead(owner, read)
-  const [notice, setNotice] = useState<string | null>(null)
+  const [notice, setNotice] = useState(initialNotice)
   const collections = view.state === "ready" ? view.read.collections : []
 
   return {
@@ -93,15 +95,22 @@ export function useMemoryCollections(owner: MemoryOwner) {
       setNotice(message)
       reload()
     },
-    create: async (draft: CollectionDraft): Promise<Exclude<MemoryOutcome, { done: true }> | { done: true; collection: MemoryCollection }> => {
+    /** Creates a shared collection on the hub and starts its note placement review, saying on the page how that went. */
+    create: async (draft: CollectionDraft): Promise<MemoryOutcome> => {
+      let collection: MemoryCollection
       try {
-        const collection = await client.create(draft)
-        setNotice(created(draft.name))
-        reload()
-        return { done: true, collection }
+        collection = await client.create(draft)
       } catch (error) {
         return refusedOutcome(error)
       }
+      try {
+        const started = await startReview(client, HUB_MEMORY, collection.id, collection.revision, null)
+        setNotice(started.kind === "none" ? createdUnreviewed(collection.id, NO_CHECKOUT) : started.kind === "choose" ? createdChoosing(collection.id) : createdReviewing(collection.id))
+      } catch (error) {
+        setNotice(createdUnreviewed(collection.id, memoryRefusal(error)))
+      }
+      reload()
+      return { done: true }
     },
   }
 }

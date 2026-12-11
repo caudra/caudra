@@ -120,15 +120,12 @@ export interface CollectionFields {
 export type CollectionDraft = CollectionFields & { name: string }
 export type CollectionPatch = Partial<CollectionFields>
 
-const placementReason = z.enum(["new", "edited", "manual", "unchanged"])
-const placementChanges = z.array(z.object({ field: z.string(), before: z.json(), after: z.json() }))
 const placementSchema = z.object({
   projects: z.array(z.object({ id: z.string(), label: z.string() })),
   project: z.string().nullable(),
-  reason: placementReason, changes: placementChanges,
-  up_to_date: z.boolean(), current_reason: placementReason, current_changes: placementChanges,
+  up_to_date: z.boolean(),
   review: z.object({
-    id: z.number(), preview: z.boolean(),
+    id: z.number(),
     status: z.enum(["queued", "running", "completed", "stale", "superseded"]),
     total: z.number(), reviewed: z.number(), moved: z.number(), proposed: z.number(), skipped: z.number(), failed: z.number(),
   }).nullable(),
@@ -137,12 +134,46 @@ export type PlacementStatus = z.infer<typeof placementSchema>
 export const UNATTENDED_POLICY = "configured-audience-v1"
 export interface PlacementRequest {
   project: string
-  policy?: typeof UNATTENDED_POLICY
-  draft?: CollectionPatch
-  add_nodes?: string[]
-  remove_nodes?: string[]
+  policy: typeof UNATTENDED_POLICY
 }
 const placementPath = (owner: MemoryOwner, id: string) => `${collectionPath(owner, id)}/placement-review`
+
+export const ACTIVITY_ACTION_KINDS = ["created", "edited", "deleted", "moved"] as const
+export type ActivityAction = (typeof ACTIVITY_ACTION_KINDS)[number]
+/** Who an activity filter keeps: a writer kind, placement reviews, or the operator's own edits and imports. */
+export const ACTIVITY_WRITERS = ["learner", "dream", "placement", "session", "operator", "synced"] as const
+export type ActivityWriter = (typeof ACTIVITY_WRITERS)[number]
+
+const activityEntrySchema = z.object({
+  at_ms: z.number(),
+  /** Where the note is now: for a move, its destination. */
+  collection: z.string(),
+  name: z.string(),
+  action: z.enum(ACTIVITY_ACTION_KINDS),
+  from: z.string().nullish(),
+  to: z.string().nullish(),
+  origin: originSchema,
+  model: z.string().nullish(),
+  placement: z.boolean().nullish(),
+  /** Whether the note is in `collection` now. Servers before it leave it out, and then no note links. */
+  present: z.boolean().default(false),
+})
+export type MemoryActivityEntry = z.infer<typeof activityEntrySchema>
+const activitySchema = z.object({ entries: z.array(activityEntrySchema), next: z.string().nullable() })
+export type MemoryActivityPage = z.infer<typeof activitySchema>
+/** Which entries to read, newest first: one collection's, moves out of it included, or every collection's, of one
+ * action or writer when named. */
+export interface ActivityQuery {
+  collection: string | null
+  action: ActivityAction | null
+  by: ActivityWriter | null
+  before: string | null
+  limit: number
+}
+export const activityPath = (owner: MemoryOwner, { collection, action, by, before, limit }: ActivityQuery) => {
+  const named = Object.entries({ collection, action, by, before }).filter((entry): entry is [string, string] => entry[1] !== null)
+  return `${memoryRoot(owner)}/activity?${new URLSearchParams([...named, ["limit", String(limit)]])}`
+}
 
 export interface BulkItem {
   collection: string
@@ -180,6 +211,7 @@ export interface MemoryClient {
   assignments: (signal?: AbortSignal) => Promise<MemoryAssignments>
   /** Adds and removes nodes of shared collections while the catalog reads at `catalogRevision`. */
   assign: (catalogRevision: string, changes: AssignmentChange[]) => Promise<{ revision: string; results: MemberResult[] }>
+  activity: (owner: MemoryOwner, query: ActivityQuery, signal?: AbortSignal) => Promise<MemoryActivityPage>
 }
 
 export function memoryClient(fetch: Fetch, storage: TokenStorage): MemoryClient {
@@ -210,5 +242,6 @@ export function memoryClient(fetch: Fetch, storage: TokenStorage): MemoryClient 
     bulk: async (owner, catalogRevision, request) => bulkReplySchema.parse(await json(bulkPath(owner), "POST", request, at(catalogRevision))).results,
     assignments: async (signal) => assignmentsSchema.parse(await read(HUB_MEMORY_ASSIGNMENTS_PATH, signal)),
     assign: async (catalogRevision, changes) => assignedSchema.parse(await json(HUB_MEMORY_ASSIGNMENTS_PATH, "POST", { changes }, at(catalogRevision))),
+    activity: async (owner, query, signal) => activitySchema.parse(await read(activityPath(owner, query), signal)),
   }
 }

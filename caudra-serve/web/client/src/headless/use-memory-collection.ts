@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react"
 import { refusedOutcome, useMemoryRead } from "@/headless/use-memory-collections"
 import { shortProjectId } from "@/hub-projects/model"
 import type { CollectionFields, CollectionPatch, MemoryCollection, MemoryNote, MemoryOwner, MemoryTarget, TargetProject } from "@/memory/api"
-import { missingProject, projectProblem, saved, STALE_COLLECTION, subpathProblem } from "@/memory/text"
+import { missingProject, NOTE_ORDERS, originLabel, outsideConfirmed, projectProblem, saved, STALE_COLLECTION, subpathProblem, visibleEverywhere, visibleTo } from "@/memory/text"
 import { useApp } from "@/store"
 
 /** One target row while it is edited, its folder empty for the whole project. */
@@ -94,10 +94,33 @@ export function useProjectChoices(owner: MemoryOwner, targets: readonly TargetDr
   return useMemo(() => listed?.owner === owner ? projectChoices(listed.projects, targets) : null, [listed, owner, targets])
 }
 
-/** The notes whose name holds every word of `query`, by name. */
-export function matchingNotes(notes: readonly MemoryNote[], query: string): MemoryNote[] {
+export type NoteOrder = keyof typeof NOTE_ORDERS
+
+/** The notes whose name, writer or model holds every word of `query`, newest first or by name. */
+export function matchingNotes(notes: readonly MemoryNote[], query: string, order: NoteOrder): MemoryNote[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
-  return notes.filter((note) => words.every((word) => note.name.toLowerCase().includes(word))).sort((left, right) => left.name.localeCompare(right.name))
+  const searched = (note: MemoryNote) => [note.name, originLabel(note.origin), note.model ?? ""].join(" ").toLowerCase()
+  return notes
+    .filter((note) => words.every((word) => searched(note).includes(word)))
+    .sort((left, right) => (order === "updated" ? right.updated_ms - left.updated_ms : 0) || left.name.localeCompare(right.name))
+}
+
+const folder = (subpath = "") => subpath.replace(/\/?$/, "/")
+
+/** The targets of `targets` that reach a project or folder `collection` does not show in yet. */
+export const addedTargets = (collection: Pick<MemoryCollection, "everywhere" | "targets">, targets: readonly MemoryTarget[]) =>
+  collection.everywhere ? [] : targets.filter((target) => !collection.targets.some((old) => old.project === target.project && (!old.subpath || folder(target.subpath).startsWith(folder(old.subpath)))))
+
+/** What saving `patch` shows the notes already in `collection` to that it did not before: more projects, places
+ * outside the bound folders, or both, a sentence each. */
+export function saveImpact(collection: MemoryCollection, patch: CollectionPatch): string | null {
+  const { note_count: count, id } = collection
+  if (count === 0) return null
+  const added = addedTargets(collection, patch.targets ?? [])
+  const reach = !collection.everywhere && patch.everywhere === true ? visibleEverywhere(count, id) : added.length > 0 ? visibleTo(count, id, added) : null
+  const unbound = collection.sensitive && patch.sensitive === false ? outsideConfirmed(count, id) : null
+  const sentences = [reach, unbound].filter((sentence) => sentence !== null)
+  return sentences.length === 0 ? null : sentences.join(" ")
 }
 
 /** A form over what a collection says, starting from `initial`. */

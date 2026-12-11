@@ -4,7 +4,7 @@ import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
 import { DEFAULT_COLLECTION } from "../client/src/memory/api"
-import { bulkSummary, SYNCED_FROM_HUB } from "../client/src/memory/text"
+import { actionsFor, bulkSummary, SYNCED_FROM_HUB } from "../client/src/memory/text"
 
 const SYNC_TIMEOUT = 30_000
 const DESCRIPTION = "How the team ships."
@@ -14,6 +14,7 @@ const MOVED_BODY = "Deploys go out on Tuesdays."
 
 const collectionRow = (page: Page, id: string) => page.locator(`[data-testid="memory-collection"][data-collection="${id}"]`)
 const noteRow = (page: Page, name: string) => page.locator(`[data-testid="memory-note"][data-name="${name}"]`)
+const actions = (page: Page, id: string) => collectionRow(page, id).getByRole("button", { name: actionsFor(id) })
 
 /** Writes a note into the open collection through New note, which opens the note once saved. */
 async function newNote(page: Page, name: string, body: string) {
@@ -26,20 +27,19 @@ async function newNote(page: Page, name: string, body: string) {
   await expect(page.getByTestId("memory-note-page")).toHaveAttribute("data-name", name)
 }
 
-/** Adds `node` to or removes it from the nodes that sync `collection`, through the review. */
+/** Adds `node` to or removes it from the nodes that sync `collection` from the row's menu. */
 async function setMember(page: Page, collection: string, node: string, member: boolean) {
   await page.goto("/hub/memory")
-  await collectionRow(page, collection).getByTestId("memory-manage-nodes").click()
+  await actions(page, collection).click()
+  await page.getByTestId("memory-manage-nodes").click()
   const dialog = page.getByTestId("memory-members")
   const row = dialog.locator(`[data-testid="memory-members-row"][data-node="${node}"]`)
   await expect(row).toHaveAttribute("data-eligible", "true")
   await row.getByRole("checkbox").setChecked(member)
-  await dialog.getByTestId("memory-members-review-open").click()
   await expect(dialog.getByTestId(member ? "memory-members-adds" : "memory-members-removes")).toBeVisible()
   await dialog.getByTestId("memory-members-save").click()
-  await expect(dialog.locator(`[data-testid="memory-members-result"][data-node="${node}"]`)).toHaveAttribute("data-outcome", member ? "added" : "removed")
-  await dialog.getByTestId("memory-members-done").click()
   await expect(dialog).toHaveCount(0)
+  await expect(page.getByTestId("memory-notice")).toBeVisible()
 }
 
 test("the hub's memory page creates a collection, edits and moves notes, and shares it with a node that mirrors it read-only", async ({ page }, info) => {
@@ -59,14 +59,17 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
 
     await test.step("a new collection lists beside default", async () => {
       await page.goto("/hub/memory")
-      await expect(collectionRow(page, DEFAULT_COLLECTION).getByTestId("memory-delete-collection")).toBeDisabled()
+      await actions(page, DEFAULT_COLLECTION).click()
+      await expect(page.getByTestId("memory-manage-nodes")).toBeVisible()
+      await expect(page.getByTestId("memory-delete-collection")).toHaveCount(0)
+      await page.keyboard.press("Escape")
       await page.getByTestId("memory-new-collection-open").click()
       const dialog = page.getByTestId("memory-new-collection")
       await dialog.getByTestId("memory-new-name").fill(team)
       await dialog.getByTestId("memory-field-description").fill(DESCRIPTION)
       await dialog.getByTestId("memory-new-save").click()
       await expect(dialog).toHaveCount(0)
-      await page.getByTestId("memory-placement").getByRole("button", { name: "Not now" }).click()
+      await expect(page.getByTestId("memory-notice")).toBeVisible()
       await expect(collectionRow(page, team).getByTestId("memory-collection-description")).toHaveText(DESCRIPTION)
     })
 
@@ -93,7 +96,6 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       const dialog = page.getByTestId("memory-move")
       await dialog.getByTestId("memory-move-target").click()
       await page.getByRole("option", { name: team, exact: true }).click()
-      await dialog.getByTestId("memory-move-review-open").click()
       await expect(dialog.getByTestId("memory-move-review")).toBeVisible()
       await expect(dialog.getByTestId("memory-move-collisions")).toHaveCount(0)
       await dialog.getByTestId("memory-move-confirm").click()
@@ -105,6 +107,19 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       await expect(noteRow(page, moved)).toBeVisible()
     })
 
+    await test.step("the activity view names the note moved", async () => {
+      await page.goto("/hub/memory")
+      await page.getByTestId("memory-activity-open").click()
+      await expect(page).toHaveURL(/\/hub\/memory\?view=activity$/)
+      await expect(page.getByTestId("memory-activity-page")).toBeVisible()
+      const movedEntry = page.locator(`[data-testid="memory-activity-entry"][data-action="moved"][data-name="${moved}"]`)
+      await expect(movedEntry).toBeVisible()
+      await page.getByTestId("memory-activity-action").click()
+      await page.getByRole("option", { name: "Created", exact: true }).click()
+      await expect(movedEntry).toHaveCount(0)
+      await expect(page.locator(`[data-testid="memory-activity-entry"][data-action="created"][data-name="${first}"]`)).toBeVisible()
+    })
+
     await test.step("the node mirrors a shared collection and shows it read-only", async () => {
       await setMember(page, team, linked.id, true)
       await expect(collectionRow(page, team).locator(`[data-testid="memory-member"][data-node="${linked.id}"]`)).toBeVisible()
@@ -114,11 +129,11 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
         await page.reload()
         await expect(collectionRow(page, team).getByTestId("memory-mirrored")).toHaveText(SYNCED_FROM_HUB, { timeout: 2_000 })
       }).toPass({ timeout: SYNC_TIMEOUT })
-      await expect(collectionRow(page, team).getByTestId("memory-manage-nodes")).toHaveCount(0)
+      await expect(actions(page, team)).toHaveCount(0)
       await collectionRow(page, team).getByTestId("memory-collection-link").click()
       await expect(page.getByTestId("memory-mirrored-notice")).toBeVisible()
-      await expect(page.getByTestId("memory-field-description")).toHaveAttribute("readonly", "")
-      await expect(page.getByTestId("memory-settings-save")).toHaveCount(0)
+      await expect(page.getByTestId("memory-settings")).toContainText(DESCRIPTION)
+      await expect(page.getByTestId("memory-rules-edit")).toHaveCount(0)
       await expect(async () => {
         await page.reload()
         await expect(noteRow(page, moved)).toBeVisible({ timeout: 2_000 })
@@ -139,7 +154,8 @@ test("the hub's memory page creates a collection, edits and moves notes, and sha
       }).toPass({ timeout: SYNC_TIMEOUT })
 
       await page.goto("/hub/memory")
-      await collectionRow(page, team).getByTestId("memory-delete-collection").click()
+      await actions(page, team).click()
+      await page.getByTestId("memory-delete-collection").click()
       const confirm = page.getByTestId("memory-delete-confirm")
       await expect(confirm).toBeDisabled()
       await page.getByTestId("memory-delete-notes-too").check()

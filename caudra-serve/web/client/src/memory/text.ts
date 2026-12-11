@@ -1,4 +1,6 @@
-import type { BulkOutcome, MemberOutcome, MemoryCollection, MemoryTarget, NoteOrigin } from "@/memory/api"
+import type { ActivityWriter, BulkOutcome, MemberOutcome, MemoryActivityEntry, MemoryCollection, MemoryTarget, NoteOrigin, PlacementStatus } from "@/memory/api"
+
+const COUNT = new Intl.NumberFormat("en")
 
 export const MEMORY_TITLE = "Memory"
 export const HUB_MEMORY_DETAIL = "The learner and dreams file notes into these collections on their own. Use this page to check what they kept, correct notes, and choose which nodes sync each shared collection."
@@ -18,17 +20,17 @@ export const NO_LOCAL = "No project has notes of its own yet."
 export const NO_NOTES = "No notes yet."
 export const NO_MATCH = "No note matches."
 
-export const EVERYWHERE = "Everywhere"
-export const NOWHERE = "No project"
+const EVERYWHERE = "Everywhere"
+const NOWHERE = "No project"
 export const SENSITIVE = "Sensitive"
 export const LOCAL_BADGE = "Local"
 export const SYNCED_FROM_HUB = "Synced from hub"
 export const SYNCED_DETAIL = "The hub owns what this collection says. Its notes change here and sync."
 export const OFFLINE_MEMBER = "offline"
 export const NO_MEMORY_GRANT = "no memory grant"
-export const noteCount = (count: number) => (count === 1 ? "1 note" : `${count} notes`)
+export const noteCount = (count: number) => (count === 1 ? "1 note" : `${COUNT.format(count)} notes`)
 export const byteSize = (bytes: number) => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1024 / 1024).toFixed(1)} MiB`)
-export const targetText = (target: MemoryTarget) => (target.subpath ? `${target.project}/${target.subpath}` : target.project)
+const targetText = (target: MemoryTarget) => (target.subpath ? `${target.project}/${target.subpath}` : target.project)
 export const whereShown = (collection: Pick<MemoryCollection, "everywhere" | "targets">) =>
   collection.everywhere ? EVERYWHERE : collection.targets.length === 0 ? NOWHERE : collection.targets.map(targetText).join(", ")
 const CREATORS: Record<string, string> = { learner: "the learner", dreamer: "a dream", operator: "you", agent: "a session", system: "Caudra" }
@@ -48,13 +50,61 @@ const ORIGINS: Record<NoteOrigin["kind"], string> = {
 }
 export const originLabel = (origin: NoteOrigin) => ORIGINS[origin.kind]
 
+export const ACTIVITY = "Activity"
+export const ACTIVITY_TITLE = "Memory activity"
+export const ACTIVITY_DETAIL = "Each note created, edited, moved or deleted, newest first, with who did it."
+export const LOADING_ACTIVITY = "Loading activity…"
+export const NO_ACTIVITY = "No note has changed yet."
+export const NO_MATCHING_ACTIVITY = "No change matches these filters."
+export const NONE_READ_YET = "No matching change in the entries read so far."
+export const ACTION_FILTER = "Action"
+export const WRITER_FILTER = "By"
+export const ALL = "All"
+export const WRITERS: Record<ActivityWriter, string> = { learner: "Learner", dream: "Dream", placement: "Placement review", session: "Session", operator: "You", synced: "Synced" }
+export const deletedCollection = (id: string) => `${id} (deleted)`
+export const ACTIVITY_UNSUPPORTED = "This node runs a Caudra too old to show memory activity."
+export const SHOW_MORE = "Show more"
+export const ACTIVITY_ACTIONS: Record<MemoryActivityEntry["action"], string> = { created: "Created", edited: "Edited", deleted: "Deleted", moved: "Moved" }
+export const ACTIVITY_IN = "in"
+export const ACTIVITY_FROM = "from"
+export const ACTIVITY_TO = "to"
+const ACTORS: Record<NoteOrigin["kind"], string> = { ...ORIGINS, external: "You", import: "You" }
+/** Who made an activity entry's change, with the model that wrote it when one did. */
+export function activityActor(entry: Pick<MemoryActivityEntry, "origin" | "model" | "placement">): string {
+  const who = entry.placement ? "Placement review" : entry.origin.kind === "dream" && entry.origin.run !== undefined ? `Dream run ${entry.origin.run}` : ACTORS[entry.origin.kind]
+  return entry.model ? `${who} · ${entry.model}` : who
+}
+
+export const REVIEW_PLACEMENT = "Review note placement"
+export const PLACEMENT_STATES: Record<NonNullable<PlacementStatus["review"]>["status"], string> = {
+  queued: "Placement review queued",
+  running: "Placement review running",
+  completed: "Placement review complete",
+  stale: "Placement review out of date. Start a new one.",
+  superseded: "Placement review replaced by a newer one",
+}
+export const PLACEMENT_UP_TO_DATE = "Note placement is up to date"
+export const PLACEMENT_STALE = "The collection changed twice while the review was starting. Start the review again."
+export const PLACEMENT_BUSY = "A review was already running, so this shows its progress."
+export const CHOOSE_CHECKOUT = "Several checkouts see this collection. Pick the one whose notes to review."
+export const NO_CHECKOUT = "No checkout on this machine sees this collection, so no review can run."
+export const CHECKOUT = "Checkout"
+export const START_REVIEW = "Start review"
+export const STARTING = "Starting…"
+export function placementProgress(review: NonNullable<PlacementStatus["review"]>): string {
+  const counts = [`${COUNT.format(review.reviewed)} of ${COUNT.format(review.total)} reviewed`, `${COUNT.format(review.moved)} moved`]
+  for (const [count, label] of [[review.proposed, "proposed"], [review.skipped, "skipped"], [review.failed, "failed"]] as const) if (count > 0) counts.push(`${COUNT.format(count)} ${label}`)
+  return counts.join(" · ")
+}
+export const placementWaiting = (checkout: string) => `Waiting for an idle session in ${checkout} with learning and shared memory enabled.`
+
 export const NEW_COLLECTION = "New collection"
-export const NEW_COLLECTION_DETAIL = "A shared collection lives on this hub. Choose which nodes sync it once it exists."
+export const NEW_COLLECTION_DETAIL = "A shared collection lives on this hub. A note placement review starts once you create it. Choose which nodes sync it on its page."
 export const NEW_NOTE = "New note"
 export const MANAGE_NODES = "Manage nodes"
-export const SHARE_DEFAULT_TITLE = "Share default with nodes?"
 export const SHARE_DEFAULT_DETAIL = "Every node keeps a default collection of its own. A node you add sends the notes in its default to this hub, which passes them to every other node that syncs default. Move notes out of default on a node first if they should stay on that machine."
-export const CONTINUE = "Continue"
+export const ACTIONS = "Actions"
+export const actionsFor = (name: string) => `Actions for ${name}`
 export const REFRESH = "Refresh"
 export const SAVE = "Save"
 export const SAVING = "Saving…"
@@ -62,16 +112,13 @@ export const CREATE = "Create"
 export const CANCEL = "Cancel"
 export const DELETE = "Delete"
 export const EDIT = "Edit"
-export const VIEW = "View"
 export const RELOAD = "Reload"
 export const BACK_TO_MEMORY = "All collections"
 export const CLEAR_SELECTION = "Clear"
 export const MOVE_TO = "Move to…"
 export const MOVE = "Move"
 export const MOVING = "Moving…"
-export const BACK = "Back"
 export const DONE = "Done"
-export const REVIEW = "Review"
 
 export const NAME = "Name"
 export const NAME_HINT = "Lowercase letters, digits and -, at most 64 bytes."
@@ -91,9 +138,19 @@ export const SUBPATH = "Folder (optional)"
 export const ADD_TARGET = "Add project"
 export const REMOVE_TARGET = "Remove"
 export const LOCAL_TEXT_ONLY = "A project's own memory takes only text: it never syncs and every session in the project sees it."
-export const FILTER_NOTES = "Filter notes"
+export const SEARCH_NOTES = "Search notes"
+export const SORT_NOTES = "Sort notes"
+export const NOTE_ORDERS = { updated: "Newest first", name: "Name" } as const
 export const NOTE_COLUMNS = { name: "Name", size: "Size", updated: "Updated", origin: "Written by" } as const
-export const SETTINGS = "Settings"
+export const RULES = "Rules"
+export const NOT_SET = "Not set"
+export const YES = "Yes"
+export const NO = "No"
+export const SAVE_STARTS_REVIEW = "Saving starts a note placement review."
+const notesIn = (count: number, name: string) => (count === 1 ? `the 1 note in ${name}` : `the ${COUNT.format(count)} notes in ${name}`)
+export const visibleEverywhere = (count: number, name: string) => `Saving makes ${notesIn(count, name)} visible to every project.`
+export const visibleTo = (count: number, name: string, targets: readonly MemoryTarget[]) => `Saving makes ${notesIn(count, name)} visible to ${targets.map(targetText).join(", ")}.`
+export const outsideConfirmed = (count: number, name: string) => `Saving shows ${notesIn(count, name)} outside the folders you bound yourself.`
 export const NOTE_NAME = "Note name"
 export const NOTE_TEXT = "Note"
 export const NOTE_NAME_HINT = "A file name such as deploy.md, with / for a folder."
@@ -124,16 +181,34 @@ export const STALE_COLLECTION = "This collection changed since you opened it, so
 export const STALE_NOTE = "This note changed since you opened it, so nothing was saved. Reload to see it as it is now. Reloading drops your changes."
 export const NOTE_TAKEN = "The collection has a note of this name already."
 export const STALE_CATALOG = "The collections changed since this page read them, so nothing changed. The page shows them as they are now. Try again."
-export const created = (name: string) => `Created ${name}.`
+export const createdReviewing = (name: string) => `Created ${name}. Its note placement review started.`
+export const createdChoosing = (name: string) => `Created ${name}. Open it to pick the checkout for its note placement review.`
+export const createdUnreviewed = (name: string, reason: string) => `Created ${name}, but its note placement review did not start. ${reason}`
 export const saved = (name: string) => `Saved ${name}.`
 export const deleted = (name: string) => `Deleted ${name}.`
 
 export const deleteTitle = (name: string) => `Delete ${name}?`
 export const deleteCollectionDetail = (members: readonly string[]) =>
   members.length === 0 ? "No node syncs it." : `${members.join(", ")} drop${members.length === 1 ? "s" : ""} their copy.`
-export const deleteNotesToo = (count: number) => (count === 1 ? "Delete its 1 note too" : `Delete its ${count} notes too`)
-export const NOTES_TOO_REQUIRED = "It holds notes. Confirm that they go too."
-export const UNDELETABLE = "Every project sees default, so it cannot be deleted."
+export const deleteNotesToo = (count: number) => (count === 1 ? "Delete its 1 note too" : `Delete its ${COUNT.format(count)} notes too`)
+export const moveNotesTo = (count: number) => (count === 1 ? "Move its 1 note to" : `Move its ${COUNT.format(count)} notes to`)
+export const NOTES_CHOICE = "What happens to its notes"
+export const CHOOSE_DESTINATION = "Choose a destination"
+export const CHECKING_DESTINATIONS = "Checking destinations…"
+export const NO_DESTINATION = "No other collection is visible in the same project."
+export const destinationText = (collection: string, checkout: string) => `${collection} · ${checkout}`
+export const moveThenDeleteText = (count: number, target: string) => `Moves ${noteCount(count)} to ${target}, then deletes the empty collection.`
+export const CONFIRMED_ONLY = " (bound folders only)"
+export const localTo = (project: string) => `local to ${project}`
+export const projectAccess = (before: string, after: string) => `Project access: ${before} → ${after}.`
+export const blockedBy = (names: readonly string[]) => `Nothing moves while the destination holds notes named ${names.join(", ")}.`
+export const DELETE_CHANGED = "The collection changed. Review it again."
+export const MOVED_STAY = "Check the source and destination. Notes already moved stay there."
+export const UNVERIFIED_DELETE = "Reload to check which collection to delete."
+export const MOVE_AND_DELETE = "Move notes and delete"
+export const DELETE_WITH_NOTES = "Delete collection and notes"
+const NOTES_TOO_REQUIRED = "It holds notes. Confirm that they go too."
+const UNDELETABLE = "Every project sees default, so it cannot be deleted."
 export const DELETE_NOTE_DETAIL = "The delete syncs to every node that keeps the collection."
 export const deleteNotesTitle = (count: number) => (count === 1 ? "Delete 1 note?" : `Delete ${count} notes?`)
 
@@ -143,6 +218,7 @@ export const selectedCount = (count: number) => `${count} selected`
 export const moveTitle = (count: number) => (count === 1 ? "Move 1 note" : `Move ${count} notes`)
 export const MOVE_DETAIL = "Each note leaves this collection and lands in the one you choose, under the same name."
 export const MOVE_TARGET = "Target collection"
+export const READING_TARGET = "Reading the target…"
 export const COLLISIONS = "Already in the target, so these stay where they are:"
 export const gainAccess = (labels: readonly string[]) => `Nodes that gain these notes: ${labels.join(", ")}.`
 export const loseAccess = (labels: readonly string[]) => `Nodes that lose these notes: ${labels.join(", ")}.`
@@ -160,9 +236,11 @@ export const LOADING_NODES = "Loading nodes…"
 export const NO_NODES = "No node is paired with this server yet."
 export const NO_GRANT_DETAIL = "This server does not grant it the memory scope. Change its scopes on the Nodes page."
 export const WHEN_ONLINE = "Offline now. It gets the change when it links."
-export const adds = (labels: readonly string[]) => `Add: ${labels.join(", ")}`
-export const removes = (labels: readonly string[]) => `Remove: ${labels.join(", ")}`
-export const NOTHING_TO_SAVE = "Nothing to change."
+export const adds = (labels: readonly string[]) => `Adds: ${labels.join(", ")}`
+export const removes = (labels: readonly string[]) => `Removes: ${labels.join(", ")}`
+export const syncsExisting = (count: number, labels: readonly string[]) =>
+  `${count === 1 ? "The 1 existing note" : `The ${COUNT.format(count)} existing notes`} will sync to ${labels.join(", ")}.`
+export const membersSaved = (name: string) => `Saved the nodes that sync ${name}.`
 export const MEMBER_OUTCOMES: Record<MemberOutcome, string> = { added: "Added", removed: "Removed", unchanged: "Unchanged", refused: "Refused" }
 const MEMBER_REASONS: Record<string, string> = {
   unknown_collection: "The collection is gone.",

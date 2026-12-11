@@ -10,17 +10,35 @@ import { Label } from "#web/components/ui/label"
 import { Textarea } from "#web/components/ui/textarea"
 import { PageHeader } from "#web/fleet/layout"
 import { useMemoryNavigate } from "#web/memory/links"
+import { MoveDialog } from "#web/memory/move-dialog"
+import { useMemoryMove } from "@/headless/use-memory-bulk"
+import { useMemoryCollections } from "@/headless/use-memory-collections"
 import { useMemoryNote } from "@/headless/use-memory-note"
-import { HUB_MEMORY, type MemoryOwner } from "@/memory/api"
-import { byteSize, CANCEL, DELETE, DELETE_NOTE_DETAIL, deleteTitle, EDIT, LOADING_NOTE, MEMORY_UNSUPPORTED, NOTE_TEXT, originLabel, RELOAD, SAVE, SAVING } from "@/memory/text"
+import { HUB_MEMORY, type MemoryNoteText, type MemoryOwner } from "@/memory/api"
+import { BULK_OUTCOMES, byteSize, CANCEL, DELETE, DELETE_NOTE_DETAIL, deleteTitle, EDIT, LOADING_NOTE, MEMORY_UNSUPPORTED, MOVE_TO, NOTE_TEXT, originLabel, RELOAD, SAVE, SAVING } from "@/memory/text"
 
-/** One note of a collection, shown as Markdown, edited as text and saved at the revision read, or deleted. A save
- * that finds the note changed since offers to read it again rather than overwrite it. */
+/** One note of a collection, shown as Markdown, edited as text and saved at the revision read, moved to another
+ * collection, which opens it there, or deleted. A save that finds the note changed since offers to read it again
+ * rather than overwrite it, and a move that finds it changed reads it again before it offers another. */
 export function NoteView({ owner, collection, name }: { owner: MemoryOwner; collection: string; name: string }) {
   const id = useId()
   const editor = useMemoryNote(owner, collection, name)
   const navigate = useMemoryNavigate(owner)
+  const memory = useMemoryCollections(owner)
+  const catalog = memory.view.state === "ready" ? memory.view.read : null
   const [deleting, setDeleting] = useState(false)
+  const [moveFailure, setMoveFailure] = useState<string | null>(null)
+  const [staleNote, setStaleNote] = useState<MemoryNoteText | null>(null)
+  const move = useMemoryMove(owner, collection, catalog, (report, to) => {
+    const result = "results" in report ? report.results.find((answered) => answered.name === name) : undefined
+    if (result?.outcome === "moved") return navigate.note(to, name, true)
+    if (result?.outcome === "stale") {
+      setStaleNote(editor.note)
+      editor.reload()
+    }
+    setMoveFailure("failure" in report ? report.failure : result === undefined ? null : (result.detail ?? BULK_OUTCOMES[result.outcome]))
+    memory.reload()
+  })
   const { view, note } = editor
   return (
     <div className="flex flex-col gap-4" data-testid="memory-note-page" data-name={name}>
@@ -64,11 +82,14 @@ export function NoteView({ owner, collection, name }: { owner: MemoryOwner; coll
               ) : (
                 <>
                   <Button variant="outline" onClick={editor.edit} className="pointer-coarse:min-h-11" data-testid="memory-note-edit">{EDIT}</Button>
+                  <Button variant="outline" disabled={catalog === null || note === staleNote} onClick={() => { setMoveFailure(null); move.start([note]) }} className="pointer-coarse:min-h-11" data-testid="memory-note-move">{MOVE_TO}</Button>
                   <Button variant="outline" onClick={() => setDeleting(true)} className="pointer-coarse:min-h-11" data-testid="memory-note-delete">{DELETE}</Button>
                 </>
               )}
             </div>
           )}
+          {moveFailure && <Notice tone="danger" role="alert" data-testid="memory-note-move-failed">{moveFailure}</Notice>}
+          <MoveDialog move={move} from={collection} collections={catalog?.collections ?? []} />
         </>
       )}
       <ConfirmAction
