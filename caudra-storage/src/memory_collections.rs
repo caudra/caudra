@@ -421,6 +421,14 @@ impl CollectionStore<'_> {
         )
     }
 
+    /// At most `limit` catalog rows, in indexed scope order.
+    pub fn first_rows(&self, limit: u32) -> Result<Vec<CollectionMeta>, CollectionStoreError> {
+        self.rows(
+            &format!("SELECT {META_COLUMNS} FROM memory_collections ORDER BY scope LIMIT ?1"),
+            [limit],
+        )
+    }
+
     /// Every shared collection, the fallback first, then by name.
     pub fn list_shared(&self) -> Result<Vec<CollectionMeta>, CollectionStoreError> {
         self.rows(

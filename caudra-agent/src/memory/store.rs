@@ -419,6 +419,15 @@ impl MemoryStore {
     /// read, as a Forget meanwhile leaves it, is left for the next look.
     /// Returns the entries appended.
     pub fn reconcile(&self) -> Result<Vec<u64>, MemoryError> {
+        self.reconcile_observing(|_, _| {})
+    }
+
+    /// Also offers already-read file images to a consumer such as the collection
+    /// token cache. Unchanged files need no read and are not offered.
+    pub fn reconcile_observing(
+        &self,
+        mut observed: impl FnMut(&MemoryFileStat, &str),
+    ) -> Result<Vec<u64>, MemoryError> {
         self.finish_forgets()?;
         let mut seen = lock(&self.seen);
         let mut pending = self.journal().pending(&self.scope)?;
@@ -452,7 +461,7 @@ impl MemoryStore {
             .iter()
             .filter(|stat| seen.get(&stat.name) != Some(&stamp(stat)))
         {
-            match self.changed_body(stat, &live) {
+            match self.changed_body(stat, &live, &mut observed) {
                 Ok(Some(body)) => found.push((stat.modified_ms, stat.name.clone(), Some(body))),
                 Ok(None) => {}
                 Err(error) => {
@@ -1138,6 +1147,7 @@ impl MemoryStore {
         &self,
         stat: &MemoryFileStat,
         live: &HashMap<String, [u8; 32]>,
+        observed: &mut impl FnMut(&MemoryFileStat, &str),
     ) -> Result<Option<String>, MemoryError> {
         if stat.size > MAX_ENTRY_BODY_BYTES as u64 {
             return Err(MemoryError::TooLarge {
@@ -1146,6 +1156,7 @@ impl MemoryStore {
             });
         }
         let content = self.source.read(&stat.name)?;
+        observed(stat, &content);
         let body = journal_body(&content);
         Ok((live.get(&stat.name) != Some(&body_hash(body))).then(|| body.to_owned()))
     }
@@ -1253,30 +1264,28 @@ pub fn project_of_scope(scope: &str) -> Option<&str> {
         .filter(|id| project_dir(id).is_some())
 }
 
-/// Every note file of the memory journaled at `scope` under `state`, as
-/// its store lists them, without opening the store. `None` while its
-/// folder is missing, or for a scope that is neither a global collection's
-/// nor a project's.
-pub fn listing_of(
-    state: &StateDir,
-    scope: &str,
-) -> Result<Option<Vec<MemoryFileStat>>, MemoryError> {
-    if let Some(collection) = Collection::from_scope(scope) {
-        let dir = AnchoredDir::new(
-            state.persistent_path().to_path_buf(),
-            collection.subdir().join(MEMORIES_DIR),
-        );
-        return Ok(dir.list()?);
-    }
-    match project_of_scope(scope).and_then(project_dir) {
-        Some(subdir) => local_listing(&notes_dir(state, &subdir)),
-        None => Ok(None),
-    }
+/// A read handle for the note files in a catalog scope, without opening and
+/// retaining a store (and database connection) for every project on the machine.
+pub fn folder_of(state: &StateDir, scope: &str) -> Option<AnchoredDir> {
+    let subdir = Collection::from_scope(scope)
+        .map(|c| c.subdir())
+        .or_else(|| project_of_scope(scope).and_then(project_dir))?;
+    Some(AnchoredDir::new(
+        state.persistent_path().to_path_buf(),
+        subdir.join(MEMORIES_DIR),
+    ))
 }
 
 /// The name of each project state directory under `state` that holds a
 /// notes folder, sorted.
 pub fn project_ids(state: &StateDir) -> io::Result<Vec<String>> {
+    project_ids_while(state, || true)
+}
+
+pub fn project_ids_while(
+    state: &StateDir,
+    mut visit: impl FnMut() -> bool,
+) -> io::Result<Vec<String>> {
     let entries = match fs::read_dir(state.persistent_path().join(PROJECTS_DIR)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1284,6 +1293,9 @@ pub fn project_ids(state: &StateDir) -> io::Result<Vec<String>> {
     };
     let mut ids = Vec::new();
     for entry in entries {
+        if !visit() {
+            break;
+        }
         let entry = entry?;
         if let Some(id) = entry.file_name().to_str()
             && project_dir(id).is_some()
