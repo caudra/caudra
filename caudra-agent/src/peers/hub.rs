@@ -58,8 +58,7 @@ use super::{
     CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, MessageKey,
     PeerHost, PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
     STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
-    UNKNOWN_HANDLE, generated_handles, lock, parse_handle, token, valid_handle, valid_token,
-    wall_ms,
+    UNKNOWN_HANDLE, lock, parse_handle, phrase_handles, token, valid_handle, valid_token, wall_ms,
 };
 pub use budget::{Budgets, usd_micros};
 pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, NO_AGENT, OwnerRefusal};
@@ -1798,7 +1797,7 @@ impl<S: MailStore> RouterState<S> {
                     alias: alias.to_owned(),
                     node,
                     origin_hub: hub.id.clone(),
-                    generated: generated_handles(session).any(|name| name == alias),
+                    generated: phrase_handles(session).any(|name| name == alias),
                     created_ms: now,
                     seen_ms: now,
                 };

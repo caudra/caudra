@@ -34,7 +34,7 @@ use super::super::script::script_session;
 use super::super::{
     Delivery, HANDLE_PREFIX, INVALID_TARGET, NOT_RECORDED, Route, STATUS_DROPPED, STATUS_HELD,
     STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_UNAVAILABLE, SUPERSEDED, SendReceipt, Sender,
-    UNKNOWN_HANDLE, WireMode, generated_handles, handle_address, lock, message_name, parse_handle,
+    UNKNOWN_HANDLE, WireMode, handle_address, lock, message_name, parse_handle, phrase_handles,
     wall_ms,
 };
 use super::command::{HubHistory, rows};
@@ -228,7 +228,7 @@ impl<S> RouterState<S> {
         if named || !unbound {
             return;
         }
-        for alias in generated_handles(route.session) {
+        for alias in phrase_handles(route.session) {
             match self.claim(endpoint, route.session, &alias, now, hub) {
                 Ok(()) => return,
                 Err(reason) if reason == TOO_MANY_CLAIMS => return,
