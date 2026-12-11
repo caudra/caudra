@@ -37,10 +37,10 @@ const = "HUBS_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "serve-hub-credentials"
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "HUB_CREDENTIALS_VERSION"
-# v1 lists which of the hub's credentials each node may lease, with no secrets.
+name = "serve-hub-provider-accounts"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "HUB_PROVIDER_ACCOUNTS_VERSION"
+# v1 lists which of the hub's provider accounts each node may lease, with no secrets.
 # v2 adds the ids of the hub's shell variable entries each node holds. Loading
 # a v1 file gives every node none. An older build refuses a v2 file. v3 keys
 # nodes by `node_` id. Loading a v1 or v2 file reads each fingerprint id as
@@ -83,10 +83,10 @@ const = "LENT_ENV_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "link-hub-credentials"
+name = "link-hub-leases"
 path = "caudra-serve/src/link/hub_leases.rs"
 const = "HUB_LEASES_VERSION"
-# v1 is the node's copy of the hub credentials each paired hub lets it use,
+# v1 is the node's copy of the hub provider accounts each paired hub lets it use,
 # names only, so they stay listed while the hub is unreachable. v2 keys hubs
 # by `node_` id. Loading a v1 file reads each fingerprint id as that node id.
 # An older build drops a v2 file's list until the hub tells it again.
@@ -177,7 +177,7 @@ name = "serve-manage-capabilities"
 path = "caudra-serve/src/manage/mod.rs"
 const = "CAPABILITIES_VERSION"
 # v1 lists the management operations a node answers under `manage/`:
-# `credentials.read`, `credentials.write`, `credentials.refresh`,
+# `provider_accounts.read`, `provider_accounts.write`, `provider_accounts.refresh`,
 # `settings.read` and `settings.write`.
 kind = "protocol"
 
@@ -314,8 +314,8 @@ const = "LOG_FORMAT_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "credential-records"
-path = "caudra-storage/src/credentials/store.rs"
+name = "provider-account-records"
+path = "caudra-storage/src/provider_accounts/store.rs"
 const = "RECORD_VERSION"
 kind = "record"
 
@@ -464,14 +464,14 @@ const = "PRE_NODE_ID_NODES_VERSION"
 reason = "The nodes.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "PRE_NODE_ID_HUB_CREDENTIALS_VERSION"
-reason = "The hub-credentials.json version before node_ ids, which loading upgrades, fixed history and never written"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-serve/src/link/hub_leases.rs"
 const = "PRE_NODE_ID_HUB_LEASES_VERSION"
-reason = "The node's hub-credentials.json version before node_ ids, which loading upgrades, fixed history and never written"
+reason = "The node's hub-provider-accounts.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-link/src/trust.rs"
@@ -484,14 +484,14 @@ const = "PRE_NODE_ID_LIMITS_VERSION"
 reason = "The link-limits.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "PRE_LIBRARY_HUB_CREDENTIALS_VERSION"
-reason = "The hub-credentials.json version before library entries, which loading upgrades, fixed history and never written"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before library entries, which loading upgrades, fixed history and never written"
 
 [[exempt]]
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "PRE_VARIABLES_HUB_CREDENTIALS_VERSION"
-reason = "The hub-credentials.json version before lent shell variables, which loading upgrades, fixed history and never written"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before lent shell variables, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-serve/src/link/library_store.rs"
