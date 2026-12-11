@@ -201,9 +201,15 @@ impl MemoryAdmin {
             }
             None if options.len() == 1 => options.iter().next().cloned().unwrap_or_default(),
             None => {
-                return Ok(
-                    json!({"projects":projects,"project":null,"reason":"manual","changes":[],"current_reason":"manual","current_changes":[],"up_to_date":false,"review":null}),
-                );
+                if let Some(active) =
+                    journal.active_placement_project(&address.scope(), &options)?
+                {
+                    active
+                } else {
+                    return Ok(
+                        json!({"projects":projects,"project":null,"reason":"manual","changes":[],"current_reason":"manual","current_changes":[],"up_to_date":false,"review":null}),
+                    );
+                }
             }
         };
         let cwd = Path::new(&project);

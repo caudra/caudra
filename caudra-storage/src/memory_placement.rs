@@ -2,6 +2,8 @@
 //! queued; note bodies remain in their normal journal. A dream's ledger and its
 //! move/proposal checkpoint commit together, including across a process crash.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -283,6 +285,14 @@ impl MemoryJournal {
         ))
     }
 
+    pub fn active_placement_project(
+        &self,
+        scope: &str,
+        candidates: &BTreeSet<String>,
+    ) -> Result<Option<String>, MemoryJournalError> {
+        Ok(self.connection().query_row(&format!("SELECT project FROM memory_placement_jobs WHERE scope=?1 AND project IN (SELECT value FROM json_each(?2)) AND preview=0 AND {ACTIVE} AND json_extract(spec,'$.policy')=?3 ORDER BY id DESC LIMIT 1"), params![scope,json!(candidates).to_string(),UNATTENDED_POLICY], |row| row.get(0)).optional()?)
+    }
+
     pub fn placement_progress(
         &self,
         scope: &str,
@@ -328,22 +338,34 @@ impl MemoryJournal {
             params![row.scope,project],
             |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, ActiveReview { id:r.get(2)?, status:r.get(3)?, preview:r.get(4)? }, r.get::<_,String>(5)?)),
         ).optional()?;
-        if let Some((old, guard, active, old_scopes)) = active {
-            if old == spec_json && guard == expected_authority && old_scopes == scopes {
+        let superseded = if let Some((old, guard, active, old_scopes)) = active {
+            if active.preview
+                && old == spec_json
+                && guard == expected_authority
+                && old_scopes == scopes
+            {
                 return Ok(Some(active.id));
             }
-            if active.status != "queued" || !active.preview {
+            let replace = if active.preview {
+                active.status == "queued"
+            } else {
+                !spec.preview && old != spec_json
+            };
+            if !replace {
                 return Err(active.into());
             }
             tx.execute(
                 "UPDATE memory_placement_jobs SET status='superseded' WHERE id=?1",
                 [active.id],
             )?;
-        }
+            Some(active.id)
+        } else {
+            None
+        };
         // Recent terminal previews can still be polled by another tab. Their worklists
         // preserve counts, but must never contribute to a real job's baseline.
         tx.execute(
-            "DELETE FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND id IS NOT ?3
+            "DELETE FROM memory_placement_jobs WHERE scope=?1 AND project=?2 AND id IS NOT ?3 AND id IS NOT ?6
              AND (preview=1 OR json_extract(spec,'$.policy')=?5)
              AND status NOT IN ('running','queued') AND id NOT IN (
                  SELECT id FROM memory_placement_jobs WHERE scope=?1 AND project=?2
@@ -353,7 +375,7 @@ impl MemoryJournal {
                 project,
                 previous.map(|(id, _)| id),
                 PINNED_PREVIEWS,
-                UNATTENDED_POLICY
+                UNATTENDED_POLICY, superseded
             ],
         )?;
         tx.execute("INSERT INTO memory_placement_jobs(scope,project,scopes,authority,spec,preview,status) VALUES (?1,?2,?3,?4,?5,?6,'queued')",params![row.scope,project,scopes,expected_authority,spec_json,spec.preview])?;
@@ -379,7 +401,7 @@ impl MemoryJournal {
     pub fn stale_placement(&self, id: i64) -> Result<(), MemoryJournalError> {
         self.write_one(
             WRITE,
-            "UPDATE memory_placement_jobs SET status='stale' WHERE id=?1",
+            "UPDATE memory_placement_jobs SET status='stale' WHERE id=?1 AND status IN ('queued','running')",
             [id],
         )?;
         Ok(())
@@ -442,7 +464,7 @@ impl MemoryJournal {
 
 #[cfg(test)]
 mod tests {
-    use super::{BATCH, ReviewSpec, guard_holds};
+    use super::{BATCH, ReviewSpec, StartError, guard_holds, item_holds};
     use crate::{
         StateDir,
         learning::{DREAM, LearningStore},
@@ -455,6 +477,69 @@ mod tests {
 
     const SCOPE: &str = "projects/example";
     const PROJECT: &str = "/example";
+    const SUPERSEDED: &str = "superseded";
+
+    #[test_case(false ; "queued")]
+    #[test_case(true ; "running")]
+    fn placement_only_supersedes_a_different_unattended_spec(running: bool) {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().into());
+        let journal = MemoryJournal::open(&state).unwrap();
+        journal.collections().ensure_local(SCOPE).unwrap();
+        let row = journal.collections().get(SCOPE).unwrap().unwrap();
+        let scopes = vec![SCOPE.to_owned()];
+        let auth = journal.checkout_authority(&scopes, PROJECT).unwrap();
+        let start = |spec: &ReviewSpec| {
+            journal.start_placement(&row, PROJECT, &scopes, &auth, PROJECT, spec)
+        };
+        let mut spec = ReviewSpec {
+            metadata: json!({}),
+            changes: json!([]),
+            reason: "manual".into(),
+            preview: false,
+            add_nodes: vec![],
+        };
+        write(&journal, "note.md", "original");
+        let old = start(&spec).unwrap().unwrap();
+        let learning = LearningStore::open(&state).unwrap();
+        let run = learning
+            .begin_placement(PROJECT, "worker", 1, 10000, 0, PROJECT)
+            .unwrap()
+            .unwrap()
+            .id;
+        if running {
+            assert_eq!(
+                journal
+                    .placement_batch(old, run, &scopes, PROJECT)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(item_holds(journal.connection(), run, 0).unwrap());
+        }
+        assert!(matches!(start(&spec), Err(StartError::Busy(active)) if active.id == old));
+        spec.metadata = json!({"belongs":"new rule"});
+        let new = start(&spec).unwrap().unwrap();
+        assert_ne!(old, new);
+        assert!(
+            journal
+                .placement_batch(old, run, &scopes, PROJECT)
+                .unwrap()
+                .is_empty()
+        );
+        if running {
+            assert!(!item_holds(journal.connection(), run, 0).unwrap());
+        }
+        assert_eq!(
+            journal
+                .placement_progress(SCOPE, PROJECT, Some(old))
+                .unwrap()
+                .unwrap()
+                .status,
+            SUPERSEDED
+        );
+        assert_eq!(journal.pending_placement(PROJECT).unwrap().unwrap().id, new);
+    }
 
     fn write(j: &MemoryJournal, name: &str, body: &str) {
         j.append(

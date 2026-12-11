@@ -39,6 +39,7 @@ use crate::precondition::{REVISION_REQUIRED_KIND, refused};
 use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
+pub(crate) const ACTIVITY_PATH: &str = "/api/memory/activity";
 pub(crate) const COLLECTION_PATH: &str = "/api/memory/collections/{collection}";
 const PLACEMENT_PATH: &str = "/api/memory/collections/{collection}/placement-review";
 pub(crate) const NOTE_PATH: &str = "/api/memory/collections/{collection}/notes/{name}";
@@ -138,6 +139,7 @@ pub(crate) struct Assigned {
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(COLLECTIONS_PATH, get(list).post(create))
+        .route(ACTIVITY_PATH, get(activity))
         .route(
             COLLECTION_PATH,
             get(read).patch(change_collection).delete(remove),
@@ -185,6 +187,14 @@ macro_rules! or_refused {
 async fn list(State(state): State<Arc<AppState>>) -> Response {
     let (admin, nodes) = or_refused!(hub_memory(&state).await);
     memory_admin::list(admin, nodes).await
+}
+
+async fn activity(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<memory_admin::activity::ActivityQuery>,
+) -> Response {
+    let (_, _, admin) = or_refused!(hub_sync(&state));
+    memory_admin::activity::get(admin, query).await
 }
 
 async fn placement(

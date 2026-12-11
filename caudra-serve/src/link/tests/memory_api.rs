@@ -14,7 +14,8 @@ use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
     CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
 };
-use caudra_storage::memory_journal::MemoryJournal;
+use caudra_storage::memory_journal::activity::{DEFAULT_LIMIT, MAX_LIMIT};
+use caudra_storage::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, Provenance};
 use caudra_storage::memory_placement::UNATTENDED_POLICY;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
@@ -37,14 +38,14 @@ use super::{KIND_FIELD, Linked, Rig, StoredMessage, StoredSession, TestNode, eve
 use crate::access::Scope;
 use crate::link::api::node_path;
 use crate::link::memory_api::{
-    ASSIGNMENTS_PATH, Assigned, Assignments, BULK_PATH, COLLECTIONS_PATH, MemberOutcome,
-    MemberRefusal, NOT_EMPTY_KIND, UNDELETABLE_KIND,
+    ACTIVITY_PATH, ASSIGNMENTS_PATH, Assigned, Assignments, BULK_PATH, COLLECTIONS_PATH,
+    MemberOutcome, MemberRefusal, NOT_EMPTY_KIND, UNDELETABLE_KIND,
 };
 use crate::manage::memory as manage;
 use crate::memory_admin::{
     ANY_REVISION, BulkResult, CAP_REACHED_KIND, CollectionDetail, CollectionView, INVALID_KIND,
-    LOCAL_COLLECTION_KIND, LOCAL_PREFIX, NAME_FIELD, NAME_TAKEN_KIND, NoteOrigin, NoteText,
-    Outcome, READ_ONLY_KIND, RESERVED_NAME, TARGETS_FIELD, unknown_project,
+    LOCAL_COLLECTION_KIND, LOCAL_PREFIX, NAME_FIELD, NAME_TAKEN_KIND, NO_COLLECTION_KIND,
+    NoteOrigin, NoteText, Outcome, READ_ONLY_KIND, RESERVED_NAME, TARGETS_FIELD, unknown_project,
 };
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
 use crate::test_server::Reply;
@@ -91,8 +92,112 @@ const MEMORIES_DIR: &str = "memories";
 /// that manages it.
 const MIRRORED_FROM: &str = "hub-elsewhere";
 const NOT_MANAGING_KIND: &str = "not_managing";
+const MEMORY_READ_OPERATION: &str = "memory.read";
 /// The first revision a collection's row has.
 const FIRST_REVISION: u64 = 1;
+
+#[test_case(false ; "hub_device")]
+#[test_case(true ; "managed_node")]
+fn activity_reads_only_catalog_history_and_clamps_page_size(node: bool) {
+    let hub;
+    let linked;
+    let (rig, state, path) = if node {
+        linked = managed(TestNode::local(Arc::default()));
+        (
+            &linked.rig,
+            StateDir::from_path(linked.node.root().canonicalize().unwrap()),
+            linked.path(manage::ACTIVITY_PATH),
+        )
+    } else {
+        hub = sharing_hub();
+        (&hub, hub.hub_state(), ACTIVITY_PATH.to_owned())
+    };
+    assert_eq!(
+        rig.hub.send(Method::GET, &path, |r| r).status,
+        StatusCode::UNAUTHORIZED
+    );
+    let journal = MemoryJournal::open(&state).unwrap();
+    let changes: Vec<_> = (0..=MAX_LIMIT)
+        .map(|i| JournalChange::Note {
+            name: format!("audit-{i}.md"),
+            body: BODY.to_owned(),
+            created_ms: i,
+            provenance: Provenance::default(),
+        })
+        .collect();
+    let scope = collection(DEFAULT_COLLECTION).scope();
+    journal
+        .reconcile(&scope, &changes, &EntryOrigin::External, |_| true)
+        .unwrap();
+    journal
+        .reconcile(
+            &collection(NO_SUCH_COLLECTION).scope(),
+            &changes[..1],
+            &EntryOrigin::External,
+            |_| true,
+        )
+        .unwrap();
+    refused(
+        &rig.send(
+            Method::GET,
+            &format!("{path}?collection={NO_SUCH_COLLECTION}"),
+            None,
+        ),
+        StatusCode::NOT_FOUND,
+        NO_COLLECTION_KIND,
+    );
+    let get = |query: &str| {
+        let reply = rig.send(Method::GET, &format!("{path}{query}"), None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        parsed::<Value>(&reply)
+    };
+    let page = get("?limit=999");
+    assert_eq!(
+        page["entries"].as_array().unwrap().len(),
+        MAX_LIMIT as usize
+    );
+    assert_eq!(
+        get("")["entries"].as_array().unwrap().len(),
+        DEFAULT_LIMIT as usize
+    );
+    assert_eq!(get("?limit=-1")["entries"].as_array().unwrap().len(), 1);
+    let next = page["next"].as_str().unwrap();
+    assert_eq!(
+        get(&format!("?before={next}&collection={DEFAULT_COLLECTION}")),
+        json!({
+            "entries": [{"at_ms":0, "collection":DEFAULT_COLLECTION,"name":"audit-0.md","present":true,"action":"created","origin":{"kind":"external"}}],"next":null
+        })
+    );
+}
+
+#[test_case("action")]
+#[test_case("by")]
+fn activity_rejects_unknown_filter_values(field: &str) {
+    let rig = sharing_hub();
+    let reply = rig.send(
+        Method::GET,
+        &format!("{ACTIVITY_PATH}?{field}=unknown"),
+        None,
+    );
+    let refusal = refused(&reply, StatusCode::BAD_REQUEST, INVALID_KIND);
+    assert_eq!(refusal[FIELD_FIELD], field);
+}
+
+#[test]
+fn activity_on_a_node_requires_management_and_is_a_memory_read() {
+    let linked = Linked::start(Arc::default());
+    refused(
+        &linked
+            .rig
+            .send(Method::GET, &linked.path(manage::ACTIVITY_PATH), None),
+        StatusCode::FORBIDDEN,
+        NOT_MANAGING_KIND,
+    );
+    assert_eq!(
+        crate::manage::operation(&Method::GET, manage::ACTIVITY_PATH),
+        MEMORY_READ_OPERATION
+    );
+}
 
 fn collection_path(id: &str) -> String {
     format!("{COLLECTIONS_PATH}/{id}")
@@ -385,6 +490,9 @@ fn placement_review_selects_one_visible_project_and_does_not_apply_its_draft() {
         json!({"project":first.path(),"policy":UNATTENDED_POLICY}),
     ));
     assert_eq!(real["review"]["preview"], false);
+    let reload = parsed::<Value>(&rig.send(Method::GET, &path, None));
+    assert_eq!(reload["project"], json!(first.path()));
+    assert_eq!(reload["review"], real["review"]);
     assert_eq!(real["reason"], "new");
     assert_eq!(real["up_to_date"], false);
     // Both earlier previews are still readable with their own diff and counts.

@@ -23,6 +23,7 @@ use crate::node::NodeState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/manage/memory/collections";
 pub(crate) const PROJECTS_PATH: &str = "/manage/memory/projects";
+pub(crate) const ACTIVITY_PATH: &str = "/manage/memory/activity";
 pub(crate) const COLLECTION_PATH: &str = "/manage/memory/collections/{collection}";
 pub(crate) const PLACEMENT_PATH: &str = "/manage/memory/collections/{collection}/placement-review";
 pub(crate) const NOTE_PATH: &str = "/manage/memory/collections/{collection}/notes/{name}";
@@ -34,6 +35,7 @@ pub(super) const WRITE_OPERATION: &str = "memory.write";
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(PROJECTS_PATH, get(projects))
+        .route(ACTIVITY_PATH, get(activity))
         .route(COLLECTIONS_PATH, get(list))
         .route(COLLECTION_PATH, get(read).patch(change))
         .route(
@@ -50,6 +52,13 @@ fn admin(state: &NodeState) -> MemoryAdmin {
 
 async fn list(State(state): State<Arc<NodeState>>) -> Response {
     memory_admin::list(admin(&state), Nodes::new()).await
+}
+
+async fn activity(
+    State(state): State<Arc<NodeState>>,
+    Query(query): Query<memory_admin::activity::ActivityQuery>,
+) -> Response {
+    memory_admin::activity::get(admin(&state), query).await
 }
 
 async fn placement(
