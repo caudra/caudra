@@ -8,12 +8,13 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error;
 use std::fmt::Display;
 use std::fs;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -37,10 +38,12 @@ use caudra_providers::provider_accounts::hub::{
     vault,
 };
 use caudra_providers::provider_accounts::login_flow::{LoginRequest, Subscription};
+use caudra_providers::provider_accounts::{RenameFollower, install_rename_follower};
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use caudra_storage::provider_accounts::ProviderAccountName;
+use caudra_storage::{StateClass, StateDir};
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -58,6 +61,7 @@ use super::library_store::LibraryStoreError;
 use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
+use crate::instance::SERVE_DIRECTORY;
 use crate::manage::provider_accounts::PROVIDER_ACCOUNTS_REFRESH_PATH;
 use crate::node::{Caller, SELF_NODE};
 use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
@@ -121,6 +125,10 @@ pub(crate) const LEASE_TOO_LARGE: &str = "too_large";
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
 /// How many nodes a refresh asks at once to read their quota again.
 pub(super) const NODES_AT_ONCE: usize = 4;
+
+/// The store of each hub this process serves, by the serve directory its
+/// file is in, newest last.
+static SERVED: Mutex<Vec<(PathBuf, Weak<HubProviderAccountsStore>)>> = Mutex::new(Vec::new());
 
 /// One provider account a node may use, by the hub's provider and provider account name.
 /// `keyless` names a custom provider's definition alone, which lends no
@@ -622,6 +630,64 @@ impl HubProviderAccountsStore {
             }
             (!moved.is_empty()).then_some(())
         })?;
+        for node in &moved {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(moved)
+    }
+
+    /// Moves every node's assignment of the hub's `provider` account `from`
+    /// to `to`, whatever its tenure, with what each node last read of its
+    /// quota, answering those nodes. Their leases of `from` are dropped, as
+    /// the link withdraws them once it tells each node what it may use now.
+    pub(crate) fn move_provider_account(
+        &self,
+        provider: &str,
+        from: &ProviderAccountName,
+        to: &ProviderAccountName,
+    ) -> Result<Vec<String>, StoreError> {
+        let assignment = |name: &ProviderAccountName| Assignment {
+            provider: provider.to_owned(),
+            provider_account: name.clone(),
+            keyless: false,
+        };
+        let (old, new) = (assignment(from), assignment(to));
+        let mut moved = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            moved.clear();
+            for (node, given) in &mut stored.nodes {
+                if !given.assigned.contains(&old) {
+                    continue;
+                }
+                match given.assigned.contains(&new) {
+                    true => given.assigned.retain(|held| *held != old),
+                    false => {
+                        for held in given.assigned.iter_mut().filter(|held| **held == old) {
+                            *held = new.clone();
+                        }
+                    }
+                }
+                moved.push(node.clone());
+            }
+            (!moved.is_empty()).then_some(())
+        })?;
+        {
+            let mut readings = self.readings.lock().unwrap_or_else(PoisonError::into_inner);
+            let read: Vec<String> = readings
+                .keys()
+                .filter(|(_, assignment)| *assignment == old)
+                .map(|(node, _)| node.clone())
+                .collect();
+            for node in read {
+                if let Some(reading) = readings.remove(&(node.clone(), old.clone())) {
+                    readings.insert((node, new.clone()), reading);
+                }
+            }
+        }
+        let lent = Granted::ProviderAccount(old);
+        self.grants().retain(|(_, granted), _| *granted != lent);
         for node in &moved {
             self.moved_on(node);
         }
@@ -1697,6 +1763,73 @@ struct Replace {
     assigned: Vec<Assignment>,
 }
 
+/// Makes a provider account rename this process makes in the state whose
+/// serve directory is `serve_directory` move what `store` lends at once, so
+/// its links tell their nodes the new name.
+pub(super) fn serve_renames(serve_directory: &Path, store: &Arc<HubProviderAccountsStore>) {
+    let mut served = SERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    served.retain(|(_, served)| served.strong_count() > 0);
+    served.push((serve_directory.to_path_buf(), Arc::downgrade(store)));
+}
+
+fn served(serve_directory: &Path) -> Option<Arc<HubProviderAccountsStore>> {
+    SERVED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .rev()
+        .find(|(directory, _)| directory == serve_directory)
+        .and_then(|(_, store)| store.upgrade())
+}
+
+/// Moves what a hub lends of a provider account renamed on its machine:
+/// through the store this process serves the state with, or else in the
+/// file, which the hub serving it reads again before it next tells a node.
+struct LendingFollower;
+
+impl RenameFollower for LendingFollower {
+    fn follow(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        from: &ProviderAccountName,
+        to: &ProviderAccountName,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Ok(root) = dir.for_class(StateClass::Persistent).path().canonicalize() else {
+            return Ok(());
+        };
+        let serve_directory = root.join(SERVE_DIRECTORY);
+        let store = match served(&serve_directory) {
+            Some(store) => store,
+            None if serve_directory
+                .join(HUB_PROVIDER_ACCOUNTS_FILE)
+                .symlink_metadata()
+                .is_ok() =>
+            {
+                Arc::new(HubProviderAccountsStore::open(&serve_directory)?)
+            }
+            None => return Ok(()),
+        };
+        let nodes = store.move_provider_account(provider, from, to)?;
+        if !nodes.is_empty() {
+            tracing::info!(
+                %provider,
+                %from,
+                %to,
+                nodes = nodes.len(),
+                "moved what the hub lends to a renamed provider account"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Makes every provider account rename this process makes move what a hub
+/// on this machine lends of it.
+pub fn follow_provider_account_renames() {
+    install_rename_follower(Arc::new(LendingFollower));
+}
+
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(HUB_PROVIDER_ACCOUNTS_PATH, get(read).put(replace))
@@ -2278,19 +2411,25 @@ mod tests {
     use std::collections::BTreeMap;
 
     use caudra_link::control::HUB_PROVIDER_VERSION;
+    use caudra_storage::provider_accounts::ProviderAccountName;
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        Assignment, Given, HUB_PROVIDER_ACCOUNTS_VERSION, HubProvider, HubProviderAccount, Lending,
-        MAX_CONTROL_MESSAGE, MEASURED_TENURE, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION,
-        PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION,
-        Stored, WireKind, decode, encode,
+        Assignment, Given, Granted, HUB_PROVIDER_ACCOUNTS_VERSION, HubProvider, HubProviderAccount,
+        HubProviderAccountsStore, Lending, MAX_CONTROL_MESSAGE, MEASURED_TENURE, NodeReading,
+        PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION,
+        PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION, Stored, WireKind, decode, encode,
     };
 
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
     const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const OTHER_NODE: &str = "node_48phrs88j1p40fz73ewyzqpehv";
+    const IDLE_NODE: &str = "node_58phrs88j1p40fz73ewyzqpehv";
     const ENTRY: &str = "lib_38phrs88j1p40fz73ewyzqpehv";
+    const SPARE: &str = "spare";
+    const RENAMED: &str = "team";
     const SMALL: &str = "small";
     const LARGE: &str = "large";
     const PROVIDER_ACCOUNT: &str = "work";
@@ -2320,6 +2459,85 @@ mod tests {
             provider_account: PROVIDER_ACCOUNT.to_owned(),
             kind: WireKind::ApiKey,
         }
+    }
+
+    fn assignment(provider: &str, name: &str) -> Assignment {
+        Assignment {
+            provider: provider.to_owned(),
+            provider_account: ProviderAccountName::new(name).unwrap(),
+            keyless: false,
+        }
+    }
+
+    fn reading() -> NodeReading {
+        NodeReading {
+            node: NODE.to_owned(),
+            observed_at_ms: 0,
+            windows: Vec::new(),
+        }
+    }
+
+    /// Each node that held the renamed provider account holds it by its new
+    /// name, where it held it, with what it last read of its quota and
+    /// without its lease, and a node that already held the new name holds it
+    /// once.
+    #[test]
+    fn a_rename_moves_every_nodes_assignment_and_reading() {
+        let dir = TempDir::new().unwrap();
+        let store = HubProviderAccountsStore::open(dir.path()).unwrap();
+        let given = [
+            (
+                NODE,
+                vec![
+                    assignment(SMALL, PROVIDER_ACCOUNT),
+                    assignment(SMALL, SPARE),
+                ],
+            ),
+            (
+                OTHER_NODE,
+                vec![
+                    assignment(SMALL, PROVIDER_ACCOUNT),
+                    assignment(SMALL, RENAMED),
+                ],
+            ),
+            (IDLE_NODE, vec![assignment(LARGE, PROVIDER_ACCOUNT)]),
+        ];
+        for (node, assigned) in &given {
+            let revision = store.revision().unwrap();
+            store
+                .replace(node, revision, Some(&MEASURED_TENURE), assigned.clone())
+                .unwrap()
+                .unwrap();
+        }
+        store.note_reading(NODE, assignment(SMALL, PROVIDER_ACCOUNT), reading());
+        let lent = Granted::ProviderAccount(assignment(SMALL, PROVIDER_ACCOUNT));
+        assert!(store.note_grant(
+            NODE,
+            store.generation(NODE),
+            lent,
+            MEASURED_TENURE,
+            u64::MAX
+        ));
+        let from = ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap();
+        let to = ProviderAccountName::new(RENAMED).unwrap();
+
+        let moved = store.move_provider_account(SMALL, &from, &to).unwrap();
+        let again = store.move_provider_account(SMALL, &from, &to).unwrap();
+
+        let held = |node: &str| store.assigned(node, Some(&MEASURED_TENURE)).unwrap().1;
+        assert_eq!(moved, [NODE, OTHER_NODE]);
+        assert!(again.is_empty());
+        assert_eq!(
+            held(NODE),
+            [assignment(SMALL, SPARE), assignment(SMALL, RENAMED)]
+        );
+        assert_eq!(held(OTHER_NODE), [assignment(SMALL, RENAMED)]);
+        assert_eq!(held(IDLE_NODE), given[2].1);
+        assert_eq!(
+            store.readings().into_keys().collect::<Vec<_>>(),
+            [assignment(SMALL, RENAMED)]
+        );
+        assert!(store.grants().is_empty());
     }
 
     /// A definition edited on disk past one control message is withheld

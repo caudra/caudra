@@ -137,24 +137,6 @@ pub fn delete_provider_account_health(
     })
 }
 
-/// Follows a provider account rename. A leftover row under the new name belonged to
-/// a provider account since removed, so it gives way.
-pub fn rename_provider_account_health(
-    dir: &StateDir,
-    provider: &str,
-    from: &str,
-    to: &str,
-) -> Result<(), StorageError> {
-    with_database(dir, |connection| {
-        connection.execute(
-            "UPDATE OR REPLACE provider_account_health SET provider_account = ?3 \
-             WHERE provider = ?1 AND provider_account = ?2",
-            params![provider, from, to],
-        )?;
-        Ok(())
-    })
-}
-
 fn read_health(row: &Row<'_>) -> Result<StoredProviderAccountHealth, SessionError> {
     Ok(StoredProviderAccountHealth {
         provider: row.get(0)?,
@@ -179,7 +161,6 @@ mod tests {
     const OPENAI: &str = "openai";
     const PERSONAL: &str = "personal";
     const WORK: &str = "work";
-    const TEAM: &str = "team";
     const FIVE_HOUR: &str = "five_hour";
     const WEEKLY: &str = "weekly";
     const OPUS_SCOPE: &str = "opus";
@@ -190,7 +171,6 @@ mod tests {
     const BLOCKED_REASON: &str = "rate limited";
     const ROUND_TRIPS: &str = "health must load back exactly as saved";
     const UPSERTS: &str = "a newer observation must replace the provider account's row";
-    const RENAME_FOLLOWS: &str = "health must follow its provider account to the new name";
     const DELETE_ONE: &str = "deleting must remove only that provider account's row";
 
     fn state() -> (TempDir, StateDir) {
@@ -267,21 +247,6 @@ mod tests {
             load_provider_account_health(&dir).unwrap(),
             [newer],
             "{UPSERTS}"
-        );
-    }
-
-    #[test]
-    fn rename_moves_the_row_over_a_leftover() {
-        let (_temp, dir) = state();
-        save_provider_account_health(&dir, &health(ANTHROPIC, PERSONAL, 10.0)).unwrap();
-        save_provider_account_health(&dir, &health(ANTHROPIC, TEAM, 99.0)).unwrap();
-
-        rename_provider_account_health(&dir, ANTHROPIC, PERSONAL, TEAM).unwrap();
-
-        assert_eq!(
-            load_provider_account_health(&dir).unwrap(),
-            [health(ANTHROPIC, TEAM, 10.0)],
-            "{RENAME_FOLLOWS}"
         );
     }
 

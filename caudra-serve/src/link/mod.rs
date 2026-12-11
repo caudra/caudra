@@ -143,6 +143,7 @@ use hub_library::{Watch, keep_own_grants, reconciled};
 use hub_mcp::McpSignIns;
 #[cfg(test)]
 use hub_provider_accounts::Pause;
+pub use hub_provider_accounts::follow_provider_account_renames;
 pub(crate) use hub_provider_accounts::{
     Assignment, HubProviderAccountsStore, LendingBreak, lending_break,
 };
@@ -535,6 +536,7 @@ impl LinkHub {
         let public = identity.public().clone();
         let hub_provider_accounts =
             Arc::new(HubProviderAccountsStore::open(&root.join(SERVE_DIRECTORY))?);
+        hub_provider_accounts::serve_renames(&root.join(SERVE_DIRECTORY), &hub_provider_accounts);
         let lent_env = Arc::new(LentEnvStore::open(
             &root.join(SERVE_DIRECTORY),
             StateDir::from_path(root.clone()),

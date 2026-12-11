@@ -12,6 +12,7 @@ use caudra_agent::notice::SessionNotice;
 use caudra_agent::notice::provider_accounts::{
     provider_account_switch_record, provider_display_name,
 };
+use caudra_config::atomic_file::Locking;
 use caudra_config::providers::ProvidersConfig;
 use caudra_providers::provider_accounts::{
     PoolStatus, ProviderAccountExhaustion, ProviderAccountStatus, RoutedProviderAccount,
@@ -124,8 +125,19 @@ impl App {
             }
             ProvidersAction::Rename { from, to } => {
                 keep = Some(to.to_string());
-                rename_provider_account(&self.storage, &provider, &from, &to).map(|()| {
+                rename_provider_account(
+                    &self.storage,
+                    &provider,
+                    None,
+                    Locking::BestEffort,
+                    &from,
+                    &to,
+                )
+                .map(|_| {
                     follow_rename(self.routed_provider_account.as_mut(), &provider, &from, &to);
+                })
+                .map_err(|error| AgentError::Config {
+                    message: error.to_string(),
                 })
             }
             ProvidersAction::Remove(name) => {

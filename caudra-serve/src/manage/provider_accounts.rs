@@ -3,8 +3,9 @@
 //! and `POST manage/provider_accounts/refresh`, which asks every subscription whose
 //! reading is [`reading_due`] for a new one, as opening `/provider_accounts` there
 //! does, and answers before they do. `PATCH manage/provider_accounts/{provider}`
-//! changes how Auto chooses among a provider's accounts, and `PUT
+//! changes how Auto chooses among a provider's accounts, `PUT
 //! manage/provider accounts/switching` the providers it moves a conversation across,
+//! and `POST manage/provider-accounts/{provider}/{name}/rename` renames one,
 //! each against the revision the list was read at, in `If-Match`. The list
 //! never carries a credential, a masked key, an environment variable, or an
 //! provider account's email or id at its provider.
@@ -30,11 +31,13 @@ use caudra_providers::provider_accounts::{
     ProviderAccountKind, ProviderAccountStatus, ProviderAccountTier, QuotaWindow,
     ResolvedProviderAccount, change_pool, change_provider_order, editable_provider_accounts,
     fetch_provider_account_usage, fetch_quota, listed_providers, orderable, pinnable, pool_status,
-    report_reading_to_hub, takes_fallback, takes_lend_only,
+    rename_provider_account, report_reading_to_hub, takes_fallback, takes_lend_only,
 };
 use caudra_providers::{AgentError, ProviderUsage, Timeouts};
 use caudra_storage::auth::now_millis;
-use caudra_storage::provider_accounts::{ProviderAccountSelection, SavedSelection};
+use caudra_storage::provider_accounts::{
+    ProviderAccountName, ProviderAccountSelection, SavedSelection,
+};
 use caudra_storage::{StateDir, StorageError};
 use futures_lite::future;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -53,12 +56,13 @@ pub(crate) const PROVIDER_ACCOUNTS_PATH: &str = "/manage/provider-accounts";
 pub(crate) const PROVIDER_ACCOUNTS_REFRESH_PATH: &str = "/manage/provider-accounts/refresh";
 pub(crate) const PROVIDER_PATH: &str = "/manage/provider-accounts/{provider}";
 pub(crate) const SWITCHING_PATH: &str = "/manage/provider-accounts/switching";
+pub(crate) const RENAME_PATH: &str = "/manage/provider-accounts/{provider}/{name}/rename";
 /// The operations [`super::Capabilities`] lists for these routes.
 pub(super) const READ_OPERATION: &str = "provider_accounts.read";
 pub(super) const REFRESH_OPERATION: &str = "provider_accounts.refresh";
 pub(super) const WRITE_OPERATION: &str = "provider_accounts.write";
 /// What a write may change, which the hub's audit names without the values.
-pub(super) const WRITE_FIELDS: [&str; 9] = [
+pub(super) const WRITE_FIELDS: [&str; 10] = [
     SELECTION_FIELD,
     STRATEGY_FIELD,
     SWITCH_BELOW_FIELD,
@@ -68,6 +72,7 @@ pub(super) const WRITE_FIELDS: [&str; 9] = [
     FALLBACK_FIELD,
     LEND_ONLY_FIELD,
     PROVIDERS_FIELD,
+    NAME_FIELD,
 ];
 const SELECTION_FIELD: &str = "selection";
 const STRATEGY_FIELD: &str = "strategy";
@@ -78,6 +83,8 @@ const ORDER_FIELD: &str = "order";
 const FALLBACK_FIELD: &str = "fallback";
 const LEND_ONLY_FIELD: &str = "lend_only";
 const PROVIDERS_FIELD: &str = "providers";
+/// What a rename changes: a provider account's name.
+const NAME_FIELD: &str = "name";
 const KEYS_SEPARATOR: &str = ",";
 const SELECTION_SEPARATOR: char = ':';
 const REVISION_REQUIRED: &str = "Send the revision the provider accounts were read at in If-Match";
@@ -86,8 +93,13 @@ const STALE: &str =
 const INVALID_BODY: &str = "Send any of selection, strategy, switch_below, prefer_below, windows, order, fallback and lend_only";
 const INVALID_ORDER_BODY: &str = "Send {\"providers\": [...]}, the providers first to last";
 const INVALID_SELECTION: &str = "Send auto, or the pin of one of the provider's accounts";
+const INVALID_RENAME_BODY: &str = "Send {\"to\": ...}, the account's new name";
+const UNKNOWN_NAME: &str = "The provider has no account by that name";
+const LENDING_KEPT: &str = "The account was renamed, but the nodes this hub lent it to still hold it by its old name. Assign it to them again";
 const UNKNOWN_PROVIDER_KIND: &str = "unknown_provider";
 const UNKNOWN_PROVIDER_ACCOUNT_KIND: &str = "unknown_provider_account";
+const PROVIDER_ACCOUNT_EXISTS_KIND: &str = "provider_account_exists";
+const LENDING_KEPT_KIND: &str = "lending_kept";
 const HUB_PROVIDER_ACCOUNT_KIND: &str = "hub_provider_account";
 const NOT_ORDERABLE_KIND: &str = "not_orderable";
 const SIGNED_OUT_KIND: &str = "signed_out";
@@ -159,6 +171,17 @@ pub(crate) trait PoolSource: Send + Sync {
         dir: &StateDir,
         expected: &str,
         providers: &[String],
+    ) -> Result<String, PoolChangeError>;
+    /// Renames `provider`'s account `from` to `to` with everything that
+    /// names it while the provider accounts are still at `expected`,
+    /// answering the revision after.
+    fn rename(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        expected: &str,
+        from: &ProviderAccountName,
+        to: &ProviderAccountName,
     ) -> Result<String, PoolChangeError>;
 }
 
@@ -261,6 +284,17 @@ impl PoolSource for Registry {
         providers: &[String],
     ) -> Result<String, PoolChangeError> {
         change_provider_order(dir, Some(expected), Locking::Required, providers)
+    }
+
+    fn rename(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        expected: &str,
+        from: &ProviderAccountName,
+        to: &ProviderAccountName,
+    ) -> Result<String, PoolChangeError> {
+        rename_provider_account(dir, provider, Some(expected), Locking::Required, from, to)
     }
 }
 
@@ -548,6 +582,12 @@ struct Across {
     providers: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    to: String,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct Changed {
     pub revision: String,
@@ -565,6 +605,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
         .route(PROVIDER_ACCOUNTS_REFRESH_PATH, post(refresh))
         .route(SWITCHING_PATH, put(change_across))
         .route(PROVIDER_PATH, patch(change))
+        .route(RENAME_PATH, post(rename))
 }
 
 async fn list(State(state): State<Arc<NodeState>>) -> Response {
@@ -711,6 +752,73 @@ async fn change_across(
     audited(answered, &[PROVIDERS_FIELD])
 }
 
+async fn rename(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+    Path((provider, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
+    };
+    let Ok(Rename { to }) = serde_json::from_slice(&body) else {
+        return refused(
+            StatusCode::BAD_REQUEST,
+            INVALID_RENAME_BODY,
+            INVALID_BODY_KIND,
+        );
+    };
+    let to = match ProviderAccountName::new(&to) {
+        Ok(to) => to,
+        Err(error) => {
+            return refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &error.to_string(),
+                INVALID_KIND,
+            );
+        }
+    };
+    let Ok(from) = ProviderAccountName::new(&name) else {
+        return refused(
+            StatusCode::NOT_FOUND,
+            UNKNOWN_NAME,
+            UNKNOWN_PROVIDER_ACCOUNT_KIND,
+        );
+    };
+    let provider_accounts = Arc::clone(&state.provider_accounts);
+    let answered = task::spawn_blocking(move || {
+        let committed = guard.commit(|| {
+            provider_accounts
+                .source
+                .rename(&state.state_dir, &provider, &expected, &from, &to)
+        });
+        let revision = match committed {
+            Ok(Ok(revision)) => revision,
+            Ok(Err(error @ PoolChangeError::UnknownProviderAccount { .. })) => {
+                return refused(
+                    StatusCode::NOT_FOUND,
+                    &error.to_string(),
+                    UNKNOWN_PROVIDER_ACCOUNT_KIND,
+                );
+            }
+            Ok(Err(error)) => return refusal(&provider, error),
+            Err(unmanaged) => return unmanaged.into_response(),
+        };
+        tracing::info!(%provider, %from, %to, "renamed a provider account for the hub");
+        with_etag(
+            &revision.clone(),
+            Json(Changed {
+                revision,
+                applies: Applies::Now,
+            }),
+        )
+    })
+    .await;
+    audited(answered, &[NAME_FIELD])
+}
+
 /// The answer, naming in [`KEYS_HEADER`] the fields the write sent.
 fn audited(answered: Result<Response, JoinError>, fields: &[&str]) -> Response {
     let mut response = match answered {
@@ -752,6 +860,17 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
         PoolChangeError::LendOnly { .. } => invalid(LEND_ONLY_KIND),
         PoolChangeError::PinnedLendOnly { .. } => invalid(PINNED_KIND),
         PoolChangeError::NotSaved { .. } => invalid(NOT_ORDERABLE_KIND),
+        PoolChangeError::ProviderAccountExists { .. } => {
+            refused(StatusCode::CONFLICT, &message, PROVIDER_ACCOUNT_EXISTS_KIND)
+        }
+        PoolChangeError::LendingKept { .. } => {
+            tracing::error!(%target, %error, "a renamed provider account is still lent by its old name");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                LENDING_KEPT,
+                LENDING_KEPT_KIND,
+            )
+        }
         PoolChangeError::Switching(_)
         | PoolChangeError::File(ProvidersFileError::ProviderAccounts(_)) => invalid(INVALID_KIND),
         PoolChangeError::File(ProvidersFileError::File(AtomicFileError::LockUnavailable {
@@ -1054,6 +1173,7 @@ mod tests {
     const EFFECTIVE_FIELD: &str = "effective_selection";
     const AUTO: &str = "auto";
     const ACROSS: [&str; 2] = ["anthropic", "openai"];
+    const RENAMED: &str = "team";
 
     /// A provider and one of its provider accounts, by name.
     type Named = (String, String);
@@ -1066,6 +1186,7 @@ mod tests {
         /// Moves with each change it takes.
         revision: Mutex<u64>,
         changed: Mutex<Vec<(String, PoolChange)>>,
+        renamed: Mutex<Vec<Named>>,
     }
 
     fn provider_pools(pools: &[PoolStatus]) -> Vec<ProviderPool> {
@@ -1157,6 +1278,46 @@ mod tests {
                 return Err(PoolChangeError::Stale);
             }
             *revision += 1;
+            Ok(revision.to_string())
+        }
+
+        /// Refuses as the node's own rename does, and records it.
+        fn rename(
+            &self,
+            _: &StateDir,
+            provider: &str,
+            expected: &str,
+            from: &ProviderAccountName,
+            to: &ProviderAccountName,
+        ) -> Result<String, PoolChangeError> {
+            let mut revision = self.revision.lock().unwrap();
+            if revision.to_string() != expected {
+                return Err(PoolChangeError::Stale);
+            }
+            let names: Vec<&str> = self
+                .pools
+                .iter()
+                .filter(|pool| pool.provider == provider)
+                .flat_map(|pool| &pool.provider_accounts)
+                .map(|provider_account| provider_account.name.as_str())
+                .collect();
+            if !names.contains(&from.as_str()) {
+                return Err(PoolChangeError::UnknownProviderAccount {
+                    provider: provider.to_owned(),
+                    name: from.to_string(),
+                });
+            }
+            if names.contains(&to.as_str()) {
+                return Err(PoolChangeError::ProviderAccountExists {
+                    provider: provider.to_owned(),
+                    name: to.to_string(),
+                });
+            }
+            *revision += 1;
+            self.renamed
+                .lock()
+                .unwrap()
+                .push((from.to_string(), to.to_string()));
             Ok(revision.to_string())
         }
     }
@@ -1269,6 +1430,7 @@ mod tests {
             told: Mutex::new(told),
             revision: Mutex::default(),
             changed: Mutex::default(),
+            renamed: Mutex::default(),
         });
         let server = TestServer::start_with_access(Access {
             provider_accounts: Some(Arc::clone(&fixture) as _),
@@ -1520,6 +1682,17 @@ mod tests {
             _: &StateDir,
             _: &str,
             _: &[String],
+        ) -> Result<String, PoolChangeError> {
+            Err(PoolChangeError::Stale)
+        }
+
+        fn rename(
+            &self,
+            _: &StateDir,
+            _: &str,
+            _: &str,
+            _: &ProviderAccountName,
+            _: &ProviderAccountName,
         ) -> Result<String, PoolChangeError> {
             Err(PoolChangeError::Stale)
         }
@@ -1815,6 +1988,83 @@ mod tests {
             reply.body
         );
         assert_eq!(managed.changes(), 0);
+    }
+
+    fn rename_path(name: &str) -> String {
+        RENAME_PATH
+            .replace("{provider}", PROVIDER)
+            .replace("{name}", name)
+    }
+
+    #[test]
+    fn a_rename_moves_the_revision_and_applies_now() {
+        let managed = Managed::start(both_kinds());
+        let revision = managed.revision();
+
+        let (reply, body) = managed.write(
+            Method::POST,
+            &rename_path(SUBSCRIPTION),
+            Some(&revision),
+            json!({ "to": RENAMED }),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(body[REVISION_FIELD], json!(managed.revision()));
+        assert_eq!(body[APPLIES_FIELD], json!(Applies::Now));
+        assert_eq!(
+            *managed.fixture.renamed.lock().unwrap(),
+            [(SUBSCRIPTION.to_owned(), RENAMED.to_owned())]
+        );
+    }
+
+    #[test_case(SUBSCRIPTION, json!({ "to": KEY }), StatusCode::CONFLICT, PROVIDER_ACCOUNT_EXISTS_KIND ; "onto_another_provider_account")]
+    #[test_case("nobody", json!({ "to": RENAMED }), StatusCode::NOT_FOUND, UNKNOWN_PROVIDER_ACCOUNT_KIND ; "an_unknown_provider_account")]
+    #[test_case("Not-A-Name", json!({ "to": RENAMED }), StatusCode::NOT_FOUND, UNKNOWN_PROVIDER_ACCOUNT_KIND ; "a_path_no_name_takes")]
+    #[test_case(SUBSCRIPTION, json!({ "to": "Not A Name" }), StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND ; "an_invalid_name")]
+    #[test_case(SUBSCRIPTION, json!({ "to": AUTO }), StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND ; "the_reserved_name")]
+    #[test_case(SUBSCRIPTION, json!({ "name": RENAMED }), StatusCode::BAD_REQUEST, INVALID_BODY_KIND ; "an_unknown_field")]
+    fn a_rename_the_pool_cannot_take_is_refused(
+        from: &str,
+        body: Value,
+        status: StatusCode,
+        kind: &str,
+    ) {
+        let managed = Managed::start(both_kinds());
+        let revision = managed.revision();
+
+        let (reply, refusal) =
+            managed.write(Method::POST, &rename_path(from), Some(&revision), body);
+
+        assert_eq!(
+            (reply.status, refusal[KIND_FIELD].as_str()),
+            (status, Some(kind)),
+            "{}",
+            reply.body
+        );
+        assert!(managed.fixture.renamed.lock().unwrap().is_empty());
+    }
+
+    #[test_case(Some(STALE_REVISION), StatusCode::PRECONDITION_FAILED, STALE_KIND ; "stale")]
+    #[test_case(None, StatusCode::PRECONDITION_REQUIRED, REVISION_REQUIRED_KIND ; "no_revision")]
+    fn a_rename_without_the_current_revision_changes_nothing(
+        revision: Option<&str>,
+        status: StatusCode,
+        kind: &str,
+    ) {
+        let managed = Managed::start(both_kinds());
+
+        let (reply, body) = managed.write(
+            Method::POST,
+            &rename_path(SUBSCRIPTION),
+            revision,
+            json!({ "to": RENAMED }),
+        );
+
+        assert_eq!(
+            (reply.status, body[KIND_FIELD].as_str()),
+            (status, Some(kind))
+        );
+        assert!(managed.fixture.renamed.lock().unwrap().is_empty());
     }
 
     #[test]

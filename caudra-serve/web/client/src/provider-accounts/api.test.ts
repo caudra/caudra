@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { providerAccountsPath, providerAccountsRefreshPath, fetchProviderAccounts, refreshProviderAccounts } from "@/provider-accounts/api"
+import { providerAccountsPath, providerAccountsRefreshPath, providerAccountsWriter, fetchProviderAccounts, refreshProviderAccounts } from "@/provider-accounts/api"
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
@@ -11,6 +11,12 @@ const ACCEPTED = 202
 const STORAGE = { getItem: (key: string) => (key === DEVICE_TOKEN ? TOKEN : null), setItem: () => undefined, removeItem: () => undefined }
 const LISTED = { providers: [PROVIDER] }
 const LINKED = testNodeId("linked")
+const READ_REVISION = "7"
+const RENAMED_REVISION = "8"
+const PROVIDER_ID = "anthropic"
+const SPACED_NAME = "a b"
+const NEW_NAME = "team"
+const APPLIED = { revision: RENAMED_REVISION, applies: "now" } as const
 
 interface Asked {
   path: string
@@ -49,6 +55,21 @@ test("a refresh posts and needs no answer", async () => {
   await refreshProviderAccounts(fetch, STORAGE, SELF_NODE)
 
   expect(asked).toEqual([{ path: providerAccountsRefreshPath(SELF_NODE), method: "POST", authorization: `Bearer ${TOKEN}` }])
+})
+
+test("a rename posts the new name to the account's path against the revision read", async () => {
+  const sent: { path: string; method?: string; ifMatch: string | null; body: unknown }[] = []
+  const fetch = async (path: string, init: RequestInit = {}) => {
+    sent.push({ path, method: init.method, ifMatch: new Headers(init.headers).get("If-Match"), body: JSON.parse(String(init.body)) })
+    return Response.json(APPLIED)
+  }
+
+  const changed = await providerAccountsWriter(fetch, STORAGE).rename(LINKED, PROVIDER_ID, READ_REVISION, SPACED_NAME, NEW_NAME)
+
+  expect(changed).toEqual(APPLIED)
+  expect(sent).toEqual([
+    { path: `/api/n/${LINKED}/manage/provider-accounts/anthropic/a%20b/rename`, method: "POST", ifMatch: `"${READ_REVISION}"`, body: { to: NEW_NAME } },
+  ])
 })
 
 test("a signed-out device hears it is signed out", async () => {

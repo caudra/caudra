@@ -25,11 +25,11 @@ pub use login::{
     suggest_provider_account_name,
 };
 pub use manage::{
-    EditableProviderAccounts, PoolChange, PoolChangeError, PoolChanged, SignedOut, change_pool,
-    change_provider_order, editable_provider_accounts, forget_provider_account,
-    move_provider_account, orderable, pinnable, provider_accounts_revision,
-    rename_provider_account, set_provider_order, set_strategy, set_thresholds, sign_out,
-    takes_fallback, takes_lend_only,
+    EditableProviderAccounts, PoolChange, PoolChangeError, PoolChanged, RenameFollower, SignedOut,
+    change_pool, change_provider_order, editable_provider_accounts, forget_provider_account,
+    install_rename_follower, move_provider_account, orderable, pinnable,
+    provider_accounts_revision, rename_provider_account, set_provider_order, set_strategy,
+    set_thresholds, sign_out, takes_fallback, takes_lend_only,
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{

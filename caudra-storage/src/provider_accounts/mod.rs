@@ -3,6 +3,7 @@
 
 mod active;
 pub(crate) mod health;
+mod history;
 mod migrate;
 mod store;
 
@@ -21,8 +22,9 @@ pub use active::{
 };
 pub use health::{
     StoredProviderAccountHealth, StoredQuotaWindow, delete_provider_account_health,
-    load_provider_account_health, rename_provider_account_health, save_provider_account_health,
+    load_provider_account_health, save_provider_account_health,
 };
+pub use history::{HistoryMoved, rename_provider_account_history};
 pub use migrate::{ensure_legacy_auth_migrated, migrate_legacy_auth};
 pub use store::{
     StoredProviderAccount, StoredSecret, delete_provider_account, list_provider_accounts,

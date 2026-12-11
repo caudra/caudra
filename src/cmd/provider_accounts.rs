@@ -7,6 +7,7 @@ use std::io::{self, IsTerminal, Write};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
+use caudra_config::atomic_file::Locking;
 use caudra_providers::Timeouts;
 use caudra_providers::provider_accounts::login_flow::{
     LoginInput, LoginOptions, LoginRequest, begin,
@@ -250,7 +251,7 @@ pub(super) fn rename(
     from: &ProviderAccountName,
     to: &ProviderAccountName,
 ) -> Result<()> {
-    rename_provider_account(storage, slug, from, to)?;
+    rename_provider_account(storage, slug, None, Locking::BestEffort, from, to)?;
     println!("Renamed {slug} account `{from}` to `{to}`.");
     Ok(())
 }

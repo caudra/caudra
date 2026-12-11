@@ -1063,6 +1063,17 @@ impl PoolSource for ProviderQuota {
     ) -> Result<String, PoolChangeError> {
         Err(PoolChangeError::Stale)
     }
+
+    fn rename(
+        &self,
+        _: &StateDir,
+        _: &str,
+        _: &str,
+        _: &ProviderAccountName,
+        _: &ProviderAccountName,
+    ) -> Result<String, PoolChangeError> {
+        Err(PoolChangeError::Stale)
+    }
 }
 
 fn usage(limits: Vec<UsageLimit>) -> ProviderUsage {

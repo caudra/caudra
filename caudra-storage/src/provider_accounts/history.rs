@@ -1,0 +1,327 @@
+//! What the persistent state database recorded under a provider account's
+//! name: its quota health, the spend ledger, the switches sessions made, and
+//! cache warming episodes. A rename moves all of it in one transaction, so a
+//! failed rename leaves every row where it was.
+
+use rusqlite::{Transaction, params};
+
+use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
+use crate::{StateClass, StateDir, StorageError};
+
+const RENAME_OPERATION: &str = "provider_account_rename";
+
+/// How many rows of each kind followed a rename.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryMoved {
+    pub health: usize,
+    pub usage_buckets: usize,
+    pub switches: usize,
+    pub cache_warm_episodes: usize,
+}
+
+/// Moves every row recorded under `provider`'s `from` to `to`, retrying
+/// only while another writer holds the database. A leftover health row under
+/// `to` belonged to a provider account since removed, so it gives way, and
+/// spend already under `to` adds up with the spend that moves into its
+/// buckets. A session's switch summary stays as it was shown.
+pub fn rename_provider_account_history(
+    dir: &StateDir,
+    provider: &str,
+    from: &str,
+    to: &str,
+) -> Result<HistoryMoved, StorageError> {
+    let database = SessionDatabase::open_state(&dir.for_class(StateClass::Persistent))?;
+    let not_cancelled = || false;
+    let retry = RuntimeRetry::new(None, &not_cancelled);
+    Ok(
+        database.runtime_transaction(&retry, RENAME_OPERATION, None, |transaction| {
+            move_rows(transaction, provider, from, to)
+        })?,
+    )
+}
+
+fn move_rows(
+    transaction: &Transaction<'_>,
+    provider: &str,
+    from: &str,
+    to: &str,
+) -> Result<HistoryMoved, SessionError> {
+    let health = transaction.execute(
+        "UPDATE OR REPLACE provider_account_health SET provider_account = ?3 \
+         WHERE provider = ?1 AND provider_account = ?2",
+        params![provider, from, to],
+    )?;
+    let usage_buckets = transaction.execute(
+        "INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose, \
+             ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
+             cost, priced_turns, unpriced_turns, project, worktree) \
+         SELECT bucket_start, provider, ?3, model, cwd, purpose, ephemeral, subscription, \
+             input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, \
+             unpriced_turns, project, worktree \
+         FROM usage_ledger WHERE provider = ?1 AND provider_account = ?2 \
+         ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral, \
+             subscription) \
+         DO UPDATE SET \
+             input_tokens = input_tokens + excluded.input_tokens, \
+             output_tokens = output_tokens + excluded.output_tokens, \
+             cache_creation = cache_creation + excluded.cache_creation, \
+             cache_read = cache_read + excluded.cache_read, \
+             cost = cost + excluded.cost, \
+             priced_turns = priced_turns + excluded.priced_turns, \
+             unpriced_turns = unpriced_turns + excluded.unpriced_turns",
+        params![provider, from, to],
+    )?;
+    transaction.execute(
+        "DELETE FROM usage_ledger WHERE provider = ?1 AND provider_account = ?2",
+        params![provider, from],
+    )?;
+    let switched_from = transaction.execute(
+        "UPDATE provider_account_switches SET from_provider_account = ?3 \
+         WHERE provider = ?1 AND from_provider_account = ?2",
+        params![provider, from, to],
+    )?;
+    let switched_to = transaction.execute(
+        "UPDATE provider_account_switches SET to_provider_account = ?3 \
+         WHERE provider = ?1 AND to_provider_account = ?2",
+        params![provider, from, to],
+    )?;
+    let cache_warm_episodes = transaction.execute(
+        "UPDATE cache_warm_episodes SET provider_account = ?3 \
+         WHERE provider = ?1 AND provider_account = ?2",
+        params![provider, from, to],
+    )?;
+    Ok(HistoryMoved {
+        health,
+        usage_buckets,
+        switches: switched_from + switched_to,
+        cache_warm_episodes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::cache_warming::{CacheWarmEpisode, CacheWarmLedger, EpisodeKind, EpisodeOutcome};
+    use crate::provider_account_switches::StoredProviderAccountSwitch;
+    use crate::provider_accounts::{
+        StoredProviderAccountHealth, load_provider_account_health, save_provider_account_health,
+    };
+    use crate::sessions::{SESSIONS_DB_FILE, Session};
+    use crate::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+
+    const ANTHROPIC: &str = "anthropic";
+    const OPENAI: &str = "openai";
+    const PERSONAL: &str = "personal";
+    const WORK: &str = "work";
+    const TEAM: &str = "team";
+    const MODEL: &str = "claude";
+    const CWD: &str = "/project";
+    const MODE: &str = "auto";
+    const STOP_REASON: &str = "next_request";
+    const SUMMARY: &str = "anthropic:personal hit its 5h limit; switched to anthropic:work";
+    const OBSERVED_AT: u64 = 1_767_225_600_000;
+    const INPUT: u64 = 100;
+    const COST: f64 = 0.5;
+    const MOVED: &str = "every row under the old name must move to the new one";
+    const KEPT: &str = "rows of other names and other providers must stay where they were";
+    const MERGED: &str = "spend already under the new name must add up with the spend that moves";
+
+    type TestSession = Session<Value, Value, Value>;
+
+    fn state() -> (TempDir, StateDir) {
+        let temp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        (temp, dir)
+    }
+
+    fn connection(dir: &StateDir) -> Connection {
+        Connection::open(dir.path().join(SESSIONS_DB_FILE)).unwrap()
+    }
+
+    fn health(provider: &str, provider_account: &str) -> StoredProviderAccountHealth {
+        StoredProviderAccountHealth {
+            provider: provider.into(),
+            provider_account: provider_account.into(),
+            windows: Vec::new(),
+            blocked_until: None,
+            blocked_reason: None,
+            observed_at: OBSERVED_AT,
+        }
+    }
+
+    fn spend(provider: &str, provider_account: &str) -> TurnUsage {
+        TurnUsage {
+            provider: provider.into(),
+            provider_account: provider_account.into(),
+            model: MODEL.into(),
+            cwd: CWD.into(),
+            purpose: LedgerPurpose::Chat,
+            input: INPUT,
+            output: 0,
+            cache_creation: 0,
+            cache_read: 0,
+            cost: Some(COST),
+            subscription: false,
+        }
+    }
+
+    fn episode(provider: &str, provider_account: &str) -> CacheWarmEpisode {
+        CacheWarmEpisode {
+            session_id: String::new(),
+            agent: String::new(),
+            kind: EpisodeKind::Real,
+            mode: MODE.into(),
+            provider: provider.into(),
+            provider_account: provider_account.into(),
+            model: MODEL.into(),
+            cwd: CWD.into(),
+            started_at: OBSERVED_AT,
+            ended_at: OBSERVED_AT,
+            gap_ms: None,
+            boundary: None,
+            prompt_tokens: 0,
+            warms: 1,
+            input_tokens: 0,
+            cache_read: 0,
+            cache_creation: 0,
+            warm_cost: 0.0,
+            subscription: false,
+            outcome: EpisodeOutcome::Unused,
+            next_cache_read: None,
+            saved_tokens: 0,
+            saved_cost: 0.0,
+            stop_reason: STOP_REASON.into(),
+        }
+    }
+
+    fn switch(provider: &str, from: &str, to: &str) -> StoredProviderAccountSwitch {
+        StoredProviderAccountSwitch {
+            seq: 0,
+            at_ms: OBSERVED_AT,
+            history_len: 0,
+            provider: provider.into(),
+            from_provider_account: from.into(),
+            to_provider_account: to.into(),
+            summary: SUMMARY.into(),
+        }
+    }
+
+    /// Writes one row of every kind for each `(provider, name)`.
+    fn record(dir: &StateDir, accounts: &[(&str, &str)]) {
+        let mut database = SessionDatabase::open(dir).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let ledger = UsageLedger::open(dir).unwrap();
+        let episodes = CacheWarmLedger::open(dir).unwrap();
+        for (provider, name) in accounts {
+            save_provider_account_health(dir, &health(provider, name)).unwrap();
+            ledger.record(&spend(provider, name)).unwrap();
+            episodes.record_episode(&episode(provider, name)).unwrap();
+            database
+                .insert_provider_account_switches(session.id, &[switch(provider, name, name)])
+                .unwrap();
+        }
+    }
+
+    /// `(provider, name, count)` of each table's rows, sorted, with a switch
+    /// counted once for each end that names the provider account.
+    fn names(dir: &StateDir) -> Vec<(String, String, String, i64)> {
+        let connection = connection(dir);
+        let query = "SELECT 'health', provider, provider_account, 1 FROM provider_account_health \
+             UNION ALL SELECT 'usage', provider, provider_account, input_tokens FROM usage_ledger \
+             UNION ALL SELECT 'episode', provider, provider_account, 1 FROM cache_warm_episodes \
+             UNION ALL SELECT 'switch_from', provider, from_provider_account, 1 FROM provider_account_switches \
+             UNION ALL SELECT 'switch_to', provider, to_provider_account, 1 FROM provider_account_switches \
+             ORDER BY 1, 2, 3";
+        let mut statement = connection.prepare(query).unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn rows_of(
+        rows: &[(String, String, String, i64)],
+        provider: &str,
+        name: &str,
+    ) -> Vec<(String, i64)> {
+        rows.iter()
+            .filter(|(_, row_provider, row_name, _)| row_provider == provider && row_name == name)
+            .map(|(table, _, _, count)| (table.clone(), *count))
+            .collect()
+    }
+
+    #[test]
+    fn every_row_follows_the_rename() {
+        let (_temp, dir) = state();
+        record(
+            &dir,
+            &[(ANTHROPIC, PERSONAL), (ANTHROPIC, WORK), (OPENAI, PERSONAL)],
+        );
+        let before = names(&dir);
+
+        let moved = rename_provider_account_history(&dir, ANTHROPIC, PERSONAL, TEAM).unwrap();
+
+        let after = names(&dir);
+        assert_eq!(
+            moved,
+            HistoryMoved {
+                health: 1,
+                usage_buckets: 1,
+                switches: 2,
+                cache_warm_episodes: 1,
+            }
+        );
+        assert!(rows_of(&after, ANTHROPIC, PERSONAL).is_empty(), "{MOVED}");
+        assert_eq!(
+            rows_of(&after, ANTHROPIC, TEAM),
+            rows_of(&before, ANTHROPIC, PERSONAL),
+            "{MOVED}"
+        );
+        for (provider, name) in [(ANTHROPIC, WORK), (OPENAI, PERSONAL)] {
+            assert_eq!(
+                rows_of(&after, provider, name),
+                rows_of(&before, provider, name),
+                "{KEPT}"
+            );
+        }
+    }
+
+    #[test]
+    fn leftovers_under_the_new_name_give_way_or_add_up() {
+        let (_temp, dir) = state();
+        record(&dir, &[(ANTHROPIC, PERSONAL), (ANTHROPIC, TEAM)]);
+
+        rename_provider_account_history(&dir, ANTHROPIC, PERSONAL, TEAM).unwrap();
+
+        let usage: Vec<i64> = rows_of(&names(&dir), ANTHROPIC, TEAM)
+            .into_iter()
+            .filter(|(table, _)| table == "usage")
+            .map(|(_, count)| count)
+            .collect();
+        assert_eq!(usage, [2 * i64::try_from(INPUT).unwrap()], "{MERGED}");
+        assert_eq!(load_provider_account_health(&dir).unwrap().len(), 1);
+    }
+
+    #[test_case(PERSONAL ; "a_name_with_rows")]
+    #[test_case(WORK ; "a_name_without_rows")]
+    fn a_second_run_moves_nothing(from: &str) {
+        let (_temp, dir) = state();
+        record(&dir, &[(ANTHROPIC, PERSONAL)]);
+        rename_provider_account_history(&dir, ANTHROPIC, PERSONAL, TEAM).unwrap();
+        let settled = names(&dir);
+
+        let moved = rename_provider_account_history(&dir, ANTHROPIC, from, TEAM).unwrap();
+
+        assert_eq!(moved, HistoryMoved::default());
+        assert_eq!(names(&dir), settled);
+    }
+}

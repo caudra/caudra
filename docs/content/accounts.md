@@ -52,7 +52,7 @@ caudra auth logout anthropic work
 caudra auth logout anthropic --all
 ```
 
-Sessions using a renamed account stay on it and keep its prompt cache, including sessions in other Caudra windows.
+A renamed account keeps its pin, quota readings, usage, and switch history. Sessions using it stay on it and keep its prompt cache, including sessions in other Caudra windows. A hub lends a renamed account to its nodes under the new name.
 
 `logout` deletes the account's sign-in and its quota readings. An entry in `providers.toml` stays, listed as signed out, so the next login fills it. The name can be left out when the provider has one signed-in account. Signing out of the pinned account turns Auto back on. To remove an account read from the environment, unset its variable.
 

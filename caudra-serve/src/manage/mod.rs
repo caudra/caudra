@@ -79,7 +79,7 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 63] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 64] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
@@ -106,6 +106,11 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 63] = [
     (
         Method::PATCH,
         provider_accounts::PROVIDER_PATH,
+        provider_accounts::WRITE_OPERATION,
+    ),
+    (
+        Method::POST,
+        provider_accounts::RENAME_PATH,
         provider_accounts::WRITE_OPERATION,
     ),
     (
@@ -569,6 +574,8 @@ mod tests {
     #[test_case(Method::POST, "manage/provider-accounts/refresh", "provider_accounts.refresh" ; "refresh")]
     #[test_case(Method::PATCH, "manage/provider-accounts/anthropic", "provider_accounts.write" ; "provider_accounts_change")]
     #[test_case(Method::PUT, "manage/provider-accounts/switching", "provider_accounts.write" ; "provider_accounts_across")]
+    #[test_case(Method::POST, "manage/provider-accounts/anthropic/work/rename", "provider_accounts.write" ; "provider_account_rename")]
+    #[test_case(Method::PATCH, "manage/provider-accounts/anthropic/work/rename", UNKNOWN ; "provider_account_rename_by_the_wrong_method")]
     #[test_case(Method::PATCH, "manage/provider-accounts/refresh/x", UNKNOWN ; "provider_accounts_change_too_deep")]
     #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
     #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]

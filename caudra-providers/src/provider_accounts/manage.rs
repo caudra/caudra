@@ -7,7 +7,9 @@
 //! with another process's.
 
 use std::collections::{BTreeMap, HashSet};
+use std::error::Error as StdError;
 use std::fmt::Write;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use caudra_config::atomic_file::Locking;
 use caudra_config::providers::{
@@ -19,13 +21,13 @@ use caudra_storage::provider_accounts::{
     ProviderAccountId, ProviderAccountName, ProviderAccountSelection, SavedSelection,
     delete_provider_account, delete_provider_account_health, load_provider_account,
     lock_provider_account_edits, persist_provider_account_selection, persist_saved_selection,
-    read_provider_account_selection, rename_provider_account_health,
+    read_provider_account_selection, rename_provider_account_history,
     try_read_provider_account_selections,
 };
 use caudra_storage::{StateDir, StorageError};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use super::registry::{
     PoolStatus, ProviderAccountKind, ProviderAccountStatus, follow_rename, invalidate,
@@ -178,7 +180,9 @@ impl PoolChange {
     }
 }
 
-/// Why a [`change_pool`] or [`change_provider_order`] changed nothing.
+/// Why a [`change_pool`], [`change_provider_order`] or [`rename_provider_account`]
+/// failed. Only [`Self::PartlySaved`] and [`Self::LendingKept`] leave part of the
+/// change made.
 #[derive(Debug, Error)]
 pub enum PoolChangeError {
     #[error("the provider accounts changed since they were read")]
@@ -217,6 +221,19 @@ pub enum PoolChangeError {
         "{provider} account `{name}` is not a saved account, so it cannot be lend only. Save it with `caudra auth login` first"
     )]
     NotSaved { provider: String, name: String },
+    #[error("{provider} already has an account named `{name}`. Choose another name")]
+    ProviderAccountExists { provider: String, name: String },
+    /// Everything else follows the rename, but the nodes a hub lends the
+    /// provider account to still hold it by its old name.
+    #[error(
+        "{provider} account `{from}` is now `{to}`, but the nodes this hub lent it to still name it `{from}` ({reason}). Assign `{to}` to them again"
+    )]
+    LendingKept {
+        provider: String,
+        from: String,
+        to: String,
+        reason: String,
+    },
     #[error(transparent)]
     Switching(#[from] ProviderAccountsConfigError),
     #[error(transparent)]
@@ -495,49 +512,146 @@ pub struct SignedOut {
     pub unpinned: bool,
 }
 
-/// Renames the stored credential, its quota readings, its `providers.toml`
-/// entry, and the pin on it, whichever of them exist. Conversations on it
-/// stay on it.
+/// What else on this machine names a provider account by its name: the
+/// lending a hub keeps, which `caudra-serve` owns. Told of each rename once
+/// everything else moved.
+pub trait RenameFollower: Send + Sync {
+    fn follow(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        from: &ProviderAccountName,
+        to: &ProviderAccountName,
+    ) -> Result<(), Box<dyn StdError + Send + Sync>>;
+}
+
+static RENAME_FOLLOWER: RwLock<Option<Arc<dyn RenameFollower>>> = RwLock::new(None);
+
+/// Makes `follower` follow every rename this process makes, in place of any
+/// installed before.
+pub fn install_rename_follower(follower: Arc<dyn RenameFollower>) {
+    *RENAME_FOLLOWER
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(follower);
+}
+
+fn rename_follower() -> Option<Arc<dyn RenameFollower>> {
+    RENAME_FOLLOWER
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Renames `from` everywhere this machine names it, with `expected` while
+/// the provider accounts are still at that [`provider_accounts_revision`]:
+/// the history the state database keeps under it, the pin on it, its
+/// `providers.toml` entry, the stored credential, then what a hub lends of
+/// it. Each step does nothing a second time, and each runs before the one
+/// that makes `from` unknown, so an attempt that failed midway is finished by
+/// the next. `to` is refused while any provider account goes by it, but for
+/// an entry `providers.toml` lists signed out, which a stored provider account
+/// with no entry of its own fills. Conversations on it in this process stay on
+/// it, and every other process follows at its next request. Answers the
+/// revision after.
 pub fn rename_provider_account(
     dir: &StateDir,
     provider: &str,
+    expected: Option<&str>,
+    locking: Locking,
     from: &ProviderAccountName,
     to: &ProviderAccountName,
-) -> Result<(), AgentError> {
+) -> Result<String, PoolChangeError> {
     let _edits = lock_provider_account_edits(dir)?;
-    let mut file = ProvidersFile::load().map_err(config_error)?;
-    let configured = file.get(provider).is_some_and(|definition| {
-        definition
-            .accounts
-            .iter()
-            .any(|provider_account| provider_account.name == from.as_str())
-    });
-    let stored =
-        load_provider_account(dir, &ProviderAccountId::new(provider, from.clone()))?.is_some();
-    if !configured && !stored {
-        return Err(missing(provider, from));
+    let mut file = ProvidersFile::load()?;
+    check_revision(dir, &file, expected)?;
+    let listed = |name: &ProviderAccountName| {
+        file.get(provider).is_some_and(|definition| {
+            definition
+                .accounts
+                .iter()
+                .any(|provider_account| provider_account.name == name.as_str())
+        })
+    };
+    let stored = |name: &ProviderAccountName| {
+        load_provider_account(dir, &ProviderAccountId::new(provider, name.clone()))
+            .map(|record| record.is_some())
+    };
+    let (configured, saved) = (listed(from), stored(from)?);
+    if !configured && !saved {
+        return Err(PoolChangeError::UnknownProviderAccount {
+            provider: provider.to_owned(),
+            name: from.to_string(),
+        });
     }
-    if stored {
-        caudra_storage::provider_accounts::rename_provider_account(dir, provider, from, to)?;
-        rename_provider_account_health(dir, provider, from.as_str(), to.as_str())?;
+    if from == to || stored(to)? || (configured && listed(to)) || signed_in_as(provider, to) {
+        return Err(PoolChangeError::ProviderAccountExists {
+            provider: provider.to_owned(),
+            name: to.to_string(),
+        });
     }
-    if configured {
-        file.rename_provider_account(provider, from.as_str(), to.as_str())
-            .and_then(|()| file.save())
-            .map_err(config_error)?;
-    }
-    if read_provider_account_selection(dir, provider)
-        == ProviderAccountSelection::Pinned(from.clone())
-    {
+    let moved = rename_provider_account_history(dir, provider, from.as_str(), to.as_str())?;
+    let repinned = read_provider_account_selection(dir, provider)
+        == ProviderAccountSelection::Pinned(from.clone());
+    if repinned {
         persist_provider_account_selection(
             dir,
             provider,
             &ProviderAccountSelection::Pinned(to.clone()),
         )?;
     }
+    if configured {
+        file.rename_provider_account(provider, from.as_str(), to.as_str())?;
+        file.save_with(locking)?;
+    }
+    if saved {
+        caudra_storage::provider_accounts::rename_provider_account(dir, provider, from, to)
+            .map_err(|error| match error {
+                StorageError::ProviderAccountExists(_) => PoolChangeError::ProviderAccountExists {
+                    provider: provider.to_owned(),
+                    name: to.to_string(),
+                },
+                error => error.into(),
+            })?;
+    }
     follow_rename(provider, from, to);
     invalidate(Some(provider));
-    Ok(())
+    info!(
+        %provider,
+        %from,
+        %to,
+        configured,
+        stored = saved,
+        repinned,
+        health = moved.health,
+        usage_buckets = moved.usage_buckets,
+        switches = moved.switches,
+        cache_warm_episodes = moved.cache_warm_episodes,
+        "renamed a provider account"
+    );
+    if let Some(follower) = rename_follower() {
+        follower.follow(dir, provider, from, to).map_err(|reason| {
+            PoolChangeError::LendingKept {
+                provider: provider.to_owned(),
+                from: from.to_string(),
+                to: to.to_string(),
+                reason: reason.to_string(),
+            }
+        })?;
+    }
+    Ok(provider_accounts_revision(dir, Some(&file))?)
+}
+
+/// Whether `provider`'s pool, read again now, lists a provider account named
+/// `name` that is more than an entry `providers.toml` lists signed out: a
+/// key a variable or the file holds, or one a hub lends.
+fn signed_in_as(provider: &str, name: &ProviderAccountName) -> bool {
+    invalidate(Some(provider));
+    pool_status(provider, None).is_ok_and(|pool| {
+        pool.provider_accounts.iter().any(|provider_account| {
+            provider_account.name == name.as_str()
+                && provider_account.kind != ProviderAccountKind::SignedOut
+        })
+    })
 }
 
 /// Deletes the stored credential and quota readings of `name`, leaving any
@@ -1092,9 +1206,15 @@ mod tests {
         use std::fs;
         use std::path::PathBuf;
         use std::process::Command;
+        use std::sync::Mutex;
         use std::thread;
 
+        use caudra_storage::auth::ProviderCredentials;
         use caudra_storage::paths;
+        use caudra_storage::provider_accounts::{
+            StoredProviderAccount, StoredProviderAccountHealth, StoredSecret,
+            load_provider_account_health, save_provider_account, save_provider_account_health,
+        };
 
         use super::*;
         use crate::provider_accounts::registry::select_provider_account;
@@ -1105,6 +1225,9 @@ mod tests {
         const KEY: &str = "sk-ant-test";
         const TESTS: &str = "provider_accounts::manage::tests::own_config::";
         const FILE: &str = "providers.toml";
+        const RENAMED: &str = "team";
+        const SAVED: &str = "saved";
+        const NOBODY: &str = "nobody";
         /// What the child's test harness prints once it ran the one test it
         /// names, which a misspelt name would not.
         const RAN_ONE: &str = "1 passed";
@@ -1289,6 +1412,200 @@ mod tests {
                             .iter()
                             .all(|provider_account| !provider_account.lend_only)
                     );
+                },
+            );
+        }
+
+        /// What a hub's lending would hear of each rename.
+        #[derive(Default)]
+        struct Following(Mutex<Vec<(String, String, String)>>);
+
+        impl RenameFollower for Following {
+            fn follow(
+                &self,
+                _: &StateDir,
+                provider: &str,
+                from: &ProviderAccountName,
+                to: &ProviderAccountName,
+            ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+                self.0.lock().unwrap().push((
+                    provider.to_owned(),
+                    from.to_string(),
+                    to.to_string(),
+                ));
+                Ok(())
+            }
+        }
+
+        fn name(name: &str) -> ProviderAccountName {
+            ProviderAccountName::new(name).unwrap()
+        }
+
+        fn rename(dir: &StateDir, from: &str, to: &str) -> Result<String, PoolChangeError> {
+            rename_provider_account(
+                dir,
+                PROVIDER,
+                None,
+                Locking::BestEffort,
+                &name(from),
+                &name(to),
+            )
+        }
+
+        fn save_key(dir: &StateDir, provider_account: &str) {
+            save_provider_account(
+                dir,
+                &ProviderAccountId::new(PROVIDER, name(provider_account)),
+                &StoredProviderAccount {
+                    secret: StoredSecret::ApiKey(ProviderCredentials {
+                        api_key: KEY.to_owned(),
+                        host: None,
+                        origin: None,
+                    }),
+                    identity: AccountIdentity::default(),
+                    created_at: 0,
+                },
+            )
+            .unwrap();
+        }
+
+        fn entries() -> Vec<String> {
+            ProvidersFile::load()
+                .unwrap()
+                .get(PROVIDER)
+                .map(|definition| {
+                    definition
+                        .accounts
+                        .iter()
+                        .map(|provider_account| provider_account.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        #[test]
+        fn a_rename_moves_the_entry_the_pin_the_history_and_the_lending() {
+            in_own_config(
+                "a_rename_moves_the_entry_the_pin_the_history_and_the_lending",
+                |dir| {
+                    let following = Arc::new(Following::default());
+                    install_rename_follower(Arc::clone(&following) as Arc<dyn RenameFollower>);
+                    persist_provider_account_selection(
+                        dir,
+                        PROVIDER,
+                        &ProviderAccountSelection::Pinned(name(WORK)),
+                    )
+                    .unwrap();
+                    save_provider_account_health(
+                        dir,
+                        &StoredProviderAccountHealth {
+                            provider: PROVIDER.to_owned(),
+                            provider_account: WORK.to_owned(),
+                            windows: Vec::new(),
+                            blocked_until: None,
+                            blocked_reason: None,
+                            observed_at: 0,
+                        },
+                    )
+                    .unwrap();
+                    let read = revision(dir);
+
+                    let renamed = rename_provider_account(
+                        dir,
+                        PROVIDER,
+                        Some(&read),
+                        Locking::BestEffort,
+                        &name(WORK),
+                        &name(RENAMED),
+                    )
+                    .unwrap();
+
+                    assert_eq!(renamed, revision(dir));
+                    assert_eq!(entries(), [RENAMED, PERSONAL]);
+                    assert_eq!(
+                        read_provider_account_selection(dir, PROVIDER),
+                        ProviderAccountSelection::Pinned(name(RENAMED))
+                    );
+                    let health: Vec<String> = load_provider_account_health(dir)
+                        .unwrap()
+                        .into_iter()
+                        .map(|health| health.provider_account)
+                        .collect();
+                    assert_eq!(health, [RENAMED]);
+                    assert_eq!(
+                        *following.0.lock().unwrap(),
+                        [(PROVIDER.to_owned(), WORK.to_owned(), RENAMED.to_owned())]
+                    );
+                },
+            );
+        }
+
+        /// A name another provider account goes by, stored or listed, is
+        /// refused before anything moves, as is a name no provider account has.
+        #[test]
+        fn a_rename_onto_a_name_in_use_changes_nothing() {
+            in_own_config("a_rename_onto_a_name_in_use_changes_nothing", |dir| {
+                save_key(dir, SAVED);
+                let read = revision(dir);
+
+                let refusals = [
+                    rename(dir, PERSONAL, WORK),
+                    rename(dir, WORK, WORK),
+                    rename(dir, WORK, SAVED),
+                    rename(dir, SAVED, PERSONAL),
+                    rename(dir, NOBODY, RENAMED),
+                ]
+                .map(|refused| refusal_of(refused.map(drop)));
+
+                assert_eq!(
+                    refusals.each_ref().map(Option::as_deref),
+                    [
+                        Some("ProviderAccountExists"),
+                        Some("ProviderAccountExists"),
+                        Some("ProviderAccountExists"),
+                        Some("ProviderAccountExists"),
+                        Some("UnknownProviderAccount"),
+                    ]
+                );
+                assert_eq!(revision(dir), read);
+                assert_eq!(entries(), [WORK, PERSONAL]);
+            });
+        }
+
+        /// A stored provider account renamed onto an entry `providers.toml`
+        /// lists signed out fills it, which also finishes a rename that
+        /// stopped once it renamed the entry.
+        #[test]
+        fn a_stored_provider_account_fills_an_entry_listed_signed_out() {
+            in_own_config(
+                "a_stored_provider_account_fills_an_entry_listed_signed_out",
+                |dir| {
+                    save_key(dir, SAVED);
+                    let mut file = ProvidersFile::load().unwrap();
+                    file.upsert_provider_account(
+                        PROVIDER,
+                        &ProviderAccountDef {
+                            name: RENAMED.to_owned(),
+                            api_key_env: None,
+                            fallback: false,
+                            lend_only: false,
+                        },
+                    )
+                    .unwrap();
+                    file.save().unwrap();
+
+                    rename(dir, SAVED, RENAMED).unwrap();
+
+                    let stored = |provider_account: &str| {
+                        load_provider_account(
+                            dir,
+                            &ProviderAccountId::new(PROVIDER, name(provider_account)),
+                        )
+                        .unwrap()
+                        .is_some()
+                    };
+                    assert_eq!((stored(SAVED), stored(RENAMED)), (false, true));
+                    assert_eq!(entries(), [WORK, PERSONAL, RENAMED]);
                 },
             );
         }

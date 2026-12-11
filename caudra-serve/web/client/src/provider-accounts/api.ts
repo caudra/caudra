@@ -8,6 +8,7 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 const PROVIDER_ACCOUNTS_PATH = "/manage/provider-accounts"
 const PROVIDER_ACCOUNTS_REFRESH_PATH = "/manage/provider-accounts/refresh"
 const SWITCHING_PATH = "/manage/provider-accounts/switching"
+const RENAME_SUFFIX = "/rename"
 const JSON_TYPE = "application/json"
 export const STRATEGIES = ["drain", "ordered", "paced"] as const
 export type Strategy = (typeof STRATEGIES)[number]
@@ -16,6 +17,8 @@ export type Strategy = (typeof STRATEGIES)[number]
 export const providerAccountsPath = (node: NodeId) => `${nodePrefix(node)}${PROVIDER_ACCOUNTS_PATH}`
 export const providerAccountsRefreshPath = (node: NodeId) => `${nodePrefix(node)}${PROVIDER_ACCOUNTS_REFRESH_PATH}`
 export const providerAccountPoolPath = (node: NodeId, provider: string) => `${providerAccountsPath(node)}/${encodeURIComponent(provider)}`
+export const providerAccountRenamePath = (node: NodeId, provider: string, name: string) =>
+  `${providerAccountPoolPath(node, provider)}/${encodeURIComponent(name)}${RENAME_SUFFIX}`
 export const switchingPath = (node: NodeId) => `${nodePrefix(node)}${SWITCHING_PATH}`
 
 const time = z.iso.datetime()
@@ -131,6 +134,8 @@ export interface ProviderAccountsWriter {
   change: (node: NodeId, provider: string, revision: string, patch: PoolPatch) => Promise<Changed>
   /** Sets the providers Auto moves a conversation across, first to last, while the accounts are still at `revision`. */
   changeAcross: (node: NodeId, revision: string, providers: string[]) => Promise<Changed>
+  /** Renames `provider`'s account `from` on `node` to `to`, with its pin, history, and lending, while the accounts are still at `revision`. */
+  rename: (node: NodeId, provider: string, revision: string, from: string, to: string) => Promise<Changed>
 }
 
 export function providerAccountsWriter(fetch: Fetch, storage: TokenStorage): ProviderAccountsWriter {
@@ -140,6 +145,7 @@ export function providerAccountsWriter(fetch: Fetch, storage: TokenStorage): Pro
   return {
     change: (node, provider, revision, patch) => write(providerAccountPoolPath(node, provider), "PATCH", revision, patch),
     changeAcross: (node, revision, providers) => write(switchingPath(node), "PUT", revision, { providers }),
+    rename: (node, provider, revision, from, to) => write(providerAccountRenamePath(node, provider, from), "POST", revision, { to }),
   }
 }
 
