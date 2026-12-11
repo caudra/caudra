@@ -1,0 +1,12 @@
+export const FOLDER_PATH = "Folder path"
+export const SHOW_HIDDEN = "Show hidden"
+export const NO_FOLDERS = "No folders here."
+export const HOME = "Home"
+export const NEW_FOLDER = "New folder"
+export const FOLDER_NAME = "Folder name"
+export const ADD = "Add"
+export const OPEN = "Open"
+export const PROJECT_BADGE = "Project"
+export const INIT_GIT = "Initialize a git repository"
+export const CREATE_AND = "Create and"
+export const noFolderYet = (path: string) => `No folder at ${path} yet.`

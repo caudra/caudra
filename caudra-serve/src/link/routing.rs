@@ -478,6 +478,25 @@ mod tests {
         assert!(selection.reason(&denied).is_some());
     }
 
+    #[test_case(false; "listing")]
+    #[test_case(true; "creating")]
+    fn a_paused_node_lists_folders_but_creates_none(mutation: bool) {
+        let selection = Selection::default().for_http("/folders", mutation).unwrap();
+        let paused = PolicyView {
+            revision: 1,
+            paused: true,
+            allow_new_sessions: true,
+            roots: vec![ROOT.to_owned()],
+            max_permission_mode: String::new(),
+            services: Default::default(),
+        };
+
+        assert_eq!(
+            selection.reason(&paused),
+            mutation.then(|| CONTROL_PAUSED.to_owned())
+        );
+    }
+
     #[test_case("/overview"; "overview")]
     #[test_case("/worktrees/tree/git/graph"; "worktree_route")]
     fn workbench_routes_need_the_workbench_service(path: &str) {

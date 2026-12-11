@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
 import type { Board, BoardCard } from "@/board/api"
-import { boardMarkdown, cardMarkdown } from "./markdown"
+import { boardMarkdown, cardMarkdown, cardsMarkdown } from "./markdown"
 import { NO_FILTER } from "./model"
 
 const TODO = "todo"
@@ -65,6 +65,11 @@ describe("cardMarkdown", () => {
   test("leaves out what a bare card lacks", () => {
     expect(cardMarkdown(card("Bare", "gone"), LANES)).toBe("## Bare\n")
   })
+})
+
+test("cardsMarkdown writes each card in turn, a blank line apart", () => {
+  const cards = [card("First", TODO), card("Second", DONE)]
+  expect(cardsMarkdown(cards, LANES)).toBe("## First\n\nLane: Todo\n\n## Second\n\nLane: Done\n")
 })
 
 describe("boardMarkdown", () => {
