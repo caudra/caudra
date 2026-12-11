@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use caudra_config::providers::{ProvidersConfig, resolve_api_key_env};
 use caudra_storage::auth::ProviderCredentials;
-use caudra_storage::credentials::{AccountIdentity, StoredSecret};
+use caudra_storage::provider_accounts::{AccountIdentity, StoredSecret};
 
 pub use error::{LoginError, LoginErrorKind};
 

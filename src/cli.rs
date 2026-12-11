@@ -20,13 +20,13 @@ use caudra_config::files::{self, ConfigFile};
 use caudra_config::{Feature, FeatureFlags, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::credentials::parse_credential_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
-use caudra_storage::credentials::{CredentialName, CredentialSelection};
 use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{
     MAX_ATTEMPTS, MAX_BACKLOG, MAX_COMMISSION_PAGE, MAX_CONCURRENCY, WorkState, check_request_key,
 };
+use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::version::UpdateChannel;
@@ -140,7 +140,7 @@ pub struct Cli {
         value_parser = parse_credential_override,
         global = true
     )]
-    pub credentials: Vec<(String, CredentialSelection)>,
+    pub credentials: Vec<(String, ProviderAccountSelection)>,
 
     /// Include full turn-by-turn messages in --print output
     #[arg(long)]
@@ -2171,7 +2171,7 @@ pub enum AuthAction {
         /// credential or update an existing one. A new login is named after who it signs in as,
         /// and a login under a name already stored refreshes it.
         #[arg(long, requires = "provider")]
-        name: Option<CredentialName>,
+        name: Option<ProviderAccountName>,
         /// Set up a decision model endpoint instead of a chat provider
         #[arg(long, conflicts_with_all = ["method", "hostname", "name"])]
         decision: bool,
@@ -2189,7 +2189,7 @@ pub enum AuthAction {
         provider: String,
         /// Credential to sign out of. May be left out when the provider has one.
         #[arg(conflicts_with_all = ["decision", "image", "embedding"])]
-        name: Option<CredentialName>,
+        name: Option<ProviderAccountName>,
         /// Sign out of every credential of the provider
         #[arg(long, conflicts_with_all = ["name", "decision", "image", "embedding"])]
         all: bool,
@@ -2214,14 +2214,14 @@ pub enum AuthAction {
         /// Provider slug (e.g. anthropic, openai)
         provider: String,
         /// Credential name, or `auto`
-        credential: CredentialSelection,
+        credential: ProviderAccountSelection,
     },
     /// Rename a provider credential
     Rename {
         /// Provider slug (e.g. anthropic, openai)
         provider: String,
-        from: CredentialName,
-        to: CredentialName,
+        from: ProviderAccountName,
+        to: ProviderAccountName,
     },
 }
 
@@ -3487,7 +3487,7 @@ mod tests {
             panic!("{CREDENTIAL_LOGOUT_NOT_PARSED}");
         };
         assert_eq!(provider, "anthropic");
-        assert_eq!(parsed.as_ref().map(CredentialName::as_str), name);
+        assert_eq!(parsed.as_ref().map(ProviderAccountName::as_str), name);
         assert_eq!(all, every);
     }
 
@@ -3509,9 +3509,9 @@ mod tests {
         );
     }
 
-    #[test_case("auto", CredentialSelection::Auto; "auto")]
-    #[test_case(WORK_CREDENTIAL, CredentialSelection::Pinned(CredentialName::new(WORK_CREDENTIAL).unwrap()); "pinned")]
-    fn auth_use_parses(credential: &str, expected: CredentialSelection) {
+    #[test_case("auto", ProviderAccountSelection::Auto; "auto")]
+    #[test_case(WORK_CREDENTIAL, ProviderAccountSelection::Pinned(ProviderAccountName::new(WORK_CREDENTIAL).unwrap()); "pinned")]
+    fn auth_use_parses(credential: &str, expected: ProviderAccountSelection) {
         let cli = Cli::try_parse_from(["caudra", "auth", "use", "anthropic", credential]).unwrap();
         assert!(matches!(
             cli.command,

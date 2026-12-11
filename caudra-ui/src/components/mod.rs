@@ -130,8 +130,8 @@ use caudra_providers::{
     TaskEventOrigin, compact_count,
 };
 use caudra_storage::active_endpoint::EndpointSelection;
-use caudra_storage::credentials::CredentialName;
 use caudra_storage::id::SessionId;
+use caudra_storage::provider_accounts::ProviderAccountName;
 use caudra_storage::sessions::SessionRelocation;
 use caudra_storage::version::UpdateChannel;
 use caudra_workbench::PointerShape;
@@ -1226,7 +1226,7 @@ pub enum Action {
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        credential: Option<CredentialName>,
+        credential: Option<ProviderAccountName>,
     },
     Bind(ModelPurpose, Binding),
     Unbind(ModelPurpose),

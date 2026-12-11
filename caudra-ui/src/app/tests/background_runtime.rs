@@ -1408,7 +1408,7 @@ mod ledgered_once {
             kind: EpisodeKind::Real,
             mode: ANNOUNCED.into(),
             provider: LEDGER_PROVIDER.into(),
-            credential: String::new(),
+            provider_account: String::new(),
             model: LEDGER_MODEL.into(),
             cwd: ANNOUNCED.into(),
             started_at: 1_000,

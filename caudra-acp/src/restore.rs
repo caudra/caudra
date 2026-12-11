@@ -723,8 +723,8 @@ mod tests {
     use caudra_storage::auth::now_millis;
     use caudra_storage::autopilot::StoredAutopilotEngagement;
     use caudra_storage::commission_spans::SpanKind;
-    use caudra_storage::credential_switches::StoredCredentialSwitch;
     use caudra_storage::goal_log::{GoalEvaluationOutcome, StoredGoalEvaluation};
+    use caudra_storage::provider_account_switches::StoredProviderAccountSwitch;
     use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
     use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
     use caudra_storage::tool_ledger::ToolOutcome;
@@ -1342,14 +1342,14 @@ mod tests {
         assert_eq!(replay_lines(&storage, session.id, false), plain);
     }
 
-    fn switch(history_len: usize, at_ms: u64) -> StoredCredentialSwitch {
-        StoredCredentialSwitch {
+    fn switch(history_len: usize, at_ms: u64) -> StoredProviderAccountSwitch {
+        StoredProviderAccountSwitch {
             seq: SWITCH_SEQ,
             at_ms,
             history_len,
             provider: String::new(),
-            from_credential: String::new(),
-            to_credential: String::new(),
+            from_provider_account: String::new(),
+            to_provider_account: String::new(),
             summary: SWITCHED.into(),
         }
     }

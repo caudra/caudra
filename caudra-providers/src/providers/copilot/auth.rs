@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use caudra_config::client::{HttpClient, Response};
 use caudra_storage::auth::{KeyOrigin, ProviderCredentials};
-use caudra_storage::credentials::{AccountIdentity, StoredSecret};
+use caudra_storage::provider_accounts::{AccountIdentity, StoredSecret};
 use http::Request;
 use keyring::Entry;
 use serde::Deserialize;
@@ -903,7 +903,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, VecDeque};
 
-    use caudra_storage::credentials::{CredentialId, CredentialName};
+    use caudra_storage::provider_accounts::{ProviderAccountId, ProviderAccountName};
     use test_case::test_case;
 
     use super::*;
@@ -980,7 +980,10 @@ mod tests {
         source: CredentialSource,
     ) -> ResolvedCredential {
         ResolvedCredential {
-            id: CredentialId::new(identity.slug(), CredentialName::new(CREDENTIAL).unwrap()),
+            id: ProviderAccountId::new(
+                identity.slug(),
+                ProviderAccountName::new(CREDENTIAL).unwrap(),
+            ),
             secret,
             source,
             identity: AccountIdentity::default(),

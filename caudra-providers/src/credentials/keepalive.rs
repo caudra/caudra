@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_storage::StateDir;
-use caudra_storage::credentials::list_credential_providers;
+use caudra_storage::provider_accounts::list_providers_with_accounts;
 use tracing::warn;
 
 use super::credential::CredentialSource;
@@ -42,7 +42,7 @@ pub fn start_credential_refresh() {
 async fn refresh_pass() {
     let providers = StateDir::resolve()
         .map_err(|error| error.to_string())
-        .and_then(|dir| list_credential_providers(&dir).map_err(|error| error.to_string()));
+        .and_then(|dir| list_providers_with_accounts(&dir).map_err(|error| error.to_string()));
     let mut providers = match providers {
         Ok(providers) => providers,
         Err(error) => {
@@ -91,8 +91,8 @@ mod tests {
     use std::sync::Mutex;
 
     use caudra_storage::auth::OAuthTokens;
-    use caudra_storage::credentials::{
-        AccountIdentity, CredentialId, CredentialName, CredentialSelection,
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName, ProviderAccountSelection,
     };
     use flume::Sender;
     use serde_json::Value;
@@ -160,7 +160,7 @@ mod tests {
         source: CredentialSource,
     ) -> ResolvedCredential {
         ResolvedCredential {
-            id: CredentialId::new(SLUG, CredentialName::new(name).unwrap()),
+            id: ProviderAccountId::new(SLUG, ProviderAccountName::new(name).unwrap()),
             secret,
             source,
             identity: AccountIdentity::default(),
@@ -191,7 +191,11 @@ mod tests {
             .into_iter()
             .map(|credential| slot(credential, false))
             .collect();
-        let state = SlugState::fixed(SLUG, factory, snapshot(slots, CredentialSelection::Auto));
+        let state = SlugState::fixed(
+            SLUG,
+            factory,
+            snapshot(slots, ProviderAccountSelection::Auto),
+        );
         smol::block_on(renew_pool(&state, &current()));
         renewals.renewed.lock().unwrap().clone()
     }

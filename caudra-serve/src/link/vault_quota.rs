@@ -13,7 +13,7 @@ use caudra_providers::credentials::{QUOTA_STALE, QuotaWindow, ResolvedCredential
 use caudra_providers::{AgentError, ProviderUsage, UsageLimit};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
-use caudra_storage::credentials::{CredentialId, load_credential};
+use caudra_storage::provider_accounts::{ProviderAccountId, load_provider_account};
 use serde::Serialize;
 
 use super::hub_credentials::Assignment;
@@ -230,8 +230,8 @@ impl VaultQuota {
     }
 
     fn read(&self, store: &StateDir, assignment: &Assignment) -> Outcome {
-        let id = CredentialId::new(&assignment.provider, assignment.credential.clone());
-        let credential = match load_credential(store, &id) {
+        let id = ProviderAccountId::new(&assignment.provider, assignment.credential.clone());
+        let credential = match load_provider_account(store, &id) {
             Ok(Some(stored)) => ResolvedCredential::stored_at(store.clone(), id, stored),
             Ok(None) => {
                 return Outcome::Failed {

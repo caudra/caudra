@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::client::HttpClient;
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use caudra_storage::credentials::{AccountIdentity, StoredSecret};
+use caudra_storage::provider_accounts::{AccountIdentity, StoredSecret};
 use http::Request;
 use serde::Deserialize;
 use serde_json::Value;

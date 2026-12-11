@@ -26,7 +26,7 @@ use caudra_providers::{
     model_meta,
 };
 use caudra_storage::auth::OAuthTokens;
-use caudra_storage::credentials::{AccountIdentity, CredentialId, CredentialName};
+use caudra_storage::provider_accounts::{AccountIdentity, ProviderAccountId, ProviderAccountName};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -252,7 +252,7 @@ fn requests() -> Result<Value> {
                 }
             };
             let credential = ResolvedCredential {
-                id: CredentialId::new(slug, CredentialName::new(PROBE_CREDENTIAL_NAME)?),
+                id: ProviderAccountId::new(slug, ProviderAccountName::new(PROBE_CREDENTIAL_NAME)?),
                 secret,
                 source: CredentialSource::Config,
                 identity: AccountIdentity::default(),

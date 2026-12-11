@@ -14,8 +14,9 @@ use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_serve::{HeadlessNode, LinkStore, NodeClaim, NodeLabel, pair_hub};
 use caudra_storage::StateDir;
 use caudra_storage::auth::ProviderCredentials;
-use caudra_storage::credentials::{
-    AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret, save_credential,
+use caudra_storage::provider_accounts::{
+    AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount, StoredSecret,
+    save_provider_account,
 };
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::{log, paths};
@@ -157,10 +158,10 @@ base_url = "{base_url}"
 
 /// Stores [`CANARY`] in the hub's vault as its [`PROVIDER`] credential.
 fn vault(hub_state: &StateDir) {
-    save_credential(
+    save_provider_account(
         hub_state,
-        &CredentialId::new(PROVIDER, CredentialName::new(WORK).unwrap()),
-        &StoredCredential {
+        &ProviderAccountId::new(PROVIDER, ProviderAccountName::new(WORK).unwrap()),
+        &StoredProviderAccount {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: CANARY.into(),
                 host: None,

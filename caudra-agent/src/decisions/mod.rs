@@ -1294,7 +1294,7 @@ impl Decisions {
             .iter()
             .map(|(usage, cost)| TurnUsage {
                 provider: provider.into(),
-                credential: String::new(),
+                provider_account: String::new(),
                 model: model.into(),
                 cwd: cwd.into(),
                 purpose: self.0.purpose,

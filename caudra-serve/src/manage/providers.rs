@@ -29,7 +29,7 @@ use caudra_link::control::{MAX_HUB_PROVIDER_URL_CHARS, base_url_takes};
 use caudra_providers::credentials::hub::{built_in, hub_assignments, rescreen_lent};
 use caudra_providers::credentials::{invalidate, sign_out};
 use caudra_storage::StateDir;
-use caudra_storage::credentials::list_credentials;
+use caudra_storage::provider_accounts::list_provider_accounts;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -478,7 +478,7 @@ fn listed(
     own.chain(lent)
         .chain(builtins)
         .map(|listed| Listed {
-            saved_credentials: list_credentials(state_dir, &listed.slug)
+            saved_credentials: list_provider_accounts(state_dir, &listed.slug)
                 .is_ok_and(|saved| !saved.is_empty()),
             ..listed
         })
@@ -739,7 +739,7 @@ fn keys_stay(
 }
 
 fn has_saved(state_dir: &StateDir, slug: &str) -> Result<bool, Refusal> {
-    list_credentials(state_dir, slug)
+    list_provider_accounts(state_dir, slug)
         .map(|saved| !saved.is_empty())
         .map_err(|error| Refusal::Failed(error.to_string()))
 }
@@ -841,8 +841,8 @@ async fn remove(
 /// Signs out of every credential saved for `slug`, as `caudra auth logout
 /// --all` does, answering how many there were.
 fn sign_out_all(state_dir: &StateDir, slug: &str) -> Result<usize, Refusal> {
-    let saved =
-        list_credentials(state_dir, slug).map_err(|error| Refusal::Failed(error.to_string()))?;
+    let saved = list_provider_accounts(state_dir, slug)
+        .map_err(|error| Refusal::Failed(error.to_string()))?;
     for (name, _) in &saved {
         sign_out(state_dir, slug, name).map_err(|error| Refusal::Failed(error.to_string()))?;
     }
@@ -1102,11 +1102,11 @@ mod tests {
     use caudra_link::identity::{Encoded, Locator};
     use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
     use caudra_storage::auth::ProviderCredentials;
-    use caudra_storage::credentials::{
-        AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret,
-        save_credential,
-    };
     use caudra_storage::paths::config_dir_path;
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount,
+        StoredSecret, save_provider_account,
+    };
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use reqwest::RequestBuilder;
@@ -1322,7 +1322,7 @@ strategy = "drain"
         let lending = links.hub_credentials();
         let held = Assignment {
             provider: provider.to_owned(),
-            credential: CredentialName::new(CREDENTIAL).unwrap(),
+            credential: ProviderAccountName::new(CREDENTIAL).unwrap(),
             keyless: false,
         };
         lending
@@ -1342,7 +1342,7 @@ strategy = "drain"
     }
 
     fn save_key(state_dir: &StateDir) {
-        let credential = StoredCredential {
+        let credential = StoredProviderAccount {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: KEY.to_owned(),
                 host: None,
@@ -1351,8 +1351,8 @@ strategy = "drain"
             identity: AccountIdentity::default(),
             created_at: 0,
         };
-        let name = CredentialName::new(CREDENTIAL).unwrap();
-        save_credential(state_dir, &CredentialId::new(SLUG, name), &credential).unwrap();
+        let name = ProviderAccountName::new(CREDENTIAL).unwrap();
+        save_provider_account(state_dir, &ProviderAccountId::new(SLUG, name), &credential).unwrap();
     }
 
     #[test]
@@ -1594,7 +1594,7 @@ strategy = "drain"
         assert_eq!(removed_body["credentials_deleted"], 1);
         assert!(ProvidersFile::load().unwrap().get(SLUG).is_none());
         assert!(
-            list_credentials(&node.server.state_dir, SLUG)
+            list_provider_accounts(&node.server.state_dir, SLUG)
                 .unwrap()
                 .is_empty()
         );

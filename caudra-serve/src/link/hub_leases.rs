@@ -34,10 +34,10 @@ use caudra_providers::credentials::hub::{
 };
 use caudra_providers::credentials::invalidate;
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::paths::config_dir_path;
 use caudra_storage::private_file::PrivateFile;
+use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccountHealth};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1457,7 +1457,8 @@ impl hub::HubLeases for HubLeases {
                     Some(HubAssignment {
                         hub: hub.clone(),
                         provider: credential.provider.clone(),
-                        credential: CredentialName::new(credential.credential.as_str()).ok()?,
+                        credential: ProviderAccountName::new(credential.credential.as_str())
+                            .ok()?,
                         kind: match credential.kind {
                             WireKind::Subscription => HubCredentialKind::Subscription,
                             WireKind::ApiKey => HubCredentialKind::ApiKey,
@@ -1469,7 +1470,7 @@ impl hub::HubLeases for HubLeases {
             .collect()
     }
 
-    fn held(&self, hub: &str, provider: &str, credential: &CredentialName) -> Option<Lease> {
+    fn held(&self, hub: &str, provider: &str, credential: &ProviderAccountName) -> Option<Lease> {
         self.held_at(
             &(hub.to_owned(), provider.to_owned(), credential.to_string()),
             None,
@@ -1481,7 +1482,7 @@ impl hub::HubLeases for HubLeases {
         &self,
         hub: &str,
         provider: &str,
-        credential: &CredentialName,
+        credential: &ProviderAccountName,
         rejected: Option<&str>,
     ) -> Result<Lease, AgentError> {
         let control = self.control(hub).ok_or_else(|| unreachable(hub))?;
@@ -1563,8 +1564,8 @@ impl hub::HubLeases for HubLeases {
         &self,
         hub: &str,
         provider: &str,
-        credential: &CredentialName,
-        reading: &StoredCredentialHealth,
+        credential: &ProviderAccountName,
+        reading: &StoredProviderAccountHealth,
     ) {
         let Some(control) = self.control(hub) else {
             return;
@@ -1617,8 +1618,8 @@ mod tests {
     };
     use caudra_providers::Model;
     use caudra_providers::credentials::hub::HubLeases as _;
-    use caudra_storage::credentials::CredentialName;
     use caudra_storage::paths::config_dir_path;
+    use caudra_storage::provider_accounts::ProviderAccountName;
     use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1939,8 +1940,8 @@ mod tests {
         }
     }
 
-    fn work() -> CredentialName {
-        CredentialName::new(WORK).unwrap()
+    fn work() -> ProviderAccountName {
+        ProviderAccountName::new(WORK).unwrap()
     }
 
     #[test]

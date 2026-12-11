@@ -18,7 +18,7 @@ use caudra_providers::credentials::{
     set_thresholds,
 };
 use caudra_providers::{AgentError, Timeouts};
-use caudra_storage::credentials::{CredentialName, CredentialSelection};
+use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use crossterm::event::{KeyEvent, MouseEvent};
 use tracing::warn;
 
@@ -114,7 +114,7 @@ impl App {
                 self.flash(format!(
                     "{display} requests go to {name} until Caudra exits"
                 ));
-                set_process_selection(&provider, Some(CredentialSelection::Pinned(name)));
+                set_process_selection(&provider, Some(ProviderAccountSelection::Pinned(name)));
                 self.retry_now();
                 Ok(())
             }
@@ -430,8 +430,8 @@ pub(super) fn credential_chip<'a>(
 fn follow_rename(
     routed: Option<&mut RoutedCredential>,
     provider: &str,
-    from: &CredentialName,
-    to: &CredentialName,
+    from: &ProviderAccountName,
+    to: &ProviderAccountName,
 ) {
     if let Some(credential) = routed
         .filter(|credential| credential.provider == provider && credential.name == from.as_str())
@@ -466,8 +466,8 @@ fn subscriptions(
 /// `current`, else the pinned credential, moved to the front.
 fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<CredentialStatus> {
     let pinned = match &pool.selection {
-        CredentialSelection::Pinned(name) => Some(name.as_str()),
-        CredentialSelection::Auto => None,
+        ProviderAccountSelection::Pinned(name) => Some(name.as_str()),
+        ProviderAccountSelection::Auto => None,
     };
     let lead = current.or(pinned).map(str::to_owned);
     let mut credentials = pool.credentials;
@@ -482,10 +482,10 @@ fn current_first(pool: PoolStatus, current: Option<&str>) -> Vec<CredentialStatu
     credentials
 }
 
-fn selected_message(display: &str, selection: &CredentialSelection) -> String {
+fn selected_message(display: &str, selection: &ProviderAccountSelection) -> String {
     match selection {
-        CredentialSelection::Pinned(name) => format!("{display} requests go to {name}"),
-        CredentialSelection::Auto => format!("{display} credentials switch automatically"),
+        ProviderAccountSelection::Pinned(name) => format!("{display} requests go to {name}"),
+        ProviderAccountSelection::Auto => format!("{display} credentials switch automatically"),
     }
 }
 
@@ -520,8 +520,8 @@ mod tests {
             tier: CredentialTier::Healthy,
             pool_size: 2,
         };
-        let from = CredentialName::new(PERSONAL).unwrap();
-        let to = CredentialName::new(WORK).unwrap();
+        let from = ProviderAccountName::new(PERSONAL).unwrap();
+        let to = ProviderAccountName::new(WORK).unwrap();
 
         follow_rename(Some(&mut routed), provider, &from, &to);
 
@@ -575,7 +575,7 @@ mod tests {
                 display: DISPLAY.into(),
                 pool: PoolStatus {
                     provider: PROVIDER.into(),
-                    selection: CredentialSelection::Auto,
+                    selection: ProviderAccountSelection::Auto,
                     overridden: false,
                     strategy: Default::default(),
                     switch_below: 5,

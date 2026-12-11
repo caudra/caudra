@@ -21,7 +21,6 @@ use caudra_storage::autopilot::{
     DecisionOutcome, StoredAutopilotDecision, StoredAutopilotEngagement,
 };
 use caudra_storage::cache_warming::{CacheWarmEpisode, CacheWarmLedger, HitSamples};
-use caudra_storage::credential_switches::StoredCredentialSwitch;
 use caudra_storage::deferred::{self, DeferredRow};
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::goal_log::GoalLogWrite;
@@ -30,6 +29,7 @@ use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionMutationError, PermissionOwner, PreparedPermissionMutation,
     permission_databases_shared,
 };
+use caudra_storage::provider_account_switches::StoredProviderAccountSwitch;
 #[cfg(test)]
 use caudra_storage::sessions::SESSIONS_DB_FILE;
 use caudra_storage::sessions::{
@@ -293,7 +293,7 @@ pub struct SessionWriter {
     autopilot_writes: PendingRows<AutopilotWrite>,
     goal_writes: PendingRows<GoalLogWrite>,
     engine_decisions: PendingRows<StoredEngineDecision>,
-    credential_switches: PendingRows<StoredCredentialSwitch>,
+    credential_switches: PendingRows<StoredProviderAccountSwitch>,
     warming: PendingWarming,
     passes: PendingPasses,
     listeners: Listeners,
@@ -345,7 +345,7 @@ impl SessionWriter {
         let writer_goal_writes = Arc::clone(&goal_writes);
         let engine_decisions: PendingRows<StoredEngineDecision> = Arc::default();
         let writer_engine_decisions = Arc::clone(&engine_decisions);
-        let credential_switches: PendingRows<StoredCredentialSwitch> = Arc::default();
+        let credential_switches: PendingRows<StoredProviderAccountSwitch> = Arc::default();
         let writer_credential_switches = Arc::clone(&credential_switches);
         let warming: PendingWarming = Arc::default();
         let writer_warming = Arc::clone(&warming);
@@ -607,7 +607,11 @@ impl SessionWriter {
 
     /// Keeps a credential-switch transcript row for `session_id`, on the same
     /// terms as [`Self::record_engine_decision`].
-    pub fn record_credential_switch(&self, session_id: SessionId, switch: StoredCredentialSwitch) {
+    pub fn record_credential_switch(
+        &self,
+        session_id: SessionId,
+        switch: StoredProviderAccountSwitch,
+    ) {
         self.queue_row(
             &self.credential_switches,
             session_id,
@@ -1147,7 +1151,7 @@ struct Writer {
     autopilot_writes: PendingRows<AutopilotWrite>,
     goal_writes: PendingRows<GoalLogWrite>,
     engine_decisions: PendingRows<StoredEngineDecision>,
-    credential_switches: PendingRows<StoredCredentialSwitch>,
+    credential_switches: PendingRows<StoredProviderAccountSwitch>,
     warming: PendingWarming,
     passes: PendingPasses,
     warm_ledger: Option<CacheWarmLedger>,
@@ -1454,12 +1458,12 @@ impl Writer {
     }
 
     /// Dropped with a warning on failure, like decisions.
-    fn write_credential_switches(&mut self, switches: Vec<QueuedRow<StoredCredentialSwitch>>) {
+    fn write_credential_switches(&mut self, switches: Vec<QueuedRow<StoredProviderAccountSwitch>>) {
         let Some(database) = self.decisions_database(switches.len()) else {
             return;
         };
         for QueuedRow { session_id, row } in switches {
-            if let Err(error) = database.insert_credential_switches(session_id, &[row]) {
+            if let Err(error) = database.insert_provider_account_switches(session_id, &[row]) {
                 warn!(%error, %session_id, "credential switch row write failed");
             }
         }
@@ -3186,7 +3190,7 @@ mod tests {
     fn spend(model: &str, cost: Option<f64>) -> TurnUsage {
         TurnUsage {
             provider: PROVIDER.into(),
-            credential: String::new(),
+            provider_account: String::new(),
             model: model.into(),
             cwd: CWD.into(),
             purpose: LedgerPurpose::Chat,

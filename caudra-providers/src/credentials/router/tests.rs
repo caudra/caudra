@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use caudra_storage::credentials::{AccountIdentity, CredentialId, CredentialName};
+use caudra_storage::provider_accounts::{AccountIdentity, ProviderAccountId, ProviderAccountName};
 use flume::Receiver;
 use test_case::test_case;
 
@@ -148,11 +148,11 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(credentials: &[&str], selection: CredentialSelection) -> Self {
+    fn new(credentials: &[&str], selection: ProviderAccountSelection) -> Self {
         Self::on(SLUG, credentials, selection)
     }
 
-    fn on(slug: &str, credentials: &[&str], selection: CredentialSelection) -> Self {
+    fn on(slug: &str, credentials: &[&str], selection: ProviderAccountSelection) -> Self {
         let script = Arc::new(Mutex::new(Script::default()));
         let factory_script = Arc::clone(&script);
         let factory: ProviderFactory = Arc::new(move |credential: &ResolvedCredential, _| {
@@ -286,7 +286,7 @@ fn subscription(name: &str) -> ResolvedCredential {
 
 fn subscription_on(slug: &str, name: &str) -> ResolvedCredential {
     ResolvedCredential {
-        id: CredentialId::new(slug, CredentialName::new(name).unwrap()),
+        id: ProviderAccountId::new(slug, ProviderAccountName::new(name).unwrap()),
         secret: CredentialSecret::OAuth(OAuthTokens {
             access: name.to_owned(),
             refresh: name.to_owned(),
@@ -305,8 +305,8 @@ fn identified(name: &str, subject: &str) -> CredentialSlot {
     slot(credential, false)
 }
 
-fn pinned(name: &str) -> CredentialSelection {
-    CredentialSelection::Pinned(CredentialName::new(name).unwrap())
+fn pinned(name: &str) -> ProviderAccountSelection {
+    ProviderAccountSelection::Pinned(ProviderAccountName::new(name).unwrap())
 }
 
 fn spent_reply() -> StreamResponse {
@@ -330,7 +330,7 @@ fn refusal(status: u16, retry_after: Option<Duration>) -> AgentError {
 
 #[test]
 fn a_conversation_stays_on_its_credential() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.send(SESSION).unwrap();
     assert_eq!(harness.served(), vec![PRIMARY, PRIMARY]);
@@ -339,7 +339,7 @@ fn a_conversation_stays_on_its_credential() {
 
 #[test]
 fn responses_name_the_credential_that_served_them() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     let credential = harness.send(SESSION).unwrap().credential.unwrap();
     assert_eq!(
         (
@@ -353,7 +353,7 @@ fn responses_name_the_credential_that_served_them() {
 
 #[test]
 fn quota_headers_move_a_spent_conversation() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.reply(PRIMARY, spent_reply());
     harness.send(SESSION).unwrap();
     harness.send(SESSION).unwrap();
@@ -378,7 +378,7 @@ fn quota_headers_move_a_spent_conversation() {
 #[test_case(LONG_WAIT, Failover::Switched, SECONDARY ; "long_wait_switches")]
 #[test_case(SHORT_WAIT, Failover::STAY, PRIMARY ; "short_wait_stays")]
 fn rate_limits_switch_only_when_the_wait_is_long(wait: Duration, expected: Failover, next: &str) {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     let failover = harness.failover(SESSION, &refusal(STATUS_RATE_LIMITED, Some(wait)));
     harness.send(SESSION).unwrap();
@@ -388,15 +388,15 @@ fn rate_limits_switch_only_when_the_wait_is_long(wait: Duration, expected: Failo
     );
 }
 
-#[test_case(CredentialSelection::Auto, None ; "auto_without_retry_after")]
-#[test_case(CredentialSelection::Auto, Some(SHORT_WAIT) ; "auto_with_short_retry_after")]
+#[test_case(ProviderAccountSelection::Auto, None ; "auto_without_retry_after")]
+#[test_case(ProviderAccountSelection::Auto, Some(SHORT_WAIT) ; "auto_with_short_retry_after")]
 #[test_case(pinned(PRIMARY), None ; "pinned_without_retry_after")]
 #[test_case(pinned(PRIMARY), Some(SHORT_WAIT) ; "pinned_with_short_retry_after")]
 fn xai_free_usage_exhaustion_routes_despite_healthy_weekly_quota(
-    selection: CredentialSelection,
+    selection: ProviderAccountSelection,
     retry_after: Option<Duration>,
 ) {
-    let pinned = matches!(selection, CredentialSelection::Pinned(_));
+    let pinned = matches!(selection, ProviderAccountSelection::Pinned(_));
     let harness = Harness::on(XAI_SLUG, &[PRIMARY, SECONDARY], selection);
     harness.state.health.observe(
         PRIMARY,
@@ -443,9 +443,9 @@ fn xai_free_usage_exhaustion_routes_despite_healthy_weekly_quota(
     }
 }
 
-#[test_case(CredentialSelection::Auto ; "auto")]
+#[test_case(ProviderAccountSelection::Auto ; "auto")]
 #[test_case(pinned(PRIMARY) ; "pinned")]
-fn lone_xai_free_usage_exhaustion_has_no_invented_refill(selection: CredentialSelection) {
+fn lone_xai_free_usage_exhaustion_has_no_invented_refill(selection: ProviderAccountSelection) {
     let harness = Harness::on(XAI_SLUG, &[PRIMARY], selection);
     harness.send(SESSION).unwrap();
     let error = AgentError::api(STATUS_RATE_LIMITED, FREE_USAGE_EXHAUSTED);
@@ -473,7 +473,7 @@ fn lone_xai_free_usage_exhaustion_has_no_invented_refill(selection: CredentialSe
 #[test_case(SLUG, FREE_USAGE_EXHAUSTED, None ; "other_provider_without_wait")]
 #[test_case(SLUG, FREE_USAGE_EXHAUSTED, Some(SHORT_WAIT) ; "other_provider_short_wait")]
 fn free_usage_routing_exception_is_scoped(slug: &str, body: &str, retry_after: Option<Duration>) {
-    let harness = Harness::on(slug, &[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::on(slug, &[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     let error = AgentError::Api {
         status: STATUS_RATE_LIMITED,
@@ -488,7 +488,7 @@ fn free_usage_routing_exception_is_scoped(slug: &str, body: &str, retry_after: O
 
 #[test]
 fn a_failover_is_reported_with_the_retry() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
     harness.send(SESSION).unwrap();
@@ -499,9 +499,13 @@ fn a_failover_is_reported_with_the_retry() {
     );
 }
 
-#[test_case(CredentialSelection::Auto, Failover::Switched, SECONDARY ; "auto_moves")]
+#[test_case(ProviderAccountSelection::Auto, Failover::Switched, SECONDARY ; "auto_moves")]
 #[test_case(pinned(PRIMARY), Failover::STAY, PRIMARY ; "pinned_stays")]
-fn auth_failures_move_only_in_auto(selection: CredentialSelection, expected: Failover, next: &str) {
+fn auth_failures_move_only_in_auto(
+    selection: ProviderAccountSelection,
+    expected: Failover,
+    next: &str,
+) {
     let harness = Harness::new(&[PRIMARY, SECONDARY], selection);
     harness.send(SESSION).unwrap();
     let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
@@ -514,7 +518,7 @@ fn auth_failures_move_only_in_auto(selection: CredentialSelection, expected: Fai
 
 #[test]
 fn a_lone_credential_keeps_serving_after_a_refusal() {
-    let harness = Harness::new(&[PRIMARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
     harness.send(SESSION).unwrap();
@@ -552,7 +556,7 @@ fn a_spent_pinned_credential_offers_the_others() {
 
 #[test]
 fn a_subagent_starts_on_its_sessions_credential() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     let now_ms = now_millis();
     harness
         .state
@@ -567,7 +571,7 @@ fn a_subagent_starts_on_its_sessions_credential() {
 
 #[test]
 fn a_selection_moves_the_conversation_at_its_next_request() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.state.replace_snapshot(snapshot(
         vec![
@@ -586,7 +590,7 @@ fn a_selection_moves_the_conversation_at_its_next_request() {
 
 #[test]
 fn an_idle_conversation_turns_cold() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     harness
         .state
@@ -609,8 +613,8 @@ fn rerouted(result: Result<StreamResponse, AgentError>) -> Reroute {
 
 #[test]
 fn a_spent_provider_moves_the_conversation_to_the_next_one() {
-    let away = Harness::on(AWAY_SLUG, &[PRIMARY], CredentialSelection::Auto);
-    let home = Harness::on(HOME_SLUG, &[PRIMARY], CredentialSelection::Auto).across(
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
+    let home = Harness::on(HOME_SLUG, &[PRIMARY], ProviderAccountSelection::Auto).across(
         HOME_MODEL,
         &[HOME_MODEL, AWAY_MODEL],
         &[&away],
@@ -637,9 +641,9 @@ fn a_spent_provider_moves_the_conversation_to_the_next_one() {
 
 #[test]
 fn a_spent_provider_with_nowhere_to_go_keeps_the_conversation() {
-    let away = Harness::on(AWAY_SLUG, &[PRIMARY], CredentialSelection::Auto);
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
     away.observe(PRIMARY, SPENT_PERCENT);
-    let home = Harness::on(HOME_SLUG, &[PRIMARY], CredentialSelection::Auto).across(
+    let home = Harness::on(HOME_SLUG, &[PRIMARY], ProviderAccountSelection::Auto).across(
         HOME_MODEL,
         &[HOME_MODEL, AWAY_MODEL],
         &[&away],
@@ -654,7 +658,7 @@ fn a_spent_provider_with_nowhere_to_go_keeps_the_conversation() {
 
 #[test]
 fn a_pinned_provider_is_never_left() {
-    let away = Harness::on(AWAY_SLUG, &[PRIMARY], CredentialSelection::Auto);
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
     let home = Harness::on(HOME_SLUG, &[PRIMARY], pinned(PRIMARY)).across(
         HOME_MODEL,
         &[HOME_MODEL, AWAY_MODEL],
@@ -670,8 +674,8 @@ fn a_pinned_provider_is_never_left() {
 
 #[test]
 fn a_low_provider_moves_only_at_a_cold_point() {
-    let away = Harness::on(AWAY_SLUG, &[PRIMARY], CredentialSelection::Auto);
-    let home = Harness::on(HOME_SLUG, &[PRIMARY], CredentialSelection::Auto).across(
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
+    let home = Harness::on(HOME_SLUG, &[PRIMARY], ProviderAccountSelection::Auto).across(
         HOME_MODEL,
         &[HOME_MODEL, AWAY_MODEL],
         &[&away],
@@ -702,9 +706,9 @@ fn a_low_provider_moves_only_at_a_cold_point() {
 
 #[test]
 fn a_moved_conversation_returns_home_at_a_cold_point() {
-    let home = Harness::on(HOME_SLUG, &[PRIMARY], CredentialSelection::Auto);
+    let home = Harness::on(HOME_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
     home.observe(PRIMARY, LOW_PERCENT);
-    let away = Harness::on(AWAY_SLUG, &[PRIMARY], CredentialSelection::Auto).across(
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto).across(
         HOME_MODEL,
         &[HOME_MODEL, AWAY_MODEL],
         &[&home],
@@ -727,13 +731,13 @@ fn a_moved_conversation_returns_home_at_a_cold_point() {
     );
 }
 
-#[test_case(CredentialSelection::Auto, true ; "auto_moves")]
+#[test_case(ProviderAccountSelection::Auto, true ; "auto_moves")]
 #[test_case(pinned(PRIMARY), false ; "pinned_stays")]
 fn a_long_rate_limit_on_the_last_subscription_moves_providers(
-    selection: CredentialSelection,
+    selection: ProviderAccountSelection,
     moves: bool,
 ) {
-    let away = Harness::on(AWAY_SLUG, &[PRIMARY], CredentialSelection::Auto);
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
     let home = Harness::on(HOME_SLUG, &[PRIMARY], selection).across(
         HOME_MODEL,
         &[HOME_MODEL, AWAY_MODEL],
@@ -751,7 +755,7 @@ fn a_long_rate_limit_on_the_last_subscription_moves_providers(
 
 #[test]
 fn list_models_asks_every_signed_in_credential() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     let models = smol::block_on(harness.router.list_models()).unwrap();
     assert!(models.is_empty());
     assert_eq!(harness.state.built_instances().len(), 2);
@@ -759,7 +763,7 @@ fn list_models_asks_every_signed_in_credential() {
 
 #[test]
 fn a_warm_stays_on_the_lineage_credential_and_keeps_it_warm() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     let warmer = harness.warmer(SESSION).unwrap();
     harness
@@ -791,13 +795,13 @@ fn a_warm_stays_on_the_lineage_credential_and_keeps_it_warm() {
 
 #[test]
 fn a_conversation_with_no_lineage_has_nothing_to_warm() {
-    let harness = Harness::new(&[PRIMARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
     assert!(harness.warmer(SESSION).is_none());
 }
 
 #[test]
 fn a_credential_nearly_out_of_quota_is_not_warmed() {
-    let harness = Harness::new(&[PRIMARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     let warmer = harness.warmer(SESSION).unwrap();
     harness.observe(PRIMARY, NEARLY_SPENT_PERCENT);
@@ -818,13 +822,13 @@ fn a_credential_nearly_out_of_quota_is_not_warmed() {
 
 #[test]
 fn a_rename_elsewhere_keeps_the_conversation_on_its_credential() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.state.replace_snapshot(snapshot(
         vec![
             identified(PRIMARY, PRIMARY),
             identified(SECONDARY, SECONDARY),
         ],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     ));
     harness.send(SESSION).unwrap();
     harness.state.replace_snapshot(snapshot(
@@ -832,7 +836,7 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_credential() {
             identified(RENAMED, PRIMARY),
             identified(SECONDARY, SECONDARY),
         ],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     ));
 
     let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
@@ -860,13 +864,13 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_credential() {
 
 #[test]
 fn an_ambiguous_rename_is_not_followed() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.state.replace_snapshot(snapshot(
         vec![
             identified(PRIMARY, PRIMARY),
             identified(SECONDARY, SECONDARY),
         ],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     ));
     harness.send(SESSION).unwrap();
     harness.state.replace_snapshot(snapshot(
@@ -875,7 +879,7 @@ fn an_ambiguous_rename_is_not_followed() {
             identified(TWIN, PRIMARY),
             identified(SECONDARY, SECONDARY),
         ],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     ));
 
     let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
@@ -891,7 +895,7 @@ fn follow_rename_moves_lineage_failures_and_health() {
     let harness = Harness::on(
         RENAME_SLUG,
         &[PRIMARY, SECONDARY],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     );
     register_pool(Arc::clone(&harness.state));
     harness.send(SESSION).unwrap();
@@ -900,8 +904,8 @@ fn follow_rename_moves_lineage_failures_and_health() {
 
     follow_rename(
         RENAME_SLUG,
-        &CredentialName::new(PRIMARY).unwrap(),
-        &CredentialName::new(RENAMED).unwrap(),
+        &ProviderAccountName::new(PRIMARY).unwrap(),
+        &ProviderAccountName::new(RENAMED).unwrap(),
     );
 
     let renamed = slot(subscription_on(RENAME_SLUG, RENAMED), false);
@@ -921,13 +925,13 @@ fn follow_rename_moves_lineage_failures_and_health() {
 
 #[test]
 fn reload_auth_skips_credentials_that_left_the_pool() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.script.lock().unwrap().gone.push(PRIMARY.to_owned());
 
     harness.state.replace_snapshot(snapshot(
         vec![slot(subscription(SECONDARY), false)],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     ));
 
     assert!(smol::block_on(harness.router.reload_auth_if_changed()).is_ok());
@@ -939,19 +943,19 @@ fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
     let assignment = HubAssignment {
         hub: HUB.to_owned(),
         provider: SLUG.to_owned(),
-        credential: CredentialName::new(LENT).unwrap(),
+        credential: ProviderAccountName::new(LENT).unwrap(),
         kind: HubCredentialKind::Subscription,
     };
     let mut slots = with_hub_slot(Vec::new(), &assignment, lease);
     slots.push(slot(subscription(PRIMARY), false));
-    snapshot(slots, CredentialSelection::Auto)
+    snapshot(slots, ProviderAccountSelection::Auto)
 }
 
 /// A hub that goes offline leaves its credential with nothing lent, so the
 /// conversation on it and every new one go to the node's own credential.
 #[test]
 fn an_offline_hub_moves_its_conversations_to_the_nodes_own_credential() {
-    let harness = Harness::new(&[PRIMARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
     let lease = Lease::Access(OAuthTokens {
         access: LENT.to_owned(),
         refresh: String::new(),
@@ -977,25 +981,25 @@ fn lend_only(name: &str) -> CredentialSlot {
 
 #[test]
 fn a_conversation_leaves_a_credential_made_lend_only() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     harness.state.replace_snapshot(snapshot(
         vec![lend_only(PRIMARY), slot(subscription(SECONDARY), false)],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     ));
     harness.send(SESSION).unwrap();
     harness.send(OTHER_SESSION).unwrap();
     assert_eq!(harness.served(), vec![PRIMARY, SECONDARY, SECONDARY]);
 }
 
-#[test_case(vec![lend_only(PRIMARY), lend_only(SECONDARY)], CredentialSelection::Auto, EVERY_LEND_ONLY ; "every_credential")]
+#[test_case(vec![lend_only(PRIMARY), lend_only(SECONDARY)], ProviderAccountSelection::Auto, EVERY_LEND_ONLY ; "every_credential")]
 #[test_case(vec![slot(subscription(PRIMARY), false), lend_only(SECONDARY)], pinned(SECONDARY), PINNED_LEND_ONLY ; "a_pinned_credential")]
 fn a_lend_only_credential_never_serves_this_machine(
     slots: Vec<CredentialSlot>,
-    selection: CredentialSelection,
+    selection: ProviderAccountSelection,
     expected: &str,
 ) {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.state.replace_snapshot(snapshot(slots, selection));
 
     let refused = harness.send(SESSION).unwrap_err().to_string();
@@ -1009,13 +1013,13 @@ fn a_lend_only_credential_never_serves_this_machine(
 /// it lasts.
 #[test]
 fn a_warm_follows_a_credential_in_and_out_of_lend_only() {
-    let harness = Harness::new(&[PRIMARY, SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
     let armed = harness.warmer(SESSION).unwrap();
     let pool = |primary: CredentialSlot| {
         snapshot(
             vec![primary, slot(subscription(SECONDARY), false)],
-            CredentialSelection::Auto,
+            ProviderAccountSelection::Auto,
         )
     };
 
@@ -1037,10 +1041,10 @@ fn a_warm_follows_a_credential_in_and_out_of_lend_only() {
 
 #[test]
 fn list_models_skips_a_lend_only_credential() {
-    let harness = Harness::new(&[SECONDARY], CredentialSelection::Auto);
+    let harness = Harness::new(&[SECONDARY], ProviderAccountSelection::Auto);
     harness.state.replace_snapshot(snapshot(
         vec![lend_only(PRIMARY), slot(subscription(SECONDARY), false)],
-        CredentialSelection::Auto,
+        ProviderAccountSelection::Auto,
     ));
 
     smol::block_on(harness.router.list_models()).unwrap();
@@ -1061,7 +1065,7 @@ fn a_provider_with_only_lend_only_credentials_is_not_built() {
     let state = Arc::new(SlugState::fixed(
         SLUG,
         factory,
-        snapshot(vec![lend_only(PRIMARY)], CredentialSelection::Auto),
+        snapshot(vec![lend_only(PRIMARY)], ProviderAccountSelection::Auto),
     ));
 
     let refused = RoutedProvider::with_state(state, Timeouts::default())

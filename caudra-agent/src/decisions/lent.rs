@@ -90,8 +90,8 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::active_endpoint::EndpointSelection;
     use caudra_storage::auth::save_decision_credentials;
-    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
     use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
+    use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccountHealth};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -122,7 +122,7 @@ mod tests {
             Vec::new()
         }
 
-        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &ProviderAccountName) -> Option<Lease> {
             None
         }
 
@@ -130,7 +130,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &CredentialName,
+            _: &ProviderAccountName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Err(AgentError::Config {
@@ -138,7 +138,14 @@ mod tests {
             })
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
+        fn report_quota(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ProviderAccountName,
+            _: &StoredProviderAccountHealth,
+        ) {
+        }
 
         fn lent_endpoints(&self) -> LentEndpoints {
             LentEndpoints {

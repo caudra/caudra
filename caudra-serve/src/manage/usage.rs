@@ -200,7 +200,7 @@ async fn report(
             worktree: params.worktree,
             purpose: params.purpose,
             model: qualified(params.model.as_deref(), "model")?,
-            credential: qualified(params.credential.as_deref(), "credential")?,
+            provider_account: qualified(params.credential.as_deref(), "credential")?,
         },
     };
     read(state, StateClass::Persistent, move |database| {
@@ -448,7 +448,7 @@ mod tests {
     fn covered_turn() -> TurnUsage {
         TurnUsage {
             provider: PROVIDER.into(),
-            credential: String::new(),
+            provider_account: String::new(),
             model: MODEL.into(),
             cwd: PROJECT.into(),
             purpose: LedgerPurpose::Chat,

@@ -18,11 +18,11 @@ use caudra_config::providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::OAuthTokens;
-use caudra_storage::credentials::{
-    CredentialId, CredentialName, StoredCredentialHealth, StoredSecret, list_credential_providers,
-    list_credentials, load_credential,
-};
 use caudra_storage::log::HIDDEN_URL;
+use caudra_storage::provider_accounts::{
+    ProviderAccountId, ProviderAccountName, StoredProviderAccountHealth, StoredSecret,
+    list_provider_accounts, list_providers_with_accounts, load_provider_account,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -57,7 +57,7 @@ pub enum HubCredentialKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultCredential {
     pub provider: String,
-    pub credential: CredentialName,
+    pub credential: ProviderAccountName,
     pub kind: HubCredentialKind,
     /// A digest of an API key and its host, which moves when the key is
     /// replaced, so the hub withdraws what it lent of the old one.
@@ -80,10 +80,10 @@ pub fn leasable(provider: &str, secret: &StoredSecret) -> bool {
 pub fn stored_leasable(
     dir: &StateDir,
     provider: &str,
-    credential: &CredentialName,
+    credential: &ProviderAccountName,
 ) -> Result<bool, AgentError> {
     Ok(
-        load_credential(dir, &CredentialId::new(provider, credential.clone()))?
+        load_provider_account(dir, &ProviderAccountId::new(provider, credential.clone()))?
             .is_none_or(|stored| leasable(provider, &stored.secret)),
     )
 }
@@ -190,7 +190,7 @@ pub fn define_hub_providers(defined: Vec<CustomProvider>) -> HashSet<String> {
 pub struct HubAssignment {
     pub hub: String,
     pub provider: String,
-    pub credential: CredentialName,
+    pub credential: ProviderAccountName,
     pub kind: HubCredentialKind,
 }
 
@@ -228,7 +228,7 @@ pub trait HubLeases: Send + Sync {
     fn assigned(&self) -> Vec<HubAssignment>;
 
     /// The lease held now, without asking the hub.
-    fn held(&self, hub: &str, provider: &str, credential: &CredentialName) -> Option<Lease>;
+    fn held(&self, hub: &str, provider: &str, credential: &ProviderAccountName) -> Option<Lease>;
 
     /// Asks the hub for a lease. `rejected` is the access token a provider
     /// refused. Blocks, so async code calls it off the runtime's workers.
@@ -236,7 +236,7 @@ pub trait HubLeases: Send + Sync {
         &self,
         hub: &str,
         provider: &str,
-        credential: &CredentialName,
+        credential: &ProviderAccountName,
         rejected: Option<&str>,
     ) -> Result<Lease, AgentError>;
 
@@ -245,8 +245,8 @@ pub trait HubLeases: Send + Sync {
         &self,
         hub: &str,
         provider: &str,
-        credential: &CredentialName,
-        reading: &StoredCredentialHealth,
+        credential: &ProviderAccountName,
+        reading: &StoredProviderAccountHealth,
     );
 
     /// The decision and embedding endpoints the managing hub lends now.
@@ -457,7 +457,7 @@ pub(crate) fn hub_leases() -> Option<Arc<dyn HubLeases>> {
 /// no key. A Copilot token signs in to a subscription just as a login does.
 pub fn vault(dir: &StateDir) -> Result<Vec<VaultCredential>, AgentError> {
     let mut listed = Vec::new();
-    let stored = list_credential_providers(dir)?;
+    let stored = list_providers_with_accounts(dir)?;
     let config = ProvidersConfig::load();
     let mut keyless: Vec<&String> = config
         .providers
@@ -472,7 +472,7 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultCredential>, AgentError> {
         .map(|(slug, _)| slug)
         .collect();
     keyless.sort();
-    if let Ok(credential) = CredentialName::new(KEYLESS_CREDENTIAL) {
+    if let Ok(credential) = ProviderAccountName::new(KEYLESS_CREDENTIAL) {
         listed.extend(keyless.into_iter().map(|provider| VaultCredential {
             provider: provider.clone(),
             credential: credential.clone(),
@@ -482,7 +482,7 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultCredential>, AgentError> {
         }));
     }
     for provider in stored {
-        for (credential, stored) in list_credentials(dir, &provider)? {
+        for (credential, stored) in list_provider_accounts(dir, &provider)? {
             let (kind, key_digest) = match &stored.secret {
                 StoredSecret::OAuth(_) => (HubCredentialKind::Subscription, None),
                 StoredSecret::ApiKey(credentials) => {
@@ -530,7 +530,7 @@ pub fn key_digest(key: &str, host: Option<&str>) -> String {
 pub fn lend(
     dir: &StateDir,
     provider: &str,
-    credential: &CredentialName,
+    credential: &ProviderAccountName,
     rejected: Option<&str>,
 ) -> Result<Option<Lease>, AgentError> {
     let refresh: Option<Refresh> = match provider {
@@ -541,7 +541,7 @@ pub fn lend(
     };
     lend_with(
         dir,
-        &CredentialId::new(provider, credential.clone()),
+        &ProviderAccountId::new(provider, credential.clone()),
         rejected,
         refresh,
     )
@@ -549,11 +549,11 @@ pub fn lend(
 
 fn lend_with(
     dir: &StateDir,
-    id: &CredentialId,
+    id: &ProviderAccountId,
     rejected: Option<&str>,
     refresh: Option<Refresh>,
 ) -> Result<Option<Lease>, AgentError> {
-    let Some(stored) = load_credential(dir, id)? else {
+    let Some(stored) = load_provider_account(dir, id)? else {
         return Ok(None);
     };
     if !leasable(&id.provider, &stored.secret) {
@@ -596,7 +596,9 @@ mod tests {
 
     use caudra_config::providers::{base_url_env_var, custom_provider_def, save_custom_provider};
     use caudra_storage::auth::{KeyOrigin, ProviderCredentials};
-    use caudra_storage::credentials::{AccountIdentity, StoredCredential, save_credential};
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, StoredProviderAccount, save_provider_account,
+    };
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -639,8 +641,8 @@ mod tests {
     static REFRESHES: AtomicUsize = AtomicUsize::new(0);
     static REFRESH_LOG: OnceLock<PathBuf> = OnceLock::new();
 
-    fn stored(secret: StoredSecret) -> StoredCredential {
-        StoredCredential {
+    fn stored(secret: StoredSecret) -> StoredProviderAccount {
+        StoredProviderAccount {
             secret,
             identity: AccountIdentity::default(),
             created_at: CREATED_AT,
@@ -664,13 +666,13 @@ mod tests {
         })
     }
 
-    fn saved(provider: &str, secret: StoredSecret) -> (TempDir, StateDir, CredentialName) {
+    fn saved(provider: &str, secret: StoredSecret) -> (TempDir, StateDir, ProviderAccountName) {
         let temp = TempDir::new().unwrap();
         let dir = StateDir::from_path(temp.path().to_path_buf());
-        let name = CredentialName::new(CREDENTIAL).unwrap();
-        save_credential(
+        let name = ProviderAccountName::new(CREDENTIAL).unwrap();
+        save_provider_account(
             &dir,
-            &CredentialId::new(provider, name.clone()),
+            &ProviderAccountId::new(provider, name.clone()),
             &stored(secret),
         )
         .unwrap();
@@ -792,7 +794,7 @@ mod tests {
     #[test]
     fn many_nodes_rejecting_one_token_renew_it_once() {
         let (_temp, dir, name) = saved(anthropic::PROVIDER, oauth());
-        let id = CredentialId::new(anthropic::PROVIDER, name);
+        let id = ProviderAccountId::new(anthropic::PROVIDER, name);
 
         let leases: Vec<Option<Lease>> = thread::scope(|scope| {
             let asking: Vec<_> = (0..NODES)
@@ -834,9 +836,9 @@ mod tests {
     /// provider refused [`ACCESS`].
     fn lend_as_a_node(dir: &Path) -> Option<Lease> {
         let state = StateDir::from_path(dir.to_path_buf());
-        let id = CredentialId::new(
+        let id = ProviderAccountId::new(
             anthropic::PROVIDER,
-            CredentialName::new(CREDENTIAL).unwrap(),
+            ProviderAccountName::new(CREDENTIAL).unwrap(),
         );
         lend_with(&state, &id, Some(ACCESS), Some(logged_refresh)).unwrap()
     }
@@ -872,7 +874,7 @@ mod tests {
 
         let own = refresh_from_storage(
             &dir,
-            &CredentialId::new(anthropic::PROVIDER, name),
+            &ProviderAccountId::new(anthropic::PROVIDER, name),
             RefreshReason::for_rejected(&rejected),
             logged_refresh,
         )
@@ -904,7 +906,7 @@ mod tests {
     fn a_credential_the_hub_does_not_store_lends_nothing() {
         let (_temp, dir, _) = saved(KEY_PROVIDER, key());
 
-        let missing = CredentialName::new(MISSING).unwrap();
+        let missing = ProviderAccountName::new(MISSING).unwrap();
         assert_eq!(lend(&dir, KEY_PROVIDER, &missing, None).unwrap(), None);
     }
 
@@ -951,14 +953,14 @@ mod tests {
         );
         define_hub_providers(vec![CustomProvider::of(HUB_SLUG, &defined).unwrap()]);
         let lent = ResolvedCredential {
-            id: CredentialId::new(HUB_SLUG, CredentialName::new(CREDENTIAL).unwrap()),
+            id: ProviderAccountId::new(HUB_SLUG, ProviderAccountName::new(CREDENTIAL).unwrap()),
             secret: CredentialSecret::ApiKey {
                 key: KEY.into(),
                 host: None,
             },
             source: CredentialSource::Hub {
                 hub: HUB_SLUG.into(),
-                credential: CredentialName::new(CREDENTIAL).unwrap(),
+                credential: ProviderAccountName::new(CREDENTIAL).unwrap(),
             },
             identity: AccountIdentity::default(),
         };

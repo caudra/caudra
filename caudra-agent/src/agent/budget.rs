@@ -317,7 +317,7 @@ async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
     let state = ledger.state.clone();
     let row = TurnUsage {
         provider: provider.clone(),
-        credential: credential.clone().unwrap_or_default(),
+        provider_account: credential.clone().unwrap_or_default(),
         model: model.clone(),
         cwd: ledger.cwd.clone(),
         purpose: *purpose,

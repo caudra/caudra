@@ -1,8 +1,8 @@
-//! Credential-switch transcript rows: when routing moved a session's requests
-//! from one credential of a provider to another, kept for display only and never
+//! Provider account switch transcript rows: when routing moved a session's
+//! requests from one account of a provider to another, kept for display only and never
 //! sent to the model. Rows belong to a session and go with it through the
 //! schema's cascade. Each session keeps its newest
-//! [`MAX_CREDENTIAL_SWITCHES_PER_SESSION`], a session rewrite keeps them, and a
+//! [`MAX_PROVIDER_ACCOUNT_SWITCHES_PER_SESSION`], a session rewrite keeps them, and a
 //! fork starts with none.
 
 use rusqlite::{Row, Transaction, TransactionBehavior, params};
@@ -11,15 +11,17 @@ use crate::id::SessionId;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
 
 /// Rows each session keeps. An insert past it drops the oldest.
-pub const MAX_CREDENTIAL_SWITCHES_PER_SESSION: usize = 1000;
-const CREDENTIAL_SWITCH_COLUMNS: &str =
-    "seq, at, history_len, provider, from_credential, to_credential, summary";
-const SEQ_FIELD: &str = "credential_switches.seq";
-const AT_FIELD: &str = "credential_switches.at";
-const HISTORY_LEN_FIELD: &str = "credential_switches.history_len";
-const LIMIT_FIELD: &str = "credential_switches.limit";
+pub const MAX_PROVIDER_ACCOUNT_SWITCHES_PER_SESSION: usize = 1000;
+const PROVIDER_ACCOUNT_SWITCH_COLUMNS: &str =
+    "seq, at, history_len, provider, from_provider_account, to_provider_account, summary";
+const SEQ_FIELD: &str = "provider_account_switches.seq";
+const AT_FIELD: &str = "provider_account_switches.at";
+const HISTORY_LEN_FIELD: &str = "provider_account_switches.history_len";
+const LIMIT_FIELD: &str = "provider_account_switches.limit";
 
-pub(crate) const TABLE: &str = r#"
+/// What schema 67 created. Schema 82 renames the table and its two
+/// `credential` columns in place.
+pub(crate) const TABLE_V67: &str = r#"
 CREATE TABLE credential_switches (
     session_id      BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     seq             INTEGER NOT NULL CHECK(seq > 0),
@@ -32,7 +34,7 @@ CREATE TABLE credential_switches (
     PRIMARY KEY(session_id, seq)
 ) STRICT, WITHOUT ROWID;
 "#;
-/// What schema 31 created, while credentials were still accounts. Frozen so
+/// What schema 31 created. Frozen so
 /// replaying history rebuilds the shape of the day.
 pub(crate) const TABLE_V31: &str = r#"
 CREATE TABLE account_switches (
@@ -48,9 +50,9 @@ CREATE TABLE account_switches (
 ) STRICT, WITHOUT ROWID;
 "#;
 
-/// One credential-switch transcript row.
+/// One provider account switch transcript row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredCredentialSwitch {
+pub struct StoredProviderAccountSwitch {
     /// Assigned by the store on insert, ignored on input.
     pub seq: u64,
     /// Unix milliseconds.
@@ -59,19 +61,19 @@ pub struct StoredCredentialSwitch {
     /// row on restore.
     pub history_len: usize,
     pub provider: String,
-    pub from_credential: String,
-    pub to_credential: String,
+    pub from_provider_account: String,
+    pub to_provider_account: String,
     pub summary: String,
 }
 
 impl SessionDatabase {
     /// Appends `switches` in order after the session's newest, then drops its
-    /// oldest past [`MAX_CREDENTIAL_SWITCHES_PER_SESSION`] in the same
+    /// oldest past [`MAX_PROVIDER_ACCOUNT_SWITCHES_PER_SESSION`] in the same
     /// transaction.
-    pub fn insert_credential_switches(
+    pub fn insert_provider_account_switches(
         &self,
         session_id: SessionId,
-        switches: &[StoredCredentialSwitch],
+        switches: &[StoredProviderAccountSwitch],
     ) -> Result<(), SessionError> {
         if switches.is_empty() {
             return Ok(());
@@ -81,9 +83,9 @@ impl SessionDatabase {
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
         {
             let mut insert = transaction.prepare(&format!(
-                "INSERT INTO credential_switches (session_id, {CREDENTIAL_SWITCH_COLUMNS}) \
+                "INSERT INTO provider_account_switches (session_id, {PROVIDER_ACCOUNT_SWITCH_COLUMNS}) \
                  SELECT ?1, coalesce(max(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7 \
-                 FROM credential_switches WHERE session_id = ?1"
+                 FROM provider_account_switches WHERE session_id = ?1"
             ))?;
             for switch in switches {
                 insert.execute(params![
@@ -91,19 +93,19 @@ impl SessionDatabase {
                     to_i64(switch.at_ms, AT_FIELD)?,
                     to_i64(switch.history_len, HISTORY_LEN_FIELD)?,
                     switch.provider,
-                    switch.from_credential,
-                    switch.to_credential,
+                    switch.from_provider_account,
+                    switch.to_provider_account,
                     switch.summary,
                 ])?;
             }
         }
         transaction.execute(
-            "DELETE FROM credential_switches WHERE session_id = ?1 AND seq <= (\
-                 SELECT seq FROM credential_switches WHERE session_id = ?1 \
+            "DELETE FROM provider_account_switches WHERE session_id = ?1 AND seq <= (\
+                 SELECT seq FROM provider_account_switches WHERE session_id = ?1 \
                  ORDER BY seq DESC LIMIT 1 OFFSET ?2)",
             params![
                 session_id,
-                to_i64(MAX_CREDENTIAL_SWITCHES_PER_SESSION, LIMIT_FIELD)?
+                to_i64(MAX_PROVIDER_ACCOUNT_SWITCHES_PER_SESSION, LIMIT_FIELD)?
             ],
         )?;
         transaction.commit()?;
@@ -111,12 +113,12 @@ impl SessionDatabase {
     }
 
     /// A session's rows, oldest first.
-    pub fn load_credential_switches(
+    pub fn load_provider_account_switches(
         &self,
         session_id: SessionId,
-    ) -> Result<Vec<StoredCredentialSwitch>, SessionError> {
+    ) -> Result<Vec<StoredProviderAccountSwitch>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
-            "SELECT {CREDENTIAL_SWITCH_COLUMNS} FROM credential_switches WHERE session_id = ?1 \
+            "SELECT {PROVIDER_ACCOUNT_SWITCH_COLUMNS} FROM provider_account_switches WHERE session_id = ?1 \
              ORDER BY seq"
         ))?;
         let mut rows = statement.query(params![session_id.as_bytes().as_slice()])?;
@@ -128,14 +130,14 @@ impl SessionDatabase {
     }
 }
 
-fn read_switch(row: &Row<'_>) -> Result<StoredCredentialSwitch, SessionError> {
-    Ok(StoredCredentialSwitch {
+fn read_switch(row: &Row<'_>) -> Result<StoredProviderAccountSwitch, SessionError> {
+    Ok(StoredProviderAccountSwitch {
         seq: from_i64(row.get(0)?, SEQ_FIELD)?,
         at_ms: from_i64(row.get(1)?, AT_FIELD)?,
         history_len: from_i64_usize(row.get(2)?, HISTORY_LEN_FIELD)?,
         provider: row.get(3)?,
-        from_credential: row.get(4)?,
-        to_credential: row.get(5)?,
+        from_provider_account: row.get(4)?,
+        to_provider_account: row.get(5)?,
         summary: row.get(6)?,
     })
 }
@@ -162,8 +164,8 @@ mod tests {
     const EXTRA_SWITCHES: usize = 2;
     const ROUND_TRIPS: &str = "rows must load whole, in order, with store-assigned seqs";
     const TRIM_KEEPS_NEWEST: &str = "an insert must keep only the session's newest rows";
-    const REWRITE_KEEPS_ROWS: &str = "saving a session must keep its credential switches";
-    const CASCADE: &str = "credential switches must go with their session";
+    const REWRITE_KEEPS_ROWS: &str = "saving a session must keep its provider_account switches";
+    const CASCADE: &str = "provider_account switches must go with their session";
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -176,22 +178,28 @@ mod tests {
         (temp, database, session.id)
     }
 
-    fn switch(from_credential: &str, to_credential: &str) -> StoredCredentialSwitch {
-        StoredCredentialSwitch {
+    fn switch(
+        from_provider_account: &str,
+        to_provider_account: &str,
+    ) -> StoredProviderAccountSwitch {
+        StoredProviderAccountSwitch {
             seq: IGNORED_SEQ,
             at_ms: AT_MS,
             history_len: HISTORY_LEN,
             provider: PROVIDER.into(),
-            from_credential: from_credential.into(),
-            to_credential: to_credential.into(),
+            from_provider_account: from_provider_account.into(),
+            to_provider_account: to_provider_account.into(),
             summary: SUMMARY.into(),
         }
     }
 
-    fn numbered(switches: &[StoredCredentialSwitch], first: u64) -> Vec<StoredCredentialSwitch> {
+    fn numbered(
+        switches: &[StoredProviderAccountSwitch],
+        first: u64,
+    ) -> Vec<StoredProviderAccountSwitch> {
         (first..)
             .zip(switches)
-            .map(|(seq, switch)| StoredCredentialSwitch {
+            .map(|(seq, switch)| StoredProviderAccountSwitch {
                 seq,
                 ..switch.clone()
             })
@@ -204,14 +212,14 @@ mod tests {
         let written = [switch(PERSONAL, WORK), switch(WORK, PERSONAL)];
 
         database
-            .insert_credential_switches(session_id, &written[..1])
+            .insert_provider_account_switches(session_id, &written[..1])
             .unwrap();
         database
-            .insert_credential_switches(session_id, &written[1..])
+            .insert_provider_account_switches(session_id, &written[1..])
             .unwrap();
 
         assert_eq!(
-            database.load_credential_switches(session_id).unwrap(),
+            database.load_provider_account_switches(session_id).unwrap(),
             numbered(&written, FIRST_SEQ),
             "{ROUND_TRIPS}"
         );
@@ -220,17 +228,19 @@ mod tests {
     #[test]
     fn an_insert_keeps_only_the_newest_switches() {
         let (_temp, database, session_id) = open();
-        let written =
-            vec![switch(PERSONAL, WORK); MAX_CREDENTIAL_SWITCHES_PER_SESSION + EXTRA_SWITCHES];
+        let written = vec![
+            switch(PERSONAL, WORK);
+            MAX_PROVIDER_ACCOUNT_SWITCHES_PER_SESSION + EXTRA_SWITCHES
+        ];
 
         database
-            .insert_credential_switches(session_id, &written)
+            .insert_provider_account_switches(session_id, &written)
             .unwrap();
 
-        let kept = database.load_credential_switches(session_id).unwrap();
+        let kept = database.load_provider_account_switches(session_id).unwrap();
         assert_eq!(
             kept.len(),
-            MAX_CREDENTIAL_SWITCHES_PER_SESSION,
+            MAX_PROVIDER_ACCOUNT_SWITCHES_PER_SESSION,
             "{TRIM_KEEPS_NEWEST}"
         );
         assert_eq!(
@@ -245,7 +255,7 @@ mod tests {
         let (_temp, mut database, session_id) = open();
         let written = [switch(PERSONAL, WORK)];
         database
-            .insert_credential_switches(session_id, &written)
+            .insert_provider_account_switches(session_id, &written)
             .unwrap();
         let mut session = database.load::<Value, Value, Value>(session_id).unwrap();
         session.push_message(json!({"role": "user", "content": []}));
@@ -253,7 +263,7 @@ mod tests {
         database.save(&session, None).unwrap();
 
         assert_eq!(
-            database.load_credential_switches(session_id).unwrap(),
+            database.load_provider_account_switches(session_id).unwrap(),
             numbered(&written, FIRST_SEQ),
             "{REWRITE_KEEPS_ROWS}"
         );
@@ -263,14 +273,14 @@ mod tests {
     fn deleting_a_session_removes_its_switches() {
         let (_temp, mut database, session_id) = open();
         database
-            .insert_credential_switches(session_id, &[switch(PERSONAL, WORK)])
+            .insert_provider_account_switches(session_id, &[switch(PERSONAL, WORK)])
             .unwrap();
 
         database.delete(session_id, None).unwrap();
 
         assert!(
             database
-                .load_credential_switches(session_id)
+                .load_provider_account_switches(session_id)
                 .unwrap()
                 .is_empty(),
             "{CASCADE}"

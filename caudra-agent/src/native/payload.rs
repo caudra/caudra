@@ -463,7 +463,7 @@ wire_struct!(WireCacheWarmEpisode from CacheWarmEpisode {
     mode: String,
     provider: String,
     #[serde(rename = "account")]
-    credential: String,
+    provider_account: String,
     model: String,
     cwd: String,
     started_at: u64,

@@ -84,9 +84,9 @@ use caudra_link::{
     WIRE_VERSION,
 };
 use caudra_storage::StateDir;
-use caudra_storage::credentials::CredentialName;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::id::{NodeId, SessionId};
+use caudra_storage::provider_accounts::ProviderAccountName;
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
 use futures_util::FutureExt;
@@ -1076,7 +1076,7 @@ impl LinkHub {
         let (links, node) = (Arc::clone(self), id.to_owned());
         tokio::spawn(blocking(move || {
             let _in_flight = in_flight;
-            let Ok(credential) = CredentialName::new(credential) else {
+            let Ok(credential) = ProviderAccountName::new(credential) else {
                 return;
             };
             let allowed = hub_credentials::managed_in(&links, &node)

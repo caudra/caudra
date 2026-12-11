@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use caudra_config::ModelPolicy;
 use caudra_config::providers::ProvidersConfig;
-use caudra_storage::credentials::CredentialSelection;
+use caudra_storage::provider_accounts::ProviderAccountSelection;
 
 use super::policy::{self, Assessment, Candidate};
 use super::registry::{PoolSnapshot, SlugState, peer_state, percent};
@@ -144,8 +144,8 @@ pub(crate) fn subscription_standing(
         .iter()
         .filter(|slot| slot.billing().is_subscription())
         .filter(|slot| match &snapshot.selection {
-            CredentialSelection::Auto => true,
-            CredentialSelection::Pinned(name) => slot.name == *name,
+            ProviderAccountSelection::Auto => true,
+            ProviderAccountSelection::Pinned(name) => slot.name == *name,
         })
         .collect();
     if subscriptions.is_empty() {
@@ -197,7 +197,7 @@ pub(crate) struct Departure<'a> {
 pub(crate) fn worth_weighing(departure: &Departure, cross: &CrossRoute) -> bool {
     let state = departure.state;
     let snapshot = state.snapshot();
-    if matches!(snapshot.selection, CredentialSelection::Pinned(_)) {
+    if matches!(snapshot.selection, ProviderAccountSelection::Pinned(_)) {
         return false;
     }
     let Some((tier, _)) =
@@ -218,7 +218,7 @@ pub(crate) fn worth_weighing(departure: &Departure, cross: &CrossRoute) -> bool 
 pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute> {
     let state = departure.state;
     let snapshot = state.snapshot();
-    if matches!(snapshot.selection, CredentialSelection::Pinned(_)) {
+    if matches!(snapshot.selection, ProviderAccountSelection::Pinned(_)) {
         return None;
     }
     let now_ms = state.now_ms();

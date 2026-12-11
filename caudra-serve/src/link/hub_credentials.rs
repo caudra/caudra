@@ -37,9 +37,9 @@ use caudra_providers::credentials::hub::{
 };
 use caudra_providers::credentials::login_flow::{LoginRequest, Subscription};
 use caudra_storage::auth::now_millis;
-use caudra_storage::credentials::CredentialName;
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
+use caudra_storage::provider_accounts::ProviderAccountName;
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -126,7 +126,7 @@ pub(super) const NODES_AT_ONCE: usize = 4;
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Assignment {
     pub provider: String,
-    pub credential: CredentialName,
+    pub credential: ProviderAccountName,
     #[serde(default, skip_serializing_if = "is_false")]
     pub keyless: bool,
 }
@@ -1521,11 +1521,11 @@ fn may_lend(
     id: &str,
     provider: &str,
     credential: &str,
-) -> Result<(CredentialName, Locator), &'static str> {
+) -> Result<(ProviderAccountName, Locator), &'static str> {
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGING);
     };
-    let name = match CredentialName::new(credential) {
+    let name = match ProviderAccountName::new(credential) {
         Ok(name)
             if links
                 .hub_credentials

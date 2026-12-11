@@ -253,7 +253,7 @@ mod tests {
     use test_case::test_case;
 
     use caudra_storage::auth::OAuthTokens;
-    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
+    use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccountHealth};
 
     use super::*;
     use crate::credentials::hub::{
@@ -276,12 +276,12 @@ mod tests {
             vec![HubAssignment {
                 hub: HUB.to_owned(),
                 provider: PROVIDER.to_owned(),
-                credential: CredentialName::new(HUB_CREDENTIAL).unwrap(),
+                credential: ProviderAccountName::new(HUB_CREDENTIAL).unwrap(),
                 kind: HubCredentialKind::Subscription,
             }]
         }
 
-        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &ProviderAccountName) -> Option<Lease> {
             Some(Lease::Access(OAuthTokens {
                 access: LENT_ACCESS.to_owned(),
                 refresh: String::new(),
@@ -294,13 +294,20 @@ mod tests {
             &self,
             hub: &str,
             provider: &str,
-            credential: &CredentialName,
+            credential: &ProviderAccountName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Ok(self.held(hub, provider, credential).unwrap())
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
+        fn report_quota(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ProviderAccountName,
+            _: &StoredProviderAccountHealth,
+        ) {
+        }
     }
 
     /// Image generation over a hub's subscription signs with what the hub

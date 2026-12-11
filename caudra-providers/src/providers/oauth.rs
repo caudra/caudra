@@ -5,9 +5,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_storage::StateDir;
 use caudra_storage::auth::OAuthTokens;
-use caudra_storage::credentials::{
-    CredentialId, CredentialName, StoredSecret, load_credential, save_credential_tokens_locked,
-    try_lock_credential,
+use caudra_storage::provider_accounts::{
+    ProviderAccountId, ProviderAccountName, StoredSecret, load_provider_account,
+    save_provider_account_tokens_locked, try_lock_provider_account,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -45,17 +45,17 @@ impl<'a> RefreshReason<'a> {
 pub(crate) enum CredentialStore {
     Local {
         storage: StateDir,
-        id: CredentialId,
+        id: ProviderAccountId,
     },
     Hub {
         hub: String,
         provider: String,
-        credential: CredentialName,
+        credential: ProviderAccountName,
     },
 }
 
 impl CredentialStore {
-    pub(crate) fn new(storage: StateDir, id: CredentialId) -> Self {
+    pub(crate) fn new(storage: StateDir, id: ProviderAccountId) -> Self {
         Self::Local { storage, id }
     }
 
@@ -121,7 +121,7 @@ impl CredentialStore {
 
     pub(crate) fn reload(&self) -> Result<CredentialSecret, AgentError> {
         match self {
-            Self::Local { storage, id } => load_credential(storage, id)?
+            Self::Local { storage, id } => load_provider_account(storage, id)?
                 .map(|credential| credential.secret.into())
                 .ok_or_else(|| AgentError::Config {
                     message: format!(
@@ -154,7 +154,7 @@ fn hub_unreachable(hub: &str) -> AgentError {
 
 pub(crate) fn refresh_from_storage(
     storage: &StateDir,
-    credential: &CredentialId,
+    credential: &ProviderAccountId,
     reason: RefreshReason<'_>,
     refresh: impl Fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>,
 ) -> Result<OAuthTokens, AgentError> {
@@ -166,7 +166,7 @@ pub(crate) fn refresh_from_storage(
 
     let started = Instant::now();
     loop {
-        let Some(_lock) = try_lock_credential(storage, credential)? else {
+        let Some(_lock) = try_lock_provider_account(storage, credential)? else {
             if started.elapsed() >= LOCK_WAIT_TIMEOUT {
                 return Err(AgentError::Config {
                     message: format!("timed out waiting for another {credential} OAuth refresh"),
@@ -208,7 +208,7 @@ pub(crate) fn refresh_from_storage(
                 format!("{credential} OAuth refresh returned the rejected access token"),
             ));
         }
-        save_credential_tokens_locked(storage, credential, &fresh)?;
+        save_provider_account_tokens_locked(storage, credential, &fresh)?;
         return Ok(fresh);
     }
 }
@@ -233,11 +233,12 @@ pub(crate) fn unsigned_jwt(claims: &Value) -> String {
 
 fn load_tokens(
     storage: &StateDir,
-    credential: &CredentialId,
+    credential: &ProviderAccountId,
 ) -> Result<Option<OAuthTokens>, AgentError> {
-    let stored = load_credential(storage, credential).map_err(|error| AgentError::Config {
-        message: format!("failed to read {credential} OAuth credentials: {error}"),
-    })?;
+    let stored =
+        load_provider_account(storage, credential).map_err(|error| AgentError::Config {
+            message: format!("failed to read {credential} OAuth credentials: {error}"),
+        })?;
     Ok(stored.and_then(|stored| match stored.secret {
         StoredSecret::OAuth(tokens) => Some(tokens),
         StoredSecret::ApiKey(_) => None,
@@ -259,8 +260,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use caudra_storage::auth::now_millis;
-    use caudra_storage::credentials::{
-        AccountIdentity, CredentialName, StoredCredential, save_credential,
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountName, StoredProviderAccount, save_provider_account,
     };
     use tempfile::TempDir;
 
@@ -270,15 +271,15 @@ mod tests {
     const CREDENTIAL: &str = "personal";
     const CREATED_AT: u64 = 1_767_225_600_000;
 
-    fn credential() -> CredentialId {
-        CredentialId::new(PROVIDER, CredentialName::new(CREDENTIAL).unwrap())
+    fn credential() -> ProviderAccountId {
+        ProviderAccountId::new(PROVIDER, ProviderAccountName::new(CREDENTIAL).unwrap())
     }
 
     fn save_tokens(storage: &StateDir, tokens: &OAuthTokens) {
-        save_credential(
+        save_provider_account(
             storage,
             &credential(),
-            &StoredCredential {
+            &StoredProviderAccount {
                 secret: StoredSecret::OAuth(tokens.clone()),
                 identity: AccountIdentity::default(),
                 created_at: CREATED_AT,
@@ -342,7 +343,9 @@ mod tests {
     fn a_credential_stored_at_a_root_renews_into_that_root() {
         let (_temp, storage) = storage();
         save_tokens(&storage, &tokens("old", "old-refresh", 0));
-        let stored = load_credential(&storage, &credential()).unwrap().unwrap();
+        let stored = load_provider_account(&storage, &credential())
+            .unwrap()
+            .unwrap();
         let resolved = ResolvedCredential::stored_at(storage.clone(), credential(), stored);
         let renewed = CredentialStore::for_credential(&resolved)
             .unwrap()
@@ -358,7 +361,7 @@ mod tests {
 
         assert_eq!(renewed.access, "new");
         assert!(matches!(
-            load_credential(&storage, &credential()).unwrap().unwrap().secret,
+            load_provider_account(&storage, &credential()).unwrap().unwrap().secret,
             StoredSecret::OAuth(saved) if saved.access == "new"
         ));
     }

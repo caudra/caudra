@@ -126,7 +126,9 @@ fn config_error(message: String) -> AgentError {
 #[cfg(test)]
 mod tests {
     use caudra_config::decisions::CopilotHost;
-    use caudra_storage::credentials::{AccountIdentity, CredentialId, CredentialName};
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName,
+    };
     use test_case::test_case;
 
     use super::sign_in;
@@ -147,7 +149,7 @@ mod tests {
         source: CredentialSource,
     ) -> ResolvedCredential {
         ResolvedCredential {
-            id: CredentialId::new(provider, CredentialName::new("default").unwrap()),
+            id: ProviderAccountId::new(provider, ProviderAccountName::new("default").unwrap()),
             secret: CredentialSecret::ApiKey {
                 key: TOKEN.into(),
                 host: host.map(str::to_owned),

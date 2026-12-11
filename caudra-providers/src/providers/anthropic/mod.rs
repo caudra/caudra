@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use caudra_config::client::{HttpClient, RequestTimeoutExt, Response};
 use caudra_storage::auth::OAuthTokens;
-use caudra_storage::credentials::AccountIdentity;
 use caudra_storage::log::{outcome, target};
+use caudra_storage::provider_accounts::AccountIdentity;
 use flume::Sender;
 use futures_lite::io::{AsyncBufReadExt, BufReader};
 use http::Request;

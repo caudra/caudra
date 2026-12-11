@@ -1719,7 +1719,7 @@ fn a_session_holding_only_permission_grants_still_restores() {
 fn ledger_turn(cwd: &str) -> TurnUsage {
     TurnUsage {
         provider: LEDGER_PROVIDER.into(),
-        credential: String::new(),
+        provider_account: String::new(),
         model: LEDGER_MODEL.into(),
         cwd: cwd.into(),
         purpose: LedgerPurpose::Chat,

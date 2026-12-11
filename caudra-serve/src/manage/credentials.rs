@@ -34,7 +34,7 @@ use caudra_providers::credentials::{
 };
 use caudra_providers::{AgentError, ProviderUsage, Timeouts};
 use caudra_storage::auth::now_millis;
-use caudra_storage::credentials::{CredentialSelection, SavedSelection};
+use caudra_storage::provider_accounts::{ProviderAccountSelection, SavedSelection};
 use caudra_storage::{StateDir, StorageError};
 use futures_lite::future;
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -597,7 +597,7 @@ async fn list(State(state): State<Arc<NodeState>>) -> Response {
 /// change overwrite them.
 fn unread(error: PoolChangeError) -> Response {
     match error {
-        PoolChangeError::Selection(StorageError::CredentialsBusy) => {
+        PoolChangeError::Selection(StorageError::ProviderAccountsBusy) => {
             refused(StatusCode::SERVICE_UNAVAILABLE, BUSY, BUSY_KIND)
         }
         error => {
@@ -779,7 +779,7 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
                 WRITE_FAILED_KIND,
             )
         }
-        PoolChangeError::Selection(StorageError::CredentialsBusy) => {
+        PoolChangeError::Selection(StorageError::ProviderAccountsBusy) => {
             refused(StatusCode::SERVICE_UNAVAILABLE, BUSY, BUSY_KIND)
         }
         PoolChangeError::Selection(error) => {
@@ -837,8 +837,8 @@ fn listing(
         .filter(|pool| !pool.pool.credentials.is_empty())
         .map(|ProviderPool { display, pool }| {
             let pinned = match &pool.selection {
-                CredentialSelection::Pinned(name) => Some(name.as_str()),
-                CredentialSelection::Auto => None,
+                ProviderAccountSelection::Pinned(name) => Some(name.as_str()),
+                ProviderAccountSelection::Auto => None,
             };
             let effective_selection = pool
                 .credentials
@@ -979,7 +979,7 @@ mod tests {
 
     use caudra_providers::Billing;
     use caudra_providers::credentials::WindowKind;
-    use caudra_storage::credentials::{AccountIdentity, CredentialName};
+    use caudra_storage::provider_accounts::{AccountIdentity, ProviderAccountName};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::{Value, json};
@@ -1209,7 +1209,7 @@ mod tests {
         }
     }
 
-    fn pool(selection: CredentialSelection, credentials: Vec<CredentialStatus>) -> PoolStatus {
+    fn pool(selection: ProviderAccountSelection, credentials: Vec<CredentialStatus>) -> PoolStatus {
         PoolStatus {
             provider: PROVIDER.to_owned(),
             selection,
@@ -1326,7 +1326,7 @@ mod tests {
 
     fn with_hub_credential() -> Vec<PoolStatus> {
         vec![pool(
-            CredentialSelection::Auto,
+            ProviderAccountSelection::Auto,
             vec![
                 credential(
                     SUBSCRIPTION,
@@ -1348,7 +1348,7 @@ mod tests {
 
     fn both_kinds() -> Vec<PoolStatus> {
         vec![pool(
-            CredentialSelection::Auto,
+            ProviderAccountSelection::Auto,
             vec![
                 credential(
                     SUBSCRIPTION,
@@ -1435,7 +1435,7 @@ mod tests {
             CredentialKind::HubSubscription,
             CredentialTier::Healthy,
         );
-        let (server, was_asked) = serving(vec![pool(CredentialSelection::Auto, vec![lent])]);
+        let (server, was_asked) = serving(vec![pool(ProviderAccountSelection::Auto, vec![lent])]);
         let token = server.device_token();
 
         let reply = server.send(
@@ -1556,7 +1556,7 @@ mod tests {
         let pools = vec![ProviderPool {
             display: DISPLAY.to_owned(),
             pool: pool(
-                CredentialSelection::Auto,
+                ProviderAccountSelection::Auto,
                 vec![CredentialStatus {
                     observed_at: NOW_MS,
                     read_at,
@@ -1584,7 +1584,7 @@ mod tests {
             ..reading()
         };
         let (server, was_asked, was_told, _) =
-            telling(vec![pool(CredentialSelection::Auto, vec![own, lent])]);
+            telling(vec![pool(ProviderAccountSelection::Auto, vec![own, lent])]);
         let token = server.device_token();
 
         let reply = server.send(
@@ -1604,7 +1604,7 @@ mod tests {
     #[test]
     fn a_reading_lists_each_window_and_its_age() {
         let pinned = pool(
-            CredentialSelection::Pinned(CredentialName::new(SUBSCRIPTION).unwrap()),
+            ProviderAccountSelection::Pinned(ProviderAccountName::new(SUBSCRIPTION).unwrap()),
             vec![reading()],
         );
 
@@ -1621,7 +1621,7 @@ mod tests {
             provider: PROVIDER.to_owned(),
             name: DISPLAY.to_owned(),
             auto: false,
-            selection: CredentialSelection::Auto.to_string(),
+            selection: ProviderAccountSelection::Auto.to_string(),
             effective_selection: SUBSCRIPTION.to_owned(),
             overridden: false,
             locked_by: None,
@@ -1691,7 +1691,7 @@ mod tests {
     fn a_provider_without_credentials_is_left_out() {
         let empty = ProviderPool {
             display: DISPLAY.to_owned(),
-            pool: pool(CredentialSelection::Auto, Vec::new()),
+            pool: pool(ProviderAccountSelection::Auto, Vec::new()),
         };
 
         assert!(listing(vec![empty], &BTreeMap::new(), NOW_MS).is_empty());
@@ -1813,7 +1813,8 @@ mod tests {
     /// reaches it only once it runs without one.
     #[test]
     fn a_selection_the_process_overrides_applies_at_restart() {
-        let pinned = CredentialSelection::Pinned(CredentialName::new(SUBSCRIPTION).unwrap());
+        let pinned =
+            ProviderAccountSelection::Pinned(ProviderAccountName::new(SUBSCRIPTION).unwrap());
         let managed = Managed::start(vec![PoolStatus {
             overridden: true,
             ..pool(pinned, both_kinds().remove(0).credentials)
@@ -1919,7 +1920,7 @@ mod tests {
                 name: SUBSCRIPTION.to_owned(),
                 exhausted: true,
             }),
-            ..pool(CredentialSelection::Auto, vec![reading()])
+            ..pool(ProviderAccountSelection::Auto, vec![reading()])
         };
 
         let listed = listing(

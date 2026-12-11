@@ -56,8 +56,8 @@ use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
 use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
 use caudra_providers::credentials::{parse_credential_overrides, set_process_selection};
 use caudra_serve::install_hub_choices;
-use caudra_storage::credentials::{CredentialSelection, ensure_legacy_auth_migrated};
 use caudra_storage::paths;
+use caudra_storage::provider_accounts::{ProviderAccountSelection, ensure_legacy_auth_migrated};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
@@ -100,7 +100,7 @@ impl HeldToExit {
 
 /// `CAUDRA_CREDENTIAL` first, so a `--credential` for the same provider wins. Both
 /// hold for this process only.
-fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result<()> {
+fn apply_credential_overrides(flags: &[(String, ProviderAccountSelection)]) -> Result<()> {
     let from_env = match env::var(CREDENTIAL_ENV) {
         Ok(specs) => parse_credential_overrides(&specs)
             .with_context(|| format!("invalid {CREDENTIAL_ENV}"))?,

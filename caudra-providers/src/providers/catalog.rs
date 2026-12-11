@@ -16,7 +16,7 @@ use serde_json::Value;
 use tracing::debug;
 
 use caudra_storage::StateDir;
-use caudra_storage::credentials::{StoredSecret, list_credentials};
+use caudra_storage::provider_accounts::{StoredSecret, list_provider_accounts};
 
 use caudra_storage::thinking::ReasoningOptions;
 
@@ -94,7 +94,7 @@ impl ProviderData {
     /// The key of the first stored credential, for discovery and listings. A
     /// provider instance signs with the credential it was built for instead.
     pub fn load_key_from_storage(&self, state_dir: &StateDir) -> Option<String> {
-        list_credentials(state_dir, &self.slug)
+        list_provider_accounts(state_dir, &self.slug)
             .ok()?
             .into_iter()
             .find_map(|(_, credential)| match credential.secret {
@@ -778,9 +778,9 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_storage::auth::ProviderCredentials;
-    use caudra_storage::credentials::{
-        AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret,
-        save_credential,
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount,
+        StoredSecret, save_provider_account,
     };
     use serde_json::json;
 
@@ -2148,10 +2148,10 @@ mod tests {
     #[test]
     fn catalog_all_models_filters_keyless_providers() {
         let (_tmp, state_dir) = temp_state_dir();
-        save_credential(
+        save_provider_account(
             &state_dir,
-            &CredentialId::new("keyed", CredentialName::new("default").unwrap()),
-            &StoredCredential {
+            &ProviderAccountId::new("keyed", ProviderAccountName::new("default").unwrap()),
+            &StoredProviderAccount {
                 secret: StoredSecret::ApiKey(ProviderCredentials {
                     api_key: "sk-abc123".into(),
                     host: None,

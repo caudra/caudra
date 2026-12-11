@@ -13,7 +13,9 @@ use caudra_providers::credentials::{
     CredentialExhaustion, CredentialKind, CredentialStatus, CredentialTier, PoolStatus,
     QuotaWindow, SelectionMode, pinnable,
 };
-use caudra_storage::credentials::{AccountIdentity, CredentialName, CredentialSelection};
+use caudra_storage::provider_accounts::{
+    AccountIdentity, ProviderAccountName, ProviderAccountSelection,
+};
 use caudra_workbench::keys::list_end;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -146,20 +148,20 @@ pub enum CredentialsAction {
     Copy(String),
     /// `retry` cuts the wait of a request a spent credential holds up.
     Select {
-        selection: CredentialSelection,
+        selection: ProviderAccountSelection,
         retry: bool,
     },
     /// For the rest of this process only, as `--credential` would.
-    UseForRun(CredentialName),
+    UseForRun(ProviderAccountName),
     /// `None` adds a credential; a name signs in to that one again.
-    SignIn(Option<CredentialName>),
+    SignIn(Option<ProviderAccountName>),
     Rename {
-        from: CredentialName,
-        to: CredentialName,
+        from: ProviderAccountName,
+        to: ProviderAccountName,
     },
-    Remove(CredentialName),
+    Remove(ProviderAccountName),
     Move {
-        name: CredentialName,
+        name: ProviderAccountName,
         offset: isize,
     },
     Strategy(SwitchStrategy),
@@ -246,9 +248,9 @@ impl PickerItem for CredentialRow {
 }
 
 enum CardChoice {
-    Pin(CredentialName),
+    Pin(ProviderAccountName),
     Auto,
-    ForRun(CredentialName),
+    ForRun(ProviderAccountName),
     Wait,
     Browse,
     OtherModel,
@@ -544,7 +546,7 @@ impl CredentialsModal {
         }
         if AUTO_KEY.matches(event) {
             return CredentialsAction::Select {
-                selection: CredentialSelection::Auto,
+                selection: ProviderAccountSelection::Auto,
                 retry: false,
             };
         }
@@ -654,7 +656,7 @@ impl CredentialsModal {
                 match row.signed_out {
                     true => CredentialsAction::SignIn(Some(name)),
                     false => CredentialsAction::Select {
-                        selection: CredentialSelection::Pinned(name),
+                        selection: ProviderAccountSelection::Pinned(name),
                         retry: false,
                     },
                 }
@@ -680,11 +682,11 @@ impl CredentialsModal {
                 self.close();
                 match row.choice {
                     CardChoice::Pin(name) => CredentialsAction::Select {
-                        selection: CredentialSelection::Pinned(name),
+                        selection: ProviderAccountSelection::Pinned(name),
                         retry: true,
                     },
                     CardChoice::Auto => CredentialsAction::Select {
-                        selection: CredentialSelection::Auto,
+                        selection: ProviderAccountSelection::Auto,
                         retry: true,
                     },
                     CardChoice::ForRun(name) => CredentialsAction::UseForRun(name),
@@ -827,7 +829,10 @@ impl CredentialsModal {
             self.back_to_list();
             return CredentialsAction::Consumed;
         }
-        match (CredentialName::new(&from), CredentialName::new(&typed)) {
+        match (
+            ProviderAccountName::new(&from),
+            ProviderAccountName::new(&typed),
+        ) {
             (Ok(from), Ok(to)) => {
                 self.back_to_list();
                 CredentialsAction::Rename { from, to }
@@ -948,8 +953,8 @@ impl Overlay for CredentialsModal {
     }
 }
 
-fn parse_name(name: &str) -> Option<CredentialName> {
-    CredentialName::new(name).ok()
+fn parse_name(name: &str) -> Option<ProviderAccountName> {
+    ProviderAccountName::new(name).ok()
 }
 
 fn same_spell(left: &CredentialExhaustion, right: &CredentialExhaustion) -> bool {
@@ -970,8 +975,8 @@ fn orderable(credential: &CredentialStatus) -> bool {
 
 fn in_use(pool: &ProviderCredentials) -> Option<&str> {
     match &pool.pool.selection {
-        CredentialSelection::Pinned(name) => Some(name.as_str()),
-        CredentialSelection::Auto => pool.current.as_deref(),
+        ProviderAccountSelection::Pinned(name) => Some(name.as_str()),
+        ProviderAccountSelection::Auto => pool.current.as_deref(),
     }
 }
 
@@ -1052,13 +1057,13 @@ fn tier_style(tier: CredentialTier) -> Style {
 
 fn policy_line(pool: &PoolStatus) -> String {
     let line = match &pool.selection {
-        CredentialSelection::Pinned(name) => {
+        ProviderAccountSelection::Pinned(name) => {
             format!("Pinned to {name}: every request goes to it. a turns Auto on.")
         }
-        CredentialSelection::Auto if pool.credentials.len() < 2 => {
+        ProviderAccountSelection::Auto if pool.credentials.len() < 2 => {
             "One credential: every request goes to it. n adds another.".to_owned()
         }
-        CredentialSelection::Auto => {
+        ProviderAccountSelection::Auto => {
             let order = match pool.strategy {
                 SwitchStrategy::Drain => "uses the one whose quota resets soonest",
                 SwitchStrategy::Ordered => "tries them top to bottom",
@@ -1462,7 +1467,7 @@ pub(crate) mod tests {
     fn provider(
         provider: &str,
         display: &str,
-        selection: CredentialSelection,
+        selection: ProviderAccountSelection,
         credentials: Vec<CredentialStatus>,
     ) -> ProviderCredentials {
         ProviderCredentials {
@@ -1483,7 +1488,10 @@ pub(crate) mod tests {
         }
     }
 
-    fn view(selection: CredentialSelection, credentials: Vec<CredentialStatus>) -> CredentialsView {
+    fn view(
+        selection: ProviderAccountSelection,
+        credentials: Vec<CredentialStatus>,
+    ) -> CredentialsView {
         CredentialsView {
             providers: vec![provider(PROVIDER, DISPLAY, selection, credentials)],
             order: Vec::new(),
@@ -1498,7 +1506,7 @@ pub(crate) mod tests {
         shown.providers.push(provider(
             OPENAI,
             OPENAI_DISPLAY,
-            CredentialSelection::Auto,
+            ProviderAccountSelection::Auto,
             vec![subscription(PERSONAL)],
         ));
         shown.order = order
@@ -1572,7 +1580,7 @@ pub(crate) mod tests {
 
     pub(crate) fn pool() -> CredentialsView {
         view(
-            CredentialSelection::Auto,
+            ProviderAccountSelection::Auto,
             vec![
                 subscription(PERSONAL),
                 subscription(WORK),
@@ -1581,8 +1589,8 @@ pub(crate) mod tests {
         )
     }
 
-    fn name(name: &str) -> CredentialName {
-        CredentialName::new(name).unwrap()
+    fn name(name: &str) -> ProviderAccountName {
+        ProviderAccountName::new(name).unwrap()
     }
 
     fn press(modal: &mut CredentialsModal, bind: Bind) -> CredentialsAction {
@@ -1666,7 +1674,7 @@ pub(crate) mod tests {
         assert_eq!(
             press(&mut modal, key::ENTER),
             CredentialsAction::Select {
-                selection: CredentialSelection::Pinned(name(WORK)),
+                selection: ProviderAccountSelection::Pinned(name(WORK)),
                 retry: false,
             }
         );
@@ -1675,7 +1683,7 @@ pub(crate) mod tests {
     #[test]
     fn enter_on_a_signed_out_credential_signs_in_to_it() {
         let mut modal = opened(view(
-            CredentialSelection::Auto,
+            ProviderAccountSelection::Auto,
             vec![credential(
                 PERSONAL,
                 CredentialKind::SignedOut,
@@ -1692,14 +1700,14 @@ pub(crate) mod tests {
     #[test]
     fn the_list_opens_on_the_pinned_credential() {
         let modal = opened(view(
-            CredentialSelection::Pinned(name(WORK)),
+            ProviderAccountSelection::Pinned(name(WORK)),
             vec![subscription(PERSONAL), subscription(WORK)],
         ));
 
         assert_eq!(modal.selected_name(), Some(WORK));
     }
 
-    #[test_case(AUTO_KEY, CredentialsAction::Select { selection: CredentialSelection::Auto, retry: false } ; "a_turns_auto_on")]
+    #[test_case(AUTO_KEY, CredentialsAction::Select { selection: ProviderAccountSelection::Auto, retry: false } ; "a_turns_auto_on")]
     #[test_case(ADD_KEY, CredentialsAction::SignIn(None) ; "n_adds_a_credential")]
     #[test_case(key::REFRESH, CredentialsAction::Refresh ; "ctrl_r_refreshes")]
     #[test_case(MOVE_DOWN_KEY, CredentialsAction::Move { name: name(PERSONAL), offset: 1 } ; "ctrl_down_moves_later")]
@@ -1924,7 +1932,7 @@ pub(crate) mod tests {
         assert_eq!(
             press(&mut modal, key::ENTER),
             CredentialsAction::Select {
-                selection: CredentialSelection::Pinned(name(WORK)),
+                selection: ProviderAccountSelection::Pinned(name(WORK)),
                 retry: true,
             }
         );
@@ -1966,7 +1974,7 @@ pub(crate) mod tests {
     ) {
         let mut shown = match strategy {
             Some(_) => pool(),
-            None => view(CredentialSelection::Auto, vec![subscription(PERSONAL)]),
+            None => view(ProviderAccountSelection::Auto, vec![subscription(PERSONAL)]),
         };
         if let Some(strategy) = strategy {
             shown.providers[0].pool.strategy = strategy;

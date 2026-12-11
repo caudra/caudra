@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::mem;
 
-use caudra_storage::credentials::{CredentialName, CredentialNameError};
+use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountNameError};
 use serde::de::Error as _;
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -44,7 +44,7 @@ pub enum ProviderAccountsConfigError {
         provider: String,
         name: String,
         #[source]
-        source: CredentialNameError,
+        source: ProviderAccountNameError,
     },
     #[error("{provider}.accounts lists `{name}` more than once, and {DUPLICATE_ACCOUNT_MESSAGE}")]
     DuplicateName { provider: String, name: String },
@@ -140,7 +140,7 @@ impl ProviderAccountDef {
     ];
 
     fn validate(&self, provider: &str) -> Result<(), ProviderAccountsConfigError> {
-        CredentialName::new(self.name.as_str()).map_err(|source| {
+        ProviderAccountName::new(self.name.as_str()).map_err(|source| {
             ProviderAccountsConfigError::InvalidName {
                 provider: provider.into(),
                 name: self.name.clone(),
@@ -475,10 +475,12 @@ impl ProvidersFile {
         if from == to {
             return Ok(());
         }
-        CredentialName::new(to).map_err(|source| ProviderAccountsConfigError::InvalidName {
-            provider: provider.into(),
-            name: to.into(),
-            source,
+        ProviderAccountName::new(to).map_err(|source| {
+            ProviderAccountsConfigError::InvalidName {
+                provider: provider.into(),
+                name: to.into(),
+                source,
+            }
         })?;
         if self.provider_account_index(provider, to).is_some() {
             return Err(ProviderAccountsConfigError::AccountExists {
@@ -686,7 +688,7 @@ mod tests {
 
     use test_case::test_case;
 
-    use caudra_storage::credentials::AUTO_SELECTION;
+    use caudra_storage::provider_accounts::AUTO_SELECTION;
 
     use super::*;
     use crate::migration::{self, MigrationError};

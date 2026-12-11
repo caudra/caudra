@@ -1,4 +1,4 @@
-//! Named provider credentials: their names, credential files, the selection the
+//! Named provider accounts: their names, record files, the selection the
 //! user made per provider, and the quota health every Caudra process shares.
 
 mod active;
@@ -13,32 +13,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::{MAX_NAME_BYTES, NameError, validate_name};
 
-pub(crate) use active::ACTIVE as ACTIVE_CREDENTIAL_SELECTIONS;
+pub(crate) use active::ACTIVE as ACTIVE_PROVIDER_ACCOUNT_SELECTIONS;
 pub use active::{
-    CredentialSelection, SavedSelection, persist_credential_selection, persist_saved_selection,
-    read_credential_selection, read_credential_selections, read_saved_selection,
-    try_read_credential_selections,
+    ProviderAccountSelection, SavedSelection, persist_provider_account_selection,
+    persist_saved_selection, read_provider_account_selection, read_provider_account_selections,
+    read_saved_selection, try_read_provider_account_selections,
 };
 pub use health::{
-    StoredCredentialHealth, StoredQuotaWindow, delete_credential_health, load_credential_health,
-    rename_credential_health, save_credential_health,
+    StoredProviderAccountHealth, StoredQuotaWindow, delete_provider_account_health,
+    load_provider_account_health, rename_provider_account_health, save_provider_account_health,
 };
 pub use migrate::{ensure_legacy_auth_migrated, migrate_legacy_auth};
 pub use store::{
-    StoredCredential, StoredSecret, delete_credential, list_credential_providers, list_credentials,
-    load_credential, lock_credential, lock_credential_edits, rename_credential, save_credential,
-    save_credential_tokens_locked, try_lock_credential, write_credential_locked,
+    StoredProviderAccount, StoredSecret, delete_provider_account, list_provider_accounts,
+    list_providers_with_accounts, load_provider_account, lock_provider_account,
+    lock_provider_account_edits, rename_provider_account, save_provider_account,
+    save_provider_account_tokens_locked, try_lock_provider_account, write_provider_account_locked,
 };
 
 /// The selection value that means "let the switching policy choose", so no
-/// credential may take it as a name.
+/// provider account may take it as a name.
 pub const AUTO_SELECTION: &str = "auto";
-/// What a credential migrated from the single-credential layout is called.
-pub const DEFAULT_CREDENTIAL: &str = "default";
+/// What an account migrated from the single-account layout is called.
+pub const DEFAULT_PROVIDER_ACCOUNT: &str = "default";
 pub const MAX_PROVIDER_SLUG_BYTES: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum CredentialNameError {
+pub enum ProviderAccountNameError {
     #[error(transparent)]
     Invalid(#[from] NameError),
     #[error("`{AUTO_SELECTION}` is reserved for automatic switching")]
@@ -55,7 +56,7 @@ pub enum ProviderSlugError {
     InvalidCharacter,
 }
 
-/// A provider slug is a directory name under `auth/credentials`, so it must not
+/// A provider slug is a directory name under `auth/accounts`, so it must not
 /// traverse or hide.
 pub fn validate_provider_slug(slug: &str) -> Result<(), ProviderSlugError> {
     let first = slug.bytes().next().ok_or(ProviderSlugError::Empty)?;
@@ -75,14 +76,14 @@ pub fn validate_provider_slug(slug: &str) -> Result<(), ProviderSlugError> {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct CredentialName(String);
+pub struct ProviderAccountName(String);
 
-impl CredentialName {
-    pub fn new(name: impl Into<String>) -> Result<Self, CredentialNameError> {
+impl ProviderAccountName {
+    pub fn new(name: impl Into<String>) -> Result<Self, ProviderAccountNameError> {
         let name = name.into();
         validate_name(&name)?;
         if name == AUTO_SELECTION {
-            return Err(CredentialNameError::Reserved);
+            return Err(ProviderAccountNameError::Reserved);
         }
         Ok(Self(name))
     }
@@ -92,45 +93,45 @@ impl CredentialName {
     }
 }
 
-impl fmt::Debug for CredentialName {
+impl fmt::Debug for ProviderAccountName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_tuple("CredentialName")
+            .debug_tuple("ProviderAccountName")
             .field(&self.0)
             .finish()
     }
 }
 
-impl fmt::Display for CredentialName {
+impl fmt::Display for ProviderAccountName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
-impl FromStr for CredentialName {
-    type Err = CredentialNameError;
+impl FromStr for ProviderAccountName {
+    type Err = ProviderAccountNameError;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         Self::new(name)
     }
 }
 
-impl TryFrom<String> for CredentialName {
-    type Error = CredentialNameError;
+impl TryFrom<String> for ProviderAccountName {
+    type Error = ProviderAccountNameError;
 
     fn try_from(name: String) -> Result<Self, Self::Error> {
         Self::new(name)
     }
 }
 
-impl From<CredentialName> for String {
-    fn from(name: CredentialName) -> Self {
+impl From<ProviderAccountName> for String {
+    fn from(name: ProviderAccountName) -> Self {
         name.0
     }
 }
 
-/// Who a credential signs in as, read at login. It tells a second login as the
-/// same person from a new credential, names the credential, and labels it.
+/// Who a provider account signs in as, read at login. It tells a second login as
+/// the same person from a new account, names the account, and labels it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountIdentity {
     /// The provider's stable id for the account or organization.
@@ -154,9 +155,9 @@ impl AccountIdentity {
         }
     }
 
-    /// A valid credential name drawn from the email's local part or the
+    /// A valid provider account name drawn from the email's local part or the
     /// organization, for login to offer.
-    pub fn suggested_name(&self) -> Option<CredentialName> {
+    pub fn suggested_name(&self) -> Option<ProviderAccountName> {
         let local_part = self
             .email
             .as_deref()
@@ -164,7 +165,7 @@ impl AccountIdentity {
         [local_part, self.organization.as_deref()]
             .into_iter()
             .flatten()
-            .find_map(|raw| CredentialName::new(slugify(raw)).ok())
+            .find_map(|raw| ProviderAccountName::new(slugify(raw)).ok())
     }
 }
 
@@ -183,15 +184,15 @@ fn slugify(raw: &str) -> String {
         .to_owned()
 }
 
-/// One credential of one provider, shown as `provider:name`.
+/// One account of one provider, shown as `provider:name`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CredentialId {
+pub struct ProviderAccountId {
     pub provider: String,
-    pub name: CredentialName,
+    pub name: ProviderAccountName,
 }
 
-impl CredentialId {
-    pub fn new(provider: impl Into<String>, name: CredentialName) -> Self {
+impl ProviderAccountId {
+    pub fn new(provider: impl Into<String>, name: ProviderAccountName) -> Self {
         Self {
             provider: provider.into(),
             name,
@@ -199,7 +200,7 @@ impl CredentialId {
     }
 }
 
-impl fmt::Display for CredentialId {
+impl fmt::Display for ProviderAccountId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}:{}", self.provider, self.name)
     }
@@ -214,16 +215,16 @@ mod tests {
     #[test_case("personal" ; "plain")]
     #[test_case("env-2" ; "numbered")]
     #[test_case("work_team" ; "underscore")]
-    fn credential_names_accept_slugs(name: &str) {
-        assert_eq!(CredentialName::new(name).unwrap().as_str(), name);
+    fn provider_account_names_accept_slugs(name: &str) {
+        assert_eq!(ProviderAccountName::new(name).unwrap().as_str(), name);
     }
 
-    #[test_case("", CredentialNameError::Invalid(NameError::Empty) ; "empty")]
-    #[test_case("auto", CredentialNameError::Reserved ; "reserved")]
-    #[test_case("Team", CredentialNameError::Invalid(NameError::InvalidStart) ; "uppercase")]
-    #[test_case("a/b", CredentialNameError::Invalid(NameError::InvalidCharacter) ; "separator")]
-    fn credential_names_are_validated(name: &str, expected: CredentialNameError) {
-        assert_eq!(CredentialName::new(name), Err(expected));
+    #[test_case("", ProviderAccountNameError::Invalid(NameError::Empty) ; "empty")]
+    #[test_case("auto", ProviderAccountNameError::Reserved ; "reserved")]
+    #[test_case("Team", ProviderAccountNameError::Invalid(NameError::InvalidStart) ; "uppercase")]
+    #[test_case("a/b", ProviderAccountNameError::Invalid(NameError::InvalidCharacter) ; "separator")]
+    fn provider_account_names_are_validated(name: &str, expected: ProviderAccountNameError) {
+        assert_eq!(ProviderAccountName::new(name), Err(expected));
     }
 
     #[test_case("anthropic" ; "builtin")]
@@ -259,7 +260,7 @@ mod tests {
             identity
                 .suggested_name()
                 .as_ref()
-                .map(CredentialName::as_str),
+                .map(ProviderAccountName::as_str),
             expected
         );
     }
@@ -287,8 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn credential_ids_display_provider_and_name() {
-        let id = CredentialId::new("anthropic", CredentialName::new("team").unwrap());
+    fn provider_account_ids_display_provider_and_name() {
+        let id = ProviderAccountId::new("anthropic", ProviderAccountName::new("team").unwrap());
         assert_eq!(id.to_string(), "anthropic:team");
     }
 }

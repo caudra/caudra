@@ -80,9 +80,10 @@ pub(crate) const TABLES: &str = concat!(
 ) STRICT, WITHOUT ROWID;
 "#
 );
-/// The episodes alone, which schema 67 rebuilt to rename the column.
+/// The episodes alone, which schema 67 rebuilt to rename the column. Schema 82
+/// renames it again, in place.
 pub(crate) const EPISODES_TABLE: &str = episodes_table!();
-/// What schema 32 created, while credentials were still accounts. Frozen so
+/// What schema 32 created. Frozen so
 /// replaying history rebuilds the shape of the day.
 pub(crate) const TABLES_V32: &str = r#"
 CREATE TABLE cache_warm_episodes (
@@ -206,7 +207,7 @@ pub struct CacheWarmEpisode {
     pub mode: String,
     pub provider: String,
     #[serde(rename = "account")]
-    pub credential: String,
+    pub provider_account: String,
     pub model: String,
     pub cwd: String,
     /// Unix milliseconds of the request that armed the episode.
@@ -287,7 +288,7 @@ impl CacheWarmLedger {
     pub fn record_episode(&self, episode: &CacheWarmEpisode) -> Result<(), SessionError> {
         let place = usage_place::place(&episode.cwd);
         self.database.connection().execute(
-            "INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider, credential, \
+            "INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider, provider_account, \
              model, cwd, started_at, ended_at, gap_ms, boundary, prompt_tokens, warms, \
              input_tokens, cache_read, cache_creation, warm_cost, subscription, outcome, \
              next_cache_read, saved_tokens, saved_cost, stop_reason, project, worktree) \
@@ -299,7 +300,7 @@ impl CacheWarmLedger {
                 episode.kind.as_str(),
                 episode.mode,
                 episode.provider,
-                episode.credential,
+                episode.provider_account,
                 episode.model,
                 episode.cwd,
                 to_i64(episode.started_at, STARTED_AT_FIELD)?,
@@ -575,7 +576,7 @@ mod tests {
             kind,
             mode: RUNNING.into(),
             provider: PROVIDER.into(),
-            credential: String::new(),
+            provider_account: String::new(),
             model: MODEL.into(),
             cwd: CWD.into(),
             started_at: 1_000,

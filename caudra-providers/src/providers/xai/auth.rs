@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_config::client::HttpClient;
 use caudra_storage::auth::{OAuthTokens, now_millis};
-use caudra_storage::credentials::{AccountIdentity, StoredSecret};
+use caudra_storage::provider_accounts::{AccountIdentity, StoredSecret};
 use http::Request;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};

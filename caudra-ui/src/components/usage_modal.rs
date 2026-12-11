@@ -1173,7 +1173,7 @@ fn ledger_sections<'a>(
         SliceSection {
             heading: "Per credential",
             tip: Some(TIP_PER_CREDENTIAL),
-            rows: entries(&usage.by_credential),
+            rows: entries(&usage.by_provider_account),
             min_entries: 2,
             section: Some(LifetimeSection::Credential),
         },

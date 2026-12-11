@@ -1,7 +1,7 @@
-//! What each credential's provider last said about its quota, kept in the
+//! What each provider account's provider last said about its quota, kept in the
 //! persistent state database so every Caudra process routes on the same
 //! picture. Rows name no session: they outlive transcripts and go with the
-//! credential they describe.
+//! provider account they describe.
 
 use rusqlite::{Connection, Row, params};
 use serde::{Deserialize, Serialize};
@@ -9,11 +9,13 @@ use serde::{Deserialize, Serialize};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
 use crate::{StateClass, StateDir, StorageError};
 
-const WINDOWS_FIELD: &str = "credential_health.windows";
-const BLOCKED_UNTIL_FIELD: &str = "credential_health.blocked_until";
-const OBSERVED_AT_FIELD: &str = "credential_health.observed_at";
+const WINDOWS_FIELD: &str = "provider_account_health.windows";
+const BLOCKED_UNTIL_FIELD: &str = "provider_account_health.blocked_until";
+const OBSERVED_AT_FIELD: &str = "provider_account_health.observed_at";
 
-pub(crate) const TABLE: &str = r#"
+/// What schema 67 created. Schema 82 renames the table and its `credential`
+/// column in place.
+pub(crate) const TABLE_V67: &str = r#"
 CREATE TABLE credential_health (
     provider       TEXT NOT NULL,
     credential     TEXT NOT NULL,
@@ -24,7 +26,7 @@ CREATE TABLE credential_health (
     PRIMARY KEY(provider, credential)
 ) STRICT, WITHOUT ROWID;
 "#;
-/// What schema 31 created, while credentials were still accounts. Frozen so
+/// What schema 31 created. Frozen so
 /// replaying history rebuilds the shape of the day.
 pub(crate) const TABLE_V31: &str = r#"
 CREATE TABLE account_health (
@@ -58,11 +60,11 @@ pub struct StoredQuotaWindow {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct StoredCredentialHealth {
+pub struct StoredProviderAccountHealth {
     pub provider: String,
-    pub credential: String,
+    pub provider_account: String,
     pub windows: Vec<StoredQuotaWindow>,
-    /// Unix milliseconds until which the credential must not be routed to.
+    /// Unix milliseconds until which the provider account must not be routed to.
     pub blocked_until: Option<u64>,
     pub blocked_reason: Option<String>,
     /// Unix milliseconds of the response this was read from.
@@ -77,12 +79,14 @@ fn with_database<T>(
     Ok(operation(database.connection())?)
 }
 
-/// Every credential's health, by provider then credential.
-pub fn load_credential_health(dir: &StateDir) -> Result<Vec<StoredCredentialHealth>, StorageError> {
+/// Every provider account's health, by provider then account.
+pub fn load_provider_account_health(
+    dir: &StateDir,
+) -> Result<Vec<StoredProviderAccountHealth>, StorageError> {
     with_database(dir, |connection| {
         let mut statement = connection.prepare(
-            "SELECT provider, credential, windows, blocked_until, blocked_reason, observed_at \
-             FROM credential_health ORDER BY provider, credential",
+            "SELECT provider, provider_account, windows, blocked_until, blocked_reason, observed_at \
+             FROM provider_account_health ORDER BY provider, provider_account",
         )?;
         let mut rows = statement.query([])?;
         let mut health = Vec::new();
@@ -93,20 +97,20 @@ pub fn load_credential_health(dir: &StateDir) -> Result<Vec<StoredCredentialHeal
     })
 }
 
-/// Replaces the credential's row, since each observation supersedes the last.
-pub fn save_credential_health(
+/// Replaces the provider account's row, since each observation supersedes the last.
+pub fn save_provider_account_health(
     dir: &StateDir,
-    health: &StoredCredentialHealth,
+    health: &StoredProviderAccountHealth,
 ) -> Result<(), StorageError> {
     let windows = serde_json::to_string(&health.windows)?;
     with_database(dir, |connection| {
         connection.execute(
-            "INSERT OR REPLACE INTO credential_health \
-                 (provider, credential, windows, blocked_until, blocked_reason, observed_at) \
+            "INSERT OR REPLACE INTO provider_account_health \
+                 (provider, provider_account, windows, blocked_until, blocked_reason, observed_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 health.provider,
-                health.credential,
+                health.provider_account,
                 windows,
                 health
                     .blocked_until
@@ -120,22 +124,22 @@ pub fn save_credential_health(
     })
 }
 
-pub fn delete_credential_health(
+pub fn delete_provider_account_health(
     dir: &StateDir,
     provider: &str,
-    credential: &str,
+    provider_account: &str,
 ) -> Result<bool, StorageError> {
     with_database(dir, |connection| {
         Ok(connection.execute(
-            "DELETE FROM credential_health WHERE provider = ?1 AND credential = ?2",
-            params![provider, credential],
+            "DELETE FROM provider_account_health WHERE provider = ?1 AND provider_account = ?2",
+            params![provider, provider_account],
         )? > 0)
     })
 }
 
-/// Follows a credential rename. A leftover row under the new name belonged to
-/// a credential since removed, so it gives way.
-pub fn rename_credential_health(
+/// Follows a provider account rename. A leftover row under the new name belonged to
+/// a provider account since removed, so it gives way.
+pub fn rename_provider_account_health(
     dir: &StateDir,
     provider: &str,
     from: &str,
@@ -143,18 +147,18 @@ pub fn rename_credential_health(
 ) -> Result<(), StorageError> {
     with_database(dir, |connection| {
         connection.execute(
-            "UPDATE OR REPLACE credential_health SET credential = ?3 \
-             WHERE provider = ?1 AND credential = ?2",
+            "UPDATE OR REPLACE provider_account_health SET provider_account = ?3 \
+             WHERE provider = ?1 AND provider_account = ?2",
             params![provider, from, to],
         )?;
         Ok(())
     })
 }
 
-fn read_health(row: &Row<'_>) -> Result<StoredCredentialHealth, SessionError> {
-    Ok(StoredCredentialHealth {
+fn read_health(row: &Row<'_>) -> Result<StoredProviderAccountHealth, SessionError> {
+    Ok(StoredProviderAccountHealth {
         provider: row.get(0)?,
-        credential: row.get(1)?,
+        provider_account: row.get(1)?,
         windows: deserialize_json(&row.get::<_, String>(2)?, WINDOWS_FIELD)?,
         blocked_until: row
             .get::<_, Option<i64>>(3)?
@@ -185,9 +189,9 @@ mod tests {
     const FIVE_HOURS_SECS: u64 = 5 * 60 * 60;
     const BLOCKED_REASON: &str = "rate limited";
     const ROUND_TRIPS: &str = "health must load back exactly as saved";
-    const UPSERTS: &str = "a newer observation must replace the credential's row";
-    const RENAME_FOLLOWS: &str = "health must follow its credential to the new name";
-    const DELETE_ONE: &str = "deleting must remove only that credential's row";
+    const UPSERTS: &str = "a newer observation must replace the provider account's row";
+    const RENAME_FOLLOWS: &str = "health must follow its provider account to the new name";
+    const DELETE_ONE: &str = "deleting must remove only that provider account's row";
 
     fn state() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -195,10 +199,14 @@ mod tests {
         (temp, dir)
     }
 
-    fn health(provider: &str, credential: &str, used_percent: f32) -> StoredCredentialHealth {
-        StoredCredentialHealth {
+    fn health(
+        provider: &str,
+        provider_account: &str,
+        used_percent: f32,
+    ) -> StoredProviderAccountHealth {
+        StoredProviderAccountHealth {
             provider: provider.into(),
-            credential: credential.into(),
+            provider_account: provider_account.into(),
             windows: vec![
                 StoredQuotaWindow {
                     kind: FIVE_HOUR.into(),
@@ -224,12 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn health_round_trips_sorted_by_provider_then_credential() {
+    fn health_round_trips_sorted_by_provider_then_account() {
         let (_temp, dir) = state();
         let rows = [
             health(OPENAI, PERSONAL, 10.0),
             health(ANTHROPIC, WORK, 20.0),
-            StoredCredentialHealth {
+            StoredProviderAccountHealth {
                 windows: Vec::new(),
                 blocked_until: None,
                 blocked_reason: None,
@@ -237,11 +245,11 @@ mod tests {
             },
         ];
         for row in &rows {
-            save_credential_health(&dir, row).unwrap();
+            save_provider_account_health(&dir, row).unwrap();
         }
 
         assert_eq!(
-            load_credential_health(&dir).unwrap(),
+            load_provider_account_health(&dir).unwrap(),
             [rows[2].clone(), rows[1].clone(), rows[0].clone()],
             "{ROUND_TRIPS}"
         );
@@ -250,24 +258,28 @@ mod tests {
     #[test]
     fn saving_again_replaces_the_row() {
         let (_temp, dir) = state();
-        save_credential_health(&dir, &health(ANTHROPIC, PERSONAL, 10.0)).unwrap();
+        save_provider_account_health(&dir, &health(ANTHROPIC, PERSONAL, 10.0)).unwrap();
         let newer = health(ANTHROPIC, PERSONAL, 90.0);
 
-        save_credential_health(&dir, &newer).unwrap();
+        save_provider_account_health(&dir, &newer).unwrap();
 
-        assert_eq!(load_credential_health(&dir).unwrap(), [newer], "{UPSERTS}");
+        assert_eq!(
+            load_provider_account_health(&dir).unwrap(),
+            [newer],
+            "{UPSERTS}"
+        );
     }
 
     #[test]
     fn rename_moves_the_row_over_a_leftover() {
         let (_temp, dir) = state();
-        save_credential_health(&dir, &health(ANTHROPIC, PERSONAL, 10.0)).unwrap();
-        save_credential_health(&dir, &health(ANTHROPIC, TEAM, 99.0)).unwrap();
+        save_provider_account_health(&dir, &health(ANTHROPIC, PERSONAL, 10.0)).unwrap();
+        save_provider_account_health(&dir, &health(ANTHROPIC, TEAM, 99.0)).unwrap();
 
-        rename_credential_health(&dir, ANTHROPIC, PERSONAL, TEAM).unwrap();
+        rename_provider_account_health(&dir, ANTHROPIC, PERSONAL, TEAM).unwrap();
 
         assert_eq!(
-            load_credential_health(&dir).unwrap(),
+            load_provider_account_health(&dir).unwrap(),
             [health(ANTHROPIC, TEAM, 10.0)],
             "{RENAME_FOLLOWS}"
         );
@@ -276,14 +288,14 @@ mod tests {
     #[test]
     fn delete_removes_one_row() {
         let (_temp, dir) = state();
-        save_credential_health(&dir, &health(ANTHROPIC, PERSONAL, 10.0)).unwrap();
-        save_credential_health(&dir, &health(ANTHROPIC, WORK, 10.0)).unwrap();
+        save_provider_account_health(&dir, &health(ANTHROPIC, PERSONAL, 10.0)).unwrap();
+        save_provider_account_health(&dir, &health(ANTHROPIC, WORK, 10.0)).unwrap();
 
-        assert!(delete_credential_health(&dir, ANTHROPIC, PERSONAL).unwrap());
-        assert!(!delete_credential_health(&dir, ANTHROPIC, PERSONAL).unwrap());
+        assert!(delete_provider_account_health(&dir, ANTHROPIC, PERSONAL).unwrap());
+        assert!(!delete_provider_account_health(&dir, ANTHROPIC, PERSONAL).unwrap());
 
         assert_eq!(
-            load_credential_health(&dir).unwrap(),
+            load_provider_account_health(&dir).unwrap(),
             [health(ANTHROPIC, WORK, 10.0)],
             "{DELETE_ONE}"
         );

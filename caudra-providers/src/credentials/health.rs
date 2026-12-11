@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use caudra_storage::StateDir;
-use caudra_storage::credentials::{
-    StoredCredentialHealth, StoredQuotaWindow, load_credential_health,
+use caudra_storage::provider_accounts::{
+    StoredProviderAccountHealth, StoredQuotaWindow, load_provider_account_health,
 };
 use tracing::warn;
 
@@ -116,7 +116,7 @@ impl HealthBook {
     }
 
     /// The row of the credential's latest reading, while it holds windows.
-    pub(crate) fn reading(&self, credential: &str) -> Option<StoredCredentialHealth> {
+    pub(crate) fn reading(&self, credential: &str) -> Option<StoredProviderAccountHealth> {
         let book = self.book.lock().unwrap();
         let health = &book.entries.get(credential)?.health;
         (!health.windows.is_empty()).then(|| to_stored(&self.slug, credential, health))
@@ -134,7 +134,7 @@ impl HealthBook {
         if !due {
             return;
         }
-        let rows = match load_credential_health(dir) {
+        let rows = match load_provider_account_health(dir) {
             Ok(rows) => rows,
             Err(error) => {
                 warn!(provider = %self.slug, %error, "failed to read credential health");
@@ -145,7 +145,7 @@ impl HealthBook {
         book.loaded_at = Some(Instant::now());
         for row in rows.into_iter().filter(|row| row.provider == self.slug) {
             let health = from_stored(&row);
-            let entry = book.entries.entry(row.credential).or_default();
+            let entry = book.entries.entry(row.provider_account).or_default();
             if health.observed_at > entry.health.observed_at {
                 entry.persisted = Some(health.clone());
                 entry.health = CredentialHealth {
@@ -166,7 +166,7 @@ impl HealthBook {
         source: QuotaSource,
         windows: Vec<QuotaWindow>,
         now_ms: u64,
-    ) -> Option<StoredCredentialHealth> {
+    ) -> Option<StoredProviderAccountHealth> {
         if windows.is_empty() {
             return None;
         }
@@ -208,7 +208,11 @@ impl HealthBook {
     }
 
     /// A request went through, so whatever blocked the credential is over.
-    pub(crate) fn served(&self, credential: &str, now_ms: u64) -> Option<StoredCredentialHealth> {
+    pub(crate) fn served(
+        &self,
+        credential: &str,
+        now_ms: u64,
+    ) -> Option<StoredProviderAccountHealth> {
         let mut book = self.book.lock().unwrap();
         let entry = book.entries.get_mut(credential)?;
         entry.health.blocked_until.take()?;
@@ -223,7 +227,7 @@ impl HealthBook {
         until_ms: u64,
         reason: &str,
         now_ms: u64,
-    ) -> Option<StoredCredentialHealth> {
+    ) -> Option<StoredProviderAccountHealth> {
         let mut book = self.book.lock().unwrap();
         let entry = book.entries.entry(credential.to_owned()).or_default();
         entry.health.blocked_until = Some(until_ms);
@@ -271,7 +275,7 @@ impl HealthBook {
         &self,
         credential: &str,
         entry: &mut Entry,
-    ) -> Option<StoredCredentialHealth> {
+    ) -> Option<StoredProviderAccountHealth> {
         if entry
             .persisted
             .as_ref()
@@ -304,10 +308,10 @@ fn to_stored(
     provider: &str,
     credential: &str,
     health: &CredentialHealth,
-) -> StoredCredentialHealth {
-    StoredCredentialHealth {
+) -> StoredProviderAccountHealth {
+    StoredProviderAccountHealth {
         provider: provider.to_owned(),
-        credential: credential.to_owned(),
+        provider_account: credential.to_owned(),
         windows: health
             .windows
             .iter()
@@ -319,7 +323,7 @@ fn to_stored(
     }
 }
 
-fn from_stored(row: &StoredCredentialHealth) -> CredentialHealth {
+fn from_stored(row: &StoredProviderAccountHealth) -> CredentialHealth {
     let mut health = CredentialHealth {
         blocked_until: row.blocked_until,
         blocked_reason: row.blocked_reason.clone(),

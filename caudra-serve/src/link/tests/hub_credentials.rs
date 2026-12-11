@@ -27,11 +27,12 @@ use caudra_providers::credentials::{
 use caudra_providers::{AgentError, ProviderUsage, UsageLimit};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
-use caudra_storage::credentials::{
-    AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredCredentialHealth,
-    StoredQuotaWindow, StoredSecret, load_credential, load_credential_health, save_credential,
-};
 use caudra_storage::paths::config_dir_path;
+use caudra_storage::provider_accounts::{
+    AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount,
+    StoredProviderAccountHealth, StoredQuotaWindow, StoredSecret, load_provider_account,
+    load_provider_account_health, save_provider_account,
+};
 use futures_lite::future;
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
@@ -205,10 +206,10 @@ fn path(id: &str) -> String {
 }
 
 pub(super) fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
-    save_credential(
+    save_provider_account(
         &rig.hub.state_dir,
-        &CredentialId::new(provider, CredentialName::new(name).unwrap()),
-        &StoredCredential {
+        &ProviderAccountId::new(provider, ProviderAccountName::new(name).unwrap()),
+        &StoredProviderAccount {
             secret,
             identity: AccountIdentity::default(),
             created_at: CREATED_AT,
@@ -442,8 +443,8 @@ pub(super) fn leases(linked: &Linked) -> Arc<HubLeases> {
     Arc::clone(linked.node.store.as_ref().unwrap().hub_leases())
 }
 
-pub(super) fn work_name() -> CredentialName {
-    CredentialName::new(WORK).unwrap()
+pub(super) fn work_name() -> ProviderAccountName {
+    ProviderAccountName::new(WORK).unwrap()
 }
 
 /// Gives the node `work` and waits until it holds the hub's lease.
@@ -533,9 +534,9 @@ fn revoking_a_node_withdraws_its_leases() {
 #[test]
 fn a_nodes_quota_reading_shows_on_the_hub_as_its_own() {
     let linked = leased();
-    let reading = StoredCredentialHealth {
+    let reading = StoredProviderAccountHealth {
         provider: SUBSCRIPTION_PROVIDER.to_owned(),
-        credential: WORK.to_owned(),
+        provider_account: WORK.to_owned(),
         windows: vec![StoredQuotaWindow {
             kind: WINDOW_KIND.to_owned(),
             scope: None,
@@ -612,7 +613,7 @@ fn a_lease_of_another_nodes_credential_is_refused() {
         .lease(
             &hub_id(&linked),
             KEY_PROVIDER,
-            &CredentialName::new(SPARE).unwrap(),
+            &ProviderAccountName::new(SPARE).unwrap(),
             None,
         )
         .unwrap_err();
@@ -876,7 +877,7 @@ fn a_replaced_key_withdraws_the_old_lease() {
     let (leases, hub, spare) = (
         leases(&linked),
         hub_id(&linked),
-        CredentialName::new(SPARE).unwrap(),
+        ProviderAccountName::new(SPARE).unwrap(),
     );
     let holds = |expected: &str| {
         leases.held(&hub, KEY_PROVIDER, &spare)
@@ -900,9 +901,9 @@ fn a_replaced_key_withdraws_the_old_lease() {
     eventually(NEVER_ROTATED, || holds(ROTATED_KEY));
 }
 
-fn long_named(index: usize) -> CredentialName {
+fn long_named(index: usize) -> ProviderAccountName {
     let name = format!("a{index:0>width$}", width = LONG_NAME_BYTES - 1);
-    CredentialName::new(name).unwrap()
+    ProviderAccountName::new(name).unwrap()
 }
 
 /// A node's list must fit in one control message, or its link would close
@@ -1167,11 +1168,11 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     let rig = reading_hub(Arc::clone(&source));
     vault(&rig);
     let routed = StateDir::resolve().unwrap();
-    let id = CredentialId::new(SUBSCRIPTION_PROVIDER, work_name());
-    save_credential(
+    let id = ProviderAccountId::new(SUBSCRIPTION_PROVIDER, work_name());
+    save_provider_account(
         &routed,
         &id,
-        &StoredCredential {
+        &StoredProviderAccount {
             secret: StoredSecret::OAuth(OAuthTokens {
                 access: DECOY_ACCESS.into(),
                 refresh: DECOY_ACCESS.into(),
@@ -1185,8 +1186,8 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     .unwrap();
     let health = || {
         (
-            load_credential_health(&rig.hub.state_dir).unwrap(),
-            load_credential_health(&routed).unwrap(),
+            load_provider_account_health(&rig.hub.state_dir).unwrap(),
+            load_provider_account_health(&routed).unwrap(),
         )
     };
     let before = health();
@@ -1200,7 +1201,7 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     let CredentialSource::StoredAt(store) = &credential.source else {
         panic!("read from {:?}", credential.source);
     };
-    let renewed_from = load_credential(store, &id).unwrap().unwrap().secret;
+    let renewed_from = load_provider_account(store, &id).unwrap().unwrap().secret;
     for secret in [credential.secret.clone(), renewed_from.into()] {
         assert!(
             matches!(secret, CredentialSecret::OAuth(tokens) if tokens.access == ACCESS),
@@ -1278,7 +1279,7 @@ fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
             KEY_PROVIDER.to_owned(),
             vec![Assignment {
                 provider: KEY_PROVIDER.to_owned(),
-                credential: CredentialName::new(SPARE).unwrap(),
+                credential: ProviderAccountName::new(SPARE).unwrap(),
                 keyless: false,
             }],
         ),
@@ -1286,7 +1287,7 @@ fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
             DEFINED.to_owned(),
             vec![Assignment {
                 provider: DEFINED.to_owned(),
-                credential: CredentialName::new(KEYLESS_CREDENTIAL).unwrap(),
+                credential: ProviderAccountName::new(KEYLESS_CREDENTIAL).unwrap(),
                 keyless: true,
             }],
         ),

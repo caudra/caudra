@@ -10,11 +10,11 @@ use serde_json::Value;
 use super::{STATE_SCOPE_GLOBAL, SessionError};
 use crate::active_endpoint::{HUB_SELECTION_PREFIX, HUB_SELECTION_SEPARATOR};
 use crate::chains::TURN_KEY_NODE_SEPARATOR;
-use crate::credentials::ACTIVE_CREDENTIAL_SELECTIONS;
 use crate::decisions::ACTIVE_DECISION_ENDPOINT;
 use crate::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 use crate::id::{Node, canonical_id};
 use crate::messages::{PRINCIPAL_NODE_SEPARATOR, SCRIPT_PRINCIPAL, SESSION_PRINCIPAL};
+use crate::provider_accounts::ACTIVE_PROVIDER_ACCOUNT_SELECTIONS;
 
 pub(super) const VERSION: i64 = 73;
 const TURN_KEY: Spelling = Spelling::Within {
@@ -49,7 +49,7 @@ const NODE_COLUMNS: [(&str, &str, Spelling); 14] = [
 /// The global state rows that hold hub selections: one selection, or a map
 /// of providers to theirs.
 const SELECTION_ROWS: [&str; 3] = [
-    ACTIVE_CREDENTIAL_SELECTIONS.name,
+    ACTIVE_PROVIDER_ACCOUNT_SELECTIONS.name,
     ACTIVE_DECISION_ENDPOINT.row(),
     ACTIVE_EMBEDDING_ENDPOINT.row(),
 ];
@@ -167,15 +167,15 @@ mod tests {
     use crate::StateDir;
     use crate::active_endpoint::EndpointSelection;
     use crate::chains::{Chains, Charge, Spend, SpendReport};
-    use crate::credentials::{
-        CredentialName, SavedSelection, persist_saved_selection, read_saved_selection,
-    };
     use crate::input_history::InputHistory;
     use crate::memory_collections::{GLOBAL_DIR, SCOPE_SEPARATOR};
     use crate::memory_journal::{Forgot, MemoryJournal};
     use crate::messages::{
         Attempt, MessageAudience, MessageLog, MessageSender, NewMessage, RequestKey,
         RequestNamespace, Reserved, Retention,
+    };
+    use crate::provider_accounts::{
+        ProviderAccountName, SavedSelection, persist_saved_selection, read_saved_selection,
     };
 
     const PREVIOUS_VERSION: i64 = VERSION - 1;
@@ -194,7 +194,7 @@ mod tests {
     const ROOT_MESSAGE: &str = "root-1";
     const TOPIC: &str = "ci.failures";
     const PROVIDER: &str = "anthropic";
-    const CREDENTIAL: &str = "work";
+    const PROVIDER_ACCOUNT: &str = "work";
     const ENDPOINT: &str = "tunnel";
     const HISTORY_ENTRIES: usize = 10;
     const SHARED_COLLECTION: &str = "shared";
@@ -438,13 +438,13 @@ mod tests {
     #[test]
     fn hub_selections_are_renamed_and_nothing_else() {
         let (_temp, state) = state();
-        let credential = CredentialName::new(CREDENTIAL).unwrap();
+        let provider_account = ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap();
         persist_saved_selection(
             &state,
             PROVIDER,
             &SavedSelection::Hub {
                 hub: LEGACY_NODE.to_owned(),
-                credential: credential.clone(),
+                provider_account: provider_account.clone(),
             },
         )
         .unwrap();
@@ -466,7 +466,7 @@ mod tests {
             read_saved_selection(&state, PROVIDER),
             SavedSelection::Hub {
                 hub: NODE_ID.to_owned(),
-                credential,
+                provider_account,
             }
         );
         assert_eq!(
