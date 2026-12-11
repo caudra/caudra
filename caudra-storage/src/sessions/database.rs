@@ -182,7 +182,7 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 80.
+/// Undoes schema 81.
 #[cfg(test)]
 macro_rules! memory_used_here_downgrade {
     () => {
@@ -190,13 +190,22 @@ macro_rules! memory_used_here_downgrade {
     };
 }
 
-/// Undoes schemas 80, 79 and 78 in a migration fixture.
+/// Undoes schema 80.
 #[cfg(test)]
-macro_rules! memory_placement_downgrade {
-    () => { concat!(memory_used_here_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
+macro_rules! speed_responses_downgrade {
+    () => {
+        "ALTER TABLE speed_samples DROP COLUMN responses; \
+         ALTER TABLE speed_samples DROP COLUMN visible_bytes;\n"
+    };
 }
 
-/// Undoes schemas 78 and 77.
+/// Undoes schemas 81 to 78 in a migration fixture.
+#[cfg(test)]
+macro_rules! memory_placement_downgrade {
+    () => { concat!(memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
+}
+
+/// Undoes schemas 81 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -649,7 +658,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, pu
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 80;
+const SCHEMA_VERSION: i64 = 81;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1669,6 +1678,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 79,
         to: 80,
+        sql: crate::speed_samples::RESPONSES_COLUMNS,
+    },
+    Migration {
+        from: 80,
+        to: 81,
         sql: crate::memory_collections::USED_HERE,
     },
 ];
@@ -2130,6 +2144,7 @@ fn full_schema() -> String {
             crate::memory_collections::TABLES,
             crate::memory_placement::TABLES,
             crate::memory_collections::GENERATIONS,
+            crate::speed_samples::RESPONSES_COLUMNS,
             crate::memory_collections::USED_HERE,
         ]
         .concat()
@@ -9440,7 +9455,7 @@ mod tests {
     const APP_SESSION_USES_PREVIOUS_SCHEMA: i64 = 73;
     const MEMORY_COLLECTIONS_DOWNGRADE: &str = memory_collections_downgrade!();
     const MEMORY_COLLECTIONS_PREVIOUS_SCHEMA: i64 = 76;
-    const USED_HERE_PREVIOUS_SCHEMA: i64 = 79;
+    const USED_HERE_PREVIOUS_SCHEMA: i64 = 80;
     const PROJECT_SCOPE: &str = "projects/abc";
     const WRITTEN_COLLECTION: &str = "work";
     const SHARED_COLLECTION: &str = "team";
@@ -19317,6 +19332,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")
                     .replace(crate::memory_collections::GENERATIONS, "")
@@ -19466,6 +19482,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")
                     .replace(crate::memory_collections::GENERATIONS, "")

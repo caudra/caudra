@@ -271,16 +271,21 @@ mod tests {
                 decode: 0.02,
                 decode_context: 0.0,
                 reasoning: 0.02,
+                queue: 0.0,
+                shared_decode: 0.0,
             }),
             confidence: 1.0,
             effective_samples: 8.0,
             buffered,
             decodes: kind == EndpointKind::Chat,
             spread: Some(Spread { p10: 0.8, p90: 1.4 }),
+            reasoning_spread: Some(Spread { p10: 0.7, p90: 1.6 }),
             covariance,
             newest_age: None,
             reference_context: TOKENS,
             reference_reasoning: 0,
+            bytes_per_token: 4.0,
+            burst_floor_us: None,
         };
         SpeedRow::new(stored, speed)
     }
@@ -366,6 +371,8 @@ mod tests {
             reasoning: 0,
             predicted_ttft_us: None,
             predicted_total_us: None,
+            visible_bytes: None,
+            responses: 1,
         };
         store.append(&sample).unwrap();
         store

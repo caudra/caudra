@@ -1,39 +1,49 @@
-//! How fast an endpoint answers, as seven rates fitted to its timed responses.
+//! How fast an endpoint answers, as nine rates fitted to its timed responses.
 //!
 //! A response of `u` uncached prompt tokens (fresh input and cache writes)
-//! after `r` cached ones, which decodes `h` hidden reasoning tokens before its
-//! first visible token and `n` visible tokens from it on, is expected to take
+//! after `r` cached ones, sent while `k` other requests to the endpoint were
+//! in flight, which decodes `h` hidden reasoning tokens before its first
+//! visible token and `n` visible tokens from it on, is expected to take
 //!
-//! - until its first visible token: `o + c·u + d·u·(r + u/2)/1000 + e·r + g·h + b·h·(C + h/2)/1000`
-//! - from its first to its last content: `(n - 1)·(a + b·(C + h + n/2)/1000)`
+//! - until its first visible token: `o + q·k + c·u + d·u·(r + u/2)/1000 + e·r + (g + s·k)·h + b·h·(C + h/2)/1000`
+//! - from its first to its last content: `(n - 1)·(a + s·k + b·(C + h + n/2)/1000)`
 //!
-//! where `C = u + r`: an overhead `o`, a cost per prefilled token `c` that
-//! grows by `d` for every thousand tokens already in context, a cost per
-//! cached token `e`, a cost per decoded token `a` that grows by `b` for every
-//! thousand tokens in context, and a cost per hidden reasoning token `g` that
-//! grows by `b` too. Every rate is in seconds per token. All reasoning a
-//! response reports counts as hidden, even when the provider streamed a
-//! summary of it: the summary is not what the model decoded. Hidden reasoning
-//! has a rate of its own because a provider may count fewer reasoning tokens
-//! than it decoded, or decode them apart from the answer: OpenAI's reasoning
+//! where `C = u + r`: an overhead `o`, a wait `q` behind each other request,
+//! a cost per prefilled token `c` that grows by `d` for every thousand tokens
+//! already in context, a cost per cached token `e`, a cost per decoded token
+//! `a` that grows by `b` for every thousand tokens in context and by `s` for
+//! every other request decoding beside it, and a cost per hidden reasoning
+//! token `g` that grows by `b` and `s` too. Every rate is in seconds per
+//! token, except `o` and `q` in seconds. A hosted endpoint batches requests,
+//! so its `q` and `s` stay near zero; a local server that runs one request at
+//! a time queues the rest.
+//!
+//! All reasoning a response reports counts as hidden, even when the provider
+//! streamed a summary of it: the summary is not what the model decoded. A
+//! provider that reports reasoning only as output, as Anthropic's do, hid the
+//! output past what the response's visible bytes take, at the bytes per token
+//! of the endpoint's responses that reasoned nowhere. Hidden reasoning has a
+//! rate of its own because a provider may count fewer reasoning tokens than
+//! it decoded, or decode them apart from the answer: OpenAI's reasoning
 //! models take several times as long per reported reasoning token as per
 //! visible one, which a shared rate would push onto the prefill.
 //!
-//! The rates minimise the squared relative error of every observation, so a
-//! ten-second answer counts as much as a one-second one, plus a pull toward a
-//! prior that keeps a rate the data cannot tell apart near a plausible value.
-//! Observations count less as they age, and Huber weights on the relative
+//! The rates minimise the squared log ratio of every observed time to the
+//! expected one, so a ten-second answer counts as much as a one-second one
+//! and an answer twice as slow as expected as much as one twice as fast,
+//! plus a pull toward a prior that keeps a rate the data cannot tell apart
+//! near a plausible value. Observations count less as they age and more for
+//! each response a thinned sample stands for, and Huber weights on the
 //! residuals keep one odd response from moving the fit. No rate goes below
 //! zero, so neither does any rate at any context.
 //!
-//! A stream that delivers its content all at once times only its total. A
+//! A stream that delivers its content all at once, or in a burst far quicker
+//! per token than the endpoint's slower streams, times only its total. A
 //! reply that was never streamed, such as a decision's, times only its prompt
 //! work: its handful of output tokens is decoded before it arrives, and that
 //! time lands in the overhead. A failed or cancelled response times at most
-//! the overhead, through its response head. A request sent while others to
-//! the endpoint were in flight may have queued behind them, and one the
-//! provider sent again mixes attempts, so both are kept and shown but never
-//! fitted.
+//! the overhead, through its response head. One the provider sent again
+//! mixes attempts, so it is kept and shown but never fitted.
 
 use std::cmp::Reverse;
 use std::f64::consts::LN_2;
@@ -46,7 +56,7 @@ use caudra_storage::speed_samples::{
 use serde::{Serialize, Serializer};
 
 pub const MAX_FIT_SAMPLES: usize = MAX_SAMPLES_PER_ENDPOINT;
-const PARAMETERS: usize = 7;
+const PARAMETERS: usize = 9;
 const OVERHEAD: usize = 0;
 const PREFILL: usize = 1;
 const PREFILL_CONTEXT: usize = 2;
@@ -54,6 +64,8 @@ const CACHED: usize = 3;
 const DECODE: usize = 4;
 const DECODE_CONTEXT: usize = 5;
 const REASONING: usize = 6;
+const QUEUE: usize = 7;
+const SHARED_DECODE: usize = 8;
 /// Each flat rate and the rate it grows by with context.
 const CONTEXT_TERMS: [(usize, usize); 2] = [(PREFILL, PREFILL_CONTEXT), (DECODE, DECODE_CONTEXT)];
 /// Every subset of the rates the fit may leave free.
@@ -70,6 +82,17 @@ const BUFFERED_MAX_EVENTS: u32 = 2;
 const BUFFERED_MAX_MICROS_PER_TOKEN: f64 = 50.0;
 /// Newest responses that decide whether an endpoint buffers.
 const BUFFERED_WINDOW: usize = 20;
+/// A visible span quicker per token than this share of the endpoint's slow
+/// streams was decoded before it arrived, in one burst.
+const BURST_SHARE: f64 = 0.25;
+/// The share of streams, slowest first, whose time per token the burst test
+/// compares with: a burst only ever makes a stream look faster.
+const SLOW_STREAM_QUANTILE: f64 = 0.75;
+/// Fewest timed streams that set the burst test or the bytes per token.
+const MIN_REFERENCE_STREAMS: usize = 8;
+/// Bytes of text and tool calls per visible token until an endpoint's own
+/// responses say otherwise: about what English prose and code take.
+const DEFAULT_BYTES_PER_TOKEN: f64 = 4.0;
 /// Newest responses whose prompt and reasoning sizes give the reference
 /// request.
 const REFERENCE_WINDOW: usize = 50;
@@ -82,7 +105,7 @@ const HEAD_WEIGHT: f64 = 0.1;
 const MIN_OBSERVED_SECONDS: f64 = 0.001;
 /// A generic hosted model: half a second to answer, 5,000 prefilled and
 /// 50,000 cached tokens a second, 60 decoded tokens a second, visible or
-/// reasoning, and no slowdown with context.
+/// reasoning, and no slowdown with context or with other requests in flight.
 const GENERIC: [f64; PARAMETERS] = [
     0.5,
     1.0 / 5_000.0,
@@ -91,11 +114,15 @@ const GENERIC: [f64; PARAMETERS] = [
     1.0 / 60.0,
     0.0,
     1.0 / 60.0,
+    0.0,
+    0.0,
 ];
 /// How far each rate plausibly strays from the prior. The context terms
 /// scale to a rate that doubles at 100,000 tokens of context. A reported
 /// reasoning token may stand for several decoded ones, so its rate may stray
-/// as far as ten a second.
+/// as far as ten a second. A server that runs one request at a time makes
+/// the next wait seconds for each one ahead of it, and one that batches them
+/// may decode each at half the speed with another beside it.
 const PRIOR_SCALES: [f64; PARAMETERS] = [
     0.5,
     1.0 / 5_000.0,
@@ -104,12 +131,15 @@ const PRIOR_SCALES: [f64; PARAMETERS] = [
     1.0 / 60.0,
     1.0 / 6_000.0,
     1.0 / 10.0,
+    5.0,
+    1.0 / 60.0,
 ];
 /// About how many fresh observations the prior is worth for each rate. The
 /// flat rates are pulled at the reference context, which responses of one
-/// size alone pin, so the context terms need less and stay near their prior
-/// unless responses of other sizes say otherwise.
-const PRIOR_STRENGTH: [f64; PARAMETERS] = [0.25, 0.25, 0.05, 0.25, 0.25, 0.05, 0.25];
+/// size alone pin, so the context and concurrency terms need less and stay
+/// near their prior unless responses of other sizes, or sent beside others,
+/// say otherwise.
+const PRIOR_STRENGTH: [f64; PARAMETERS] = [0.25, 0.25, 0.05, 0.25, 0.25, 0.05, 0.25, 0.05, 0.05];
 const HUBER_ROUNDS: usize = 3;
 const HUBER_K: f64 = 1.345;
 const MAD_TO_SIGMA: f64 = 1.4826;
@@ -146,6 +176,10 @@ pub struct Theta {
     pub decode_context: f64,
     /// Per hidden reasoning token, before the first visible one.
     pub reasoning: f64,
+    /// Waiting before the first token, per other request in flight.
+    pub queue: f64,
+    /// Added to every decoded token's time, per other request in flight.
+    pub shared_decode: f64,
 }
 
 impl Theta {
@@ -158,6 +192,8 @@ impl Theta {
             self.decode,
             self.decode_context,
             self.reasoning,
+            self.queue,
+            self.shared_decode,
         ]
     }
 }
@@ -172,6 +208,8 @@ impl From<[f64; PARAMETERS]> for Theta {
             decode,
             decode_context,
             reasoning,
+            queue,
+            shared_decode,
         ]: [f64; PARAMETERS],
     ) -> Self {
         Self {
@@ -182,6 +220,8 @@ impl From<[f64; PARAMETERS]> for Theta {
             decode,
             decode_context,
             reasoning,
+            queue,
+            shared_decode,
         }
     }
 }
@@ -280,7 +320,11 @@ pub struct EndpointSpeed {
     /// Some response timed decoding, so the decode rates are measured rather
     /// than the prior's.
     pub decodes: bool,
+    /// The spread of responses that reasoned nowhere before their first
+    /// visible token.
     pub spread: Option<Spread>,
+    /// The spread of responses that reasoned first.
+    pub reasoning_spread: Option<Spread>,
     /// How far the rates could stray: their residual variance, shrunk toward
     /// the prior's as the spread is, times the inverse of the fit's normal
     /// matrix. `None` until the endpoint's own responses time a rate.
@@ -292,6 +336,14 @@ pub struct EndpointSpeed {
     pub reference_context: u64,
     /// Median hidden reasoning tokens of the recent responses.
     pub reference_reasoning: u64,
+    /// Bytes of text and tool calls per visible token, which part a
+    /// response's visible tokens from the reasoning it reported only as
+    /// output.
+    pub bytes_per_token: f64,
+    /// Microseconds per visible token below which a stream arrived in a
+    /// burst rather than as it was decoded.
+    #[serde(skip)]
+    pub burst_floor_us: Option<f64>,
 }
 
 /// A request to estimate, in tokens.
@@ -303,6 +355,8 @@ pub struct Request {
     pub expected_output: u64,
     /// Reasoning decoded before the first visible token.
     pub expected_reasoning: u64,
+    /// Other requests in flight to the endpoint when this one is sent.
+    pub concurrent: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -325,12 +379,16 @@ pub struct SamplePoint {
     pub purpose: Option<String>,
     pub effort: Option<String>,
     pub buffered: bool,
-    /// Sent while others were in flight, so left out of the fit.
+    /// Requests in flight to the endpoint when it was sent, itself included.
     pub in_flight: u32,
     pub uncached: u64,
     pub cached: u64,
     pub output: u64,
+    /// Reasoning decoded before the first visible token, as reported or as
+    /// the output past the visible bytes.
     pub reasoning: u64,
+    /// Responses of like shape this one stands for.
+    pub responses: u32,
     pub visible_span_s: Option<f64>,
     /// Prompt tokens, uncached and cached.
     pub context: u64,
@@ -349,42 +407,6 @@ pub struct SamplePoint {
     pub predicted_total_s: Option<f64>,
 }
 
-pub fn sample_point(sample: &SpeedSample) -> SamplePoint {
-    let shape = Shape::of(sample);
-    let buffered = buffered(sample, &shape) == Some(true);
-    let visible = visible_start(sample).filter(|_| !reasoning_unreported(sample));
-    let visible_span_s = match (visible, sample.last_content_us) {
-        (Some(first), Some(last))
-            if !buffered
-                && sample.outcome == SampleOutcome::Completed
-                && shape.decoded as u64 >= MIN_DECODE_TOKENS
-                && last > first =>
-        {
-            Some(micros_to_seconds(last - first))
-        }
-        _ => None,
-    };
-    SamplePoint {
-        at_ms: sample.recorded_at_ms,
-        outcome: sample.outcome.clone(),
-        purpose: sample.purpose.clone(),
-        effort: sample.effort.clone(),
-        buffered,
-        in_flight: sample.in_flight,
-        uncached: shape.uncached as u64,
-        cached: sample.cache_read,
-        output: sample.output,
-        reasoning: sample.reasoning,
-        visible_span_s,
-        context: shape.prompt() as u64,
-        decode_context: shape.decode_context().round() as u64,
-        ttft_s: visible.map(micros_to_seconds),
-        decode_tps: visible_span_s.map(|seconds| (shape.decoded - 1.0) / seconds),
-        total_s: micros_to_seconds(sample.last_content_us.unwrap_or(sample.done_us)),
-        predicted_total_s: sample.predicted_total_us.map(micros_to_seconds),
-    }
-}
-
 impl EndpointSpeed {
     fn unknown() -> Self {
         Self {
@@ -395,10 +417,65 @@ impl EndpointSpeed {
             buffered: false,
             decodes: false,
             spread: None,
+            reasoning_spread: None,
             covariance: None,
             newest_age: None,
             reference_context: 0,
             reference_reasoning: 0,
+            bytes_per_token: DEFAULT_BYTES_PER_TOKEN,
+            burst_floor_us: None,
+        }
+    }
+
+    /// `sample` read the way this fit reads it.
+    pub fn point(&self, sample: &SpeedSample) -> SamplePoint {
+        let shape = Shape::of(sample, self.bytes_per_token);
+        let buffered = buffered(sample, &shape, self.burst_floor_us) == Some(true);
+        let visible = visible_start(sample).filter(|_| !hidden_unknown(sample));
+        let visible_span_s = match (visible, sample.last_content_us) {
+            (Some(first), Some(last))
+                if !buffered
+                    && sample.outcome == SampleOutcome::Completed
+                    && shape.decoded as u64 >= MIN_DECODE_TOKENS
+                    && last > first =>
+            {
+                Some(micros_to_seconds(last - first))
+            }
+            _ => None,
+        };
+        SamplePoint {
+            at_ms: sample.recorded_at_ms,
+            outcome: sample.outcome.clone(),
+            purpose: sample.purpose.clone(),
+            effort: sample.effort.clone(),
+            buffered,
+            in_flight: sample.in_flight,
+            uncached: shape.uncached as u64,
+            cached: sample.cache_read,
+            output: sample.output,
+            reasoning: shape.hidden as u64,
+            responses: sample.responses,
+            visible_span_s,
+            context: shape.prompt() as u64,
+            decode_context: shape.decode_context().round() as u64,
+            ttft_s: visible.map(micros_to_seconds),
+            decode_tps: visible_span_s.map(|seconds| (shape.decoded - 1.0) / seconds),
+            total_s: micros_to_seconds(sample.last_content_us.unwrap_or(sample.done_us)),
+            predicted_total_s: sample.predicted_total_us.map(micros_to_seconds),
+        }
+    }
+
+    /// What this fit is asked to expect of `sample`: a reply that arrived
+    /// whole is all prompt work.
+    pub fn request_of(&self, sample: &SpeedSample) -> Request {
+        let shape = Shape::of(sample, self.bytes_per_token);
+        let streamed = !unstreamed(sample);
+        Request {
+            uncached: shape.uncached as u64,
+            cached: sample.cache_read,
+            expected_output: if streamed { shape.decoded as u64 } else { 0 },
+            expected_reasoning: if streamed { shape.hidden as u64 } else { 0 },
+            concurrent: sample.in_flight.saturating_sub(1),
         }
     }
 
@@ -439,6 +516,7 @@ impl EndpointSpeed {
             cached: 0.0,
             hidden: reasoning_tokens as f64,
             decoded: 1.0,
+            others: 0.0,
         }
         .first_token_row();
         Some(Bands {
@@ -490,6 +568,7 @@ impl EndpointSpeed {
             cached: 0,
             expected_output: 1,
             expected_reasoning: self.reference_reasoning,
+            concurrent: 0,
         })
         .map(|prediction| prediction.ttft)
     }
@@ -504,6 +583,7 @@ impl EndpointSpeed {
             cached: request.cached as f64,
             hidden: request.expected_reasoning as f64,
             decoded: request.expected_output as f64,
+            others: f64::from(request.concurrent),
         };
         let first = dot(&shape.first_token_row(), &theta);
         let total = if self.decodes {
@@ -512,7 +592,12 @@ impl EndpointSpeed {
             first
         };
         let ttft = if self.buffered { total } else { first };
-        let spread = self.spread.clone().unwrap_or_else(Spread::prior);
+        let spread = if request.expected_reasoning > 0 {
+            &self.reasoning_spread
+        } else {
+            &self.spread
+        };
+        let spread = spread.clone().unwrap_or_else(Spread::prior);
         Some(Prediction {
             ttft: seconds(ttft),
             total: seconds(total),
@@ -533,30 +618,38 @@ pub fn summarize(
     half_life: Duration,
     prior: Option<&Theta>,
 ) -> EndpointSpeed {
-    let mut newest_first: Vec<&SpeedSample> = samples
-        .iter()
-        .filter(|sample| sample.in_flight <= 1)
-        .collect();
+    let mut newest_first: Vec<&SpeedSample> = samples.iter().collect();
     newest_first.sort_by_key(|sample| Reverse(sample.recorded_at_ms));
     newest_first.truncate(MAX_FIT_SAMPLES);
     let half_life_ms = half_life.as_secs_f64() * MILLIS_PER_SECOND;
-    let decays: Vec<f64> = newest_first
+    let weights: Vec<f64> = newest_first
         .iter()
         .map(|sample| {
             let age_ms = now_ms.saturating_sub(sample.recorded_at_ms) as f64;
-            (-age_ms / half_life_ms).exp2()
+            (-age_ms / half_life_ms).exp2() * f64::from(sample.responses)
         })
         .collect();
-    let (reference_context, reference_reasoning) = reference_request(&newest_first);
-    let mut observations = Vec::with_capacity(newest_first.len() * 2);
+    let bytes_per_token = bytes_per_token(&newest_first, &weights);
+    let responses: Vec<Weighed> = newest_first
+        .into_iter()
+        .zip(weights)
+        .map(|(sample, weight)| Weighed {
+            sample,
+            shape: Shape::of(sample, bytes_per_token),
+            weight,
+        })
+        .collect();
+    let (reference_context, reference_reasoning) = reference_request(&responses);
+    let burst_floor_us = burst_floor(&responses);
+    let mut observations = Vec::with_capacity(responses.len() * 2);
     let mut newest_timed = None;
     let mut effective = 0.0;
     let mut decodes = false;
-    for (sample, decay) in newest_first.iter().zip(&decays) {
-        let informed = observe(sample, *decay, &mut observations);
+    for response in &responses {
+        let informed = observe(response, burst_floor_us, &mut observations);
         if informed.rates {
-            newest_timed.get_or_insert(sample.recorded_at_ms);
-            effective += decay;
+            newest_timed.get_or_insert(response.sample.recorded_at_ms);
+            effective += response.weight;
         }
         decodes |= informed.decode;
     }
@@ -567,9 +660,14 @@ pub fn summarize(
                 theta: Some(prior.clone()),
                 confidence: PRIOR_CONFIDENCE,
                 spread: Some(Spread::prior()),
+                reasoning_spread: Some(Spread::prior()),
+                bytes_per_token,
                 ..EndpointSpeed::unknown()
             },
-            None => EndpointSpeed::unknown(),
+            None => EndpointSpeed {
+                bytes_per_token,
+                ..EndpointSpeed::unknown()
+            },
         };
     };
     let newest_age = Duration::from_millis(now_ms.saturating_sub(newest_timed));
@@ -582,6 +680,7 @@ pub fn summarize(
         scale,
         inverse,
     } = fit(&observations, &prior);
+    let spreads = spreads(&responses, &theta);
     let prior_scale = PRIOR_LOG_SPREAD / BAND_Z;
     let variance = (effective * scale.powi(2) + prior_scale.powi(2)) / (effective + 1.0);
     let stale = effective < STALE_EFFECTIVE && newest_age >= half_life;
@@ -593,13 +692,16 @@ pub fn summarize(
         },
         confidence: effective / (effective + CONFIDENCE_HALF),
         effective_samples: effective,
-        buffered: mostly_buffered(&newest_first),
+        buffered: mostly_buffered(&responses, burst_floor_us),
         decodes,
-        spread: Some(spread(&newest_first, &decays, &theta, effective)),
+        spread: Some(spreads.plain),
+        reasoning_spread: Some(spreads.reasoned),
         covariance: inverse.map(|inverse| inverse.map(|row| row.map(|cell| cell * variance))),
         newest_age: Some(newest_age),
         reference_context,
         reference_reasoning,
+        bytes_per_token,
+        burst_floor_us,
         theta: Some(Theta::from(theta)),
     }
 }
@@ -646,16 +748,27 @@ struct Shape {
     hidden: f64,
     /// Visible tokens, decoded from the first visible one on.
     decoded: f64,
+    /// Other requests in flight to the endpoint when it was sent.
+    others: f64,
 }
 
 impl Shape {
-    fn of(sample: &SpeedSample) -> Self {
-        let hidden = sample.reasoning.min(sample.output);
+    /// A response that reported its reasoning only as output hid the output
+    /// past what its visible bytes take at `bytes_per_token`.
+    fn of(sample: &SpeedSample, bytes_per_token: f64) -> Self {
+        let hidden = match sample.visible_bytes {
+            Some(bytes) if reasoning_unreported(sample) => {
+                let visible = (bytes as f64 / bytes_per_token).round() as u64;
+                sample.output.saturating_sub(visible)
+            }
+            _ => sample.reasoning.min(sample.output),
+        };
         Self {
             uncached: sample.input.saturating_add(sample.cache_write) as f64,
             cached: sample.cache_read as f64,
             hidden: hidden as f64,
             decoded: (sample.output - hidden) as f64,
+            others: f64::from(sample.in_flight.saturating_sub(1)),
         }
     }
 
@@ -682,6 +795,8 @@ impl Shape {
         row[CACHED] = cached;
         row[DECODE_CONTEXT] = hidden * (self.prompt() + hidden / 2.0) / TOKENS_PER_THOUSAND;
         row[REASONING] = hidden;
+        row[QUEUE] = self.others;
+        row[SHARED_DECODE] = hidden * self.others;
         row
     }
 
@@ -691,6 +806,7 @@ impl Shape {
         let mut row = [0.0; PARAMETERS];
         row[DECODE] = intervals;
         row[DECODE_CONTEXT] = intervals * self.decode_context() / TOKENS_PER_THOUSAND;
+        row[SHARED_DECODE] = intervals * self.others;
         row
     }
 
@@ -709,19 +825,25 @@ impl Shape {
 /// streamed a summary of it first, which says nothing of when its reasoning
 /// ended.
 fn visible_start(sample: &SpeedSample) -> Option<u64> {
-    if sample.reasoning > 0 {
+    if sample.reasoning > 0 || sample.thinking_bytes > 0 {
         sample.first_visible_us
     } else {
         sample.first_content_us
     }
 }
 
-/// A completed response of one attempt, sent alone, whose rows the fit and
-/// the spread read.
+/// A completed response of one attempt, whose rows the fit and the spread
+/// read.
 fn fitted(sample: &SpeedSample) -> bool {
-    sample.outcome == SampleOutcome::Completed
-        && sample.flags & SAMPLE_RESENT == 0
-        && sample.in_flight <= 1
+    sample.outcome == SampleOutcome::Completed && sample.flags & SAMPLE_RESENT == 0
+}
+
+/// A response the fit reads, its tokens split, and its weight: its decay
+/// times the responses it stands for.
+struct Weighed<'a> {
+    sample: &'a SpeedSample,
+    shape: Shape,
+    weight: f64,
 }
 
 /// One timed span, with the weight its information and age give it.
@@ -740,40 +862,109 @@ struct Informed {
     decode: bool,
 }
 
-/// Whether the content arrived all at once; `None` when the response cannot
-/// tell.
-fn buffered(sample: &SpeedSample, shape: &Shape) -> Option<bool> {
+/// Microseconds per visible token from the first visible to the last content
+/// of a completed stream long enough to time it.
+fn visible_micros_per_token(sample: &SpeedSample, shape: &Shape) -> Option<f64> {
     let (Some(first), Some(last)) = (visible_start(sample), sample.last_content_us) else {
         return None;
     };
-    if sample.outcome != SampleOutcome::Completed
-        || unstreamed(sample)
-        || (shape.decoded as u64) < BUFFERED_MIN_TOKENS
-    {
-        return None;
+    (sample.outcome == SampleOutcome::Completed
+        && !unstreamed(sample)
+        && !hidden_unknown(sample)
+        && shape.decoded as u64 >= MIN_DECODE_TOKENS)
+        .then(|| last.saturating_sub(first) as f64 / shape.decoded)
+}
+
+/// Whether the content arrived all at once, or in one burst quicker per token
+/// than `burst_floor_us`; `None` when the response cannot tell.
+fn buffered(sample: &SpeedSample, shape: &Shape, burst_floor_us: Option<f64>) -> Option<bool> {
+    let micros_per_token = visible_micros_per_token(sample, shape)?;
+    if let Some(floor) = burst_floor_us {
+        if micros_per_token < floor {
+            return Some(true);
+        }
+        if (shape.decoded as u64) < BUFFERED_MIN_TOKENS {
+            return Some(false);
+        }
     }
-    let micros_per_token = last.saturating_sub(first) as f64 / shape.decoded;
-    Some(
+    ((shape.decoded as u64) >= BUFFERED_MIN_TOKENS).then_some(
         sample.content_events <= BUFFERED_MAX_EVENTS
             || micros_per_token < BUFFERED_MAX_MICROS_PER_TOKEN,
     )
 }
 
-/// Adds what `sample` timed.
+/// The time per visible token, in microseconds, below which a stream of
+/// this endpoint arrived in a burst: a share of its slow streams' time.
+/// `None` until enough streams were timed.
+fn burst_floor(responses: &[Weighed]) -> Option<f64> {
+    let mut per_token: Vec<(f64, f64)> = responses
+        .iter()
+        .filter(|response| {
+            fitted(response.sample)
+                && buffered(response.sample, &response.shape, None) != Some(true)
+        })
+        .filter_map(|response| {
+            visible_micros_per_token(response.sample, &response.shape)
+                .map(|micros| (micros, response.weight))
+        })
+        .collect();
+    (per_token.len() >= MIN_REFERENCE_STREAMS).then(|| {
+        let [slow] = weighted_quantiles(&mut per_token, [SLOW_STREAM_QUANTILE]);
+        slow * BURST_SHARE
+    })
+}
+
+/// Bytes of text and tool calls per output token of the responses that
+/// reasoned neither reported nor streamed, all of whose output is visible.
+fn bytes_per_token(newest_first: &[&SpeedSample], weights: &[f64]) -> f64 {
+    let mut ratios: Vec<(f64, f64)> = newest_first
+        .iter()
+        .zip(weights)
+        .filter(|(sample, _)| {
+            fitted(sample)
+                && !unstreamed(sample)
+                && sample.reasoning == 0
+                && sample.thinking_bytes == 0
+                && sample.output >= MIN_DECODE_TOKENS
+        })
+        .filter_map(|(sample, weight)| {
+            sample
+                .visible_bytes
+                .filter(|bytes| *bytes > 0)
+                .map(|bytes| (bytes as f64 / sample.output as f64, *weight))
+        })
+        .collect();
+    if ratios.len() < MIN_REFERENCE_STREAMS {
+        return DEFAULT_BYTES_PER_TOKEN;
+    }
+    let [typical] = weighted_quantiles(&mut ratios, [MEDIAN]);
+    typical
+}
+
+/// Adds what `response` timed.
 ///
-/// Every observation is a relative error, so one is worth about the same at
-/// any length. A first-token time counts once: its error is the network and
+/// Every observation is a log ratio, so one is worth about the same at any
+/// length. A first-token time counts once: its error is the network and
 /// queueing jitter of one request. A decode span averages the jitter of every
 /// token in it, so it counts more the more tokens it spans, up to once.
-fn observe(sample: &SpeedSample, decay: f64, observations: &mut Vec<Observation>) -> Informed {
-    let mut push = |row: [f64; PARAMETERS], micros: u64, weight: f64| {
+fn observe(
+    response: &Weighed,
+    burst_floor_us: Option<f64>,
+    observations: &mut Vec<Observation>,
+) -> Informed {
+    let Weighed {
+        sample,
+        shape,
+        weight,
+    } = response;
+    let mut push = |row: [f64; PARAMETERS], micros: u64, share: f64| {
         let seconds = micros_to_seconds(micros);
         let kept = seconds >= MIN_OBSERVED_SECONDS;
         if kept {
             observations.push(Observation {
                 row,
                 seconds,
-                weight: weight * decay,
+                weight: share * weight,
             });
         }
         kept
@@ -786,34 +977,30 @@ fn observe(sample: &SpeedSample, decay: f64, observations: &mut Vec<Observation>
         }
         return Informed::default();
     }
-    let Some(first) = visible_start(sample).filter(|_| fitted(sample)) else {
+    if !fitted(sample) || sample.first_content_us.is_none() {
         return Informed::default();
-    };
-    let shape = Shape::of(sample);
+    }
     if unstreamed(sample) {
         return Informed {
             rates: push(shape.first_token_row(), sample.done_us, 1.0),
             decode: false,
         };
     }
-    if buffered(sample, &shape) == Some(true) || reasoning_unreported(sample) {
-        let timed = push(
-            shape.total_row(),
-            sample.last_content_us.unwrap_or(sample.done_us),
-            1.0,
-        );
+    let last = sample.last_content_us.unwrap_or(sample.done_us);
+    let Some(first) = visible_start(sample).filter(|_| {
+        !hidden_unknown(sample) && buffered(sample, shape, burst_floor_us) != Some(true)
+    }) else {
+        let timed = push(shape.total_row(), last, 1.0);
         return Informed {
             rates: timed,
             decode: timed,
         };
-    }
+    };
     let mut informed = Informed {
         rates: push(shape.first_token_row(), first, 1.0),
         decode: false,
     };
-    if let Some(last) = sample.last_content_us
-        && shape.decoded as u64 >= MIN_DECODE_TOKENS
-    {
+    if shape.decoded as u64 >= MIN_DECODE_TOKENS {
         informed.decode = push(
             shape.decode_row(),
             last.saturating_sub(first),
@@ -829,7 +1016,7 @@ fn observe(sample: &SpeedSample, decay: f64, observations: &mut Vec<Observation>
 /// responses of one size pin the flat rates there and leave the growth at
 /// the prior.
 struct Prior {
-    /// The rates themselves, which the first round's residuals are relative to.
+    /// The rates themselves, which the first round linearises around.
     rates: [f64; PARAMETERS],
     /// The direction each pull acts along, and the value it pulls toward.
     pulls: [([f64; PARAMETERS], f64); PARAMETERS],
@@ -854,7 +1041,7 @@ impl Prior {
 /// How one observation weighs in a round of the fit.
 #[derive(Clone)]
 struct Reweight {
-    /// The time the fit expects, which residuals are relative to.
+    /// The time the fit expects, which the round linearises around.
     expected: f64,
     /// The Huber weight of the residual.
     robust: f64,
@@ -862,18 +1049,18 @@ struct Reweight {
 
 struct Fitted {
     theta: [f64; PARAMETERS],
-    /// Robust scale of the relative residuals of the final rates.
+    /// Robust scale of the log residuals of the final rates.
     scale: f64,
     /// Inverse of the final round's normal matrix: the rates' covariance per
-    /// unit of relative residual variance.
+    /// unit of log residual variance.
     inverse: Option<Covariance>,
 }
 
-/// Iteratively reweighted least squares. Residuals are relative to the time
-/// the previous round expected, the prior's in the first, as a gamma GLM's
-/// are, so neither a fast nor a slow observation counts for more than the
-/// other, and Huber weights on them keep one odd response from moving the
-/// rates.
+/// Iteratively reweighted Gauss-Newton on log residuals. Each round
+/// linearises `ln(x·θ)` around the time the previous round expected, the
+/// prior's in the first, so neither a fast nor a slow observation counts for
+/// more than the other, and Huber weights on the residuals keep one odd
+/// response from moving the rates.
 fn fit(observations: &[Observation], prior: &Prior) -> Fitted {
     let mut reweights: Vec<Reweight> = observations
         .iter()
@@ -898,7 +1085,7 @@ fn fit(observations: &[Observation], prior: &Prior) -> Fitted {
 }
 
 /// Sets each observation's expected time and Huber weight from `theta`, and
-/// returns the robust scale of the relative residuals.
+/// returns the robust scale of the log residuals.
 fn reweigh(
     observations: &[Observation],
     reweights: &mut [Reweight],
@@ -909,7 +1096,7 @@ fn reweigh(
         .zip(reweights.iter_mut())
         .map(|(observation, reweight)| {
             reweight.expected = expected(observation, theta);
-            observation.seconds / reweight.expected - 1.0
+            (observation.seconds / reweight.expected).ln()
         })
         .collect();
     let mut magnitudes: Vec<(f64, f64)> = residuals
@@ -936,8 +1123,9 @@ struct Quadratic {
 }
 
 impl Quadratic {
-    /// `Σ w·((y - x·θ)/μ)² + Σ λ·(v·θ - m)²` for the observations, reweighted,
-    /// and the prior's pulls.
+    /// `Σ w·(1 + ln(y/μ) - x·θ/μ)² + Σ λ·(v·θ - m)²` for the observations,
+    /// reweighted, and the prior's pulls: `ln(x·θ) ≈ ln μ + x·θ/μ - 1` near
+    /// the expected time `μ`.
     fn new(observations: &[Observation], reweights: &[Reweight], prior: &Prior) -> Self {
         let mut quadratic = Self {
             matrix: [[0.0; PARAMETERS]; PARAMETERS],
@@ -946,7 +1134,7 @@ impl Quadratic {
         for (observation, reweight) in observations.iter().zip(reweights) {
             quadratic.add(
                 &observation.row.map(|cell| cell / reweight.expected),
-                observation.seconds / reweight.expected,
+                1.0 + (observation.seconds / reweight.expected).ln(),
                 observation.weight * reweight.robust,
             );
         }
@@ -1092,21 +1280,28 @@ fn cholesky_solve(
 }
 
 /// The response streamed reasoning but reported none of its tokens apart
-/// from its output, as Anthropic's do: its first content is a summary that
-/// trails the reasoning by an unknown share of it, so only its total, with
-/// every output token decoded after the prompt, times anything.
+/// from its output, as Anthropic's do.
 fn reasoning_unreported(sample: &SpeedSample) -> bool {
     sample.reasoning == 0 && sample.thinking_bytes > 0
+}
+
+/// The response reported its reasoning only as output and was recorded
+/// before visible bytes were counted, so nothing tells how much of its output
+/// it hid: its first content is a summary that trails the reasoning by an
+/// unknown share of it, and only its total, with every output token decoded
+/// after the prompt, times anything.
+fn hidden_unknown(sample: &SpeedSample) -> bool {
+    reasoning_unreported(sample) && sample.visible_bytes.is_none()
 }
 
 fn unstreamed(sample: &SpeedSample) -> bool {
     sample.flags & SAMPLE_UNSTREAMED != 0
 }
 
-fn mostly_buffered(newest_first: &[&SpeedSample]) -> bool {
-    let (buffered, told) = newest_first
+fn mostly_buffered(responses: &[Weighed], burst_floor_us: Option<f64>) -> bool {
+    let (buffered, told) = responses
         .iter()
-        .filter_map(|sample| buffered(sample, &Shape::of(sample)))
+        .filter_map(|response| buffered(response.sample, &response.shape, burst_floor_us))
         .take(BUFFERED_WINDOW)
         .fold((0usize, 0usize), |(buffered, told), is_buffered| {
             (buffered + usize::from(is_buffered), told + 1)
@@ -1115,15 +1310,12 @@ fn mostly_buffered(newest_first: &[&SpeedSample]) -> bool {
 }
 
 /// The median prompt and hidden reasoning tokens of the recent responses.
-fn reference_request(newest_first: &[&SpeedSample]) -> (u64, u64) {
-    let (mut prompts, mut reasoning): (Vec<f64>, Vec<f64>) = newest_first
+fn reference_request(responses: &[Weighed]) -> (u64, u64) {
+    let (mut prompts, mut reasoning): (Vec<f64>, Vec<f64>) = responses
         .iter()
-        .filter(|sample| fitted(sample))
+        .filter(|response| fitted(response.sample))
         .take(REFERENCE_WINDOW)
-        .map(|sample| {
-            let shape = Shape::of(sample);
-            (shape.prompt(), shape.hidden)
-        })
+        .map(|response| (response.shape.prompt(), response.shape.hidden))
         .unzip();
     (
         median(&mut prompts).round() as u64,
@@ -1131,38 +1323,74 @@ fn reference_request(newest_first: &[&SpeedSample]) -> (u64, u64) {
     )
 }
 
-/// How far actual totals strayed from the fitted ones, as decay-weighted
-/// quantiles of their log ratio, over the responses the fit reads.
-fn spread(
-    newest_first: &[&SpeedSample],
-    decays: &[f64],
-    theta: &[f64; PARAMETERS],
-    effective: f64,
-) -> Spread {
-    let mut ratios: Vec<(f64, f64)> = newest_first
-        .iter()
-        .zip(decays)
-        .filter(|(sample, _)| fitted(sample) && visible_start(sample).is_some())
-        .filter_map(|(sample, decay)| {
-            let shape = Shape::of(sample);
-            let (actual, row) = if unstreamed(sample) {
-                (sample.done_us, shape.first_token_row())
-            } else {
-                (
-                    sample.last_content_us.unwrap_or(sample.done_us),
-                    shape.total_row(),
-                )
-            };
-            let actual = micros_to_seconds(actual);
-            let predicted = dot(&row, theta);
-            (actual >= MIN_OBSERVED_SECONDS && predicted > 0.0)
-                .then(|| ((actual / predicted).ln(), *decay))
-        })
-        .collect();
+/// How far actual totals strayed from the predicted ones, as weighted
+/// quantiles of their log ratio, over the responses the fit reads: those
+/// that reasoned and the others apart, as they stray by different amounts,
+/// each class with too few responses of its own read with the other. A
+/// response compares with what the fit before it predicted, an error the fit
+/// never saw, so the spread covers new responses as often as it claims; one
+/// recorded without a prediction compares with the current fit.
+fn spreads(responses: &[Weighed], theta: &[f64; PARAMETERS]) -> Classes<Spread> {
+    let mut ratios = Classes::<Vec<(f64, f64)>>::default();
+    for Weighed {
+        sample,
+        shape,
+        weight,
+    } in responses
+    {
+        if !fitted(sample) || sample.first_content_us.is_none() {
+            continue;
+        }
+        let (actual, row) = if unstreamed(sample) {
+            (sample.done_us, shape.first_token_row())
+        } else {
+            (
+                sample.last_content_us.unwrap_or(sample.done_us),
+                shape.total_row(),
+            )
+        };
+        let actual = micros_to_seconds(actual);
+        let predicted = sample
+            .predicted_total_us
+            .map_or_else(|| dot(&row, theta), micros_to_seconds);
+        if actual < MIN_OBSERVED_SECONDS || predicted <= 0.0 {
+            continue;
+        }
+        let class = if shape.hidden > 0.0 {
+            &mut ratios.reasoned
+        } else {
+            &mut ratios.plain
+        };
+        class.push(((actual / predicted).ln(), *weight));
+    }
+    let mut pooled = [ratios.plain.as_slice(), &ratios.reasoned].concat();
+    let pooled = quantile_spread(&mut pooled);
+    let own = |ratios: &mut Vec<(f64, f64)>| {
+        if ratios.len() < MIN_REFERENCE_STREAMS {
+            pooled.clone()
+        } else {
+            quantile_spread(ratios)
+        }
+    };
+    Classes {
+        plain: own(&mut ratios.plain),
+        reasoned: own(&mut ratios.reasoned),
+    }
+}
+
+/// Responses that reasoned before their first visible token, and the others.
+#[derive(Default)]
+struct Classes<T> {
+    plain: T,
+    reasoned: T,
+}
+
+fn quantile_spread(ratios: &mut [(f64, f64)]) -> Spread {
     if ratios.is_empty() {
         return Spread::prior();
     }
-    let [low, high] = weighted_quantiles(&mut ratios, [LOW_QUANTILE, HIGH_QUANTILE]);
+    let effective: f64 = ratios.iter().map(|(_, weight)| weight).sum();
+    let [low, high] = weighted_quantiles(ratios, [LOW_QUANTILE, HIGH_QUANTILE]);
     Spread::shrunk(low, high, effective)
 }
 
@@ -1216,8 +1444,9 @@ mod tests {
 
     use super::{
         CACHED, DECODE, DECODE_CONTEXT, EndpointSpeed, GENERIC, Interval, MICROS_PER_SECOND,
-        OVERHEAD, Observation, PARAMETERS, PREFILL, PREFILL_CONTEXT, Prior, Quadratic, REASONING,
-        Request, Reweight, SpeedStatus, Spread, Theta, dot, prior_for, sample_point, summarize,
+        OVERHEAD, Observation, PARAMETERS, PREFILL, PREFILL_CONTEXT, Prior, QUEUE, Quadratic,
+        REASONING, Request, Reweight, SHARED_DECODE, SamplePoint, SpeedStatus, Spread, Theta, dot,
+        prior_for, summarize,
     };
 
     const HALF_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -1230,7 +1459,8 @@ mod tests {
     /// Log-normal jitter on every timed span.
     const JITTER: f64 = 0.05;
     /// 0.4 s to answer, 4,000 prefilled and 40,000 cached tokens a second,
-    /// 50 decoded tokens a second, visible or reasoning.
+    /// 50 decoded tokens a second, visible or reasoning, and no slowdown
+    /// with other requests in flight.
     const TRUTH: [f64; PARAMETERS] = [
         0.4,
         1.0 / 4_000.0,
@@ -1239,7 +1469,15 @@ mod tests {
         1.0 / 50.0,
         0.0,
         1.0 / 50.0,
+        0.0,
+        0.0,
     ];
+    /// Bytes each visible token streams, apart from the fit's default.
+    const BYTES_PER_TOKEN: u64 = 3;
+    /// A stream delivered in one burst, far quicker than it was decoded.
+    const BURST_MICROS_PER_TOKEN: u64 = 500;
+    /// Every few responses arrive in one burst.
+    const BURST_EVERY: usize = 3;
     /// How much longer a reported reasoning token takes than a visible one
     /// on an endpoint that counts only part of its reasoning, as OpenAI's
     /// reasoning models seem to.
@@ -1250,9 +1488,11 @@ mod tests {
     /// How much slower the responses that must be ignored are made.
     const SKEW: u64 = 10;
     const FEW: usize = 5;
-    /// A wait behind other requests that no rate explains.
-    const QUEUED_US: u64 = 5_000_000;
+    /// A wait behind other requests that only the queue rate explains.
+    const QUEUED_US: u64 = 6_000_000;
     const QUEUED_IN_FLIGHT: u32 = 4;
+    /// How much the predictions stored with a history overshot.
+    const OVERSHOT: f64 = 2.0;
     /// Exact copies of each hand-written response, so the prior's pull is
     /// small.
     const COPIES: usize = 400;
@@ -1298,6 +1538,8 @@ mod tests {
         cached: (f64, f64),
         decoded: (f64, f64),
         hidden: (f64, f64),
+        /// Other requests in flight.
+        others: (f64, f64),
     }
 
     const TYPICAL: Tokens = Tokens {
@@ -1305,6 +1547,7 @@ mod tests {
         cached: (0.0, 100_000.0),
         decoded: (50.0, 2_000.0),
         hidden: (0.0, 0.0),
+        others: (0.0, 0.0),
     };
 
     /// A decision: a short prompt and a handful of answer tokens.
@@ -1313,26 +1556,30 @@ mod tests {
         cached: (0.0, 20_000.0),
         decoded: (1.0, 20.0),
         hidden: (0.0, 0.0),
+        others: (0.0, 0.0),
     };
 
     /// The times the module documentation gives, written out apart from the
     /// rows the fit builds: until the first visible token, and from it to
     /// the last.
     fn documented_times(
-        [o, c, d, e, a, b, g]: [f64; PARAMETERS],
+        [o, c, d, e, a, b, g, q, s]: [f64; PARAMETERS],
         uncached: f64,
         cached: f64,
         hidden: f64,
         visible: f64,
+        others: f64,
     ) -> (f64, f64) {
         let context = uncached + cached;
         let first = o
             + c * uncached
             + d * uncached * (cached + uncached / 2.0) / 1_000.0
             + e * cached
-            + g * hidden
-            + b * hidden * (context + hidden / 2.0) / 1_000.0;
-        let decode = (visible - 1.0) * (a + b * (context + hidden + visible / 2.0) / 1_000.0);
+            + (g + s * others) * hidden
+            + b * hidden * (context + hidden / 2.0) / 1_000.0
+            + q * others;
+        let decode =
+            (visible - 1.0) * (a + s * others + b * (context + hidden + visible / 2.0) / 1_000.0);
         (first, decode)
     }
 
@@ -1356,11 +1603,12 @@ mod tests {
         /// once its prompt was read, before its first visible token.
         fn response(&mut self, tokens: &Tokens, at_ms: u64) -> SpeedSample {
             let mut draw = |(low, high)| self.noise.between(low, high);
-            let (uncached, cached, visible, hidden) = (
+            let (uncached, cached, visible, hidden, others) = (
                 draw(tokens.uncached),
                 draw(tokens.cached),
                 draw(tokens.decoded),
                 draw(tokens.hidden),
+                draw(tokens.others),
             );
             let (first, decode) = documented_times(
                 self.truth,
@@ -1368,9 +1616,16 @@ mod tests {
                 cached as f64,
                 hidden as f64,
                 visible as f64,
+                others as f64,
             );
-            let (prompt, _) =
-                documented_times(self.truth, uncached as f64, cached as f64, 0.0, 1.0);
+            let (prompt, _) = documented_times(
+                self.truth,
+                uncached as f64,
+                cached as f64,
+                0.0,
+                1.0,
+                others as f64,
+            );
             let first = micros(first * self.noise.jitter(self.jitter));
             let last = first + micros(decode * self.noise.jitter(self.jitter));
             let summary = if hidden > 0 { micros(prompt) } else { first };
@@ -1381,7 +1636,7 @@ mod tests {
                 effort: None,
                 outcome: SampleOutcome::Completed,
                 flags: 0,
-                in_flight: 1,
+                in_flight: u32::try_from(others + 1).unwrap(),
                 head_us: Some(micros(self.truth[OVERHEAD])),
                 first_event_us: Some(summary),
                 first_content_us: Some(summary),
@@ -1397,6 +1652,8 @@ mod tests {
                 reasoning: hidden,
                 predicted_ttft_us: None,
                 predicted_total_us: None,
+                visible_bytes: Some(visible * BYTES_PER_TOKEN),
+                responses: 1,
             }
         }
 
@@ -1445,6 +1702,8 @@ mod tests {
             reasoning: 0,
             predicted_ttft_us: None,
             predicted_total_us: None,
+            visible_bytes: None,
+            responses: 1,
         }
     }
 
@@ -1468,6 +1727,11 @@ mod tests {
             spread: Some(Spread { p10: 1.0, p90: 1.0 }),
             ..EndpointSpeed::unknown()
         }
+    }
+
+    /// `sample` as an endpoint read before any response would.
+    fn point(sample: &SpeedSample) -> SamplePoint {
+        EndpointSpeed::unknown().point(sample)
     }
 
     fn measured(key: SpeedEndpoint, rates: [f64; PARAMETERS]) -> (SpeedEndpoint, EndpointSpeed) {
@@ -1564,13 +1828,14 @@ mod tests {
         ttft: f64,
         total: f64,
     ) {
-        let theta = [0.5, 0.001, 0.0, 0.0, 0.02, 0.0, 0.02];
+        let theta = [0.5, 0.001, 0.0, 0.0, 0.02, 0.0, 0.02, 0.0, 0.0];
         let prediction = speed_of(theta, decodes, buffered)
             .predict(&Request {
                 uncached: 1_000,
                 cached: 0,
                 expected_output: output,
                 expected_reasoning: 0,
+                concurrent: 0,
             })
             .unwrap();
 
@@ -1585,7 +1850,7 @@ mod tests {
     }
 
     #[test]
-    fn resent_and_queued_responses_never_move_the_fit_or_its_spread() {
+    fn resent_responses_never_move_the_fit_or_its_spread() {
         let clean = vec![
             timed(1_000, 0, 1, 650_000, 650_000),
             timed(1_000, 0, 2, 650_000, 670_000),
@@ -1593,11 +1858,8 @@ mod tests {
         ];
         let mut resent = timed(1_000, 0, 2, SKEW * 650_000, SKEW * 670_000);
         resent.flags = SAMPLE_RESENT;
-        let mut queued = resent.clone();
-        queued.flags = 0;
-        queued.in_flight = QUEUED_IN_FLIGHT;
         let mut skewed = clean.clone();
-        skewed.extend([resent, queued]);
+        skewed.push(resent);
 
         assert_eq!(
             summarize(&skewed, NOW_MS, HALF_LIFE, None),
@@ -1749,6 +2011,7 @@ mod tests {
             0.0,
             speed.reference_reasoning as f64,
             1.0,
+            0.0,
         );
         let ttft = speed.reference_ttft().unwrap().as_secs_f64();
         assert!(error(ttft, expected) < 0.05, "{ttft} {expected}");
@@ -1761,7 +2024,7 @@ mod tests {
             ..TYPICAL
         };
         let sample = Endpoint::exact(TRUTH).response(&tokens, NOW_MS);
-        let point = sample_point(&sample);
+        let point = point(&sample);
         let visible = sample.output - sample.reasoning;
         let first = sample.first_visible_us.unwrap();
         let span = sample.last_content_us.unwrap() - first;
@@ -1795,9 +2058,18 @@ mod tests {
         sample
     }
 
+    /// `sample` as [`reasoning_unreported`] gives it, recorded before visible
+    /// bytes were counted.
+    fn reasoning_hidden(sample: SpeedSample) -> SpeedSample {
+        SpeedSample {
+            visible_bytes: None,
+            ..reasoning_unreported(sample)
+        }
+    }
+
     /// Half the responses reasoned, as adaptive reasoning does.
     #[test]
-    fn reasoning_reported_only_as_output_times_the_whole_response() {
+    fn reasoning_hidden_in_the_output_times_the_whole_response() {
         let tokens = Tokens {
             hidden: (50.0, 500.0),
             ..TYPICAL
@@ -1808,7 +2080,7 @@ mod tests {
             endpoint
                 .history(&tokens, STEADY, NOW_MS)
                 .into_iter()
-                .map(reasoning_unreported),
+                .map(reasoning_hidden),
         );
 
         let fitted = rates(&samples);
@@ -1817,7 +2089,7 @@ mod tests {
             "{fitted:?}"
         );
         assert!(error(fitted[DECODE], TRUTH[DECODE]) < 0.05, "{fitted:?}");
-        let point = sample_point(samples.last().unwrap());
+        let point = point(samples.last().unwrap());
         assert_eq!((point.ttft_s, point.decode_tps), (None, None));
         assert_eq!(point.visible_span_s, None);
     }
@@ -1908,8 +2180,8 @@ mod tests {
                 .is_some_and(|tps| tps.is_finite() && tps > 0.0)
         );
         assert!(rates.prefill_tps.is_finite() && rates.prefill_tps > 0.0);
-        assert!(sample_point(&samples[0]).buffered);
-        assert_eq!(sample_point(&samples[0]).decode_tps, None);
+        assert!(point(&samples[0]).buffered);
+        assert_eq!(point(&samples[0]).decode_tps, None);
     }
 
     #[test]
@@ -1996,6 +2268,7 @@ mod tests {
                     cached: 0,
                     expected_output: 100,
                     expected_reasoning: 0,
+                    concurrent: 0,
                 })
                 .is_some()
         );
@@ -2060,13 +2333,13 @@ mod tests {
             speed.rates_at(speed.reference_context).unwrap().decode_tps,
             None
         );
-        let point = sample_point(&samples[0]);
+        let point = point(&samples[0]);
         assert!(!point.buffered);
         assert_eq!(point.decode_tps, None);
     }
 
     #[test]
-    fn requests_sent_behind_others_never_inflate_prefill() {
+    fn a_wait_behind_other_requests_lands_on_the_queue_rate() {
         let mut samples = Endpoint::new(TRUTH).history(&TYPICAL, STEADY, NOW_MS);
         let clean = rates(&samples);
         let queued = Endpoint::new(TRUTH)
@@ -2087,13 +2360,138 @@ mod tests {
         samples.extend(queued);
 
         let fitted = rates(&samples);
-        assert!(error(fitted[PREFILL], clean[PREFILL]) < 0.001, "{fitted:?}");
+        let per_other = QUEUED_US as f64 / MICROS_PER_SECOND / f64::from(QUEUED_IN_FLIGHT - 1);
+        assert!(error(fitted[QUEUE], per_other) < 0.1, "{fitted:?}");
+        assert!(error(fitted[PREFILL], clean[PREFILL]) < 0.05, "{fitted:?}");
+        assert!(error(fitted[DECODE], clean[DECODE]) < 0.02, "{fitted:?}");
+        let point = point(samples.last().unwrap());
+        assert_eq!(point.in_flight, QUEUED_IN_FLIGHT);
+    }
+
+    #[test]
+    fn decoding_beside_other_requests_fits_the_shared_decode_rate() {
+        let mut truth = TRUTH;
+        truth[SHARED_DECODE] = TRUTH[DECODE] / 2.0;
+        let tokens = Tokens {
+            others: (0.0, 3.0),
+            ..TYPICAL
+        };
+        let fitted = rates(&Endpoint::new(truth).history(&tokens, STEADY, NOW_MS));
+
         assert!(
-            error(fitted[OVERHEAD], clean[OVERHEAD]) < 0.001,
+            error(fitted[SHARED_DECODE], truth[SHARED_DECODE]) < 0.1,
             "{fitted:?}"
         );
-        let point = sample_point(samples.last().unwrap());
-        assert_eq!(point.in_flight, QUEUED_IN_FLIGHT);
+        assert!(error(fitted[DECODE], truth[DECODE]) < 0.05, "{fitted:?}");
+        assert!(error(fitted[PREFILL], truth[PREFILL]) < 0.1, "{fitted:?}");
+    }
+
+    #[test]
+    fn bursts_quicker_than_the_endpoints_own_streams_time_only_their_total() {
+        let mut samples = Endpoint::new(TRUTH).history(&TYPICAL, STEADY, NOW_MS);
+        for sample in samples.iter_mut().step_by(BURST_EVERY) {
+            let first = sample.first_visible_us.unwrap();
+            sample.first_content_us =
+                Some(sample.last_content_us.unwrap() - sample.output * BURST_MICROS_PER_TOKEN);
+            sample.first_visible_us = sample.first_content_us;
+            assert!(sample.first_visible_us.unwrap() > first);
+        }
+
+        let speed = summarize(&samples, NOW_MS, HALF_LIFE, None);
+        let fitted = theta(&speed);
+        assert!(error(fitted[DECODE], TRUTH[DECODE]) < 0.05, "{fitted:?}");
+        assert!(error(fitted[PREFILL], TRUTH[PREFILL]) < 0.1, "{fitted:?}");
+        assert!(!speed.buffered);
+        assert!(speed.point(&samples[0]).buffered);
+        assert!(!speed.point(&samples[1]).buffered);
+    }
+
+    #[test]
+    fn visible_bytes_part_hidden_reasoning_from_the_answer() {
+        let mut truth = TRUTH;
+        truth[REASONING] *= SLOW_REASONING;
+        let tokens = Tokens {
+            hidden: (50.0, 500.0),
+            ..TYPICAL
+        };
+        let mut endpoint = Endpoint::new(truth);
+        let mut samples = endpoint.history(&TYPICAL, STEADY, NOW_MS - SPACING_MS / 2);
+        let reasoned = endpoint.history(&tokens, STEADY, NOW_MS);
+        let hidden = reasoned.last().unwrap().reasoning;
+        samples.extend(reasoned.into_iter().map(reasoning_unreported));
+
+        let speed = summarize(&samples, NOW_MS, HALF_LIFE, None);
+        let fitted = theta(&speed);
+        assert_eq!(speed.bytes_per_token, BYTES_PER_TOKEN as f64);
+        assert!(
+            error(fitted[REASONING], truth[REASONING]) < 0.1,
+            "{fitted:?}"
+        );
+        assert!(error(fitted[DECODE], truth[DECODE]) < 0.05, "{fitted:?}");
+        let newest = samples.last().unwrap();
+        let point = speed.point(newest);
+        assert_eq!(point.reasoning, hidden);
+        assert!(point.ttft_s.is_some() && point.decode_tps.is_some());
+        let request = speed.request_of(newest);
+        assert_eq!(
+            (request.expected_reasoning, request.expected_output),
+            (hidden, newest.output - hidden)
+        );
+    }
+
+    #[test]
+    fn the_spread_reads_the_errors_the_earlier_fits_made() {
+        let mut endpoint = Endpoint::new(TRUTH);
+        let samples = endpoint.history(&TYPICAL, STEADY, NOW_MS);
+        let fresh = summarize(&samples, NOW_MS, HALF_LIFE, None);
+        let overshot: Vec<SpeedSample> = samples
+            .into_iter()
+            .map(|mut sample| {
+                let total = sample.last_content_us.unwrap() as f64 * OVERSHOT;
+                sample.predicted_total_us = Some(total.round() as u64);
+                sample
+            })
+            .collect();
+        let stored = summarize(&overshot, NOW_MS, HALF_LIFE, None);
+
+        let (fresh, stored) = (fresh.spread.unwrap(), stored.spread.unwrap());
+        assert!(fresh.p10 < 1.0 && 1.0 < fresh.p90, "{fresh:?}");
+        assert!(stored.p90 < 1.0, "{stored:?}");
+    }
+
+    #[test]
+    fn responses_that_reasoned_stray_by_their_own_spread() {
+        let tokens = Tokens {
+            hidden: (50.0, 500.0),
+            ..TYPICAL
+        };
+        let mut samples = Endpoint::exact(TRUTH).history(&TYPICAL, STEADY, NOW_MS);
+        samples.extend(
+            Endpoint {
+                jitter: JITTER * 4.0,
+                ..Endpoint::new(TRUTH)
+            }
+            .history(&tokens, STEADY, NOW_MS),
+        );
+
+        let speed = summarize(&samples, NOW_MS, HALF_LIFE, None);
+        let width = |spread: &Option<Spread>| {
+            let spread = spread.as_ref().unwrap();
+            spread.p90 / spread.p10
+        };
+        assert!(width(&speed.reasoning_spread) > width(&speed.spread));
+        let request = |expected_reasoning| Request {
+            uncached: 1_000,
+            cached: 0,
+            expected_output: 100,
+            expected_reasoning,
+            concurrent: 0,
+        };
+        let band = |request: &Request| {
+            let prediction = speed.predict(request).unwrap();
+            prediction.p90_total.as_secs_f64() / prediction.p10_total.as_secs_f64()
+        };
+        assert!(band(&request(100)) > band(&request(0)));
     }
 
     #[test]

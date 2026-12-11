@@ -142,7 +142,7 @@ CREATE TRIGGER memory_collection_gone AFTER DELETE ON memory_collections BEGIN
 END;
 ";
 
-/// Schema 80: whether this machine's own sessions use a shared collection.
+/// Schema 81: whether this machine's own sessions use a shared collection.
 /// Only this machine reads it, so no hub or node ever hears of it.
 pub(crate) const USED_HERE: &str = "
 ALTER TABLE memory_collections ADD COLUMN used_here INTEGER NOT NULL DEFAULT 1 CHECK(used_here IN (0, 1));
