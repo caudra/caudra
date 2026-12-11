@@ -215,7 +215,7 @@ When you start a move in the inspector, the `memory_placement` decision feature 
 
 ### The Memory page
 
-The [web UI](/docs/serve/#server-pages) of `caudra serve`, which is experimental, has a **Memory** page at `/hub/memory`. Use it to check what the learner and dreams filed and to correct it. It lists the shared collections with their notes, an estimate of the tokens the notes take in a prompt, the projects each one shows in, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name, numbered when two projects have the same name. A collection's page edits what it says and lists its notes with their estimated tokens, and a note's page edits the note.
+The [web UI](/docs/serve/#server-pages) of `caudra serve` has a **Memory** page at `/hub/memory`. Use it to check what the learner and dreams filed and to correct it. It lists the shared collections with their notes, an estimate of the tokens the notes take in a prompt, the projects each one shows in, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name, numbered when two projects have the same name. A collection's page edits what it says and lists its notes with their estimated tokens, and a note's page edits the note.
 
 The search field at the top of the Memory page, a collection's page, a note's page, and Activity finds collections and notes as you type. It matches a collection's name, description and rules, and a note's name, headings and text, and marks the matched words. Press `/` to focus it when no text field has the keyboard, Up and Down to pick a result, Enter to open it, and Escape to close the results. When more results match than it shows, it says so, and more words narrow the search. On a collection's page, the filter above the notes matches their names at once and adds the notes whose text matches, with the matching line under each name. On a node that runs an older Caudra, the search field goes away after the first search, and the filter then matches names, writers and models only.
 
@@ -239,7 +239,7 @@ A node that the server [manages](/docs/serve/#manage-a-node) has a Memory tab at
 
 ### Sync through a hub (experimental)
 
-A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental, runs on Linux and macOS, and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/#api) or the [Memory page](#the-memory-page), the node mirrors it the next time it links, without asking first. To list what syncs, run:
+A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental and runs on Linux and macOS. The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/#api) or the [Memory page](#the-memory-page), the node mirrors it the next time it links, without asking first. To list what syncs, run:
 
 ```bash
 caudra memory collections

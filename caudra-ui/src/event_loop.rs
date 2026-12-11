@@ -2674,7 +2674,6 @@ impl<'t> EventLoop<'t> {
 
         let provider_ms = lap();
 
-        let serving = ctx.config.features.enabled(Feature::Serve);
         let count = sessions.len();
         let progress = loading.progress();
         let mut runtimes: Vec<SessionRuntime> = sessions
@@ -2738,11 +2737,7 @@ impl<'t> EventLoop<'t> {
         }
         let input = InputReader::spawn();
         terminal::set_appearance_reporting(true);
-        let release_rx = ctx
-            .status_host
-            .as_deref()
-            .filter(|_| serving)
-            .map(PeerHost::take_releases);
+        let release_rx = ctx.status_host.as_deref().map(PeerHost::take_releases);
 
         let mut event_loop = Self {
             linked,

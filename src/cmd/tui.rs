@@ -29,7 +29,7 @@ use caudra_agent::tools::native::skill;
 use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::worktree::Backend;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
-use caudra_config::{Config, Feature, SkillPacks, StorageConfig};
+use caudra_config::{Config, SkillPacks, StorageConfig};
 use caudra_lua::PluginHost;
 use caudra_providers::model::Model;
 use caudra_serve::MailLink;
@@ -1619,7 +1619,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     #[cfg(not(unix))]
     let mail_link = peer_host
         .as_deref()
-        .filter(|host| host.messaging() && stack.config.agent.features.enabled(Feature::Serve))
+        .filter(|host| host.messaging())
         .and_then(|host| MailLink::start(&storage, &stack.config.link, host))
         .map(Arc::new);
     #[cfg(unix)]
@@ -1759,12 +1759,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 attacher,
                 lister,
                 mover,
-                commission_desk: stack
-                    .config
-                    .agent
-                    .features
-                    .enabled(Feature::Serve)
-                    .then(|| OwnerDesk::shared(storage.clone())),
+                commission_desk: Some(OwnerDesk::shared(storage.clone())),
                 attach: std::mem::take(&mut attach),
                 models_listed,
                 model,

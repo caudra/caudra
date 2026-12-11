@@ -173,7 +173,7 @@ fn experiment_scope(feature: Feature) -> &'static str {
              turns Lua off for one run."
         }
         Feature::AgentMessaging => {
-            "[Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in."
+            "[Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. Every participating process must opt in."
         }
         Feature::Hooks => {
             "[Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events \
@@ -181,19 +181,14 @@ fn experiment_scope(feature: Feature) -> &'static str {
              [`code`](/docs/code/) tool's `hooks` module. The messaging events also need \
              `agent_messaging`."
         }
-        Feature::Serve => {
-            "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
-             A TUI shares live controls and session status with linked hubs, and hands sessions over \
-             only while this is on."
-        }
         Feature::Connect => {
             "`caudra connect`: reach the web server from anywhere through a relay, set up in \
-             [`[connect]`](#connect). Needs `serve` too."
+             [`[connect]`](#connect)."
         }
         Feature::Push => {
             "Push notifications from the web server to the mobile apps, set up in \
              [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, \
-             or fails reaches each phone whose app is not connected. Needs `serve` too."
+             or fails reaches each phone whose app is not connected."
         }
         Feature::Graphs => {
             "The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which \
@@ -215,8 +210,8 @@ fn write_experimental_section(out: &mut String) {
          own switch in the `[experimental]` table of the global `caudra.toml`:\n\n\
          ```toml\n\
          [experimental]\n\
-         serve = true\n\
          hooks = true\n\
+         graphs = true\n\
          ```\n\n\
          | Key | Default | Turns on |\n\
          |-----|---------|----------|\n",
@@ -616,8 +611,7 @@ fn write_apps_section(out: &mut String) {
 fn write_serve_section(out: &mut String) {
     write_section(out, "[serve]", ServeConfig::FIELDS);
     out.push_str(
-        "The [web server](/docs/serve/) is experimental and needs `serve = true` under \
-         [`[experimental]`](#experimental-features). `caudra serve` answers to `localhost`, to \
+        "`caudra serve`, the [web server](/docs/serve/), answers to `localhost`, to \
          loopback addresses, and to the addresses it listens on. A browser that reaches it \
          under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` \
          lists that name, so a page on another site cannot point a DNS name at your machine and \
@@ -639,8 +633,7 @@ fn write_link_section(out: &mut String) {
     write_section(out, "[link]", LinkConfig::FIELDS);
     out.push_str(
         "This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) \
-         process links to. Linking is experimental and needs `serve = true` under \
-         [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this \
+         process links to. Only the global `caudra.toml` may hold this \
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
          one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do \
          here, and the hub that manages the machine changes them.\n\n\

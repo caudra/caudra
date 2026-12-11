@@ -67,7 +67,7 @@ timeout_secs = 180
 max_file_size_mb = 4
 ```
 
-All fields are optional. A file starts with `version = 12`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
+All fields are optional. A file starts with `version = 13`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
 For every setting in one file, with its type, default, and description, see [Reference configs](/docs/reference-configs/#caudra-toml) or run [`caudra config example`](/docs/cli/#caudra-config).
 
@@ -266,18 +266,17 @@ Some features are experimental and stay off until you turn them on. Each one has
 
 ```toml
 [experimental]
-serve = true
 hooks = true
+graphs = true
 ```
 
 | Key | Default | Turns on |
 |-----|---------|----------|
 | `lua_plugins` | `false` | Every use of Lua: [plugins](/docs/plugins/), the [Lua API](/docs/lua-api/), global and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still turns Lua off for one run. |
-| `agent_messaging` | `false` | [Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in. |
+| `agent_messaging` | `false` | [Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. Every participating process must opt in. |
 | `hooks` | `false` | [Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events and schedules, within the limits in [`[hooks]`](#hooks), and the [`code`](/docs/code/) tool's `hooks` module. The messaging events also need `agent_messaging`. |
-| `serve` | `false` | The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. A TUI shares live controls and session status with linked hubs, and hands sessions over only while this is on. |
-| `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). Needs `serve` too. |
-| `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. Needs `serve` too. |
+| `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). |
+| `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. |
 | `graphs` | `false` | The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which create, query and patch `.cgraph` files of objects, links and sourced claims. |
 | `apps` | `false` | [Apps](/docs/apps/): tools the agent writes in TypeScript, publishes, and calls in later sessions, with state that lasts, within the limits in [`[apps]`](#apps). Turns on the [`code`](/docs/code/) tool's `apps` module and the `caudra-app-dev` skill. |
 
@@ -961,7 +960,7 @@ With a proxy set in `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`, a request to a 
 | `allowed_hosts` | string[] | `[]` | More host names the web server answers to on any port, besides localhost and the addresses it listens on, such as a Tailscale MagicDNS name `"box.tailnet.ts.net"`. Any other name gets 421 |
 | `allowed_origins` | string[] | `[]` | Origins of pages that may send the web server requests that change something and open its sockets, besides the server's own, such as a TLS proxy at `"https://box.tailnet.ts.net"`. Any other origin gets 403 |
 
-The [web server](/docs/serve/) is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). `caudra serve` answers to `localhost`, to loopback addresses, and to the addresses it listens on. A browser that reaches it under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` lists that name, so a page on another site cannot point a DNS name at your machine and read the server. A request that changes something, and every socket, must come from a page the server served, or from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The server reads it when it starts.
+`caudra serve`, the [web server](/docs/serve/), answers to `localhost`, to loopback addresses, and to the addresses it listens on. A browser that reaches it under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` lists that name, so a page on another site cannot point a DNS name at your machine and read the server. A request that changes something, and every socket, must come from a page the server served, or from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The server reads it when it starts.
 
 ```toml
 [serve]
@@ -977,7 +976,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
 | `mail_hub` | string | the local server while `auto_local` is on and it runs, otherwise the only selected paired hub | The paired hub that holds this machine's experimental agent messaging mail, by id or label. With several paired hubs selected and no local server running, set this to choose one |
 
-This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) process links to. Linking is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do here, and the hub that manages the machine changes them.
+This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) process links to. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do here, and the hub that manages the machine changes them.
 
 ```toml
 [link]
@@ -1128,7 +1127,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
-| `caudra.toml` | 12 | Read as version 1 | Caudra stops with an error |
+| `caudra.toml` | 13 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 4 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
 | `providers.toml` | 4 | Read as version 1 | Caudra stops with an error |
@@ -1167,7 +1166,7 @@ reads like this after the upgrade:
 # My settings
 
 # Added by Caudra 0.2.0-preview.12 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 12
+version = 13
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 0.2.0-preview.12 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.

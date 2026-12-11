@@ -195,7 +195,7 @@ pub struct Cli {
     #[arg(long)]
     pub exit_on_done: bool,
 
-    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a server running on this machine with this state directory
+    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs a server running on this machine with this state directory
     #[arg(
         long,
         value_name = "NODE/SESSION",
@@ -339,12 +339,7 @@ impl Cli {
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::AgentMessaging))
             })
-            .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
-            .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
-            .mut_subcommand("link", |command| command.hide(off(Feature::Serve)))
-            .mut_subcommand("connect", |command| {
-                command.hide(off(Feature::Serve) || off(Feature::Connect))
-            })
+            .mut_subcommand("connect", |command| command.hide(off(Feature::Connect)))
     }
 
     pub fn validate(self) -> Result<Self, CliError> {
@@ -545,9 +540,9 @@ pub enum Command {
     /// Serve this machine's sessions, files, and terminals to the hubs it
     /// paired with, until stopped
     ///
-    /// It runs without a terminal. It needs [experimental] serve = true in
-    /// caudra.toml, and [link] auto_local = false unless this machine runs
-    /// caudra serve, which it otherwise also dials and waits for. Neither
+    /// It runs without a terminal. It needs [link] auto_local = false in
+    /// caudra.toml unless this machine runs caudra serve, which it otherwise
+    /// also dials and waits for. Neither
     /// the state directory nor its parents may be writable by your group or
     /// by others. It prints "Caudra node ready" once it starts, and stops on
     /// SIGINT or SIGTERM
@@ -3043,18 +3038,6 @@ mod tests {
         assert_eq!(
             command
                 .find_subcommand("message")
-                .map(ClapCommand::is_hide_set),
-            Some(hidden)
-        );
-    }
-
-    #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Serve), false; "experiment_on")]
-    fn serve_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
-        let command = Cli::command_for(features);
-        assert_eq!(
-            command
-                .find_subcommand("serve")
                 .map(ClapCommand::is_hide_set),
             Some(hidden)
         );

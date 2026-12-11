@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that a release binary serves the embedded web UI, not the placeholder.
 
-Runs `caudra serve` with the serve experiment on, in its own namespace and
+Runs `caudra serve` in its own namespace and
 temporary directories, and fetches `/`. A binary built without the web-ui
 feature answers with the placeholder page and fails the check.
 """
@@ -88,7 +88,7 @@ def main() -> None:
         env = isolated_env(home)
         config, version = global_config(binary, home, env)
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text(f"version = {version}\n\n[experimental]\nserve = true\n")
+        config.write_text(f"version = {version}\n")
         server = subprocess.Popen(
             [binary, "serve", "--port", "0"],
             cwd=home,

@@ -144,7 +144,7 @@ pub enum NodeError {
     )]
     RemovedHub(String),
     #[error(
-        "a Caudra process on this machine uses its link key: caudra serve, caudra node, or a TUI with [experimental] serve on. Stop it, then run caudra link reset-key again"
+        "a Caudra process on this machine uses its link key: caudra serve, caudra node, or a TUI. Stop it, then run caudra link reset-key again"
     )]
     KeyInUse,
     #[error(

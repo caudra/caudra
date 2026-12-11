@@ -523,7 +523,6 @@ impl Machine {
                 r#"version = {CONFIG_VERSION}
 always_yolo = true
 [experimental]
-serve = true
 agent_messaging = true
 [provider]
 default_model = "fixture/{MODEL_ID}"

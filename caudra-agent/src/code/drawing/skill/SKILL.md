@@ -17,7 +17,7 @@ One slide holds one idea. Its title states the takeaway, and the speaker notes h
 4. Call `drawing.render`, then `view_image` on each PNG it saves, and fix what looks wrong: overlaps, crowding, text crossing a shape. It draws at most 20 slides a call, so render a longer deck in batches with `slides`, such as `{ slides: [21, 22, 23] }`.
 5. Tell the user where the deck is, and write files with `drawing.export` when they ask for them.
 
-`drawing.render` and `drawing.export` draw in the browser of a running `caudra serve`, which needs `[experimental] serve`. When a call fails because no `caudra serve` runs, tell the user to start it, and rely on `drawing.slides` until then. When the error says the browser is missing, pass that on to the user too.
+`drawing.render` and `drawing.export` draw in the browser of a running `caudra serve`. When a call fails because no `caudra serve` runs, tell the user to start it, and rely on `drawing.slides` until then. When the error says the browser is missing, pass that on to the user too.
 
 ```js
 await drawing.create("talks/kickoff.excalidraw", { elements: [
@@ -51,7 +51,7 @@ return await drawing.slides("talks/kickoff.excalidraw");
 
 ## Presenting and files
 
-The user shows a deck with **Present** and the **Export** menu in the web UI of `caudra serve`, which needs `[experimental] serve`. Present reveals one step per key press and skips hidden slides. Its presenter view shows the next slide, a timer and the notes, with the part for the current step highlighted. The speaker can draw over a slide, and **Keep on slide** saves that ink in the frame as `freedraw` elements.
+The user shows a deck with **Present** and the **Export** menu in the web UI of `caudra serve`. Present reveals one step per key press and skips hidden slides. Its presenter view shows the next slide, a timer and the notes, with the part for the current step highlighted. The speaker can draw over a slide, and **Keep on slide** saves that ink in the frame as `freedraw` elements.
 
 `drawing.export` writes into the project. A `to` ending in `.pdf` gets a PDF, and one ending in `.png` gets one page. A folder gets a PNG per slide named `<nn>-<title>.png`, or per step named `<nn>-<title>-<step>.png` with `steps: true`. A folder is a path that exists as one, ends in `/`, or has no extension. `notes: true` makes a PDF handout with the notes under each slide.
 

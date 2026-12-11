@@ -22,7 +22,7 @@ use color_eyre::eyre::{OptionExt, bail, ensure};
 use super::service;
 
 const EXPERIMENTAL: &[&str] = &["experimental"];
-const FEATURES: [Feature; 3] = [Feature::Serve, Feature::Connect, Feature::Push];
+const FEATURES: [Feature; 2] = [Feature::Connect, Feature::Push];
 const CLAIM_BUDGET: Duration = Duration::from_secs(5);
 const START_BUDGET: Duration = Duration::from_secs(15);
 const CERT_BUDGET: Duration = Duration::from_secs(120);
@@ -47,10 +47,6 @@ fn configure(path: &Path, mut ask: impl FnMut(Feature) -> Result<bool>) -> Resul
             continue;
         }
         if !ask(feature)? {
-            ensure!(
-                feature != Feature::Serve,
-                "Pairing requires experimental.serve."
-            );
             continue;
         }
         if file.document().as_table().is_empty() {
