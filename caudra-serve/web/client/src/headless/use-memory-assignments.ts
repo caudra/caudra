@@ -5,8 +5,8 @@ import { refusedStale } from "@/headless/use-node-library"
 import type { MemberResult, MemoryAssignments, MemoryNode } from "@/memory/api"
 import { useApp } from "@/store"
 
-/** Where the dialog stands: choosing nodes, checking the plan, or reading what the hub did. */
-export type AssignStep = "targets" | "review" | "results"
+/** Where the dialog stands: choosing nodes, or reading what the hub refused. */
+export type AssignStep = "targets" | "results"
 
 /** One paired node as the dialog shows it for one collection. */
 export interface MemberRow extends MemoryNode {
@@ -30,10 +30,10 @@ export function memberPlan(rows: readonly MemberRow[], edits: ReadonlyMap<string
   return { add: rows.filter((row) => wanted(row) && !row.holds), remove: rows.filter((row) => !wanted(row) && row.holds) }
 }
 
-/** Which nodes sync shared collection `collection`, changed for many at once while `open`: choose, review, then read
- * what the hub did for each. A save against a catalog changed since reads it again and goes back to review with the
- * same choices, said as such. `onChanged` hears each save. */
-export function useMemoryAssignments(collection: string, open: boolean, onChanged: () => void) {
+/** Which nodes sync shared collection `collection`, changed for many at once. A save answers what the hub
+ * did for each node, and shows it when the hub refused one. A save against a catalog changed since reads it again and
+ * keeps the same choices, said as such. */
+export function useMemoryAssignments(collection: string) {
   const client = useApp((state) => state.memoryClient)
   const [reply, setReply] = useState<MemoryAssignments | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
@@ -44,7 +44,6 @@ export function useMemoryAssignments(collection: string, open: boolean, onChange
   const [moved, setMoved] = useState(false)
 
   useEffect(() => {
-    if (!open) return
     const cancel = new AbortController()
     setReply(null)
     setFailure(null)
@@ -57,7 +56,7 @@ export function useMemoryAssignments(collection: string, open: boolean, onChange
       (error: unknown) => { if (!cancel.signal.aborted) setFailure(memoryRefusal(error)) },
     )
     return () => cancel.abort()
-  }, [client, collection, open])
+  }, [client, collection])
 
   const rows = reply === null ? [] : memberRows(reply, collection)
   const plan = memberPlan(rows, edits)
@@ -77,13 +76,13 @@ export function useMemoryAssignments(collection: string, open: boolean, onChange
       setEdits(next)
     },
     step,
-    setStep,
     results,
     saving,
     moved,
     label,
-    save: async () => {
-      if (reply === null) return
+    /** Saves the plan, answering what the hub did, or null when it did nothing. */
+    save: async (): Promise<MemberResult[] | null> => {
+      if (reply === null) return null
       setSaving(true)
       setFailure(null)
       try {
@@ -91,17 +90,20 @@ export function useMemoryAssignments(collection: string, open: boolean, onChange
         setResults(answer.results)
         setEdits(new Map())
         setMoved(false)
-        setStep("results")
-        onChanged()
+        if (answer.results.some((result) => result.outcome === "refused")) setStep("results")
+        return answer.results
       } catch (error) {
-        if (!refusedStale(error)) return setFailure(memoryRefusal(error))
+        if (!refusedStale(error)) {
+          setFailure(memoryRefusal(error))
+          return null
+        }
         try {
           setReply(await client.assignments())
           setMoved(true)
-          setStep("review")
         } catch (reread) {
           setFailure(memoryRefusal(reread))
         }
+        return null
       } finally {
         setSaving(false)
       }

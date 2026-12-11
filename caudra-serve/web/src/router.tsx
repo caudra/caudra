@@ -11,6 +11,7 @@ import { HubMcpPage } from "#web/mcp-servers/hub-page"
 import { NodeCredentialsPage, NodeEnvPage, NodeLibraryPage, NodeMcpPage, NodeMemoryCollectionPage, NodeMemoryNotePage, NodeMemoryPage, NodeModelsPage, NodeProvidersPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
+import { memorySearch } from "#web/memory/links"
 import { randomId } from "@/lib/random-id"
 import { currentSessionId } from "@/lib/typeid"
 import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
@@ -66,7 +67,7 @@ const hubCredentialsRoute = createRoute({ getParentRoute: () => fleetRoute, path
 const hubMcpRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/mcp", component: HubMcpPage })
 const hubEnvRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/env", component: HubEnvPage })
 const hubLibraryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/library", component: lazyRouteComponent(() => import("#web/library/hub-page"), "HubLibraryPage") })
-const hubMemoryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory", component: lazyRouteComponent(() => import("#web/memory/collections-page"), "HubMemoryPage") })
+const hubMemoryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory", validateSearch: memorySearch, component: lazyRouteComponent(() => import("#web/memory/collections-page"), "HubMemoryPage") })
 const hubMemoryCollectionRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection", component: lazyRouteComponent(() => import("#web/memory/collection-page"), "HubCollectionPage") })
 const hubMemoryNoteRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection/notes/$name", component: lazyRouteComponent(() => import("#web/memory/note-page"), "HubNotePage") })
 const hubProjectsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/projects", component: lazyRouteComponent(() => import("#web/hub-projects/projects-page"), "HubProjectsPage") })

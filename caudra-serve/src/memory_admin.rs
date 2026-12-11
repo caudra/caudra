@@ -15,6 +15,7 @@
 //! here is journaled as an edit made outside Caudra, which dreaming treats
 //! as the user's own.
 
+pub(crate) mod activity;
 pub(crate) mod placement;
 pub(crate) mod reviewed_move;
 
@@ -392,6 +393,11 @@ pub(crate) enum AdminError {
     },
     #[error("{0}")]
     InvalidBody(String),
+    #[error("{message}")]
+    InvalidQuery {
+        field: &'static str,
+        message: String,
+    },
     #[error("{READ_ONLY}")]
     ReadOnly,
     #[error("{UNAVAILABLE}")]
@@ -488,6 +494,11 @@ impl IntoResponse for AdminError {
                 Some((FIELD_FIELD, json!(field))),
             ),
             Self::InvalidBody(_) => (StatusCode::BAD_REQUEST, INVALID_BODY_KIND, None),
+            Self::InvalidQuery { field, .. } => (
+                StatusCode::BAD_REQUEST,
+                INVALID_KIND,
+                Some((FIELD_FIELD, json!(field))),
+            ),
             Self::ReadOnly => (StatusCode::CONFLICT, READ_ONLY_KIND, None),
             Self::Unavailable => (StatusCode::CONFLICT, UNAVAILABLE_KIND, None),
             Self::StaleCollection(current) => (
@@ -507,7 +518,11 @@ impl IntoResponse for AdminError {
             ),
             Self::Precondition { unmet, texts } => return unmet.refusal(texts.0, texts.1),
             Self::Refused(_, kind, status) => (status, kind, None),
-            Self::PlacementBusy(review) => (StatusCode::CONFLICT, "placement_busy", Some(("review", json!(review)))),
+            Self::PlacementBusy(review) => (
+                StatusCode::CONFLICT,
+                "placement_busy",
+                Some(("review", json!(review))),
+            ),
             Self::Manage(refusal) => return refusal.into_response(),
             Self::Storage(error) => {
                 tracing::error!(%error, "a memory request failed");
@@ -538,14 +553,25 @@ impl MemoryAdmin {
         Ok(MemoryJournal::open(&self.state)?)
     }
 
+    fn implicit_collections(&self) -> Result<impl Iterator<Item = Address>, AdminError> {
+        let projects = project_ids(&self.state).map_err(MemoryError::from)?;
+        Ok(Some(Address::Shared(Collection::fallback()))
+            .into_iter()
+            .chain(projects.into_iter().map(Address::Local)))
+    }
+
     /// Gives the collection every project falls back to and each project
     /// memory found on disk its row, as a session would, then answers the
     /// catalog's revision.
     fn settled(&self, journal: &MemoryJournal) -> Result<String, AdminError> {
         let rows = journal.collections();
-        rows.ensure_shared(&Collection::fallback(), CreatedBy::System, None)?;
-        for project in project_ids(&self.state).map_err(MemoryError::from)? {
-            rows.ensure_local(&project_scope(&project))?;
+        for address in self.implicit_collections()? {
+            match address {
+                Address::Shared(collection) => {
+                    rows.ensure_shared(&collection, CreatedBy::System, None)?
+                }
+                Address::Local(_) => rows.ensure_local(&address.scope())?,
+            };
         }
         catalog_revision(journal)
     }
@@ -562,15 +588,7 @@ impl MemoryAdmin {
         let revision = self.settled(&journal)?;
         let context = Context::read(&journal, nodes)?;
         let mut collections = Vec::new();
-        for meta in journal
-            .collections()
-            .list_shared()?
-            .into_iter()
-            .chain(journal.collections().list()?.into_iter().filter(is_local))
-        {
-            let Some(address) = Address::of_scope(&meta.scope) else {
-                continue;
-            };
+        for (address, meta) in catalog_rows(&journal)? {
             let listing = listing_of(&self.state, &meta.scope)?.unwrap_or_default();
             let view = context.view(
                 &address,
@@ -1082,6 +1100,17 @@ impl<'a> Context<'a> {
             mirrored_from,
         }
     }
+}
+
+fn catalog_rows(
+    journal: &MemoryJournal,
+) -> Result<impl Iterator<Item = (Address, CollectionMeta)>, AdminError> {
+    Ok(journal
+        .collections()
+        .list_shared()?
+        .into_iter()
+        .chain(journal.collections().list()?.into_iter().filter(is_local))
+        .filter_map(|meta| Some((Address::of_scope(&meta.scope)?, meta))))
 }
 
 fn is_local(meta: &CollectionMeta) -> bool {

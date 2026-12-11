@@ -252,7 +252,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/hub/credentials` | The server's [hub credentials](#hub-credentials) and **Sign in** |
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](#hub-mcp-servers), and the nodes each one is assigned to |
 | `/hub/env` | The server's own variables and secrets, and the [entries it lends](#hub-env-and-secrets) to nodes |
-| `/hub/memory` | The server's [memory collections](/docs/memory/#the-memory-page) and their notes, and the nodes that sync each shared collection. `/hub/memory/<collection>` opens one collection, and `/hub/memory/<collection>/notes/<name>` one note |
+| `/hub/memory` | The server's [memory collections](/docs/memory/#the-memory-page) and their notes, and the nodes that sync each shared collection. `/hub/memory/<collection>` opens one collection, `/hub/memory/<collection>/notes/<name>` one note, and `/hub/memory?view=activity` the [activity](/docs/memory/#the-memory-page) of every collection |
 | `/hub/projects` | The [projects](/docs/projects/#hubs-and-nodes) of the server and the nodes it manages, each machine's folders, and the folders and merges that wait for a decision |
 | `/hub/devices` | The signed-in [devices](#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |

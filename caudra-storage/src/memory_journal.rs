@@ -25,6 +25,8 @@ use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::{StateClass, StateDir};
 use crate::{memory_index, memory_sync};
 
+pub mod activity;
+
 /// The journal's table. The body comes last so every other column of a row
 /// sits ahead of its overflow pages.
 macro_rules! entries_table {
@@ -1584,6 +1586,7 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
+    use super::activity::{Action, Filters, MAX_LIMIT, SCAN_LIMIT};
     use super::{
         APPEND_OPERATION, Access, Entry, EntryKind, EntryMeta, EntryOrigin, ForgetReport,
         JournalChange, MAX_ENTRY_BODY_BYTES, MAX_HEADING_BYTES, MAX_NODE_TEXT_BYTES, MemoryJournal,
@@ -1625,7 +1628,228 @@ mod tests {
     const CONFIRM_APPENDED: &str = "a confirmation must never append an entry";
     const WRITERS: u64 = 4;
     const NOTES_PER_WRITER: u64 = 8;
+    const PLACEMENT_RUN: i64 = 7;
     static RELEASE_HOLDER: Mutex<Option<Sender<()>>> = Mutex::new(None);
+
+    fn placement_guard(journal: &MemoryJournal) {
+        journal.connection().execute("INSERT INTO learning_runs(id,project,started_ms,from_ms,through_ms,outcome) VALUES (?1,'p',1,0,1,'running')", [PLACEMENT_RUN]).unwrap();
+        journal.connection().execute("INSERT INTO memory_placement_guards(run,project,scopes,authority) VALUES (?1,'p','[]','')", [PLACEMENT_RUN]).unwrap();
+    }
+
+    #[test_case(None ; "all_visible_scopes")]
+    #[test_case(Some(SCOPE) ; "moves_out_of_source")]
+    fn activity_pairs_placement_by_sequence_and_skips_forgotten_history(filter: Option<&str>) {
+        let (_root, _, journal) = fixture();
+        let scopes = [SCOPE.to_owned(), OTHER_SCOPE.to_owned()];
+        placement_guard(&journal);
+        append(&journal, SCOPE, note(NAME, BODY));
+        append(&journal, SCOPE, note(NAME, EDITED_BODY));
+        journal
+            .transfer(
+                SCOPE,
+                OTHER_SCOPE,
+                None,
+                note(NAME, EDITED_BODY),
+                &EntryOrigin::Dream(PLACEMENT_RUN),
+                || Ok(()),
+            )
+            .unwrap();
+        append(&journal, SCOPE, note(OTHER_NAME, BODY));
+        append(&journal, COLLECTION_SCOPE, note(NEW_NAME, BODY));
+
+        let first = journal.activity(&scopes, filter, None, 1).unwrap();
+        assert_eq!(first.entries[0].name, OTHER_NAME);
+        journal.forget(SCOPE, OTHER_NAME, || Ok(())).unwrap();
+        let page = journal
+            .activity(&scopes, filter, Some(first.next.unwrap()), MAX_LIMIT)
+            .unwrap();
+        let [moved, edited, created] = page.entries.as_slice() else {
+            panic!("{:?}", page.entries)
+        };
+        assert_eq!(moved.action, Action::Moved);
+        assert_eq!(moved.from.as_deref(), Some(SCOPE));
+        assert_eq!(moved.scope, OTHER_SCOPE);
+        assert!(moved.placement);
+        assert_eq!(edited.action, Action::Edited);
+        assert_eq!(created.action, Action::Created);
+        assert!(!created.placement);
+        assert_eq!(page.next, None);
+        journal.forget(OTHER_SCOPE, NAME, || Ok(())).unwrap();
+        assert!(
+            journal
+                .activity(&scopes, filter, None, MAX_LIMIT)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test_case(CREATED_MS - 1 ; "backdated_sync")]
+    #[test_case(CREATED_MS ; "same_timestamp")]
+    fn activity_orders_by_local_recording(sync_ms: i64) {
+        let (_root, _, journal) = fixture();
+        let scopes = [SCOPE.to_owned()];
+        append(&journal, SCOPE, note(NAME, BODY));
+        journal
+            .append(
+                SCOPE,
+                JournalChange::Delete {
+                    name: NAME.to_owned(),
+                    created_ms: sync_ms,
+                },
+                &EntryOrigin::Synced,
+                || Ok(()),
+            )
+            .unwrap();
+        let page = journal.activity(&scopes, None, None, MAX_LIMIT).unwrap();
+        assert_eq!(page.entries[0].action, Action::Deleted);
+        assert_eq!(page.entries[0].origin, EntryOrigin::Synced);
+        assert_eq!(page.entries[0].at_ms, sync_ms);
+        let filters = Filters {
+            scope: Some(SCOPE),
+            action: Some("created"),
+            by: Some("session"),
+        };
+        let creations = journal.activity(&scopes, filters, None, MAX_LIMIT).unwrap();
+        let [original] = creations.entries.as_slice() else {
+            panic!("{:?}", creations.entries)
+        };
+        assert!(!original.present);
+        append(&journal, SCOPE, note(NAME, BODY));
+        assert_eq!(
+            journal.activity(&scopes, None, None, 1).unwrap().entries[0].action,
+            Action::Created
+        );
+    }
+
+    #[test_case(&[SCOPE, OTHER_SCOPE], None, Action::Moved, 2 ; "global_move")]
+    #[test_case(&[SCOPE, OTHER_SCOPE], Some(SCOPE), Action::Moved, 2 ; "filtered_move_out")]
+    #[test_case(&[SCOPE, OTHER_SCOPE], Some(OTHER_SCOPE), Action::Moved, 1 ; "filtered_move_in")]
+    #[test_case(&[SCOPE], None, Action::Moved, 2 ; "global_departure")]
+    #[test_case(&[SCOPE], Some(SCOPE), Action::Moved, 2 ; "filtered_departure")]
+    #[test_case(&[OTHER_SCOPE], None, Action::Moved, 1 ; "global_arrival")]
+    #[test_case(&[OTHER_SCOPE], Some(OTHER_SCOPE), Action::Moved, 1 ; "filtered_arrival")]
+    fn activity_includes_moves_touching_visible_endpoints(
+        visible: &[&str],
+        filter: Option<&str>,
+        action: Action,
+        count: usize,
+    ) {
+        let (_root, _, journal) = fixture();
+        append(&journal, SCOPE, note(NAME, BODY));
+        journal
+            .transfer(
+                SCOPE,
+                OTHER_SCOPE,
+                None,
+                note(NAME, BODY),
+                &origin(),
+                || Ok(()),
+            )
+            .unwrap();
+        let scopes = visible.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let page = journal.activity(&scopes, filter, None, MAX_LIMIT).unwrap();
+        assert_eq!(page.entries.len(), count);
+        let entry = &page.entries[0];
+        assert_eq!(entry.action, action);
+        assert!(entry.present);
+        for source in &page.entries[1..] {
+            assert_eq!(source.scope, SCOPE);
+            assert!(!source.present);
+        }
+        assert_eq!(
+            entry.from.as_deref(),
+            (action == Action::Moved).then_some(SCOPE)
+        );
+        assert_eq!(
+            entry.scope,
+            if action == Action::Deleted {
+                SCOPE
+            } else {
+                OTHER_SCOPE
+            }
+        );
+        assert_eq!(page.next, None);
+    }
+
+    #[test_case("learner", 1)]
+    #[test_case("dream", 1)]
+    #[test_case("placement", 1)]
+    #[test_case("operator", 2)]
+    #[test_case("session", 1)]
+    #[test_case("synced", 1)]
+    fn activity_filters_by_author_and_action(by: &str, count: usize) {
+        let (_root, _, journal) = fixture();
+        let visible = [SCOPE.to_owned()];
+        placement_guard(&journal);
+        let authors = [
+            origin(),
+            EntryOrigin::Learner(1),
+            EntryOrigin::Dream(1),
+            EntryOrigin::Dream(PLACEMENT_RUN),
+            EntryOrigin::External,
+            EntryOrigin::Import,
+            EntryOrigin::Synced,
+            EntryOrigin::Revert(1),
+        ];
+        for author in authors {
+            let name = author.storage_name();
+            journal
+                .append(SCOPE, note(&name, BODY), &author, || Ok(()))
+                .unwrap();
+            journal
+                .append(SCOPE, note(&name, EDITED_BODY), &author, || Ok(()))
+                .unwrap();
+        }
+        let filters = Filters {
+            by: Some(by),
+            action: Some("edited"),
+            scope: None,
+        };
+        let page = journal
+            .activity(&visible, filters, None, MAX_LIMIT)
+            .unwrap();
+        assert_eq!(page.entries.len(), count);
+        for edit in page.entries {
+            assert_eq!(edit.action, Action::Edited);
+            assert_eq!(edit.placement, by == "placement");
+            let kind = edit.origin.storage_name();
+            assert!(match by {
+                "placement" => edit.origin == EntryOrigin::Dream(PLACEMENT_RUN),
+                "operator" => matches!(edit.origin, EntryOrigin::Import | EntryOrigin::External),
+                _ => kind.split(':').next() == Some(by),
+            });
+        }
+    }
+
+    #[test_case(SCAN_LIMIT - 1, false ; "last_candidate_matches")]
+    #[test_case(SCAN_LIMIT, true ; "lookahead_matches")]
+    #[test_case(SCAN_LIMIT + 1, true ; "beyond_lookahead")]
+    fn activity_scans_to_the_boundary_then_resumes(noise_count: i64, resume: bool) {
+        let (_root, _, journal) = fixture();
+        let visible = [SCOPE.to_owned(), OTHER_SCOPE.to_owned()];
+        append(&journal, SCOPE, note(NAME, BODY));
+        let noise = (0..noise_count)
+            .map(|i| note(&format!("{i}.md"), BODY))
+            .collect::<Vec<_>>();
+        journal
+            .reconcile(OTHER_SCOPE, &noise, &origin(), |_| true)
+            .unwrap();
+        let page = journal
+            .activity(&visible, Some(SCOPE), None, MAX_LIMIT)
+            .unwrap();
+        let page = if resume {
+            assert!(page.entries.is_empty());
+            journal
+                .activity(&visible, Some(SCOPE), Some(page.next.unwrap()), MAX_LIMIT)
+                .unwrap()
+        } else {
+            page
+        };
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].name, NAME);
+        assert_eq!(page.next, None);
+    }
 
     fn fixture() -> (TempDir, StateDir, MemoryJournal) {
         let root = tempdir().unwrap();

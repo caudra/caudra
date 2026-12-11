@@ -1,29 +1,30 @@
-import { useState } from "react"
-import { BrainIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
+import { useState, type ReactNode } from "react"
+import { Link, useRouterState } from "@tanstack/react-router"
+import { BrainIcon, HistoryIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UsersIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "#web/components/ui/alert-dialog"
 import { Button } from "#web/components/ui/button"
 import { Section } from "#web/env/env-sections"
 import { PageHeader } from "#web/fleet/layout"
 import { useNodeLabel } from "#web/hub-credentials/credentials-page"
+import { ActivitySection, HubActivity } from "#web/memory/activity"
 import { NewCollectionDialog } from "#web/memory/collection-fields"
-import { MemoryLink } from "#web/memory/links"
+import { ACTIVITY_VIEW, MemoryLink } from "#web/memory/links"
 import { MembersDialog } from "#web/memory/members-dialog"
 import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
 import { useMemoryCollections, type MemoryCollections } from "@/headless/use-memory-collections"
 import { DEFAULT_COLLECTION, HUB_MEMORY, type MemoryCollection, type MemoryNode, type MemoryOwner } from "@/memory/api"
 import {
+  ACTIVITY,
+  actionsFor,
   byteSize,
-  CANCEL,
-  CONTINUE,
   createdBy,
   DELETE,
   HUB_MEMORY_DETAIL,
   LOADING_MEMORY,
-  LOCAL_BADGE,
   LOCAL_DETAIL,
   LOCAL_SECTION,
   MANAGE_NODES,
@@ -37,15 +38,13 @@ import {
   NODE_MEMORY_DETAIL,
   noteCount,
   OFFLINE_MEMBER,
+  projectName,
   REFRESH,
   SENSITIVE,
-  SHARE_DEFAULT_DETAIL,
-  SHARE_DEFAULT_TITLE,
   SHARED_DETAIL,
   SHARED_SECTION,
   SYNCED_DETAIL,
   SYNCED_FROM_HUB,
-  UNDELETABLE,
   whereShown,
 } from "@/memory/text"
 
@@ -67,62 +66,46 @@ function Members({ members }: { members: readonly MemoryNode[] }) {
   )
 }
 
+/** A shared collection's actions on the hub: which nodes sync it, and deleting it unless it is `default`. Both open a
+ * dialog, which keeps the keyboard. */
+function CollectionActions({ collection, onManage, onDelete }: { collection: MemoryCollection; onManage: () => void; onDelete: () => void }) {
+  const actions: RowAction[] = [{ label: MANAGE_NODES, icon: UsersIcon, movesFocus: true, onSelect: onManage, testId: "memory-manage-nodes" }]
+  if (collection.id !== DEFAULT_COLLECTION) actions.push({ label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: onDelete, testId: "memory-delete-collection" })
+  return <RowMenu label={actionsFor(collection.id)} actions={actions} />
+}
+
 /** One collection's row: its name linking to its page, its first line of description, how many notes it holds and
  * where it shows, who made it, and the nodes that sync it. */
-function CollectionRow({ memory, collection, title, onManage, onDelete }: { memory: MemoryCollections; collection: MemoryCollection; title: string; onManage?: () => void; onDelete?: () => void }) {
+function CollectionRow({ memory, collection, title, project, actions }: { memory: MemoryCollections; collection: MemoryCollection; title: string; project?: string; actions?: ReactNode }) {
   const nodeLabel = useNodeLabel()
   const shared = collection.kind === "shared"
   return (
-    <li className="flex flex-col gap-1.5 py-2.5" data-testid="memory-collection" data-collection={collection.id} data-kind={collection.kind}>
-      <div className="flex flex-wrap items-center gap-2">
-        <MemoryLink owner={memory.owner} collection={collection.id} testId="memory-collection-link"><span className="font-mono text-sm break-all">{title}</span></MemoryLink>
-        {collection.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} data-testid="memory-sensitive" />}
-        {!shared && <StatusPill size="sm" label={LOCAL_BADGE} />}
-        {collection.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} title={SYNCED_DETAIL} data-testid="memory-mirrored" />}
-      </div>
-      {collection.description && <span className="text-xs text-muted-foreground" data-testid="memory-collection-description">{firstLine(collection.description)}</span>}
-      <span className="text-xs text-muted-foreground" data-testid="memory-collection-meta">
-        {[noteCount(collection.note_count), byteSize(collection.bytes), shared && whereShown(collection), shared && createdBy(collection, nodeLabel)].filter(Boolean).join(" · ")}
-      </span>
-      <Members members={collection.members} />
-      {(onManage || onDelete) && (
-        <div className="flex flex-wrap gap-2">
-          {onManage && <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={onManage} data-testid="memory-manage-nodes">{MANAGE_NODES}</Button>}
-          {onDelete && (
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={collection.id === DEFAULT_COLLECTION} title={collection.id === DEFAULT_COLLECTION ? UNDELETABLE : undefined} onClick={onDelete} data-testid="memory-delete-collection">
-              {DELETE}
-            </Button>
-          )}
+    <li className="flex items-start gap-2 py-2.5" data-testid="memory-collection" data-collection={collection.id} data-kind={collection.kind} data-project={project}>
+      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <MemoryLink owner={memory.owner} collection={collection.id} testId="memory-collection-link"><span className="font-mono text-sm break-all">{title}</span></MemoryLink>
+          {collection.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} data-testid="memory-sensitive" />}
+          {collection.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} title={SYNCED_DETAIL} data-testid="memory-mirrored" />}
         </div>
-      )}
+        {collection.description && <span className="text-xs text-muted-foreground" data-testid="memory-collection-description">{firstLine(collection.description)}</span>}
+        <span className="text-xs text-muted-foreground" data-testid="memory-collection-meta">
+          {[noteCount(collection.note_count), byteSize(collection.bytes), shared && whereShown(collection), shared && createdBy(collection, nodeLabel)].filter(Boolean).join(" · ")}
+        </span>
+        <Members members={collection.members} />
+      </div>
+      {actions}
     </li>
   )
 }
 
-/** Asks before managing the nodes of `default`, since each node added merges its own default notes into it. */
-function ShareDefault({ onContinue, onClose }: { onContinue: () => void; onClose: () => void }) {
-  return (
-    <AlertDialog open onOpenChange={(open) => { if (!open) onClose() }}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{SHARE_DEFAULT_TITLE}</AlertDialogTitle>
-          <AlertDialogDescription>{SHARE_DEFAULT_DETAIL}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>{CANCEL}</AlertDialogCancel>
-          <AlertDialogAction onClick={onContinue} data-testid="memory-share-default-confirm">{CONTINUE}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  )
-}
+/** A local collection's title: its project's name, or the full directory name when two projects share that name. */
+const localTitle = (collection: MemoryCollection, shared: boolean) => (shared ? (collection.project ?? collection.id) : projectName(collection.project ?? collection.id))
 
-/** Every collection of one machine's memory: the shared ones, then each project's own by project. On the hub, shared
- * ones are created, deleted, and given to nodes here. */
+/** Every collection of one machine's memory: the shared ones, then each project's own. On the hub, shared ones are
+ * created, deleted, and given to nodes here. */
 function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
   const hub = memory.owner === HUB_MEMORY
   const [managing, setManaging] = useState<string | null>(null)
-  const [confirmingDefault, setConfirmingDefault] = useState(false)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [deleteError, setDeleteError] = useState("")
   const { view } = memory
@@ -147,35 +130,50 @@ function MemoryCollectionsBody({ memory }: { memory: MemoryCollections }) {
                     memory={memory}
                     collection={collection}
                     title={collection.id}
-                    {...(manageable(collection) ? { onManage: () => (collection.id === DEFAULT_COLLECTION ? setConfirmingDefault(true) : setManaging(collection.id)), onDelete: () => { setDeleteError(""); setDeleting(collection.id) } } : {})}
+                    actions={manageable(collection) && view.canWrite && (
+                      <CollectionActions collection={collection} onManage={() => setManaging(collection.id)} onDelete={() => { setDeleteError(""); setDeleting(collection.id) }} />
+                    )}
                   />
                 ))}
               </ul>
             )}
           </Section>
           <Section title={LOCAL_SECTION} detail={LOCAL_DETAIL} testId="memory-local">
-            {memory.local.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_LOCAL}</EmptyState> : memory.local.map((group) => (
-              <div key={group.project} className="flex flex-col" data-testid="memory-project" data-project={group.project}>
-                <h3 className="pt-2 text-sm font-medium text-muted-foreground">{group.project}</h3>
-                <ul className="flex flex-col divide-y">
-                  {group.collections.map((collection) => <CollectionRow key={collection.id} memory={memory} collection={collection} title={collection.project ?? collection.id} />)}
-                </ul>
-              </div>
-            ))}
+            {memory.local.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_LOCAL}</EmptyState> : (
+              <ul className="flex flex-col divide-y">
+                {memory.local.map((group) => group.collections.map((collection) => (
+                  <CollectionRow key={collection.id} memory={memory} collection={collection} title={localTitle(collection, group.collections.length > 1)} project={group.project} />
+                )))}
+              </ul>
+            )}
           </Section>
+          {!hub && <ActivitySection owner={memory.owner} collection={null} collections={memory.shared.concat(memory.local.flatMap((group) => group.collections))} />}
         </div>
       )}
-      {confirmingDefault && <ShareDefault onClose={() => setConfirmingDefault(false)} onContinue={() => { setConfirmingDefault(false); setManaging(DEFAULT_COLLECTION) }} />}
-      {managedCollection && <MembersDialog collection={managedCollection} onClose={() => setManaging(null)} onChanged={memory.reload} />}
-      {selected && manageable(selected) && view.state === "ready" && view.canWrite && <DeleteCollectionDialog key={JSON.stringify([view.read.revision, selected])} memory={memory} collection={selected} catalog={view.read} error={deleteError} setError={setDeleteError} onClose={() => setDeleting(null)} />}
+      {managedCollection && <MembersDialog collection={managedCollection} onClose={() => setManaging(null)} onChanged={(notice) => (notice === null ? memory.reload() : memory.changed(notice))} />}
+      {selected && manageable(selected) && view.state === "ready" && view.canWrite && (
+        <DeleteCollectionDialog
+          key={JSON.stringify([view.read.revision, selected])}
+          catalog={view.read}
+          collection={selected}
+          error={deleteError}
+          setError={setDeleteError}
+          onClose={() => setDeleting(null)}
+          onDeleted={(notice) => { setDeleting(null); memory.changed(notice) }}
+          onRefused={memory.reload}
+        />
+      )}
     </>
   )
 }
 
 /** The hub's memory: what its learners and dreamers filed, for auditing and correcting by hand. */
 export function HubMemoryPage() {
-  const memory = useMemoryCollections(HUB_MEMORY)
+  const notice = useRouterState({ select: (state) => state.location.state.memoryNotice })
+  const view = useRouterState({ select: (state) => state.location.search.view })
+  const memory = useMemoryCollections(HUB_MEMORY, notice ?? null)
   const [creating, setCreating] = useState(false)
+  if (view === ACTIVITY_VIEW) return <HubActivity memory={memory} />
   return (
     <>
       <PageHeader
@@ -184,6 +182,12 @@ export function HubMemoryPage() {
         description={HUB_MEMORY_DETAIL}
         actions={
           <>
+            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" asChild>
+              <Link to="/hub/memory" search={{ view: ACTIVITY_VIEW }} data-testid="memory-activity-open">
+                <HistoryIcon />
+                <span className="max-sm:sr-only">{ACTIVITY}</span>
+              </Link>
+            </Button>
             {memory.view.state === "ready" && (
               <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setCreating(true)} data-testid="memory-new-collection-open">
                 <PlusIcon />

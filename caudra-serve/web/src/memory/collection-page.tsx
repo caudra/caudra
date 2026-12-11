@@ -1,79 +1,111 @@
 import { useId, useState } from "react"
 import { useParams } from "@tanstack/react-router"
-import { ArrowLeftIcon, PlusIcon, SearchIcon } from "lucide-react"
+import { ArrowLeftIcon, FolderInputIcon, PencilIcon, PlusIcon, SearchIcon, Trash2Icon, UsersIcon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
+import { RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Section } from "#web/env/env-sections"
 import { PageHeader } from "#web/fleet/layout"
+import { ActivitySection, When } from "#web/memory/activity"
 import { CollectionFields } from "#web/memory/collection-fields"
-import { AudiencePreflight, audienceBroadens } from "#web/memory/audience-preflight"
+import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
 import { MemoryLink, useMemoryNavigate } from "#web/memory/links"
+import { MembersDialog } from "#web/memory/members-dialog"
 import { collectionTitle, MoveDialog } from "#web/memory/move-dialog"
 import { NewNoteDialog } from "#web/memory/new-note-dialog"
-import { PlacementReviewDialog, REVIEW_PLACEMENT } from "#web/memory/placement-review"
-import { matchingNotes, patchOf, useMemoryCollection, type MemoryCollectionPage } from "@/headless/use-memory-collection"
+import { PlacementStrip } from "#web/memory/placement-review"
 import { useMemoryBulk, type MemoryBulk } from "@/headless/use-memory-bulk"
-import { HUB_MEMORY, type MemoryCollection, type MemoryNote, type MemoryOwner } from "@/memory/api"
+import { draftOf, matchingNotes, patchOf, saveImpact, useMemoryCollection, type MemoryCollectionPage, type NoteOrder } from "@/headless/use-memory-collection"
+import { useMemoryPlacement, type MemoryPlacement } from "@/headless/use-memory-placement"
+import { DEFAULT_COLLECTION, HUB_MEMORY, type MemoryCollectionDetail, type MemoryNote, type MemoryOwner } from "@/memory/api"
 import {
+  ACTIONS,
+  actionsFor,
   BACK_TO_MEMORY,
+  BELONGS,
   BULK_OUTCOMES,
   bulkSummary,
   byteSize,
+  CANCEL,
   CLEAR_SELECTION,
   DELETE,
   DELETE_NOTE_DETAIL,
   deleteNotesTitle,
-  FILTER_NOTES,
+  deleteTitle,
+  DESCRIPTION,
+  EDIT,
+  EXCLUDES,
   LOADING_COLLECTION,
   LOCAL_BADGE,
+  MANAGE_NODES,
   MEMORY_UNSUPPORTED,
   MOVE_TO,
   NEW_NOTE,
+  NO,
   NO_MATCH,
   NO_NOTES,
+  NOT_SET,
   NOTE_COLUMNS,
+  NOTE_ORDERS,
   noteCount,
   originLabel,
   RELOAD,
+  REVIEW_PLACEMENT,
+  RULES,
   SAVE,
+  SAVE_STARTS_REVIEW,
   SAVING,
+  SEARCH_NOTES,
   selectAllNotes,
   selectedCount,
   selectNote,
   SENSITIVE,
-  SETTINGS,
+  SHOWN,
+  SORT_NOTES,
   SYNCED_DETAIL,
   SYNCED_FROM_HUB,
+  whereShown,
+  YES,
 } from "@/memory/text"
 
-const TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
-
-function NoteRow({ owner, collection, note, bulk, canWrite }: { owner: MemoryOwner; collection: string; note: MemoryNote; bulk: MemoryBulk; canWrite: boolean }) {
+function NoteRow({ owner, collection, note, bulk, canWrite, onDelete }: { owner: MemoryOwner; collection: string; note: MemoryNote; bulk: MemoryBulk; canWrite: boolean; onDelete: () => void }) {
   return (
     <tr className="border-b last:border-0" data-testid="memory-note" data-name={note.name}>
       {canWrite && (
-        <td className="w-8 py-2 align-top">
+        <td className="w-8 py-2 align-top pointer-coarse:w-11 pointer-coarse:py-3">
           <Checkbox checked={bulk.chosen.has(note.name)} onCheckedChange={(checked) => bulk.choose([note.name], checked === true)} aria-label={selectNote(note.name)} className="pointer-coarse:size-5" data-testid="memory-note-select" />
         </td>
       )}
       <td className="py-2 pr-3 align-top font-mono break-all"><MemoryLink owner={owner} collection={collection} note={note.name} testId="memory-note-link">{note.name}</MemoryLink></td>
-      <td className="py-2 pr-3 align-top whitespace-nowrap text-muted-foreground">{byteSize(note.bytes)}</td>
-      <td className="py-2 pr-3 align-top whitespace-nowrap text-muted-foreground">{TIME.format(note.updated_ms)}</td>
-      <td className="py-2 align-top text-muted-foreground">{originLabel(note.origin)}</td>
+      <td className="py-2 pr-3 align-top whitespace-nowrap text-muted-foreground max-sm:hidden">{byteSize(note.bytes)}</td>
+      <td className="py-2 pr-3 align-top whitespace-nowrap text-muted-foreground"><When at={note.updated_ms} /></td>
+      <td className="py-2 pr-1 align-top text-muted-foreground max-sm:hidden">{originLabel(note.origin)}</td>
+      {canWrite && (
+        <td className="w-8 py-1 align-top">
+          <RowMenu
+            label={actionsFor(note.name)}
+            actions={[
+              { label: MOVE_TO, icon: FolderInputIcon, movesFocus: true, onSelect: () => bulk.startMove([note.name]), testId: "memory-note-row-move" },
+              { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: onDelete, testId: "memory-note-row-delete" },
+            ]}
+          />
+        </td>
+      )}
     </tr>
   )
 }
 
 /** What the chosen notes can have done to them at once, stuck to the bottom while any is chosen. */
 function SelectionBar({ bulk, onDelete }: { bulk: MemoryBulk; onDelete: () => void }) {
-  const count = bulk.notes.length
+  const count = bulk.selected.length
   if (count === 0) return null
   return (
     <div role="region" aria-label={selectedCount(count)} className="sticky bottom-0 z-10 -mx-1 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80" data-testid="memory-selection-bar">
@@ -81,7 +113,7 @@ function SelectionBar({ bulk, onDelete }: { bulk: MemoryBulk; onDelete: () => vo
         <span role="status" className="text-sm font-medium">{selectedCount(count)}</span>
         <Button size="sm" variant="ghost" onClick={bulk.clear} className="pointer-coarse:min-h-11">{CLEAR_SELECTION}</Button>
         <div className="ml-auto flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" onClick={bulk.startMove} className="pointer-coarse:min-h-11" data-testid="memory-bulk-move">{MOVE_TO}</Button>
+          <Button size="sm" variant="outline" onClick={() => bulk.startMove(bulk.selected.map((note) => note.name))} className="pointer-coarse:min-h-11" data-testid="memory-bulk-move">{MOVE_TO}</Button>
           <Button size="sm" variant="destructive" onClick={onDelete} className="pointer-coarse:min-h-11" data-testid="memory-bulk-delete">{DELETE}</Button>
         </div>
       </div>
@@ -113,10 +145,11 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
   const id = useId()
   const navigate = useMemoryNavigate(owner)
   const [query, setQuery] = useState("")
+  const [order, setOrder] = useState<NoteOrder>("updated")
   const [creating, setCreating] = useState(false)
-  const [deleting, setDeleting] = useState(false)
+  const [deleting, setDeleting] = useState<readonly string[]>([])
   const detail = page.detail!
-  const shown = matchingNotes(detail.notes, query)
+  const shown = matchingNotes(detail.notes, query, order)
   const chosenShown = shown.filter((note) => bulk.chosen.has(note.name)).length
   return (
     <Section
@@ -129,12 +162,22 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
       )}
     >
       <BulkResults bulk={bulk} />
-      {bulk.failure && !bulk.moving && <Notice tone="danger" role="alert" data-testid="memory-bulk-failed">{bulk.failure}</Notice>}
+      {bulk.failure && <Notice tone="danger" role="alert" data-testid="memory-bulk-failed">{bulk.failure}</Notice>}
       {detail.notes.length === 0 ? <EmptyState compact>{NO_NOTES}</EmptyState> : (
         <>
-          <div className="relative">
-            <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input type="search" aria-label={FILTER_NOTES} placeholder={FILTER_NOTES} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="memory-note-filter" />
+          <div className="flex flex-wrap gap-2">
+            <div className="relative min-w-48 flex-1">
+              <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input type="search" aria-label={SEARCH_NOTES} placeholder={SEARCH_NOTES} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="memory-note-filter" />
+            </div>
+            <Select value={order} onValueChange={(picked) => setOrder(picked as NoteOrder)}>
+              <SelectTrigger aria-label={SORT_NOTES} className="w-40 pointer-coarse:min-h-11" data-testid="memory-note-sort">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {Object.entries(NOTE_ORDERS).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
+              </SelectContent>
+            </Select>
           </div>
           {shown.length === 0 ? <p className="text-sm text-muted-foreground">{NO_MATCH}</p> : (
             <div className="overflow-x-auto">
@@ -142,102 +185,207 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
                 <thead className="text-left text-xs text-muted-foreground">
                   <tr className="border-b">
                     {page.canWrite && (
-                      <th className="w-8 py-1.5 font-normal">
-                        <Checkbox id={`${id}-all`} checked={chosenShown === 0 ? false : chosenShown === shown.length ? true : "indeterminate"} onCheckedChange={() => bulk.choose(shown.map((note) => note.name), chosenShown < shown.length)} aria-label={selectAllNotes} data-testid="memory-note-select-all" />
+                      <th className="w-8 py-1.5 font-normal pointer-coarse:w-11 pointer-coarse:py-3">
+                        <Checkbox id={`${id}-all`} checked={chosenShown === 0 ? false : chosenShown === shown.length ? true : "indeterminate"} onCheckedChange={() => bulk.choose(shown.map((note) => note.name), chosenShown < shown.length)} aria-label={selectAllNotes} className="pointer-coarse:size-5" data-testid="memory-note-select-all" />
                         <Label htmlFor={`${id}-all`} className="sr-only">{selectAllNotes}</Label>
                       </th>
                     )}
                     <th className="py-1.5 pr-3 font-normal">{NOTE_COLUMNS.name}</th>
-                    <th className="py-1.5 pr-3 font-normal">{NOTE_COLUMNS.size}</th>
+                    <th className="py-1.5 pr-3 font-normal max-sm:hidden">{NOTE_COLUMNS.size}</th>
                     <th className="py-1.5 pr-3 font-normal">{NOTE_COLUMNS.updated}</th>
-                    <th className="py-1.5 font-normal">{NOTE_COLUMNS.origin}</th>
+                    <th className="py-1.5 font-normal max-sm:hidden">{NOTE_COLUMNS.origin}</th>
+                    {page.canWrite && <th className="w-8"><span className="sr-only">{ACTIONS}</span></th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {shown.map((note) => <NoteRow key={note.name} owner={owner} collection={detail.id} note={note} bulk={bulk} canWrite={page.canWrite} />)}
+                  {shown.map((note) => <NoteRow key={note.name} owner={owner} collection={detail.id} note={note} bulk={bulk} canWrite={page.canWrite} onDelete={() => setDeleting([note.name])} />)}
                 </tbody>
               </table>
             </div>
           )}
         </>
       )}
-      <SelectionBar bulk={bulk} onDelete={() => setDeleting(true)} />
-      <MoveDialog bulk={bulk} from={detail.id} collections={page.catalog?.collections ?? []} />
-      <ConfirmAction open={deleting} onOpenChange={setDeleting} title={deleteNotesTitle(bulk.notes.length)} detail={DELETE_NOTE_DETAIL} confirm={DELETE} onConfirm={() => void bulk.remove()} testId="memory-bulk-delete-confirm" />
+      <SelectionBar bulk={bulk} onDelete={() => setDeleting(bulk.selected.map((note) => note.name))} />
+      <MoveDialog move={bulk.move} from={detail.id} collections={page.catalog?.collections ?? []} />
+      <ConfirmAction
+        open={deleting.length > 0}
+        onOpenChange={(open) => { if (!open) setDeleting([]) }}
+        title={deleting.length === 1 ? deleteTitle(deleting[0]!) : deleteNotesTitle(deleting.length)}
+        detail={DELETE_NOTE_DETAIL}
+        confirm={DELETE}
+        onConfirm={() => void bulk.remove(deleting)}
+        testId="memory-bulk-delete-confirm"
+      />
       {creating && <NewNoteDialog owner={owner} collection={detail.id} onClose={() => setCreating(false)} onCreated={(name) => navigate.note(detail.id, name)} />}
     </Section>
   )
 }
 
-/** What a collection says, editable unless the machine mirrors it from a hub or the page may only read, saved at the
- * revision read. */
-function Settings({ page }: { page: MemoryCollectionPage }) {
-  const detail = page.detail!
-  const [review, setReview] = useState<MemoryCollection | null>(null)
-  const [confirming, setConfirming] = useState(false)
-  const patch = patchOf(detail, page.form.draft)
-  const save = async () => {
-    const updated = await page.save()
-    if (updated) setReview(updated)
-  }
-  const mirrored = detail.mirrored_from !== undefined
-  const readOnly = !page.canWrite || mirrored
+/** What a collection says, read-only: its text, and for a shared one whether it is sensitive and where it shows. */
+function RulesView({ detail }: { detail: MemoryCollectionDetail }) {
+  const rules: [string, string, string][] = [
+    ["description", DESCRIPTION, detail.description],
+    ["belongs", BELONGS, detail.belongs],
+    ["excludes", EXCLUDES, detail.excludes],
+    ...(detail.kind === "shared" ? [["sensitive", SENSITIVE, detail.sensitive ? YES : NO], ["shown", SHOWN, whereShown(detail)]] as [string, string, string][] : []),
+  ]
   return (
-    <section aria-label={SETTINGS} className="flex flex-col gap-3" data-testid="memory-settings">
-      {mirrored && <Notice tone="info" data-testid="memory-mirrored-notice">{SYNCED_DETAIL}</Notice>}
-      <CollectionFields owner={page.owner} form={page.form} local={detail.kind === "local"} readOnly={readOnly} />
-      {page.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="memory-settings-notice">{page.notice}</p>}
-      {page.problem && (
-        <Notice
-          tone="danger"
-          role="alert"
-          data-testid="memory-settings-problem"
-          action={page.stale && <Button size="sm" variant="outline" onClick={page.reload} className="pointer-coarse:min-h-11" data-testid="memory-settings-reload">{RELOAD}</Button>}
-        >
-          {page.problem}
-        </Notice>
-      )}
-      {!readOnly && (
-        <Button className="self-start pointer-coarse:min-h-11" disabled={!page.changed || page.saving} onClick={() => audienceBroadens(detail, patch) ? setConfirming(true) : void save()} data-testid="memory-settings-save">
-          {page.saving ? SAVING : SAVE}
-        </Button>
-      )}
-      {page.canWrite && <Button variant="outline" className="self-start pointer-coarse:min-h-11" onClick={() => setReview(detail)} data-testid="memory-review-placement">{REVIEW_PLACEMENT}</Button>}
-      {review && <PlacementReviewDialog owner={page.owner} collection={review} onClose={() => setReview(null)} />}
-      {confirming && <AudiencePreflight owner={page.owner} collection={detail} draft={patch} onApply={() => { setConfirming(false); void save() }} onClose={() => setConfirming(false)} />}
-    </section>
+    <dl className="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-[max-content_1fr]">
+      {rules.map(([key, label, value]) => (
+        <div key={key} className="contents">
+          <dt className="text-muted-foreground">{label}</dt>
+          <dd className={value ? "break-words whitespace-pre-wrap" : "text-muted-foreground"} data-testid={`memory-rule-${key}`}>{value || NOT_SET}</dd>
+        </div>
+      ))}
+    </dl>
   )
 }
 
-/** One collection of `owner`'s memory: what it says, and its notes, many at a time moved or deleted. */
+/** What a collection says, shown read-only, and edited in place unless the machine mirrors it from a hub or the page
+ * may only read. A save goes at the revision read, says what it shows the notes already there to, and starts a note
+ * placement review. */
+function Rules({ page, placement }: { page: MemoryCollectionPage; placement: MemoryPlacement }) {
+  const id = useId()
+  const detail = page.detail!
+  const [editing, setEditing] = useState(false)
+  const mirrored = detail.mirrored_from !== undefined
+  const editable = page.canWrite && !mirrored
+  const impact = saveImpact(detail, patchOf(detail, page.form.draft))
+  const cancel = () => {
+    page.form.reset(draftOf(detail))
+    setEditing(false)
+  }
+  const save = async () => {
+    const updated = await page.save()
+    if (updated === undefined) return
+    setEditing(false)
+    void placement.start(updated.revision)
+  }
+  return (
+    <Section
+      title={RULES}
+      testId="memory-settings"
+      actions={editable && !editing && (
+        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setEditing(true)} data-testid="memory-rules-edit">
+          <PencilIcon />{EDIT}
+        </Button>
+      )}
+    >
+      <div className="flex flex-col gap-3 pt-1">
+        {mirrored && <Notice tone="info" data-testid="memory-mirrored-notice">{SYNCED_DETAIL}</Notice>}
+        {editing ? <CollectionFields owner={page.owner} form={page.form} local={detail.kind === "local"} readOnly={false} /> : <RulesView detail={detail} />}
+        {page.problem && (
+          <Notice
+            tone="danger"
+            role="alert"
+            data-testid="memory-settings-problem"
+            action={page.stale && <Button size="sm" variant="outline" onClick={page.reload} className="pointer-coarse:min-h-11" data-testid="memory-settings-reload">{RELOAD}</Button>}
+          >
+            {page.problem}
+          </Notice>
+        )}
+        {editing && (
+          <div className="flex flex-col gap-2">
+            {page.changed && (
+              <p id={`${id}-impact`} role="status" className="text-sm text-muted-foreground" data-testid="memory-save-impact">
+                {impact && <span className="font-medium text-foreground">{impact} </span>}{SAVE_STARTS_REVIEW}
+              </p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button disabled={!page.changed || page.saving} onClick={() => void save()} aria-describedby={page.changed ? `${id}-impact` : undefined} className="pointer-coarse:min-h-11" data-testid="memory-settings-save">
+                {page.saving ? SAVING : SAVE}
+              </Button>
+              <Button variant="outline" disabled={page.saving} onClick={cancel} className="pointer-coarse:min-h-11" data-testid="memory-rules-cancel">{CANCEL}</Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Section>
+  )
+}
+
+/** One collection of `owner`'s memory: where its note placement review stands, what it says, its notes, one or many
+ * at a time moved or deleted, and what happened to them. */
 export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }) {
   const page = useMemoryCollection(owner, id)
   const bulk = useMemoryBulk(owner, page)
+  const placement = useMemoryPlacement(owner, id, page.detail?.revision ?? null, page.reload)
   const navigate = useMemoryNavigate(owner)
-  const { view, detail } = page
+  const [managing, setManaging] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteError, setDeleteError] = useState("")
+  const { view, detail, catalog } = page
   const title = detail === null ? id : collectionTitle(detail)
-  const badges = detail && (
-    <div className="flex flex-wrap items-center gap-2">
-      {detail.kind === "local" && <StatusPill size="sm" label={LOCAL_BADGE} data-testid="memory-local-badge" />}
-      {detail.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} />}
-      {detail.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} data-testid="memory-mirrored" />}
-    </div>
+  const shareable = owner === HUB_MEMORY && page.canWrite && detail?.kind === "shared" && detail.mirrored_from === undefined
+  const actions = detail !== null && page.canWrite && (
+    <>
+      <Button size="sm" variant="outline" disabled={placement.starting || placement.active} onClick={() => void placement.start()} className="pointer-coarse:min-h-11" data-testid="memory-review-placement">
+        {REVIEW_PLACEMENT}
+      </Button>
+      {shareable && (
+        <Button size="sm" variant="outline" onClick={() => setManaging(true)} className="pointer-coarse:min-h-11" data-testid="memory-manage-nodes">
+          <UsersIcon />{MANAGE_NODES}
+        </Button>
+      )}
+      {shareable && detail.id !== DEFAULT_COLLECTION && (
+        <RowMenu
+          label={actionsFor(detail.id)}
+          actions={[{ label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => { setDeleteError(""); setDeleting(true) }, testId: "memory-delete-collection" }]}
+        />
+      )}
+    </>
   )
   return (
     <div className="flex flex-col gap-4" data-testid="memory-collection-page" data-collection={id}>
-      <Button size="sm" variant="ghost" className="self-start pointer-coarse:min-h-11" onClick={navigate.list} data-testid="memory-back">
+      <Button size="sm" variant="ghost" className="self-start pointer-coarse:min-h-11" onClick={() => navigate.list()} data-testid="memory-back">
         <ArrowLeftIcon />{BACK_TO_MEMORY}
       </Button>
-      {owner === HUB_MEMORY ? <PageHeader title={title} topic="memory" /> : <h2 className="text-base font-semibold break-all">{title}</h2>}
-      {badges}
+      {owner === HUB_MEMORY ? <PageHeader title={title} topic="memory" actions={actions} /> : (
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-base font-semibold break-all">{title}</h2>
+          <div className="ml-auto flex flex-wrap items-center gap-2">{actions}</div>
+        </div>
+      )}
+      {detail && (
+        <div className="flex flex-wrap items-center gap-2">
+          {detail.kind === "local" && <StatusPill size="sm" label={LOCAL_BADGE} data-testid="memory-local-badge" />}
+          {detail.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} />}
+          {detail.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} data-testid="memory-mirrored" />}
+        </div>
+      )}
+      {page.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="memory-settings-notice">{page.notice}</p>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_COLLECTION}</p>}
       {view.state === "unsupported" && <Notice tone="info">{MEMORY_UNSUPPORTED}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="memory-collection-unreadable">{view.message}</Notice>}
       {detail !== null && (
         <>
-          <Settings page={page} />
+          {page.canWrite && <PlacementStrip placement={placement} />}
+          <Rules page={page} placement={placement} />
           <Notes owner={owner} page={page} bulk={bulk} />
+          <ActivitySection owner={owner} collection={detail.id} collections={catalog?.collections ?? []} refresh={detail} />
         </>
+      )}
+      {managing && detail && (
+        <MembersDialog
+          collection={detail}
+          onClose={() => setManaging(false)}
+          onChanged={(notice) => {
+            page.setNotice(notice)
+            page.reload()
+          }}
+        />
+      )}
+      {deleting && detail && catalog && (
+        <DeleteCollectionDialog
+          key={JSON.stringify([catalog.revision, detail.revision, detail.note_count])}
+          catalog={catalog}
+          collection={detail}
+          error={deleteError}
+          setError={setDeleteError}
+          onClose={() => setDeleting(false)}
+          onDeleted={navigate.list}
+          onRefused={page.reload}
+        />
       )}
     </div>
   )
