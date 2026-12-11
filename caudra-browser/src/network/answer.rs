@@ -73,6 +73,31 @@ impl Browser {
         .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))
     }
 
+    /// The id of tab `tab`'s newest hop, which [`Self::network_since`] counts from.
+    pub(crate) fn network_cursor(&self, tab: &str) -> Result<u64, BrowserError> {
+        self.with_tab(tab, |entry| entry.network.last_seq())
+            .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))
+    }
+
+    /// The summary of tab `tab`'s hops after hop `since`, on whichever page, as `measure` reports
+    /// what an action loaded.
+    pub(crate) fn network_since(&self, tab: &str, since: u64) -> Result<Value, BrowserError> {
+        let filter = Filter {
+            since: Some(since),
+            all_pages: true,
+            ..Filter::default()
+        };
+        self.with_tab(tab, |entry| {
+            let selection = entry.network.select(&filter, None);
+            json!({
+                "since": since,
+                "summary": Summary::of(&selection.hops),
+                "coverage": COVERAGE,
+            })
+        })
+        .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))
+    }
+
     /// Hop `id` of tab `tab`, unless the user held the tab when it started or the log forgot it.
     pub(crate) fn visible_request(
         &self,

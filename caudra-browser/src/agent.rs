@@ -13,7 +13,7 @@ use tokio::time;
 use url::Url;
 
 use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval, Gate};
-use crate::capture::CaptureError;
+use crate::capture::{CaptureError, CaptureKind, Captures};
 use crate::codrive::{CoDrive, RunEvent};
 use crate::deck_export::{EXPORT_NEEDS_SERVER, ExportOptions};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
@@ -21,6 +21,7 @@ use crate::names;
 use crate::network::{Filter, Secrets};
 use crate::observe::{self, Op};
 use crate::perform::{self, Action};
+use crate::performance::{self, Activity, CaptureOptions};
 use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::supervisor::Supervisor;
@@ -36,9 +37,10 @@ pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or 
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
+pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 15;
+pub const AGENT_PROTOCOL_VERSION: u32 = 16;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -51,7 +53,11 @@ const MAX_WAIT: Duration = Duration::from_secs(60);
 const WAIT_POLL: Duration = Duration::from_millis(100);
 /// Chromium can hold the capture after an overtaken one for about 10 s.
 const RETRY_CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
+/// How long `measure` waits for its captures' files once the action ended, which keeps the call
+/// within two minutes.
+const MEASURE_STOP_SLICE: Duration = Duration::from_secs(30);
 const LOADED: &str = "document.readyState === 'complete'";
+const RELOAD: &str = "Page.reload";
 const HELD_BY_USER: &str = "held_by_user";
 pub const AWAITING_APPROVAL: &str = "awaiting_approval";
 /// What `status` leaves out of a tab the user holds or is asked to approve an op on: what its
@@ -352,6 +358,51 @@ pub enum AgentRequest {
     CaptureFile {
         capture: String,
     },
+    /// Starts recording a capture of kind `kind` of the tab, which goes on after the answer until
+    /// `capture_stop`. Answered with its id.
+    CaptureStart {
+        #[serde(default)]
+        tab: Option<String>,
+        kind: CaptureKind,
+        #[serde(default)]
+        options: CaptureOptions,
+    },
+    /// Stops recording capture `capture` of the project and writes its file, answered as
+    /// `CaptureStatus` is once the file is ready or [`AWAIT_SLICE`] passed.
+    CaptureStop {
+        capture: String,
+    },
+    /// Reads further into ready capture `capture` of the project, as `query` asks: for a cpu
+    /// capture, a [`crate::performance`] query of functions or files.
+    Inspect {
+        capture: String,
+        query: Value,
+    },
+    /// Chromium's counters for the tab's page, and the page's timings and web vitals.
+    Metrics {
+        #[serde(default)]
+        tab: Option<String>,
+    },
+    /// Records captures of `kinds`, a cpu one when empty, around one action on the tab: a
+    /// `reload`, a `navigate` to a URL, or a `perform` of an op. Answered with the action's
+    /// answer, each capture as `CaptureStop` answers it, the metrics after it, and the summary of
+    /// the requests it made.
+    Measure {
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        kinds: Vec<CaptureKind>,
+        #[serde(default)]
+        options: CaptureOptions,
+        #[serde(default)]
+        reload: bool,
+        #[serde(default)]
+        navigate: Option<String>,
+        #[serde(default)]
+        perform: Option<Box<Action>>,
+        #[serde(default)]
+        wait_for: Option<Until>,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -473,6 +524,8 @@ impl AgentRequest {
                 | Self::AwaitHandBack { .. }
                 | Self::CaptureStatus { .. }
                 | Self::CaptureFile { .. }
+                | Self::Inspect { .. }
+                | Self::Metrics { .. }
         )
     }
 
@@ -493,7 +546,10 @@ impl AgentRequest {
             | Self::Har { tab, .. }
             | Self::WaitFor { tab, .. }
             | Self::Dialog { tab, .. }
-            | Self::Handoff { tab, .. } => tab.as_deref(),
+            | Self::Handoff { tab, .. }
+            | Self::CaptureStart { tab, .. }
+            | Self::Metrics { tab }
+            | Self::Measure { tab, .. } => tab.as_deref(),
             Self::AwaitHandBack { tab, .. } | Self::ForgetWait { tab, .. } => Some(tab),
             Self::Status
             | Self::Open { .. }
@@ -503,7 +559,9 @@ impl AgentRequest {
             | Self::Download { .. }
             | Self::CaptureStatus { .. }
             | Self::CaptureCancel { .. }
-            | Self::CaptureFile { .. } => None,
+            | Self::CaptureFile { .. }
+            | Self::CaptureStop { .. }
+            | Self::Inspect { .. } => None,
         }
     }
 
@@ -512,7 +570,9 @@ impl AgentRequest {
         match self {
             Self::CaptureStatus { capture }
             | Self::CaptureCancel { capture }
-            | Self::CaptureFile { capture } => Some(capture),
+            | Self::CaptureFile { capture }
+            | Self::CaptureStop { capture }
+            | Self::Inspect { capture, .. } => Some(capture),
             _ => None,
         }
     }
@@ -550,6 +610,8 @@ pub async fn run(
         AgentRequest::CaptureStatus { capture }
         | AgentRequest::CaptureCancel { capture }
         | AgentRequest::CaptureFile { capture }
+        | AgentRequest::CaptureStop { capture }
+        | AgentRequest::Inspect { capture, .. }
             if supervisor.current().is_none() =>
         {
             return Err(CaptureError::Missing(capture.clone()).into());
@@ -638,7 +700,6 @@ pub async fn run(
             approve,
         } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
-            let tab = &admitted.tab;
             let action = Action {
                 op,
                 element,
@@ -647,17 +708,10 @@ pub async fn run(
                 label,
                 role,
             };
-            if let Some(reason) = approve {
-                return admitted.approved(action, &reason).await;
+            match approve {
+                Some(reason) => admitted.approved(action, &reason).await,
+                None => admitted.performed(project, action, None).await,
             }
-            admitted
-                .acting(async {
-                    browser.admit_action(tab)?;
-                    let outcome = perform::perform(&browser, tab, project, action).await?;
-                    browser.co_drive(tab, CoDrive::stepped)?;
-                    Ok(json!(outcome))
-                })
-                .await
         }
         AgentRequest::Upload {
             tab,
@@ -793,6 +847,153 @@ pub async fn run(
         }
         AgentRequest::CaptureFile { capture } => {
             Ok(json!(browser.captures().file(&capture, project)?))
+        }
+        AgentRequest::CaptureStart { tab, kind, options } => {
+            performance::recordable(kind)?;
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let started = browser
+                .capture_start(&admitted.tab, session, kind, &options)
+                .await;
+            admitted.kept(started.map(|started| json!(started)))
+        }
+        AgentRequest::CaptureStop { capture } => {
+            browser.captures().stop(&capture, project)?;
+            Ok(browser
+                .captures()
+                .settled(&capture, project, AWAIT_SLICE)
+                .await?)
+        }
+        AgentRequest::Inspect { capture, query } => {
+            browser.inspect(project, session, &capture, query).await
+        }
+        AgentRequest::Metrics { tab } => {
+            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            admitted.kept(performance::metrics(&browser, &admitted.tab).await)
+        }
+        AgentRequest::Measure {
+            tab,
+            kinds,
+            options,
+            reload,
+            navigate,
+            perform,
+            wait_for,
+        } => {
+            let step = Step::of(reload, navigate, perform)?;
+            wait_for.as_ref().map(Until::condition).transpose()?;
+            let kinds = match kinds.is_empty() {
+                true => vec![CaptureKind::Cpu],
+                false => kinds,
+            };
+            for kind in &kinds {
+                performance::recordable(*kind)?;
+            }
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            measure(
+                &browser, &admitted, project, &kinds, &options, step, wait_for,
+            )
+            .await
+        }
+    }
+}
+
+/// The one action `measure` records around.
+enum Step {
+    Reload,
+    Navigate(String),
+    Perform(Action),
+}
+
+impl Step {
+    fn of(
+        reload: bool,
+        navigate: Option<String>,
+        perform: Option<Box<Action>>,
+    ) -> Result<Self, BrowserError> {
+        match (reload, navigate, perform) {
+            (true, None, None) => Ok(Self::Reload),
+            (false, Some(url), None) => Ok(Self::Navigate(reachable(&url)?)),
+            (false, None, Some(action)) => Ok(Self::Perform(*action)),
+            _ => Err(BrowserError::Refused(ONE_ACTION.to_owned())),
+        }
+    }
+}
+
+/// Records captures of `kinds` of the admitted tab around `step` and the wait for `until`, and
+/// answers with what the step answered, each capture as `capture_stop` answers it, the page's
+/// metrics after it, the layout, style and script work it cost, and the summary of the requests
+/// since it began. A capture whose file takes longer than [`MEASURE_STOP_SLICE`] answers
+/// `waiting`; one of a call that fails or goes first is cancelled.
+async fn measure(
+    browser: &Arc<Browser>,
+    admitted: &Admitted<'_>,
+    project: &str,
+    kinds: &[CaptureKind],
+    options: &CaptureOptions,
+    step: Step,
+    until: Option<Until>,
+) -> Result<Value, BrowserError> {
+    let tab = &admitted.tab;
+    let since = browser.network_cursor(tab)?;
+    let mut recording = Recording {
+        captures: browser.captures(),
+        project,
+        ids: Vec::new(),
+    };
+    for kind in kinds {
+        let started = browser
+            .capture_start(tab, admitted.session, *kind, options)
+            .await?;
+        recording.ids.push(started.capture);
+    }
+    let activity = Activity::start(browser, tab).await?;
+    let acted = match step {
+        Step::Reload => admitted.reloaded(until).await,
+        Step::Navigate(url) => admitted.navigated(&url, until).await,
+        Step::Perform(action) => admitted.performed(project, action, until).await,
+    }?;
+    let activity = activity
+        .read()
+        .await
+        .unwrap_or_else(|error| json!({ "error": error.to_string() }));
+    let stopping = Instant::now();
+    for id in &recording.ids {
+        browser.captures().stop(id, project)?;
+    }
+    let ids = mem::take(&mut recording.ids);
+    let mut captures = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let slice = MEASURE_STOP_SLICE.saturating_sub(stopping.elapsed());
+        captures.push(browser.captures().settled(id, project, slice).await?);
+    }
+    let metrics = performance::metrics(browser, tab)
+        .await
+        .unwrap_or_else(|error| json!({ "error": error.to_string() }));
+    let network = browser.network_since(tab, since)?;
+    admitted.kept(Ok(json!({
+        "tab": tab,
+        "action": acted,
+        "captures": captures,
+        "metrics": metrics,
+        "activity": activity,
+        "network": network,
+        "untrusted": true,
+    })))
+}
+
+/// Cancels the captures `measure` started when the call fails or goes before it stopped them.
+struct Recording<'a> {
+    captures: &'a Captures,
+    project: &'a str,
+    ids: Vec<String>,
+}
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        for id in &self.ids {
+            if let Err(error) = self.captures.cancel(id, self.project) {
+                tracing::debug!(%error, capture = id, "could not cancel a capture");
+            }
         }
     }
 }
@@ -980,6 +1181,62 @@ impl Admitted<'_> {
         match self.acting(self.browser.navigate(&self.tab, url)).await? {
             Some(dialog) => Ok(paused(&self.tab, &dialog)),
             None => self.arrived(until).await,
+        }
+    }
+
+    /// Where the tab ended up once it reloaded, as [`Self::arrived`] says, or the dialog that held
+    /// the reload. The page counts as reloaded once its new document committed, or after
+    /// [`DEFAULT_WAIT`].
+    async fn reloaded(&self, until: Option<Until>) -> Result<Value, BrowserError> {
+        let loader = || self.browser.with_tab(&self.tab, |tab| tab.loader.clone());
+        let before = loader();
+        if let Some(dialog) = self
+            .acting(self.browser.page_call(&self.tab, RELOAD))
+            .await?
+        {
+            return Ok(paused(&self.tab, &dialog));
+        }
+        let committed = async {
+            let mut poll = time::interval(WAIT_POLL);
+            while loader() == before {
+                poll.tick().await;
+            }
+        };
+        if time::timeout(DEFAULT_WAIT, committed).await.is_err() {
+            tracing::debug!(
+                tab = self.tab,
+                "the reloaded page committed no new document"
+            );
+        }
+        self.arrived(until).await
+    }
+
+    /// What `action` did on the tab, and then how the wait for `until` ended, or the dialog the
+    /// page opened meanwhile.
+    async fn performed(
+        &self,
+        project: &str,
+        action: Action,
+        until: Option<Until>,
+    ) -> Result<Value, BrowserError> {
+        let tab = &self.tab;
+        let mut outcome = self
+            .acting(async {
+                self.browser.admit_action(tab)?;
+                let outcome = perform::perform(self.browser, tab, project, action).await?;
+                self.browser.co_drive(tab, CoDrive::stepped)?;
+                Ok(json!(outcome))
+            })
+            .await?;
+        let Some(until) = until else {
+            return Ok(outcome);
+        };
+        match self.browser.settle(tab, self.wait_until(&until)).await? {
+            Settled::Dialog(dialog) => self.kept(Ok(paused(tab, &dialog))),
+            Settled::Done(waited) => {
+                outcome["waited"] = json!(waited);
+                Ok(outcome)
+            }
         }
     }
 
@@ -1236,6 +1493,12 @@ mod tests {
     #[test_case(json!({"action": "capture_status", "capture": CAPTURE}), AgentRequest::CaptureStatus { capture: CAPTURE.to_owned() } ; "capture_status")]
     #[test_case(json!({"action": "capture_cancel", "capture": CAPTURE}), AgentRequest::CaptureCancel { capture: CAPTURE.to_owned() } ; "capture_cancel")]
     #[test_case(json!({"action": "capture_file", "capture": CAPTURE}), AgentRequest::CaptureFile { capture: CAPTURE.to_owned() } ; "capture_file")]
+    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval_us": 50}}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::Cpu, options: CaptureOptions { interval_us: Some(50) } } ; "capture_start")]
+    #[test_case(json!({"action": "capture_stop", "capture": CAPTURE}), AgentRequest::CaptureStop { capture: CAPTURE.to_owned() } ; "capture_stop")]
+    #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"function": "hot"}}), AgentRequest::Inspect { capture: CAPTURE.to_owned(), query: json!({"function": "hot"}) } ; "inspect")]
+    #[test_case(json!({"action": "metrics", "tab": "T"}), AgentRequest::Metrics { tab: Some("T".to_owned()) } ; "metrics")]
+    #[test_case(json!({"action": "measure", "reload": true}), AgentRequest::Measure { tab: None, kinds: Vec::new(), options: CaptureOptions::default(), reload: true, navigate: None, perform: None, wait_for: None } ; "measure_a_reload")]
+    #[test_case(json!({"action": "measure", "kinds": ["cpu"], "perform": {"op": "click", "label": "Sort"}, "wait_for": {"text": "Sorted"}}), AgentRequest::Measure { tab: None, kinds: vec![CaptureKind::Cpu], options: CaptureOptions::default(), reload: false, navigate: None, perform: Some(Box::new(Action { op: Op::Click, element: None, guard: None, value: None, label: Some("Sort".to_owned()), role: None })), wait_for: Some(Until { text: Some("Sorted".to_owned()), ..Until::default() }) } ; "measure_an_op")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -1253,8 +1516,53 @@ mod tests {
     #[test_case(AgentRequest::CaptureStatus { capture: CAPTURE.to_owned() }, true ; "capture_status_reads")]
     #[test_case(AgentRequest::CaptureFile { capture: CAPTURE.to_owned() }, true ; "capture_file_reads")]
     #[test_case(AgentRequest::CaptureCancel { capture: CAPTURE.to_owned() }, false ; "capture_cancel_changes")]
+    #[test_case(AgentRequest::CaptureStart { tab: None, kind: CaptureKind::Cpu, options: CaptureOptions::default() }, false ; "capture_start_changes")]
+    #[test_case(AgentRequest::CaptureStop { capture: CAPTURE.to_owned() }, false ; "capture_stop_changes")]
+    #[test_case(AgentRequest::Inspect { capture: CAPTURE.to_owned(), query: json!({}) }, true ; "inspect_reads")]
+    #[test_case(AgentRequest::Metrics { tab: None }, true ; "metrics_reads")]
+    #[test_case(AgentRequest::Measure { tab: None, kinds: Vec::new(), options: CaptureOptions::default(), reload: true, navigate: None, perform: None, wait_for: None }, false ; "measure_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
+    }
+
+    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval": 50}}) ; "an_unknown_capture_option")]
+    #[test_case(json!({"action": "measure", "reload": true, "perform": {"op": "click", "selector": "b"}}) ; "an_unknown_op_field")]
+    fn requests_with_unknown_fields_are_refused(value: Value) {
+        assert!(serde_json::from_value::<AgentRequest>(value).is_err());
+    }
+
+    #[test_case(true, None, false, true ; "a_reload")]
+    #[test_case(false, Some("example.com"), false, true ; "a_navigation")]
+    #[test_case(false, None, true, true ; "an_op")]
+    #[test_case(false, None, false, false ; "nothing")]
+    #[test_case(true, Some("example.com"), false, false ; "a_reload_and_a_navigation")]
+    #[test_case(true, None, true, false ; "a_reload_and_an_op")]
+    fn measure_records_around_exactly_one_action(
+        reload: bool,
+        navigate: Option<&str>,
+        perform: bool,
+        accepted: bool,
+    ) {
+        let action = perform.then(|| {
+            Box::new(Action {
+                op: Op::Click,
+                element: Some("e1".to_owned()),
+                guard: None,
+                value: None,
+                label: None,
+                role: None,
+            })
+        });
+
+        let step = Step::of(reload, navigate.map(str::to_owned), action);
+
+        match accepted {
+            true => assert!(step.is_ok()),
+            false => assert_eq!(
+                step.err(),
+                Some(BrowserError::Refused(ONE_ACTION.to_owned()))
+            ),
+        }
     }
 
     #[test_case(Owner::User, false, Some(HELD_BY_USER) ; "the_users_tab_is_hidden")]

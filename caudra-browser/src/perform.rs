@@ -110,15 +110,21 @@ const NAMED_KEYS: &[(&str, &str, i64)] = &[
 ];
 
 /// One op as the agent asks for it.
-#[derive(Debug, Clone)]
-pub(crate) struct Action {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
     pub op: Op,
+    #[serde(default)]
     pub element: Option<String>,
+    #[serde(default)]
     pub guard: Option<String>,
+    #[serde(default)]
     pub value: Option<String>,
     /// The label of the element, in place of `element` and `guard`.
+    #[serde(default)]
     pub label: Option<String>,
     /// The role of the element `label` names.
+    #[serde(default)]
     pub role: Option<String>,
 }
 

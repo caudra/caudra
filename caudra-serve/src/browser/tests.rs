@@ -653,6 +653,8 @@ fn an_agent_download_names_only_the_projects_finished_ones() {
 #[test_case(AgentRequest::CaptureStatus { capture: MISSING_CAPTURE.to_owned() } ; "status")]
 #[test_case(AgentRequest::CaptureCancel { capture: MISSING_CAPTURE.to_owned() } ; "cancel")]
 #[test_case(AgentRequest::CaptureFile { capture: MISSING_CAPTURE.to_owned() } ; "file")]
+#[test_case(AgentRequest::CaptureStop { capture: MISSING_CAPTURE.to_owned() } ; "stop")]
+#[test_case(AgentRequest::Inspect { capture: MISSING_CAPTURE.to_owned(), query: json!({ "function": "hot" }) } ; "inspect")]
 fn an_agent_capture_call_names_only_the_projects_captures(request: AgentRequest) {
     let fixture = Fixture::without_browser();
 

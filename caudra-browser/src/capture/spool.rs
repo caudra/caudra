@@ -18,6 +18,7 @@ pub struct Spool {
     /// Closed before the file is renamed or deleted, which Windows needs.
     file: Option<File>,
     ended: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl Spool {
@@ -26,12 +27,14 @@ impl Spool {
         id: String,
         file: File,
         ended: CancellationToken,
+        stopped: CancellationToken,
     ) -> Self {
         Self {
             captures,
             id,
             file: Some(file),
             ended,
+            stopped,
         }
     }
 
@@ -43,6 +46,11 @@ impl Spool {
     /// which tells the recorder to stop.
     pub fn ended(&self) -> &CancellationToken {
         &self.ended
+    }
+
+    /// Fired once the agent stops the capture, which tells the recorder to write the file.
+    pub fn stopped(&self) -> &CancellationToken {
+        &self.stopped
     }
 
     /// The recording stopped, and the file is still being written.

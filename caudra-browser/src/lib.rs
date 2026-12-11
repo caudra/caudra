@@ -26,6 +26,7 @@ pub mod network;
 pub mod observe;
 mod origin;
 pub mod perform;
+pub mod performance;
 pub mod policy;
 pub mod ports;
 pub mod prerender;

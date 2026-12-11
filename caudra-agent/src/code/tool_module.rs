@@ -64,6 +64,14 @@ const REQUEST_ID_PARAM: &str = "id";
 const BODY_PARAM: &str = "body";
 const REVEAL_PARAM: &str = "reveal";
 const BODIES_PARAM: &str = "bodies";
+const KIND_PARAM: &str = "kind";
+const KINDS_PARAM: &str = "kinds";
+const OPTIONS_PARAM: &str = "options";
+const QUERY_PARAM: &str = "query";
+const RELOAD_PARAM: &str = "reload";
+const NAVIGATE_PARAM: &str = "navigate";
+const PERFORM_PARAM: &str = "perform";
+const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
     "click",
     "type",
@@ -147,6 +155,12 @@ const CAPTURE: Param = Param::required(
     CAPTURE_PARAM,
     Type::Str,
     "A capture id from `status`, such as `cap_3f9a0c21b7e4`.",
+);
+const CAPTURE_OPTIONS: Param = Param::optional(
+    OPTIONS_PARAM,
+    Type::Dict,
+    Fallback::Null,
+    "How to record: `{ interval_us }`, the microseconds between a cpu capture's samples, 100 when left out, from 10 to 100000.",
 );
 const URL_FILTER: Param = Param::optional(
     URL_PARAM,
@@ -2060,6 +2074,11 @@ static BROWSER: ToolBacking = ToolBacking {
         action("handoff"),
         action("capture_status"),
         action("capture_cancel"),
+        action("capture_start"),
+        action("capture_stop"),
+        action("inspect"),
+        action("metrics"),
+        action("measure"),
     ],
 };
 
@@ -2507,6 +2526,84 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: false,
             read_first: false,
             page: "Stops a capture and deletes its file, a ready one's too, which frees its space. Returns the capture as `capture_status` does, with `state: \"cancelled\"`. A capture that had already failed stays failed.",
+        },
+        MemberDoc {
+            name: "capture_start",
+            params: &[
+                Param::required(
+                    KIND_PARAM,
+                    Type::OneOf(CAPTURE_KINDS),
+                    "What to record. Only `cpu` works so far: a sampling profile of the page's JavaScript.",
+                ),
+                CAPTURE_OPTIONS,
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Starts recording the tab and returns at once with `{ capture, kind, tab, max_ms, interval_us }`. Do what you want to measure, then call `capture_stop(capture)`. A capture stops itself after 5 minutes, and a tab records one capture of each kind at a time. The tab's window renders while it records, so paints and layout count. For a single reload, navigation or op, `measure` does all of this in one call.",
+        },
+        MemberDoc {
+            name: "capture_stop",
+            params: &[CAPTURE],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Stops a recording capture and writes its file. Returns the capture as `capture_status` does once it is ready. A cpu capture's `summary` is `{ duration_ms, samples, interval_us, time_ms, share_pct, mapped_pct, self, total }`. `time_ms` and `share_pct` split the time into `project`, `library` (node_modules, vendored and CDN files), `gc`, `idle` and `program` (the browser's own work). `self` lists the 15 functions with the most time in their own code, and `total` the 15 with the most time including what they call. Each entry is `{ function, file, line, column, self_ms, total_ms, mapped }`, in the original source file when a source map covers it (`mapped: true`). `mapped_pct` is the share of script time that source maps cover. While the file is being written, the call waits up to 90 s, then returns with `status: \"waiting\"`; call `capture_status` then. Copy the `.cpuprofile` into the project with `save`; Chrome's DevTools opens it.",
+        },
+        MemberDoc {
+            name: "inspect",
+            params: &[
+                CAPTURE,
+                Param::required(
+                    QUERY_PARAM,
+                    Type::Dict,
+                    "What to read. For a cpu capture, `{ function, file, limit }`: the functions whose name contains `function` and whose file contains `file`, at least one of them, and at most `limit` of them, 10 when left out and 50 at most.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Reads more of a ready capture than its summary holds. For a cpu capture, returns `{ matched, more, callers, callees, stacks }`: `matched` lists the functions as the summary does, `more` counts the ones left out, `callers` and `callees` are `{ function, file, line, ms }` with the time spent through each, and `stacks` the hottest call stacks of the matched functions, each `{ ms, frames }` with frames as `function file:line`, innermost first.",
+        },
+        MemberDoc {
+            name: "metrics",
+            params: &[TAB],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Reads how the tab's page performs, without changing it. Returns `{ tab, url, navigation, first_paint_ms, first_contentful_paint_ms, lcp_ms, lcp_element, cls, inp_ms, counters }`. `navigation` is `{ type, ttfb_ms, dom_content_loaded_ms, load_ms, transfer_bytes }`. `inp_ms` approximates INP as the longest interaction of 104 ms or more, or the first input. `counters` holds what the page holds now, as Chromium counts it: `nodes`, `documents`, `frames`, `listeners`, `layout_objects`, `js_heap_used_bytes` and `js_heap_total_bytes`. A value the page has not reached, such as a paint of a tab that never rendered, is `null`, never 0.",
+        },
+        MemberDoc {
+            name: "measure",
+            params: &[
+                Param::optional(RELOAD_PARAM, Type::Bool, Fallback::Null, "Reload the tab."),
+                Param::optional(
+                    NAVIGATE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Navigate the tab to this URL.",
+                ),
+                Param::optional(
+                    PERFORM_PARAM,
+                    Type::Dict,
+                    Fallback::Null,
+                    "Run one op, as `perform` takes it: `{ op, element, guard, value, label, role }`.",
+                ),
+                Param::optional(
+                    KINDS_PARAM,
+                    Type::List(&Type::OneOf(CAPTURE_KINDS)),
+                    Fallback::Null,
+                    "What to record, `[\"cpu\"]` when left out.",
+                ),
+                CAPTURE_OPTIONS,
+                WAIT_FOR,
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Records the tab while it does one thing: pass exactly one of `reload`, `navigate` or `perform`. After a reload or navigation it waits up to 10 s for the page to load, then for `wait_for` when given, and stops recording. Returns `{ tab, action, captures, metrics, activity, network }`: `action` is what `navigate` or `perform` would return, `captures` lists each capture as `capture_stop` returns it, `metrics` is what `metrics` returns afterwards, `activity` is the work the action cost (`layouts`, `style_recalcs`, `layout_ms`, `style_ms`, `script_ms`, `task_ms`), and `network` is `{ since, summary }`, the summary of the requests the action made. A capture whose file takes longer than 30 s comes back with `status: \"waiting\"`; call `capture_status` on it later. A failed action cancels the captures. Example: `const m = await browser.measure({ reload: true })`, then `m.captures[0].summary.self`.",
         },
     ],
 };

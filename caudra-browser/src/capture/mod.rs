@@ -45,6 +45,8 @@ pub const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most bytes a browser keeps of all its captures together.
 pub const DEFAULT_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
 pub const WAITING: &str = "waiting";
+pub const STOP_IT_FIRST: &str = "stop it with browser.capture_stop(capture) first";
+pub const NOT_RECORDED: &str = "capture_stop stops a capture that records until stopped, such as a cpu one, and this one was written whole";
 const MIB: u64 = 1024 * 1024;
 const SUFFIX_BYTES: usize = 6;
 const PART_EXTENSION: &str = "part";
@@ -65,6 +67,10 @@ pub enum CaptureError {
     /// It was cancelled or failed while its recorder still wrote it.
     #[error("{ENDED}: {0}")]
     Ended(String),
+    #[error("the tab already records capture {0} of this kind; {STOP_IT_FIRST}")]
+    Busy(String),
+    #[error("{NOT_RECORDED}: {0}")]
+    NotRecorded(String),
     #[error("could not write the capture: {0}")]
     Io(String),
     #[error(transparent)]
@@ -111,6 +117,15 @@ impl CaptureKind {
             Self::HeapSampling => "heapprofile",
             Self::HeapSnapshot => "heapsnapshot",
         }
+    }
+
+    /// Whether the capture records until it is stopped, rather than being written whole. A tab
+    /// records one such capture of each kind at a time.
+    pub fn recorded(self) -> bool {
+        matches!(
+            self,
+            Self::Cpu | Self::Trace | Self::HeapSampling | Self::Coverage
+        )
     }
 }
 
@@ -182,6 +197,8 @@ struct Capture {
     summary: Option<Value>,
     /// Fired once anything but its recorder ends it, which stops the recording.
     ended: CancellationToken,
+    /// Fired once the agent stops it, which has its recorder write the file.
+    stopped: CancellationToken,
 }
 
 impl Capture {
@@ -276,7 +293,8 @@ impl Captures {
     }
 
     /// Starts a capture of kind `kind` for `subject`, recording into a file only its owner may
-    /// read, through the spool it answers with.
+    /// read, through the spool it answers with. A tab that still records a capture of a
+    /// [`CaptureKind::recorded`] kind starts no second one.
     pub fn start(
         self: &Arc<Self>,
         subject: Subject,
@@ -284,9 +302,17 @@ impl Captures {
     ) -> Result<Spool, CaptureError> {
         self.sweep(now());
         let id = new_id()?;
+        let mut kept = self.kept();
+        if kind.recorded()
+            && let Some((busy, _)) = kept.captures.iter().find(|(_, capture)| {
+                capture.kind == kind && capture.state.active() && capture.subject.tab == subject.tab
+            })
+        {
+            return Err(CaptureError::Busy(busy.clone()));
+        }
         let file = private_file(&self.part(&id))?;
-        let ended = CancellationToken::new();
-        self.kept().captures.insert(
+        let (ended, stopped) = (CancellationToken::new(), CancellationToken::new());
+        kept.captures.insert(
             id.clone(),
             Capture {
                 subject,
@@ -296,10 +322,36 @@ impl Captures {
                 bytes: 0,
                 summary: None,
                 ended: ended.clone(),
+                stopped: stopped.clone(),
             },
         );
+        drop(kept);
         self.changed();
-        Ok(Spool::new(Arc::clone(self), id, file, ended))
+        Ok(Spool::new(Arc::clone(self), id, file, ended, stopped))
+    }
+
+    /// Stops capture `id` of project `project` while it records, which moves it on to finishing
+    /// and has its recorder write the file. One that stopped already stays as it is.
+    pub fn stop(&self, id: &str, project: &str) -> Result<(), CaptureError> {
+        self.sweep(now());
+        let mut kept = self.kept();
+        let capture = kept.of(id, project)?;
+        if !capture.kind.recorded() {
+            return Err(CaptureError::NotRecorded(id.to_owned()));
+        }
+        if capture.state != CaptureState::Recording {
+            return Ok(());
+        }
+        capture.state = CaptureState::Finishing;
+        capture.stopped.cancel();
+        drop(kept);
+        self.changed();
+        Ok(())
+    }
+
+    /// The tab capture `id` of project `project` records.
+    pub fn tab_of(&self, id: &str, project: &str) -> Result<String, CaptureError> {
+        Ok(self.kept().of(id, project)?.subject.tab.clone())
     }
 
     /// Project `project`'s captures, oldest first, without their summaries.
@@ -735,7 +787,7 @@ mod tests {
         let captures = captures(&directory, DEFAULT_QUOTA);
         let start = |tab, takeovers| {
             captures
-                .start(subject(PROJECT, tab, takeovers), CaptureKind::Cpu)
+                .start(subject(PROJECT, tab, takeovers), CaptureKind::Har)
                 .unwrap()
         };
         let before = start(TAB, 0);
@@ -824,6 +876,69 @@ mod tests {
         );
         assert!(!captures.part(&id).exists());
         assert_eq!(captures.kept().used, 0);
+    }
+
+    #[test_case(CaptureKind::Cpu, TAB, true ; "a_second_recording_of_the_tab")]
+    #[test_case(CaptureKind::Cpu, OTHER_TAB, false ; "another_tab")]
+    #[test_case(CaptureKind::Trace, TAB, false ; "another_kind")]
+    #[test_case(CaptureKind::Har, TAB, false ; "a_capture_written_whole")]
+    fn a_tab_records_one_capture_of_each_kind_at_a_time(kind: CaptureKind, tab: &str, busy: bool) {
+        let directory = TempDir::new().unwrap();
+        let captures = captures(&directory, DEFAULT_QUOTA);
+        let first = captures
+            .start(subject(PROJECT, TAB, 0), CaptureKind::Cpu)
+            .unwrap();
+
+        let second = captures.start(subject(PROJECT, tab, 0), kind);
+
+        assert_eq!(
+            second.as_ref().err(),
+            busy.then(|| CaptureError::Busy(first.id().to_owned()))
+                .as_ref()
+        );
+    }
+
+    #[test]
+    fn a_stopped_recording_finishes_and_frees_the_tab_for_another_once_ready() {
+        let directory = TempDir::new().unwrap();
+        let captures = captures(&directory, DEFAULT_QUOTA);
+        let spool = captures
+            .start(subject(PROJECT, TAB, 0), CaptureKind::Cpu)
+            .unwrap();
+        let id = spool.id().to_owned();
+
+        captures.stop(&id, PROJECT).unwrap();
+
+        assert_eq!(state(&captures, &id), CaptureState::Finishing);
+        assert!(spool.stopped().is_cancelled());
+        assert!(!spool.ended().is_cancelled());
+        spool.publish(None).unwrap();
+        assert_eq!(captures.stop(&id, PROJECT), Ok(()));
+        assert_eq!(state(&captures, &id), CaptureState::Ready);
+        assert!(
+            captures
+                .start(subject(PROJECT, TAB, 0), CaptureKind::Cpu)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_capture_written_whole_is_never_stopped() {
+        let directory = TempDir::new().unwrap();
+        let captures = captures(&directory, DEFAULT_QUOTA);
+        let spool = captures
+            .start(subject(PROJECT, TAB, 0), CaptureKind::Har)
+            .unwrap();
+        let id = spool.id().to_owned();
+
+        assert_eq!(
+            captures.stop(&id, PROJECT),
+            Err(CaptureError::NotRecorded(id.clone()))
+        );
+        assert_eq!(
+            captures.stop(&id, OTHER_PROJECT),
+            Err(CaptureError::Missing(id.clone()))
+        );
     }
 
     #[tokio::test]

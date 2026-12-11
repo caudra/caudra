@@ -22,7 +22,8 @@ use url::Url;
 
 use self::html::Signature;
 use self::map::{MAX_MAP_BYTES, SourceMap, data_url, mapping_url, snippet};
-use self::path::{dev_host, display, is_library};
+pub(crate) use self::path::is_library;
+use self::path::{dev_host, display};
 use self::sources::{MapRef, Sheet};
 use crate::network::StackFrame;
 use crate::tabs::Browser;
@@ -57,16 +58,16 @@ const ELEMENT_FRAMEWORK_KEYS: &[&str] = &["name", "component"];
 /// A place in a file. Lines and columns count from 1.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Location {
-    file: String,
-    line: u32,
-    column: u32,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    function: Option<String>,
+    pub function: Option<String>,
 }
 
 impl Location {
     /// `file` as its author knows it, and the names the page reports clipped.
-    fn new(file: &str, line: u32, column: u32, function: Option<&str>) -> Self {
+    pub(crate) fn new(file: &str, line: u32, column: u32, function: Option<&str>) -> Self {
         Self {
             file: clipped(display(file)),
             line,
@@ -412,7 +413,8 @@ impl<'a> Origins<'a> {
         .filter(|located| !is_library(&located.at.file))
     }
 
-    /// Where `line` and `column` of a script's resource, both from 0, come from.
+    /// Where `line` and `column` of a script's resource, both from 0, come from. A script the tab
+    /// no longer knows by its id, as after the page reloaded, is looked up by `url` instead.
     async fn locate(
         &self,
         script: Option<&str>,
@@ -423,9 +425,14 @@ impl<'a> Origins<'a> {
     ) -> Option<Located> {
         let known = self
             .browser
-            .with_tab(self.tab, |tab| match script {
-                Some(id) => tab.sources.script(id).map(|script| (id.to_owned(), script)),
-                None => tab.sources.script_at(url),
+            .with_tab(self.tab, |tab| {
+                script
+                    .and_then(|id| tab.sources.script(id).map(|script| (id.to_owned(), script)))
+                    .or_else(|| {
+                        Some(url)
+                            .filter(|url| !url.is_empty())
+                            .and_then(|url| tab.sources.script_at(url))
+                    })
             })
             .flatten();
         let url = known

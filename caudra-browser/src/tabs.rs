@@ -2909,6 +2909,34 @@ impl Browser {
         Ok(viewer)
     }
 
+    /// Keeps tab `id`'s window rendering while the guard lasts, as a viewer's session does, so a
+    /// measurement of the page sees what drawing it costs and when it painted.
+    pub(crate) async fn rendered(self: &Arc<Self>, id: &str) -> Result<Rendered, BrowserError> {
+        let target = self.target_of(id)?;
+        *locked(&self.registry)
+            .watchers
+            .entry(target.clone())
+            .or_default() += 1;
+        let rendered = Rendered {
+            browser: Arc::clone(self),
+            target,
+        };
+        self.sync_window(&rendered.target).await;
+        Ok(rendered)
+    }
+
+    /// Counts one watcher of page `target` less, and minimizes its window once nobody watches.
+    fn unwatch(self: &Arc<Self>, target: &str) {
+        if let Some(count) = locked(&self.registry).watchers.get_mut(target) {
+            *count = count.saturating_sub(1);
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let browser = Arc::clone(self);
+            let target = target.to_owned();
+            runtime.spawn(async move { browser.sync_window(&target).await });
+        }
+    }
+
     /// Every tab has a window of its own, `normal` while a viewer of any kind watches one of its
     /// tabs and `minimized` otherwise: a visible headless window renders at full rate whether
     /// anyone looks or not, and a minimized one sends no screencast frames. Popups share their
@@ -3040,20 +3068,25 @@ impl ViewerSession {
 impl Drop for ViewerSession {
     fn drop(&mut self) {
         let browser = &self.browser;
-        if let Some(count) = locked(&browser.registry).watchers.get_mut(&self.target) {
-            *count = count.saturating_sub(1);
-        }
         browser.cdp.unsubscribe(&self.session);
         browser.cdp.notify(
             "Target.detachFromTarget",
             json!({ "sessionId": self.session }),
             None,
         );
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let browser = Arc::clone(browser);
-            let target = self.target.clone();
-            runtime.spawn(async move { browser.sync_window(&target).await });
-        }
+        browser.unwatch(&self.target);
+    }
+}
+
+/// A tab's window kept rendering by [`Browser::rendered`] until dropped.
+pub(crate) struct Rendered {
+    browser: Arc<Browser>,
+    target: String,
+}
+
+impl Drop for Rendered {
+    fn drop(&mut self) {
+        self.browser.unwatch(&self.target);
     }
 }
 

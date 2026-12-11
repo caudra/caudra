@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use super::{CaptureError, Spool};
 use crate::cdp::{Cdp, Event};
@@ -44,6 +45,11 @@ impl CaptureSession {
         let (sender, events) = mpsc::unbounded_channel();
         cdp.subscribe_with(&id, sender);
         Ok(Self { cdp, id, events })
+    }
+
+    /// Fired once the browser's connection closes, as when it crashed.
+    pub fn closed(&self) -> &CancellationToken {
+        self.cdp.closed()
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, CdpError> {

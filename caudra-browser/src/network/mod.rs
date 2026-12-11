@@ -324,6 +324,11 @@ impl NetworkLog {
         self.dropped
     }
 
+    /// The id of the newest hop, which a later `since` takes the hops after.
+    pub(crate) fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
     /// The hops `filter` takes, at most `limit` of them after its `since`.
     pub(crate) fn select(&self, filter: &Filter, limit: Option<usize>) -> Selection<'_> {
         let in_scope: Vec<&NetworkRecord> = self

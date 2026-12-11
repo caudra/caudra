@@ -24,7 +24,8 @@ use caudra_browser::agent::{
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::capture::{
-    CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE, TAKEN_OVER,
+    CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE,
+    STOP_IT_FIRST, TAKEN_OVER,
 };
 use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::deck_export::{
@@ -43,6 +44,7 @@ use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{
     AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
 };
+use caudra_browser::performance::CaptureOptions;
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
@@ -557,6 +559,36 @@ const MARKED: &str = "loaded";
 const UNMARKED: &str = "none";
 const LOADED: &str = "document.readyState";
 const COMPLETE: &str = "complete";
+const HOT: &str = "/hot";
+const HOT_SCRIPT_PATH: &str = "/hot.js";
+const HOT_SCRIPT_MAP_PATH: &str = "/hot.js.map";
+const HOT_PAGE: &str =
+    r#"<!doctype html><title>Hot</title><h1>Hot page</h1><script src="/hot.js"></script>"#;
+/// Burns the CPU in `burnFor` for `ms` milliseconds, 150 of them as it loads.
+const HOT_SCRIPT: &str = "function burnFor(ms) {
+  const end = Date.now() + ms;
+  let x = 0;
+  while (Date.now() < end) {
+    for (let i = 0; i < 100000; i++) x = (x * 31 + i) % 1000003;
+  }
+  return x;
+}
+window.burn = (ms) => burnFor(ms);
+burnFor(150);
+//# sourceMappingURL=hot.js.map
+";
+const HOT_FUNCTION: &str = "burnFor";
+const HOT_SOURCE: &str = "src/hot.ts";
+/// Where `burnFor` starts in [`HOT_SOURCE`], from 1: [`HOT_SCRIPT_MAP`] moves each line down 10.
+const HOT_LINE: u64 = 11;
+const BURN: &str = "burn(400)";
+const DEVTOOLS_INTERVAL_US: u32 = 1000;
+/// Maps line `n` of [`HOT_SCRIPT`] to line `n + 10` of [`HOT_SOURCE`], both from 0.
+static HOT_SCRIPT_MAP: LazyLock<String> = LazyLock::new(|| {
+    let lines = HOT_SCRIPT.lines().count();
+    let mappings = format!("AAUA{}", ";AACA".repeat(lines - 1));
+    json!({ "version": 3, "sources": [HOT_SOURCE], "mappings": mappings }).to_string()
+});
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -773,6 +805,9 @@ fn page(request: &str) -> (&'static str, &'static str) {
         ORIGIN_SCRIPT_MAP_PATH => (JSON, ORIGIN_SCRIPT_MAP),
         ORIGIN_STYLES_PATH => (CSS, ORIGIN_STYLES),
         ORIGIN_STYLES_MAP_PATH => (JSON, ORIGIN_STYLES_MAP),
+        HOT => (HTML, HOT_PAGE),
+        HOT_SCRIPT_PATH => (JAVASCRIPT, HOT_SCRIPT),
+        HOT_SCRIPT_MAP_PATH => (JSON, HOT_SCRIPT_MAP.as_str()),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -5923,4 +5958,271 @@ async fn a_request_the_filters_block_shows_why_in_the_network_log() {
         format!("{list}: {BANNER_PATH}")
     );
     assert_eq!(blocked["summary"]["blocked"], BLOCKED_ADS);
+}
+
+async fn start_cpu(lab: &Lab, tab: &str) -> Result<String, BrowserError> {
+    let started = run(
+        lab,
+        AgentRequest::CaptureStart {
+            tab: Some(tab.to_owned()),
+            kind: CaptureKind::Cpu,
+            options: CaptureOptions::default(),
+        },
+    )
+    .await?;
+    Ok(started["capture"].as_str().unwrap().to_owned())
+}
+
+async fn stop(lab: &Lab, capture: &str) -> CaptureInfo {
+    let stopped = run(
+        lab,
+        AgentRequest::CaptureStop {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(stopped).unwrap()
+}
+
+async fn capture_state(lab: &Lab, capture: &str) -> CaptureState {
+    let status = run(
+        lab,
+        AgentRequest::CaptureStatus {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value::<CaptureInfo>(status).unwrap().state
+}
+
+/// The function of a cpu summary's `self` list with the most time in its own code, as `(name,
+/// file, line, mapped)`.
+fn hottest(summary: Option<&Value>) -> (Value, Value, Value, Value) {
+    let hottest = &summary.expect("a ready capture has a summary")["self"][0];
+    (
+        hottest["function"].clone(),
+        hottest["file"].clone(),
+        hottest["line"].clone(),
+        hottest["mapped"].clone(),
+    )
+}
+
+fn hot_in_its_source() -> (Value, Value, Value, Value) {
+    (
+        json!(HOT_FUNCTION),
+        json!(HOT_SOURCE),
+        json!(HOT_LINE),
+        json!(true),
+    )
+}
+
+/// Whether profile `profile` sampled a frame of function `function`.
+fn sampled(profile: &Value, function: &str) -> bool {
+    let nodes = profile["nodes"].as_array().cloned().unwrap_or_default();
+    let ids: Vec<&Value> = nodes
+        .iter()
+        .filter(|node| node["callFrame"]["functionName"] == function)
+        .map(|node| &node["id"])
+        .collect();
+    profile["samples"]
+        .as_array()
+        .is_some_and(|samples| samples.iter().any(|sample| ids.contains(&sample)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_names_the_hot_function_in_its_original_file_and_saves_a_devtools_profile() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let capture = start_cpu(&lab, &tab).await.unwrap();
+
+    let second = start_cpu(&lab, &tab).await;
+    evaluate(&lab, &tab, BURN).await;
+    let stopped = stop(&lab, &capture).await;
+    let file: CapturedFile = serde_json::from_value(
+        run(
+            &lab,
+            AgentRequest::CaptureFile {
+                capture: capture.clone(),
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let inspected = run(
+        &lab,
+        AgentRequest::Inspect {
+            capture: capture.clone(),
+            query: json!({ "function": HOT_FUNCTION }),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(&second, Err(BrowserError::Refused(refusal)) if refusal.contains(&capture) && refusal.contains(STOP_IT_FIRST)),
+        "{second:?}"
+    );
+    assert_eq!(stopped.state, CaptureState::Ready);
+    assert_eq!(
+        hottest(stopped.summary.as_ref()),
+        hot_in_its_source(),
+        "{:#?}",
+        stopped.summary
+    );
+    let summary = stopped.summary.unwrap();
+    assert!(summary["mapped_pct"].as_f64().unwrap() > 0.0, "{summary}");
+    let profile: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(sampled(&profile, HOT_FUNCTION));
+    assert_eq!(
+        inspected["matched"][0]["file"],
+        json!(HOT_SOURCE),
+        "{inspected}"
+    );
+    assert!(
+        inspected["callers"]
+            .as_array()
+            .is_some_and(|callers| !callers.is_empty()),
+        "{inspected}"
+    );
+    assert!(start_cpu(&lab, &tab).await.is_ok());
+}
+
+/// A DevTools session profiling the same page, as the user's open DevTools would, records a
+/// profile of its own beside the capture's, and neither stops the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_and_devtools_profile_the_same_page_side_by_side() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let browser = lab.supervisor.current().unwrap();
+    let capture = start_cpu(&lab, &tab).await.unwrap();
+    let devtools = CaptureSession::attach(&browser, &tab).await.unwrap();
+    devtools.call("Profiler.enable", json!({})).await.unwrap();
+    let interval = devtools
+        .call(
+            "Profiler.setSamplingInterval",
+            json!({ "interval": DEVTOOLS_INTERVAL_US }),
+        )
+        .await;
+    devtools.call("Profiler.start", json!({})).await.unwrap();
+
+    evaluate(&lab, &tab, BURN).await;
+    let theirs = devtools.call("Profiler.stop", json!({})).await.unwrap();
+    evaluate(&lab, &tab, BURN).await;
+    let ours = stop(&lab, &capture).await;
+
+    assert!(interval.is_ok(), "{interval:?}");
+    assert!(sampled(&theirs["profile"], HOT_FUNCTION));
+    assert_eq!(ours.state, CaptureState::Ready);
+    assert_eq!(hottest(ours.summary.as_ref()), hot_in_its_source());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measuring_a_reload_answers_its_profile_metrics_and_requests() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+
+    let measured = run(
+        &lab,
+        AgentRequest::Measure {
+            tab: Some(tab.clone()),
+            kinds: Vec::new(),
+            options: CaptureOptions::default(),
+            reload: true,
+            navigate: None,
+            perform: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(measured["action"]["loaded"], json!(true), "{measured}");
+    let [captured]: [CaptureInfo; 1] =
+        serde_json::from_value(measured["captures"].clone()).unwrap();
+    assert_eq!(captured.state, CaptureState::Ready);
+    assert_eq!(hottest(captured.summary.as_ref()), hot_in_its_source());
+    assert!(
+        measured["metrics"]["first_contentful_paint_ms"].is_number(),
+        "{}",
+        measured["metrics"]
+    );
+    assert_eq!(measured["metrics"]["navigation"]["type"], json!("reload"));
+    assert!(
+        measured["activity"]["script_ms"].as_f64().unwrap() > 0.0,
+        "{}",
+        measured["activity"]
+    );
+    assert!(
+        measured["network"]["summary"]["requests"].as_u64().unwrap() >= 2,
+        "{}",
+        measured["network"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_read_the_pages_counters_and_leave_what_it_never_reached_null() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+
+    let metrics = run(
+        &lab,
+        AgentRequest::Metrics {
+            tab: Some(tab.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        metrics["counters"]["nodes"].as_u64().unwrap() > 0,
+        "{metrics}"
+    );
+    assert_eq!(
+        metrics["navigation"]["type"],
+        json!("navigate"),
+        "{metrics}"
+    );
+    for vital in ["lcp_ms", "cls", "inp_ms", "first_contentful_paint_ms"] {
+        assert!(
+            metrics[vital].is_null() || metrics[vital].is_number(),
+            "{vital}: {metrics}"
+        );
+    }
+    assert_eq!(metrics["inp_ms"], Value::Null, "{metrics}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_cancelled_or_taken_over_while_it_records_leaves_no_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let browser = lab.supervisor.current().unwrap();
+    let captures = lab.state.path().join(FILES).join(PROFILE).join(CAPTURES);
+    let cancelled = start_cpu(&lab, &tab).await.unwrap();
+
+    run(
+        &lab,
+        AgentRequest::CaptureCancel {
+            capture: cancelled.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let taken = start_cpu(&lab, &tab).await.unwrap();
+    take_over(&browser, &tab).await;
+    let stopped = stop(&lab, &taken).await;
+
+    assert!(matches!(
+        capture_state(&lab, &cancelled).await,
+        CaptureState::Cancelled { .. }
+    ));
+    assert_eq!(
+        stopped.state,
+        CaptureState::Cancelled {
+            reason: TAKEN_OVER.to_owned()
+        }
+    );
+    eventually(|| async { files_under(&captures).is_empty().then_some(()) }).await;
 }

@@ -146,9 +146,15 @@ const ACTIONS: &[&str] = &[
     RUN_ACTION,
     STEP_ACTION,
     "handoff",
+    "capture_start",
+    "capture_stop",
     "capture_status",
     "capture_cancel",
+    "inspect",
+    "metrics",
+    "measure",
 ];
+const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
     "click",
     "type",
@@ -224,7 +230,49 @@ static DOWNLOAD_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static CAPTURE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Capture id from status, such as cap_3f9a0c21b7e4, for capture_status and capture_cancel.",
+    description: "Capture id from capture_start, measure or status, such as cap_3f9a0c21b7e4, for capture_stop, capture_status, capture_cancel and inspect.",
+};
+static KIND_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: CAPTURE_KINDS,
+    description: "What capture_start records. Only cpu so far.",
+};
+static KINDS_PARAM: ParamSchema = ParamSchema::Array {
+    items: &KIND_PARAM,
+    description: "What measure records around its action, [\"cpu\"] when omitted.",
+};
+static INTERVAL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Microseconds between a cpu capture's samples, 100 by default, from 10 to 100000.",
+};
+static CAPTURE_OPTIONS_PROPERTIES: &[Property] = &[("interval_us", &INTERVAL_PARAM, false, &[])];
+static OPTIONS_PARAM: ParamSchema = ParamSchema::Object {
+    properties: CAPTURE_OPTIONS_PROPERTIES,
+    description: "How capture_start and measure record.",
+    reject_unknown: true,
+};
+static QUERY_PARAM: ParamSchema = ParamSchema::Any {
+    description: "What inspect reads of a cpu capture: {function?, file?, limit?}, the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks.",
+};
+static RELOAD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether measure reloads the tab.",
+};
+static NAVIGATE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "URL measure navigates the tab to.",
+};
+static PERFORMED_PROPERTIES: &[Property] = &[
+    ("op", &OP_PARAM, true, &[]),
+    ("element", &ELEMENT_PARAM, false, &[]),
+    ("guard", &GUARD_PARAM, false, &[]),
+    ("value", &VALUE_PARAM, false, &[]),
+    ("label", &LABEL_PARAM, false, &[]),
+    ("role", &ROLE_PARAM, false, &[]),
+];
+static PERFORM_PARAM: ParamSchema = ParamSchema::Object {
+    properties: PERFORMED_PROPERTIES,
+    description: "The op measure performs, as perform takes it.",
+    reject_unknown: true,
 };
 static EXPRESSION_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -305,7 +353,7 @@ static AWAITED_PROPERTIES: &[Property] = &[
 ];
 static WAIT_FOR_PARAM: ParamSchema = ParamSchema::Object {
     properties: AWAITED_PROPERTIES,
-    description: "For open and navigate, what the loaded page shows before the call returns, as wait_for waits for it.",
+    description: "For open, navigate and measure, what the loaded page shows before the call returns, as wait_for waits for it.",
     reject_unknown: true,
 };
 static ACCEPT_PARAM: ParamSchema = ParamSchema::Primitive {
@@ -431,6 +479,13 @@ static PROPERTIES: &[Property] = &[
     ("body", &BODY_PARAM, false, &[]),
     ("reveal", &REVEAL_PARAM, false, &[]),
     (BODIES_FIELD, &BODIES_PARAM, false, &[]),
+    ("kind", &KIND_PARAM, false, &[]),
+    ("kinds", &KINDS_PARAM, false, &[]),
+    ("options", &OPTIONS_PARAM, false, &[]),
+    ("query", &QUERY_PARAM, false, &[]),
+    ("reload", &RELOAD_PARAM, false, &[]),
+    ("navigate", &NAVIGATE_PARAM, false, &[]),
+    ("perform", &PERFORM_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -1509,10 +1564,12 @@ fn header(request: &Request) -> String {
         "goal",
         "resume",
         "url",
+        "navigate",
         "element",
         "label",
         "expression",
         "download",
+        "kind",
         CAPTURE_FIELD,
         TAB_FIELD,
         PATH_FIELD,
@@ -2152,6 +2209,13 @@ mod tests {
         assert!(BrowserTool.parse(&input).is_err());
     }
 
+    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval": 50}}) ; "an_unknown_capture_option")]
+    #[test_case(json!({"action": "capture_start", "kind": "memory"}) ; "an_unknown_kind")]
+    #[test_case(json!({"action": "measure", "perform": {"op": "click", "selector": "button"}}) ; "an_unknown_field_of_the_measured_op")]
+    fn a_capture_call_with_a_field_it_does_not_know_is_refused(input: Value) {
+        assert!(BrowserTool.parse(&input).is_err());
+    }
+
     #[test_case(json!({"action": "screenshot"}), PATH_REQUIRED ; "screenshot_without_path")]
     #[test_case(json!({"action": "save", "download": GUID}), SAVE_PATH_REQUIRED ; "save_without_path")]
     #[test_case(json!({"action": "observe", "path": SHOT_FILE}), PATH_ONLY_FOR_FILES ; "path_off_screenshot")]
@@ -2190,6 +2254,11 @@ mod tests {
     #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), ToolEffect::Mutating ; "save_of_a_capture_writes")]
     #[test_case(json!({"action": "capture_status", "capture": CAPTURE}), ToolEffect::ReadOnly ; "capture_status_reads")]
     #[test_case(json!({"action": "capture_cancel", "capture": CAPTURE}), ToolEffect::Mutating ; "capture_cancel_changes")]
+    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval_us": 50}}), ToolEffect::Mutating ; "capture_start_changes")]
+    #[test_case(json!({"action": "capture_stop", "capture": CAPTURE}), ToolEffect::Mutating ; "capture_stop_changes")]
+    #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"function": "render"}}), ToolEffect::ReadOnly ; "inspect_reads")]
+    #[test_case(json!({"action": "metrics"}), ToolEffect::ReadOnly ; "metrics_reads")]
+    #[test_case(json!({"action": "measure", "perform": {"op": "click", "label": "Sort"}, "kinds": ["cpu"], "wait_for": {"text": "Sorted"}}), ToolEffect::Mutating ; "measure_changes")]
     #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
