@@ -1,11 +1,13 @@
 import { useEffect, useId, useState } from "react"
+import { Trash2Icon, XIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
-import { collectionTitle } from "#web/memory/move-dialog"
+import { BusyIcon } from "#web/memory/busy-icon"
 import { accessChange } from "@/headless/use-memory-bulk"
+import { projectLabel, type MemoryProjects } from "@/headless/use-memory-collection"
 import { memoryRefusal } from "@/headless/use-memory-collections"
 import type { MemoryCatalog, MemoryCollection } from "@/memory/api"
 import { destinations, moveThenDelete, previewDelete, type DeletePlan, type Destination } from "@/memory/delete-flow"
@@ -14,6 +16,7 @@ import {
   CANCEL,
   CHECKING_DESTINATIONS,
   CHOOSE_DESTINATION,
+  collectionTitle,
   CONFIRMED_ONLY,
   DELETE,
   DELETE_CHANGED,
@@ -24,6 +27,7 @@ import {
   deleteTitle,
   destinationText,
   gainAccess,
+  localName,
   localTo,
   loseAccess,
   MOVE_AND_DELETE,
@@ -32,6 +36,7 @@ import {
   moveThenDeleteText,
   NO_DESTINATION,
   NOTES_CHOICE,
+  PROJECT_MEMORY,
   projectAccess,
   READING_TARGET,
   SAME_NODES,
@@ -43,14 +48,18 @@ import { useApp } from "@/store"
 const OPTION = "flex items-center gap-2 text-sm font-medium pointer-coarse:min-h-11"
 const RADIO = "size-4 shrink-0 accent-primary"
 
-const reach = (collection: MemoryCollection) => (collection.kind === "local" ? localTo(collection.project ?? collection.id) : `${whereShown(collection)}${collection.sensitive ? CONFIRMED_ONLY : ""}`)
+/** Which projects see `collection`, each by name. */
+const reach = (collection: MemoryCollection, catalog: MemoryCatalog, projects: MemoryProjects) =>
+  collection.kind === "local"
+    ? (collection.project === undefined ? PROJECT_MEMORY : localTo(localName(collection, catalog.collections)))
+    : `${whereShown(collection, (id) => projectLabel(projects, id))}${collection.sensitive ? CONFIRMED_ONLY : ""}`
 
-function MoveReview({ plan }: { plan: DeletePlan }) {
+function MoveReview({ plan, catalog, projects }: { plan: DeletePlan; catalog: MemoryCatalog; projects: MemoryProjects }) {
   const { gain, lose } = accessChange(plan.source, plan.target)
   return (
     <div className="flex flex-col gap-1 break-words text-sm" data-testid="memory-delete-preview">
-      <p>{moveThenDeleteText(plan.source.notes.length, collectionTitle(plan.target))}</p>
-      <p>{projectAccess(reach(plan.source), reach(plan.target))}</p>
+      <p>{moveThenDeleteText(plan.source.notes.length, collectionTitle(plan.target, catalog.collections))}</p>
+      <p>{projectAccess(reach(plan.source, catalog, projects), reach(plan.target, catalog, projects))}</p>
       {gain.length > 0 && <p>{gainAccess(gain.map((node) => node.label))}</p>}
       {lose.length > 0 && <p>{loseAccess(lose.map((node) => node.label))}</p>}
       {gain.length + lose.length === 0 && <p>{SAME_NODES}</p>}
@@ -62,6 +71,8 @@ function MoveReview({ plan }: { plan: DeletePlan }) {
 interface Props {
   catalog: MemoryCatalog
   collection: MemoryCollection
+  /** The machine's projects, which name where the notes show before and after a move. */
+  projects: MemoryProjects
   error: string
   setError: (message: string) => void
   onClose: () => void
@@ -72,7 +83,7 @@ interface Props {
 
 /** Deletes a shared collection in one confirm. Its notes either move to a collection the same checkout sees, whose
  * collisions and node access show once picked, or go with it. */
-export function DeleteCollectionDialog({ catalog, collection, error, setError, onClose, onDeleted, onRefused }: Props) {
+export function DeleteCollectionDialog({ catalog, collection, projects, error, setError, onClose, onDeleted, onRefused }: Props) {
   const client = useApp((state) => state.memoryClient)
   const id = useId()
   const [choice, setChoice] = useState<"move" | "delete" | null>(null)
@@ -143,14 +154,14 @@ export function DeleteCollectionDialog({ catalog, collection, error, setError, o
                     </SelectTrigger>
                     <SelectContent>
                       {choices?.map((destination, at) => (
-                        <SelectItem key={`${destination.project}/${destination.collection.id}`} value={String(at)}>{destinationText(collectionTitle(destination.collection), destination.label)}</SelectItem>
+                        <SelectItem key={`${destination.project}/${destination.collection.id}`} value={String(at)}>{destinationText(collectionTitle(destination.collection, catalog.collections), destination.label)}</SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                   {choices === null && !error && <p role="status" className="text-sm text-muted-foreground">{CHECKING_DESTINATIONS}</p>}
                   {choices?.length === 0 && <p className="text-sm text-muted-foreground">{NO_DESTINATION}</p>}
                   {moving && picked !== undefined && plan === null && !error && <p role="status" className="text-sm text-muted-foreground">{READING_TARGET}</p>}
-                  {moving && plan !== null && <MoveReview plan={plan} />}
+                  {moving && plan !== null && <MoveReview plan={plan} catalog={catalog} projects={projects} />}
                 </div>
               </div>
               <label className={OPTION}>
@@ -162,8 +173,9 @@ export function DeleteCollectionDialog({ catalog, collection, error, setError, o
           {error && <Notice tone="danger" role="alert">{error}</Notice>}
         </DialogBody>
         <DialogFooter>
-          <Button variant="outline" disabled={busy} onClick={onClose} className="pointer-coarse:min-h-11">{CANCEL}</Button>
+          <Button variant="outline" disabled={busy} onClick={onClose} className="pointer-coarse:min-h-11"><XIcon />{CANCEL}</Button>
           <Button variant="destructive" disabled={busy || !ready} onClick={() => void run()} className="pointer-coarse:min-h-11" data-testid="memory-delete-confirm">
+            <BusyIcon busy={busy} icon={Trash2Icon} />
             {moving ? MOVE_AND_DELETE : choice === "delete" ? DELETE_WITH_NOTES : DELETE}
           </Button>
         </DialogFooter>

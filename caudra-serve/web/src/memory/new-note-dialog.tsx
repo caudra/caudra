@@ -1,4 +1,5 @@
 import { useId, type FormEvent } from "react"
+import { PlusIcon, XIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
@@ -6,6 +7,7 @@ import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, DialogTi
 import { Input } from "#web/components/ui/input"
 import { Textarea } from "#web/components/ui/textarea"
 import { Field } from "#web/env/env-sections"
+import { BusyIcon } from "#web/memory/busy-icon"
 import { useMemoryNote } from "@/headless/use-memory-note"
 import type { MemoryOwner } from "@/memory/api"
 import { CANCEL, CREATE, NEW_NOTE, NOTE_NAME, NOTE_NAME_HINT, NOTE_TEXT, SAVING } from "@/memory/text"
@@ -36,8 +38,8 @@ export function NewNoteDialog({ owner, collection, onClose, onCreated }: { owner
             {editor.problem && <Notice tone="danger" role="alert" data-testid="memory-new-note-failed">{editor.problem}</Notice>}
           </DialogBody>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose} className="pointer-coarse:min-h-11">{CANCEL}</Button>
-            <Button type="submit" disabled={editor.saving} className="pointer-coarse:min-h-11" data-testid="memory-new-note-save">{editor.saving ? SAVING : CREATE}</Button>
+            <Button type="button" variant="outline" onClick={onClose} className="pointer-coarse:min-h-11"><XIcon />{CANCEL}</Button>
+            <Button type="submit" disabled={editor.saving} className="pointer-coarse:min-h-11" data-testid="memory-new-note-save"><BusyIcon busy={editor.saving} icon={PlusIcon} />{editor.saving ? SAVING : CREATE}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

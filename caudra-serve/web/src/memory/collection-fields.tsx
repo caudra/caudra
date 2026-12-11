@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from "react"
-import { PlusIcon, Trash2Icon } from "lucide-react"
+import { PlusIcon, Trash2Icon, XIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
@@ -11,10 +11,10 @@ import { Switch } from "#web/components/ui/switch"
 import { Textarea } from "#web/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
+import { BusyIcon } from "#web/memory/busy-icon"
 import { SHEET } from "#web/memory/move-dialog"
-import { EMPTY_FIELDS, fieldsOf, useFieldsForm, useProjectChoices, type FieldsForm } from "@/headless/use-memory-collection"
+import { EMPTY_FIELDS, fieldsOf, projectChoices, useFieldsForm, type FieldsForm, type MemoryProjects } from "@/headless/use-memory-collection"
 import type { MemoryCollections } from "@/headless/use-memory-collections"
-import type { MemoryOwner } from "@/memory/api"
 import {
   ADD_TARGET,
   BELONGS,
@@ -24,13 +24,15 @@ import {
   CREATE,
   DESCRIPTION,
   EXCLUDES,
+  LOADING_PROJECTS,
   LOCAL_TEXT_ONLY,
   NAME,
   NAME_HINT,
   NEW_COLLECTION,
   NEW_COLLECTION_DETAIL,
   PROJECT,
-  PROJECT_ID,
+  PROJECT_NAME_UNAVAILABLE,
+  PROJECTS_UNAVAILABLE,
   REMOVE_TARGET,
   SAVING,
   SENSITIVE,
@@ -43,37 +45,36 @@ import {
 
 const WHERE = { everywhere: "everywhere", targets: "targets" } as const
 
-/** Each target names a project on the machine that owns the collection and an optional folder. */
-function TargetRows({ owner, form, readOnly, id }: { owner: MemoryOwner; form: FieldsForm; readOnly: boolean; id: string }) {
-  const choices = useProjectChoices(owner, form.draft.targets)
+/** Each target names a project on the machine that owns the collection and an optional folder, picked from that
+ * machine's projects by name. Until they are read, or when they cannot be, the rows stay as they are. */
+function TargetRows({ projects, form, readOnly, id }: { projects: MemoryProjects; form: FieldsForm; readOnly: boolean; id: string }) {
+  const choices = projects.projects === null ? null : projectChoices(projects.projects, form.draft.targets)
+  const locked = readOnly || choices === null
   return (
     <div className="flex flex-col gap-2" data-testid="memory-targets">
+      {projects.failed && !readOnly && <Notice tone="warning" data-testid="memory-projects-unavailable">{PROJECTS_UNAVAILABLE}</Notice>}
       {form.draft.targets.map((target, index) => (
         <div key={index} className="flex flex-col gap-1" data-testid="memory-target">
           <div className="flex flex-wrap items-end gap-2">
             <div className="flex min-w-40 flex-1 flex-col gap-1 text-sm">
-              <Label htmlFor={`${id}-project-${index}`}>{choices === null ? PROJECT_ID : PROJECT}</Label>
-              {choices === null ? (
-                <Input id={`${id}-project-${index}`} value={target.project} readOnly={readOnly} spellCheck={false} autoComplete="off" placeholder="prj_…" aria-invalid={form.rowProblems[index] != null} onChange={(event) => form.setTarget(index, { ...target, project: event.target.value })} className="font-mono pointer-coarse:min-h-11" data-testid="memory-target-project" />
-              ) : (
-                <Select value={target.project} disabled={readOnly} onValueChange={(project) => form.setTarget(index, { ...target, project })}>
-                  <SelectTrigger id={`${id}-project-${index}`} aria-invalid={form.rowProblems[index] != null} className="w-full pointer-coarse:min-h-11" data-testid="memory-target-project">
-                    <SelectValue placeholder={CHOOSE_PROJECT} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {choices.map((choice) => (
-                      <SelectItem key={choice.id} value={choice.id} disabled={!choice.known} className={choice.known ? undefined : "font-mono text-muted-foreground"} data-known={choice.known}>{choice.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              )}
+              <Label htmlFor={`${id}-project-${index}`}>{PROJECT}</Label>
+              <Select value={choices === null ? "" : target.project} disabled={locked} onValueChange={(project) => form.setTarget(index, { ...target, project })}>
+                <SelectTrigger id={`${id}-project-${index}`} aria-invalid={form.rowProblems[index] != null} className="w-full pointer-coarse:min-h-11" data-testid="memory-target-project">
+                  <SelectValue placeholder={choices !== null ? CHOOSE_PROJECT : projects.failed ? PROJECT_NAME_UNAVAILABLE : LOADING_PROJECTS} />
+                </SelectTrigger>
+                <SelectContent>
+                  {choices?.map((choice) => (
+                    <SelectItem key={choice.id} value={choice.id} disabled={!choice.known} className={choice.known ? undefined : "text-muted-foreground"} data-known={choice.known}>{choice.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
             <div className="flex min-w-40 flex-1 flex-col gap-1 text-sm">
               <Label htmlFor={`${id}-subpath-${index}`}>{SUBPATH}</Label>
-              <Input id={`${id}-subpath-${index}`} value={target.subpath} readOnly={readOnly || choices?.some((choice) => choice.id === target.project && !choice.known)} spellCheck={false} autoComplete="off" placeholder="services/api/" onChange={(event) => form.setTarget(index, { ...target, subpath: event.target.value })} className="font-mono pointer-coarse:min-h-11" data-testid="memory-target-subpath" />
+              <Input id={`${id}-subpath-${index}`} value={target.subpath} readOnly={locked || choices?.some((choice) => choice.id === target.project && !choice.known)} spellCheck={false} autoComplete="off" placeholder="services/api/" onChange={(event) => form.setTarget(index, { ...target, subpath: event.target.value })} className="font-mono pointer-coarse:min-h-11" data-testid="memory-target-subpath" />
             </div>
             {!readOnly && (
-              <Button type="button" size="icon-sm" variant="ghost" aria-label={REMOVE_TARGET} onClick={() => form.removeTarget(index)} className="pointer-coarse:size-11">
+              <Button type="button" size="icon-sm" variant="ghost" aria-label={REMOVE_TARGET} title={REMOVE_TARGET} onClick={() => form.removeTarget(index)} className="pointer-coarse:size-11">
                 <Trash2Icon />
               </Button>
             )}
@@ -82,7 +83,7 @@ function TargetRows({ owner, form, readOnly, id }: { owner: MemoryOwner; form: F
         </div>
       ))}
       {!readOnly && (
-        <Button type="button" size="sm" variant="outline" onClick={form.addTarget} className="self-start pointer-coarse:min-h-11" data-testid="memory-target-add">
+        <Button type="button" size="sm" variant="outline" disabled={choices === null} onClick={form.addTarget} className="self-start pointer-coarse:min-h-11" data-testid="memory-target-add">
           <PlusIcon />{ADD_TARGET}
         </Button>
       )}
@@ -92,7 +93,7 @@ function TargetRows({ owner, form, readOnly, id }: { owner: MemoryOwner; form: F
 
 /** What a collection says: its text, and for a shared one whether it is sensitive and where it shows. A project's own
  * memory takes text only. Each field shows the server's refusal of it under it. */
-export function CollectionFields({ owner, form, local, readOnly }: { owner: MemoryOwner; form: FieldsForm; local: boolean; readOnly: boolean }) {
+export function CollectionFields({ projects, form, local, readOnly }: { projects: MemoryProjects; form: FieldsForm; local: boolean; readOnly: boolean }) {
   const id = useId()
   const { draft, problems } = form
   const text = (field: "description" | "belongs" | "excludes", label: string) => (
@@ -121,7 +122,7 @@ export function CollectionFields({ owner, form, local, readOnly }: { owner: Memo
               <ToggleGroupItem value={WHERE.targets} className="pointer-coarse:min-h-11">{SHOWN_TARGETS}</ToggleGroupItem>
             </ToggleGroup>
             {problems.everywhere && <span className="text-xs text-destructive">{problems.everywhere}</span>}
-            {!draft.everywhere && <TargetRows owner={owner} form={form} readOnly={readOnly} id={id} />}
+            {!draft.everywhere && <TargetRows projects={projects} form={form} readOnly={readOnly} id={id} />}
             {problems.targets && <span className="text-xs text-destructive" data-testid="memory-targets-problem">{problems.targets}</span>}
           </div>
         </>
@@ -131,7 +132,7 @@ export function CollectionFields({ owner, form, local, readOnly }: { owner: Memo
 }
 
 /** Creates a shared collection on the hub from its name and what it says. */
-export function NewCollectionDialog({ memory, onClose }: { memory: MemoryCollections; onClose: () => void }) {
+export function NewCollectionDialog({ memory, projects, onClose }: { memory: MemoryCollections; projects: MemoryProjects; onClose: () => void }) {
   const id = useId()
   const form = useFieldsForm({ ...EMPTY_FIELDS, everywhere: true })
   const [name, setName] = useState("")
@@ -163,12 +164,12 @@ export function NewCollectionDialog({ memory, onClose }: { memory: MemoryCollect
             <Field id={`${id}-name`} label={NAME} hint={NAME_HINT} problem={nameProblem}>
               <Input id={`${id}-name`} value={name} autoComplete="off" spellCheck={false} aria-invalid={nameProblem !== null} onChange={(event) => { setName(event.target.value); form.setProblems(({ name: _, ...rest }) => rest) }} className="font-mono pointer-coarse:min-h-11" data-testid="memory-new-name" />
             </Field>
-            <CollectionFields owner={memory.owner} form={form} local={false} readOnly={false} />
+            <CollectionFields projects={projects} form={form} local={false} readOnly={false} />
             {refusal && <Notice tone="danger" role="alert" data-testid="memory-new-failed">{refusal}</Notice>}
           </DialogBody>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose} className="pointer-coarse:min-h-11">{CANCEL}</Button>
-            <Button type="submit" disabled={saving} className="pointer-coarse:min-h-11" data-testid="memory-new-save">{saving ? SAVING : CREATE}</Button>
+            <Button type="button" variant="outline" onClick={onClose} className="pointer-coarse:min-h-11"><XIcon />{CANCEL}</Button>
+            <Button type="submit" disabled={saving} className="pointer-coarse:min-h-11" data-testid="memory-new-save"><BusyIcon busy={saving} icon={PlusIcon} />{saving ? SAVING : CREATE}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
