@@ -28,11 +28,11 @@ use caudra_link::control::{
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
-use caudra_providers::credentials::hub::{
-    self, CustomProvider, HubAssignment, HubCredentialKind, Lease, Lent, LentEndpoints, LentMcp,
-    LentMcpCredential, LentMcpRefusal, define_hub_providers, names_own_provider,
+use caudra_providers::provider_accounts::hub::{
+    self, CustomProvider, HubAssignment, HubProviderAccountKind, Lease, Lent, LentEndpoints,
+    LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers, names_own_provider,
 };
-use caudra_providers::credentials::invalidate;
+use caudra_providers::provider_accounts::invalidate;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::paths::config_dir_path;
@@ -1457,12 +1457,12 @@ impl hub::HubLeases for HubLeases {
                     Some(HubAssignment {
                         hub: hub.clone(),
                         provider: credential.provider.clone(),
-                        credential: ProviderAccountName::new(credential.credential.as_str())
+                        provider_account: ProviderAccountName::new(credential.credential.as_str())
                             .ok()?,
                         kind: match credential.kind {
-                            WireKind::Subscription => HubCredentialKind::Subscription,
-                            WireKind::ApiKey => HubCredentialKind::ApiKey,
-                            WireKind::Keyless => HubCredentialKind::Keyless,
+                            WireKind::Subscription => HubProviderAccountKind::Subscription,
+                            WireKind::ApiKey => HubProviderAccountKind::ApiKey,
+                            WireKind::Keyless => HubProviderAccountKind::Keyless,
                         },
                     })
                 })
@@ -1617,7 +1617,7 @@ mod tests {
         AddressKind, HubPin, HubTrust, LinkError, Management, NodeIdentity, TrustState,
     };
     use caudra_providers::Model;
-    use caudra_providers::credentials::hub::HubLeases as _;
+    use caudra_providers::provider_accounts::hub::HubLeases as _;
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::provider_accounts::ProviderAccountName;
     use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};

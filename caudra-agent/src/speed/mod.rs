@@ -419,7 +419,7 @@ fn borrowed(key: &SpeedEndpoint, prior: &Theta, now_ms: u64, half_life: Duration
 }
 
 /// The stored form of a timed endpoint. The tier stays empty: a
-/// credential's quota health changes with time and says nothing of speed.
+/// provider account's quota health changes with time and says nothing of speed.
 pub fn endpoint_key(endpoint: &TimedEndpoint) -> SpeedEndpoint {
     SpeedEndpoint {
         kind: EndpointKind::Chat,

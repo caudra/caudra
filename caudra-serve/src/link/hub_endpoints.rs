@@ -23,7 +23,7 @@ use caudra_link::control::{
     REFUSED_DEFINITION, REFUSED_STALE_DEFINITION, RefusedEndpoint,
 };
 use caudra_link::identity::Locator;
-use caudra_providers::credentials::hub::key_digest;
+use caudra_providers::provider_accounts::hub::key_digest;
 use caudra_storage::StateDir;
 use caudra_storage::id::{Node, canonical_id};
 use http::{HeaderMap, StatusCode};

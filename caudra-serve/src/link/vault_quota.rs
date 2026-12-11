@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_link::control::QuotaWindowReading;
-use caudra_providers::credentials::{QUOTA_STALE, QuotaWindow, ResolvedCredential};
+use caudra_providers::provider_accounts::{QUOTA_STALE, QuotaWindow, ResolvedProviderAccount};
 use caudra_providers::{AgentError, ProviderUsage, UsageLimit};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
@@ -232,7 +232,7 @@ impl VaultQuota {
     fn read(&self, store: &StateDir, assignment: &Assignment) -> Outcome {
         let id = ProviderAccountId::new(&assignment.provider, assignment.credential.clone());
         let credential = match load_provider_account(store, &id) {
-            Ok(Some(stored)) => ResolvedCredential::stored_at(store.clone(), id, stored),
+            Ok(Some(stored)) => ResolvedProviderAccount::stored_at(store.clone(), id, stored),
             Ok(None) => {
                 return Outcome::Failed {
                     reason: NOT_STORED.to_owned(),

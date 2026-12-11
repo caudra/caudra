@@ -42,7 +42,7 @@ use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE};
 use caudra_config::migration::MigrationError;
 use caudra_config::settings::Applies;
 use caudra_link::identity::random_id;
-use caudra_providers::credentials::hub::{LentMcp, lent_mcp};
+use caudra_providers::provider_accounts::hub::{LentMcp, lent_mcp};
 use caudra_storage::auth::{McpServerName, delete_mcp_auth, load_mcp_auth};
 use caudra_storage::mcp_trust::is_project_trusted;
 use caudra_storage::{StateDir, StorageError};
@@ -2016,7 +2016,7 @@ mod tests {
     use caudra_config::PROJECT_DIR;
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE, MCP_VERSION};
-    use caudra_providers::credentials::hub::{LentMcp, LentMcpAuth, LentMcpServer};
+    use caudra_providers::provider_accounts::hub::{LentMcp, LentMcpAuth, LentMcpServer};
     use caudra_storage::StateDir;
     use caudra_storage::auth::{
         McpAuthData, McpServerName, OAuthTokens, load_mcp_auth, save_mcp_auth,

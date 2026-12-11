@@ -13,7 +13,9 @@ use super::{
     INITIATOR,
 };
 use crate::AgentError;
-use crate::credentials::{CredentialSource, ResolvedCredential, api_key_credential};
+use crate::provider_accounts::{
+    CredentialSource, ResolvedProviderAccount, api_key_provider_account,
+};
 
 const NOT_A_COPILOT_HOST: &str =
     "a Copilot decision endpoint must be the HTTPS root of a Copilot API host";
@@ -44,22 +46,22 @@ impl fmt::Debug for DecisionSignIn {
 pub fn decision_sign_in(base_url: &Url) -> Result<DecisionSignIn, AgentError> {
     let host = copilot_host(base_url).ok_or_else(|| config_error(NOT_A_COPILOT_HOST.into()))?;
     let identity = identity_of(host);
-    let credential = api_key_credential(identity.slug()).ok_or_else(|| {
+    let provider_account = api_key_provider_account(identity.slug()).ok_or_else(|| {
         config_error(format!(
             "{}: {}",
             identity.display_name(),
             auth::not_authenticated(identity)
         ))
     })?;
-    sign_in(host, &credential, |name| env::var(name).ok())
+    sign_in(host, &provider_account, |name| env::var(name).ok())
 }
 
 /// The base URL of the signed-in Copilot Enterprise account's API, for the
 /// `copilot-enterprise` preset.
 pub fn enterprise_decision_base_url() -> Option<String> {
     let identity = CopilotIdentity::Enterprise;
-    let credential = api_key_credential(identity.slug())?;
-    auth::credentials_with_env(identity, &credential)
+    let provider_account = api_key_provider_account(identity.slug())?;
+    auth::provider_accounts_with_env(identity, &provider_account)
         .ok()?
         .host
         .map(|host| host.api_endpoint())
@@ -81,14 +83,14 @@ fn identity_of(host: CopilotHost<'_>) -> CopilotIdentity {
     }
 }
 
-/// `credential`'s token, only while it is for the account `host` serves.
+/// `provider_account`'s token, only while it is for the account `host` serves.
 fn sign_in(
     host: CopilotHost<'_>,
-    credential: &ResolvedCredential,
+    provider_account: &ResolvedProviderAccount,
     read_env: impl Fn(&str) -> Option<String>,
 ) -> Result<DecisionSignIn, AgentError> {
     let identity = identity_of(host);
-    let credentials = auth::credentials_from(identity, credential, read_env)?;
+    let credentials = auth::credentials_from(identity, provider_account, read_env)?;
     let signed_in = credentials.host.as_ref().map(|host| host.as_str());
     let wanted = match host {
         CopilotHost::Public => None,
@@ -103,18 +105,18 @@ fn sign_in(
             identity.slug()
         )));
     }
-    let who = match &credential.source {
+    let who = match &provider_account.source {
         CredentialSource::Env(variable) => variable.clone(),
         CredentialSource::Hub { hub, .. } => format!("lent by {hub}"),
-        _ => credential
+        _ => provider_account
             .identity
             .email
             .clone()
-            .unwrap_or_else(|| credential.id.name.to_string()),
+            .unwrap_or_else(|| provider_account.id.name.to_string()),
     };
     Ok(DecisionSignIn {
         token: credentials.token,
-        source: credential.source.clone(),
+        source: provider_account.source.clone(),
         account: format!("{} ({who})", identity.display_name()),
     })
 }
@@ -132,7 +134,9 @@ mod tests {
     use test_case::test_case;
 
     use super::sign_in;
-    use crate::credentials::{CredentialSecret, CredentialSource, ResolvedCredential};
+    use crate::provider_accounts::{
+        CredentialSource, ProviderAccountSecret, ResolvedProviderAccount,
+    };
     use crate::providers::copilot::auth::ENTERPRISE_HOST_ENV;
     use crate::providers::copilot::{
         ENTERPRISE_SLUG, ENTERPRISE_TOKEN_ENV, PUBLIC_SLUG, PUBLIC_TOKEN_ENV,
@@ -143,14 +147,14 @@ mod tests {
     const OTHER_TENANT: &str = "other.ghe.com";
     const MISMATCH: &str = "account is for";
 
-    fn credential(
+    fn provider_account(
         provider: &str,
         host: Option<&str>,
         source: CredentialSource,
-    ) -> ResolvedCredential {
-        ResolvedCredential {
+    ) -> ResolvedProviderAccount {
+        ResolvedProviderAccount {
             id: ProviderAccountId::new(provider, ProviderAccountName::new("default").unwrap()),
-            secret: CredentialSecret::ApiKey {
+            secret: ProviderAccountSecret::ApiKey {
                 key: TOKEN.into(),
                 host: host.map(str::to_owned),
             },
@@ -175,7 +179,7 @@ mod tests {
     ) {
         let signed_in = sign_in(
             host,
-            &credential(provider, saved_host, source.clone()),
+            &provider_account(provider, saved_host, source.clone()),
             no_env,
         )
         .unwrap();
@@ -190,7 +194,7 @@ mod tests {
         let read_env = |name: &str| (name == ENTERPRISE_HOST_ENV).then(|| TENANT.to_owned());
         let signed_in = sign_in(
             CopilotHost::Enterprise(TENANT),
-            &credential(ENTERPRISE_SLUG, None, source),
+            &provider_account(ENTERPRISE_SLUG, None, source),
             read_env,
         )
         .unwrap();
@@ -209,7 +213,7 @@ mod tests {
     ) {
         let error = sign_in(
             host,
-            &credential(provider, saved_host, CredentialSource::Stored),
+            &provider_account(provider, saved_host, CredentialSource::Stored),
             no_env,
         )
         .unwrap_err()

@@ -26,8 +26,8 @@ use caudra_config::providers::{
     moves_origin, provider_schema, resolve_api_key_env, resolve_display_name,
 };
 use caudra_link::control::{MAX_HUB_PROVIDER_URL_CHARS, base_url_takes};
-use caudra_providers::credentials::hub::{built_in, hub_assignments, rescreen_lent};
-use caudra_providers::credentials::{invalidate, sign_out};
+use caudra_providers::provider_accounts::hub::{built_in, hub_assignments, rescreen_lent};
+use caudra_providers::provider_accounts::{invalidate, sign_out};
 use caudra_storage::StateDir;
 use caudra_storage::provider_accounts::list_provider_accounts;
 use http::{HeaderMap, StatusCode};
@@ -1100,7 +1100,7 @@ mod tests {
         MAX_HUB_PROVIDER_MODELS, REFUSED_DEFAULT_MODEL,
     };
     use caudra_link::identity::{Encoded, Locator};
-    use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
+    use caudra_providers::provider_accounts::hub::{CustomProvider, define_hub_providers};
     use caudra_storage::auth::ProviderCredentials;
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::provider_accounts::{

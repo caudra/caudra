@@ -94,7 +94,7 @@ use lifecycle::{StartHook, ThreadHook};
 use server::JoinHook;
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
-pub use auth::{AcpCredentials, check_credentials};
+pub use auth::{AcpProviderAccounts, check_credentials};
 pub use changes::reported_edit_counts;
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use errors::{OBSERVING, still_stopping_notice};
@@ -117,7 +117,7 @@ pub struct AcpParams {
     pub permission_mode: Option<PermissionMode>,
     pub model_policy: Arc<ModelPolicy>,
     pub runtime_resolver: AcpRuntimeResolver,
-    pub credentials: Arc<dyn AcpCredentials>,
+    pub provider_accounts: Arc<dyn AcpProviderAccounts>,
     /// The tools a session registers, by name and kind, which show a stored
     /// session read without starting it as a running session shows it.
     pub stored_tools: Arc<ToolRegistry>,

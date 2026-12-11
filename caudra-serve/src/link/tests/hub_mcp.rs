@@ -23,7 +23,7 @@ use caudra_config::providers::PROVIDERS_FILE;
 use caudra_link::control::{
     LeaseGrant, LeaseOutcome, MAX_CONTROL_MESSAGE, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
 };
-use caudra_providers::credentials::hub::{
+use caudra_providers::provider_accounts::hub::{
     HubLeases, LentMcpRefusal, install_hub_leases, lent_mcp, lent_mcp_credential,
 };
 use caudra_storage::auth::{

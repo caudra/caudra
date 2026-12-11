@@ -123,8 +123,8 @@ use caudra_agent::{
 };
 use caudra_config::{FeatureMode, InboundPolicy};
 use caudra_providers::copilot_auth::CopilotIdentity;
-use caudra_providers::credentials::Reroute;
 use caudra_providers::model_registry::Binding;
+use caudra_providers::provider_accounts::Reroute;
 use caudra_providers::{
     COUNT_SUFFIXES, HistoryItem, HookEventOrigin, ItemId, ModelPurpose, PeerMessageOrigin,
     TaskEventOrigin, compact_count,

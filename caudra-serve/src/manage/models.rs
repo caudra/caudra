@@ -34,7 +34,7 @@ use caudra_config::migration::MigrationError;
 use caudra_config::named_endpoint::Destination;
 use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError};
 use caudra_config::settings::Applies;
-use caudra_providers::credentials::hub::lent_endpoints;
+use caudra_providers::provider_accounts::hub::lent_endpoints;
 use caudra_storage::StateDir;
 use caudra_storage::active_endpoint::EndpointSelection;
 use futures_lite::future;
@@ -1199,7 +1199,7 @@ mod tests {
     use caudra_config::embeddings::EmbeddingEndpoint;
     use caudra_config::named_endpoint::ModelClass;
     use caudra_providers::AgentError;
-    use caudra_providers::credentials::hub::{
+    use caudra_providers::provider_accounts::hub::{
         HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
     use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccountHealth};

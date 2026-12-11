@@ -13,7 +13,7 @@ use super::{
     PastedLines, Subscription, XaiMethod, begin,
 };
 use crate::AgentError;
-use crate::credentials::LoginCredential;
+use crate::provider_accounts::LoginCredential;
 use crate::providers::xai::auth as xai;
 
 const CONTINUE_PROMPT: &str = "Continue? [y/N] ";

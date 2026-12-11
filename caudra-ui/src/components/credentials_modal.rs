@@ -9,9 +9,9 @@ use caudra_config::ClockFormat;
 use caudra_config::providers::{SwitchStrategy, SwitchingDef};
 use caudra_grab::grab_scope;
 use caudra_providers::Billing;
-use caudra_providers::credentials::{
-    CredentialExhaustion, CredentialKind, CredentialStatus, CredentialTier, PoolStatus,
-    QuotaWindow, SelectionMode, pinnable,
+use caudra_providers::provider_accounts::{
+    PoolStatus, ProviderAccountExhaustion, ProviderAccountKind, ProviderAccountStatus,
+    ProviderAccountTier, QuotaWindow, SelectionMode, pinnable,
 };
 use caudra_storage::provider_accounts::{
     AccountIdentity, ProviderAccountName, ProviderAccountSelection,
@@ -221,7 +221,7 @@ struct CredentialRow {
     label: String,
     detail: String,
     info: String,
-    tier: CredentialTier,
+    tier: ProviderAccountTier,
     signed_out: bool,
 }
 
@@ -281,7 +281,7 @@ enum Stage {
         key: RowKey,
         field: Box<TextField>,
     },
-    Card(Box<CredentialExhaustion>),
+    Card(Box<ProviderAccountExhaustion>),
 }
 
 struct Flow {
@@ -295,7 +295,7 @@ pub struct CredentialsModal {
     flow: Option<Flow>,
     /// The spell of exhaustion whose card the user put away: every retry of
     /// the request reports it again, and none of them should raise it.
-    waiting: Option<Box<CredentialExhaustion>>,
+    waiting: Option<Box<ProviderAccountExhaustion>>,
 }
 
 impl CredentialsModal {
@@ -352,7 +352,11 @@ impl CredentialsModal {
     /// The card a spent credential raises. Each retry of the request reports the
     /// same spell again, which changes nothing while the card is up or after
     /// the user chose to wait it out.
-    pub fn show_exhaustion(&mut self, view: CredentialsView, exhaustion: CredentialExhaustion) {
+    pub fn show_exhaustion(
+        &mut self,
+        view: CredentialsView,
+        exhaustion: ProviderAccountExhaustion,
+    ) {
         let shown = match &self.flow {
             Some(Flow {
                 stage: Stage::Card(shown),
@@ -705,11 +709,11 @@ impl CredentialsModal {
         self.flow.as_ref()?.view.pool(provider)
     }
 
-    fn selected_credential(&self) -> Option<&CredentialStatus> {
+    fn selected_credential(&self) -> Option<&ProviderAccountStatus> {
         let name = &self.picker.selected_item()?.key.name;
         self.selected_pool()?
             .pool
-            .credentials
+            .provider_accounts
             .iter()
             .find(|credential| &credential.name == name)
     }
@@ -731,10 +735,10 @@ impl CredentialsModal {
         }
     }
 
-    fn refuse(&mut self, credential: &CredentialStatus) -> CredentialsAction {
+    fn refuse(&mut self, credential: &ProviderAccountStatus) -> CredentialsAction {
         let source = match (&credential.kind, &credential.env_var) {
-            (CredentialKind::EnvKey, Some(var)) => format!(", it comes from {var}"),
-            (CredentialKind::ConfigKey, _) => {
+            (ProviderAccountKind::EnvKey, Some(var)) => format!(", it comes from {var}"),
+            (ProviderAccountKind::ConfigKey, _) => {
                 ", it is the provider's api_key in providers.toml".into()
             }
             _ => String::new(),
@@ -876,7 +880,7 @@ impl CredentialsModal {
             .iter()
             .flat_map(|pool| {
                 pool.pool
-                    .credentials
+                    .provider_accounts
                     .iter()
                     .map(move |credential| credential_row(view, pool, credential, several))
             })
@@ -915,7 +919,7 @@ impl CredentialsModal {
             .and_then(|pool| {
                 let credential = pool
                     .pool
-                    .credentials
+                    .provider_accounts
                     .iter()
                     .find(|credential| credential.name == row.key.name)?;
                 Some(info_lines(view, pool, credential))
@@ -957,19 +961,19 @@ fn parse_name(name: &str) -> Option<ProviderAccountName> {
     ProviderAccountName::new(name).ok()
 }
 
-fn same_spell(left: &CredentialExhaustion, right: &CredentialExhaustion) -> bool {
+fn same_spell(left: &ProviderAccountExhaustion, right: &ProviderAccountExhaustion) -> bool {
     left.provider == right.provider
-        && left.credential == right.credential
+        && left.provider_account == right.provider_account
         && left.until_ms == right.until_ms
 }
 
 /// What `providers.toml` and the credential store hold, so what a rename, a
 /// removal or a move can act on.
-fn orderable(credential: &CredentialStatus) -> bool {
+fn orderable(credential: &ProviderAccountStatus) -> bool {
     credential.configured
         || matches!(
             credential.kind,
-            CredentialKind::Subscription | CredentialKind::StoredKey
+            ProviderAccountKind::Subscription | ProviderAccountKind::StoredKey
         )
 }
 
@@ -1046,12 +1050,12 @@ fn order_line(view: &CredentialsView) -> Option<String> {
     ))
 }
 
-fn tier_style(tier: CredentialTier) -> Style {
+fn tier_style(tier: ProviderAccountTier) -> Style {
     let theme = theme::current();
     match tier {
-        CredentialTier::Healthy => theme.tool_success,
-        CredentialTier::Low => theme.tool_warning,
-        CredentialTier::Spent => theme.error,
+        ProviderAccountTier::Healthy => theme.tool_success,
+        ProviderAccountTier::Low => theme.tool_warning,
+        ProviderAccountTier::Spent => theme.error,
     }
 }
 
@@ -1060,7 +1064,7 @@ fn policy_line(pool: &PoolStatus) -> String {
         ProviderAccountSelection::Pinned(name) => {
             format!("Pinned to {name}: every request goes to it. a turns Auto on.")
         }
-        ProviderAccountSelection::Auto if pool.credentials.len() < 2 => {
+        ProviderAccountSelection::Auto if pool.provider_accounts.len() < 2 => {
             "One credential: every request goes to it. n adds another.".to_owned()
         }
         ProviderAccountSelection::Auto => {
@@ -1119,7 +1123,7 @@ fn parse_thresholds(text: &str, provider: &str) -> Result<(u8, u8), String> {
 fn credential_row(
     view: &CredentialsView,
     pool: &ProviderCredentials,
-    credential: &CredentialStatus,
+    credential: &ProviderAccountStatus,
     several: bool,
 ) -> CredentialRow {
     let mark = match in_use(pool) == Some(credential.name.as_str()) {
@@ -1131,7 +1135,7 @@ fn credential_row(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let name = match &credential.hub_credential {
+    let name = match &credential.hub_provider_account {
         Some(hub_credential) => format!("{hub_credential}{HUB_SUFFIX}"),
         None => credential.name.clone(),
     };
@@ -1152,7 +1156,7 @@ fn credential_row(
     }
 }
 
-pub(crate) fn credential_detail(credential: &CredentialStatus, now_ms: u64) -> String {
+pub(crate) fn credential_detail(credential: &ProviderAccountStatus, now_ms: u64) -> String {
     let masked = credential.masked_key.as_deref().unwrap_or_default();
     let AccountIdentity {
         email,
@@ -1161,20 +1165,22 @@ pub(crate) fn credential_detail(credential: &CredentialStatus, now_ms: u64) -> S
         ..
     } = &credential.identity;
     let mut details = match credential.kind {
-        CredentialKind::Subscription => vec![plan.clone().unwrap_or_else(|| "subscription".into())],
-        CredentialKind::StoredKey => vec![format!("key {masked}")],
-        CredentialKind::ConfigKey => vec![format!("key {masked} from providers.toml")],
-        CredentialKind::EnvKey => vec![format!(
+        ProviderAccountKind::Subscription => {
+            vec![plan.clone().unwrap_or_else(|| "subscription".into())]
+        }
+        ProviderAccountKind::StoredKey => vec![format!("key {masked}")],
+        ProviderAccountKind::ConfigKey => vec![format!("key {masked} from providers.toml")],
+        ProviderAccountKind::EnvKey => vec![format!(
             "via {}",
             credential.env_var.as_deref().unwrap_or_default()
         )],
-        CredentialKind::Keyless => vec!["no key needed".into()],
-        CredentialKind::SignedOut => vec!["signed out".into()],
-        CredentialKind::HubSubscription => {
+        ProviderAccountKind::Keyless => vec!["no key needed".into()],
+        ProviderAccountKind::SignedOut => vec!["signed out".into()],
+        ProviderAccountKind::HubSubscription => {
             vec![plan.clone().unwrap_or_else(|| HUB_SUBSCRIPTION.into())]
         }
-        CredentialKind::HubKey => vec![HUB_KEY.into()],
-        CredentialKind::HubUnreachable => vec![HUB_UNREACHABLE.into()],
+        ProviderAccountKind::HubKey => vec![HUB_KEY.into()],
+        ProviderAccountKind::HubUnreachable => vec![HUB_UNREACHABLE.into()],
     };
     details.extend(email.as_ref().or(organization.as_ref()).cloned());
     if credential.fallback {
@@ -1195,8 +1201,8 @@ pub(crate) fn credential_detail(credential: &CredentialStatus, now_ms: u64) -> S
             "blocked for {}",
             format_elapsed(until_ms.saturating_sub(now_ms) / MILLIS_PER_SECOND)
         )),
-        None if credential.tier == CredentialTier::Spent
-            && credential.kind != CredentialKind::SignedOut =>
+        None if credential.tier == ProviderAccountTier::Spent
+            && credential.kind != ProviderAccountKind::SignedOut =>
         {
             details.push("spent".into());
         }
@@ -1212,14 +1218,14 @@ fn left_percent(window: &QuotaWindow, now_ms: u64) -> u8 {
 fn info_lines(
     view: &CredentialsView,
     pool: &ProviderCredentials,
-    credential: &CredentialStatus,
+    credential: &ProviderAccountStatus,
 ) -> Vec<Line<'static>> {
     let theme = theme::current();
     let dim = theme.status_dim;
     let mut lines = vec![Line::from(policy_line(&pool.pool))];
     lines.extend(order_line(view).map(Line::from));
     let note = |text: &str| Line::from(Span::styled(format!("{INDENT}{text}"), dim));
-    if credential.kind == CredentialKind::SignedOut {
+    if credential.kind == ProviderAccountKind::SignedOut {
         lines.push(note(SIGNED_OUT_HINT));
         return lines;
     }
@@ -1236,7 +1242,7 @@ fn info_lines(
         )));
     }
     match (credential.billing, credential.kind) {
-        (_, CredentialKind::Keyless) => lines.push(note(KEYLESS_HINT)),
+        (_, ProviderAccountKind::Keyless) => lines.push(note(KEYLESS_HINT)),
         (Billing::Api, _) => {
             lines.push(note(METERED_HINT));
             lines.push(note(match credential.fallback {
@@ -1276,9 +1282,9 @@ fn quota_line(
     let used = usize::from(100 - left);
     let (filled, cells) = fill(used * GAUGE_CELLS * CELL_EIGHTHS / 100);
     let tier = match left {
-        left if left < pool.switch_below => CredentialTier::Spent,
-        left if left < pool.prefer_below => CredentialTier::Low,
-        _ => CredentialTier::Healthy,
+        left if left < pool.switch_below => ProviderAccountTier::Spent,
+        left if left < pool.prefer_below => ProviderAccountTier::Low,
+        _ => ProviderAccountTier::Healthy,
     };
     let mut spans = vec![
         Span::raw(format!("{INDENT}{:<width$} ", window.kind.label())),
@@ -1300,27 +1306,37 @@ fn quota_line(
     Line::from(spans)
 }
 
-fn card_title(display: &str, exhaustion: &CredentialExhaustion) -> String {
+fn card_title(display: &str, exhaustion: &ProviderAccountExhaustion) -> String {
     match exhaustion.mode {
         SelectionMode::Pinned => {
-            format!(" {display} credential {} is spent ", exhaustion.credential)
+            format!(
+                " {display} credential {} is spent ",
+                exhaustion.provider_account
+            )
         }
         SelectionMode::Auto => format!(" Every {display} credential is spent "),
     }
 }
 
-fn card_info(exhaustion: &CredentialExhaustion, now_ms: u64, clock: ClockFormat) -> String {
+fn card_info(exhaustion: &ProviderAccountExhaustion, now_ms: u64, clock: ClockFormat) -> String {
     match exhaustion.until_ms.filter(|until| *until > now_ms) {
         Some(until) => format!(
             "The request waits until {} refills, {}.",
-            exhaustion.credential,
+            exhaustion.provider_account,
             format_reset(until, &TimeZone::system(), clock)
         ),
-        None => format!("The request waits until {} refills.", exhaustion.credential),
+        None => format!(
+            "The request waits until {} refills.",
+            exhaustion.provider_account
+        ),
     }
 }
 
-fn card_rows(exhaustion: &CredentialExhaustion, now_ms: u64, clock: ClockFormat) -> Vec<CardRow> {
+fn card_rows(
+    exhaustion: &ProviderAccountExhaustion,
+    now_ms: u64,
+    clock: ClockFormat,
+) -> Vec<CardRow> {
     let mut rows = Vec::new();
     let subscriptions = exhaustion
         .alternatives
@@ -1417,7 +1433,7 @@ fn card_footer() -> Vec<Hint> {
 #[cfg(test)]
 pub(crate) mod tests {
     use caudra_config::providers::ProviderAccountsConfigError;
-    use caudra_providers::credentials::{CredentialAlternative, WindowKind};
+    use caudra_providers::provider_accounts::{ProviderAccountAlternative, WindowKind};
     use crossterm::event::{KeyEvent, MouseEventKind};
     use test_case::test_case;
 
@@ -1437,10 +1453,14 @@ pub(crate) mod tests {
     const HOUR_MS: u64 = 3_600_000;
     const DEFAULT_THRESHOLDS: &str = "5 20";
 
-    fn credential(name: &str, kind: CredentialKind, billing: Billing) -> CredentialStatus {
-        CredentialStatus {
+    fn credential(
+        name: &str,
+        kind: ProviderAccountKind,
+        billing: Billing,
+    ) -> ProviderAccountStatus {
+        ProviderAccountStatus {
             name: name.into(),
-            hub_credential: None,
+            hub_provider_account: None,
             hub: None,
             kind,
             billing,
@@ -1449,26 +1469,30 @@ pub(crate) mod tests {
             configured: false,
             identity: AccountIdentity::default(),
             masked_key: None,
-            env_var: (kind == CredentialKind::EnvKey).then(|| ENV_VAR.into()),
+            env_var: (kind == ProviderAccountKind::EnvKey).then(|| ENV_VAR.into()),
             windows: Vec::new(),
             observed_at: 0,
             read_at: 0,
             blocked_until: None,
-            tier: CredentialTier::Healthy,
+            tier: ProviderAccountTier::Healthy,
             left_percent: None,
             tightest_window: None,
         }
     }
 
-    fn subscription(name: &str) -> CredentialStatus {
-        credential(name, CredentialKind::Subscription, Billing::Subscription)
+    fn subscription(name: &str) -> ProviderAccountStatus {
+        credential(
+            name,
+            ProviderAccountKind::Subscription,
+            Billing::Subscription,
+        )
     }
 
     fn provider(
         provider: &str,
         display: &str,
         selection: ProviderAccountSelection,
-        credentials: Vec<CredentialStatus>,
+        credentials: Vec<ProviderAccountStatus>,
     ) -> ProviderCredentials {
         ProviderCredentials {
             provider: provider.into(),
@@ -1481,7 +1505,7 @@ pub(crate) mod tests {
                 switch_below: 5,
                 prefer_below: 20,
                 windows: None,
-                credentials,
+                provider_accounts: credentials,
                 next: None,
             },
             current: None,
@@ -1490,7 +1514,7 @@ pub(crate) mod tests {
 
     fn view(
         selection: ProviderAccountSelection,
-        credentials: Vec<CredentialStatus>,
+        credentials: Vec<ProviderAccountStatus>,
     ) -> CredentialsView {
         CredentialsView {
             providers: vec![provider(PROVIDER, DISPLAY, selection, credentials)],
@@ -1584,7 +1608,7 @@ pub(crate) mod tests {
             vec![
                 subscription(PERSONAL),
                 subscription(WORK),
-                credential(ENV, CredentialKind::EnvKey, Billing::Api),
+                credential(ENV, ProviderAccountKind::EnvKey, Billing::Api),
             ],
         )
     }
@@ -1686,7 +1710,7 @@ pub(crate) mod tests {
             ProviderAccountSelection::Auto,
             vec![credential(
                 PERSONAL,
-                CredentialKind::SignedOut,
+                ProviderAccountKind::SignedOut,
                 Billing::Api,
             )],
         ));
@@ -1871,11 +1895,11 @@ pub(crate) mod tests {
 
     fn exhaustion(
         mode: SelectionMode,
-        alternatives: Vec<CredentialAlternative>,
-    ) -> CredentialExhaustion {
-        CredentialExhaustion {
+        alternatives: Vec<ProviderAccountAlternative>,
+    ) -> ProviderAccountExhaustion {
+        ProviderAccountExhaustion {
             provider: PROVIDER.into(),
-            credential: PERSONAL.into(),
+            provider_account: PERSONAL.into(),
             mode,
             until_ms: None,
             alternatives,
@@ -1886,8 +1910,8 @@ pub(crate) mod tests {
         name: &str,
         billing: Billing,
         left_percent: Option<u8>,
-    ) -> CredentialAlternative {
-        CredentialAlternative {
+    ) -> ProviderAccountAlternative {
+        ProviderAccountAlternative {
             name: name.into(),
             billing,
             left_percent,
@@ -1909,7 +1933,7 @@ pub(crate) mod tests {
     )]
     fn the_card_offers_somewhere_else_to_go(
         mode: SelectionMode,
-        alternatives: Vec<CredentialAlternative>,
+        alternatives: Vec<ProviderAccountAlternative>,
         expected: &[&str],
     ) {
         let mut modal = CredentialsModal::new();

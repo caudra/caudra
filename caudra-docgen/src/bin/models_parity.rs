@@ -14,11 +14,13 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 
 use caudra_agent::permissions::canonical_json_sha256;
-use caudra_providers::credentials::{CredentialSecret, CredentialSource, ResolvedCredential};
 use caudra_providers::decision_pricing::{self, decision_cost};
 use caudra_providers::manifest::{ManifestRegistry, ProviderManifest};
 use caudra_providers::pricing::Period;
 use caudra_providers::provider::ProviderKind;
+use caudra_providers::provider_accounts::{
+    CredentialSource, ProviderAccountSecret, ResolvedProviderAccount,
+};
 use caudra_providers::{
     CacheKey, FastPricing, Message, Model, ModelEntry, ModelGeneration, ModelMarker, ModelPricing,
     ModelPurpose, ProviderData, ReasoningOption, ReasoningOptions, RequestOptions,
@@ -239,19 +241,19 @@ fn requests() -> Result<Value> {
                 continue;
             }
             let secret = if oauth {
-                CredentialSecret::OAuth(OAuthTokens {
+                ProviderAccountSecret::OAuth(OAuthTokens {
                     access: PROBE_CREDENTIAL.into(),
                     refresh: PROBE_CREDENTIAL.into(),
                     expires: u64::MAX,
                     account_id: None,
                 })
             } else {
-                CredentialSecret::ApiKey {
+                ProviderAccountSecret::ApiKey {
                     key: PROBE_CREDENTIAL.into(),
                     host: None,
                 }
             };
-            let credential = ResolvedCredential {
+            let credential = ResolvedProviderAccount {
                 id: ProviderAccountId::new(slug, ProviderAccountName::new(PROBE_CREDENTIAL_NAME)?),
                 secret,
                 source: CredentialSource::Config,

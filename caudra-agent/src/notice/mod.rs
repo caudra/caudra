@@ -1,13 +1,13 @@
 //! The rows a session's notices draw, worded once for every front end: a goal's checks and
-//! stops, autopilot's engagements and decisions, credential moves, and what the harness wrote into
+//! stops, autopilot's engagements and decisions, provider account moves, and what the harness wrote into
 //! the conversation. A front end maps a [`SessionNotice`] onto its own rows and keeps only the
 //! side effects of the event to itself.
 
 pub mod autopilot;
-pub mod credentials;
 mod format;
 pub mod goal;
 mod injected;
+pub mod provider_accounts;
 mod stored;
 
 use serde::Serialize;
@@ -37,9 +37,9 @@ pub enum NoticeKind {
     AutopilotDecision,
     ModelRerouted,
     #[serde(rename = "account_switched")]
-    CredentialSwitched,
+    ProviderAccountSwitched,
     #[serde(rename = "accounts_exhausted")]
-    CredentialsExhausted,
+    ProviderAccountsExhausted,
     Injected,
 }
 
@@ -58,8 +58,8 @@ impl NoticeKind {
             Self::Autopilot => "autopilot",
             Self::AutopilotDecision => "autopilot_decision",
             Self::ModelRerouted => "model_rerouted",
-            Self::CredentialSwitched => "account_switched",
-            Self::CredentialsExhausted => "accounts_exhausted",
+            Self::ProviderAccountSwitched => "account_switched",
+            Self::ProviderAccountsExhausted => "accounts_exhausted",
             Self::Injected => "injected",
         }
     }
@@ -118,7 +118,7 @@ impl SessionNotice {
     }
 }
 
-/// The row `event` draws, if any. `now_ms` is when it arrived: a credential row says how long a
+/// The row `event` draws, if any. `now_ms` is when it arrived: a provider account row says how long a
 /// limit lasts from then. A finished goal's row carries no seq, which the verdict before it had,
 /// and an autopilot caveat is drawn only while its engagement runs, which the event alone does
 /// not say: the front end that tracks either decides it. An injected message's row depends on
@@ -126,9 +126,11 @@ impl SessionNotice {
 pub fn session_notice(event: &AgentEvent, now_ms: u64) -> Option<SessionNotice> {
     match event {
         AgentEvent::Autopilot(event) => autopilot::autopilot_notice(event),
-        AgentEvent::CredentialRouted { .. }
+        AgentEvent::ProviderAccountRouted { .. }
         | AgentEvent::ModelRerouted(_)
-        | AgentEvent::CredentialExhausted(_) => credentials::credential_notice(event, now_ms),
+        | AgentEvent::ProviderAccountExhausted(_) => {
+            provider_accounts::provider_account_notice(event, now_ms)
+        }
         event => goal::goal_notice(event),
     }
 }

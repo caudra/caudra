@@ -35,7 +35,7 @@ use caudra_link::control::{
     MAX_HUB_MCP_TIMEOUT_MS, REFUSED_DEFINITION, REFUSED_STALE_DEFINITION, header_value_takes,
 };
 use caudra_link::identity::Locator;
-use caudra_providers::credentials::hub::Lease;
+use caudra_providers::provider_accounts::hub::Lease;
 use caudra_storage::StateDir;
 use caudra_storage::auth::{
     McpAuthData, McpServerName, OAuthTokens, hold_mcp_auth, load_mcp_auth, now_millis,

@@ -25,7 +25,7 @@ use caudra_grab::grab_scope;
 use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{self, CopilotIdentity};
 use caudra_providers::copilot_decisions::decision_sign_in;
-use caudra_providers::credentials::{LoginCredential, save_login};
+use caudra_providers::provider_accounts::{LoginCredential, save_login};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{
     NameError, ProviderAuthKind, ProviderCredentials, load_decision_credentials,

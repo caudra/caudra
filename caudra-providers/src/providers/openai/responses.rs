@@ -10,9 +10,9 @@ use http::Request;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use crate::credentials::quota;
 use crate::model::Model;
 use crate::provider::WireRequest;
+use crate::provider_accounts::quota;
 use crate::providers::ResolvedAuth;
 use crate::types::{append_tool_input, parse_tool_input};
 use crate::{

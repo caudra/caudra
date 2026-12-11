@@ -20,7 +20,7 @@ use caudra_link::control::{
     header_value_takes,
 };
 use caudra_link::identity::{Locator, random_id};
-use caudra_providers::credentials::hub::{
+use caudra_providers::provider_accounts::hub::{
     LentMcp, LentMcpAuth, LentMcpCredential, LentMcpRefusal, LentMcpServer, RefusedMcp,
 };
 use caudra_storage::auth::now_millis;
@@ -576,7 +576,7 @@ mod tests {
         HUB_MCP_VERSION, HubMcpAuth, HubMcpServer, LeaseGrant, LeasedSecret,
     };
     use caudra_link::identity::random_id;
-    use caudra_providers::credentials::hub::LentMcpCredential;
+    use caudra_providers::provider_accounts::hub::LentMcpCredential;
     use test_case::test_case;
 
     use super::super::millis;

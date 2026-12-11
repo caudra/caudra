@@ -127,7 +127,7 @@ impl HistoryMerge {
 /// Who answered a request and what it cost, before it becomes a ledger row.
 pub struct Spend<'a> {
     pub provider: &'a str,
-    pub credential: Option<&'a str>,
+    pub provider_account: Option<&'a str>,
     pub model: &'a str,
     pub purpose: LedgerPurpose,
     pub usage: TokenUsage,
@@ -142,7 +142,7 @@ impl<'a> Spend<'a> {
         match event {
             AgentEvent::TurnComplete(turn) => Some(Self {
                 provider: &turn.provider,
-                credential: turn.credential.as_deref(),
+                provider_account: turn.provider_account.as_deref(),
                 model: &turn.model,
                 purpose: turn.purpose,
                 usage: turn.usage,
@@ -156,10 +156,10 @@ impl<'a> Spend<'a> {
                 provider,
                 model,
                 purpose,
-                credential,
+                provider_account,
             } => Some(Self {
                 provider,
-                credential: credential.as_deref(),
+                provider_account: provider_account.as_deref(),
                 model,
                 purpose: *purpose,
                 usage: *usage,
@@ -175,7 +175,7 @@ impl<'a> Spend<'a> {
                 ..
             } => Some(Self {
                 provider,
-                credential: None,
+                provider_account: None,
                 model,
                 purpose: LedgerPurpose::Title,
                 usage: *usage,
@@ -217,7 +217,7 @@ impl<'a> Spend<'a> {
         let (provider, model) = spec.split_once('/').unwrap_or((chat_provider, spec));
         Some(Self {
             provider,
-            credential: None,
+            provider_account: None,
             model,
             purpose: LedgerPurpose::Goal,
             usage,
@@ -244,7 +244,7 @@ impl<'a> Spend<'a> {
         }
         Some(TurnUsage {
             provider: self.provider.to_owned(),
-            provider_account: self.credential.unwrap_or_default().to_owned(),
+            provider_account: self.provider_account.unwrap_or_default().to_owned(),
             model: self.model.to_owned(),
             cwd: cwd.to_owned(),
             purpose: self.purpose,

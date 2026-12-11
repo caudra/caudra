@@ -1,5 +1,5 @@
-//! Hub credentials. The hub that manages a node keeps the credentials, as
-//! ordinary stored credentials, and lists which of them each node may use. A
+//! Hub provider accounts. The hub that manages a node keeps the credentials, as
+//! ordinary stored provider accounts, and lists which of them each node may use. A
 //! node holds only what the hub lends, in memory, through the process-wide
 //! [`HubCredentials`] its link client installs, and only the hub ever
 //! refreshes a token.
@@ -26,8 +26,8 @@ use caudra_storage::provider_accounts::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::credential::CredentialSecret;
-use super::registry::KEYLESS_CREDENTIAL;
+use super::credential::ProviderAccountSecret;
+use super::registry::KEYLESS_PROVIDER_ACCOUNT;
 use crate::AgentError;
 use crate::model_data::current;
 use crate::provider::ProviderKind;
@@ -39,13 +39,13 @@ use crate::providers::{custom, dynamic};
 type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
 
 const NO_HUB: &str = "no hub lends this server";
-const NOT_LEASABLE: &str = "a hub lends a Copilot credential only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
+const NOT_LEASABLE: &str = "a hub lends a Copilot account only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
 
-/// How a hub credential signs in, which is all a node learns of it before a
+/// How a hub provider account signs in, which is all a node learns of it before a
 /// lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HubCredentialKind {
+pub enum HubProviderAccountKind {
     Subscription,
     ApiKey,
     /// A custom provider of the hub's that runs with no key, which needs no
@@ -53,12 +53,12 @@ pub enum HubCredentialKind {
     Keyless,
 }
 
-/// One credential the hub stores, without its secret.
+/// One provider account the hub stores, without its secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VaultCredential {
+pub struct VaultProviderAccount {
     pub provider: String,
-    pub credential: ProviderAccountName,
-    pub kind: HubCredentialKind,
+    pub provider_account: ProviderAccountName,
+    pub kind: HubProviderAccountKind,
     /// A digest of an API key and its host, which moves when the key is
     /// replaced, so the hub withdraws what it lent of the old one.
     pub key_digest: Option<String>,
@@ -66,7 +66,7 @@ pub struct VaultCredential {
     pub leasable: bool,
 }
 
-/// Whether a hub may lend a credential of `provider` that signs in with
+/// Whether a hub may lend a provider account of `provider` that signs in with
 /// `secret`. Copilot signs every request with the GitHub token itself, so
 /// the hub lends one only when Caudra's own device sign-in got it with no
 /// scope beyond `read:user`.
@@ -75,21 +75,22 @@ pub fn leasable(provider: &str, secret: &StoredSecret) -> bool {
         || matches!(secret, StoredSecret::ApiKey(credentials) if copilot::lendable(credentials))
 }
 
-/// Whether the hub whose store is `dir` may lend `provider`'s `credential`,
-/// which it may when it stores no such credential, as lending one finds out.
+/// Whether the hub whose store is `dir` may lend `provider`'s `provider_account`,
+/// which it may when it stores no such provider account, as lending one finds out.
 pub fn stored_leasable(
     dir: &StateDir,
     provider: &str,
-    credential: &ProviderAccountName,
+    provider_account: &ProviderAccountName,
 ) -> Result<bool, AgentError> {
-    Ok(
-        load_provider_account(dir, &ProviderAccountId::new(provider, credential.clone()))?
-            .is_none_or(|stored| leasable(provider, &stored.secret)),
-    )
+    Ok(load_provider_account(
+        dir,
+        &ProviderAccountId::new(provider, provider_account.clone()),
+    )?
+    .is_none_or(|stored| leasable(provider, &stored.secret)))
 }
 
 /// A custom provider of the hub's own, as a node it lends the provider's
-/// credentials to builds them: its definition but for how it signs in.
+/// provider accounts to builds them: its definition but for how it signs in.
 #[derive(Debug, Clone)]
 pub struct CustomProvider {
     pub slug: String,
@@ -125,7 +126,7 @@ impl CustomProvider {
     }
 
     /// The definition a node holds: no key, no variable to read one from,
-    /// and no credential of its own, so it signs in only with what the hub
+    /// and no provider account of its own, so it signs in only with what the hub
     /// lends.
     pub fn definition(self) -> ProviderDef {
         ProviderDef {
@@ -165,7 +166,7 @@ pub fn built_in(slug: &str) -> bool {
     custom::answers_itself(slug)
 }
 
-/// The hub credentials this node may use, as last told, none without a hub.
+/// The hub provider accounts this node may use, as last told, none without a hub.
 pub fn hub_assignments() -> Vec<HubAssignment> {
     hub_leases().map_or_else(Vec::new, |hub| hub.assigned())
 }
@@ -184,17 +185,17 @@ pub fn define_hub_providers(defined: Vec<CustomProvider>) -> HashSet<String> {
     slugs
 }
 
-/// One of a hub's credentials this node may use, as the node keeps it: by the
-/// hub's id and the hub's own name for the credential.
+/// One of a hub's provider accounts this node may use, as the node keeps it: by the
+/// hub's id and the hub's own name for the provider account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubAssignment {
     pub hub: String,
     pub provider: String,
-    pub credential: ProviderAccountName,
-    pub kind: HubCredentialKind,
+    pub provider_account: ProviderAccountName,
+    pub kind: HubProviderAccountKind,
 }
 
-/// What a hub lent for one of its credentials: an access token without the
+/// What a hub lent for one of its provider accounts: an access token without the
 /// refresh token that renews it, or an API key.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Lease {
@@ -211,7 +212,7 @@ impl fmt::Debug for Lease {
     }
 }
 
-impl From<Lease> for CredentialSecret {
+impl From<Lease> for ProviderAccountSecret {
     fn from(lease: Lease) -> Self {
         match lease {
             Lease::Access(tokens) => Self::OAuth(tokens),
@@ -220,15 +221,20 @@ impl From<Lease> for CredentialSecret {
     }
 }
 
-/// A node's view of the hubs that lend it credentials. The link client
+/// A node's view of the hubs that lend it provider accounts. The link client
 /// implements it, so this crate never depends on the server.
 pub trait HubLeases: Send + Sync {
-    /// The credentials this node may use, as last told, while a hub is
+    /// The provider accounts this node may use, as last told, while a hub is
     /// unreachable too.
     fn assigned(&self) -> Vec<HubAssignment>;
 
     /// The lease held now, without asking the hub.
-    fn held(&self, hub: &str, provider: &str, credential: &ProviderAccountName) -> Option<Lease>;
+    fn held(
+        &self,
+        hub: &str,
+        provider: &str,
+        provider_account: &ProviderAccountName,
+    ) -> Option<Lease>;
 
     /// Asks the hub for a lease. `rejected` is the access token a provider
     /// refused. Blocks, so async code calls it off the runtime's workers.
@@ -236,16 +242,16 @@ pub trait HubLeases: Send + Sync {
         &self,
         hub: &str,
         provider: &str,
-        credential: &ProviderAccountName,
+        provider_account: &ProviderAccountName,
         rejected: Option<&str>,
     ) -> Result<Lease, AgentError>;
 
-    /// Tells the hub what this node last read of the credential's quota.
+    /// Tells the hub what this node last read of the provider account's quota.
     fn report_quota(
         &self,
         hub: &str,
         provider: &str,
-        credential: &ProviderAccountName,
+        provider_account: &ProviderAccountName,
         reading: &StoredProviderAccountHealth,
     );
 
@@ -439,7 +445,7 @@ pub fn lent_key(class: ModelClass, name: &str, definition: &str) -> Option<Strin
 
 static HUB_LEASES: RwLock<Option<Arc<dyn HubLeases>>> = RwLock::new(None);
 
-/// Makes `hub` the source of every hub credential this process lists.
+/// Makes `hub` the source of every hub provider account this process lists.
 pub fn install_hub_leases(hub: Arc<dyn HubLeases>) {
     *HUB_LEASES.write().unwrap_or_else(PoisonError::into_inner) = Some(hub);
     super::registry::invalidate(None);
@@ -452,10 +458,10 @@ pub(crate) fn hub_leases() -> Option<Arc<dyn HubLeases>> {
         .clone()
 }
 
-/// Every credential stored in `dir`, by provider then name, and the one
-/// credential of each of this machine's own custom providers that runs with
+/// Every provider account stored in `dir`, by provider then name, and the one
+/// provider account of each of this machine's own custom providers that runs with
 /// no key. A Copilot token signs in to a subscription just as a login does.
-pub fn vault(dir: &StateDir) -> Result<Vec<VaultCredential>, AgentError> {
+pub fn vault(dir: &StateDir) -> Result<Vec<VaultProviderAccount>, AgentError> {
     let mut listed = Vec::new();
     let stored = list_providers_with_accounts(dir)?;
     let config = ProvidersConfig::load();
@@ -472,32 +478,32 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultCredential>, AgentError> {
         .map(|(slug, _)| slug)
         .collect();
     keyless.sort();
-    if let Ok(credential) = ProviderAccountName::new(KEYLESS_CREDENTIAL) {
-        listed.extend(keyless.into_iter().map(|provider| VaultCredential {
+    if let Ok(provider_account) = ProviderAccountName::new(KEYLESS_PROVIDER_ACCOUNT) {
+        listed.extend(keyless.into_iter().map(|provider| VaultProviderAccount {
             provider: provider.clone(),
-            credential: credential.clone(),
-            kind: HubCredentialKind::Keyless,
+            provider_account: provider_account.clone(),
+            kind: HubProviderAccountKind::Keyless,
             key_digest: None,
             leasable: true,
         }));
     }
     for provider in stored {
-        for (credential, stored) in list_provider_accounts(dir, &provider)? {
+        for (provider_account, stored) in list_provider_accounts(dir, &provider)? {
             let (kind, key_digest) = match &stored.secret {
-                StoredSecret::OAuth(_) => (HubCredentialKind::Subscription, None),
+                StoredSecret::OAuth(_) => (HubProviderAccountKind::Subscription, None),
                 StoredSecret::ApiKey(credentials) => {
                     let kind = match CopilotIdentity::from_slug(&provider) {
-                        Some(_) => HubCredentialKind::Subscription,
-                        None => HubCredentialKind::ApiKey,
+                        Some(_) => HubProviderAccountKind::Subscription,
+                        None => HubProviderAccountKind::ApiKey,
                     };
                     let digest = key_digest(&credentials.api_key, credentials.host.as_deref());
                     (kind, Some(digest))
                 }
             };
-            listed.push(VaultCredential {
+            listed.push(VaultProviderAccount {
                 leasable: leasable(&provider, &stored.secret),
                 provider: provider.clone(),
-                credential,
+                provider_account,
                 kind,
                 key_digest,
             });
@@ -522,15 +528,15 @@ pub fn key_digest(key: &str, host: Option<&str>) -> String {
         .collect()
 }
 
-/// What the hub whose store is `dir` lends for `provider`'s `credential`, or
-/// `None` when it stores no such credential. A subscription's token is renewed
-/// here, under the credential's lock, when it is near expiry or when
+/// What the hub whose store is `dir` lends for `provider`'s `provider_account`, or
+/// `None` when it stores no such provider account. A subscription's token is renewed
+/// here, under the provider account's lock, when it is near expiry or when
 /// `rejected` is still the current one, so however many nodes ask, one
 /// refresh runs. A stale rejection gets the current token back.
 pub fn lend(
     dir: &StateDir,
     provider: &str,
-    credential: &ProviderAccountName,
+    provider_account: &ProviderAccountName,
     rejected: Option<&str>,
 ) -> Result<Option<Lease>, AgentError> {
     let refresh: Option<Refresh> = match provider {
@@ -541,7 +547,7 @@ pub fn lend(
     };
     lend_with(
         dir,
-        &ProviderAccountId::new(provider, credential.clone()),
+        &ProviderAccountId::new(provider, provider_account.clone()),
         rejected,
         refresh,
     )
@@ -605,12 +611,12 @@ mod tests {
 
     use super::*;
     use crate::RequestOptions;
-    use crate::credentials::credential::{CredentialSource, ResolvedCredential};
-    use crate::credentials::registry::hub_credentials_join;
+    use crate::provider_accounts::credential::{CredentialSource, ResolvedProviderAccount};
+    use crate::provider_accounts::registry::hub_provider_accounts_join;
     use crate::providers::Timeouts;
 
     const CREATED_AT: u64 = 1_767_225_600_000;
-    const CREDENTIAL: &str = "work";
+    const PROVIDER_ACCOUNT: &str = "work";
     const MISSING: &str = "missing";
     const KEY_PROVIDER: &str = "openrouter";
     const ACCESS: &str = "access-canary";
@@ -624,12 +630,11 @@ mod tests {
     const NODES: usize = 8;
     const NODE_PROCESSES: usize = 4;
     const LENDER_ENV: &str = "CAUDRA_TEST_HUB_LENDER_DIR";
-    const LENDER_TEST: &str =
-        "credentials::hub::tests::separate_processes_and_the_hubs_own_session_renew_a_token_once";
+    const LENDER_TEST: &str = "provider_accounts::hub::tests::separate_processes_and_the_hubs_own_session_renew_a_token_once";
     const REFRESH_LOG_FILE: &str = "refreshes.log";
     const BOUND_ENV: &str = "CAUDRA_TEST_HUB_BOUND_CONFIG";
     const BOUND_TEST: &str =
-        "credentials::hub::tests::a_hub_provider_sends_only_where_the_hub_said";
+        "provider_accounts::hub::tests::a_hub_provider_sends_only_where_the_hub_said";
     const BOUND_DONE: &str = "the hub provider sent only where the hub said";
     const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
     const HUB_SLUG: &str = "ninfer-bound";
@@ -669,7 +674,7 @@ mod tests {
     fn saved(provider: &str, secret: StoredSecret) -> (TempDir, StateDir, ProviderAccountName) {
         let temp = TempDir::new().unwrap();
         let dir = StateDir::from_path(temp.path().to_path_buf());
-        let name = ProviderAccountName::new(CREDENTIAL).unwrap();
+        let name = ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap();
         save_provider_account(
             &dir,
             &ProviderAccountId::new(provider, name.clone()),
@@ -679,13 +684,13 @@ mod tests {
         (temp, dir, name)
     }
 
-    #[test_case("anthropic", oauth(), HubCredentialKind::Subscription, false ; "login")]
-    #[test_case(KEY_PROVIDER, key(), HubCredentialKind::ApiKey, true ; "key")]
-    #[test_case(COPILOT, key(), HubCredentialKind::Subscription, true ; "copilot_token")]
-    fn the_vault_lists_each_credential_by_how_it_signs_in(
+    #[test_case("anthropic", oauth(), HubProviderAccountKind::Subscription, false ; "login")]
+    #[test_case(KEY_PROVIDER, key(), HubProviderAccountKind::ApiKey, true ; "key")]
+    #[test_case(COPILOT, key(), HubProviderAccountKind::Subscription, true ; "copilot_token")]
+    fn the_vault_lists_each_provider_account_by_how_it_signs_in(
         provider: &str,
         secret: StoredSecret,
-        expected: HubCredentialKind,
+        expected: HubProviderAccountKind,
         digested: bool,
     ) {
         let (_temp, dir, name) = saved(provider, secret);
@@ -694,7 +699,11 @@ mod tests {
 
         assert_eq!(listed.len(), 1);
         assert_eq!(
-            (&listed[0].provider, &listed[0].credential, listed[0].kind),
+            (
+                &listed[0].provider,
+                &listed[0].provider_account,
+                listed[0].kind
+            ),
             (&provider.to_owned(), &name, expected)
         );
         assert_eq!(listed[0].key_digest.is_some(), digested);
@@ -717,7 +726,7 @@ mod tests {
     #[test_case(oauth(), false ; "login_shaped")]
     #[test_case(signed_in_copilot("read:user,repo"), false ; "wider_scope")]
     #[test_case(signed_in_copilot("read:user"), true ; "device_sign_in")]
-    fn a_copilot_credential_is_lent_only_from_a_read_user_device_sign_in(
+    fn a_copilot_provider_account_is_lent_only_from_a_read_user_device_sign_in(
         secret: StoredSecret,
         expected: bool,
     ) {
@@ -838,14 +847,14 @@ mod tests {
         let state = StateDir::from_path(dir.to_path_buf());
         let id = ProviderAccountId::new(
             anthropic::PROVIDER,
-            ProviderAccountName::new(CREDENTIAL).unwrap(),
+            ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap(),
         );
         lend_with(&state, &id, Some(ACCESS), Some(logged_refresh)).unwrap()
     }
 
     /// Node links in separate processes, and a session of the hub's own
-    /// that signs in with the same credential, all see one token refused at
-    /// once: the credential's lock lets one of them renew it.
+    /// that signs in with the same provider account, all see one token refused at
+    /// once: the provider account's lock lets one of them renew it.
     #[test]
     fn separate_processes_and_the_hubs_own_session_renew_a_token_once() {
         if let Some(dir) = env::var_os(LENDER_ENV) {
@@ -903,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_the_hub_does_not_store_lends_nothing() {
+    fn a_provider_account_the_hub_does_not_store_lends_nothing() {
         let (_temp, dir, _) = saved(KEY_PROVIDER, key());
 
         let missing = ProviderAccountName::new(MISSING).unwrap();
@@ -952,15 +961,18 @@ mod tests {
             false,
         );
         define_hub_providers(vec![CustomProvider::of(HUB_SLUG, &defined).unwrap()]);
-        let lent = ResolvedCredential {
-            id: ProviderAccountId::new(HUB_SLUG, ProviderAccountName::new(CREDENTIAL).unwrap()),
-            secret: CredentialSecret::ApiKey {
+        let lent = ResolvedProviderAccount {
+            id: ProviderAccountId::new(
+                HUB_SLUG,
+                ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap(),
+            ),
+            secret: ProviderAccountSecret::ApiKey {
                 key: KEY.into(),
                 host: None,
             },
             source: CredentialSource::Hub {
                 hub: HUB_SLUG.into(),
-                credential: ProviderAccountName::new(CREDENTIAL).unwrap(),
+                provider_account: ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap(),
             },
             identity: AccountIdentity::default(),
         };
@@ -977,7 +989,10 @@ mod tests {
             )
             .unwrap();
         assert!(sent.url.starts_with(HUB_URL), "{}", sent.url);
-        assert!(hub_credentials_join(&ProvidersConfig::load(), HUB_SLUG));
+        assert!(hub_provider_accounts_join(
+            &ProvidersConfig::load(),
+            HUB_SLUG
+        ));
 
         save_custom_provider(
             HUB_SLUG.into(),
@@ -994,7 +1009,7 @@ mod tests {
 
         let config = ProvidersConfig::load();
         assert!(config.refuses_hub_provider(HUB_SLUG));
-        assert!(!hub_credentials_join(&config, HUB_SLUG));
+        assert!(!hub_provider_accounts_join(&config, HUB_SLUG));
         assert!(names_own_provider(HUB_SLUG));
         println!("{BOUND_DONE}");
     }

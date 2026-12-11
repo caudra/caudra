@@ -84,7 +84,7 @@ mod tests {
     use caudra_config::providers::ProvidersConfig;
     use caudra_decision::{DecisionEngine, DecisionError};
     use caudra_providers::AgentError;
-    use caudra_providers::credentials::hub::{
+    use caudra_providers::provider_accounts::hub::{
         HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
     use caudra_storage::StateDir;
@@ -108,7 +108,7 @@ mod tests {
     const DEFINITION: &str = "definition-digest";
     const STATUS_OK: u16 = 200;
     const WAIT: Duration = Duration::from_secs(30);
-    const UNREACHABLE: &str = "no hub in this test lends credentials";
+    const UNREACHABLE: &str = "no hub in this test lends provider accounts";
 
     /// A hub that lends this node one decision endpoint, keyed, while
     /// `key` holds its lease.

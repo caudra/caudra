@@ -23,11 +23,11 @@ use super::{
     PUBLIC_SLUG, PUBLIC_TOKEN_ENV,
 };
 use crate::AgentError;
-use crate::credentials::login_flow::{
+use crate::provider_accounts::login_flow::{
     Challenge, DevicePolling, LoginCancel, LoginClock, LoginError, LoginErrorKind,
     POLL_REQUEST_TIMEOUT, Poll, SystemClock, poll_device,
 };
-use crate::credentials::{CredentialSource, LoginCredential, ResolvedCredential};
+use crate::provider_accounts::{CredentialSource, LoginCredential, ResolvedProviderAccount};
 
 const PUBLIC_TOKEN_ENV_VARS: &[&str] = &[PUBLIC_TOKEN_ENV, "COPILOT_GITHUB_TOKEN"];
 const ENTERPRISE_TOKEN_ENV_VARS: &[&str] = &[ENTERPRISE_TOKEN_ENV];
@@ -259,25 +259,25 @@ fn config_error(message: impl Into<String>) -> AgentError {
     }
 }
 
-/// The token and host `credential` signs in with. A token from the environment
+/// The token and host `provider_account` signs in with. A token from the environment
 /// or `providers.toml` carries no host, so an enterprise one takes it from
 /// the environment.
-pub(crate) fn credentials_with_env(
+pub(crate) fn provider_accounts_with_env(
     identity: CopilotIdentity,
-    credential: &ResolvedCredential,
+    provider_account: &ResolvedProviderAccount,
 ) -> Result<CopilotCredentials, AgentError> {
-    credentials_from(identity, credential, |name| env::var(name).ok())
+    credentials_from(identity, provider_account, |name| env::var(name).ok())
 }
 
 pub(super) fn credentials_from(
     identity: CopilotIdentity,
-    credential: &ResolvedCredential,
+    provider_account: &ResolvedProviderAccount,
     read_env: impl Fn(&str) -> Option<String>,
 ) -> Result<CopilotCredentials, AgentError> {
-    let token = credential
+    let token = provider_account
         .optional_api_key()
         .ok_or_else(|| config_error(not_authenticated(identity)))?;
-    let host = match (credential.host(), identity, &credential.source) {
+    let host = match (provider_account.host(), identity, &provider_account.source) {
         (
             None,
             CopilotIdentity::Enterprise,
@@ -285,7 +285,7 @@ pub(super) fn credentials_from(
         ) => Some(env_enterprise_host(&read_env)?),
         (host, _, _) => saved_host(identity, host)?,
     };
-    debug!(credential = %credential.id, "using Copilot credentials");
+    debug!(provider_account = %provider_account.id, "using Copilot credentials");
     Ok(CopilotCredentials {
         token: token.to_owned(),
         host,
@@ -907,7 +907,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::credentials::CredentialSecret;
+    use crate::provider_accounts::ProviderAccountSecret;
 
     const HOST: &str = "myco.ghe.com";
     const DEVICE_CODE: &str = "device-secret-3584d83530557fdd";
@@ -916,7 +916,7 @@ mod tests {
     const ACCESS_TOKEN: &str = "gho_access_token";
     const ENTERPRISE_ENV_TOKEN: &str = "enterprise-env-token";
     const SAVED_TOKEN: &str = "saved-token";
-    const CREDENTIAL: &str = "work";
+    const PROVIDER_ACCOUNT: &str = "work";
     const GITHUB_LOGIN: &str = "octocat";
     const ENTERPRISE_API: &str = "https://copilot-api.myco.ghe.com";
 
@@ -974,15 +974,15 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
-    fn credential(
+    fn provider_account(
         identity: CopilotIdentity,
-        secret: CredentialSecret,
+        secret: ProviderAccountSecret,
         source: CredentialSource,
-    ) -> ResolvedCredential {
-        ResolvedCredential {
+    ) -> ResolvedProviderAccount {
+        ResolvedProviderAccount {
             id: ProviderAccountId::new(
                 identity.slug(),
-                ProviderAccountName::new(CREDENTIAL).unwrap(),
+                ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap(),
             ),
             secret,
             source,
@@ -990,15 +990,15 @@ mod tests {
         }
     }
 
-    fn token(token: &str, host: Option<&str>) -> CredentialSecret {
-        CredentialSecret::ApiKey {
+    fn token(token: &str, host: Option<&str>) -> ProviderAccountSecret {
+        ProviderAccountSecret::ApiKey {
             key: token.into(),
             host: host.map(str::to_owned),
         }
     }
 
-    fn env_credential(identity: CopilotIdentity) -> ResolvedCredential {
-        credential(
+    fn env_provider_account(identity: CopilotIdentity) -> ResolvedProviderAccount {
+        provider_account(
             identity,
             token(ENTERPRISE_ENV_TOKEN, None),
             CredentialSource::Env(ENTERPRISE_TOKEN_ENV.into()),
@@ -1009,7 +1009,7 @@ mod tests {
     fn enterprise_env_needs_its_host() {
         let error = credentials_from(
             CopilotIdentity::Enterprise,
-            &env_credential(CopilotIdentity::Enterprise),
+            &env_provider_account(CopilotIdentity::Enterprise),
             env_of(&[]),
         )
         .err()
@@ -1021,7 +1021,7 @@ mod tests {
     fn enterprise_env_takes_its_host_from_the_environment() {
         let creds = credentials_from(
             CopilotIdentity::Enterprise,
-            &env_credential(CopilotIdentity::Enterprise),
+            &env_provider_account(CopilotIdentity::Enterprise),
             env_of(&[(ENTERPRISE_HOST_ENV, HOST)]),
         )
         .unwrap_or_else(|error| panic!("{error}"));
@@ -1030,10 +1030,10 @@ mod tests {
     }
 
     #[test]
-    fn a_credential_without_a_token_is_not_authenticated() {
-        let keyless = credential(
+    fn a_provider_account_without_a_token_is_not_authenticated() {
+        let keyless = provider_account(
             CopilotIdentity::Enterprise,
-            CredentialSecret::Keyless,
+            ProviderAccountSecret::Keyless,
             CredentialSource::Config,
         );
         let error = credentials_from(CopilotIdentity::Enterprise, &keyless, env_of(&[]))
@@ -1051,7 +1051,7 @@ mod tests {
         stored: Option<&str>,
         expected: Option<&str>,
     ) {
-        let saved = credential(
+        let saved = provider_account(
             identity,
             token(SAVED_TOKEN, stored),
             CredentialSource::Stored,
@@ -1065,7 +1065,7 @@ mod tests {
     #[test_case(None ; "missing_host")]
     #[test_case(Some("http://bad host") ; "invalid_host")]
     fn enterprise_saved_without_valid_host_asks_for_relogin(stored: Option<&str>) {
-        let saved = credential(
+        let saved = provider_account(
             CopilotIdentity::Enterprise,
             token(SAVED_TOKEN, stored),
             CredentialSource::Stored,

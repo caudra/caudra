@@ -13,10 +13,10 @@ use tracing::{debug, warn};
 use super::anthropic::{self, shared};
 use super::openai::responses;
 use super::openai_compat;
-use crate::credentials::ResolvedCredential;
 use crate::manifest::ManifestRegistry;
 use crate::model::{Billing, Model, ModelInfo, ModelPricing, lookup_entry};
 use crate::provider::{BoxFuture, Provider, WireRequest};
+use crate::provider_accounts::ResolvedProviderAccount;
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningOption, ReasoningOptions,
     RequestOptions, StreamResponse, ThinkingConfig,
@@ -80,10 +80,10 @@ const RESPONSES_FAMILIES: &[&str] = &["gpt-5", "gpt-6", "codex", "mai-code"];
 /// Scales `/models` AI-credit prices (1 credit = $0.01) to USD per 1M tokens.
 const AIC_TO_USD_PER_MILLION: f64 = 10_000.0;
 
-/// Where a Copilot instance gets its token: the credential it signs in as, or
+/// Where a Copilot instance gets its token: the provider account it signs in as, or
 /// the Bearer and base URL a dynamic provider script resolved.
 enum AuthSource {
-    Credential(auth::CopilotCredentials),
+    ProviderAccount(auth::CopilotCredentials),
     Resolved(Arc<Mutex<super::ResolvedAuth>>),
 }
 
@@ -98,13 +98,13 @@ pub struct Copilot {
 
 impl Copilot {
     pub fn new(
-        credential: &ResolvedCredential,
+        provider_account: &ResolvedProviderAccount,
         identity: CopilotIdentity,
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
-        let credentials = auth::credentials_with_env(identity, credential)?;
+        let credentials = auth::provider_accounts_with_env(identity, provider_account)?;
         Ok(Self::with_source(
-            AuthSource::Credential(credentials),
+            AuthSource::ProviderAccount(credentials),
             timeouts,
         ))
     }
@@ -138,7 +138,7 @@ impl Copilot {
             AuthSource::Resolved(auth) => {
                 copilot_auth_from_resolved(&auth.lock().unwrap()).map(Some)
             }
-            AuthSource::Credential(_) => Ok(self.auth.lock().unwrap().clone()),
+            AuthSource::ProviderAccount(_) => Ok(self.auth.lock().unwrap().clone()),
         }
     }
 
@@ -147,7 +147,7 @@ impl Copilot {
             AuthSource::Resolved(auth) => {
                 return copilot_auth_from_resolved(&auth.lock().unwrap());
             }
-            AuthSource::Credential(creds) => creds,
+            AuthSource::ProviderAccount(creds) => creds,
         };
         let cached = self.auth.lock().unwrap().clone();
         if let Some(auth) = cached {
@@ -821,7 +821,7 @@ impl Provider for Copilot {
     /// provider script resolved names no GitHub account, so it has none.
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
-            let AuthSource::Credential(creds) = &self.source else {
+            let AuthSource::ProviderAccount(creds) = &self.source else {
                 return Ok(None);
             };
             let mut response = self.client.send(quota_request(creds)?).await?;
@@ -1314,7 +1314,7 @@ mod tests {
 
     fn enterprise_provider() -> Copilot {
         let provider = Copilot::with_source(
-            AuthSource::Credential(enterprise_credentials()),
+            AuthSource::ProviderAccount(enterprise_credentials()),
             Timeouts::default(),
         );
         *provider.auth.lock().unwrap() = Some(CopilotAuth {

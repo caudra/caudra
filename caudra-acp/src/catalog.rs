@@ -200,10 +200,10 @@ impl Server {
         if !self.model_specs.begin_read() {
             return;
         }
-        let credentials = Arc::clone(&self.params.credentials);
+        let provider_accounts = Arc::clone(&self.params.provider_accounts);
         let events = self.events.clone();
         smol::spawn(async move {
-            let specs = smol::unblock(move || credentials.model_specs()).await;
+            let specs = smol::unblock(move || provider_accounts.model_specs()).await;
             if let Some(events) = events.upgrade() {
                 let _ = events.send(Incoming::ModelsRead(specs));
             }
@@ -506,13 +506,13 @@ mod tests {
         assert!(test.frames.is_empty());
     }
 
-    /// The read is held inside the credentials, so a read on the server's loop
+    /// The read is held inside the provider accounts, so a read on the server's loop
     /// would hang the test before the other session's answer.
     #[test]
     fn a_held_read_holds_only_what_needs_the_models() {
         let mut test = TestServer::with_session();
         test.server.model_specs = ModelSpecs::default();
-        let release = test.credentials.hold_models();
+        let release = test.provider_accounts.hold_models();
         let (other, other_frames) = test.connect();
 
         test.server.server.handle_message(

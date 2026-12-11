@@ -3650,7 +3650,7 @@ mod tests {
             purpose: LedgerPurpose::Chat,
             cost: Some(cost),
             billing: Billing::Api,
-            credential: None,
+            provider_account: None,
             context_size: None,
             context_window: CONTEXT_WINDOW,
         }))
@@ -3664,7 +3664,7 @@ mod tests {
             provider: String::new(),
             model: String::new(),
             purpose: LedgerPurpose::Title,
-            credential: None,
+            provider_account: None,
         }
     }
 
@@ -4485,7 +4485,7 @@ mod tests {
             purpose: LedgerPurpose::Chat,
             cost,
             billing: Billing::Api,
-            credential: None,
+            provider_account: None,
             context_size: None,
             context_window: CONTEXT_WINDOW,
         }))

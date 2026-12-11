@@ -6,9 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::credentials::{QuotaWindow, ResolvedCredential, WindowKind};
 use crate::model::{Model, ThinkingSupport};
 use crate::provider::{BoxFuture, Provider, WireRequest};
+use crate::provider_accounts::{QuotaWindow, ResolvedProviderAccount, WindowKind};
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
@@ -132,10 +132,10 @@ pub struct Zai {
 
 impl Zai {
     pub fn new(
-        credential: &ResolvedCredential,
+        provider_account: &ResolvedProviderAccount,
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
-        let mut auth = ResolvedAuth::bearer(credential.api_key()?);
+        let mut auth = ResolvedAuth::bearer(provider_account.api_key()?);
         let provider_config = caudra_config::providers::ProvidersConfig::load();
         if let Some(url) =
             caudra_config::providers::resolve_base_url("zai", provider_config.get("zai"))

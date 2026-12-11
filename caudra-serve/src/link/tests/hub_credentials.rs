@@ -19,10 +19,10 @@ use caudra_link::control::{
     Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
 };
 use caudra_link::{HubTrust, Management};
-use caudra_providers::credentials::hub::{HubLeases as _, Lease};
-use caudra_providers::credentials::{
-    CredentialSecret, CredentialSource, PoolChange, PoolChangeError, PoolChanged,
-    ResolvedCredential, WindowKind,
+use caudra_providers::provider_accounts::hub::{HubLeases as _, Lease};
+use caudra_providers::provider_accounts::{
+    CredentialSource, PoolChange, PoolChangeError, PoolChanged, ProviderAccountSecret,
+    ResolvedProviderAccount, WindowKind,
 };
 use caudra_providers::{AgentError, ProviderUsage, UsageLimit};
 use caudra_storage::StateDir;
@@ -635,7 +635,7 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_credentials_unleased() {
 
     let assigned = restarted.assigned();
     assert_eq!(assigned.len(), 1);
-    assert_eq!(assigned[0].credential, work_name());
+    assert_eq!(assigned[0].provider_account, work_name());
     assert!(
         restarted
             .held(&hub, SUBSCRIPTION_PROVIDER, &work_name())
@@ -660,7 +660,7 @@ fn a_node_upgraded_from_the_accounts_file_lists_its_hub_credentials() {
 
     let assigned = upgraded.assigned();
     assert_eq!(assigned.len(), 1);
-    assert_eq!(assigned[0].credential, work_name());
+    assert_eq!(assigned[0].provider_account, work_name());
     assert!(!root.join(RETIRED_NODE_FILE).exists());
 }
 
@@ -994,7 +994,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
 /// the test opens its gate.
 struct ProviderQuota {
     answer: Mutex<Result<Option<ProviderUsage>, u16>>,
-    asked: Mutex<Vec<ResolvedCredential>>,
+    asked: Mutex<Vec<ResolvedProviderAccount>>,
     gate: Mutex<Option<Receiver<()>>>,
 }
 
@@ -1014,7 +1014,7 @@ impl ProviderQuota {
         (source, open)
     }
 
-    fn asked(&self) -> Vec<ResolvedCredential> {
+    fn asked(&self) -> Vec<ResolvedProviderAccount> {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -1034,7 +1034,7 @@ impl PoolSource for ProviderQuota {
 
     fn read_vault_quota(
         &self,
-        credential: &ResolvedCredential,
+        credential: &ResolvedProviderAccount,
     ) -> Result<Option<ProviderUsage>, AgentError> {
         self.asked.lock().unwrap().push(credential.clone());
         if let Some(gate) = self.gate.lock().unwrap().as_ref() {
@@ -1204,7 +1204,7 @@ fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
     let renewed_from = load_provider_account(store, &id).unwrap().unwrap().secret;
     for secret in [credential.secret.clone(), renewed_from.into()] {
         assert!(
-            matches!(secret, CredentialSecret::OAuth(tokens) if tokens.access == ACCESS),
+            matches!(secret, ProviderAccountSecret::OAuth(tokens) if tokens.access == ACCESS),
             "not the hub's own credential"
         );
     }

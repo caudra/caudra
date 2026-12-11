@@ -19,7 +19,7 @@ use caudra_config::decisions::DecisionsConfig;
 use caudra_config::global_config_dir;
 use caudra_config::mcp::MCP_FILE;
 use caudra_config::providers::PROVIDERS_FILE;
-use caudra_providers::credentials::hub::{LentMcp, lent_mcp};
+use caudra_providers::provider_accounts::hub::{LentMcp, lent_mcp};
 use caudra_storage::StateDir;
 use caudra_storage::integrations::connections_path;
 use tracing::warn;

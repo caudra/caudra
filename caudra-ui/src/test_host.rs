@@ -18,8 +18,8 @@ use caudra_acp::NativeReads;
 #[cfg(unix)]
 use caudra_acp::native::{LinkControllers, NativeLink, OperationIds, attach};
 use caudra_acp::{
-    AcpCredentials, AcpHost, AcpParams, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp, TabChannel,
-    TabMcp, TabParams,
+    AcpHost, AcpParams, AcpProviderAccounts, AcpRuntime, AcpRuntimeGuard, Open, SharedMcp,
+    TabChannel, TabMcp, TabParams,
 };
 #[cfg(unix)]
 use caudra_acp::{ConnectionPolicy, PolicySource, RemotePolicy};
@@ -315,7 +315,7 @@ pub(crate) fn stop_barrier() -> (StopGuards, Receiver<()>, Sender<()>) {
 /// Signs in to every model, `0` the one sessions open on by default.
 pub(crate) struct ModelCredentials(pub(crate) Model);
 
-impl AcpCredentials for ModelCredentials {
+impl AcpProviderAccounts for ModelCredentials {
     fn check(&self, _: &Model) -> Result<(), String> {
         Ok(())
     }
@@ -695,7 +695,7 @@ fn params(model: Model) -> AcpParams {
         permission_mode: None,
         model_policy: Arc::default(),
         runtime_resolver: Arc::new(|_| Err(TABS_ONLY.to_owned())),
-        credentials: Arc::new(ModelCredentials(model)),
+        provider_accounts: Arc::new(ModelCredentials(model)),
         stored_tools: Arc::default(),
     }
 }

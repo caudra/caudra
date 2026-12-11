@@ -20,10 +20,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
-use crate::credentials::{CredentialSecret, QuotaWindow, ResolvedCredential, WindowKind, quota};
 use crate::model::{Model, TokenUsage};
 use crate::provider::{BoxFuture, CacheWarm, Provider, WireRequest};
-use crate::providers::oauth::CredentialStore;
+use crate::provider_accounts::{
+    ProviderAccountSecret, QuotaWindow, ResolvedProviderAccount, WindowKind, quota,
+};
+use crate::providers::oauth::ProviderAccountStore;
 use crate::types::{THINKING_ADAPTIVE, THINKING_BUDGET};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
@@ -61,7 +63,7 @@ const EMPTY_USAGE_ERROR: &str =
 const OAUTH_METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_CHANGED_STATUS: u16 = 503;
 const AUTH_CHANGED_MESSAGE: &str = "Anthropic authentication changed while retrying";
-const NO_CREDENTIAL: &str = "this Anthropic credential has neither a login nor an API key";
+const NO_CREDENTIAL: &str = "this Anthropic account has neither a login nor an API key";
 const STATUS_OK: u16 = 200;
 /// `tool_choice` types that make the model call a tool, so it must output.
 const FORCED_TOOL_CHOICES: &[&str] = &["any", "tool"];
@@ -93,7 +95,7 @@ fn apply_fast_mode(body: &mut Value, model: &Model, opts: &RequestOptions) -> bo
 }
 
 /// Newer models sign each thinking block over everything before it, and newer
-/// credentials reject a turn whose signed prefix changed. Caudra changes it
+/// provider accounts reject a turn whose signed prefix changed. Caudra changes it
 /// routinely (pruned tool results, reloaded tools and instructions), so the
 /// binding asks the API to drop the stale blocks instead. Only adaptive
 /// thinking takes one: `between_tools` rejects any other field, and budgets
@@ -505,21 +507,21 @@ enum AuthMode {
 }
 
 fn native_auth(
-    secret: &CredentialSecret,
+    secret: &ProviderAccountSecret,
     base_url: Option<String>,
 ) -> Result<AuthSnapshot, AgentError> {
     match secret {
-        CredentialSecret::OAuth(tokens) => Ok(AuthSnapshot {
+        ProviderAccountSecret::OAuth(tokens) => Ok(AuthSnapshot {
             resolved: auth::build_oauth_resolved(tokens),
             mode: AuthMode::ClaudeOauth,
             oauth_tokens: Some(tokens.clone()),
         }),
-        CredentialSecret::ApiKey { key, .. } => Ok(AuthSnapshot {
+        ProviderAccountSecret::ApiKey { key, .. } => Ok(AuthSnapshot {
             resolved: resolve_auth_from_key(key, base_url),
             mode: AuthMode::ApiKey,
             oauth_tokens: None,
         }),
-        CredentialSecret::Keyless => Err(AgentError::Config {
+        ProviderAccountSecret::Keyless => Err(AgentError::Config {
             message: NO_CREDENTIAL.into(),
         }),
     }
@@ -552,7 +554,7 @@ pub struct Anthropic {
     auth_state: Mutex<AuthState>,
     auth_update: async_lock::Mutex<()>,
     rejected_auth_credentials: Mutex<HashSet<String>>,
-    store: Option<CredentialStore>,
+    store: Option<ProviderAccountStore>,
     system_prefix: Option<String>,
     stream_timeout: Duration,
     oauth_session_id: String,
@@ -566,9 +568,12 @@ pub struct Anthropic {
 }
 
 impl Anthropic {
-    pub fn new(credential: &ResolvedCredential, timeouts: Timeouts) -> Result<Self, AgentError> {
+    pub fn new(
+        provider_account: &ResolvedProviderAccount,
+        timeouts: Timeouts,
+    ) -> Result<Self, AgentError> {
         let resolved_base_url = resolve_anthropic_base_url();
-        let auth = native_auth(&credential.secret, resolved_base_url.clone())?;
+        let auth = native_auth(&provider_account.secret, resolved_base_url.clone())?;
         Ok(Self {
             client: super::http_client(timeouts, &super::proxy_route(resolved_base_url.as_deref())),
             auth_state: Mutex::new(AuthState {
@@ -578,7 +583,7 @@ impl Anthropic {
             }),
             auth_update: async_lock::Mutex::new(()),
             rejected_auth_credentials: Mutex::new(HashSet::new()),
-            store: CredentialStore::for_credential(credential)?,
+            store: ProviderAccountStore::for_provider_account(provider_account)?,
             system_prefix: None,
             stream_timeout: timeouts.stream,
             oauth_session_id: random_id(),
@@ -1485,7 +1490,7 @@ mod tests {
         "stop_reason":"max_tokens","usage":{"input_tokens":3,"output_tokens":0,
         "cache_creation_input_tokens":0,"cache_read_input_tokens":150000}}"#;
     const FOLLOW_UP_TEXT: &str = "and then";
-    const CREDENTIAL_NAME: &str = "personal";
+    const PROVIDER_ACCOUNT_NAME: &str = "personal";
     const PROFILE_UUID: &str = "4f1c9e2a-account";
     const PROFILE_EMAIL: &str = "jane@example.com";
     const PROFILE_ORGANIZATION: &str = "Jane's Organization";
@@ -1660,21 +1665,22 @@ mod tests {
 
     #[test]
     fn expired_tokens_do_not_refresh_at_construction() {
-        let credential = ResolvedCredential {
-            secret: CredentialSecret::OAuth(OAuthTokens {
+        let provider_account = ResolvedProviderAccount {
+            secret: ProviderAccountSecret::OAuth(OAuthTokens {
                 access: CREDENTIAL.into(),
                 refresh: REFRESH_TOKEN.into(),
                 expires: 0,
                 account_id: None,
             }),
-            ..crate::credentials::credential::test_support::api_key_credential(
+            ..crate::provider_accounts::credential::test_support::api_key_provider_account(
                 PROVIDER,
-                CREDENTIAL_NAME,
+                PROVIDER_ACCOUNT_NAME,
                 CREDENTIAL,
             )
         };
 
-        let provider = Anthropic::new(&credential, crate::providers::Timeouts::default()).unwrap();
+        let provider =
+            Anthropic::new(&provider_account, crate::providers::Timeouts::default()).unwrap();
 
         assert_eq!(provider.current_auth().headers, oauth_auth().headers);
     }
@@ -2444,7 +2450,7 @@ data: {\"type\":\"content_block_stop\"}\n";
          rates would lose the figure instead of labelling it";
 
     /// Pricing was once zeroed under OAuth, which is why a Claude subscription
-    /// reported no cost at all. The payer is the routed credential's to set.
+    /// reported no cost at all. The payer is the routed provider account's to set.
     #[test_case(AuthMode::ClaudeOauth ; "a_subscription")]
     #[test_case(AuthMode::Injected ; "an_api_key")]
     fn adjusting_leaves_the_payer_and_the_rates_alone(mode: AuthMode) {

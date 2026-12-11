@@ -54,10 +54,10 @@ use caudra_config::{AutopilotConfig, Feature, HooksConfig, ModelPolicy, Snapshot
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_hooks::snapshot::{ArmOrigin, FiringSummary, HookEvent, PauseSource};
 use caudra_hooks::spec::HookSpec;
-use caudra_providers::credentials::{
-    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
-};
 use caudra_providers::model::Model;
+use caudra_providers::provider_accounts::{
+    ProviderAccountExhaustion, ProviderAccountSwitch, Reroute, RoutedProviderAccount,
+};
 use caudra_providers::{
     AutopilotMessageKind, Billing, HistoryItem, HookEventOrigin, ImageSource, Message, StopReason,
     ThinkingConfig, Timeouts, TokenUsage, add_cost, with_inline_images,
@@ -351,8 +351,8 @@ struct DecisionSystemPayload<'a> {
 #[derive(Serialize)]
 pub(crate) struct CredentialSwitchPayload<'a> {
     #[serde(rename = "account")]
-    pub(crate) credential: &'a RoutedCredential,
-    pub(crate) switch: &'a CredentialSwitch,
+    pub(crate) credential: &'a RoutedProviderAccount,
+    pub(crate) switch: &'a ProviderAccountSwitch,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent_tool_use_id: Option<&'a str>,
 }
@@ -361,7 +361,7 @@ pub(crate) struct CredentialSwitchPayload<'a> {
 /// refills, and where else requests could go.
 #[derive(Serialize)]
 pub(crate) struct CredentialExhaustedPayload<'a> {
-    pub(crate) exhaustion: &'a CredentialExhaustion,
+    pub(crate) exhaustion: &'a ProviderAccountExhaustion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) parent_tool_use_id: Option<&'a str>,
 }
@@ -3240,8 +3240,8 @@ impl EventPump {
                 .writer
                 .emit_system(LEARNING_SYSTEM_SUBTYPE, serde_json::to_value(notice)?)?,
             AgentEvent::Autopilot(event) => self.emit_autopilot(event)?,
-            AgentEvent::CredentialRouted {
-                credential,
+            AgentEvent::ProviderAccountRouted {
+                provider_account: credential,
                 switch: Some(switch),
             } => self.writer.emit_system(
                 CREDENTIAL_SWITCH_SYSTEM_SUBTYPE,
@@ -3251,8 +3251,8 @@ impl EventPump {
                     parent_tool_use_id: parent_tool_use_id.as_deref(),
                 })?,
             )?,
-            AgentEvent::CredentialRouted { switch: None, .. } => {}
-            AgentEvent::CredentialExhausted(exhaustion) => self.writer.emit_system(
+            AgentEvent::ProviderAccountRouted { switch: None, .. } => {}
+            AgentEvent::ProviderAccountExhausted(exhaustion) => self.writer.emit_system(
                 CREDENTIAL_EXHAUSTED_SYSTEM_SUBTYPE,
                 serde_json::to_value(CredentialExhaustedPayload {
                     exhaustion,
@@ -4108,7 +4108,7 @@ mod tests {
                 provider: REPAIR_PARENT.into(),
                 model,
                 purpose: LedgerPurpose::Title,
-                credential: None,
+                provider_account: None,
             },
             AgentEvent::QueueItemRemoved {
                 id: QueueItemId::new(),
@@ -4223,7 +4223,7 @@ mod tests {
                     provider: REPAIR_PARENT.into(),
                     model: model.clone(),
                     purpose: LedgerPurpose::ToolJsonRepair,
-                    credential: None,
+                    provider_account: None,
                 },
                 subagent,
                 run_id: 1,

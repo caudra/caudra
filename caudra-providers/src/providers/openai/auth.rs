@@ -10,12 +10,12 @@ use serde_json::Value;
 use tracing::{debug, error};
 
 use crate::AgentError;
-use crate::credentials::login_flow::{
+use crate::provider_accounts::login_flow::{
     Challenge, DevicePolling, LoginCancel, LoginError, LoginErrorKind, POLL_REQUEST_TIMEOUT, Poll,
     SystemClock, expiry, poll_device,
 };
-use crate::credentials::{CredentialSecret, LoginCredential};
-use crate::providers::oauth::{CredentialStore, RefreshReason, jwt_claims};
+use crate::provider_accounts::{LoginCredential, ProviderAccountSecret};
+use crate::providers::oauth::{ProviderAccountStore, RefreshReason, jwt_claims};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,7 +34,7 @@ const MIN_INTERVAL_SECS: u64 = 1;
 const PROFILE_EMAIL_CLAIM: &str = "/https:~1~1api.openai.com~1profile/email";
 const EMAIL_CLAIM: &str = "/email";
 const PLAN_CLAIM: &str = "/https:~1~1api.openai.com~1auth/chatgpt_plan_type";
-const NO_CREDENTIAL: &str = "this OpenAI credential has neither a login nor an API key";
+const NO_CREDENTIAL: &str = "this OpenAI account has neither a login nor an API key";
 
 #[derive(Deserialize)]
 struct DeviceCodeResponse {
@@ -291,7 +291,7 @@ fn oauth_error_status(status: u16, body: &str) -> u16 {
 }
 
 pub(crate) fn refresh_from_storage(
-    store: &CredentialStore,
+    store: &ProviderAccountStore,
     rejected_accesses: &[String],
 ) -> Result<OAuthTokens, AgentError> {
     store.refresh(
@@ -322,13 +322,15 @@ pub(crate) fn build_coding_plan_resolved(tokens: &OAuthTokens) -> ResolvedAuth {
 
 /// The platform auth `secret` signs in with, and its tokens when it is a
 /// login rather than an API key.
-pub(crate) fn credential_auth(
-    secret: &CredentialSecret,
+pub(crate) fn provider_account_auth(
+    secret: &ProviderAccountSecret,
 ) -> Result<(ResolvedAuth, Option<OAuthTokens>), AgentError> {
     match secret {
-        CredentialSecret::OAuth(tokens) => Ok((build_oauth_resolved(tokens), Some(tokens.clone()))),
-        CredentialSecret::ApiKey { key, .. } => Ok((ResolvedAuth::bearer(key), None)),
-        CredentialSecret::Keyless => Err(AgentError::Config {
+        ProviderAccountSecret::OAuth(tokens) => {
+            Ok((build_oauth_resolved(tokens), Some(tokens.clone())))
+        }
+        ProviderAccountSecret::ApiKey { key, .. } => Ok((ResolvedAuth::bearer(key), None)),
+        ProviderAccountSecret::Keyless => Err(AgentError::Config {
             message: NO_CREDENTIAL.into(),
         }),
     }

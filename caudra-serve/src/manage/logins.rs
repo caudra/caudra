@@ -24,12 +24,12 @@ use caudra_link::Acting;
 use caudra_link::identity::random_id;
 use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
-use caudra_providers::credentials::login_flow::{
+use caudra_providers::provider::{ProviderKind, credential_spec};
+use caudra_providers::provider_accounts::login_flow::{
     Challenge, FinishedLogin, LoginError, LoginErrorKind, LoginInput, LoginOptions, LoginRequest,
     LoginState, PendingLogin, Subscription, XaiMethod, begin,
 };
-use caudra_providers::credentials::save_login;
-use caudra_providers::provider::{ProviderKind, credential_spec};
+use caudra_providers::provider_accounts::save_login;
 use caudra_storage::StateDir;
 use http::StatusCode;
 use jiff::Timestamp;
@@ -796,7 +796,7 @@ mod tests {
 
     use caudra_config::providers::{Protocol, custom_provider_def};
     use caudra_providers::copilot_auth::EnterpriseHostError;
-    use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
+    use caudra_providers::provider_accounts::hub::{CustomProvider, define_hub_providers};
 
     use super::Method as LoginMethod;
     use super::*;

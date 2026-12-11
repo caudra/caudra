@@ -250,10 +250,10 @@ use caudra_lua::{
     UntrustedInit, WinView,
 };
 use caudra_providers::calibration;
-use caudra_providers::credentials::{CredentialStatus, RoutedCredential};
 use caudra_providers::images::choices as image_choices;
 use caudra_providers::model_data::RefreshOutcome;
 use caudra_providers::provider::{adjust_model_for_inspection, setup_thinking};
+use caudra_providers::provider_accounts::{ProviderAccountStatus, RoutedProviderAccount};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, Message, Model, ModelPurpose, RequestOptions,
     ResolvedThinking, ThinkingConfig, TokenUsage, add_cost, project_messages,
@@ -574,14 +574,14 @@ pub struct App {
     pub(super) thinking_picker: ThinkingPicker,
     pub(super) credentials_modal: CredentialsModal,
     /// Where the main agent's latest request went, for the status chip.
-    pub(super) routed_credential: Option<RoutedCredential>,
+    pub(super) routed_provider_account: Option<RoutedProviderAccount>,
     /// Filled once a `/credentials` refresh has asked every subscription for
     /// its quota, with the failures to show.
     credentials_refresh: Arc<ArcSwapOption<Vec<String>>>,
     last_footer_quota: Option<Instant>,
     /// What `/usage` lists per credential, read when it opens and after each
     /// quota fetch.
-    pub(super) usage_credentials: Vec<CredentialStatus>,
+    pub(super) usage_credentials: Vec<ProviderAccountStatus>,
     pub(super) prompt_profile_picker: PromptProfilePicker,
     pub(super) attach_picker: AttachPicker,
     pub(super) model_picker: ModelPicker,
@@ -1055,7 +1055,7 @@ impl App {
             theme_picker: ThemePicker::new(Arc::clone(&prefs)),
             thinking_picker: ThinkingPicker::new(),
             credentials_modal: CredentialsModal::new(),
-            routed_credential: None,
+            routed_provider_account: None,
             credentials_refresh: Arc::new(ArcSwapOption::empty()),
             last_footer_quota: None,
             usage_credentials: Vec::new(),
@@ -5508,7 +5508,7 @@ impl App {
             self.add_session_spend(cost, billing);
             self.record_model_usage(Spend {
                 provider: &provider,
-                credential: None,
+                provider_account: None,
                 model: &model,
                 purpose: LedgerPurpose::Title,
                 usage,
@@ -5932,7 +5932,7 @@ impl App {
             }
             self.record_model_usage(Spend {
                 provider: &tc.provider,
-                credential: tc.credential.as_deref(),
+                provider_account: tc.provider_account.as_deref(),
                 model: &tc.model,
                 purpose: tc.purpose,
                 usage: tc.usage,
@@ -5985,14 +5985,14 @@ impl App {
                 provider,
                 model,
                 purpose,
-                credential,
+                provider_account: credential,
             } => {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
                 let spend = Spend {
                     provider: &provider,
-                    credential: credential.as_deref(),
+                    provider_account: credential.as_deref(),
                     model: &model,
                     purpose,
                     usage,
@@ -6111,12 +6111,12 @@ impl App {
                 self.flush_goal_log();
                 return vec![];
             }
-            AgentEvent::CredentialRouted { .. } => {
+            AgentEvent::ProviderAccountRouted { .. } => {
                 let notice = session_notice(&envelope.event, credentials::now_ms());
                 self.credential_routed(chat_idx, main_agent, &envelope.event, notice);
                 return vec![];
             }
-            AgentEvent::CredentialExhausted(ref exhaustion) => {
+            AgentEvent::ProviderAccountExhausted(ref exhaustion) => {
                 let notice = session_notice(&envelope.event, credentials::now_ms());
                 self.credential_exhausted(chat_idx, main_agent, exhaustion, notice);
                 return vec![];
@@ -7968,7 +7968,7 @@ impl App {
         }
         let ClientSpend {
             provider,
-            credential,
+            provider_account: credential,
             model,
             purpose,
             usage,
@@ -7980,7 +7980,7 @@ impl App {
         add_chat_spend(self.main_chat(), cost, billing);
         let spend = Spend {
             provider: &provider,
-            credential: credential.as_deref(),
+            provider_account: credential.as_deref(),
             model: &model,
             purpose,
             usage,

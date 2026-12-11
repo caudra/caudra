@@ -1,5 +1,5 @@
-//! Keeps every stored subscription's OAuth token fresh, not only the credential
-//! serving requests. An idle credential otherwise lets its access token expire
+//! Keeps every stored subscription's OAuth token fresh, not only the provider account
+//! serving requests. An idle provider account otherwise lets its access token expire
 //! and its refresh token age out. Processes share each renewal through the
 //! credential lock in [`crate::providers::oauth`].
 
@@ -18,12 +18,12 @@ use crate::model_data::{Current, current};
 use crate::providers::Timeouts;
 
 const REFRESH_PASS_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const THREAD_NAME: &str = "credential-refresh";
+const THREAD_NAME: &str = "account-refresh";
 
 static STARTED: Once = Once::new();
 
 /// Starts the process-wide renewal loop; later calls do nothing.
-pub fn start_credential_refresh() {
+pub fn start_provider_account_refresh() {
     STARTED.call_once(|| {
         let spawned = thread::Builder::new()
             .name(THREAD_NAME.to_owned())
@@ -34,7 +34,7 @@ pub fn start_credential_refresh() {
                 }
             });
         if let Err(error) = spawned {
-            warn!(%error, "could not start credential token refresh");
+            warn!(%error, "could not start provider account token refresh");
         }
     });
 }
@@ -46,7 +46,7 @@ async fn refresh_pass() {
     let mut providers = match providers {
         Ok(providers) => providers,
         Err(error) => {
-            warn!(%error, "could not list providers with stored credentials");
+            warn!(%error, "could not list providers with stored provider accounts");
             return;
         }
     };
@@ -59,14 +59,14 @@ async fn refresh_pass() {
     for provider in providers {
         match slug_state(&provider) {
             Ok(state) => renew_pool(&state, &data).await,
-            Err(error) => warn!(%provider, %error, "could not load the credential pool"),
+            Err(error) => warn!(%provider, %error, "could not load the provider account pool"),
         }
     }
 }
 
 async fn renew_pool(state: &SlugState, data: &Arc<Current>) {
     let snapshot = state.snapshot();
-    for slot in &snapshot.credentials {
+    for slot in &snapshot.provider_accounts {
         let Some(credential) = slot.credential.as_ref().filter(|credential| {
             credential.is_oauth()
                 && matches!(
@@ -81,7 +81,7 @@ async fn renew_pool(state: &SlugState, data: &Arc<Current>) {
             Err(error) => Err(error),
         };
         if let Err(error) = renewed {
-            warn!(provider = %state.slug, credential = %slot.name, %error, "credential token refresh failed");
+            warn!(provider = %state.slug, provider_account = %slot.name, %error, "provider account token refresh failed");
         }
     }
 }
@@ -99,11 +99,11 @@ mod tests {
 
     use super::*;
     use crate::AgentError;
-    use crate::credentials::credential::{CredentialSecret, ResolvedCredential};
-    use crate::credentials::registry::ProviderFactory;
-    use crate::credentials::registry::test_support::{slot, snapshot};
     use crate::model::{Model, ModelInfo};
     use crate::provider::{BoxFuture, Provider};
+    use crate::provider_accounts::credential::{ProviderAccountSecret, ResolvedProviderAccount};
+    use crate::provider_accounts::registry::ProviderFactory;
+    use crate::provider_accounts::registry::test_support::{slot, snapshot};
     use crate::types::{CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse};
 
     const SLUG: &str = "test-keepalive";
@@ -114,12 +114,12 @@ mod tests {
         renewed: Mutex<Vec<String>>,
     }
 
-    struct FakeCredential {
+    struct FakeProviderAccount {
         name: String,
         renewals: Arc<Renewals>,
     }
 
-    impl Provider for FakeCredential {
+    impl Provider for FakeProviderAccount {
         fn stream_message<'a>(
             &'a self,
             _model: &'a Model,
@@ -156,10 +156,10 @@ mod tests {
 
     fn credential(
         name: &str,
-        secret: CredentialSecret,
+        secret: ProviderAccountSecret,
         source: CredentialSource,
-    ) -> ResolvedCredential {
-        ResolvedCredential {
+    ) -> ResolvedProviderAccount {
+        ResolvedProviderAccount {
             id: ProviderAccountId::new(SLUG, ProviderAccountName::new(name).unwrap()),
             secret,
             source,
@@ -167,8 +167,8 @@ mod tests {
         }
     }
 
-    fn oauth() -> CredentialSecret {
-        CredentialSecret::OAuth(OAuthTokens {
+    fn oauth() -> ProviderAccountSecret {
+        ProviderAccountSecret::OAuth(OAuthTokens {
             access: "access".into(),
             refresh: "refresh".into(),
             expires: 0,
@@ -176,13 +176,13 @@ mod tests {
         })
     }
 
-    fn renewed_by_pass(credentials: Vec<ResolvedCredential>) -> Vec<String> {
+    fn renewed_by_pass(credentials: Vec<ResolvedProviderAccount>) -> Vec<String> {
         let renewals = Arc::new(Renewals {
             renewed: Mutex::new(Vec::new()),
         });
         let factory_renewals = Arc::clone(&renewals);
         let factory: ProviderFactory = Arc::new(move |credential, _| {
-            Ok(Box::new(FakeCredential {
+            Ok(Box::new(FakeProviderAccount {
                 name: credential.id.name.to_string(),
                 renewals: Arc::clone(&factory_renewals),
             }) as Box<dyn Provider>)
@@ -207,7 +207,7 @@ mod tests {
             credential("env", oauth(), CredentialSource::Env("TOKEN".into())),
             credential(
                 "key",
-                CredentialSecret::ApiKey {
+                ProviderAccountSecret::ApiKey {
                     key: "sk".into(),
                     host: None,
                 },

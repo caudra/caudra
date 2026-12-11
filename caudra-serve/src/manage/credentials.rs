@@ -25,12 +25,12 @@ use caudra_config::providers::{
     ProvidersConfig, ProvidersFileError, QuotaWindowName, SwitchStrategy, resolve_display_name,
 };
 use caudra_config::settings::Applies;
-use caudra_providers::credentials::{
-    CredentialKind, CredentialStatus, CredentialTier, EditableCredentials, NextUp, PoolChange,
-    PoolChangeError, PoolChanged, PoolStatus, QuotaWindow, ResolvedCredential, change_pool,
-    change_provider_order, editable_credentials, fetch_credential_usage, fetch_quota,
-    listed_providers, orderable, pinnable, pool_status, report_reading_to_hub, takes_fallback,
-    takes_lend_only,
+use caudra_providers::provider_accounts::{
+    EditableProviderAccounts, NextUp, PoolChange, PoolChangeError, PoolChanged, PoolStatus,
+    ProviderAccountKind, ProviderAccountStatus, ProviderAccountTier, QuotaWindow,
+    ResolvedProviderAccount, change_pool, change_provider_order, editable_provider_accounts,
+    fetch_provider_account_usage, fetch_quota, listed_providers, orderable, pinnable, pool_status,
+    report_reading_to_hub, takes_fallback, takes_lend_only,
 };
 use caudra_providers::{AgentError, ProviderUsage, Timeouts};
 use caudra_storage::auth::now_millis;
@@ -136,7 +136,7 @@ pub(crate) trait PoolSource: Send + Sync {
     /// provider answers.
     fn read_vault_quota(
         &self,
-        credential: &ResolvedCredential,
+        credential: &ResolvedProviderAccount,
     ) -> Result<Option<ProviderUsage>, AgentError>;
     /// Tells the hub that lends the credential the windows this process holds
     /// of it, read however long ago.
@@ -166,7 +166,7 @@ pub(crate) struct ProviderPool {
     pub pool: PoolStatus,
 }
 
-/// [`EditableCredentials`], each pool with its provider's display name.
+/// [`EditableProviderAccounts`], each pool with its provider's display name.
 pub(crate) struct Editable {
     pub revision: String,
     pub pools: Vec<ProviderPool>,
@@ -201,12 +201,12 @@ impl PoolSource for Registry {
     }
 
     fn editable(&self, dir: &StateDir) -> Result<Editable, PoolChangeError> {
-        let EditableCredentials {
+        let EditableProviderAccounts {
             revision,
             pools,
             stored,
             across,
-        } = editable_credentials(dir)?;
+        } = editable_provider_accounts(dir)?;
         let config = ProvidersConfig::load();
         Ok(Editable {
             revision,
@@ -223,7 +223,7 @@ impl PoolSource for Registry {
     }
 
     fn read_quota(&self, provider: &str, credential: &str) -> Result<(), AgentError> {
-        future::block_on(fetch_credential_usage(
+        future::block_on(fetch_provider_account_usage(
             provider,
             credential,
             Timeouts::default(),
@@ -233,7 +233,7 @@ impl PoolSource for Registry {
 
     fn read_vault_quota(
         &self,
-        credential: &ResolvedCredential,
+        credential: &ResolvedProviderAccount,
     ) -> Result<Option<ProviderUsage>, AgentError> {
         future::block_on(fetch_quota(credential, Timeouts::default()))
     }
@@ -738,11 +738,11 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
         PoolChangeError::UnknownProvider(_) => {
             refused(StatusCode::NOT_FOUND, &message, UNKNOWN_PROVIDER_KIND)
         }
-        PoolChangeError::UnknownCredential { .. } => invalid(UNKNOWN_CREDENTIAL_KIND),
+        PoolChangeError::UnknownProviderAccount { .. } => invalid(UNKNOWN_CREDENTIAL_KIND),
         PoolChangeError::SignedOut { .. } => invalid(SIGNED_OUT_KIND),
         PoolChangeError::Unreachable { .. } => invalid(HUB_UNREACHABLE_KIND),
         PoolChangeError::TooFewProviders => invalid(TOO_FEW_PROVIDERS_KIND),
-        PoolChangeError::HubCredential { .. } => invalid(HUB_CREDENTIAL_KIND),
+        PoolChangeError::HubProviderAccount { .. } => invalid(HUB_CREDENTIAL_KIND),
         PoolChangeError::NotOrderable { .. } | PoolChangeError::Repeated { .. } => {
             invalid(NOT_ORDERABLE_KIND)
         }
@@ -834,17 +834,17 @@ fn listing(
 ) -> Vec<ProviderCredentials> {
     pools
         .into_iter()
-        .filter(|pool| !pool.pool.credentials.is_empty())
+        .filter(|pool| !pool.pool.provider_accounts.is_empty())
         .map(|ProviderPool { display, pool }| {
             let pinned = match &pool.selection {
                 ProviderAccountSelection::Pinned(name) => Some(name.as_str()),
                 ProviderAccountSelection::Auto => None,
             };
             let effective_selection = pool
-                .credentials
+                .provider_accounts
                 .iter()
                 .find(|credential| Some(credential.name.as_str()) == pinned)
-                .and_then(CredentialStatus::pin)
+                .and_then(ProviderAccountStatus::pin)
                 .unwrap_or_else(|| SavedSelection::Own(pool.selection.clone()));
             ProviderCredentials {
                 selection: stored
@@ -854,7 +854,7 @@ fn listing(
                     .to_string(),
                 effective_selection: effective_selection.to_string(),
                 credentials: pool
-                    .credentials
+                    .provider_accounts
                     .iter()
                     .map(|credential| listed(credential, pinned, now_ms))
                     .collect(),
@@ -878,28 +878,30 @@ fn listing(
         .collect()
 }
 
-fn listed(credential: &CredentialStatus, pinned: Option<&str>, now_ms: u64) -> Credential {
+fn listed(credential: &ProviderAccountStatus, pinned: Option<&str>, now_ms: u64) -> Credential {
     let kind = match credential.kind {
-        CredentialKind::Subscription | CredentialKind::HubSubscription => Kind::Subscription,
-        CredentialKind::StoredKey
-        | CredentialKind::EnvKey
-        | CredentialKind::ConfigKey
-        | CredentialKind::HubKey => Kind::ApiKey,
-        CredentialKind::Keyless => Kind::Keyless,
-        CredentialKind::SignedOut | CredentialKind::HubUnreachable => Kind::SignedOut,
+        ProviderAccountKind::Subscription | ProviderAccountKind::HubSubscription => {
+            Kind::Subscription
+        }
+        ProviderAccountKind::StoredKey
+        | ProviderAccountKind::EnvKey
+        | ProviderAccountKind::ConfigKey
+        | ProviderAccountKind::HubKey => Kind::ApiKey,
+        ProviderAccountKind::Keyless => Kind::Keyless,
+        ProviderAccountKind::SignedOut | ProviderAccountKind::HubUnreachable => Kind::SignedOut,
     };
     let state = match (credential.kind, kind, credential.tier) {
-        (CredentialKind::HubUnreachable, ..) => CredentialState::HubUnreachable,
+        (ProviderAccountKind::HubUnreachable, ..) => CredentialState::HubUnreachable,
         (_, Kind::SignedOut, _) => CredentialState::SignedOut,
-        (.., CredentialTier::Healthy) => CredentialState::Healthy,
-        (.., CredentialTier::Low) => CredentialState::Low,
-        (.., CredentialTier::Spent) => CredentialState::Spent,
+        (.., ProviderAccountTier::Healthy) => CredentialState::Healthy,
+        (.., ProviderAccountTier::Low) => CredentialState::Low,
+        (.., ProviderAccountTier::Spent) => CredentialState::Spent,
     };
     let observed = (credential.observed_at > 0).then_some(credential.observed_at);
     let pin = credential.pin();
     Credential {
         name: credential.name.clone(),
-        hub_credential: credential.hub_credential.clone(),
+        hub_credential: credential.hub_provider_account.clone(),
         kind,
         state,
         pinned: pinned == Some(credential.name.as_str()),
@@ -939,11 +941,11 @@ fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
-            pool.credentials
+            pool.provider_accounts
                 .iter()
                 .filter(move |credential| {
                     (credential.reads_own_quota()
-                        || credential.kind == CredentialKind::HubSubscription)
+                        || credential.kind == ProviderAccountKind::HubSubscription)
                         && reading_due(credential.read_at, now_ms)
                 })
                 .map(|credential| (pool.provider.clone(), credential.name.clone()))
@@ -956,9 +958,9 @@ fn borrowed(pools: &[ProviderPool]) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
-            pool.credentials
+            pool.provider_accounts
                 .iter()
-                .filter(|credential| credential.kind == CredentialKind::HubSubscription)
+                .filter(|credential| credential.kind == ProviderAccountKind::HubSubscription)
                 .map(|credential| (pool.provider.clone(), credential.name.clone()))
         })
         .collect()
@@ -978,7 +980,7 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use caudra_providers::Billing;
-    use caudra_providers::credentials::WindowKind;
+    use caudra_providers::provider_accounts::WindowKind;
     use caudra_storage::provider_accounts::{AccountIdentity, ProviderAccountName};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
@@ -1093,7 +1095,7 @@ mod tests {
 
         fn read_vault_quota(
             &self,
-            _: &ResolvedCredential,
+            _: &ResolvedProviderAccount,
         ) -> Result<Option<ProviderUsage>, AgentError> {
             Ok(None)
         }
@@ -1151,14 +1153,18 @@ mod tests {
         }
     }
 
-    fn credential(name: &str, kind: CredentialKind, tier: CredentialTier) -> CredentialStatus {
-        CredentialStatus {
+    fn credential(
+        name: &str,
+        kind: ProviderAccountKind,
+        tier: ProviderAccountTier,
+    ) -> ProviderAccountStatus {
+        ProviderAccountStatus {
             name: name.to_owned(),
-            hub_credential: None,
+            hub_provider_account: None,
             hub: None,
             kind,
             billing: match kind {
-                CredentialKind::Subscription => Billing::Subscription,
+                ProviderAccountKind::Subscription => Billing::Subscription,
                 _ => Billing::Api,
             },
             fallback: false,
@@ -1170,8 +1176,8 @@ mod tests {
                 organization: None,
                 plan: Some(PLAN.to_owned()),
             },
-            masked_key: (kind != CredentialKind::Subscription).then(|| MASKED_KEY.to_owned()),
-            env_var: (kind == CredentialKind::EnvKey).then(|| ENV_VAR.to_owned()),
+            masked_key: (kind != ProviderAccountKind::Subscription).then(|| MASKED_KEY.to_owned()),
+            env_var: (kind == ProviderAccountKind::EnvKey).then(|| ENV_VAR.to_owned()),
             windows: Vec::new(),
             observed_at: 0,
             read_at: 0,
@@ -1182,8 +1188,8 @@ mod tests {
         }
     }
 
-    fn reading() -> CredentialStatus {
-        CredentialStatus {
+    fn reading() -> ProviderAccountStatus {
+        ProviderAccountStatus {
             windows: vec![
                 QuotaWindow {
                     kind: WindowKind::FiveHour,
@@ -1203,13 +1209,16 @@ mod tests {
             left_percent: Some(LEFT_PERCENT),
             ..credential(
                 SUBSCRIPTION,
-                CredentialKind::Subscription,
-                CredentialTier::Healthy,
+                ProviderAccountKind::Subscription,
+                ProviderAccountTier::Healthy,
             )
         }
     }
 
-    fn pool(selection: ProviderAccountSelection, credentials: Vec<CredentialStatus>) -> PoolStatus {
+    fn pool(
+        selection: ProviderAccountSelection,
+        credentials: Vec<ProviderAccountStatus>,
+    ) -> PoolStatus {
         PoolStatus {
             provider: PROVIDER.to_owned(),
             selection,
@@ -1218,7 +1227,7 @@ mod tests {
             switch_below: SWITCH_BELOW,
             prefer_below: PREFER_BELOW,
             windows: None,
-            credentials,
+            provider_accounts: credentials,
             next: None,
         }
     }
@@ -1330,16 +1339,16 @@ mod tests {
             vec![
                 credential(
                     SUBSCRIPTION,
-                    CredentialKind::Subscription,
-                    CredentialTier::Healthy,
+                    ProviderAccountKind::Subscription,
+                    ProviderAccountTier::Healthy,
                 ),
-                CredentialStatus {
-                    hub_credential: Some(SUBSCRIPTION.to_owned()),
+                ProviderAccountStatus {
+                    hub_provider_account: Some(SUBSCRIPTION.to_owned()),
                     hub: Some(HUB.to_owned()),
                     ..credential(
                         HUB_SUBSCRIPTION,
-                        CredentialKind::HubSubscription,
-                        CredentialTier::Healthy,
+                        ProviderAccountKind::HubSubscription,
+                        ProviderAccountTier::Healthy,
                     )
                 },
             ],
@@ -1352,10 +1361,14 @@ mod tests {
             vec![
                 credential(
                     SUBSCRIPTION,
-                    CredentialKind::Subscription,
-                    CredentialTier::Healthy,
+                    ProviderAccountKind::Subscription,
+                    ProviderAccountTier::Healthy,
                 ),
-                credential(KEY, CredentialKind::EnvKey, CredentialTier::Healthy),
+                credential(
+                    KEY,
+                    ProviderAccountKind::EnvKey,
+                    ProviderAccountTier::Healthy,
+                ),
             ],
         )]
     }
@@ -1432,8 +1445,8 @@ mod tests {
     fn refresh_asks_for_a_hub_subscriptions_reading() {
         let lent = credential(
             HUB_SUBSCRIPTION,
-            CredentialKind::HubSubscription,
-            CredentialTier::Healthy,
+            ProviderAccountKind::HubSubscription,
+            ProviderAccountTier::Healthy,
         );
         let (server, was_asked) = serving(vec![pool(ProviderAccountSelection::Auto, vec![lent])]);
         let token = server.device_token();
@@ -1475,7 +1488,7 @@ mod tests {
 
         fn read_vault_quota(
             &self,
-            _: &ResolvedCredential,
+            _: &ResolvedProviderAccount,
         ) -> Result<Option<ProviderUsage>, AgentError> {
             Ok(None)
         }
@@ -1557,7 +1570,7 @@ mod tests {
             display: DISPLAY.to_owned(),
             pool: pool(
                 ProviderAccountSelection::Auto,
-                vec![CredentialStatus {
+                vec![ProviderAccountStatus {
                     observed_at: NOW_MS,
                     read_at,
                     ..reading()
@@ -1573,13 +1586,13 @@ mod tests {
     #[test]
     fn a_refresh_tells_the_hub_a_fresh_reading_it_did_not_ask_for() {
         let read_at = now_millis();
-        let lent = CredentialStatus {
+        let lent = ProviderAccountStatus {
             name: HUB_SUBSCRIPTION.to_owned(),
-            kind: CredentialKind::HubSubscription,
+            kind: ProviderAccountKind::HubSubscription,
             read_at,
             ..reading()
         };
-        let own = CredentialStatus {
+        let own = ProviderAccountStatus {
             read_at,
             ..reading()
         };
@@ -1665,12 +1678,12 @@ mod tests {
         assert_eq!(listed, expected);
     }
 
-    #[test_case(CredentialKind::Subscription, CredentialTier::Low, Kind::Subscription, CredentialState::Low ; "low_subscription")]
-    #[test_case(CredentialKind::ConfigKey, CredentialTier::Spent, Kind::ApiKey, CredentialState::Spent ; "spent_key")]
-    #[test_case(CredentialKind::SignedOut, CredentialTier::Healthy, Kind::SignedOut, CredentialState::SignedOut ; "signed_out")]
+    #[test_case(ProviderAccountKind::Subscription, ProviderAccountTier::Low, Kind::Subscription, CredentialState::Low ; "low_subscription")]
+    #[test_case(ProviderAccountKind::ConfigKey, ProviderAccountTier::Spent, Kind::ApiKey, CredentialState::Spent ; "spent_key")]
+    #[test_case(ProviderAccountKind::SignedOut, ProviderAccountTier::Healthy, Kind::SignedOut, CredentialState::SignedOut ; "signed_out")]
     fn each_credential_says_its_kind_and_state(
-        kind: CredentialKind,
-        tier: CredentialTier,
+        kind: ProviderAccountKind,
+        tier: ProviderAccountTier,
         expected_kind: Kind,
         expected_state: CredentialState,
     ) {
@@ -1817,7 +1830,7 @@ mod tests {
             ProviderAccountSelection::Pinned(ProviderAccountName::new(SUBSCRIPTION).unwrap());
         let managed = Managed::start(vec![PoolStatus {
             overridden: true,
-            ..pool(pinned, both_kinds().remove(0).credentials)
+            ..pool(pinned, both_kinds().remove(0).provider_accounts)
         }]);
         let (_, listed) = managed.list();
         assert_eq!(

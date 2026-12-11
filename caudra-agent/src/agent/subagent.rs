@@ -3514,7 +3514,7 @@ mod tests {
             interrupted: false,
             cost: Some(cost),
             billing: Billing::Api,
-            credential: None,
+            provider_account: None,
             context_size: None,
             context_window: 0,
         }))
@@ -3676,10 +3676,10 @@ mod tests {
     }
 
     fn rerouted() -> AgentEvent {
-        AgentEvent::ModelRerouted(Box::new(caudra_providers::credentials::Reroute {
+        AgentEvent::ModelRerouted(Box::new(caudra_providers::provider_accounts::Reroute {
             from: PINNED_MODEL_SPEC.into(),
             to: PLAN_MODEL_SPEC.into(),
-            reason: caudra_providers::credentials::RerouteReason::Spent {
+            reason: caudra_providers::provider_accounts::RerouteReason::Spent {
                 window: None,
                 used_percent: None,
             },

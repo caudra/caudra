@@ -22,7 +22,9 @@ use caudra_storage::thinking::{EFFORT_NONE, StoredThinking, effort_rank};
 use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
 
-use crate::credentials::{CredentialSwitch, CrossRoute, QuotaWindow, RoutedCredential, WindowKind};
+use crate::provider_accounts::{
+    CrossRoute, ProviderAccountSwitch, QuotaWindow, RoutedProviderAccount, WindowKind,
+};
 use serde_json::{Map, Value, json};
 use strum::{Display, IntoStaticStr};
 use tracing::warn;
@@ -1458,13 +1460,15 @@ pub enum ProviderEvent {
         total: u32,
         cache: u32,
     },
-    /// The credential a request goes to, sent before it does, and again once its
-    /// response changed what the credential has left. `switch` is set when a
-    /// conversation moved from another credential.
-    CredentialRouted {
-        credential: RoutedCredential,
+    /// The provider account a request goes to, sent before it does, and again once its
+    /// response changed what the provider account has left. `switch` is set when a
+    /// conversation moved from another account.
+    #[serde(rename = "AccountRouted")]
+    ProviderAccountRouted {
+        #[serde(rename = "account")]
+        provider_account: RoutedProviderAccount,
         #[serde(skip_serializing_if = "Option::is_none")]
-        switch: Option<CredentialSwitch>,
+        switch: Option<ProviderAccountSwitch>,
     },
     /// The server answered the request with a success status and the body is
     /// about to stream. Sent again when a provider resends internally.
@@ -2114,26 +2118,26 @@ pub struct StreamResponse {
     pub stop_reason: Option<StopReason>,
     pub tool_name_aliases: Option<ToolNameAliases>,
     pub invalid_tool_inputs: HashMap<String, InvalidToolInput>,
-    /// The credential that served the request, set by the routing provider.
-    pub credential: Option<RoutedCredential>,
+    /// The provider account that served the request, set by the routing provider.
+    pub provider_account: Option<RoutedProviderAccount>,
     /// Quota windows the response headers reported, which the routing
     /// provider takes before the response leaves it.
     pub quota: Vec<QuotaWindow>,
 }
 
 impl StreamResponse {
-    /// Who pays for this response: the credential that served it, else whatever
+    /// Who pays for this response: the provider account that served it, else whatever
     /// the model was resolved with.
     pub fn billing(&self, model: &Model) -> Billing {
-        self.credential
+        self.provider_account
             .as_ref()
-            .map_or(model.billing, |credential| credential.billing)
+            .map_or(model.billing, |provider_account| provider_account.billing)
     }
 
-    pub fn credential_name(&self) -> Option<String> {
-        self.credential
+    pub fn provider_account_name(&self) -> Option<String> {
+        self.provider_account
             .as_ref()
-            .map(|credential| credential.name.clone())
+            .map(|provider_account| provider_account.name.clone())
     }
 }
 

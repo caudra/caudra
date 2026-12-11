@@ -16,9 +16,9 @@ use serde_json::{Map, Value, json};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use caudra_providers::calibration;
-use caudra_providers::credentials::{self, Reroute};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
+use caudra_providers::provider_accounts::{self, Reroute};
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HistoryItem, HistoryItemKind, Message, Model, ModelError, ModelPurpose,
@@ -1608,7 +1608,7 @@ impl<'h> Agent<'h> {
                 .clone()
                 .unwrap_or_else(|| latest.thinking.clone()),
             fast: latest.fast,
-            cross: credentials::cross_route(
+            cross: provider_accounts::cross_route(
                 self.home_model.as_deref().unwrap_or(&self.model),
                 &self.model_policy,
             )
@@ -3017,7 +3017,7 @@ impl<'h> Agent<'h> {
                 model: &self.model,
                 fast: self.opts.clamped(&self.model).fast,
                 billing: response.billing(&self.model),
-                credential: response.credential_name(),
+                provider_account: response.provider_account_name(),
                 warm,
                 events: &self.event_tx,
             }),
@@ -4735,7 +4735,7 @@ impl<'h> Agent<'h> {
             self.home_model = None;
             self.move_to(model, provider);
             self.opts.cross =
-                credentials::cross_route(&self.model, &self.model_policy).map(Arc::new);
+                provider_accounts::cross_route(&self.model, &self.model_policy).map(Arc::new);
         }
         if let Some(thinking) = &change.thinking {
             self.opts.thinking = thinking.clone();
@@ -4814,7 +4814,7 @@ impl<'h> Agent<'h> {
                     };
                 self.move_to(model, provider);
                 self.opts.cross =
-                    credentials::cross_route(&self.model, &self.model_policy).map(Arc::new);
+                    provider_accounts::cross_route(&self.model, &self.model_policy).map(Arc::new);
                 if let Some(warmer) = &self.cache_warmer {
                     warmer.stop(WarmStop::PrefixChanged);
                 }
@@ -4841,7 +4841,7 @@ impl<'h> Agent<'h> {
                     .model
                     .billed_cost(&response.usage, self.opts.clamped(&self.model).fast),
                 billing: response.billing(&self.model),
-                credential: response.credential_name(),
+                provider_account: response.provider_account_name(),
                 // The reply reaches history after this fires but is replayed by
                 // the next request all the same, so count it here too. Leaving
                 // it out is what the session would persist, and the bar would
@@ -5029,7 +5029,7 @@ impl<'h> Agent<'h> {
                 provider,
                 model,
                 purpose: LedgerPurpose::Decision,
-                credential: None,
+                provider_account: None,
             });
         }
     }
@@ -5045,7 +5045,7 @@ impl<'h> Agent<'h> {
                 provider: repair.provider,
                 model: repair.model,
                 purpose: repair.purpose,
-                credential: None,
+                provider_account: None,
             });
         }
     }
@@ -6969,7 +6969,7 @@ mod tests {
                     purpose: LedgerPurpose::Decision,
                     cost: Some(cost),
                     billing: Billing::Api,
-                    credential: None,
+                    provider_account: None,
                 },
                 AgentEvent::Done { .. },
             ] = reported.as_slice()
@@ -15284,7 +15284,7 @@ mod tests {
                 Err(AgentError::Rerouted(Box::new(Reroute {
                     from: FAVORITE_SPEC.into(),
                     to: PLAN_MODEL_SPEC.into(),
-                    reason: credentials::RerouteReason::Spent {
+                    reason: provider_accounts::RerouteReason::Spent {
                         window: None,
                         used_percent: None,
                     },

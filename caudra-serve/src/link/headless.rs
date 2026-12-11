@@ -24,7 +24,7 @@ use caudra_link::identity::random_id;
 use caudra_link::{
     HubPin, HubTrust, Invitation, LinkError, Management, NodeIdentity, PublicIdentity, TrustState,
 };
-use caudra_providers::credentials::hub::{HubLeases, install_hub_leases};
+use caudra_providers::provider_accounts::hub::{HubLeases, install_hub_leases};
 use caudra_storage::StateDir;
 use caudra_storage::backups::back_up_link;
 use caudra_storage::id::{Node as NodeKind, canonical_id};

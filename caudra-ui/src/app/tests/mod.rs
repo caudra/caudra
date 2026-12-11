@@ -806,7 +806,7 @@ fn turn_complete_from(
         interrupted: false,
         cost,
         billing: Billing::Api,
-        credential: None,
+        provider_account: None,
         context_size: None,
         context_window,
     }))
@@ -1041,7 +1041,7 @@ fn billed_turn(cost: f64, billing: Billing) -> Msg {
         interrupted: false,
         cost: Some(cost),
         billing,
-        credential: None,
+        provider_account: None,
         context_size: None,
         context_window: 0,
     })))
@@ -1062,7 +1062,7 @@ fn spent(&(cost, billing, purpose): &Spent) -> Msg {
             provider: TEST_PROVIDER.into(),
             model: MAIN_MODEL.into(),
             purpose,
-            credential: None,
+            provider_account: None,
         }),
     }
 }

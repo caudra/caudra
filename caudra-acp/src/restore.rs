@@ -1160,7 +1160,7 @@ mod tests {
     const CALL_STARTED: &str = "tool_call";
     const CALL_UPDATED: &str = "tool_call_update";
     const REPLAYED_SESSION: &str = "replayed";
-    const SWITCHED: &str = "Switched Anthropic credential personal → work: you selected work.";
+    const SWITCHED: &str = "Switched Anthropic account personal → work: you selected work.";
     const NOT_MET: &str = "the suite still fails";
     const STALL_PROMPT: &str = "Your last response was empty. Continue.";
     const FIRST_STALL: &str = "stall:1";
@@ -1399,7 +1399,7 @@ mod tests {
             .to_owned()
     }
 
-    /// Each notice follows the last update shown before it: a credential switch, a stall prompt
+    /// Each notice follows the last update shown before it: a provider account switch, a stall prompt
     /// the harness wrote, an engagement and a goal check where their logs counted them, and a
     /// check logged in a run storage does not hold yet left to that run. A plain client is
     /// replayed none.

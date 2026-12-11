@@ -460,7 +460,7 @@ mod tests {
     };
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_providers::AgentError;
-    use caudra_providers::credentials::hub::{
+    use caudra_providers::provider_accounts::hub::{
         HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
     use caudra_storage::decision_log::{DecisionEffect, DecisionRecord, EndpointKind};

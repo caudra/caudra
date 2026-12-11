@@ -21,7 +21,7 @@ use caudra_link::control::{
     RefusedProvider, RefusedVariable,
 };
 use caudra_link::{Acting, LinkError};
-use caudra_providers::credentials::hub::vault;
+use caudra_providers::provider_accounts::hub::vault;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 

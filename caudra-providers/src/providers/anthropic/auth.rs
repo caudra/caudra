@@ -14,11 +14,11 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::AgentError;
-use crate::credentials::LoginCredential;
-use crate::credentials::login_flow::{
+use crate::provider_accounts::LoginCredential;
+use crate::provider_accounts::login_flow::{
     Challenge, LoginCancel, LoginError, LoginErrorKind, PastedLines, Redirect, expiry,
 };
-use crate::providers::oauth::{CredentialStore, RefreshReason};
+use crate::providers::oauth::{ProviderAccountStore, RefreshReason};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -200,7 +200,7 @@ pub(crate) fn build_oauth_resolved(tokens: &OAuthTokens) -> ResolvedAuth {
 }
 
 pub(crate) fn refresh_from_storage(
-    store: &CredentialStore,
+    store: &ProviderAccountStore,
     rejected_accesses: &[String],
 ) -> Result<OAuthTokens, AgentError> {
     store.refresh(

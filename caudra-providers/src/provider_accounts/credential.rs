@@ -15,9 +15,9 @@ const FINGERPRINT_HEX_CHARS: usize = 12;
 const MASK_EDGE_CHARS: usize = 4;
 const MASKED_SHORT_KEY: &str = "****";
 
-/// The secret one credential signs requests with.
+/// The secret one provider account signs requests with.
 #[derive(Clone, PartialEq, Eq)]
-pub enum CredentialSecret {
+pub enum ProviderAccountSecret {
     OAuth(OAuthTokens),
     ApiKey {
         key: String,
@@ -28,7 +28,7 @@ pub enum CredentialSecret {
     Keyless,
 }
 
-impl From<StoredSecret> for CredentialSecret {
+impl From<StoredSecret> for ProviderAccountSecret {
     fn from(secret: StoredSecret) -> Self {
         match secret {
             StoredSecret::OAuth(tokens) => Self::OAuth(tokens),
@@ -44,19 +44,19 @@ impl From<StoredSecret> for CredentialSecret {
 /// renamed, or removed from Caudra.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CredentialSource {
-    /// `auth/credentials/<provider>/<name>.json`.
+    /// `auth/accounts/<provider>/<name>.json`.
     Stored,
-    /// The same file in the credential store at this root rather than this
+    /// The same file in the provider account store at this root rather than this
     /// process's own, as a hub reads its vault. Never pooled.
     StoredAt(StateDir),
     /// The named environment variable.
     Env(String),
     /// The provider-level `api_key` in `providers.toml`.
     Config,
-    /// What hub `hub` lends for its credential `credential`, held in memory only.
+    /// What hub `hub` lends for its provider account `provider_account`, held in memory only.
     Hub {
         hub: String,
-        credential: ProviderAccountName,
+        provider_account: ProviderAccountName,
     },
 }
 
@@ -80,36 +80,36 @@ impl CredentialSource {
     }
 }
 
-/// Everything a provider instance needs to sign requests as one credential. A
+/// Everything a provider instance needs to sign requests as one provider account. A
 /// provider never reads storage or the environment for its credential itself.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ResolvedCredential {
+pub struct ResolvedProviderAccount {
     pub id: ProviderAccountId,
-    pub secret: CredentialSecret,
+    pub secret: ProviderAccountSecret,
     pub source: CredentialSource,
     pub identity: AccountIdentity,
 }
 
-impl ResolvedCredential {
-    pub fn stored(id: ProviderAccountId, credential: StoredProviderAccount) -> Self {
+impl ResolvedProviderAccount {
+    pub fn stored(id: ProviderAccountId, provider_account: StoredProviderAccount) -> Self {
         Self {
             id,
-            secret: credential.secret.into(),
+            secret: provider_account.secret.into(),
             source: CredentialSource::Stored,
-            identity: credential.identity,
+            identity: provider_account.identity,
         }
     }
 
-    /// `credential` as the credential store at `store` holds it, which refreshes
+    /// `provider_account` as the provider account store at `store` holds it, which refreshes
     /// and re-reads its tokens there.
     pub fn stored_at(
         store: StateDir,
         id: ProviderAccountId,
-        credential: StoredProviderAccount,
+        provider_account: StoredProviderAccount,
     ) -> Self {
         Self {
             source: CredentialSource::StoredAt(store),
-            ..Self::stored(id, credential)
+            ..Self::stored(id, provider_account)
         }
     }
 
@@ -121,33 +121,33 @@ impl ResolvedCredential {
     }
 
     pub fn is_oauth(&self) -> bool {
-        matches!(self.secret, CredentialSecret::OAuth(_))
+        matches!(self.secret, ProviderAccountSecret::OAuth(_))
     }
 
     pub fn oauth_tokens(&self) -> Option<&OAuthTokens> {
         match &self.secret {
-            CredentialSecret::OAuth(tokens) => Some(tokens),
-            CredentialSecret::ApiKey { .. } | CredentialSecret::Keyless => None,
+            ProviderAccountSecret::OAuth(tokens) => Some(tokens),
+            ProviderAccountSecret::ApiKey { .. } | ProviderAccountSecret::Keyless => None,
         }
     }
 
     pub fn optional_api_key(&self) -> Option<&str> {
         match &self.secret {
-            CredentialSecret::ApiKey { key, .. } => Some(key),
-            CredentialSecret::OAuth(_) | CredentialSecret::Keyless => None,
+            ProviderAccountSecret::ApiKey { key, .. } => Some(key),
+            ProviderAccountSecret::OAuth(_) | ProviderAccountSecret::Keyless => None,
         }
     }
 
     pub fn api_key(&self) -> Result<&str, AgentError> {
         self.optional_api_key().ok_or_else(|| AgentError::Config {
-            message: format!("credential {} has no API key", self.id),
+            message: format!("provider account {} has no API key", self.id),
         })
     }
 
     pub fn host(&self) -> Option<&str> {
         match &self.secret {
-            CredentialSecret::ApiKey { host, .. } => host.as_deref(),
-            CredentialSecret::OAuth(_) | CredentialSecret::Keyless => None,
+            ProviderAccountSecret::ApiKey { host, .. } => host.as_deref(),
+            ProviderAccountSecret::OAuth(_) | ProviderAccountSecret::Keyless => None,
         }
     }
 
@@ -155,9 +155,9 @@ impl ResolvedCredential {
     /// so a cached provider instance is rebuilt only when it must be.
     pub fn fingerprint(&self) -> String {
         match &self.secret {
-            CredentialSecret::OAuth(_) => "oauth".to_owned(),
-            CredentialSecret::Keyless => "keyless".to_owned(),
-            CredentialSecret::ApiKey { key, host } => {
+            ProviderAccountSecret::OAuth(_) => "oauth".to_owned(),
+            ProviderAccountSecret::Keyless => "keyless".to_owned(),
+            ProviderAccountSecret::ApiKey { key, host } => {
                 let mut hasher = Sha256::new();
                 hasher.update(key.as_bytes());
                 if let Some(host) = host {
@@ -186,10 +186,10 @@ impl ResolvedCredential {
     }
 }
 
-impl fmt::Debug for ResolvedCredential {
+impl fmt::Debug for ResolvedProviderAccount {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ResolvedCredential")
+            .debug_struct("ResolvedProviderAccount")
             .field("id", &self.id)
             .field("secret", &self.fingerprint())
             .field("source", &self.source)
@@ -204,12 +204,16 @@ pub(crate) mod test_support {
         AccountIdentity, ProviderAccountId, ProviderAccountName,
     };
 
-    use super::{CredentialSecret, CredentialSource, ResolvedCredential};
+    use super::{CredentialSource, ProviderAccountSecret, ResolvedProviderAccount};
 
-    pub(crate) fn api_key_credential(provider: &str, name: &str, key: &str) -> ResolvedCredential {
-        ResolvedCredential {
+    pub(crate) fn api_key_provider_account(
+        provider: &str,
+        name: &str,
+        key: &str,
+    ) -> ResolvedProviderAccount {
+        ResolvedProviderAccount {
             id: ProviderAccountId::new(provider, ProviderAccountName::new(name).unwrap()),
-            secret: CredentialSecret::ApiKey {
+            secret: ProviderAccountSecret::ApiKey {
                 key: key.to_owned(),
                 host: None,
             },
@@ -218,10 +222,10 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn keyless_credential(provider: &str) -> ResolvedCredential {
-        ResolvedCredential {
+    pub(crate) fn keyless_provider_account(provider: &str) -> ResolvedProviderAccount {
+        ResolvedProviderAccount {
             id: ProviderAccountId::new(provider, ProviderAccountName::new("default").unwrap()),
-            secret: CredentialSecret::Keyless,
+            secret: ProviderAccountSecret::Keyless,
             source: CredentialSource::Config,
             identity: AccountIdentity::default(),
         }
@@ -233,15 +237,15 @@ mod tests {
     use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccount};
     use test_case::test_case;
 
-    use super::test_support::api_key_credential;
+    use super::test_support::api_key_provider_account;
     use super::*;
 
     const SECRET: &str = "sk-ant-secret-value-1234";
     const ACCESS: &str = "access-token";
     const CREATED_AT: u64 = 1_767_225_600_000;
 
-    fn oauth_credential(provider: &str) -> ResolvedCredential {
-        ResolvedCredential::stored(
+    fn oauth_provider_account(provider: &str) -> ResolvedProviderAccount {
+        ResolvedProviderAccount::stored(
             ProviderAccountId::new(provider, ProviderAccountName::new("personal").unwrap()),
             StoredProviderAccount {
                 secret: StoredSecret::OAuth(OAuthTokens {
@@ -256,35 +260,35 @@ mod tests {
         )
     }
 
-    #[test_case(oauth_credential("anthropic"), Billing::Subscription ; "login")]
-    #[test_case(api_key_credential("anthropic", "team", SECRET), Billing::Api ; "api_key")]
-    #[test_case(api_key_credential("copilot", "team", SECRET), Billing::Subscription ; "copilot_token")]
-    #[test_case(api_key_credential("copilot-enterprise", "team", SECRET), Billing::Subscription ; "copilot_enterprise_token")]
-    fn billing_follows_how_the_credential_signs_in(
-        credential: ResolvedCredential,
+    #[test_case(oauth_provider_account("anthropic"), Billing::Subscription ; "login")]
+    #[test_case(api_key_provider_account("anthropic", "team", SECRET), Billing::Api ; "api_key")]
+    #[test_case(api_key_provider_account("copilot", "team", SECRET), Billing::Subscription ; "copilot_token")]
+    #[test_case(api_key_provider_account("copilot-enterprise", "team", SECRET), Billing::Subscription ; "copilot_enterprise_token")]
+    fn billing_follows_how_the_provider_account_signs_in(
+        provider_account: ResolvedProviderAccount,
         expected: Billing,
     ) {
-        assert_eq!(credential.billing(), expected);
+        assert_eq!(provider_account.billing(), expected);
     }
 
     #[test]
     fn debug_never_shows_the_secret() {
-        let credential = api_key_credential("anthropic", "team", SECRET);
-        assert!(!format!("{credential:?}").contains(SECRET));
+        let provider_account = api_key_provider_account("anthropic", "team", SECRET);
+        assert!(!format!("{provider_account:?}").contains(SECRET));
     }
 
     #[test_case("sk-ant-secret-value-1234", "sk-a…1234" ; "long")]
     #[test_case("short", "****" ; "short")]
     fn keys_are_masked(key: &str, expected: &str) {
-        let credential = api_key_credential("anthropic", "team", key);
-        assert_eq!(credential.masked_key().as_deref(), Some(expected));
+        let provider_account = api_key_provider_account("anthropic", "team", key);
+        assert_eq!(provider_account.masked_key().as_deref(), Some(expected));
     }
 
     #[test]
     fn fingerprints_follow_the_key() {
-        let first = api_key_credential("anthropic", "team", SECRET);
-        let same = api_key_credential("anthropic", "team", SECRET);
-        let other = api_key_credential("anthropic", "team", "sk-other");
+        let first = api_key_provider_account("anthropic", "team", SECRET);
+        let same = api_key_provider_account("anthropic", "team", SECRET);
+        let other = api_key_provider_account("anthropic", "team", "sk-other");
         assert_eq!(first.fingerprint(), same.fingerprint());
         assert_ne!(first.fingerprint(), other.fingerprint());
     }

@@ -22,7 +22,9 @@ use caudra_config::providers::{
 use caudra_link::control::{
     HUB_PROVIDER_VERSION, HubModel, HubModelFields, HubProvider, REFUSED_PROTOCOL, REFUSED_PURPOSES,
 };
-use caudra_providers::credentials::hub::{CustomProvider, custom_provider, names_own_provider};
+use caudra_providers::provider_accounts::hub::{
+    CustomProvider, custom_provider, names_own_provider,
+};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

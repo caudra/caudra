@@ -11,7 +11,7 @@ use std::thread;
 use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{LeaseOutcome, REFUSED_TAKEN};
-use caudra_providers::credentials::hub::HubLeases;
+use caudra_providers::provider_accounts::hub::HubLeases;
 use caudra_storage::auth::save_embedding_credentials;
 use caudra_storage::paths::config_dir_path;
 use http::header::IF_MATCH;

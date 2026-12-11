@@ -17,13 +17,13 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, error, warn};
 
 use crate::AgentError;
-use crate::credentials::login_flow::{
+use crate::provider_accounts::login_flow::{
     CatalogRefresh, Challenge, DevicePolling, FinishedLogin, LoginCancel, LoginError,
     LoginErrorKind, POLL_REQUEST_TIMEOUT, PastedLines, Poll, Redirect, SystemClock, expiry,
     poll_device,
 };
-use crate::credentials::{CredentialSecret, LoginCredential};
-use crate::providers::oauth::{CredentialStore, RefreshReason, jwt_claims};
+use crate::provider_accounts::{LoginCredential, ProviderAccountSecret};
+use crate::providers::oauth::{ProviderAccountStore, RefreshReason, jwt_claims};
 use crate::providers::{ResolvedAuth, exchange_client, urlenc};
 
 use super::catalog;
@@ -242,18 +242,20 @@ pub(crate) fn build_oauth_resolved(tokens: &OAuthTokens) -> ResolvedAuth {
 
 /// The auth `secret` signs in with: the CLI proxy over a login, the public
 /// API over a key.
-pub(crate) fn credential_auth(secret: &CredentialSecret) -> Result<ResolvedAuth, AgentError> {
+pub(crate) fn provider_account_auth(
+    secret: &ProviderAccountSecret,
+) -> Result<ResolvedAuth, AgentError> {
     match secret {
-        CredentialSecret::OAuth(tokens) => Ok(build_oauth_resolved(tokens)),
-        CredentialSecret::ApiKey { key, .. } => Ok(ResolvedAuth::bearer(key)),
-        CredentialSecret::Keyless => Err(AgentError::Config {
+        ProviderAccountSecret::OAuth(tokens) => Ok(build_oauth_resolved(tokens)),
+        ProviderAccountSecret::ApiKey { key, .. } => Ok(ResolvedAuth::bearer(key)),
+        ProviderAccountSecret::Keyless => Err(AgentError::Config {
             message: NOT_AUTHENTICATED.into(),
         }),
     }
 }
 
 pub(crate) fn refresh_from_storage(
-    store: &CredentialStore,
+    store: &ProviderAccountStore,
     rejected_accesses: &[String],
 ) -> Result<OAuthTokens, AgentError> {
     store.refresh(

@@ -188,7 +188,7 @@ mod tests {
             interrupted: false,
             cost: Some(BTW_COST),
             billing: Billing::Api,
-            credential: None,
+            provider_account: None,
             context_size: None,
             context_window: 0,
         }

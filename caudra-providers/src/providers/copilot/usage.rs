@@ -4,7 +4,7 @@
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use crate::credentials::WindowKind;
+use crate::provider_accounts::WindowKind;
 use crate::providers::grouped;
 use crate::{ProviderUsage, UsageLimit};
 
@@ -156,7 +156,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{CHAT_LABEL, CREDITS_LABEL, CopilotUser, OVERAGE_NOTE, PREMIUM_REQUESTS_LABEL};
-    use crate::credentials::WindowKind;
+    use crate::provider_accounts::WindowKind;
     use crate::{ProviderUsage, UsageLimit};
 
     const RESET_DATE: &str = "2027-01-01T00:00:00.000Z";

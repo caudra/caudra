@@ -976,7 +976,7 @@ impl App {
                 })
             }),
             credential: credential_chip(
-                self.routed_credential.as_ref(),
+                self.routed_provider_account.as_ref(),
                 &self.state.model.provider,
             ),
             waiting_questions: self.waiting_question_count(),

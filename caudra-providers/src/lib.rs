@@ -1,6 +1,5 @@
 pub mod calibration;
 mod cassette;
-pub mod credentials;
 pub mod decision_pricing;
 pub mod embeddings;
 pub(crate) mod error;
@@ -14,6 +13,7 @@ pub mod model_registry;
 pub mod pdf;
 pub mod pricing;
 pub mod provider;
+pub mod provider_accounts;
 pub(crate) mod providers;
 /// Names for auth lifecycle events, shared so the three OAuth providers report
 /// the same shape under `caudra::provider`.

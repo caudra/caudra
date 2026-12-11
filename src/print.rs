@@ -532,8 +532,8 @@ pub fn run(
             AgentEvent::Autopilot(event) => {
                 note_autopilot(event, &mut tally, verbose_out.as_mut(), &session_id)?;
             }
-            AgentEvent::CredentialRouted {
-                credential,
+            AgentEvent::ProviderAccountRouted {
+                provider_account: credential,
                 switch: Some(switch),
             } => match &mut verbose_out {
                 Some(out) => out.emit(&SystemEvent::new(
@@ -550,7 +550,7 @@ pub fn run(
                     credential.provider, switch.from, credential.name
                 ),
             },
-            AgentEvent::CredentialRouted { switch: None, .. } => {}
+            AgentEvent::ProviderAccountRouted { switch: None, .. } => {}
             AgentEvent::ModelRerouted(reroute) => match &mut verbose_out {
                 Some(out) => out.emit(&SystemEvent::new(
                     MODEL_REROUTED_SYSTEM_SUBTYPE,
@@ -562,7 +562,7 @@ pub fn run(
                 ))?,
                 None => eprintln!("Switched model {} → {}", reroute.from, reroute.to),
             },
-            AgentEvent::CredentialExhausted(exhaustion) => match &mut verbose_out {
+            AgentEvent::ProviderAccountExhausted(exhaustion) => match &mut verbose_out {
                 Some(out) => out.emit(&SystemEvent::new(
                     CREDENTIAL_EXHAUSTED_SYSTEM_SUBTYPE,
                     CredentialExhaustedPayload {
@@ -573,7 +573,7 @@ pub fn run(
                 ))?,
                 None => eprintln!(
                     "{} credential {} is spent; retrying once it refills, or pass --credential {}:<name>",
-                    exhaustion.provider, exhaustion.credential, exhaustion.provider
+                    exhaustion.provider, exhaustion.provider_account, exhaustion.provider
                 ),
             },
             AgentEvent::Injected {

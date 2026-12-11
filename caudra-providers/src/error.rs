@@ -10,7 +10,7 @@ use futures_lite::io::AsyncReadExt;
 use http::HeaderMap;
 use serde_json::Value;
 
-use crate::credentials::Reroute;
+use crate::provider_accounts::Reroute;
 
 /// Enough of an error body to diagnose one, and no more: a non-200 can be an
 /// endless stream, and nothing downstream reads past the first screenful.

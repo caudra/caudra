@@ -10,7 +10,7 @@ use caudra_storage::provider_accounts::ProviderAccountSelection;
 
 use super::policy::{self, Assessment, Candidate};
 use super::registry::{PoolSnapshot, SlugState, peer_state, percent};
-use super::route::{CredentialTier, Reroute, RerouteReason};
+use super::route::{ProviderAccountTier, Reroute, RerouteReason};
 use crate::model::{Model, ModelPurpose};
 use crate::model_registry;
 
@@ -93,7 +93,7 @@ fn lane_of(provider: &str, model_id: &str) -> ModelPurpose {
 pub struct AcrossInput<'a> {
     /// Home first, then the order. `None` for a provider with no usable
     /// subscription, which is never a target.
-    pub tiers: &'a [Option<CredentialTier>],
+    pub tiers: &'a [Option<ProviderAccountTier>],
     pub current: usize,
     /// Whether the conversation's prompt cache is cold, so a move is free.
     pub cold: bool,
@@ -112,13 +112,14 @@ pub fn decide_across(input: &AcrossInput) -> Option<usize> {
             .enumerate()
             .filter(|(index, _)| *index != input.current)
     };
-    let first_other = |wanted: CredentialTier| {
+    let first_other = |wanted: ProviderAccountTier| {
         others()
             .find(|(_, tier)| **tier == Some(wanted))
             .map(|(index, _)| index)
     };
-    if current == CredentialTier::Spent {
-        return first_other(CredentialTier::Healthy).or_else(|| first_other(CredentialTier::Low));
+    if current == ProviderAccountTier::Spent {
+        return first_other(ProviderAccountTier::Healthy)
+            .or_else(|| first_other(ProviderAccountTier::Low));
     }
     if !input.cold {
         return None;
@@ -126,21 +127,21 @@ pub fn decide_across(input: &AcrossInput) -> Option<usize> {
     input
         .tiers
         .iter()
-        .position(|tier| *tier == Some(CredentialTier::Healthy))
+        .position(|tier| *tier == Some(ProviderAccountTier::Healthy))
         .filter(|index| *index != input.current)
 }
 
 /// The best standing any usable subscription of the pool has for
-/// `model_id`, or the credential a pin names. A pool whose every subscription
+/// `model_id`, or the provider account a pin names. A pool whose every subscription
 /// is refused counts as spent.
 pub(crate) fn subscription_standing(
     state: &SlugState,
     snapshot: &PoolSnapshot,
     model_id: &str,
     now_ms: u64,
-) -> Option<(CredentialTier, Option<Assessment>)> {
+) -> Option<(ProviderAccountTier, Option<Assessment>)> {
     let subscriptions: Vec<_> = snapshot
-        .credentials
+        .provider_accounts
         .iter()
         .filter(|slot| slot.billing().is_subscription())
         .filter(|slot| match &snapshot.selection {
@@ -179,7 +180,7 @@ pub(crate) fn subscription_standing(
         });
     Some(match best {
         Some(best) => (best.tier, Some(best)),
-        None => (CredentialTier::Spent, None),
+        None => (ProviderAccountTier::Spent, None),
     })
 }
 
@@ -207,8 +208,8 @@ pub(crate) fn worth_weighing(departure: &Departure, cross: &CrossRoute) -> bool 
     };
     let home = cross.home == spec(&state.slug, departure.model_id);
     match tier {
-        CredentialTier::Spent => true,
-        CredentialTier::Healthy if home => false,
+        ProviderAccountTier::Spent => true,
+        ProviderAccountTier::Healthy if home => false,
         _ => departure.cold,
     }
 }
@@ -227,7 +228,7 @@ pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute
     let current = preference
         .iter()
         .position(|spec| provider_of(spec) == state.slug)?;
-    let tiers: Vec<Option<CredentialTier>> = preference
+    let tiers: Vec<Option<ProviderAccountTier>> = preference
         .iter()
         .enumerate()
         .map(|(index, spec)| {
@@ -249,16 +250,16 @@ pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute
     let window = assessment.as_ref().and_then(|a| a.tightest.clone());
     let used_percent = assessment.as_ref().and_then(|a| a.used).map(percent);
     let reason = match tier {
-        CredentialTier::Spent => RerouteReason::Spent {
+        ProviderAccountTier::Spent => RerouteReason::Spent {
             window,
             used_percent,
         },
         _ if to == cross.home => RerouteReason::Home,
-        CredentialTier::Low => RerouteReason::Low {
+        ProviderAccountTier::Low => RerouteReason::Low {
             window,
             used_percent,
         },
-        CredentialTier::Healthy => RerouteReason::Rebalanced,
+        ProviderAccountTier::Healthy => RerouteReason::Rebalanced,
     };
     Some(Reroute {
         from: spec(&state.slug, departure.model_id),
@@ -282,7 +283,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use CredentialTier::{Healthy, Low, Spent};
+    use ProviderAccountTier::{Healthy, Low, Spent};
 
     const HOME: &str = "anthropic/claude-opus-5-5";
     const OTHER: &str = "openai/gpt-6-astra";
@@ -300,7 +301,7 @@ mod tests {
     #[test_case(&[Some(Healthy), Some(Spent)], 0, true, None ; "healthy_home_stays")]
     #[test_case(&[None, Some(Healthy)], 0, true, None ; "no_subscription_here_stays")]
     fn decides_across_providers(
-        tiers: &[Option<CredentialTier>],
+        tiers: &[Option<ProviderAccountTier>],
         current: usize,
         cold: bool,
         expected: Option<usize>,

@@ -606,7 +606,7 @@ fn a_remote_tab_spends_on_its_hosts_session_as_its_tab_does() {
     let mut linked = Linked::open(&mut app, &config);
     let spend = || ClientSpend {
         provider: LEDGER_PROVIDER.into(),
-        credential: None,
+        provider_account: None,
         model: LEDGER_MODEL.into(),
         purpose: LedgerPurpose::Extract,
         usage: SIDE_USAGE,

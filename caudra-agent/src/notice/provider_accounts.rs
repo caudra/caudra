@@ -1,9 +1,9 @@
-//! The rows a move between credentials or providers draws, and the one a spent credential raises.
+//! The rows a move between provider accounts or providers draws, and the one a spent provider account raises.
 
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
-use caudra_providers::credentials::{
-    CredentialAlternative, CredentialExhaustion, CredentialSwitch, Reroute, RerouteReason,
-    SelectionMode, SwitchReason, WindowKind,
+use caudra_providers::provider_accounts::{
+    ProviderAccountAlternative, ProviderAccountExhaustion, ProviderAccountSwitch, Reroute,
+    RerouteReason, SelectionMode, SwitchReason, WindowKind,
 };
 use caudra_providers::{Billing, COUNT_SUFFIXES, compact_count};
 use caudra_storage::provider_account_switches::StoredProviderAccountSwitch;
@@ -12,7 +12,7 @@ use super::format::format_elapsed;
 use super::{NoticeKind, NoticeTone, SessionNotice};
 use crate::AgentEvent;
 
-pub const SWITCH_HINT: &str = "Ctrl+X i chooses another credential";
+pub const SWITCH_HINT: &str = "Ctrl+X i chooses another account";
 const MILLIS_PER_SECOND: u64 = 1_000;
 const SPEC_SEPARATOR: char = '/';
 
@@ -21,8 +21,8 @@ pub fn provider_display_name(provider: &str) -> String {
     resolve_display_name(provider, ProvidersConfig::load().get(provider))
 }
 
-/// `provider` is the display name of the credential's provider.
-pub fn switch_row(provider: &str, switch: &CredentialSwitch, to: &str, now_ms: u64) -> String {
+/// `provider` is the display name of the provider account's provider.
+pub fn switch_row(provider: &str, switch: &ProviderAccountSwitch, to: &str, now_ms: u64) -> String {
     let from = &switch.from;
     let reason = match &switch.reason {
         SwitchReason::Spent {
@@ -48,7 +48,7 @@ pub fn switch_row(provider: &str, switch: &CredentialSwitch, to: &str, now_ms: u
         SwitchReason::Rebalanced => format!("{to} had more room while the cache was cold"),
         SwitchReason::Selected => format!("you selected {to}"),
     };
-    let row = format!("Switched {provider} credential {from} → {to}: {reason}.");
+    let row = format!("Switched {provider} account {from} → {to}: {reason}.");
     with_cache_cost(row, switch.cached_tokens)
 }
 
@@ -108,13 +108,20 @@ fn spec_model(spec: &str) -> &str {
         .map_or(spec, |(_, model)| model)
 }
 
-/// `provider` is the display name of the spent credential's provider.
-pub fn exhausted_row(provider: &str, exhaustion: &CredentialExhaustion, now_ms: u64) -> String {
+/// `provider` is the display name of the spent provider account's provider.
+pub fn exhausted_row(
+    provider: &str,
+    exhaustion: &ProviderAccountExhaustion,
+    now_ms: u64,
+) -> String {
     let mut row = match exhaustion.mode {
         SelectionMode::Pinned => {
-            format!("{provider} credential {} is spent", exhaustion.credential)
+            format!(
+                "{provider} account {} is spent",
+                exhaustion.provider_account
+            )
         }
-        SelectionMode::Auto => format!("Every {provider} credential is spent"),
+        SelectionMode::Auto => format!("Every {provider} account is spent"),
     };
     if let Some(until_ms) = exhaustion.until_ms.filter(|until_ms| *until_ms > now_ms) {
         row.push_str(&format!(
@@ -131,7 +138,7 @@ pub fn exhausted_row(provider: &str, exhaustion: &CredentialExhaustion, now_ms: 
     row
 }
 
-fn alternative(alternative: &CredentialAlternative) -> String {
+fn alternative(alternative: &ProviderAccountAlternative) -> String {
     let name = &alternative.name;
     let standing = match (alternative.billing, alternative.left_percent) {
         (Billing::Api, _) => "pay per token".to_owned(),
@@ -148,25 +155,25 @@ fn alternative(alternative: &CredentialAlternative) -> String {
 /// A stored switch's row, as it drew when the switch was made.
 pub fn stored_switch_notice(switch: &StoredProviderAccountSwitch) -> SessionNotice {
     SessionNotice::new(
-        NoticeKind::CredentialSwitched,
+        NoticeKind::ProviderAccountSwitched,
         NoticeTone::Info,
         switch.summary.clone(),
     )
 }
 
-/// The row a credential event draws: a switch, a move to another provider, or a spent credential.
-pub(super) fn credential_notice(event: &AgentEvent, now_ms: u64) -> Option<SessionNotice> {
+/// The row a provider account event draws: a switch, a move to another provider, or a spent provider account.
+pub(super) fn provider_account_notice(event: &AgentEvent, now_ms: u64) -> Option<SessionNotice> {
     let notice = match event {
-        AgentEvent::CredentialRouted {
-            credential,
+        AgentEvent::ProviderAccountRouted {
+            provider_account,
             switch: Some(switch),
         } => SessionNotice::new(
-            NoticeKind::CredentialSwitched,
+            NoticeKind::ProviderAccountSwitched,
             NoticeTone::Info,
             switch_row(
-                &provider_display_name(&credential.provider),
+                &provider_display_name(&provider_account.provider),
                 switch,
-                &credential.name,
+                &provider_account.name,
                 now_ms,
             ),
         ),
@@ -175,8 +182,8 @@ pub(super) fn credential_notice(event: &AgentEvent, now_ms: u64) -> Option<Sessi
             NoticeTone::Info,
             reroute_text(reroute),
         ),
-        AgentEvent::CredentialExhausted(exhaustion) => SessionNotice::new(
-            NoticeKind::CredentialsExhausted,
+        AgentEvent::ProviderAccountExhausted(exhaustion) => SessionNotice::new(
+            NoticeKind::ProviderAccountsExhausted,
             NoticeTone::Error,
             exhausted_row(
                 &provider_display_name(&exhaustion.provider),
@@ -197,26 +204,26 @@ fn reroute_text(reroute: &Reroute) -> String {
     )
 }
 
-/// What the session's credential switch log keeps of a main agent's move, placed at `history_len`
+/// What the session's provider account switch log keeps of a main agent's move, placed at `history_len`
 /// transcript items: a subagent starts on its parent's route, so only the main agent's moves are
 /// kept.
-pub fn credential_switch_record(
+pub fn provider_account_switch_record(
     event: &AgentEvent,
     now_ms: u64,
     history_len: usize,
 ) -> Option<StoredProviderAccountSwitch> {
-    let (provider, from_credential, to_credential, summary) = match event {
-        AgentEvent::CredentialRouted {
-            credential,
+    let (provider, from_provider_account, to_provider_account, summary) = match event {
+        AgentEvent::ProviderAccountRouted {
+            provider_account,
             switch: Some(switch),
         } => (
-            credential.provider.clone(),
+            provider_account.provider.clone(),
             switch.from.clone(),
-            credential.name.clone(),
+            provider_account.name.clone(),
             switch_row(
-                &provider_display_name(&credential.provider),
+                &provider_display_name(&provider_account.provider),
                 switch,
-                &credential.name,
+                &provider_account.name,
                 now_ms,
             ),
         ),
@@ -233,8 +240,8 @@ pub fn credential_switch_record(
         at_ms: now_ms,
         history_len,
         provider,
-        from_provider_account: from_credential,
-        to_provider_account: to_credential,
+        from_provider_account,
+        to_provider_account,
         summary,
     })
 }
@@ -254,8 +261,8 @@ mod tests {
     const WORK: &str = "work";
     const API: &str = "api";
 
-    fn switch(reason: SwitchReason, cached_tokens: u32) -> CredentialSwitch {
-        CredentialSwitch {
+    fn switch(reason: SwitchReason, cached_tokens: u32) -> ProviderAccountSwitch {
+        ProviderAccountSwitch {
             from: PERSONAL.into(),
             reason,
             cached_tokens,
@@ -265,19 +272,19 @@ mod tests {
     fn exhaustion(
         mode: SelectionMode,
         until_ms: Option<u64>,
-        alternatives: Vec<CredentialAlternative>,
-    ) -> CredentialExhaustion {
-        CredentialExhaustion {
+        alternatives: Vec<ProviderAccountAlternative>,
+    ) -> ProviderAccountExhaustion {
+        ProviderAccountExhaustion {
             provider: PROVIDER.into(),
-            credential: PERSONAL.into(),
+            provider_account: PERSONAL.into(),
             mode,
             until_ms,
             alternatives,
         }
     }
 
-    fn subscription(name: &str, left_percent: Option<u8>) -> CredentialAlternative {
-        CredentialAlternative {
+    fn subscription(name: &str, left_percent: Option<u8>) -> ProviderAccountAlternative {
+        ProviderAccountAlternative {
             name: name.into(),
             billing: Billing::Subscription,
             left_percent,
@@ -285,8 +292,8 @@ mod tests {
         }
     }
 
-    fn metered(name: &str, fallback: bool) -> CredentialAlternative {
-        CredentialAlternative {
+    fn metered(name: &str, fallback: bool) -> ProviderAccountAlternative {
+        ProviderAccountAlternative {
             name: name.into(),
             billing: Billing::Api,
             left_percent: None,
@@ -296,30 +303,30 @@ mod tests {
 
     #[test_case(
         switch(SwitchReason::Spent { window: WindowKind::Weekly, used_percent: 96 }, 84_000),
-        "Switched Anthropic credential personal → work: personal weekly 96% used. Prompt cache rebuilds (~84K tokens)."
+        "Switched Anthropic account personal → work: personal weekly 96% used. Prompt cache rebuilds (~84K tokens)."
         ; "spent_names_the_window_and_the_cache_cost"
     )]
     #[test_case(
         switch(SwitchReason::Low { window: WindowKind::FiveHour, used_percent: 85 }, 0),
-        "Switched Anthropic credential personal → work: personal 5h 85% used while the cache was cold."
+        "Switched Anthropic account personal → work: personal 5h 85% used while the cache was cold."
         ; "low_at_a_cold_point_costs_no_cache"
     )]
     #[test_case(
         switch(SwitchReason::RateLimited { until_ms: Some(NOW_MS + 2 * HOUR_MS) }, 0),
-        "Switched Anthropic credential personal → work: personal rate limited for 2h00m."
+        "Switched Anthropic account personal → work: personal rate limited for 2h00m."
         ; "rate_limited_says_for_how_long"
     )]
     #[test_case(
         switch(SwitchReason::RateLimited { until_ms: None }, 0),
-        "Switched Anthropic credential personal → work: personal rate limited."
+        "Switched Anthropic account personal → work: personal rate limited."
         ; "rate_limited_without_a_reset"
     )]
     #[test_case(
         switch(SwitchReason::Selected, 12_000),
-        "Switched Anthropic credential personal → work: you selected work. Prompt cache rebuilds (~12K tokens)."
-        ; "a_selection_names_the_new_credential"
+        "Switched Anthropic account personal → work: you selected work. Prompt cache rebuilds (~12K tokens)."
+        ; "a_selection_names_the_new_provider_account"
     )]
-    fn a_switch_row_says_why_and_what_it_cost(switch: CredentialSwitch, expected: &str) {
+    fn a_switch_row_says_why_and_what_it_cost(switch: ProviderAccountSwitch, expected: &str) {
         assert_eq!(switch_row(DISPLAY, &switch, WORK, NOW_MS), expected);
     }
 
@@ -363,20 +370,23 @@ mod tests {
 
     #[test_case(
         exhaustion(SelectionMode::Pinned, Some(NOW_MS + HOUR_MS), vec![subscription(WORK, Some(62)), metered(API, true)]),
-        "Anthropic credential personal is spent, refills in 1h00m. Others: work 62% left, api pay per token (fallback). Ctrl+X i chooses another credential."
+        "Anthropic account personal is spent, refills in 1h00m. Others: work 62% left, api pay per token (fallback). Ctrl+X i chooses another account."
         ; "pinned_lists_where_else_to_go"
     )]
     #[test_case(
         exhaustion(SelectionMode::Auto, None, vec![metered(API, false)]),
-        "Every Anthropic credential is spent. Others: api pay per token. Ctrl+X i chooses another credential."
+        "Every Anthropic account is spent. Others: api pay per token. Ctrl+X i chooses another account."
         ; "auto_offers_the_key_it_will_not_use"
     )]
     #[test_case(
         exhaustion(SelectionMode::Pinned, Some(NOW_MS - HOUR_MS), vec![subscription(WORK, None)]),
-        "Anthropic credential personal is spent. Others: work quota unknown. Ctrl+X i chooses another credential."
+        "Anthropic account personal is spent. Others: work quota unknown. Ctrl+X i chooses another account."
         ; "a_past_reset_is_not_shown"
     )]
-    fn an_exhausted_row_offers_the_alternatives(exhaustion: CredentialExhaustion, expected: &str) {
+    fn an_exhausted_row_offers_the_alternatives(
+        exhaustion: ProviderAccountExhaustion,
+        expected: &str,
+    ) {
         assert_eq!(exhausted_row(DISPLAY, &exhaustion, NOW_MS), expected);
     }
 }

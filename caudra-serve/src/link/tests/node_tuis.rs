@@ -26,7 +26,7 @@ use caudra_link::{
     Acceptor, Acting, Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, NodeIdentity,
     OpenHeader, Session,
 };
-use caudra_providers::credentials::hub::{HubLeases as _, Lease};
+use caudra_providers::provider_accounts::hub::{HubLeases as _, Lease};
 use caudra_storage::StateDir;
 use caudra_storage::auth::OAuthTokens;
 use caudra_storage::id::{NodeId, SessionId};

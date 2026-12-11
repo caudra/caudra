@@ -130,7 +130,7 @@ impl Spend {
             provider: model.provider.to_string(),
             model: model.id.clone(),
             purpose: LedgerPurpose::Memory,
-            credential: None,
+            provider_account: None,
         });
         let Some(Ledger { state, cwd }) = self.ledger.clone() else {
             return;
