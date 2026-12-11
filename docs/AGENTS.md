@@ -30,7 +30,7 @@ Fine when genuine: anaphora in scannable checklists ("No prompt text / No model 
 
 ## Terminology
 
-A *credential* is a named entry Caudra uses for provider requests: a subscription sign-in, a saved API key, an environment key, or one a hub lends. Use *account* for the user at a provider ("your Claude account"), a third-party service account such as GitHub or ACME, or the future Caudra account.
+A *provider account* is a named entry Caudra uses for provider requests: a subscription sign-in, a saved API key, an environment key, or one a hub lends. Under a provider, say *account* ("Anthropic's accounts", "the `work` account"). Where the word stands alone, say *provider account*, so a bare *account* stays free for the future Caudra account. *Account* also names the user at a provider ("your Claude account") and third-party service accounts such as GitHub or ACME. Use *credential* only for secrets in general: MCP credentials, integration credentials, git credentials, and Env & secrets values.
 
 ## Structure
 
