@@ -163,7 +163,7 @@ Caudra reads Office files in a separate process that gets 60 seconds and 2 GiB o
 
 ## In the web UI (experimental)
 
-The [web UI](/docs/serve/) of the experimental `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/#files-and-changes-experimental) page by page.
+The [web UI](/docs/serve/) of `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/#files-and-changes-experimental) page by page.
 
 Open a `.typ` file, and its tab shows the compiled PDF beside the editor, or below it on a narrow screen. **Preview** in the tab bar shows or hides it. The preview compiles the file as it is on disk. It compiles again after you save, and after a change to another file the document reads, such as an included chapter or an image.
 

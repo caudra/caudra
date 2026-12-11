@@ -3,7 +3,7 @@ title: "Web server"
 description: "Start one Caudra web server per user with caudra serve."
 ---
 
-`caudra serve` starts your Caudra web server. It serves a small API and the [web UI](#web-ui).
+`caudra serve` starts your Caudra web server. It serves the [web UI](#web-ui) and a small [API](#api).
 
 ## Start the server
 
@@ -11,20 +11,65 @@ description: "Start one Caudra web server per user with caudra serve."
 caudra serve
 ```
 
+In a terminal, the server shows its address and the keys it takes:
+
+```text
+Caudra server ready · 0.3.0
+  Open      http://127.0.0.1:22837/#code=Hk3…
+            Opened in your browser
+  Bookmark  http://127.0.0.1:22837
+  The link signs in one browser, once, within 5 minutes.
+
+  o open in browser · p sign in another device · r restart · q quit
+```
+
+On a desktop, the server opens the **Open** link in your browser, and the browser signs in. Over SSH, or on Linux without an X or Wayland display, it opens nothing, so open the link yourself. From another computer, forward the port first with `ssh -L 22837:127.0.0.1:22837 <host>`, then open the link there. `--no-open` keeps the browser closed. **Bookmark** is the address without the sign-in code, for a browser that already signed in.
+
+On Linux and macOS, the server reads these keys from its terminal:
+
+| Key | Action |
+|---|---|
+| `o` | Open a fresh sign-in link in your browser, or print it when this machine has no desktop |
+| `p` | Print links and a QR code that sign in [another device](#another-device), as `caudra serve pair` does |
+| `r` | [Restart](#restarting) the server |
+| `q` | [Stop](#stopping) the server |
+
+`Ctrl+C` stops the server too, and so does closing its terminal. To keep it running without a terminal, [start it at login](#start-at-login).
+
+The block uses colour unless `NO_COLOR` is set. Output to a pipe or a file gets plain lines, and the server then opens no browser and reads no keys:
+
 ```text
 Caudra server ready
   Local  http://127.0.0.1:22837/#code=Hk3…
 ```
 
-Open the link within five minutes to sign in. The server runs until you press `Ctrl+C`, close its terminal, send it `SIGTERM` on Linux or macOS, or call [`POST /api/shutdown`](#api). `Ctrl+C` first asks whether to restart it, as [Restarting](#restarting) describes.
+When a server already runs, `caudra serve` prints a fresh sign-in link for it and opens the link on a desktop, as [One server per user](#one-server-per-user) describes.
+
+### The sign-in page
+
+A browser that is not signed in shows **Sign in to Caudra**, with two commands to copy. `caudra serve` on the server's machine gives that machine's browser a fresh link. `caudra serve pair`, run on the same machine, signs in [another device](#another-device), such as a phone. When a link was already used or has expired, the page says so. When the server does not answer, the page says that too, and **Try again** checks again once you start the server. [Signing in](#signing-in) describes how links and sign-ins work.
+
+### First run
+
+Once the browser signs in, [Home](#home) shows **Getting started** with three steps:
+
+1. **Add a project folder** opens a folder picker on the server's machine.
+2. **Connect a model provider** signs in to a provider or saves a key. When the default model already has a credential, or needs none, this step starts out done.
+3. **Start your first session** moves to the prompt box. Type what you want done and press Enter, as [Chat](#chat) describes.
+
+The list goes away once all three steps are done. **Hide** dismisses it in this browser.
+
+In the TUI, [`/web`](/docs/commands/) opens the web UI in your browser, and starts `caudra serve` in the background when no server runs. On a machine without a desktop, it shows the link and an `ssh -L` command that forwards the port.
 
 ### Start at login
 
-`caudra serve install` replaces a running server and installs a service that runs as your user at login. Linux uses `~/.config/systemd/user/caudra-serve.service`. To keep serving after logout, run `loginctl enable-linger "$USER"`. On macOS, launchd loads `~/Library/LaunchAgents/ai.caudra.serve.plist`. Both services restart after a failure. Run `caudra serve uninstall` to stop and remove the service. Service installation is unavailable on Windows.
+`caudra serve install` replaces a running server and installs a service that runs as your user at login. Linux uses `~/.config/systemd/user/caudra-serve.service`. To keep serving after logout, run `loginctl enable-linger "$USER"`. On macOS, launchd loads `~/Library/LaunchAgents/ai.caudra.serve.plist`. Both services restart after a failure.
+
+The service prints no sign-in link. Once the service is installed, `caudra serve install` tells you to run `caudra serve` to sign in, which finds the running server, prints a link, and opens it in your browser. It also prints how to check the service, such as `systemctl --user status caudra-serve.service` and `journalctl --user -u caudra-serve.service` on Linux, or `launchctl print gui/$(id -u)/ai.caudra.serve` on macOS. Run `caudra serve uninstall` to stop and remove the service. Service installation is unavailable on Windows.
 
 ## One server per user
 
-Each [state directory](/docs/configuration/#directory-layout) has at most one server. A lock file in it decides which process serves, and `serve.json` beside it tells clients where that server listens. On Linux and macOS the server also listens on a Unix socket, `serve/socket` in the same directory. Only your user may enter the `serve` directory, so no other user can connect to the socket. Run `caudra serve` again while a server runs and it prints a fresh sign-in link for that server and its process ID, then exits:
+Each [state directory](/docs/configuration/#directory-layout) has at most one server. A lock file in it decides which process serves, and `serve.json` beside it tells clients where that server listens. On Linux and macOS the server also listens on a Unix socket, `serve/socket` in the same directory. Only your user may enter the `serve` directory, so no other user can connect to the socket. Run `caudra serve` again while a server runs and it prints a fresh sign-in link for that server and its process ID, opens the link in your browser on a desktop unless you pass `--no-open`, then exits:
 
 ```text
 Caudra server already running
@@ -118,7 +163,7 @@ The first interface is the one a phone most likely reaches. Tailscale comes firs
 
 It asks the running server for a sign-in code, as a second `caudra serve` does, and every link carries that code. The code works once, so only the first device that opens one of the links signs in. Run `caudra serve pair` again for the next device. When no server runs, it says so and exits with code 1. When the server listens on loopback only, or has no address another device can reach, it prints the loopback link and, on standard error, why no other device reaches the server and how to restart it on another address.
 
-A server started on an address beyond loopback prints a line for each interface but loopback when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them. In a terminal, the first interface's QR code follows. A line then names `caudra serve pair` for another interface's code, and the plain HTTP warning ends the block. A server on loopback only prints its own link's QR code instead:
+A server started on an address beyond loopback prints a line for each interface but loopback when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them. In a terminal, the first interface's QR code follows. A line then names `caudra serve pair` for another interface's code, and the plain HTTP warning ends the block. On loopback only, the server shows no QR code, because no other device reaches it. Output to a pipe or a file gets the block without a QR code:
 
 ```text
 Caudra server ready
@@ -212,7 +257,7 @@ Search shortcuts work while typing, and `Mod+Shift+L` works in the file editor. 
 
 The **Search everything** button opens the same palette as `Mod+K`. Its session results favor recent and frequent visits, recorded as layout data in this browser. **In messages** searches saved conversations across projects. While the server is still indexing them, it shows **Indexing messages…** and searches again until indexing finishes. **Docs** shows the five best sections of the [built-in docs](#built-in-docs). **Files** searches names in the current worktree. Without one, **Projects** lists the Git checkouts whose names match the query, and choosing one picks it as the sidebar does. Start a query with `>` to find an action, such as **Open Devices**, **Theme: Dark**, or **Effects: Reduced**. Arrow keys select a result and Enter opens it. On a phone, the palette fills the screen.
 
-The page follows the server through its [event stream](#events). When the server stops, a banner says that it is unreachable, and it clears once the server answers again. Open tabs stay as they were behind the banner. A chat keeps its place, and terminals, editors, and panels stay open and reconnect once the server is back. A restarted server keeps the browser signed in. When the browser was signed out, the tabs give way to a request to open a fresh sign-in link.
+The page follows the server through its [event stream](#events). When the server stops, a banner says that it is unreachable, and it clears once the server answers again. Open tabs stay as they were behind the banner. A chat keeps its place, and terminals, editors, and panels stay open and reconnect once the server is back. A restarted server keeps the browser signed in. When the browser was signed out, the tabs give way to [the sign-in page](#the-sign-in-page).
 
 Every path outside `/api` and `/auth` loads the app, so a link such as `/sessions/<id>` opens it directly. The script and stylesheet files under `/assets/` carry a hash of their contents in their names, so browsers keep them for a year without asking again. The browser checks the page itself with the server on every load, so an upgraded server takes effect on the next reload. A missing file under `/assets/` gets `404 Not Found`, as does an unknown route under `/api` or `/auth`.
 
@@ -1008,7 +1053,7 @@ Closing a terminal hangs up on its shell and everything the shell started, and k
 
 On Linux and macOS, each terminal runs in a small holder process and keeps running when the server stops. The next server on the same [state directory](/docs/configuration/#directory-layout) takes it back under the same id, shows its screen again from the last 2 MiB of output, and sends it your input again. That output starts outside any escape sequence, and the terminal first gets back the modes set before it, such as the alternate screen of a full-screen program, mouse reporting, and bracketed paste. A new terminal never reuses an id. Terminals keep running through a [restart](#restarting), `caudra serve --replace`, a stop by `SIGTERM`, `SIGHUP`, or [`POST /api/shutdown`](#api), a crash, and `kill -9`. Under systemd, a [login service](#start-at-login) starts the holders in a scope of their own, so they keep running when the service restarts or stops. When `systemd-run` is missing or fails, the server logs a warning, and those terminals end with the service. `caudra node` keeps its terminals the same way.
 
-`Ctrl+C` on `caudra serve` or `caudra node`, and `caudra serve uninstall`, stop on purpose. When they run in the foreground of a terminal, they ask `Keep 2 terminals running? [Y/n]`, counting the terminals whose shells still run, and Enter keeps them. Without a terminal to ask in, such as in a script or a background job, they close those terminals. A server that starts while the question waits takes the terminals over, and the answer then closes none of them. On `caudra serve`, `Ctrl+C` asks this only after you answer `n` to the [restart question](#restarting). A restart keeps every terminal without asking.
+`Ctrl+C` or `q` on `caudra serve`, `Ctrl+C` on `caudra node`, and `caudra serve uninstall` stop on purpose. When they run in the foreground of a terminal, they ask `Keep 2 terminals running? [Y/n]`, counting the terminals whose shells still run, and Enter keeps them. Without a terminal to ask in, such as in a script or a background job, they close those terminals. A server that starts while the question waits takes the terminals over, and the answer then closes none of them. A [restart](#restarting) keeps every terminal without asking.
 
 A shell that exits while no server runs keeps its exit status for up to 24 hours, so the next server shows its tab as **Exited**. A file that a program asked to [open](#open-files-from-a-terminal) while no server ran does not open after the restart. The holders keep their sockets and logs in `serve/terminals/` in the state directory, or `serve/node-terminals/` for `caudra node`. A holder deletes its log when it ends normally and keeps it after an error, and the next server deletes kept logs after 7 days. When a holder cannot start, the terminal runs inside the server and ends with it. When a holder starts but the server cannot connect to it, the server closes the holder and the terminal does not open. One server or `caudra node` at a time uses the holders of a state directory. Another `caudra node` on the same state directory logs a warning and runs its terminals inside itself, so they end when it stops. On Windows, stopping the server closes every terminal.
 
@@ -1949,7 +1994,7 @@ A rename needs the session closed. While a process has it open, the server inclu
 
 ## Stopping
 
-`Ctrl+C`, `SIGTERM`, `SIGHUP` (which closing the terminal sends), and `POST /api/shutdown` run the same stop. In a terminal, `Ctrl+C` first asks whether to [restart](#restarting). Windows has no `SIGTERM` or `SIGHUP`, so there the server stops on `Ctrl+C`, when you close its console window, or on the API call. The server stops accepting connections, removes `serve.json` while it still names this process, removes its socket, closes its port, gives open connections up to one second to finish, closes every chat and terminal socket, stops the sessions, lets go of the lock, and prints `Caudra server stopped` when its terminal is still open. While the sessions stop, the server closes the terminals that end with it, as [Terminals](#terminals) describes, and then finishes a worktree still being created or removed, which can take up to 12 minutes, and past a second it prints that it is finishing it. It starts no other creation or removal meanwhile. The `Ctrl+C` that stops the server, or on Linux and macOS a closed terminal, does not reach the git that does the work, or the hooks it runs. Press `Ctrl+C`, or send another stop signal, to stop without waiting. The server then kills that git and its hooks, and leaves the worktree as they left it. A hook that detaches into a session or process group of its own keeps running. What else the server is still doing, such as asking the TUIs what they do, then gets 3 seconds to finish, and the sessions get 10 seconds more to stop. In these cases the server prints which one happened, keeps the lock, and exits with an error:
+`Ctrl+C`, `q` in the server's terminal, `SIGTERM`, `SIGHUP` (which closing the terminal sends), and `POST /api/shutdown` run the same stop. Windows has no `SIGTERM` or `SIGHUP`, so there the server stops on `Ctrl+C`, when you close its console window, or on the API call. The server stops accepting connections, removes `serve.json` while it still names this process, removes its socket, closes its port, gives open connections up to one second to finish, closes every chat and terminal socket, stops the sessions, lets go of the lock, and prints `Caudra server stopped` when its terminal is still open. While the sessions stop, the server closes the terminals that end with it, as [Terminals](#terminals) describes, and then finishes a worktree still being created or removed, which can take up to 12 minutes, and past a second it prints that it is finishing it. It starts no other creation or removal meanwhile. The `Ctrl+C` that stops the server, or on Linux and macOS a closed terminal, does not reach the git that does the work, or the hooks it runs. Press `Ctrl+C`, or send another stop signal, to stop without waiting. The server then kills that git and its hooks, and leaves the worktree as they left it. A hook that detaches into a session or process group of its own keeps running. What else the server is still doing, such as asking the TUIs what they do, then gets 3 seconds to finish, and the sessions get 10 seconds more to stop. In these cases the server prints which one happened, keeps the lock, and exits with an error:
 
 - A worktree change, or a git it ran that outlived its time limit, is still running.
 - The server's other work is still running after its 3 seconds.
@@ -1966,11 +2011,11 @@ A restart stops the server as [Stopping](#stopping) describes, prints `Caudra se
 
 Three things restart the server:
 
-- `Ctrl+C` in its terminal asks `Restart the server once it stops? [Y/n]`. Enter restarts, and `n` only stops. A second `Ctrl+C` while the question waits stops without a restart. Without a terminal to ask in, `Ctrl+C` only stops.
+- `r` in its terminal, on Linux and macOS.
 - `caudra serve restart` asks the running server to restart, waits up to 60 seconds for the new server to answer, and prints its process ID and version. The server restarts itself, so the command may end with the terminal it ran in, which suits agents and scripts. It exits with an error when no server runs, the server refuses, or no new server answers in time.
 - **Restart server…** in the web UI's Settings menu or command palette asks first, then calls [`POST /api/restart`](#api).
 
-`SIGTERM`, `SIGHUP`, and `POST /api/shutdown` never restart. Before it stops for a restart, the server runs its binary with `--version`. When that fails or takes more than 5 seconds, the server refuses the restart and keeps serving. After `Ctrl+C` it prints why, the API answers `409 Conflict`, and `caudra serve restart` prints why and exits with an error. A stop that ends with an error still restarts, after printing the error. On Linux, when the binary cannot start after the stop, the process starts the binary it ran from instead, so the server comes back on the old version.
+`Ctrl+C`, `q`, `SIGTERM`, `SIGHUP`, and `POST /api/shutdown` never restart. Before it stops for a restart, the server runs its binary with `--version`. When that fails or takes more than 5 seconds, the server refuses the restart and keeps serving. After `r` it prints why, the API answers `409 Conflict`, and `caudra serve restart` prints why and exits with an error. A stop that ends with an error still restarts, after printing the error. On Linux, when the binary cannot start after the stop, the process starts the binary it ran from instead, so the server comes back on the old version.
 
 ## While the server runs
 
