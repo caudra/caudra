@@ -126,7 +126,7 @@ function IntervalRow({ name, value, range, estimate, interval }: { name: string;
 
 function ConfidenceSummary({ endpoint: e, points }: { endpoint: SpeedEndpoint; points: SpeedPoint[] }) {
   const { bands, rates, theta, spread } = e
-  const coverage = spread && spreadCoverage(points, spread)
+  const coverage = spreadCoverage(points, e)
   const responses = Math.round(e.effective_samples)
   return <section aria-label="Confidence" className="space-y-2 rounded-md border p-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -153,7 +153,8 @@ function ConfidenceSummary({ endpoint: e, points }: { endpoint: SpeedEndpoint; p
     </>}
     {spread && <p className="text-xs">
       For the fitted responses, the middle 80% of actual times differed from their estimates by {spreadText(spread)}.
-      {coverage && coverage.total > 0 && ` Of the responses shown with earlier estimates, ${coverage.inside.toLocaleString()} of ${coverage.total.toLocaleString()} fell in that range.`}
+      {e.reasoning_spread && points.some((p) => (p.reasoning ?? 0) > 0) && ` For responses that reasoned before answering, by ${spreadText(e.reasoning_spread)}.`}
+      {coverage.total > 0 && ` Of the responses shown with earlier estimates, ${coverage.inside.toLocaleString()} of ${coverage.total.toLocaleString()} fell in that range.`}
     </p>}
   </section>
 }

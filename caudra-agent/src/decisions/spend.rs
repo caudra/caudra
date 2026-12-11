@@ -136,6 +136,8 @@ impl SpeedTarget {
             reasoning: 0,
             predicted_ttft_us: None,
             predicted_total_us: None,
+            visible_bytes: None,
+            responses: 1,
         }
     }
 }

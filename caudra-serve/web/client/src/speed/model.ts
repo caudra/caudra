@@ -4,7 +4,7 @@ import type { SpeedEndpoint, SpeedInterval, SpeedPoint, SpeedTheta } from "@/spe
 const BAND_Z = 1.2815515655446004
 const MIN_SECONDS_PER_TOKEN = 1e-6
 type Covariance = SpeedEndpoint["covariance"]
-type Row = readonly [number, number, number, number, number, number, number]
+type Row = readonly [number, number, number, number, number, number, number, number, number]
 
 /** Seconds to the first visible token of `u` uncached tokens after `r` cached ones, after `h` hidden reasoning tokens. */
 export function ttft(t: SpeedTheta | null, u: number, r: number, h = 0) {
@@ -16,8 +16,8 @@ export function decodeTps(t: SpeedTheta | null, context: number) {
 }
 
 const dot = (a: readonly number[], b: readonly number[]) => a.reduce((sum, value, i) => sum + value * b[i]!, 0)
-const thetaRow = (t: SpeedTheta): Row => [t.overhead, t.prefill, t.prefill_context, t.cached, t.decode, t.decode_context, t.reasoning]
-const firstTokenRow = (u: number, r: number, h: number): Row => [1, u, u * (r + u / 2) / 1000, r, 0, h * (u + r + h / 2) / 1000, h]
+const thetaRow = (t: SpeedTheta): Row => [t.overhead, t.prefill, t.prefill_context, t.cached, t.decode, t.decode_context, t.reasoning, t.queue, t.shared_decode]
+const firstTokenRow = (u: number, r: number, h: number): Row => [1, u, u * (r + u / 2) / 1000, r, 0, h * (u + r + h / 2) / 1000, h, 0, 0]
 
 /** The 80% confidence interval of `row · θ` seconds: log-normal around a positive estimate, as the server computes it. */
 function secondsBand(t: SpeedTheta | null, covariance: Covariance, row: Row): SpeedInterval | null {
@@ -34,7 +34,7 @@ export function ttftBand(t: SpeedTheta | null, covariance: Covariance, u: number
 }
 
 export function decodeBand(t: SpeedTheta | null, covariance: Covariance, context: number) {
-  const seconds = secondsBand(t, covariance, [0, 0, 0, 0, 1, context / 1000, 0])
+  const seconds = secondsBand(t, covariance, [0, 0, 0, 0, 1, context / 1000, 0, 0, 0])
   return seconds && { low: 1 / Math.max(seconds.high, MIN_SECONDS_PER_TOKEN), high: 1 / Math.max(seconds.low, MIN_SECONDS_PER_TOKEN) }
 }
 
@@ -48,10 +48,16 @@ export function confidenceLevel(confidence: number) {
   return confidence >= 0.7 ? "High" : confidence >= 0.35 ? "Medium" : "Low"
 }
 
+type Spreads = Pick<SpeedEndpoint, "spread" | "reasoning_spread">
+
+/** The spread of a prediction for `point`: responses that reasoned first stray by their own. */
+export const spreadOf = (point: SpeedPoint, spreads: Spreads) => (point.reasoning ?? 0) > 0 ? spreads.reasoning_spread : spreads.spread
+
 /** Share of responses whose actual time fell within the spread of their prediction. */
-export function spreadCoverage(points: readonly SpeedPoint[], spread: { p10: number; p90: number }) {
-  const predicted = points.filter((p) => p.predicted_total_s !== null && p.predicted_total_s > 0)
+export function spreadCoverage(points: readonly SpeedPoint[], spreads: Spreads) {
+  const predicted = points.filter((p) => p.predicted_total_s !== null && p.predicted_total_s > 0 && spreadOf(p, spreads))
   const inside = predicted.filter((p) => {
+    const spread = spreadOf(p, spreads)!
     const ratio = p.total_s / p.predicted_total_s!
     return ratio >= spread.p10 && ratio <= spread.p90
   })

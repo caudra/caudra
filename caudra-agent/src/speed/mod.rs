@@ -28,14 +28,15 @@ use caudra_storage::StateDir;
 use caudra_storage::deferred::{self, DeferredRow};
 use caudra_storage::sessions::SessionError;
 use caudra_storage::speed_samples::{
-    EndpointKind, SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SAMPLE_UNSTREAMED, SampleOutcome,
-    SpeedEndpoint, SpeedReset, SpeedSample, SpeedSamples, StoredEndpoint,
+    EndpointKind, SAMPLE_PROMPT_PROGRESS, SAMPLE_RESENT, SampleOutcome, Shaped, SpeedEndpoint,
+    SpeedReset, SpeedSample, SpeedSamples, StoredEndpoint, THINNED_SAMPLES_PER_ENDPOINT, Thin,
+    thinning,
 };
 use flume::{Selector, Sender};
 
 pub use fit::{
     Bands, Covariance, EndpointSpeed, Interval, MAX_FIT_SAMPLES, Prediction, Request, SamplePoint,
-    SpeedEstimate, SpeedStatus, Spread, Theta, prior_for, sample_point, summarize,
+    SpeedEstimate, SpeedStatus, Spread, Theta, prior_for, summarize,
 };
 
 const THREAD_NAME: &str = "speed-models";
@@ -101,10 +102,30 @@ impl Tracked {
 
     fn push(&mut self, sample: SpeedSample, now_ms: u64, half_life: Duration) {
         self.samples.push_back(sample);
-        while self.samples.len() > MAX_FIT_SAMPLES {
-            self.samples.pop_front();
+        if self.samples.len() > MAX_FIT_SAMPLES {
+            self.thin();
         }
         self.refit(now_ms, half_life);
+    }
+
+    /// Thins the samples as the state database thins its own.
+    fn thin(&mut self) {
+        let shapes: Vec<Shaped> = self.samples.iter().map(Shaped::of).collect();
+        let mut kept = vec![true; shapes.len()];
+        for step in thinning(&shapes, THINNED_SAMPLES_PER_ENDPOINT) {
+            let gone = match step {
+                Thin::Merge { from, into } => {
+                    let responses = self.samples[from].responses;
+                    let survivor = &mut self.samples[into];
+                    survivor.responses = survivor.responses.saturating_add(responses);
+                    from
+                }
+                Thin::Drop(index) => index,
+            };
+            kept[gone] = false;
+        }
+        let mut kept = kept.into_iter();
+        self.samples.retain(|_| kept.next().unwrap_or(true));
     }
 
     /// Drops the samples recorded until `cutoff_ms`.
@@ -248,7 +269,7 @@ impl SpeedModels {
         let tracked = self.tracked(&sample.endpoint, now_ms);
         let mut tracked = lock(&tracked);
         if sample.outcome == SampleOutcome::Completed
-            && let Some(prediction) = tracked.speed.predict(&request_of(&sample))
+            && let Some(prediction) = tracked.speed.predict(&tracked.speed.request_of(&sample))
         {
             sample.predicted_ttft_us = Some(micros(prediction.ttft));
             sample.predicted_total_us = Some(micros(prediction.total));
@@ -397,23 +418,6 @@ fn borrowed(key: &SpeedEndpoint, prior: &Theta, now_ms: u64, half_life: Duration
     }
 }
 
-/// What the fit is asked to expect of `sample`: a reply that arrived whole
-/// is all prompt work.
-fn request_of(sample: &SpeedSample) -> Request {
-    let reasoning = sample.reasoning.min(sample.output);
-    let streamed = sample.flags & SAMPLE_UNSTREAMED == 0;
-    Request {
-        uncached: sample.input.saturating_add(sample.cache_write),
-        cached: sample.cache_read,
-        expected_output: if streamed {
-            sample.output - reasoning
-        } else {
-            0
-        },
-        expected_reasoning: if streamed { reasoning } else { 0 },
-    }
-}
-
 /// The stored form of a timed endpoint. The tier stays empty: a
 /// credential's quota health changes with time and says nothing of speed.
 pub fn endpoint_key(endpoint: &TimedEndpoint) -> SpeedEndpoint {
@@ -463,6 +467,8 @@ fn sample_of(timing: &ResponseTiming, now_ms: u64) -> SpeedSample {
         reasoning: usage.reasoning,
         predicted_ttft_us: None,
         predicted_total_us: None,
+        visible_bytes: Some(timing.visible_bytes),
+        responses: 1,
     }
 }
 
@@ -497,7 +503,7 @@ mod tests {
 
     use super::{
         MAX_FIT_SAMPLES, RESET_POLL_MS, Request, SpeedModels, SpeedStatus, StoredSpeed,
-        endpoint_key, fit_stored, sample_of, stored_speeds,
+        THINNED_SAMPLES_PER_ENDPOINT, Tracked, endpoint_key, fit_stored, sample_of, stored_speeds,
     };
 
     const HALF_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -515,7 +521,9 @@ mod tests {
         cached: 10_000,
         expected_output: 300,
         expected_reasoning: 0,
+        concurrent: 0,
     };
+    const VISIBLE_BYTES_PER_TOKEN: u64 = 4;
 
     fn state() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -551,6 +559,7 @@ mod tests {
             done: last,
             content_events: u32::try_from(output).unwrap(),
             thinking_bytes: 0,
+            visible_bytes: output * VISIBLE_BYTES_PER_TOKEN,
             heads: 1,
             prompt_progress: false,
             in_flight: 1,
@@ -718,6 +727,36 @@ mod tests {
             .map(|store| store.endpoints().unwrap().len())
             .unwrap_or_default();
         assert_eq!(stored, usize::from(kept));
+    }
+
+    #[test]
+    fn a_full_endpoint_merges_alike_samples_and_keeps_their_responses() {
+        let sample = sample_of(&timing(0), START_MS);
+        let full: Vec<SpeedSample> = (0..MAX_FIT_SAMPLES as u64)
+            .map(|offset| SpeedSample {
+                recorded_at_ms: START_MS + offset,
+                ..sample.clone()
+            })
+            .collect();
+        let now_ms = START_MS + MAX_FIT_SAMPLES as u64;
+        let mut tracked = Tracked::loaded(full, now_ms, HALF_LIFE);
+
+        tracked.push(
+            SpeedSample {
+                recorded_at_ms: now_ms,
+                ..sample
+            },
+            now_ms,
+            HALF_LIFE,
+        );
+        assert_eq!(tracked.samples.len(), THINNED_SAMPLES_PER_ENDPOINT);
+        let responses: u64 = tracked
+            .samples
+            .iter()
+            .map(|sample| u64::from(sample.responses))
+            .sum();
+        assert_eq!(responses, MAX_FIT_SAMPLES as u64 + 1);
+        assert_eq!(tracked.samples.back().unwrap().recorded_at_ms, now_ms);
     }
 
     #[test]

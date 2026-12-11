@@ -591,9 +591,9 @@ caudra models speed reset <ENDPOINT_ID>
 caudra models speed reset --all
 ```
 
-Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size, after the typical hidden reasoning. The range in parentheses after a value, such as `0.20s (0.11–0.38)`, is its 80% confidence interval, which narrows as responses arrive. Spread estimates the 10th and 90th percentiles of actual total time as multiples of the prediction, from recent responses. It is no promise about the next one.
+Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size, after the typical hidden reasoning. The range in parentheses after a value, such as `0.20s (0.11–0.38)`, is its 80% confidence interval, which narrows as responses arrive. Spread gives the 10th and 90th percentiles of actual total time as multiples of the prediction made before each recent response that did not reason first. It is no promise about the next one. `--json` adds `reasoning_spread` for responses that did.
 
-A failed or cancelled response counts only toward the overhead. A response that was sent again, or that waited behind other open requests to the same endpoint, does not change the rates.
+A failed or cancelled response counts only toward the overhead. A response that was sent again does not change the rates. One sent while other requests to the same endpoint were open teaches the estimate how long a request waits behind them.
 
 `prior` means the estimate comes from comparable endpoints. `buffered` means recent responses arrived in batches instead of streaming. To delete measurements, pass the ID from the table or use `--all`.
 
