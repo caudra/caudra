@@ -770,7 +770,7 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
   } finally { await app.close() }
 })
 
-test("browser download asks for consent and shows progress without downloading", async ({
+test("a browser tab with no browser downloads full Chrome and shows progress", async ({
   page
 }, info) => {
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -803,15 +803,11 @@ test("browser download asks for consent and shows progress without downloading",
   await signIn(page, runtime)
   await newBrowserTab(page, info.project.name === "phone")
   await expect(page.getByRole("heading", { name: "No browser found" })).toBeVisible()
-  expect(consent).toBeNull()
-  await page.getByText("Download options", { exact: true }).click()
-  await page.getByRole("radio", { name: "Full Chrome, includes DevTools" }).check()
-  await page.getByRole("button", { name: "Download browser", exact: true }).click()
+  await expect.poll(() => consent).toEqual({ flavor: "full", consent: true })
   await expect(page.getByRole("progressbar", { name: "Browser download" })).toHaveAttribute(
     "value",
     "10485760"
   )
-  expect(consent).toEqual({ flavor: "full", consent: true })
   await expect(page.getByRole("button", { name: "Installing browser…" })).toBeDisabled()
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `browser-install-${info.project.name}.png`),

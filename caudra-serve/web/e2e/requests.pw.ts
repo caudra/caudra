@@ -70,6 +70,7 @@ test("an idle page asks the server nothing it is told", async ({ page }, info) =
       },
     })
   )
+  await page.route("**/api/n/self/browser/install", (route) => route.fulfill({ status: 202, json: { state: "resolving" } }))
   const session = await openSession(page, runtime, root)
   const phone = info.project.name === "phone"
   const workspace = page.getByRole("navigation", { name: "Workspace", exact: true })

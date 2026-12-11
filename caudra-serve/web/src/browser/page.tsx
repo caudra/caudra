@@ -29,6 +29,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSepar
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useQuietState } from "#web/hooks/use-quiet-state"
 import { useApp } from "@/store"
+import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { randomId } from "@/lib/random-id"
 import type { ConnectionState } from "./connection"
@@ -72,6 +73,8 @@ const CONNECTION: Record<Exclude<ConnectionState, "live"> | "paused", string> = 
   failed: "Disconnected",
   paused: "Paused"
 }
+const DEFAULT_FLAVOR: Flavor = "full"
+const CONFLICT = 409
 const OPENING = "The tab is still opening."
 const AGENT_TAB = "The agent is using this tab. Take over first."
 const NO_BACK = "This tab has no earlier page."
@@ -794,11 +797,29 @@ function InstallBrowser({
   refresh,
   setError
 }: Pick<BrowserSession, "client" | "refresh" | "setError"> & { status: BrowserStatus }) {
-  const [flavor, setFlavor] = useState<Flavor>("headlessShell")
+  const [flavor, setFlavor] = useState<Flavor>(DEFAULT_FLAVOR)
   const [submitting, setSubmitting] = useState(false)
+  const started = useRef(false)
   const progress = status.install
   const busy = submitting || installing(progress)
   const progressMessage = progressText(progress)
+  const start = async (chosen: Flavor) => {
+    setSubmitting(true)
+    try {
+      await client.install(chosen)
+      refresh()
+    } catch (error) {
+      if (error instanceof Refused && error.status === CONFLICT) refresh()
+      else setError(errorMessage(error))
+    }
+    setSubmitting(false)
+  }
+  const startOnOpen = useEffectEvent(() => {
+    if (started.current || progress.state !== "idle") return
+    started.current = true
+    void start(DEFAULT_FLAVOR)
+  })
+  useEffect(() => startOnOpen(), [])
   return (
     <div className="browser-install">
       <h2 className="flex items-center gap-2"><GlobeIcon aria-hidden />No browser found</h2>
@@ -830,16 +851,7 @@ function InstallBrowser({
       <button
         className="browser-button border"
         disabled={busy}
-        onClick={async () => {
-          setSubmitting(true)
-          try {
-            await client.install(flavor)
-            refresh()
-          } catch (error) {
-            setError(errorMessage(error))
-          }
-          setSubmitting(false)
-        }}
+        onClick={() => void start(flavor)}
       >
         {busy ? "Installing browser…" : "Download browser"}
       </button>

@@ -109,7 +109,7 @@ export function browserClient(
     /** A link that saves finished download `guid`, which the page's own download opens. */
     downloadLink: async (guid: string) =>
       downloadTicketSchema.parse(await (await send(`${prefix}downloads/${encodeURIComponent(guid)}/ticket`, { method: "POST" })).json()).url,
-    /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
+    /** Downloads Chrome for Testing. Call it only from the user's own action in the browser panel. */
     install: async (flavor: Flavor) =>
       installProgressSchema.parse(await (await post(`${browser}/install`, { flavor, consent: true })).json()),
     /** The DevTools frontend for `tab`, to load in an iframe sandboxed without `allow-same-origin`. */
