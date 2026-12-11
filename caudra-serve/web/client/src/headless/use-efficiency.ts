@@ -41,7 +41,7 @@ async function readNode(state: AppState, { node, label, skipped }: CredentialsSo
   if (skipped) return unavailable(skipped)
   try {
     if (!(await state.settingsClient.operations(node, signal)).includes(READ_OPERATION)) return unavailable(EFFICIENCY_UNSUPPORTED, true)
-    const to = Math.floor(Date.now() / MS_PER_SECOND)
+    const to = Math.ceil(Date.now() / MS_PER_SECOND)
     const { tasks, truncated, judge } = await state.efficiencyClient.report(node, { from: rangeStart(range, to, browserZone()), to, kind, project }, signal)
     return { node, label, problem: null, unsupported: false, tasks, truncated, judge }
   } catch (cause) {
