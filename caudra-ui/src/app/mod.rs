@@ -6567,6 +6567,7 @@ impl App {
                 NOW_ARG => vec![Action::MoveToServer(ReleaseWhen::Now)],
                 _ => self.flash_usage(MOVE_TO_SERVER_USAGE),
             },
+            "/web" => vec![Action::OpenWeb],
             "/compact" => {
                 if self.status == Status::Streaming {
                     self.queue_compact();

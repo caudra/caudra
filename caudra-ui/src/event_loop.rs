@@ -34,6 +34,7 @@ mod root_mcp;
 mod tab_saves;
 mod vacate_hook;
 mod watch;
+mod web;
 mod worktree_removal;
 
 pub use attach::{Access, AttachLister, ServerMover, SessionAddress, TabAttacher};
@@ -56,6 +57,8 @@ use tab_saves::{CdSaves, Landing, TabSaves};
 use vacate_hook::{TabVacateHook, VacateAsk, VacateAsks};
 pub use watch::{CommissionDesk, DeskError, OwnerCommission};
 use watch::{Placed, Steered};
+pub use web::WebOpener;
+use web::{Web, WebOpened};
 use worktree_removal::{
     LocalRemoval, Progress as RemovalProgress, REMOVAL_UNDER_WAY, refuse_open_elsewhere, works_in,
 };
@@ -395,6 +398,8 @@ pub struct EventLoopParams {
     /// Hands tabs' sessions to the server of this state directory, `None` while this process
     /// links to no hub.
     pub mover: Option<ServerMover>,
+    /// Opens the web UI for `/web`, `None` where this process cannot start a server.
+    pub web: Option<WebOpener>,
     /// Reaches the commissions of the hub this machine's server runs, as their owner.
     pub commission_desk: Option<Arc<dyn CommissionDesk>>,
     /// The sessions to attach remote tabs to once the loop starts.
@@ -1417,6 +1422,7 @@ fn prepare_session_for_runtime(
 struct SpawnCtx {
     opener: TabOpener,
     attachments: Attachments,
+    web: Web,
     peer_host: Option<Arc<PeerHost>>,
     /// Lists every session with what it does, messaging or not.
     status_host: Option<Arc<PeerHost>>,
@@ -2309,6 +2315,7 @@ enum Wake {
     OpeningPrompt(OpeningPrompt),
     Attached(Box<Attached>),
     Moved(Moved),
+    WebOpened(WebOpened),
     ForkedOnHost(Box<ForkedOnHost>),
     ImplementedOnHost(Box<ImplementedOnHost>),
     Listed(Box<Listed>),
@@ -2507,6 +2514,7 @@ impl<'t> EventLoop<'t> {
             attacher,
             lister,
             mover,
+            web,
             commission_desk,
             attach,
             models_listed,
@@ -2620,6 +2628,7 @@ impl<'t> EventLoop<'t> {
         let mut ctx = SpawnCtx {
             opener,
             attachments: Attachments::new(attacher, lister, mover).with_desk(commission_desk),
+            web: Web::new(web),
             status_host: peer_host.clone(),
             peer_host: peer_host.filter(|host| {
                 host.messaging() && config.features.enabled(Feature::AgentMessaging)
@@ -3077,6 +3086,7 @@ impl<'t> EventLoop<'t> {
                 res.ok().map(|attached| Wake::Attached(Box::new(attached)))
             });
             sel = sel.recv(&self.ctx.attachments.moved, |res| res.ok().map(Wake::Moved));
+            sel = sel.recv(&self.ctx.web.opened, |res| res.ok().map(Wake::WebOpened));
             sel = sel.recv(&self.ctx.attachments.forked, |res| {
                 res.ok().map(|forked| Wake::ForkedOnHost(Box::new(forked)))
             });
@@ -3195,6 +3205,7 @@ impl<'t> EventLoop<'t> {
             Wake::OpeningPrompt(opening) => self.name_session(opening),
             Wake::Attached(attached) => self.land_attachment(*attached),
             Wake::Moved(moved) => self.land_move(moved),
+            Wake::WebOpened(opened) => self.land_web(opened),
             Wake::ForkedOnHost(forked) => self.land_host_fork(*forked),
             Wake::ImplementedOnHost(implemented) => self.land_host_implementation(*implemented),
             Wake::Listed(listed) => self.land_listed(*listed),
@@ -5588,6 +5599,7 @@ impl<'t> EventLoop<'t> {
             Action::WatchCommission(request) => self.watch_commission(idx, *request),
             Action::SteerCommission(steer) => self.steer_commission(idx, steer),
             Action::MoveToServer(when) => self.move_to_server(idx, when),
+            Action::OpenWeb => self.open_web(idx),
             Action::ChangeModel(spec) => {
                 match self.apply_own(idx, |reply| ControlRequest::SetModel { spec, reply }) {
                     Ok(_) => self.adopt_default_model(idx),
@@ -6636,6 +6648,7 @@ mod tests {
         SpawnCtx {
             opener: test_host::opener(source.storage.clone(), test_model()),
             attachments: Attachments::new(None, None, None),
+            web: Web::new(None),
             peer_host: None,
             status_host: None,
             storage: source.storage.clone(),

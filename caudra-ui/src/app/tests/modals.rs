@@ -5,6 +5,7 @@ use test_case::test_case;
 
 const PEER_TOPICS_COMMAND: &str = "/topics subscribe ci.*";
 const PAIR_PHONE: &str = "/pair-phone";
+const WEB: &str = "/web";
 const SETUP_PHONE: &str = "caudra mobile setup";
 const QR_ROW: &str = "▄▄▀▀▄▄";
 
@@ -634,6 +635,22 @@ fn moving_to_the_server_waits_for_idle_unless_told_now(command: &str, when: Opti
             assert_eq!(app.status_bar.flash_text(), Some(MOVE_TO_SERVER_USAGE));
         }
     }
+}
+
+#[test]
+fn web_is_a_builtin_the_palette_offers_and_opens_the_web_ui() {
+    let mut app = test_app();
+    assert!(BUILTIN_COMMANDS.iter().any(|command| command.name == WEB));
+    assert!(
+        app.command_palette
+            .rows(false)
+            .into_iter()
+            .any(|row| row.name == WEB)
+    );
+    assert!(matches!(
+        type_and_submit(&mut app, WEB).as_slice(),
+        [Action::OpenWeb]
+    ));
 }
 
 #[test_case(None, SETUP_PHONE; "no_server")]

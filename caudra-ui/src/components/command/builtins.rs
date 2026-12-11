@@ -676,4 +676,5 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         LEAF,
     ),
     BuiltinCommand::new("/pair-phone", "Show a QR code to sign the mobile app in", LEAF),
+    BuiltinCommand::new("/web", "Open the web UI in your browser", LEAF),
 ];

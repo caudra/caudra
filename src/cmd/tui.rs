@@ -72,6 +72,7 @@ use crate::startup::project_notices;
 use crate::update::{self, Updated};
 
 mod linked;
+mod web;
 
 const LOGIN_PLACEHOLDER_PROVIDER: &str = "anthropic";
 const LOGIN_PLACEHOLDER_UNAVAILABLE: &str = "built-in login placeholder provider is not registered";
@@ -1759,6 +1760,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 attacher,
                 lister,
                 mover,
+                web: Some(web::opener(invoked.clone())),
                 commission_desk: Some(OwnerDesk::shared(storage.clone())),
                 attach: std::mem::take(&mut attach),
                 models_listed,

@@ -90,6 +90,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/restart` |  | Start Caudra again on these sessions with the same flags, such as on a new build |  |  |
 | `/workbench` |  | Open the file explorer, editor and source control view |  |  |
 | `/pair-phone` |  | Show a QR code to sign the mobile app in |  |  |
+| `/web` |  | Open the web UI in your browser |  |  |
 
 ## Resuming after an interruption
 
