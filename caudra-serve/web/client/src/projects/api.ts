@@ -268,13 +268,28 @@ const foldersSchema = z.object({
 /** One folder of a machine, its subfolders, and where a browser of them starts. */
 export type Folders = z.infer<typeof foldersSchema>
 
+const missingSchema = z.object({ missing: z.string() })
+
+/** The folder a refused listing names as not there yet, which may be created, else null. */
+export function missingOf(error: unknown): string | null {
+  if (!(error instanceof Refused)) return null
+  return missingSchema.safeParse(error.details).data?.missing ?? null
+}
+
+export interface AddOptions {
+  /** Makes the folder a git repository first, unless one holds it. */
+  git?: boolean
+}
+
 export interface ProjectsApi {
   clone: (request: CloneRequest) => Promise<Project>
   cancelClone: (id: string) => Promise<void>
   list: () => Promise<Project[]>
-  add: (path: string) => Promise<Project>
+  add: (path: string, options?: AddOptions) => Promise<Project>
   /** The subfolders of `path`, or of the machine's home or first root when absent. */
   folders: (path: string | undefined, hidden: boolean) => Promise<Folders>
+  /** Creates `path` and the folders missing above it, and lists it. */
+  createFolder: (path: string) => Promise<Folders>
   /** Hides the project, archives its sessions, and closes its sessions, terminals and browser. */
   remove: (projectId: string) => Promise<void>
   /** A worktree on `branch`, or on a branch named for it when empty. */
@@ -301,11 +316,12 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
     clone: async request => placed(await post(`${projectsPath(node)}/clone`, request), node),
     cancelClone: async id => { await send(`${projectsPath(node)}/clone/${encodeURIComponent(id)}`, { method: "DELETE" }) },
     list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node)),
-    add: async (path) => placed(await post(projectsPath(node), { path }), node),
+    add: async (path, options) => placed(await post(projectsPath(node), { path, ...(options?.git ? { git: true } : {}) }), node),
     folders: async (path, hidden) => {
       const query = new URLSearchParams({ ...(path === undefined ? {} : { path }), hidden: String(hidden) })
       return foldersSchema.parse(await (await send(`${foldersPath(node)}?${query}`)).json())
     },
+    createFolder: async (path) => foldersSchema.parse(await post(foldersPath(node), { path })),
     remove: async (projectId) => {
       await send(projectPath(projectId, node), { method: "DELETE" })
     },

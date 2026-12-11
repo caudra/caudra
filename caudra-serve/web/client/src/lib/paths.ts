@@ -31,6 +31,41 @@ export function parentPath(path: string): string | null {
   return folderCrumbs(path).at(-2)?.path ?? null
 }
 
+/** The folder typed `path` names before its last separator, the top itself when that is
+ * the only one, and what follows that separator. Null without a separator. */
+export function splitTyped(path: string): { folder: string; partial: string } | null {
+  const separator = separatorOf(path)
+  const at = path.lastIndexOf(separator)
+  if (at < 0) return null
+  const head = path.slice(0, at + 1)
+  const top = head === "/" || /^[A-Za-z]:\\$/.test(head)
+  return { folder: top ? head : path.slice(0, at), partial: path.slice(at + 1) }
+}
+
+/** What Tab makes of typed `path` with `names` the folders inside `folder`, the folder
+ * it names before its last separator: the one name its last part starts, with a
+ * separator after it, and that folder to open, else as much more as every name it
+ * starts shares, matching case first, then ignoring it. Null when that adds nothing. */
+export function completePath(path: string, folder: string, names: readonly string[]): { path: string; opens: string | null } | null {
+  const partial = splitTyped(path)?.partial
+  if (partial === undefined) return null
+  const exact = names.filter((name) => name.startsWith(partial))
+  const lower = partial.toLowerCase()
+  const matches = exact.length > 0 ? exact : names.filter((name) => name.toLowerCase().startsWith(lower))
+  const [first, ...rest] = matches
+  if (first === undefined) return null
+  if (rest.length === 0) {
+    const opens = childPath(folder, first)
+    return { path: `${opens}${separatorOf(folder)}`, opens }
+  }
+  const fold = (text: string) => (exact.length > 0 ? text : text.toLowerCase())
+  let shared = first.length
+  for (const name of rest) {
+    while (fold(name.slice(0, shared)) !== fold(first.slice(0, shared))) shared--
+  }
+  return shared > partial.length ? { path: childPath(folder, first.slice(0, shared)), opens: null } : null
+}
+
 /** Whether `path` is `root` or lies under it, both spelled with `/`. */
 export function within(root: string, path: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`)

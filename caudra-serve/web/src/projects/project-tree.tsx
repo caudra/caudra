@@ -78,7 +78,7 @@ export const NEW_CHAT = "New session"
 export const REMOVE = "Remove"
 export const OPEN_BOARD = "Open board"
 const LISTING_PROJECTS = "Listing projects…"
-const ADD = "Add"
+export const ADD = "Add"
 const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
@@ -506,6 +506,12 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const [cloning, setCloning] = useState<string | null>(null)
   const own = node === SELF_NODE
   const addingRow = refusalRow(ADDING, node)
+  const listedRows = new Map(
+    (projects ?? []).flatMap((project) => [
+      ...(project.worktrees ?? []).map((tree) => [tree.root, worktreeGroup(tree)] as const),
+      [project.root, projectGroup(project)] as const,
+    ])
+  )
   return (
     <SidebarGroup data-testid="machine-projects" data-node={node}>
       <SidebarGroupLabel>{heading}</SidebarGroupLabel>
@@ -521,8 +527,15 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
             node={node}
             title={ADD_PROJECT}
             action={ADD}
-            pick={async (path) => {
-              if (await addProject(path, node)) return null
+            offerGit
+            isListed={(path) => listedRows.has(path)}
+            pick={async (path, git) => {
+              const listed = listedRows.get(path)
+              if (listed !== undefined) {
+                pick(listed)
+                return null
+              }
+              if (await addProject(path, node, { git })) return null
               const refused = store.getState().refusals[addingRow] ?? null
               store.getState().dismissRefusal(addingRow)
               return refused
@@ -546,7 +559,15 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         ) : projects === null ? (
           reachable && <Note text={LISTING_PROJECTS} />
         ) : projects.length === 0 && (alone || !own) ? (
-          <Note text={NO_PROJECTS} />
+          <div className="flex flex-col gap-2">
+            <Note text={NO_PROJECTS} />
+            {reachable && (
+              <Button type="button" variant="outline" size="sm" className="mx-2 self-start pointer-coarse:min-h-11" onClick={() => setAdding(true)} data-testid="add-project-empty">
+                <PlusIcon />
+                {ADD_PROJECT}
+              </Button>
+            )}
+          </div>
         ) : (
           <SidebarMenu data-testid="projects">
             {own && all && (

@@ -116,6 +116,8 @@ const ADD_PROJECT_BUTTON = '[data-testid="add-project"]'
 const FOLDER_PICKER = '[data-testid="folder-picker"]'
 const FOLDER_ROW = '[data-testid="folder-row"]'
 const FOLDER_PICK = '[data-testid="folder-pick"]'
+const FOLDER_ROW_ACTION = '[data-testid="folder-row-action"]'
+const ADD_PROJECT_EMPTY = '[data-testid="add-project-empty"]'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -373,6 +375,30 @@ test("a folder the server refuses to add keeps the browser open and says why the
 
   expect(document.querySelector(`${FOLDER_PICKER} [role="alert"]`)?.textContent).toBe(NOT_A_DIRECTORY)
   expect(container.querySelector(REFUSAL)).toBeNull()
+})
+
+test("with no projects, the sidebar offers Add project, which opens the folder browser", async () => {
+  const { container } = await shown([])
+
+  click(container, ADD_PROJECT_EMPTY)
+  await settle()
+
+  expect(document.querySelector(FOLDER_PICKER)).not.toBeNull()
+})
+
+test("a listed project opens from the folder browser without asking the server to add it", async () => {
+  const { store, container, changes } = await shown([NOT_GIT])
+  expect(container.querySelector(ADD_PROJECT_EMPTY)).toBeNull()
+
+  click(container, ADD_PROJECT_BUTTON)
+  await settle()
+  expect(document.querySelector(FOLDER_ROW)?.hasAttribute("data-listed")).toBe(true)
+  click(document.body, FOLDER_ROW_ACTION)
+  await settle()
+
+  expect(changes()).toEqual([])
+  expect(store.getState().group).toEqual(projectGroup(NOT_GIT))
+  expect(document.querySelector(FOLDER_PICKER)).toBeNull()
 })
 
 test("a new worktree is created on its branch, picked, and opens a chat there", async () => {
