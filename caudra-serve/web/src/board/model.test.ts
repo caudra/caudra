@@ -5,7 +5,7 @@ import type { ListedSession } from "@/sessions/api"
 import type { Board, BoardCard, BoardLane } from "@/board/api"
 import { boardInstruction, cardDraft, launchDraft } from "@/board/launch"
 import {
-  BOARD_READ_TRIES, boardLabels, boardRepositories, boardSessions, changeRequestRef, commitGroups, checkoutNameAt, checkoutSessions, dropPlace, filtering,
+  BOARD_READ_TRIES, boardLabels, boardRepositories, boardSessions, bulkChanged, changeRequestRef, commitGroups, checkoutNameAt, checkoutSessions, dropPlace, filtering,
   LABEL_TONES, labelSuggestions, labelTone, movedCard, movedLane, NO_FILTER, readAgain, shows, stepPlace, withLabel,
 } from "./model"
 
@@ -126,6 +126,33 @@ describe("movedCard", () => {
   test("goes into an empty lane", () => {
     const board = { ...BOARD, lanes: [...BOARD.lanes, { id: "new", name: "New", done: false }] }
     expect(order(movedCard(board, "a", "new", {})).at(-1)).toBe("a:new")
+  })
+})
+
+describe("bulkChanged", () => {
+  const order = (board: Board) => board.cards.map(item => `${item.id}:${item.lane}`)
+
+  test("moves cards to the end of a lane in the order given, leaving those already there", () => {
+    expect(order(bulkChanged(BOARD, ["b", "c", "a"], { action: "move", lane: DONE }))).toEqual(["c:done", "b:done", "a:done"])
+  })
+
+  test("adds a label once and removes it", () => {
+    const board = { ...BOARD, cards: [card("a", TODO, { labels: ["bug"] }), card("b", TODO)] }
+    const added = bulkChanged(board, ["a", "b"], { action: "addLabel", label: " bug " })
+    expect(added.cards.map(item => item.labels)).toEqual([["bug"], ["bug"]])
+    expect(bulkChanged(added, ["a"], { action: "removeLabel", label: "bug" }).cards.map(item => item.labels)).toEqual([[], ["bug"]])
+  })
+
+  test("archives keeping an earlier archive time, and restores", () => {
+    const board = { ...BOARD, cards: [card("a", TODO, { archivedAt: 5 }), card("b", TODO)] }
+    const archived = bulkChanged(board, ["a", "b"], { action: "archive" })
+    expect(archived.cards[0]!.archivedAt).toBe(5)
+    expect(archived.cards[1]!.archivedAt).not.toBeNull()
+    expect(bulkChanged(archived, ["a", "b"], { action: "unarchive" }).cards.map(item => item.archivedAt)).toEqual([null, null])
+  })
+
+  test("deletes only the chosen cards", () => {
+    expect(order(bulkChanged(BOARD, ["a", "c"], { action: "delete" }))).toEqual(["b:todo"])
   })
 })
 

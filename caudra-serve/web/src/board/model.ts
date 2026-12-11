@@ -1,7 +1,7 @@
 import type { SessionStatus } from "@/events/stream"
 import { checkoutAt, worktreeName, type Project, type Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import type { Board, BoardCard, CardCommit, CardSession, Place } from "@/board/api"
+import type { Board, BoardCard, BulkAction, CardCommit, CardSession, Place } from "@/board/api"
 
 /** Chip colours from the theme's chart palette, so labels read in light and dark themes. */
 export const LABEL_TONES = [
@@ -197,6 +197,31 @@ export function movedLane(board: Board, lane: string, place: Place): Board {
 export function withLabel(labels: string[], label: string): string[] {
   const trimmed = label.trim()
   return trimmed === "" || labels.includes(trimmed) ? labels : [...labels, trimmed]
+}
+
+/** The board once `action` changed `cards`, to show until the server answers. */
+export function bulkChanged(board: Board, cards: string[], action: BulkAction): Board {
+  const chosen = new Set(cards)
+  if (action.action === "delete") return { ...board, cards: board.cards.filter(card => !chosen.has(card.id)) }
+  if (action.action === "move") {
+    const byId = new Map(board.cards.map(card => [card.id, card]))
+    const moving = [...chosen].flatMap(id => {
+      const card = byId.get(id)
+      return card === undefined || card.lane === action.lane ? [] : [{ ...card, lane: action.lane }]
+    })
+    const moved = new Set(moving.map(card => card.id))
+    const rest = board.cards.filter(card => !moved.has(card.id))
+    const last = rest.findLastIndex(card => card.lane === action.lane)
+    const at = last < 0 ? rest.length : last + 1
+    return { ...board, cards: [...rest.slice(0, at), ...moving, ...rest.slice(at)] }
+  }
+  const now = Date.now()
+  const changed = (card: BoardCard): BoardCard => {
+    if (action.action === "addLabel") return { ...card, labels: withLabel(card.labels, action.label) }
+    if (action.action === "removeLabel") return { ...card, labels: card.labels.filter(label => label !== action.label.trim()) }
+    return { ...card, archivedAt: action.action === "archive" ? card.archivedAt ?? now : null }
+  }
+  return { ...board, cards: board.cards.map(card => chosen.has(card.id) ? changed(card) : card) }
 }
 
 /** The commits a session linked to a card made, newest first. */
