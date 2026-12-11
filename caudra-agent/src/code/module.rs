@@ -546,6 +546,8 @@ mod tests {
         "browser.capture_start",
         "browser.capture_stop",
         "browser.measure",
+        "browser.memory",
+        "browser.heap_snapshot",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

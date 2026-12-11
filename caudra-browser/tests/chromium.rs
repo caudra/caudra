@@ -24,8 +24,8 @@ use caudra_browser::agent::{
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::capture::{
-    CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE, ONE_TRACE,
-    STOP_IT_FIRST, TAKEN_OVER,
+    CaptureError, CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE,
+    ONE_TRACE, OVER_QUOTA, STOP_IT_FIRST, TAKEN_OVER,
 };
 use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::deck_export::{
@@ -44,7 +44,9 @@ use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{
     AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
 };
-use caudra_browser::performance::{ALREADY_TRACING, CaptureOptions};
+use caudra_browser::performance::{
+    ALREADY_TRACING, CaptureOptions, FREEZES, NO_HEAP_QUERY, NOT_A_SNAPSHOT,
+};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
@@ -588,12 +590,54 @@ const DEVTOOLS_INTERVAL_US: u32 = 1000;
 const NEIGHBOUR_PAGE: &str = "/neighbour-tab";
 const OTHER_PROFILE_PAGE: &str = "/other-profile-tab";
 const LCP_ELEMENT: &str = "h1";
-/// Maps line `n` of [`HOT_SCRIPT`] to line `n + 10` of [`HOT_SOURCE`], both from 0.
-static HOT_SCRIPT_MAP: LazyLock<String> = LazyLock::new(|| {
-    let lines = HOT_SCRIPT.lines().count();
-    let mappings = format!("AAUA{}", ";AACA".repeat(lines - 1));
-    json!({ "version": 3, "sources": [HOT_SOURCE], "mappings": mappings }).to_string()
-});
+static HOT_SCRIPT_MAP: LazyLock<String> = LazyLock::new(|| shifted_map(HOT_SCRIPT, HOT_SOURCE));
+const LEAKY: &str = "/leaky";
+const LEAKY_SCRIPT_PATH: &str = "/leaky.js";
+const LEAKY_SCRIPT_MAP_PATH: &str = "/leaky.js.map";
+const LEAKY_PAGE: &str =
+    r#"<!doctype html><title>Leaky</title><h1>Leaky page</h1><script src="/leaky.js"></script>"#;
+/// Keeps what `allocate` makes, and the DOM nodes `leak` detaches, each carrying
+/// [`HEAP_CANARY`] in an attribute, its text, and a string a `LeakyThing` holds.
+const LEAKY_SCRIPT: &str = "function makeThings(count) {
+  const made = [];
+  for (let i = 0; i < count; i++) made.push(new Array(64).fill(i));
+  return made;
+}
+class LeakyThing { constructor(note) { this.note = note; } }
+const secret = ['HEAP', 'CANARY', '7f3d'].join('');
+window.kept = [];
+window.leaked = [];
+window.leakedThings = [];
+window.allocate = (count) => window.kept.push(makeThings(count));
+window.leak = (count) => {
+  for (let i = 0; i < count; i++) {
+    const div = document.createElement('div');
+    div.className = secret;
+    div.id = secret + i;
+    div.textContent = secret;
+    document.body.append(div);
+    div.remove();
+    window.leaked.push(div);
+    window.leakedThings.push(new LeakyThing(secret + i));
+  }
+  return window.leaked.length;
+};
+//# sourceMappingURL=leaky.js.map
+";
+static LEAKY_SCRIPT_MAP: LazyLock<String> =
+    LazyLock::new(|| shifted_map(LEAKY_SCRIPT, LEAKY_SOURCE));
+const LEAKY_SOURCE: &str = "src/leaky.ts";
+const LEAKY_FUNCTION: &str = "makeThings";
+/// Where `makeThings` starts in [`LEAKY_SOURCE`], from 1.
+const LEAKY_LINE: u64 = 11;
+const LEAKY_CLASS: &str = "LeakyThing";
+const DETACHED_DIV: &str = "<div>";
+const HEAP_CANARY: &str = "HEAPCANARY7f3d";
+const LEAKED_DIVS: u64 = 50;
+const ALLOCATE: &str = "allocate(20000)";
+const KEEP_JUNK: &str = "window.junk = makeThings(50000); 1";
+const DROP_JUNK: &str = "window.junk = null; 1";
+const SMALL_QUOTA: u64 = 64 * 1024;
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -813,6 +857,9 @@ fn page(request: &str) -> (&'static str, &'static str) {
         HOT => (HTML, HOT_PAGE),
         HOT_SCRIPT_PATH => (JAVASCRIPT, HOT_SCRIPT),
         HOT_SCRIPT_MAP_PATH => (JSON, HOT_SCRIPT_MAP.as_str()),
+        LEAKY => (HTML, LEAKY_PAGE),
+        LEAKY_SCRIPT_PATH => (JAVASCRIPT, LEAKY_SCRIPT),
+        LEAKY_SCRIPT_MAP_PATH => (JSON, LEAKY_SCRIPT_MAP.as_str()),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -5795,7 +5842,16 @@ async fn a_body_of_a_page_the_tab_left_is_evicted() {
         },
     )
     .await;
-    let current = network(&lab, &tab, Filter::default()).await;
+    let current = eventually(|| async {
+        let current = network(&lab, &tab, Filter::default()).await;
+        current["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|request| request["url"].as_str().unwrap().ends_with(NET_SECOND))
+            .then_some(current)
+    })
+    .await;
     let left = request_with_body(&lab, &tab, &api).await;
 
     assert_eq!(current["requests"].as_array().unwrap().len(), 1);
@@ -6382,4 +6438,238 @@ async fn measuring_a_reload_with_a_trace_answers_its_vitals() {
     let vitals = &captured.summary.as_ref().unwrap()["vitals"];
     assert!(vitals["fcp_ms"].as_f64().is_some(), "{vitals:#}");
     assert_eq!(vitals["lcp"]["element"], json!(LCP_ELEMENT), "{vitals:#}");
+}
+
+/// A source map moving each line `n` of `script` to line `n + 10` of `source`, both from 0.
+fn shifted_map(script: &str, source: &str) -> String {
+    let lines = script.lines().count();
+    let mappings = format!("AAUA{}", ";AACA".repeat(lines - 1));
+    json!({ "version": 3, "sources": [source], "mappings": mappings }).to_string()
+}
+
+async fn memory(lab: &Lab, tab: &str, gc: bool) -> Value {
+    run(
+        lab,
+        AgentRequest::Memory {
+            tab: Some(tab.to_owned()),
+            gc,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn used_bytes(memory: &Value) -> u64 {
+    memory["js_heap"]["used_bytes"].as_u64().unwrap()
+}
+
+async fn heap_snapshot(lab: &Lab, tab: &str) -> Value {
+    run(
+        lab,
+        AgentRequest::HeapSnapshot {
+            tab: Some(tab.to_owned()),
+            gc: true,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn heap_diff(lab: &Lab, a: &str, b: &str) -> Result<Value, BrowserError> {
+    run(
+        lab,
+        AgentRequest::HeapDiff {
+            a: a.to_owned(),
+            b: b.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn inspect(lab: &Lab, capture: &str, query: Value) -> Value {
+    run(
+        lab,
+        AgentRequest::Inspect {
+            capture: capture.to_owned(),
+            query,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Whether the `paths` of retainers answer `retainers` name one through `edge` to `class`.
+fn retained_through(retainers: &Value, edge: &str, class: &str) -> bool {
+    retainers["paths"].as_array().unwrap().iter().any(|path| {
+        let path = path["path"].as_str().unwrap();
+        path.contains(edge) && path.ends_with(class)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_counts_the_heap_and_dom_and_collects_the_garbage_first_when_asked() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+
+    evaluate(&lab, &tab, KEEP_JUNK).await;
+    let holding = memory(&lab, &tab, false).await;
+    evaluate(&lab, &tab, DROP_JUNK).await;
+    let collected = memory(&lab, &tab, true).await;
+
+    assert_eq!(holding["gc"], json!(false));
+    assert!(holding["dom"]["nodes"].as_u64().unwrap() > 0, "{holding}");
+    assert!(
+        holding["dom"]["documents"].as_u64().unwrap() > 0,
+        "{holding}"
+    );
+    assert!(holding["js_heap"]["total_bytes"].as_u64().unwrap() >= used_bytes(&holding));
+    assert_eq!(collected["gc"], json!(true));
+    assert!(
+        used_bytes(&collected) < used_bytes(&holding) / 2,
+        "{holding} {collected}"
+    );
+    assert_eq!(collected["untrusted"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heap_diff_finds_the_dom_nodes_a_page_leaked_without_quoting_the_page() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+
+    let before = heap_snapshot(&lab, &tab).await;
+    evaluate(&lab, &tab, &format!("leak({LEAKED_DIVS})")).await;
+    let after = heap_snapshot(&lab, &tab).await;
+    let (a, b) = (
+        before["capture"].as_str().unwrap(),
+        after["capture"].as_str().unwrap(),
+    );
+    let diff = heap_diff(&lab, a, b).await.unwrap();
+    let detached = inspect(&lab, b, json!({ "detached": true })).await;
+    let things = inspect(&lab, b, json!({ "constructor": LEAKY_CLASS })).await;
+    let refused = run(
+        &lab,
+        AgentRequest::Inspect {
+            capture: b.to_owned(),
+            query: json!({}),
+        },
+    )
+    .await;
+    let file = captured_file(&lab, b).await;
+
+    assert_eq!(after["state"], json!("ready"), "{after:#}");
+    assert_eq!(after["warning"], json!(FREEZES));
+    assert!(
+        after["summary"]["detached"]["nodes"].as_u64().unwrap() >= LEAKED_DIVS,
+        "{after:#}"
+    );
+    assert!(
+        diff["new_detached"]["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["constructor"] == DETACHED_DIV
+                && entry["count"].as_u64().unwrap() >= LEAKED_DIVS),
+        "{diff:#}"
+    );
+    assert!(
+        diff["grew"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["constructor"] == LEAKY_CLASS
+                && change["count_delta"] == LEAKED_DIVS),
+        "{diff:#}"
+    );
+    assert!(
+        retained_through(&detached, ".leaked", DETACHED_DIV),
+        "{detached:#}"
+    );
+    assert!(
+        retained_through(&things, ".leakedThings", LEAKY_CLASS),
+        "{things:#}"
+    );
+    assert_eq!(things["matched"], json!(LEAKED_DIVS), "{things:#}");
+    assert_eq!(
+        refused,
+        Err(BrowserError::Refused(NO_HEAP_QUERY.to_owned()))
+    );
+    assert_eq!(file.kind, CaptureKind::HeapSnapshot);
+    assert!(
+        fs::read_to_string(&file.path)
+            .unwrap()
+            .contains(HEAP_CANARY)
+    );
+    for answer in [&before, &after, &diff, &detached, &things] {
+        assert!(!answer.to_string().contains(HEAP_CANARY), "{answer:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heap_snapshot_past_the_quota_fails_and_leaves_no_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+    let captures = lab.state.path().join(FILES).join(PROFILE).join(CAPTURES);
+    lab.supervisor
+        .current()
+        .unwrap()
+        .captures()
+        .set_quota(SMALL_QUOTA);
+
+    let answer = heap_snapshot(&lab, &tab).await;
+
+    let captured: CaptureInfo = serde_json::from_value(answer.clone()).unwrap();
+    assert!(
+        matches!(&captured.state, CaptureState::Failed { reason } if reason.contains(OVER_QUOTA)),
+        "{answer:#}"
+    );
+    eventually(|| async { files_under(&captures).is_empty().then_some(()) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heap_sampling_capture_names_the_allocating_function_in_its_original_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+    let capture = start_capture(&lab, &tab, CaptureKind::HeapSampling)
+        .await
+        .unwrap();
+
+    evaluate(&lab, &tab, ALLOCATE).await;
+    let stopped = stop(&lab, &capture).await;
+    let file = captured_file(&lab, &capture).await;
+    let not_snapshots = heap_diff(&lab, &capture, &capture).await;
+    let foreign = agent::run(
+        &lab.supervisor,
+        OTHER_PROJECT,
+        Some(SESSION),
+        AgentRequest::HeapDiff {
+            a: capture.clone(),
+            b: capture.clone(),
+        },
+    )
+    .await;
+
+    assert_eq!(stopped.state, CaptureState::Ready);
+    let summary = stopped.summary.unwrap();
+    let allocator = summary["self"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["function"] == LEAKY_FUNCTION)
+        .cloned()
+        .unwrap_or_else(|| panic!("{summary:#}"));
+    assert_eq!(
+        (&allocator["file"], &allocator["line"], &allocator["mapped"]),
+        (&json!(LEAKY_SOURCE), &json!(LEAKY_LINE), &json!(true)),
+        "{summary:#}"
+    );
+    assert!(summary["mapped_pct"].as_f64().unwrap() > 0.0, "{summary}");
+    let profile: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(profile["head"].is_object());
+    assert_eq!(
+        not_snapshots,
+        Err(BrowserError::Refused(format!(
+            "{NOT_A_SNAPSHOT}: {capture}"
+        )))
+    );
+    assert_eq!(foreign, Err(CaptureError::Missing(capture).into()));
 }

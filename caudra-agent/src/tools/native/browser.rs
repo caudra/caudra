@@ -153,6 +153,9 @@ const ACTIONS: &[&str] = &[
     "inspect",
     "metrics",
     "measure",
+    "memory",
+    "heap_snapshot",
+    "heap_diff",
 ];
 const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
@@ -234,7 +237,7 @@ static CAPTURE_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static KIND_PARAM: ParamSchema = ParamSchema::Enum {
     variants: CAPTURE_KINDS,
-    description: "What capture_start records: cpu or trace so far.",
+    description: "What capture_start records: cpu, trace or heap_sampling so far.",
 };
 static KINDS_PARAM: ParamSchema = ParamSchema::Array {
     items: &KIND_PARAM,
@@ -258,7 +261,15 @@ static OPTIONS_PARAM: ParamSchema = ParamSchema::Object {
     reject_unknown: true,
 };
 static QUERY_PARAM: ParamSchema = ParamSchema::Any {
-    description: "What inspect reads. Of a cpu capture, {function?, file?, limit?}: the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks. Of a trace, {long_task, limit?} or {from_ms, to_ms, limit?}: how the main thread spent that long task or stretch, its hottest functions and forced layouts.",
+    description: "What inspect reads. Of a cpu capture, {function?, file?, limit?}: the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks. Of a trace, {long_task, limit?} or {from_ms, to_ms, limit?}: how the main thread spent that long task or stretch, its hottest functions and forced layouts. Of a heap snapshot, {constructor?, detached?, limit?}: the shortest paths from the GC roots that keep those objects alive.",
+};
+static GC_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether memory and heap_snapshot collect the page's garbage first.",
+};
+static SNAPSHOT_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Capture id of a heap snapshot, for heap_diff: a the earlier, b the later.",
 };
 static RELOAD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -493,6 +504,9 @@ static PROPERTIES: &[Property] = &[
     ("reload", &RELOAD_PARAM, false, &[]),
     ("navigate", &NAVIGATE_PARAM, false, &[]),
     ("perform", &PERFORM_PARAM, false, &[]),
+    ("gc", &GC_PARAM, false, &[]),
+    ("a", &SNAPSHOT_PARAM, false, &[]),
+    ("b", &SNAPSHOT_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -1719,6 +1733,7 @@ mod tests {
     const PROFILE: &str = "work";
     const GUID: &str = "5d1f";
     const CAPTURE: &str = "cap_3f9a0c21b7e4";
+    const LATER_CAPTURE: &str = "cap_8d2e51a0c93f";
     const REVEAL_REASON: &str = "check the session cookie the login set";
     const PROFILE_FILE: &str = "profiles/load.cpuprofile";
     const PROFILE_JSON: &str = "{\"nodes\":[],\"samples\":[]}";
@@ -2268,6 +2283,11 @@ mod tests {
     #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"long_task": 0}}), ToolEffect::ReadOnly ; "inspecting_a_trace_reads")]
     #[test_case(json!({"action": "metrics"}), ToolEffect::ReadOnly ; "metrics_reads")]
     #[test_case(json!({"action": "measure", "perform": {"op": "click", "label": "Sort"}, "kinds": ["cpu"], "wait_for": {"text": "Sorted"}}), ToolEffect::Mutating ; "measure_changes")]
+    #[test_case(json!({"action": "memory"}), ToolEffect::ReadOnly ; "memory_reads")]
+    #[test_case(json!({"action": "memory", "gc": true}), ToolEffect::Mutating ; "memory_after_a_gc_changes")]
+    #[test_case(json!({"action": "heap_snapshot"}), ToolEffect::Mutating ; "heap_snapshot_changes")]
+    #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": LATER_CAPTURE}), ToolEffect::ReadOnly ; "heap_diff_reads")]
+    #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"detached": true}}), ToolEffect::ReadOnly ; "inspecting_a_heap_snapshot_reads")]
     #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();

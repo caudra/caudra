@@ -71,6 +71,7 @@ const QUERY_PARAM: &str = "query";
 const RELOAD_PARAM: &str = "reload";
 const NAVIGATE_PARAM: &str = "navigate";
 const PERFORM_PARAM: &str = "perform";
+const GC_PARAM: &str = "gc";
 const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
     "click",
@@ -155,6 +156,12 @@ const CAPTURE: Param = Param::required(
     CAPTURE_PARAM,
     Type::Str,
     "A capture id from `status`, such as `cap_3f9a0c21b7e4`.",
+);
+const GC: Param = Param::optional(
+    GC_PARAM,
+    Type::Bool,
+    Fallback::Null,
+    "Collect the page's garbage first, as the DevTools Memory panel's button does, so only what the page still holds counts.",
 );
 const CAPTURE_OPTIONS: Param = Param::optional(
     OPTIONS_PARAM,
@@ -2079,6 +2086,9 @@ static BROWSER: ToolBacking = ToolBacking {
         action("inspect"),
         action("metrics"),
         action("measure"),
+        action("memory"),
+        action("heap_snapshot"),
+        action("heap_diff"),
     ],
 };
 
@@ -2533,7 +2543,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
                 Param::required(
                     KIND_PARAM,
                     Type::OneOf(CAPTURE_KINDS),
-                    "What to record. `cpu` and `trace` work so far. `cpu` is a sampling profile of the page's JavaScript. `trace` records what Chrome's DevTools Performance panel records: tasks, rendering, paints, JavaScript samples and web vitals.",
+                    "What to record. `cpu`, `trace` and `heap_sampling` work so far. `cpu` is a sampling profile of the page's JavaScript. `trace` records what Chrome's DevTools Performance panel records: tasks, rendering, paints, JavaScript samples and web vitals. `heap_sampling` samples what the page's JavaScript allocates, about once every 32 KiB, and keeps what is still alive when it stops, as the DevTools Memory panel's allocation sampling does.",
                 ),
                 CAPTURE_OPTIONS,
                 TAB,
@@ -2541,7 +2551,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Starts recording the tab and returns at once with `{ capture, kind, tab, max_ms }`, plus `interval_us` for a cpu capture or `{ screenshots, scope }` for a trace. Do what you want to measure, then call `capture_stop(capture)`. A capture stops itself after 5 minutes, and a tab records one capture of each kind at a time. The tab's window renders while it records, so paints and layout count. For a single reload, navigation or op, `measure` does all of this in one call.\n\nChromium traces a whole browser at once, so a browser profile records one trace at a time. A second one is refused, whether this project or another one started the first, and so is a trace while the user records in the DevTools Performance panel. The trace file covers the browser's own processes and the tab's renderers, so it can hold work of other tabs of the same browser profile, never of another profile. The summary reads only this tab.",
+            page: "Starts recording the tab and returns at once with `{ capture, kind, tab, max_ms }`, plus `interval_us` for a cpu capture, `{ screenshots, scope }` for a trace, or `interval_bytes` for heap_sampling. Do what you want to measure, then call `capture_stop(capture)`. A capture stops itself after 5 minutes, and a tab records one capture of each kind at a time. The tab's window renders while it records, so paints and layout count. For a single reload, navigation or op, `measure` does all of this in one call.\n\nChromium traces a whole browser at once, so a browser profile records one trace at a time. A second one is refused, whether this project or another one started the first, and so is a trace while the user records in the DevTools Performance panel. The trace file covers the browser's own processes and the tab's renderers, so it can hold work of other tabs of the same browser profile, never of another profile. The summary reads only this tab.",
         },
         MemberDoc {
             name: "capture_stop",
@@ -2549,7 +2559,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Stops a recording capture and writes its file. Returns the capture as `capture_status` does once it is ready. A cpu capture's `summary` is `{ duration_ms, samples, interval_us, time_ms, share_pct, mapped_pct, self, total }`. `time_ms` and `share_pct` split the time into `project`, `library` (node_modules, vendored and CDN files), `gc`, `idle` and `program` (the browser's own work). `self` lists the 15 functions with the most time in their own code, and `total` the 15 with the most time including what they call. Each entry is `{ function, file, line, column, self_ms, total_ms, mapped }`, in the original source file when a source map covers it (`mapped: true`). `mapped_pct` is the share of script time that source maps cover.\n\nA trace's `summary` is `{ duration_ms, main_thread_ms, js_samples, long_tasks, forced_layouts, vitals, other_tabs, data_loss, scope }`, all about this tab. `main_thread_ms` splits the tab's main thread time as DevTools does: `scripting`, `rendering`, `painting`, `loading`, `system` (tasks outside those) and `idle`. `long_tasks` is `{ count, total_ms, top }`: `top` lists the 10 longest tasks over 50 ms, each `{ index, at_ms, duration_ms, function, from }`. `function` is the function the task spent most time in, `{ function, file, line, column, mapped }`, mapped to its source like a cpu entry. `from` is `samples` when JavaScript samples found it, or `call` when it is the first function the task called. `forced_layouts` is `{ count, total_ms, top }` for layouts and style recalculations a script forced, each `{ kind, at_ms, duration_ms, stack }` with the script's innermost frames as `function file:line`. `vitals` is `{ fcp_ms, lcp, cls }` for the last navigation the trace holds: `lcp` is `{ ms, size, type, node_id, element }`, and `cls` is `{ score, total, shifts, top }`, `score` being the largest session window. `fcp_ms` and `lcp` are `null` when the trace holds no navigation. `other_tabs` is `{ renderers, frames }`, how many renderers and frames of other tabs the file holds, without naming them. `data_loss: true` means Chromium's trace buffer filled up and the end is missing. A trace larger than 256 MiB gets `{ error }` as its summary, but its file is kept.\n\nWhile the file is being written, the call waits up to 90 s, then returns with `status: \"waiting\"`; call `capture_status` then. Copy the `.cpuprofile` or the trace's `.json` into the project with `save`; Chrome's DevTools opens both.",
+            page: "Stops a recording capture and writes its file. Returns the capture as `capture_status` does once it is ready. A cpu capture's `summary` is `{ duration_ms, samples, interval_us, time_ms, share_pct, mapped_pct, self, total }`. `time_ms` and `share_pct` split the time into `project`, `library` (node_modules, vendored and CDN files), `gc`, `idle` and `program` (the browser's own work). `self` lists the 15 functions with the most time in their own code, and `total` the 15 with the most time including what they call. Each entry is `{ function, file, line, column, self_ms, total_ms, mapped }`, in the original source file when a source map covers it (`mapped: true`). `mapped_pct` is the share of script time that source maps cover.\n\nA trace's `summary` is `{ duration_ms, main_thread_ms, js_samples, long_tasks, forced_layouts, vitals, other_tabs, data_loss, scope }`, all about this tab. `main_thread_ms` splits the tab's main thread time as DevTools does: `scripting`, `rendering`, `painting`, `loading`, `system` (tasks outside those) and `idle`. `long_tasks` is `{ count, total_ms, top }`: `top` lists the 10 longest tasks over 50 ms, each `{ index, at_ms, duration_ms, function, from }`. `function` is the function the task spent most time in, `{ function, file, line, column, mapped }`, mapped to its source like a cpu entry. `from` is `samples` when JavaScript samples found it, or `call` when it is the first function the task called. `forced_layouts` is `{ count, total_ms, top }` for layouts and style recalculations a script forced, each `{ kind, at_ms, duration_ms, stack }` with the script's innermost frames as `function file:line`. `vitals` is `{ fcp_ms, lcp, cls }` for the last navigation the trace holds: `lcp` is `{ ms, size, type, node_id, element }`, and `cls` is `{ score, total, shifts, top }`, `score` being the largest session window. `fcp_ms` and `lcp` are `null` when the trace holds no navigation. `other_tabs` is `{ renderers, frames }`, how many renderers and frames of other tabs the file holds, without naming them. `data_loss: true` means Chromium's trace buffer filled up and the end is missing. A trace larger than 256 MiB gets `{ error }` as its summary, but its file is kept.\n\nA heap_sampling capture's `summary` is `{ total_bytes, samples, interval_bytes, mapped_pct, self }`: `self` lists the 15 functions that allocated the most bytes still alive, each `{ function, file, line, column, self_bytes, total_bytes, mapped, callers }`, mapped to its source like a cpu entry, with `total_bytes` adding what the functions it called allocated and `callers` the 3 callers it allocated most for, as `function file:line`. `library: true` marks a function of node_modules, vendored or CDN files.\n\nWhile the file is being written, the call waits up to 90 s, then returns with `status: \"waiting\"`; call `capture_status` then. Copy the `.cpuprofile`, the trace's `.json` or the `.heapprofile` into the project with `save`; Chrome's DevTools opens all three.",
         },
         MemberDoc {
             name: "inspect",
@@ -2558,13 +2568,13 @@ With `approve`, the browser panel shows the user the op and waits for their answ
                 Param::required(
                     QUERY_PARAM,
                     Type::Dict,
-                    "What to read. For a cpu capture, `{ function, file, limit }`: the functions whose name contains `function` and whose file contains `file`, at least one of them, and at most `limit` of them, 10 when left out and 50 at most. For a trace, `{ long_task, limit }` for a long task by its summary `index`, or `{ from_ms, to_ms, limit }` for a stretch of the trace, in ms from its start.",
+                    "What to read. For a cpu capture, `{ function, file, limit }`: the functions whose name contains `function` and whose file contains `file`, at least one of them, and at most `limit` of them, 10 when left out and 50 at most. For a trace, `{ long_task, limit }` for a long task by its summary `index`, or `{ from_ms, to_ms, limit }` for a stretch of the trace, in ms from its start. For a heap snapshot, `{ constructor, detached, limit }`: the objects of the constructor named as the summary names it, such as `\"<div>\"` or `\"Array\"`, or with `detached: true` the DOM nodes no document holds, or both; at most `limit` paths, 5 when left out and 20 at most.",
                 ),
             ],
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Reads more of a ready capture than its summary holds. For a cpu capture, returns `{ matched, more, callers, callees, stacks }`: `matched` lists the functions as the summary does, `more` counts the ones left out, `callers` and `callees` are `{ function, file, line, ms }` with the time spent through each, and `stacks` the hottest call stacks of the matched functions, each `{ ms, frames }` with frames as `function file:line`, innermost first.\n\nFor a trace, returns `{ from_ms, to_ms, main_thread_ms, functions, forced_layouts }` for the long task or stretch, plus `long_task` as the summary lists it. `main_thread_ms` splits that time as the summary does. `functions` lists the functions with the most sampled time of their own there, each `{ function, file, line, column, mapped, self_ms }`. `forced_layouts` lists the forced layouts there as the summary does.",
+            page: "Reads more of a ready capture than its summary holds. For a cpu capture, returns `{ matched, more, callers, callees, stacks }`: `matched` lists the functions as the summary does, `more` counts the ones left out, `callers` and `callees` are `{ function, file, line, ms }` with the time spent through each, and `stacks` the hottest call stacks of the matched functions, each `{ ms, frames }` with frames as `function file:line`, innermost first.\n\nFor a trace, returns `{ from_ms, to_ms, main_thread_ms, functions, forced_layouts }` for the long task or stretch, plus `long_task` as the summary lists it. `main_thread_ms` splits that time as the summary does. `functions` lists the functions with the most sampled time of their own there, each `{ function, file, line, column, mapped, self_ms }`. `forced_layouts` lists the forced layouts there as the summary does.\n\nFor a heap snapshot, returns `{ constructor, detached, matched, unreachable, paths, more }`: what keeps the matching objects alive. `paths` lists the shortest path from the GC roots to each, those sharing a path counted together as `{ path, nodes }`, most shared first. A path reads `Window.leaked → Array[] → <div>`: each step is the holder's constructor and the property or `[]` element that holds the next. A path of more than 12 steps starts with `…` in place of the steps nearest the roots. `unreachable` counts matches no strong path reaches, which the next garbage collection frees. Paths name constructors and properties only, never the page's strings. Snapshots over 200 MiB are refused.",
         },
         MemberDoc {
             name: "metrics",
@@ -2604,6 +2614,37 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: false,
             read_first: false,
             page: "Records the tab while it does one thing: pass exactly one of `reload`, `navigate` or `perform`. After a reload or navigation it waits up to 10 s for the page to load, then for `wait_for` when given, then up to 2 s for the page's first contentful paint, and stops recording. Returns `{ tab, action, captures, metrics, activity, network }`: `action` is what `navigate` or `perform` would return, `captures` lists each capture as `capture_stop` returns it, `metrics` is what `metrics` returns afterwards, `activity` is the work the action cost (`layouts`, `style_recalcs`, `layout_ms`, `style_ms`, `script_ms`, `task_ms`), and `network` is `{ since, summary }`, the summary of the requests the action made. A capture whose file takes longer than 30 s comes back with `status: \"waiting\"`; call `capture_status` on it later. A failed action cancels the captures. Example: `const m = await browser.measure({ reload: true })`, then `m.captures[0].summary.self`.",
+        },
+        MemberDoc {
+            name: "memory",
+            params: &[GC, TAB],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "How much memory the tab's page holds now, as Chromium counts it. Returns `{ tab, gc, js_heap, dom }`: `js_heap` is `{ used_bytes, total_bytes, embedder_bytes, backing_storage_bytes }` and `dom` is `{ documents, nodes, listeners }`. Without `gc` it changes nothing. Call it before and after an action, with `gc: true` both times, to see whether the action leaks; a heap that keeps growing is worth a `heap_snapshot`.",
+        },
+        MemberDoc {
+            name: "heap_snapshot",
+            params: &[GC, TAB],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Takes a heap snapshot of the tab's page into a capture, as the DevTools Memory panel does, and returns the capture as `capture_status` does once it is ready, plus a `warning`: the page freezes while the snapshot is taken, for seconds on a large heap. Its `summary` is `{ nodes, self_bytes, by_count, by_self_bytes, by_retained_bytes, detached }`. Each `by_` list holds the 15 constructors with the most objects, own bytes or retained bytes, each `{ constructor, count, self_bytes, retained_bytes }`. Constructors are named as DevTools names them, such as `Array`, `(closure)`, `(string)` or `<div>` for a DOM element. `detached` is `{ nodes, top }`, the DOM nodes no document holds by constructor, which often leak. Snapshots over 200 MiB leave retained bytes out and add `retained_note`, and one over 1 GiB gets `{ error }` as its summary, but its file is kept. Summaries never quote the page's strings. A snapshot past the browser's capture space fails and deletes its file.\n\nTake one, do the action you suspect, take another with `gc: true`, then compare them with `heap_diff` and follow a suspect with `inspect(capture, { constructor })`. Copy the `.heapsnapshot` into the project with `save`; Chrome's DevTools opens it.",
+        },
+        MemberDoc {
+            name: "heap_diff",
+            params: &[
+                Param::required(
+                    A_PARAM,
+                    Type::Str,
+                    "The earlier heap snapshot's capture id.",
+                ),
+                Param::required(B_PARAM, Type::Str, "The later heap snapshot's capture id."),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "What changed from heap snapshot `a` to heap snapshot `b`, both ready captures of `heap_snapshot`. Returns `{ a, b, nodes, self_bytes, grew, grew_bytes, shrank, new_detached }`: `nodes` is `{ count, delta }` and `self_bytes` is `{ bytes, delta }`, `grew` and `shrank` list the 15 constructors whose object count changed most, and `grew_bytes` those whose own bytes grew most, each `{ constructor, count, count_delta, self_bytes, self_bytes_delta }`. `new_detached` is `{ nodes, top }` for the DOM nodes detached in `b` that were not in `a`. Refuses captures of other kinds.",
         },
     ],
 };

@@ -40,7 +40,7 @@ pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 17;
+pub const AGENT_PROTOCOL_VERSION: u32 = 18;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -404,6 +404,28 @@ pub enum AgentRequest {
         #[serde(default)]
         wait_for: Option<Until>,
     },
+    /// Chromium's count of the tab's JavaScript heap and DOM, after a garbage collection when
+    /// `gc`.
+    Memory {
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        gc: bool,
+    },
+    /// Takes a heap snapshot of the tab into a capture, after a garbage collection when `gc`,
+    /// answered as `CaptureStatus` is once its summary is ready or [`AWAIT_SLICE`] passed. The
+    /// page freezes meanwhile.
+    HeapSnapshot {
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        gc: bool,
+    },
+    /// What changed from heap snapshot capture `a` of the project to heap snapshot capture `b`.
+    HeapDiff {
+        a: String,
+        b: String,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -527,6 +549,8 @@ impl AgentRequest {
                 | Self::CaptureFile { .. }
                 | Self::Inspect { .. }
                 | Self::Metrics { .. }
+                | Self::Memory { gc: false, .. }
+                | Self::HeapDiff { .. }
         )
     }
 
@@ -550,7 +574,9 @@ impl AgentRequest {
             | Self::Handoff { tab, .. }
             | Self::CaptureStart { tab, .. }
             | Self::Metrics { tab }
-            | Self::Measure { tab, .. } => tab.as_deref(),
+            | Self::Measure { tab, .. }
+            | Self::Memory { tab, .. }
+            | Self::HeapSnapshot { tab, .. } => tab.as_deref(),
             Self::AwaitHandBack { tab, .. } | Self::ForgetWait { tab, .. } => Some(tab),
             Self::Status
             | Self::Open { .. }
@@ -562,7 +588,8 @@ impl AgentRequest {
             | Self::CaptureCancel { .. }
             | Self::CaptureFile { .. }
             | Self::CaptureStop { .. }
-            | Self::Inspect { .. } => None,
+            | Self::Inspect { .. }
+            | Self::HeapDiff { .. } => None,
         }
     }
 
@@ -573,7 +600,8 @@ impl AgentRequest {
             | Self::CaptureCancel { capture }
             | Self::CaptureFile { capture }
             | Self::CaptureStop { capture }
-            | Self::Inspect { capture, .. } => Some(capture),
+            | Self::Inspect { capture, .. }
+            | Self::HeapDiff { a: capture, .. } => Some(capture),
             _ => None,
         }
     }
@@ -613,6 +641,7 @@ pub async fn run(
         | AgentRequest::CaptureFile { capture }
         | AgentRequest::CaptureStop { capture }
         | AgentRequest::Inspect { capture, .. }
+        | AgentRequest::HeapDiff { a: capture, .. }
             if supervisor.current().is_none() =>
         {
             return Err(CaptureError::Missing(capture.clone()).into());
@@ -895,6 +924,26 @@ pub async fn run(
             )
             .await
         }
+        AgentRequest::Memory { tab, gc } => {
+            let admitted = match gc {
+                true => agents(&browser, project, session, tab.as_deref())?,
+                false => readable(&browser, project, session, tab.as_deref())?,
+            };
+            admitted.kept(performance::memory(&browser, &admitted.tab, gc).await)
+        }
+        AgentRequest::HeapSnapshot { tab, gc } => {
+            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let capture = browser.heap_snapshot(&admitted.tab, session, gc).await;
+            let capture = admitted.kept(capture)?;
+            let mut answer = browser
+                .captures()
+                .settled(&capture, project, AWAIT_SLICE)
+                .await?;
+            answer["warning"] = json!(performance::FREEZES);
+            answer["untrusted"] = json!(true);
+            Ok(answer)
+        }
+        AgentRequest::HeapDiff { a, b } => browser.heap_diff(project, &a, &b).await,
     }
 }
 
@@ -1481,6 +1530,7 @@ mod tests {
     use super::*;
 
     const CAPTURE: &str = "cap_0123456789ab";
+    const OTHER_CAPTURE: &str = "cap_ba9876543210";
 
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
     #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None, approve: None } ; "perform")]
@@ -1505,6 +1555,10 @@ mod tests {
     #[test_case(json!({"action": "metrics", "tab": "T"}), AgentRequest::Metrics { tab: Some("T".to_owned()) } ; "metrics")]
     #[test_case(json!({"action": "measure", "reload": true}), AgentRequest::Measure { tab: None, kinds: Vec::new(), options: CaptureOptions::default(), reload: true, navigate: None, perform: None, wait_for: None } ; "measure_a_reload")]
     #[test_case(json!({"action": "measure", "kinds": ["cpu"], "perform": {"op": "click", "label": "Sort"}, "wait_for": {"text": "Sorted"}}), AgentRequest::Measure { tab: None, kinds: vec![CaptureKind::Cpu], options: CaptureOptions::default(), reload: false, navigate: None, perform: Some(Box::new(Action { op: Op::Click, element: None, guard: None, value: None, label: Some("Sort".to_owned()), role: None })), wait_for: Some(Until { text: Some("Sorted".to_owned()), ..Until::default() }) } ; "measure_an_op")]
+    #[test_case(json!({"action": "memory", "tab": "T"}), AgentRequest::Memory { tab: Some("T".to_owned()), gc: false } ; "memory")]
+    #[test_case(json!({"action": "heap_snapshot", "gc": true}), AgentRequest::HeapSnapshot { tab: None, gc: true } ; "heap_snapshot_after_a_gc")]
+    #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": OTHER_CAPTURE}), AgentRequest::HeapDiff { a: CAPTURE.to_owned(), b: OTHER_CAPTURE.to_owned() } ; "heap_diff")]
+    #[test_case(json!({"action": "capture_start", "kind": "heap_sampling"}), AgentRequest::CaptureStart { tab: None, kind: CaptureKind::HeapSampling, options: CaptureOptions::default() } ; "capture_start_heap_sampling")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -1527,6 +1581,10 @@ mod tests {
     #[test_case(AgentRequest::Inspect { capture: CAPTURE.to_owned(), query: json!({}) }, true ; "inspect_reads")]
     #[test_case(AgentRequest::Metrics { tab: None }, true ; "metrics_reads")]
     #[test_case(AgentRequest::Measure { tab: None, kinds: Vec::new(), options: CaptureOptions::default(), reload: true, navigate: None, perform: None, wait_for: None }, false ; "measure_changes")]
+    #[test_case(AgentRequest::Memory { tab: None, gc: false }, true ; "memory_reads")]
+    #[test_case(AgentRequest::Memory { tab: None, gc: true }, false ; "memory_after_a_gc_changes")]
+    #[test_case(AgentRequest::HeapSnapshot { tab: None, gc: false }, false ; "heap_snapshot_changes")]
+    #[test_case(AgentRequest::HeapDiff { a: CAPTURE.to_owned(), b: OTHER_CAPTURE.to_owned() }, true ; "heap_diff_reads")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
     }

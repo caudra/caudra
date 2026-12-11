@@ -14,6 +14,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -253,7 +254,7 @@ impl Kept {
 /// One browser's captures.
 pub struct Captures {
     directory: PathBuf,
-    quota: u64,
+    quota: AtomicU64,
     kept: Mutex<Kept>,
     /// Bumped whenever a capture changes state, which wakes the calls waiting for one to finish.
     changed: watch::Sender<u64>,
@@ -263,10 +264,16 @@ impl Captures {
     pub(crate) fn new(directory: PathBuf, quota: u64) -> Self {
         Self {
             directory,
-            quota,
+            quota: AtomicU64::new(quota),
             kept: Mutex::default(),
             changed: watch::Sender::new(0),
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_quota(&self, bytes: u64) {
+        self.quota.store(bytes, Ordering::Relaxed);
     }
 
     /// Deletes what an earlier run of the browser captured, and makes the directory again, which
@@ -540,8 +547,9 @@ impl Captures {
             .get_mut(id)
             .filter(|capture| capture.state.active())
             .ok_or_else(|| CaptureError::Ended(id.to_owned()))?;
-        if used + bytes > self.quota {
-            let over = CaptureError::OverQuota { quota: self.quota };
+        let quota = self.quota.load(Ordering::Relaxed);
+        if used + bytes > quota {
+            let over = CaptureError::OverQuota { quota };
             let reason = over.to_string();
             kept.end(id, CaptureState::Failed { reason });
             drop(kept);

@@ -69,6 +69,32 @@ impl CaptureSession {
             .await
     }
 
+    /// [`Self::call_within`] that hands each event the session hears until Chromium answers to
+    /// `heard`, such as the chunks of a heap snapshot, and ends the call once `heard` fails.
+    pub async fn call_hearing(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Duration,
+        mut heard: impl FnMut(Event) -> Result<(), CaptureError>,
+    ) -> Result<Value, CaptureError> {
+        let call = self
+            .cdp
+            .call_within(method, params, Some(&self.id), deadline);
+        tokio::pin!(call);
+        let answer = loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.events.recv() => heard(event)?,
+                answer = &mut call => break answer?,
+            }
+        };
+        while let Ok(event) = self.events.try_recv() {
+            heard(event)?;
+        }
+        Ok(answer)
+    }
+
     /// Reads stream `handle` of the session, such as a trace's, to its end into `spool`, then
     /// closes it.
     pub async fn stream_to(&self, handle: &str, spool: &mut Spool) -> Result<(), CaptureError> {

@@ -655,6 +655,7 @@ fn an_agent_download_names_only_the_projects_finished_ones() {
 #[test_case(AgentRequest::CaptureFile { capture: MISSING_CAPTURE.to_owned() } ; "file")]
 #[test_case(AgentRequest::CaptureStop { capture: MISSING_CAPTURE.to_owned() } ; "stop")]
 #[test_case(AgentRequest::Inspect { capture: MISSING_CAPTURE.to_owned(), query: json!({ "function": "hot" }) } ; "inspect")]
+#[test_case(AgentRequest::HeapDiff { a: MISSING_CAPTURE.to_owned(), b: MISSING_CAPTURE.to_owned() } ; "heap_diff")]
 fn an_agent_capture_call_names_only_the_projects_captures(request: AgentRequest) {
     let fixture = Fixture::without_browser();
 

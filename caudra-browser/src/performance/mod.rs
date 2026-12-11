@@ -2,8 +2,11 @@
 //! stops them, what `inspect` reads of them, and `metrics`. A kind of capture that records over
 //! time is a [`Recorder`] variant: how it starts, and how it writes its file once stopped.
 
+mod allocation;
 mod cpu;
+mod memory;
 mod metrics;
+mod snapshot;
 mod trace;
 
 use std::fs::File;
@@ -17,8 +20,12 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio::{task, time};
 
+use self::allocation::{Allocations, SamplingProfile};
 use self::cpu::{CpuQuery, Function, Place, Profile, ProfileError, Tree};
+pub(crate) use self::memory::memory;
+pub use self::memory::{FREEZES, NOT_A_SNAPSHOT};
 pub(crate) use self::metrics::{Activity, metrics, painted};
+pub use self::snapshot::NO_HEAP_QUERY;
 use self::trace::{Timeline, TraceQuery};
 use crate::capture::{CaptureError, CaptureKind, CaptureSession, Spool};
 use crate::cdp::Event;
@@ -31,6 +38,8 @@ use crate::{BrowserError, CdpError};
 /// The longest a capture records before it stops itself, so a forgotten one ends.
 pub const MAX_RECORDING: Duration = Duration::from_secs(5 * 60);
 pub const DEFAULT_INTERVAL_US: u32 = 100;
+/// The bytes between a heap sampling capture's samples, as DevTools samples.
+pub const SAMPLING_INTERVAL_BYTES: u32 = 32 * 1024;
 const MIN_INTERVAL_US: u32 = 10;
 const MAX_INTERVAL_US: u32 = 100_000;
 /// How long Chromium may take to hand over a profile or trace it stopped.
@@ -43,8 +52,8 @@ const MAX_ELEMENT_CHARS: usize = 80;
 const TRACING_COMPLETE: &str = "Tracing.tracingComplete";
 /// What Chromium answers a `Tracing.start` while anything else traces the browser.
 const CHROMIUM_ALREADY_TRACING: &str = "Tracing has already been started";
-pub const NOT_RECORDABLE: &str = "this kind of capture is not supported yet; capture_start and measure record cpu and trace captures";
-pub const NOT_INSPECTABLE: &str = "inspect reads cpu and trace captures only so far";
+pub const NOT_RECORDABLE: &str = "this kind of capture is not supported yet; capture_start and measure record cpu, trace and heap_sampling captures";
+pub const NOT_INSPECTABLE: &str = "inspect reads cpu, trace and heap_snapshot captures only so far";
 pub const BAD_QUERY: &str = "inspect could not read the query";
 pub const NO_CPU_QUERY: &str = "inspect of a cpu capture needs `function`, `file` or both";
 pub const TOO_LARGE_TO_INSPECT: &str = "the capture is larger than inspect reads, 256 MiB";
@@ -53,6 +62,7 @@ pub const ALREADY_TRACING: &str = "the browser is already tracing, perhaps in th
 pub const TRACE_SCOPE: &str = "the trace file covers this browser profile's browser and GPU processes and this tab's renderers, so it may hold work of other tabs of the profile, never of another profile; the summary reads this tab only";
 const NO_STREAM: &str = "Chromium finished the trace without a stream to read it from";
 const BROWSER_CLOSED: &str = "the browser closed";
+const HEAP_PROFILE_UNREADABLE: &str = "the heap profile is not one Chromium writes";
 const STOPPED_ITSELF: &str = "recorded for 5 minutes, the most a capture records";
 
 /// How a capture records, as `capture_start` and `measure` take it. Unknown fields are refused.
@@ -83,6 +93,7 @@ pub struct Started {
 enum Recorder {
     Cpu { interval_us: u32 },
     Trace { screenshots: bool },
+    HeapSampling { interval_bytes: u32 },
 }
 
 /// How a recording ended before it was stopped to be written.
@@ -94,7 +105,7 @@ enum Interrupted {
 /// Refuses kind `kind` unless `capture_start` records it.
 pub(crate) fn recordable(kind: CaptureKind) -> Result<(), BrowserError> {
     match kind {
-        CaptureKind::Cpu | CaptureKind::Trace => Ok(()),
+        CaptureKind::Cpu | CaptureKind::Trace | CaptureKind::HeapSampling => Ok(()),
         _ => Err(BrowserError::Refused(NOT_RECORDABLE.to_owned())),
     }
 }
@@ -108,6 +119,18 @@ impl Recorder {
         options: &CaptureOptions,
     ) -> Result<Self, BrowserError> {
         recordable(kind)?;
+        if kind == CaptureKind::HeapSampling {
+            session.call("HeapProfiler.enable", json!({})).await?;
+            session
+                .call(
+                    "HeapProfiler.startSampling",
+                    json!({ "samplingInterval": SAMPLING_INTERVAL_BYTES }),
+                )
+                .await?;
+            return Ok(Self::HeapSampling {
+                interval_bytes: SAMPLING_INTERVAL_BYTES,
+            });
+        }
         if kind == CaptureKind::Trace {
             let screenshots = options.screenshots.unwrap_or_default();
             session
@@ -141,6 +164,9 @@ impl Recorder {
                 ("screenshots".to_owned(), json!(screenshots)),
                 ("scope".to_owned(), json!(TRACE_SCOPE)),
             ]),
+            Self::HeapSampling { interval_bytes } => {
+                Map::from_iter([("interval_bytes".to_owned(), json!(interval_bytes))])
+            }
         }
     }
 
@@ -198,6 +224,26 @@ impl Recorder {
                 spool.write(&bytes)?;
                 let places = profile_places(browser, Some(tab), &tree).await;
                 Ok(tree.summary(&places, interval_us))
+            }
+            Self::HeapSampling { interval_bytes } => {
+                let mut stopped = session
+                    .call_within("HeapProfiler.stopSampling", json!({}), STOP_DEADLINE)
+                    .await?;
+                drop(session);
+                let profile = stopped["profile"].take();
+                let (bytes, allocations) = task::spawn_blocking(move || {
+                    let bytes = serde_json::to_vec(&profile)?;
+                    let profile: SamplingProfile = serde_json::from_value(profile)?;
+                    Ok::<_, serde_json::Error>((bytes, Allocations::of(profile)))
+                })
+                .await
+                .map_err(|error| CaptureError::Io(error.to_string()))?
+                .map_err(|error| CaptureError::Io(format!("{HEAP_PROFILE_UNREADABLE}: {error}")))?;
+                spool.write(&bytes)?;
+                let frames = allocations.frames();
+                let places =
+                    places(browser, Some(tab), &frames, allocations.summary_functions()).await;
+                Ok(allocations.summary(&places, interval_bytes))
             }
         }
     }
@@ -267,6 +313,7 @@ impl Browser {
         let mut answer = match file.kind {
             CaptureKind::Cpu => self.inspect_profile(mappable, file.path, query).await,
             CaptureKind::Trace => self.inspect_trace(mappable, file.path, query).await,
+            CaptureKind::HeapSnapshot => memory::inspect_snapshot(file.path, query).await,
             _ => Err(BrowserError::Refused(NOT_INSPECTABLE.to_owned())),
         }?;
         answer["capture"] = json!(capture);
