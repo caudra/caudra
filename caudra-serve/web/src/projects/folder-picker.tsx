@@ -13,18 +13,20 @@ import { toggleSetting } from "#web/lib/toggle-setting"
 import { missingOf, type Folders } from "@/projects/api"
 import { projectsOf, useApp } from "@/store"
 import { errorMessage } from "@/lib/error-message"
+import {
+  CREATE_AND,
+  FOLDER_NAME,
+  FOLDER_PATH,
+  HOME,
+  INIT_GIT,
+  NEW_FOLDER,
+  NO_FOLDERS,
+  noFolderYet,
+  OPEN,
+  PROJECT_BADGE,
+  SHOW_HIDDEN,
+} from "#web/projects/folder-words"
 
-export const FOLDER_PATH = "Folder path"
-export const SHOW_HIDDEN = "Show hidden"
-export const NO_FOLDERS = "No folders here."
-export const HOME = "Home"
-export const NEW_FOLDER = "New folder"
-export const FOLDER_NAME = "Folder name"
-export const OPEN = "Open"
-export const PROJECT_BADGE = "Project"
-export const INIT_GIT = "Initialize a git repository"
-export const CREATE_AND = "Create and"
-export const noFolderYet = (path: string) => `No folder at ${path} yet.`
 const UP = "Up"
 const CANCEL = "Cancel"
 const SHORTCUTS = "Places"
