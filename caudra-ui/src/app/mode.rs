@@ -8,6 +8,7 @@ use crate::components::status_bar::ModeLabel;
 use crate::theme;
 use caudra_agent::mentions;
 use caudra_agent::session::SelectedMode;
+use caudra_agent::session::choice::PLAN_UNAVAILABLE;
 use caudra_agent::session::control::{ModeModel, SessionCommand};
 pub(super) use caudra_agent::session_fork::PLAN_COPY_FAILED;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
@@ -116,13 +117,15 @@ impl PlanState {
             .map(|path| PlanTarget::Local(path.to_path_buf()))
     }
 
-    pub(crate) fn allocate_path(&mut self, storage: &StateDir, cwd: &Path) {
+    /// Binds a new plan in the project's state directory unless one is bound.
+    /// On failure the session stays without a plan, and the error says why.
+    pub(crate) fn allocate_path(&mut self, storage: &StateDir, cwd: &Path) -> Result<(), String> {
         if matches!(self, Self::None) {
-            *self = Self::Drafting(
-                plans::new_plan_path(storage, cwd)
-                    .unwrap_or_else(|_| PathBuf::from("plans/plan.md")),
-            );
+            let path = plans::new_plan_path(storage, cwd)
+                .map_err(|error| format!("{PLAN_UNAVAILABLE}: {error}"))?;
+            *self = Self::Drafting(path);
         }
+        Ok(())
     }
 }
 
@@ -237,7 +240,10 @@ impl App {
     pub(crate) fn enter_plan(&mut self) {
         if self.runtime_in_process {
             let cwd = PathBuf::from(&self.state.session.cwd);
-            self.state.plan.allocate_path(&self.storage, &cwd);
+            if let Err(error) = self.state.plan.allocate_path(&self.storage, &cwd) {
+                tracing::warn!(cwd = %cwd.display(), %error, "plan mode has no plan file");
+                self.flash(error);
+            }
         }
         self.state.mode = Mode::Plan;
     }

@@ -114,8 +114,11 @@ impl SessionState {
             },
         };
 
-        if mode == Mode::Plan || applied_mode == Mode::Plan {
-            plan.allocate_path(storage, Path::new(&session.cwd));
+        if (mode == Mode::Plan || applied_mode == Mode::Plan)
+            && let Err(error) = plan.allocate_path(storage, Path::new(&session.cwd))
+        {
+            tracing::warn!(cwd = %session.cwd, %error, "restored plan mode has no plan file");
+            warnings.push(error);
         }
 
         let fast = session.meta.fast && model.supports_fast();
@@ -202,14 +205,22 @@ impl From<StoredMode> for Mode {
 mod tests {
     use super::*;
     use crate::components::{test_model, test_pricing};
+    #[cfg(unix)]
+    use caudra_agent::session::choice::PLAN_UNAVAILABLE;
     use caudra_providers::{
         Billing, ContentBlock, FastPricing, HistoryItem, ImageMediaType, ImageSource, Message,
         ModelPricing, Role, ThinkingSupport,
     };
+    #[cfg(unix)]
+    use caudra_storage::projects::project_subdir;
     use caudra_storage::sessions::SessionActivity;
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::fs::{self, DirBuilder, Permissions};
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use test_case::test_case;
 
     const RECORDED_COST: f64 = 0.42;
@@ -236,6 +247,18 @@ mod tests {
     const FIXTURE_REASONS: &str = "the fixture must be a model that cannot reason";
     const BOUND_PLAN_FILE: &str = "bound-plan.md";
     const BOUND_PLAN_TEXT: &str = "# Bound plan";
+    #[cfg(unix)]
+    const STATE_DIR: &str = "state";
+    #[cfg(unix)]
+    const WORKSPACE_DIR: &str = "workspace";
+    #[cfg(unix)]
+    const OWNER_ONLY_MODE: u32 = 0o700;
+    #[cfg(unix)]
+    const GROUP_WRITABLE_MODE: u32 = 0o775;
+    #[cfg(unix)]
+    const PLAN_OUTSIDE_STATE: &str = "the plan must live in the project's state directory";
+    #[cfg(unix)]
+    const PLAN_INSIDE_PROJECT: &str = "nothing may be written into the project for the plan";
 
     fn resumed(session: AppSession, model: &Model) -> SessionState {
         let tmp = tempfile::tempdir().unwrap();
@@ -361,6 +384,54 @@ mod tests {
         );
         assert_eq!(state.mode, Mode::Plan);
         assert!(state.plan.path().is_some(), "plan path should be allocated");
+    }
+
+    /// A project state directory an older build left group-writable refuses
+    /// the plan. The session must say why rather than bind a plan inside the
+    /// project, where the plan tool would blame the checkout.
+    #[cfg(unix)]
+    #[test_case(OWNER_ONLY_MODE, true ; "owner_only_state")]
+    #[test_case(GROUP_WRITABLE_MODE, false ; "group_writable_state")]
+    fn plan_mode_binds_a_plan_only_in_the_state_dir(project_mode: u32, allowed: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join(STATE_DIR);
+        let cwd = tmp.path().join(WORKSPACE_DIR);
+        let project = state.join(project_subdir(&cwd));
+        DirBuilder::new()
+            .recursive(true)
+            .mode(OWNER_ONLY_MODE)
+            .create(&project)
+            .unwrap();
+        fs::create_dir(&cwd).unwrap();
+        fs::set_permissions(&project, Permissions::from_mode(project_mode)).unwrap();
+        let mut session = make_plan_session(Some(StoredMode::Plan), None);
+        session.cwd = cwd.to_string_lossy().into_owned();
+
+        let state_view = SessionState::from_session(
+            session,
+            &test_model(),
+            &StateDir::from_path(state),
+            &ModelPolicy::default(),
+            Mode::Plan,
+        );
+
+        if allowed {
+            let path = state_view
+                .plan
+                .path()
+                .expect("plan path should be allocated");
+            assert!(path.starts_with(&project), "{PLAN_OUTSIDE_STATE}");
+            assert!(state_view.warnings.is_empty());
+        } else {
+            assert_eq!(state_view.plan, PlanState::None);
+            assert_eq!(state_view.warnings.len(), 1);
+            assert!(state_view.warnings[0].starts_with(PLAN_UNAVAILABLE));
+        }
+        assert_eq!(
+            fs::read_dir(&cwd).unwrap().count(),
+            0,
+            "{PLAN_INSIDE_PROJECT}"
+        );
     }
 
     #[test]

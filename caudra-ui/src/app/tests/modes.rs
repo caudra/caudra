@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use caudra_storage::projects::project_subdir;
 use test_case::test_case;
 
 const SELECTED_PLAN_TOOLS: &str = "Selected Plan · next user message";
@@ -2001,4 +2003,34 @@ fn run_builtin_model_picker_opens_and_refreshes() {
     let actions = app.run_builtin(BuiltinAction::ModelPicker);
     assert!(app.model_picker.is_open());
     assert!(matches!(&actions[..], [Action::RefreshModels]));
+}
+
+/// A project state directory an older build left group-writable refuses the
+/// plan. Entering plan mode says why and stays read-only, instead of binding a
+/// plan inside the project.
+#[cfg(unix)]
+#[test]
+fn entering_plan_mode_with_a_refused_state_dir_reports_it() {
+    const GROUP_WRITABLE_MODE: u32 = 0o775;
+    const REFUSAL_HIDDEN: &str = "the flash must name why the plan is missing";
+
+    let (_temp, storage, _writer, mut app) = tempdir_app();
+    let cwd = PathBuf::from(&app.state.session.cwd);
+    let project = storage.persistent_path().join(project_subdir(&cwd));
+    fs::create_dir_all(&project).unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(GROUP_WRITABLE_MODE)).unwrap();
+    app.state.plan = PlanState::None;
+    app.state.mode = Mode::Build;
+
+    app.enter_plan();
+
+    assert_eq!(app.state.mode, Mode::Plan);
+    assert_eq!(app.state.plan, PlanState::None);
+    assert_eq!(app.agent_mode_for(Mode::Plan), AgentMode::ReadOnly);
+    assert!(
+        app.status_bar
+            .flash_text()
+            .is_some_and(|text| text.starts_with(choice::PLAN_UNAVAILABLE)),
+        "{REFUSAL_HIDDEN}"
+    );
 }
