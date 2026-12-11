@@ -42,6 +42,25 @@ Each saved edit or move raises the card's revision, and saving a draft with anot
 
 The search box above the lanes finds cards by title or description. **Filters** beside it holds **Labels** and **Session**, which find cards by label and by linked session, **Working now**, and **Show archived**. The button counts the filters that are on, such as **Filters (2)**. The session filter names each session's worktree under its title. **Working now** shows only cards with a linked session that is working. Archived cards stay hidden until you turn on **Show archived**. **Reset filters** turns every filter off and keeps the search text.
 
+### Change several cards
+
+To change several cards at once, select them:
+
+- Click the checkbox at a card's top-left corner. It shows when you point at the card, and on every card once one is selected or on a touch screen.
+- Ctrl-click a card, or Command-click on macOS, to add it to the selection or take it out. Shift-click selects every card from the last one you picked to this one.
+- **Select all cards** in a lane's menu adds every card the lane shows.
+- Ctrl+A, or Command+A on macOS, selects every card the board shows. Escape clears the selection.
+
+A bar at the bottom of the board counts the selected cards and changes them all:
+
+- **Move to** puts them at the end of a lane, in the order the board shows them. Cards already in that lane stay where they are.
+- **Labels** adds a label from the board, or a new one, or removes a label that any selected card has.
+- **Archive**, or **Unarchive** when every selected card is archived.
+- **Copy as Markdown** copies each card as the card menu does.
+- **Delete…** asks once, then deletes them.
+
+A change applies to every selected card or to none of them. The selection only holds cards the filters show, so a card that a filter hides never changes.
+
 ## Copy as Markdown
 
 To paste a card into a chat, an issue, or a document, choose **Copy as Markdown** in the card's menu, or the copy button next to the title in the card dialog. The text has the card's title as a heading, its lane and labels, its description as written, and lists of its linked sessions, commits, branches, and pull requests. Parts the card lacks are left out. The dialog copies what it shows, including edits you have not saved and the commits that linked sessions made. The card menu copies the saved card and lists only pinned commits.
@@ -63,8 +82,10 @@ A chat's header shows the cards linked to its session. Clicking one opens the bo
 
 A card's **Commits** section has two lists:
 
-- **Made in linked sessions** lists the commits that a linked session made. Caudra knows them from the commits it records for each session, as the [graph](/docs/serve/#files-and-changes-experimental) shows them.
+- **Made in linked sessions** lists the commits that a linked session made, grouped by session, with the session that made the newest commit first. Each group names its session and counts its commits. Click the arrow to show the commits, or the session title to open its chat. The groups start open when the card has five commits or fewer. Caudra knows the commits from the ones it records for each session, as the [graph](/docs/serve/#files-and-changes-experimental) shows them.
 - **Pinned** lists commits linked by hand. To pin one, open the commit, or select it in the graph tab, and choose **Link to card…**.
+
+Long lists show their first entries and a **Show all** button: five linked sessions or session groups, and twelve commits per group or pinned list. The section headings count the linked sessions and commits.
 
 A commit's page, its details in the graph tab, and its hover card in the Source Control graph show the cards that pin it or whose sessions made it. Click a card to open it on the board.
 
@@ -99,9 +120,10 @@ Authenticated clients reach the board of a listed worktree at `/api/n/<node>/wor
 | `card/update` | `card`, `revision`, and at least one of `title`, `description`, `labels`, `archived`, and `lane`. A new `lane` puts the card at its end |
 | `card/move` | `card`, `lane`, and `before` or `after` a card |
 | `card/delete` | `card` |
+| `card/bulk` | `cards`, a list of card IDs, and `action`: `move` with `lane`, `addLabel` or `removeLabel` with `label`, `archive`, `unarchive`, or `delete`. It changes every card or none, takes at most 500 cards, and puts moved cards at the end of `lane` in the order listed |
 | `card/link`, `card/unlink` | `card` and `session` |
 | `card/ref/add`, `card/ref/remove` | `card`, `kind` (`commit`, `branch`, or `change_request`), and `value` |
 
-`GET card/commits?card=` lists the commits of a card's linked sessions. `GET session?session=` lists the cards of a session, and `GET commit?commit=` lists the cards of a commit. An update with nothing to change returns `400`. A missing card, lane, or session returns `404`. An out-of-date `revision` returns `409` with the current card as `current`. Deleting the last lane, or a lane with cards and no `moveTo`, also returns `409`.
+`GET card/commits?card=` lists the commits of a card's linked sessions. `GET session?session=` lists the cards of a session, and `GET commit?commit=` lists the cards of a commit. An update with nothing to change, or a bulk change with no cards, returns `400`. A missing card, lane, or session returns `404`. An out-of-date `revision` returns `409` with the current card as `current`. Deleting the last lane, or a lane with cards and no `moveTo`, also returns `409`.
 
 The [event stream](/docs/serve/#events) sends `board` as `{"node": "self", "repository": "…", "clock": 7}` when a board changes, also when an agent or another Caudra process changed it. Linked nodes send no `board` events, so the browser reads their boards again when their sessions change and when the stream reconnects. It also reads a board again when sessions change, to show which session works on a card.
