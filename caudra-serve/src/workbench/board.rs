@@ -13,8 +13,8 @@ use caudra_agent::code::board::repository_key;
 use caudra_files::fs::confined::Root;
 use caudra_files::scm::ops;
 use caudra_storage::board::{
-    Board, BoardCard, BoardError, BoardLane, CardEdit, CardRef, CardSession, LaneEdit, LinkKind,
-    NewCard, Placement, RefKind,
+    Board, BoardCard, BoardError, BoardLane, CardEdit, CardRef, CardSession, CardsChange, LaneEdit,
+    LinkKind, NewCard, Placement, RefKind,
 };
 use caudra_storage::id::{Card, CardId, Id, IdKind, Lane, LaneId, SessionId};
 use caudra_storage::origin_spool::OriginSpool;
@@ -97,7 +97,10 @@ impl BoardRefusal {
             | BoardError::EmptyTitle
             | BoardError::EmptyEdit
             | BoardError::InvalidCommit(_)
-            | BoardError::EmptyRef(_) => Self::invalid(message),
+            | BoardError::EmptyRef(_)
+            | BoardError::EmptyLabel
+            | BoardError::NoCards
+            | BoardError::TooManyCards(_) => Self::invalid(message),
             BoardError::Storage(error) => {
                 tracing::error!(%error, "could not read or write a board");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error).into()
@@ -325,6 +328,37 @@ pub(super) struct CardMove {
 #[derive(Deserialize)]
 pub(super) struct CardDelete {
     card: CardId,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CardsBulk {
+    cards: Vec<CardId>,
+    #[serde(flatten)]
+    action: BulkAction,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
+enum BulkAction {
+    Move { lane: LaneId },
+    AddLabel { label: String },
+    RemoveLabel { label: String },
+    Archive,
+    Unarchive,
+    Delete,
+}
+
+impl From<BulkAction> for CardsChange {
+    fn from(action: BulkAction) -> Self {
+        match action {
+            BulkAction::Move { lane } => Self::Move(lane),
+            BulkAction::AddLabel { label } => Self::AddLabel(label),
+            BulkAction::RemoveLabel { label } => Self::RemoveLabel(label),
+            BulkAction::Archive => Self::Archive(true),
+            BulkAction::Unarchive => Self::Archive(false),
+            BulkAction::Delete => Self::Delete,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -635,6 +669,19 @@ pub(super) async fn delete_card(
 ) -> Result<Json<BoardReply>, BoardRefusal> {
     on_board(state, id, move |scope| {
         scope.database.delete_card(&scope.repository, request.card)
+    })
+    .await
+}
+
+pub(super) async fn change_cards(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(request): Json<CardsBulk>,
+) -> Result<Json<BoardReply>, BoardRefusal> {
+    on_board(state, id, move |scope| {
+        scope
+            .database
+            .change_cards(&scope.repository, &request.cards, request.action.into())
     })
     .await
 }

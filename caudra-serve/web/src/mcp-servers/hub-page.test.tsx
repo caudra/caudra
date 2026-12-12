@@ -11,7 +11,8 @@ import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { FLEET_MCP_PATH, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type FleetMcpServer, type McpReply } from "@/mcp-servers/api"
 import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
-import { assignedTo, HUB_MCP_WORDS, NODES_ONLY, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGAIN, signInOnMachine, THIS_HUB_ITSELF, turnedText, UNLENDABLE_FALLBACK, unlendableText, unresolvedHeaders } from "@/mcp-servers/text"
+import { usedBy } from "@/hub-credentials/text"
+import { HUB_MCP_WORDS, NODES_ONLY, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGAIN, signInOnMachine, turnedText, UNLENDABLE_FALLBACK, unlendableText, unresolvedHeaders } from "@/mcp-servers/text"
 import { NODES_PATH } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
@@ -128,7 +129,7 @@ async function click(element: HTMLElement | null) {
 test("a server lent to two nodes on one sign-in warns that every node signs in as this server", async () => {
   await mount()
 
-  expect(testId("hub-mcp-assigned", card("manuals"))?.textContent).toContain(assignedTo([THIS_HUB_ITSELF, "gpu", "nas"]))
+  expect(testId("hub-mcp-assigned", card("manuals"))?.textContent).toBe(usedBy(true, ["gpu", "nas"]))
   expect(testId("hub-mcp-shared", card("manuals"))?.textContent).toBe(SHARED_IDENTITY)
   expect(testId("hub-mcp-shared", card("tickets"))).toBeNull()
 })
@@ -180,7 +181,7 @@ test("a server off for this hub and lent to nodes reads Nodes only, assigned to 
   await mount(() => OFF_ON_HUB)
 
   expect(testId("mcp-off", card("manuals"))?.textContent).toBe(NODES_ONLY)
-  expect(testId("hub-mcp-assigned", card("manuals"))?.textContent).toBe(assignedTo(["gpu", "nas"]))
+  expect(testId("hub-mcp-assigned", card("manuals"))?.textContent).toBe(usedBy(false, ["gpu", "nas"]))
 })
 
 const hubBox = () => document.querySelector<HTMLButtonElement>('[data-testid="manage-nodes-hub"] [role="checkbox"]')!

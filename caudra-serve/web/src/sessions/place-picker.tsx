@@ -2,6 +2,7 @@ import { useContext, useEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "#web/components/ui/button"
+import { AddProjectPicker } from "#web/projects/add-project-picker"
 import { Input } from "#web/components/ui/input"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { startRoots } from "@/nodes/routing"
@@ -16,7 +17,7 @@ const NEW_WORKTREE = "__new__"
 const ROOT = "root:"
 const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-base sm:text-sm"
 export const USE_PLACE = "Use this place"
-const CHOOSE_PLACE = "Choose a project or enter its directory"
+const CHOOSE_PLACE = "Choose a project or browse for a folder."
 const WORKTREE_FAILED = "Could not create the worktree"
 
 /** Picks where a session starts: a machine, a project and its checkout, a
@@ -56,9 +57,7 @@ export default function PlacePicker({
   const [branch, setBranch] = useState("")
   const [base, setBase] = useState("")
   const [branches, setBranches] = useState<string[]>([])
-  const [openedAdvanced, setAdvanced] = useState<boolean | null>(null)
-  const advanced = openedAdvanced ?? !initial
-  const [cwd, setCwd] = useState(directory ?? "")
+  const [browsing, setBrowsing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [created, setCreated] = useState<Worktree | null>(null)
@@ -88,8 +87,6 @@ export default function PlacePicker({
     setNode(chosen)
     setPicked({ project: first, worktree: listed?.[0]?.worktrees?.find((tree) => tree.main)?.id ?? "" })
     setCreated(null)
-    setAdvanced(first === "")
-    setCwd("")
   }
   const placeAt = (cwd: string): SessionPlace => ({ node, cwd })
   const working = (value: boolean) => {
@@ -97,10 +94,10 @@ export default function PlacePicker({
     onBusyChange?.(value)
   }
   const submit = async () => {
-    if (busy) return
+    if (busy || refusal !== null) return
     setError(null)
-    if (advanced || worktreeId !== NEW_WORKTREE || !project) {
-      const target = advanced ? cwd.trim() : (root ?? worktree?.root ?? project?.root ?? "")
+    if (worktreeId !== NEW_WORKTREE || !project) {
+      const target = root ?? worktree?.root ?? project?.root
       if (target) pick(placeAt(target))
       else setError(CHOOSE_PLACE)
       return
@@ -118,6 +115,8 @@ export default function PlacePicker({
     }
   }
   return (
+    <>
+    {browsing && <AddProjectPicker node={node} keepLayout close={() => setBrowsing(false)} selected={path => pick(placeAt(path))} />}
     <form
       data-testid="place-picker"
       className="flex min-h-0 flex-col gap-4"
@@ -149,10 +148,7 @@ export default function PlacePicker({
             aria-label="Project"
             className={SELECT}
             value={projectId}
-            onChange={(event) => {
-              chooseProject(event.target.value)
-              setAdvanced(false)
-            }}
+            onChange={(event) => chooseProject(event.target.value)}
           >
             <option value="">Choose a project</option>
             {projects?.map((project) => (
@@ -167,7 +163,7 @@ export default function PlacePicker({
             ))}
           </select>
         </label>
-        {project?.worktrees && !advanced && (
+        {project?.worktrees && (
           <label className="grid min-w-0 gap-1.5 text-sm">
             Worktree
             <select
@@ -189,7 +185,7 @@ export default function PlacePicker({
             </select>
           </label>
         )}
-        {!advanced && worktreeId === NEW_WORKTREE ? (
+        {worktreeId === NEW_WORKTREE ? (
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="grid gap-1.5 text-sm">
               New branch
@@ -223,35 +219,15 @@ export default function PlacePicker({
             </label>
           </div>
         ) : (
-          worktree &&
-          !advanced && (
+          worktree && (
             <p className="break-all text-xs text-muted-foreground">
               Branch {worktree.branch ?? "detached HEAD"} · {worktree.root}
             </p>
           )
         )}
-        <details
-          open={advanced}
-          onToggle={(event) => {
-            if (event.currentTarget.open !== advanced) setAdvanced(event.currentTarget.open)
-          }}
-        >
-          <summary className="py-2 text-sm">Advanced directory</summary>
-          <label className="grid gap-1.5 text-xs text-muted-foreground">
-            {machine === undefined ? "An absolute directory on the server" : `An absolute directory on ${machine.label}, inside a root it shares`}
-            <Input
-              aria-label="Project directory"
-              data-testid="cwd"
-              value={cwd}
-              onChange={(event) => setCwd(event.target.value)}
-              placeholder="/path/to/project"
-              autoCapitalize="none"
-              autoCorrect="off"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </label>
-        </details>
+        <Button type="button" variant="outline" disabled={refusal !== null} onClick={() => setBrowsing(true)}>
+          Browse folders…
+        </Button>
       </fieldset>
       {created && (
         <p className="break-all text-xs text-muted-foreground">Created worktree {created.root}. It stays available if starting the session fails.</p>
@@ -268,11 +244,12 @@ export default function PlacePicker({
       )}
       <Button
         type="submit"
-        disabled={busy || refusal !== null || (advanced ? !cwd.trim() : !project && root === null)}
+        disabled={busy || refusal !== null || (!project && root === null)}
         data-testid="use-place"
       >
         {busy ? "Creating the worktree…" : USE_PLACE}
       </Button>
     </form>
+    </>
   )
 }

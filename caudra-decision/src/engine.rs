@@ -20,6 +20,20 @@ pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub struct Billed {
     pub model: String,
     pub usage: Usage,
+    pub latency: ReplyLatency,
+}
+
+/// How long the attempt that drew a reply took, from just before it was
+/// sent: a retry's backoff never counts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplyLatency {
+    /// Until the response head arrived.
+    pub head: Duration,
+    /// Until the whole body was read.
+    pub done: Duration,
+    /// Requests to the same client in flight when this one was sent,
+    /// counting itself.
+    pub in_flight: u32,
 }
 
 /// Where an engine reports each billed reply as it arrives.
@@ -111,18 +125,26 @@ pub trait DecisionEngine: Send + Sync {
     ) -> Result<DecisionResponse, DecisionError>;
 
     /// `decide`, reporting every billed reply to `meter`. An engine that only
-    /// implements `decide` meters the answers it returns.
+    /// implements `decide` meters the answers it returns, timed as one
+    /// attempt from the call.
     async fn decide_metered(
         &self,
         request: &DecisionRequest,
         deadlines: Deadlines,
         meter: &dyn Meter,
     ) -> Result<DecisionResponse, DecisionError> {
+        let started = Instant::now();
         let response = self.decide(request, deadlines.answer).await?;
         if !response.cache_hit {
+            let elapsed = started.elapsed();
             meter.billed(Billed {
                 model: response.model.clone(),
                 usage: response.usage.clone(),
+                latency: ReplyLatency {
+                    head: elapsed,
+                    done: elapsed,
+                    in_flight: 1,
+                },
             });
         }
         Ok(response)

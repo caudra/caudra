@@ -195,7 +195,7 @@ export interface NodesState {
   nodeListing: NodeListing | null
   /** What the hub last refused, beside the list it keeps. */
   nodesError: string | null
-  refreshNodes: () => Promise<void>
+  refreshNodes: (signal?: AbortSignal) => Promise<void>
   /** Applies what the event stream told of nodes on top of the list,
    * listing again for a node it does not hold yet, one that linked, whose
    * processes may have changed, or one that told another policy. */
@@ -237,16 +237,16 @@ export function createNodesSlice(
       }
     }
 
-    async function refreshNodes() {
+    async function refreshNodes(signal?: AbortSignal) {
       const attempt = ++listing
       heard.clear()
       try {
-        const nodes = await api.list()
-        if (attempt === listing) {
+        const nodes = await api.list(signal)
+        if (attempt === listing && !signal?.aborted) {
           set({ nodeListing: { kind: "listed", nodes: heardNodes(nodes, heard) }, nodesError: null })
         }
       } catch (error) {
-        if (attempt === listing) {
+        if (attempt === listing && !signal?.aborted) {
           refused(error)
         }
       }

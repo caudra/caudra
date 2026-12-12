@@ -1189,6 +1189,18 @@ pub struct TokenUsage {
     pub cache_creation: u64,
     #[serde(rename = "cache_read_input_tokens")]
     pub cache_read: u64,
+    /// The part of `output` the model spent reasoning, where the provider
+    /// reports it. Already counted in `output`, so it never adds to the cost.
+    #[serde(
+        rename = "reasoning_output_tokens",
+        default,
+        skip_serializing_if = "is_zero"
+    )]
+    pub reasoning: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl From<StoredTokenUsage> for TokenUsage {
@@ -1198,6 +1210,7 @@ impl From<StoredTokenUsage> for TokenUsage {
             output: s.output,
             cache_creation: s.cache_creation,
             cache_read: s.cache_read,
+            reasoning: 0,
         }
     }
 }
@@ -1338,6 +1351,7 @@ impl AddAssign for TokenUsage {
         self.output = self.output.saturating_add(rhs.output);
         self.cache_creation = self.cache_creation.saturating_add(rhs.cache_creation);
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
+        self.reasoning = self.reasoning.saturating_add(rhs.reasoning);
     }
 }
 
@@ -1365,6 +1379,7 @@ mod tests {
     }
 
     const SLOTS: [ModelPurpose; 2] = ModelPurpose::CLASSES;
+    const REASONING_FIELD: &str = "reasoning_output_tokens";
     /// These providers curate no deliberately small model.
     const NO_FAST_DEFAULTS: [&str; 2] = ["deepseek", "xai"];
 
@@ -1461,6 +1476,7 @@ mod tests {
         output: 0,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
     /// Four counters that cannot be confused with each other.
     const COUNTERS: TokenUsage = TokenUsage {
@@ -1468,6 +1484,7 @@ mod tests {
         output: 22,
         cache_creation: 33,
         cache_read: 44,
+        reasoning: 0,
     };
     const RECORDED_COST: f64 = 0.25;
     const FREE_MEANS_A_KNOWN_ZERO: &str = "only a price discovery reported as zero means free";
@@ -1523,9 +1540,9 @@ mod tests {
         assert_eq!(format_tokens(tokens), expected);
     }
 
-    #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100 }, None, "12k↑ 456↓" ; "without_cost")]
-    #[test_case(TokenUsage { input: 1_000_000, output: 100_000, cache_creation: 200_000, cache_read: 500_000 }, Some(5.4), "1.7m↑ 100k↓ $5.400" ; "with_cost")]
-    #[test_case(TokenUsage { input: u64::from(u32::MAX), output: 1, cache_creation: 1, cache_read: 1 }, None, "4.3b↑ 1↓" ; "input_counts_past_u32")]
+    #[test_case(TokenUsage { input: 12_000, output: 456, cache_creation: 200, cache_read: 100, reasoning: 0 }, None, "12k↑ 456↓" ; "without_cost")]
+    #[test_case(TokenUsage { input: 1_000_000, output: 100_000, cache_creation: 200_000, cache_read: 500_000, reasoning: 0 }, Some(5.4), "1.7m↑ 100k↓ $5.400" ; "with_cost")]
+    #[test_case(TokenUsage { input: u64::from(u32::MAX), output: 1, cache_creation: 1, cache_read: 1, reasoning: 0 }, None, "4.3b↑ 1↓" ; "input_counts_past_u32")]
     fn usage_formatting(usage: TokenUsage, cost: Option<f64>, expected: &str) {
         assert_eq!(usage.format(cost), expected);
     }
@@ -1542,12 +1559,37 @@ mod tests {
     }
 
     #[test]
+    fn session_totals_carry_reasoning() {
+        let turn = TokenUsage {
+            output: 10,
+            reasoning: 4,
+            ..Default::default()
+        };
+        let mut total = turn;
+        total += turn;
+        assert_eq!(total.reasoning, 8);
+    }
+
+    #[test_case(TokenUsage::default() ; "without_reasoning")]
+    #[test_case(TokenUsage { output: 10, reasoning: 4, ..Default::default() } ; "with_reasoning")]
+    fn usage_round_trips_through_json(usage: TokenUsage) {
+        let json = serde_json::to_value(usage).unwrap();
+        assert_eq!(
+            json.get(REASONING_FIELD).is_some(),
+            usage.reasoning > 0,
+            "{json}"
+        );
+        assert_eq!(serde_json::from_value::<TokenUsage>(json).unwrap(), usage);
+    }
+
+    #[test]
     fn sum_marker_applies_only_to_the_cost() {
         let usage = TokenUsage {
             input: 12_000,
             output: 456,
             cache_creation: 200,
             cache_read: 100,
+            reasoning: 0,
         };
         assert_eq!(usage.format_sum_cost(Some(1.5)), "12k↑ 456↓ Σ$1.500");
         assert_eq!(usage.format_sum_cost(None), usage.format(None));
@@ -1755,6 +1797,7 @@ mod tests {
             output: 1_000,
             cache_creation: 10_000,
             cache_read: 150_000,
+            reasoning: 0,
         };
         assert_eq!(usage.total_input(), 165_000);
     }
@@ -1774,6 +1817,7 @@ mod tests {
             output: 100_000,
             cache_creation: 200_000,
             cache_read: 500_000,
+            reasoning: 0,
         };
         let cost = usage.cost(&pricing, false);
         let expected = 3.0 + 1.5 + 0.75 + 0.15;
@@ -1800,6 +1844,7 @@ mod tests {
             output: 1_000_000,
             cache_creation: 1_000_000,
             cache_read: 1_000_000,
+            reasoning: 0,
         };
         let fast = usage.cost(&pricing, true);
         let expected = 30.0 + 150.0 + 37.5 + 3.0;
@@ -1822,6 +1867,7 @@ mod tests {
             output: 1_000_000,
             cache_creation: 0,
             cache_read: 0,
+            reasoning: 0,
         };
         assert_eq!(usage.cost(&pricing, true), usage.cost(&pricing, false));
     }
@@ -1901,8 +1947,8 @@ mod tests {
 
     /// The threshold is on everything the model read, so a prompt served
     /// mostly from cache crosses it as surely as a fresh one.
-    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: 0, cache_read: u64::from(LONG_PROMPT) } ; "cache_reads")]
-    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: u64::from(LONG_PROMPT), cache_read: 0 } ; "cache_writes")]
+    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: 0, cache_read: u64::from(LONG_PROMPT), reasoning: 0 } ; "cache_reads")]
+    #[test_case(TokenUsage { input: 1, output: 0, cache_creation: u64::from(LONG_PROMPT), cache_read: 0, reasoning: 0 } ; "cache_writes")]
     fn cached_prompt_tokens_count_toward_the_threshold(usage: TokenUsage) {
         assert_eq!(usage.cost(&FAST_RISES, false), usage.cost_at(LONG_RATES));
     }
@@ -1940,6 +1986,7 @@ mod tests {
             output: 1_000,
             cache_creation: 0,
             cache_read: u64::from(prompt_tokens) - 1,
+            reasoning: 0,
         };
         assert_eq!(usage.cost(&model.pricing, false), usage.cost_at(expected));
     }
@@ -1951,6 +1998,7 @@ mod tests {
         output: 8_000,
         cache_creation: 5_000,
         cache_read: 300_000,
+        reasoning: 0,
     };
 
     /// The curated table owns these rates, independently of catalog metadata,

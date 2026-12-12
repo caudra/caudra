@@ -58,7 +58,7 @@ fn has_userinfo(base_url: &str) -> bool {
         .is_some_and(|authority| authority.contains('@'))
 }
 
-fn host_is_loopback(url: &Url) -> bool {
+pub fn host_is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(_)) | None => false,
         Some(Host::Ipv4(address)) => address.is_loopback(),

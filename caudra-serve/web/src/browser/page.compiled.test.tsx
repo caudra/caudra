@@ -17,7 +17,7 @@ import * as discovery from "#web/browser/discovery"
 import type { BrowserTab } from "./page"
 
 const PROJECT = "/repo"
-const TAB: Tab = { id: "t1", url: "https://example.com/", title: "Example", owner: "user", loading: false } as Tab
+const TAB: Tab = { id: "t1", url: "https://example.com/", title: "Example", owner: "user", loading: false, emulating: null, routes: [] as Tab["routes"] } as Tab
 const PAGE: BrowserTab = { kind: "browser", node: SELF_NODE, project: PROJECT, page: TAB.id }
 const STATUS = { executable: { path: "/bin/chromium", source: "path", flavor: "full" }, refused: null, install: { state: "idle" } } as BrowserStatus
 const NOTHING = () => undefined

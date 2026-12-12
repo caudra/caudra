@@ -470,6 +470,7 @@ const RESTORED_TOKENS: TokenUsage = TokenUsage {
     output: 0,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 
 const RESTORED_MODEL: &str = "model-that-ran-before";

@@ -12,11 +12,10 @@ import type { HubRow } from "#web/hub-credentials/manage-nodes"
 import { AddServer, asksSignIn, asksSignInOnMachine, LOADING_MCP, McpNotices, ServerCard, ServerList, useServerEditor, type CardActions } from "#web/mcp-servers/server-list"
 import { McpSignInDialog } from "#web/mcp-servers/sign-in-dialog"
 import { useFleetMcp, useMcpSignIn, useNodeMcp, type McpSignIn, type NodeMcp } from "@/headless/use-mcp-servers"
-import { NEVER_LENT } from "@/hub-credentials/text"
+import { NEVER_LENT, usedBy } from "@/hub-credentials/text"
 import { SELF_NODE } from "@/lib/node"
 import type { FleetMcpServer, McpServer } from "@/mcp-servers/api"
 import {
-  assignedTo,
   AUTH_LABELS,
   HUB_MCP_DETAIL,
   HUB_MCP_WORDS,
@@ -34,7 +33,6 @@ import {
   SIGN_IN_AGAIN,
   signInOnMachine,
   SIGNED_OUT_DETAIL,
-  THIS_HUB_ITSELF,
   unlendableText,
   unresolvedHeaders,
 } from "@/mcp-servers/text"
@@ -61,10 +59,9 @@ function LendingPills({ server, owned }: { server: FleetMcpServer; owned: boolea
 function Lending({ server, label, signIn, offersSignIn, hub, onChanged }: { server: FleetMcpServer; label: (node: string) => string; signIn: McpSignIn; offersSignIn: boolean; hub?: HubRow; onChanged: () => void }) {
   const [managed, setManaged] = useState(false)
   const signing = server.sign_in === "signed_out" || server.sign_in === "refused" ? server.sign_in : null
-  const users = [...(hub?.on ? [THIS_HUB_ITSELF] : []), ...server.nodes.map(label)]
   return (
     <>
-      {(server.lendable || users.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{assignedTo(users)}</p>}
+      {(server.lendable || hub?.on || server.nodes.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{usedBy(hub?.on ?? null, server.nodes.map(label))}</p>}
       {!server.lendable && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unlendable">{unlendableText(server.unlendable, server.reason)}</p>}
       {server.unresolved.length > 0 && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unresolved">{unresolvedHeaders(server.unresolved)}</p>}
       {signing && <p className="mt-1 text-xs text-muted-foreground">{SIGN_IN_DETAILS[signing]}</p>}

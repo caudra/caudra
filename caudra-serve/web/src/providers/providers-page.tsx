@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react"
+import { lazy, Suspense, useEffect, useState } from "react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
@@ -7,9 +7,14 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
-import type { NodeId } from "@/lib/node"
+import type { Credentials } from "@/credentials/api"
+import type { FleetHubCredential } from "@/hub-credentials/api"
+import { usedBy } from "@/hub-credentials/text"
+import { errorMessage } from "@/lib/error-message"
+import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
+import { listedNodes, useApp } from "@/store"
 import type { Provider, FormBody } from "@/providers/api"
-import { definedBy, deleteDetail, deleteTitle, fieldLabel, lentToNodes, P, PROVIDERS } from "@/providers/text"
+import { definedBy, deleteDetail, deleteTitle, fieldLabel, P, PROVIDERS } from "@/providers/text"
 
 const Editor = lazy(() => import("#web/providers/provider-editor").then((m) => ({ default: m.ProviderEditor })))
 const kinds = ["custom", "builtin", "hub_defined"] as const
@@ -46,14 +51,43 @@ function Delete({ entry, manager, close, done }: { entry: Provider; manager: Pro
   </DialogContent></Dialog>
 }
 
+interface ProviderUsage {
+  own: Credentials | null
+  credentials: FleetHubCredential[] | null
+}
+
+function usageFor(slug: string, usage: ProviderUsage | null, label: (id: string) => string) {
+  if (!usage?.credentials) return null
+  const fleet = usage.credentials.filter((c) => c.provider === slug)
+  const own = usage.own?.providers.find((p) => p.provider === slug)?.credentials
+  const usable = own?.some((c) => c.hub_credential === undefined && !c.lend_only && (c.state === "healthy" || c.state === "low"))
+  const on = fleet.some((c) => c.kind === "keyless") || (usage.own === null ? null : usable === true)
+  return usedBy(on, [...new Set(fleet.flatMap((c) => c.nodes))].map(label))
+}
+
 interface Props {
   node: NodeId
-  hub?: { added: string | null; holders: (slug: string) => string[]; changed: () => void }
+  hub?: ProviderUsage & { added: string | null; changed: () => void }
 }
 
 /** On the credentials page the same list shows just custom providers, including ones with no saved credential. */
 export function ProvidersPage({ node, hub }: Props) {
   const manager = useProviders(node)
+  const fleet = useApp((s) => s.hubCredentialsClient)
+  const local = useApp((s) => s.credentialsClient)
+  const nodes = useApp(listedNodes)
+  const [usage, setUsage] = useState<ProviderUsage | null>(null)
+  const [usageError, setUsageError] = useState<string | null>(null)
+  const readUsage = node === SELF_NODE && !hub && manager.data !== null
+  useEffect(() => {
+    if (!readUsage) return
+    const cancel = new AbortController()
+    Promise.all([fleet.fleet(cancel.signal), local.list(SELF_NODE, cancel.signal)]).then(
+      ([read, own]) => { if (!cancel.signal.aborted) { setUsage({ credentials: read.credentials, own }); setUsageError(null) } },
+      (error) => { if (!cancel.signal.aborted) setUsageError(errorMessage(error)) },
+    )
+    return () => cancel.abort()
+  }, [fleet, local, readUsage, manager.data?.revision])
   const [action, setAction] = useState<{ type: "edit" | "delete"; slug: string } | { type: "add" } | null>(null)
   const open = (next: typeof action) => { manager.clearError(); setAction(next) }
   const close = () => open(null)
@@ -62,6 +96,7 @@ export function ProvidersPage({ node, hub }: Props) {
   if (!data) return manager.unsupported ? (hub ? null : <p>{P.unsupported}</p>) : manager.error ? <Problem manager={manager} /> : <p role="status">{P.loading}</p>
   const selected = action && action.type !== "add" ? data.providers.find((p) => p.slug === action.slug) : null
   return <section aria-label={hub ? P.customProviders : PROVIDERS} className="flex flex-col gap-4">
+    {usageError && <Notice tone="warning" role="alert">{usageError}</Notice>}
     {!hub && data.writable && <Button className="self-end" variant="outline" disabled={manager.busy} onClick={() => open({ type: "add" })}>{P.add}</Button>}
     {(!action || (action.type !== "add" && !selected)) && <Problem manager={manager} />}
     {(hub ? ["custom"] as const : kinds).map((kind) => {
@@ -70,8 +105,8 @@ export function ProvidersPage({ node, hub }: Props) {
         {entries.length === 0 && <p className="text-sm text-muted-foreground">{P.empty}</p>}
         {entries.map((entry) => {
           const writable = data.writable && kind !== "hub_defined"
-          const holders = hub?.holders(entry.slug) ?? []
-          return <div key={entry.slug} data-provider={entry.slug} className="flex flex-wrap items-center gap-2 border-b py-2"><div className="mr-auto min-w-0"><p className="font-medium">{entry.display_name}</p><p className="break-all font-mono text-xs text-muted-foreground">{entry.slug}</p>{kind === "hub_defined" && <p>{definedBy(entry.hub)}</p>}{holders.length > 0 && <p className="text-xs text-muted-foreground">{lentToNodes(holders)}</p>}</div>
+          const summary = node === SELF_NODE && kind === "custom" && usageFor(entry.slug, hub ?? usage, (id) => nodes.find((n) => n.id === id)?.label ?? shortNodeId(id))
+          return <div key={entry.slug} data-provider={entry.slug} className="flex flex-wrap items-center gap-2 border-b py-2"><div className="mr-auto min-w-0"><p className="font-medium">{entry.display_name}</p><p className="break-all font-mono text-xs text-muted-foreground">{entry.slug}</p>{kind === "hub_defined" && <p>{definedBy(entry.hub)}</p>}{summary && <p className="text-xs text-muted-foreground">{summary}</p>}</div>
             <Button size="sm" variant="outline" disabled={manager.busy} onClick={() => open({ type: "edit", slug: entry.slug })}>{!writable ? P.view : hub?.added === entry.slug ? P.options : P.edit}</Button>
             {kind === "custom" && writable && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => open({ type: "delete", slug: entry.slug })}>{P.delete}</Button>}
           </div>

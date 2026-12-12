@@ -2,10 +2,17 @@
 //! became of it for each recipient, and how far each session has caught up
 //! on every topic. One database serves every project, so retention is global.
 
+mod activity;
+mod catalog;
 mod commissions;
 mod groups;
 pub(crate) mod requests;
 
+pub use activity::{
+    Activity, ActivityFilter, ActivityPage, OWNER_SESSION, Trace, TraceDelivery, TraceWork,
+};
+pub(crate) use catalog::CONTROL_SCHEMA;
+pub use catalog::{MAX_TOPIC_DESCRIPTION_BYTES, TopicEntry};
 pub(crate) use commissions::{
     ANSWER_SCHEMA as COMMISSION_ANSWER_SCHEMA, TABLE as COMMISSIONS_TABLE,
 };
@@ -200,6 +207,10 @@ pub enum MessageLogError {
     UnknownThread,
     #[error("the thread holds {MAX_THREAD_REPLIES} replies already")]
     ThreadFull,
+    #[error("this topic is archived; restore it before posting or replying")]
+    TopicArchived,
+    #[error("the topic or its matching groups changed; refresh and try again")]
+    TopicConflict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,16 +419,21 @@ impl MessageLog {
         retention: &Retention,
         now_ms: u64,
     ) -> Result<Self, MessageLogError> {
-        let log = Self {
-            database: SessionDatabase::open_state(state_dir)?,
-        };
+        let log = Self::open_existing(state_dir)?;
         log.prune(retention, now_ms)?;
         Ok(log)
     }
 
+    /// Opens the shared database as usual, without running retention on reads.
+    pub fn open_existing(state_dir: &StateDir) -> Result<Self, MessageLogError> {
+        Ok(Self {
+            database: SessionDatabase::open_state(state_dir)?,
+        })
+    }
+
     /// Records `message` with a pending row for each recipient. Recording a
     /// message again returns its first sequence number and adds only the
-    /// recipients it lacks.
+    /// recipients it lacks, unless the topic has since been archived.
     pub fn record(
         &mut self,
         message: &NewMessage,
@@ -455,6 +471,54 @@ impl MessageLog {
         skipped: usize,
         freeze: Option<Freeze<'_>>,
     ) -> Result<Recorded, MessageLogError> {
+        self.record_routed_fan_out(
+            message,
+            principal,
+            recipients.iter().map(|recipient| (recipient, None)),
+            max_work,
+            skipped,
+            freeze,
+            None,
+        )
+    }
+
+    /// Like [`Self::record_fan_out`], but a new message must queue work for
+    /// exactly the groups the owner confirmed. A retry keeps its first audience.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_confirmed_fan_out(
+        &mut self,
+        message: &NewMessage,
+        principal: Option<&str>,
+        recipients: &[MessageRecipient],
+        max_work: usize,
+        skipped: usize,
+        freeze: Option<Freeze<'_>>,
+        expected_groups: &[String],
+    ) -> Result<Recorded, MessageLogError> {
+        self.record_routed_fan_out(
+            message,
+            principal,
+            recipients.iter().map(|recipient| (recipient, None)),
+            max_work,
+            skipped,
+            freeze,
+            Some(expected_groups),
+        )
+    }
+
+    /// Pairs every destination with the node attested at routing time, if known.
+    /// A replay or a later status report never changes this historical node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_routed_fan_out<'a>(
+        &mut self,
+        message: &NewMessage,
+        principal: Option<&str>,
+        recipients: impl IntoIterator<Item = (&'a MessageRecipient, Option<&'a str>)>,
+        max_work: usize,
+        skipped: usize,
+        freeze: Option<Freeze<'_>>,
+        expected_groups: Option<&[String]>,
+    ) -> Result<Recorded, MessageLogError> {
         let created = sql_ms(message.created_ms)?;
         let transaction = self
             .database
@@ -466,17 +530,34 @@ impl MessageLog {
             return Err(RequestError::Taken.into());
         }
         let (seq, inserted, skipped) = insert_message(&transaction, message, principal, skipped)?;
-        if inserted && let Some(thread) = &message.thread {
-            check_thread(&transaction, thread, message.audience.topic())?;
+        let topic = message.audience.topic();
+        if inserted {
+            if let Some(thread) = &message.thread {
+                check_thread(&transaction, thread, topic)?;
+            }
+            if (topic.is_none() || message.thread.is_some())
+                && expected_groups.is_some_and(|g| !g.is_empty())
+            {
+                return Err(MessageLogError::TopicConflict);
+            }
+            insert_deliveries(&transaction, seq, recipients, created)?;
+        } else if expected_groups.is_none()
+            && !transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages m JOIN message_topics t ON t.name = m.topic
+                            WHERE m.seq = ?1 AND t.archived = 1)",
+                [seq],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            insert_deliveries(&transaction, seq, recipients, created)?;
         }
-        insert_deliveries(&transaction, seq, recipients, created)?;
-        let work = match message.audience.topic() {
+        let work = match topic {
             Some(topic) if inserted => {
                 append_topic_event(&transaction, seq, topic, message)?;
                 if message.thread.is_some() {
                     Vec::new()
                 } else {
-                    groups::enqueue(&transaction, seq, topic, created, max_work)?
+                    groups::enqueue(&transaction, seq, topic, created, max_work, expected_groups)?
                 }
             }
             Some(_) => groups::queued(&transaction, seq)?,
@@ -603,10 +684,34 @@ impl MessageLog {
         reason: Option<&str>,
         now_ms: u64,
     ) -> Result<(), MessageLogError> {
+        self.transition_on_node(
+            sender_route,
+            message_id,
+            recipient,
+            None,
+            status,
+            reason,
+            now_ms,
+        )
+    }
+
+    /// Catch-up may create a new delivery. Never infer the node of an
+    /// existing delivery from the machine that reports its status today.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_on_node(
+        &self,
+        sender_route: &str,
+        message_id: &str,
+        recipient: &MessageRecipient,
+        node: Option<&str>,
+        status: &str,
+        reason: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(), MessageLogError> {
         self.database.connection().execute(
             "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
-                status, reason, updated_ms)
-             SELECT seq, ?3, ?4, ?5, ?6, ?7, ?8 FROM messages
+                status, reason, updated_ms, recipient_node)
+             SELECT seq, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM messages
              WHERE sender_route = ?1 AND message_id = ?2
              ON CONFLICT (seq, recipient_session) DO UPDATE SET
                  recipient_name = COALESCE(excluded.recipient_name, recipient_name),
@@ -622,7 +727,8 @@ impl MessageLog {
                 recipient.handle,
                 status,
                 reason,
-                sql_ms(now_ms)?
+                sql_ms(now_ms)?,
+                node
             ],
         )?;
         Ok(())
@@ -880,14 +986,32 @@ fn insert_message(
     skipped: usize,
 ) -> Result<(i64, bool, usize), MessageLogError> {
     let sender = &message.sender;
-    let inserted = connection.execute(
+    // Both admission and archive hold an immediate transaction. Resolve an
+    // accepted identity before applying today's policy, including for replies.
+    if let Some((seq, skipped)) = connection
+        .query_row(
+            "SELECT seq, skipped FROM messages WHERE sender_route = ?1 AND message_id = ?2",
+            params![sender.route, message.message_id],
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    {
+        let skipped =
+            usize::try_from(skipped).map_err(|_| MessageLogError::Invalid(SKIPPED_FIELD))?;
+        return Ok((seq, false, skipped));
+    }
+    if let Some(topic) = message.audience.topic()
+        && catalog::archived(connection, topic)?
+    {
+        return Err(MessageLogError::TopicArchived);
+    }
+    connection.execute(
         "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
             sender_name, sender_handle, sender_cwd, sender_mode, sender_permission, external,
             text, reply_to, created_ms, sender_automation, sender_node, sender_token,
             sender_node_label, sender_hold, root_seq, parent_seq, skipped, sender_principal)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23)
-         ON CONFLICT (sender_route, message_id) DO NOTHING",
+            ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             sender.route,
             message.message_id,
@@ -914,13 +1038,7 @@ fn insert_message(
             principal,
         ],
     )?;
-    let (seq, skipped): (i64, i64) = connection.query_row(
-        "SELECT seq, skipped FROM messages WHERE sender_route = ?1 AND message_id = ?2",
-        params![sender.route, message.message_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let skipped = usize::try_from(skipped).map_err(|_| MessageLogError::Invalid(SKIPPED_FIELD))?;
-    Ok((seq, inserted > 0, skipped))
+    Ok((connection.last_insert_rowid(), true, skipped))
 }
 
 /// Refuses a reply unless its root is a thread root on its own topic and its
@@ -966,17 +1084,17 @@ fn check_thread(
 }
 
 /// Adds a pending delivery of message `seq` for each of `recipients` that lacks one.
-fn insert_deliveries(
+fn insert_deliveries<'a>(
     connection: &Connection,
     seq: i64,
-    recipients: &[MessageRecipient],
+    recipients: impl IntoIterator<Item = (&'a MessageRecipient, Option<&'a str>)>,
     created: i64,
 ) -> Result<(), MessageLogError> {
-    for recipient in recipients {
+    for (recipient, node) in recipients {
         connection.execute(
             "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
-                status, updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                status, updated_ms, recipient_node)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (seq, recipient_session) DO NOTHING",
             params![
                 seq,
@@ -984,7 +1102,8 @@ fn insert_deliveries(
                 recipient.name,
                 recipient.handle,
                 PENDING,
-                created
+                created,
+                node
             ],
         )?;
     }
@@ -1124,8 +1243,9 @@ fn sql_ms(value: u64) -> Result<i64, MessageLogError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HistoryChannel, MAX_THREAD_REPLIES, MessageAudience, MessageChannel, MessageLog,
-        MessageLogError, MessageRecipient, MessageRef, MessageSender, MessageThread, NewMessage,
+        ActivityFilter, GroupPolicy, HistoryChannel, MAX_THREAD_REPLIES,
+        MAX_TOPIC_DESCRIPTION_BYTES, MessageAudience, MessageChannel, MessageLog, MessageLogError,
+        MessageRecipient, MessageRef, MessageSender, MessageThread, NewMessage, OWNER_SESSION,
         Retention, TopicSummary,
     };
     use crate::StateDir;
@@ -1173,6 +1293,8 @@ mod tests {
     const LIMIT: usize = 10;
     /// Above SQLite's default limit of 32,766 bound parameters.
     const MANY_TOPICS: usize = 40_000;
+    const GROUP: &str = "ci-workers";
+    const DESCRIPTION: &str = "Release checks";
 
     fn retention() -> Retention {
         Retention {
@@ -1377,6 +1499,290 @@ mod tests {
             ["a"]
         );
         assert_eq!(log.deliveries(&[seq]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn catalog_combines_observed_and_managed_topics_and_checks_revisions() {
+        let (_root, state, mut log) = fixture();
+        let mut other = MessageLog::open_existing(&state).unwrap();
+        let root = record_root(&mut log, "root", SESSION);
+        log.record(&reply("reply", OTHER_SESSION, &root, &root), &[])
+            .unwrap();
+        let observed = log.topics().unwrap().remove(0);
+        assert_eq!(
+            (observed.revision, observed.count, observed.latest_ms),
+            (0, 2, Some(NOW_MS))
+        );
+        let before = log.version().unwrap();
+        let empty = log
+            .save_topic(OTHER_TOPIC, DESCRIPTION, false, 0, NOW_MS)
+            .unwrap();
+        assert_ne!(before, log.version().unwrap());
+        assert_eq!((empty.count, empty.latest_ms), (0, None));
+        let managed = other
+            .save_topic(TOPIC, DESCRIPTION, true, 0, NOW_MS)
+            .unwrap();
+        assert_eq!((managed.revision, managed.count), (1, 2));
+        assert_eq!(log.topics().unwrap(), [managed, empty]);
+        for stale in [0, 2, u64::MAX] {
+            assert!(matches!(
+                log.save_topic(TOPIC, "", false, stale, NOW_MS),
+                Err(MessageLogError::TopicConflict)
+            ));
+        }
+        assert!(log.topic_archived(TOPIC).unwrap());
+        assert!(matches!(
+            log.save_topic("ci.*", "", false, 0, NOW_MS),
+            Err(MessageLogError::Invalid(_))
+        ));
+        let long = "a".repeat(MAX_TOPIC_DESCRIPTION_BYTES + 1);
+        assert!(matches!(
+            log.save_topic(TOPIC, &long, false, 1, NOW_MS),
+            Err(MessageLogError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn archive_rejects_new_posts_and_replies_but_not_accepted_retries_or_work() {
+        let (_root, state, mut log) = fixture();
+        let mut admin = MessageLog::open_existing(&state).unwrap();
+        log.create_group(GROUP, &[TOPIC.into()], &GroupPolicy::default(), NOW_MS)
+            .unwrap();
+        let post = message("root", topic(TOPIC), ROUTE, SESSION);
+        let first = log.record_publication(&post, &[recipient()], 1).unwrap();
+        let root = reference(first.seq, &post.message_id);
+        let accepted = reply("accepted", OTHER_SESSION, &root, &root);
+        let seq = log.record(&accepted, &[]).unwrap();
+        admin.save_topic(TOPIC, "", true, 0, NOW_MS).unwrap();
+        let version = log.version().unwrap();
+        let new_post = message("new", topic(TOPIC), ROUTE, SESSION);
+        let new_reply = reply("new-reply", OTHER_SESSION, &root, &root);
+        for attempt in [&new_post, &new_reply] {
+            assert!(matches!(
+                log.record_publication(attempt, &[recipient()], 0),
+                Err(MessageLogError::TopicArchived)
+            ));
+            assert_eq!(log.recorded(ROUTE, &attempt.message_id).unwrap(), None);
+        }
+        let extra = MessageRecipient {
+            session: OTHER_SESSION.into(),
+            ..recipient()
+        };
+        assert_eq!(log.record_publication(&post, &[extra], 0).unwrap(), first);
+        assert_eq!(log.deliveries(&[first.seq]).unwrap().len(), 1);
+        assert_eq!(log.record(&accepted, &[]).unwrap(), seq);
+        assert_eq!(log.version().unwrap(), version);
+        assert_eq!(
+            admin
+                .save_topic(TOPIC, "", false, 1, NOW_MS)
+                .unwrap()
+                .revision,
+            2
+        );
+        log.record(&new_post, &[]).unwrap();
+        let reply_seq = log.record(&new_reply, &[]).unwrap();
+        let trace = log.trace(reply_seq).unwrap().unwrap();
+        assert_eq!(trace.message.parent_seq, Some(first.seq));
+        assert_eq!(
+            trace.thread.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [first.seq, seq, reply_seq]
+        );
+        assert_eq!(trace.thread[0].replies, 2);
+        assert!(trace.work.is_empty());
+    }
+
+    #[test]
+    fn confirmed_groups_are_checked_before_capacity_and_only_on_first_admission() {
+        let (_root, _state, mut log) = fixture();
+        let post = message("owner", topic(TOPIC), ROUTE, OWNER_SESSION);
+        let groups = [GROUP.to_owned(), "backups".to_owned()];
+        for name in &groups {
+            log.create_group(name, &[TOPIC.into()], &GroupPolicy::default(), NOW_MS)
+                .unwrap();
+        }
+        let version = log.version().unwrap();
+        assert!(matches!(
+            log.record_confirmed_fan_out(&post, None, &[recipient()], 1, 0, None, &groups[..1]),
+            Err(MessageLogError::TopicConflict)
+        ));
+        assert_eq!(log.version().unwrap(), version);
+        let accepted = log
+            .record_confirmed_fan_out(&post, None, &[], 2, 0, None, &groups)
+            .unwrap();
+        let retry = log
+            .record_confirmed_fan_out(&post, None, &[recipient()], 0, 1, None, &[])
+            .unwrap();
+        assert_eq!(retry, accepted);
+        let trace = log.trace(accepted.seq).unwrap().unwrap();
+        assert!(trace.deliveries.is_empty());
+        assert_eq!(trace.work.len(), 2);
+        assert_eq!(trace.work[0].name, accepted.work[0].work);
+        let filter = ActivityFilter {
+            kind: Some("work".into()),
+            status: Some(PENDING.into()),
+            mailbox: true,
+            ..Default::default()
+        };
+        assert_eq!(log.activity(&filter).unwrap().items, [trace.message]);
+    }
+
+    #[test]
+    fn recipient_node_is_fixed_on_first_delivery_including_catch_up() {
+        let (_root, _state, mut log) = fixture();
+        let post = message("owner", topic(TOPIC), ROUTE, OWNER_SESSION);
+        let recipient = recipient();
+        let record = log
+            .record_routed_fan_out(
+                &post,
+                None,
+                [(&recipient, Some(NODE))],
+                0,
+                0,
+                None,
+                Some(&[]),
+            )
+            .unwrap();
+        let old = record_direct(&mut log, "old", SESSION, RECIPIENT);
+        let catch_up = record_root(&mut log, "later", SESSION);
+        for id in ["owner", "old", "later"] {
+            log.transition_on_node(
+                ROUTE,
+                id,
+                &recipient,
+                Some(OTHER_SESSION),
+                DELIVERED,
+                None,
+                NOW_MS,
+            )
+            .unwrap();
+        }
+        let filter = |node: &str| ActivityFilter {
+            node: Some(node.into()),
+            ..Default::default()
+        };
+        let page = log.activity(&filter(NODE)).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].seq, record.seq);
+        let trace = serde_json::to_value(log.trace(record.seq).unwrap().unwrap()).unwrap();
+        assert_eq!(trace["deliveries"][0]["recipient_node"], NODE);
+        assert_eq!(trace["deliveries"][0]["status"], DELIVERED);
+        assert!(
+            log.trace(old).unwrap().unwrap().deliveries[0]
+                .recipient_node
+                .is_none()
+        );
+        let page = log.activity(&filter(OTHER_SESSION)).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].seq, catch_up.seq);
+    }
+
+    #[test]
+    fn activity_pages_filtered_history_by_sequence_and_only_trace_exposes_text() {
+        let (_root, _state, mut log) = fixture();
+        let mut post = message("same", topic(TOPIC), ROUTE, SESSION);
+        post.sender.node = Some(NODE.into());
+        post.sender.node_label = Some(NODE_LABEL.into());
+        post.sender.token = Some(INGRESS_TOKEN.into());
+        let first = log
+            .record_fan_out(&post, None, &[recipient()], 0, 2, None)
+            .unwrap();
+        log.transition(ROUTE, "same", &recipient(), HELD, Some(HOLD_REASON), NOW_MS)
+            .unwrap();
+        post.sender.route = OTHER_ROUTE.into();
+        let second = log.record(&post, &[recipient()]).unwrap();
+        log.record(
+            &message("other", MessageAudience::Broadcast, ROUTE, SESSION),
+            &[],
+        )
+        .unwrap();
+        let mut filter: ActivityFilter = serde_json::from_value(json!({
+            "node": NODE, "since": NOW_MS, "session": RECIPIENT,
+            "limit": 1, "topic": TOPIC, "kind": "topic"
+        }))
+        .unwrap();
+        let page = log.activity(&filter).unwrap();
+        assert_eq!(page.items[0].seq, second);
+        assert_eq!(page.next, Some(second));
+        filter.before = page.next;
+        filter.status = Some(HELD.into());
+        let page = log.activity(&filter).unwrap();
+        assert_eq!(page.next, None);
+        let trace = log.trace(first.seq).unwrap().unwrap();
+        assert_eq!(trace.text, TEXT);
+        assert_eq!(trace.message.node_label.as_deref(), Some(NODE_LABEL));
+        assert_eq!(trace.deliveries[0].reason.as_deref(), Some(HOLD_REASON));
+        assert_eq!(trace.message.statuses, [HELD, "skipped"]);
+        assert_eq!(page.items, [trace.message]);
+        let serialized = serde_json::to_string(&page).unwrap();
+        for omitted in [TEXT, ROUTE, INGRESS_TOKEN, HOLD_REASON] {
+            assert!(!serialized.contains(omitted));
+        }
+        filter.since = Some(NOW_MS + 1);
+        assert!(log.activity(&filter).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn mailbox_reads_one_inbound_direct_across_devices_and_expires_with_history() {
+        let (_root, state, mut log) = fixture();
+        let first = record_direct(&mut log, "one", SESSION, OWNER_SESSION);
+        let sent = record_direct(&mut log, "sent", OWNER_SESSION, SESSION);
+        let last = record_direct(&mut log, "two", SESSION, OWNER_SESSION);
+        let unrelated = record_direct(&mut log, "other", SESSION, OTHER_SESSION);
+        let owner = MessageRecipient {
+            session: OWNER_SESSION.into(),
+            ..recipient()
+        };
+        let public = log
+            .record(&message("public", topic(TOPIC), ROUTE, SESSION), &[owner])
+            .unwrap();
+        let device = MessageLog::open_existing(&state).unwrap();
+        let filter = ActivityFilter {
+            mailbox: true,
+            ..Default::default()
+        };
+        let before = log.version().unwrap();
+        let page = device.activity(&filter).unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|m| (m.seq, m.unread))
+                .collect::<Vec<_>>(),
+            [(last, true), (sent, false), (first, true)]
+        );
+        assert!(device.trace(first).unwrap().unwrap().message.unread);
+        assert_eq!(device.unread_count().unwrap(), 2);
+        for seq in [sent, unrelated, public] {
+            assert!(!device.mark_read(seq).unwrap());
+        }
+        assert_eq!(before, log.version().unwrap());
+        assert!(device.mark_read(last).unwrap());
+        assert_ne!(before, log.version().unwrap());
+        assert!(!log.mark_read(last).unwrap());
+        assert_eq!(record_direct(&mut log, "two", SESSION, OWNER_SESSION), last);
+        drop(log);
+        let reopened = MessageLog::open_existing(&state).unwrap();
+        assert_eq!(reopened.unread_count().unwrap(), 1);
+        assert!(reopened.trace(first).unwrap().unwrap().message.unread);
+        assert!(!reopened.trace(last).unwrap().unwrap().message.unread);
+        reopened
+            .prune(
+                &Retention {
+                    max_messages: 0,
+                    ..retention()
+                },
+                NOW_MS,
+            )
+            .unwrap();
+        assert!(device.trace(first).unwrap().is_none());
+        assert_eq!(device.unread_count().unwrap(), 0);
+        let reads: i64 = device
+            .database
+            .connection()
+            .query_row("SELECT COUNT(*) FROM owner_message_reads", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(reads, 0);
     }
 
     #[test]

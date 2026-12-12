@@ -11,10 +11,11 @@ use caudra_config::{
 };
 use caudra_providers::provider::Provider;
 use caudra_providers::{
-    Billing, ContentBlock, Message, MessageId, Model, ModelPurpose, ReasoningTransport,
+    Billing, CacheKey, ContentBlock, Message, MessageId, Model, ModelPurpose, ReasoningTransport,
     RequestOptions, Role, StreamResponse, Timeouts, TokenUsage,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
+use serde_json::Value;
 use tracing::{info, warn};
 
 pub use self::retention::Retention;
@@ -28,6 +29,7 @@ use super::run::{estimate_message_tokens, stranded_reminders};
 use super::side_model::{self, SideModel};
 use super::streaming::{StreamError, StreamRetry, stream_with_retry};
 use crate::cancel::CancelToken;
+use crate::context::estimate_context_usage;
 use crate::decisions::{DecisionFeature, NoteAnchor, NoteDraft, NoteSink};
 use crate::nudge::Nudge;
 use crate::restart::is_resume_nudge;
@@ -61,6 +63,10 @@ const NEAR_OVERFLOW_DIVISOR: u32 = 10;
 /// Newlines that separate the summary from the requirements section appended
 /// below it, so the two never run together as one paragraph.
 const BLANK_LINE_NEWLINES: usize = 2;
+pub(crate) const CACHED_SUMMARY_TEXT_ONLY: &str = "Respond with text only. Do not call tools.";
+const KEPT_TAIL_NOTICE: &str = "Everything from the user message that begins with the text in <kept-from> to the end of the conversation stays verbatim after your summary. Summarize only what comes before that message.";
+/// Enough of the first kept message to find it, without repeating a long paste.
+const KEPT_TAIL_QUOTE_MAX_BYTES: usize = 200;
 
 // A completed request is billable even when its summary cannot replace history.
 #[derive(Debug)]
@@ -85,6 +91,8 @@ pub struct Spend {
 #[derive(Debug, Clone, Copy)]
 pub struct CompactionSpend {
     pub usage: TokenUsage,
+    /// What `usage` cost, at the rates of the speed the summary ran at.
+    pub cost: Option<f64>,
     pub extraction: Option<Spend>,
 }
 
@@ -263,7 +271,7 @@ pub(super) async fn compact_history(
         .as_ref()
         .is_some_and(|session| session.had_context(history));
     let mut prepared = prepare_compaction(
-        provider, model, history, event_tx, config, extractor, retention, cancel, retry_now,
+        provider, model, history, event_tx, config, extractor, retention, None, cancel, retry_now,
     )
     .await?;
     prepared.had_background = had_background;
@@ -282,6 +290,39 @@ pub(super) async fn compact_history(
     })
 }
 
+/// The chat request a compaction on the chat's own model repeats. Sent as the
+/// chat sent it, the conversation reads the prompt cache it already wrote
+/// rather than writing all of it again.
+pub struct CachePrefix<'a> {
+    pub system: &'a str,
+    pub tools: &'a Value,
+    pub options: RequestOptions,
+    pub cache_key: Option<&'a CacheKey>,
+    /// The history as the chat request projects it.
+    pub messages: &'a [Message],
+}
+
+/// Whether a compaction on `model` can read the cache a chat on `chat_model`
+/// wrote: only the same model reads it, and only a model that caches prompts
+/// has one to read.
+pub fn reads_chat_cache(model: &Model, chat_model: &Model) -> bool {
+    model.spec() == chat_model.spec() && model.pricing.cache_read > 0.0
+}
+
+/// A summary request and what came of it.
+struct Summary {
+    response: StreamResponse,
+    fast: bool,
+    note: Option<NoteDraft>,
+    /// What a cached attempt that wrote no summary cost before the fallback.
+    discarded: Option<Spend>,
+}
+
+enum CachedSummary {
+    Written(Box<StreamResponse>),
+    Unusable(Option<Spend>),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_compaction(
     provider: &dyn Provider,
@@ -291,6 +332,7 @@ pub async fn prepare_compaction(
     config: &AgentConfig,
     extractor: Option<&SideModel>,
     retention: Option<Retention>,
+    cache: Option<CachePrefix<'_>>,
     cancel: &CancelToken,
     retry_now: &Nudge,
 ) -> Result<PreparedCompaction, AgentError> {
@@ -299,31 +341,51 @@ pub async fn prepare_compaction(
         history.as_slice(),
         preserve_recent_budget(model, config.compaction_buffer),
     );
-    let mut compaction_history =
-        repair_tool_pairs(Cow::Borrowed(&history.as_slice()[..head_end])).into_owned();
-    strip_images(&mut compaction_history);
-    compaction_history
-        .iter_mut()
-        .for_each(Message::detach_documents);
-    strip_thinking(&mut compaction_history);
-    let (plan, note) = match &retention {
-        Some(retention) => {
-            let _waiting = NoteSink::new(
-                event_tx.clone(),
-                NoteAnchor::History(history.transcript().count()),
-            )
-            .begin(&retention.decisions, DecisionFeature::CompactionRetention);
-            rank_tool_results(&compaction_history, retention, cancel).await
-        }
-        None => (None, None),
-    };
-    strip_old_tool_results(&mut compaction_history, plan.as_ref());
-    compaction_history.push(Message::user(summary_prompt(&compaction_history, config)));
+    let cached = cache
+        .and_then(|prefix| cached_request(prefix, history.as_slice(), head_end, model, config));
     // Read before the summary runs and across every seam: the requirements
     // are what the user said, not what the last summary kept of it.
     let input = extractor.map(|_| RequirementsInput::from_items(&history.transcript_items()));
 
     let summarize = async {
+        let discarded = match &cached {
+            Some((prefix, messages)) => match summarize_from_cache(
+                provider, model, prefix, messages, event_tx, cancel, retry_now,
+            )
+            .await?
+            {
+                CachedSummary::Written(response) => {
+                    return Ok(Summary {
+                        response: *response,
+                        fast: prefix.options.clamped(model).fast,
+                        note: None,
+                        discarded: None,
+                    });
+                }
+                CachedSummary::Unusable(spend) => spend,
+            },
+            None => None,
+        };
+        let mut compaction_history =
+            repair_tool_pairs(Cow::Borrowed(&history.as_slice()[..head_end])).into_owned();
+        strip_images(&mut compaction_history);
+        compaction_history
+            .iter_mut()
+            .for_each(Message::detach_documents);
+        strip_thinking(&mut compaction_history);
+        let (plan, note) = match &retention {
+            Some(retention) => {
+                let _waiting = NoteSink::new(
+                    event_tx.clone(),
+                    NoteAnchor::History(history.transcript().count()),
+                )
+                .begin(&retention.decisions, DecisionFeature::CompactionRetention);
+                rank_tool_results(&compaction_history, retention, cancel).await
+            }
+            None => (None, None),
+        };
+        strip_old_tool_results(&mut compaction_history, plan.as_ref());
+        compaction_history.push(Message::user(summary_prompt(&compaction_history, config)));
         let empty_tools = serde_json::json!([]);
         let max_attempts = 3;
         let mut last_error = None;
@@ -337,7 +399,7 @@ pub async fn prepare_compaction(
                 event_tx,
                 cancel,
                 retry_now,
-                RequestOptions::default(),
+                RequestOptions::for_purpose(LedgerPurpose::Compaction.storage_name()),
                 None,
                 None,
                 CallIds::default(),
@@ -354,7 +416,12 @@ pub async fn prepare_compaction(
                             "compaction succeeded after truncating oldest rounds"
                         );
                     }
-                    return Ok(response);
+                    return Ok(Summary {
+                        response,
+                        fast: false,
+                        note,
+                        discarded,
+                    });
                 }
                 Err(StreamError::Other(e))
                     if e.is_context_overflow() && attempt < max_attempts - 1 =>
@@ -401,7 +468,12 @@ pub async fn prepare_compaction(
             None
         }
     });
-    let mut response = summary?;
+    let Summary {
+        mut response,
+        fast,
+        note,
+        discarded,
+    } = summary?;
     let (requirements, extraction) = match extraction {
         Some((text, spend)) => (text, Some(spend)),
         None => (None, None),
@@ -423,11 +495,18 @@ pub async fn prepare_compaction(
     {
         let _ = event_tx.send(AgentEvent::TextDelta { text: appended });
     }
-    let usage = response.usage;
+    let mut usage = response.usage;
+    let mut cost = model.billed_cost(&usage, fast);
+    if let Some(discarded) = discarded {
+        usage += discarded.usage;
+        cost = cost
+            .zip(discarded.cost)
+            .map(|(summary, discarded)| summary + discarded);
+    }
     let stranded = stranded_reminders(history.as_slice(), head_end);
     let unanswered = unanswered_resume(history, head_end);
     let mut staged = history.staged();
-    let completed = finish_compact(response, &mut staged, head_end, compact_start, model);
+    let completed = finish_compact(response, &mut staged, head_end, compact_start, model, fast);
     match unanswered {
         Some((reminder, Some(id))) => staged.push_in(reminder, id),
         Some((reminder, None)) => staged.push(reminder),
@@ -439,7 +518,11 @@ pub async fn prepare_compaction(
     }
     let prepared = PreparedCompaction {
         history: staged,
-        spend: CompactionSpend { usage, extraction },
+        spend: CompactionSpend {
+            usage,
+            cost,
+            extraction,
+        },
         completed: Some(completed),
         event_tx: event_tx.clone(),
         note,
@@ -494,6 +577,146 @@ fn summary_prompt(head: &[Message], config: &AgentConfig) -> String {
         prompt.push_str(extra);
     }
     prompt
+}
+
+/// The cached request, or `None` when it cannot go out: the tail has no text
+/// to name where the summary stops, or the conversation with the instruction
+/// and the reply's allowance would not fit the window.
+fn cached_request<'a>(
+    prefix: CachePrefix<'a>,
+    history: &[Message],
+    head_end: usize,
+    model: &Model,
+    config: &AgentConfig,
+) -> Option<(CachePrefix<'a>, Vec<Message>)> {
+    let instruction = Message::user(cached_summary_prompt(history, head_end, config)?);
+    let estimated = estimate_context_usage(model, prefix.system, prefix.tools, prefix.messages)
+        .used()
+        .saturating_add(estimate_message_tokens(slice::from_ref(&instruction)));
+    let ceiling = model.context_window.saturating_sub(output_allowance(model));
+    if estimated >= ceiling {
+        info!(
+            estimated,
+            ceiling, "cached compaction request does not fit; sending a trimmed copy"
+        );
+        return None;
+    }
+    let mut messages = Vec::with_capacity(prefix.messages.len() + 1);
+    messages.extend_from_slice(prefix.messages);
+    messages.push(instruction);
+    Some((prefix, messages))
+}
+
+/// The instruction appended to the conversation as the chat sent it. It
+/// carries what the trimmed request puts in its system prompt, and names the
+/// message the kept tail starts at by quoting it, since the model sees no
+/// indices. `None` when that message has no text to quote.
+fn cached_summary_prompt(
+    history: &[Message],
+    head_end: usize,
+    config: &AgentConfig,
+) -> Option<String> {
+    let mut prompt = format!(
+        "{}\n\n{CACHED_SUMMARY_TEXT_ONLY}\n\n{}",
+        crate::prompt::COMPACTION_SYSTEM.trim_end(),
+        summary_prompt(&history[..head_end], config),
+    );
+    let Some(kept) = history.get(head_end) else {
+        return Some(prompt);
+    };
+    let text = kept.first_text_content()?.trim();
+    let quote = &text[..utf8_prefix_end(text, KEPT_TAIL_QUOTE_MAX_BYTES)];
+    let begins_alike = |message: &&Message| {
+        is_user_turn(message)
+            && message
+                .first_text_content()
+                .is_some_and(|text| text.trim().starts_with(quote))
+    };
+    let repeats = history[head_end..].iter().filter(begins_alike).count();
+    prompt.push_str("\n\n");
+    prompt.push_str(KEPT_TAIL_NOTICE);
+    if history[..head_end]
+        .iter()
+        .any(|message| begins_alike(&message))
+        || repeats > 1
+    {
+        prompt.push(' ');
+        prompt.push_str(&repeated_quote_notice(repeats));
+    }
+    prompt.push_str(&format!("\n<kept-from>\n{quote}\n</kept-from>"));
+    Some(prompt)
+}
+
+fn repeated_quote_notice(repeats: usize) -> String {
+    format!(
+        "Several user messages begin this way. Counting back from the end of the conversation, it is number {repeats} of them."
+    )
+}
+
+/// Asks for the summary on the conversation as the chat sent it. A reply
+/// that calls a tool or holds no text is no summary, and a request the
+/// window refuses never produced one, so both leave it to the trimmed copy.
+async fn summarize_from_cache(
+    provider: &dyn Provider,
+    model: &Model,
+    prefix: &CachePrefix<'_>,
+    messages: &[Message],
+    event_tx: &EventSender,
+    cancel: &CancelToken,
+    retry_now: &Nudge,
+) -> Result<CachedSummary, AgentError> {
+    let result = stream_with_retry(
+        provider,
+        model,
+        messages,
+        prefix.system,
+        prefix.tools,
+        event_tx,
+        cancel,
+        retry_now,
+        prefix.options.clone(),
+        prefix.cache_key,
+        None,
+        CallIds::default(),
+        &mut StreamRetry::default(),
+        None,
+        None,
+    )
+    .await;
+    let response = match result {
+        Ok(response) => response,
+        Err(StreamError::Other(error)) if error.is_context_overflow() => {
+            warn!(%error, "cached compaction request overflowed; sending a trimmed copy");
+            return Ok(CachedSummary::Unusable(None));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let streamed = !response.message.content.is_empty();
+    if !response.message.has_tool_calls() && response.message.first_text_content().is_some() {
+        return Ok(CachedSummary::Written(Box::new(response)));
+    }
+    warn!(
+        called_tools = response.message.has_tool_calls(),
+        "cached compaction reply held no summary; sending a trimmed copy"
+    );
+    let spend = Spend {
+        usage: response.usage,
+        cost: model.billed_cost(&response.usage, prefix.options.clamped(model).fast),
+        billing: response.billing(model),
+    };
+    let _ = event_tx.send(AgentEvent::ModelUsage {
+        usage: spend.usage,
+        cost: spend.cost,
+        billing: spend.billing,
+        provider: model.provider.to_string(),
+        model: model.id.clone(),
+        purpose: LedgerPurpose::Compaction,
+        credential: response.credential_name(),
+    });
+    if streamed {
+        event_tx.send(AgentEvent::StreamReset)?;
+    }
+    Ok(CachedSummary::Unusable(Some(spend)))
 }
 
 /// How many trailing tokens survive compaction verbatim. Summarizing the whole
@@ -554,7 +777,10 @@ fn finish_compact(
     head_end: usize,
     compact_start: std::time::Instant,
     model: &Model,
+    fast: bool,
 ) -> TurnCompleteEvent {
+    // Signed over the summary request, which no later request repeats.
+    strip_thinking(slice::from_mut(&mut response.message));
     // Set before the clone below: the event is how every surface learns the
     // turn was a summary, and one that denies it gets drawn as an ordinary
     // reply.
@@ -566,7 +792,7 @@ fn finish_compact(
         provider: model.provider.to_string(),
         purpose: LedgerPurpose::Compaction,
         interrupted: false,
-        cost: model.billed_cost(&response.usage, false),
+        cost: model.billed_cost(&response.usage, fast),
         billing: response.billing(model),
         credential: response.credential_name(),
         context_size: Some(u32::try_from(response.usage.output).unwrap_or(u32::MAX)),
@@ -707,6 +933,7 @@ pub async fn compact_with_session(
 
     Ok(CompactionSpend {
         usage,
+        cost: model.billed_cost(&usage, false),
         extraction: compacted.extraction,
     })
 }
@@ -934,8 +1161,9 @@ mod tests {
 
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        CacheKey, ContentBlock, Message, Model, ProviderEvent, ReasoningSource, RequestOptions,
-        Role, StopReason, StreamResponse, TokenUsage,
+        CacheKey, ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelPricing,
+        ProviderEvent, ReasoningSource, RequestOptions, Role, StopReason, StreamResponse,
+        TokenUsage,
     };
     use caudra_storage::id::SessionId;
     use caudra_storage::tool_outputs::ToolOutputRef;
@@ -954,6 +1182,10 @@ mod tests {
     const PREVIOUS_PLAN: &str = "previous-plan";
     const OLD_ENVIRONMENT: &str = "<system-reminder>\n# Environment\n\n- Working directory: /old\n- Date: 2026-10-16\n</system-reminder>";
     const FRESH_ENVIRONMENT: &str = "<system-reminder>\n# Environment\n\n- Working directory: /new\n- Date: 2026-10-26\n</system-reminder>";
+    const KEPT_PROMPT: &str = "keep this turn";
+    const CACHING_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
+    const OTHER_MODEL_SPEC: &str = "anthropic/claude-opus-4-1";
+    const IMAGE_DATA: &str = "aGVsbG8=";
 
     pub(super) struct MockProvider {
         responses: Mutex<Vec<Result<StreamResponse, AgentError>>>,
@@ -1508,6 +1740,7 @@ mod tests {
                 &config,
                 None,
                 None,
+                None,
                 &CancelToken::none(),
                 &Nudge::default(),
             )
@@ -1599,6 +1832,7 @@ mod tests {
                 &history,
                 &EventSender::new(raw_tx, 0),
                 &AgentConfig::default(),
+                None,
                 None,
                 None,
                 &CancelToken::none(),
@@ -1803,6 +2037,38 @@ mod tests {
     }
 
     #[test]
+    fn the_summary_keeps_no_thinking_signed_over_its_own_request() {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![Ok(StreamResponse {
+                message: reasoned_reply(ReasoningTransport::AnthropicMessages, Some(SUMMARY_TEXT)),
+                stop_reason: Some(StopReason::EndTurn),
+                ..Default::default()
+            })]);
+            let mut history = History::new(vec![Message::user("work".into())]);
+            let (raw_tx, _rx) = flume::unbounded();
+
+            compact(
+                &provider,
+                &default_model(),
+                &mut history,
+                &EventSender::new(raw_tx, 0),
+                &AgentConfig::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let summary = history
+                .as_slice()
+                .iter()
+                .find(|message| message.is_compaction_summary)
+                .expect("a summary");
+            assert_eq!(summary.first_text_content(), Some(SUMMARY_TEXT));
+            assert!(!summary.content.iter().any(ContentBlock::is_thinking));
+        });
+    }
+
+    #[test]
     fn compact_applies_custom_instructions() {
         smol::block_on(async {
             const EXTRA: &str = "Record anything that belongs in plan.md";
@@ -1851,8 +2117,6 @@ mod tests {
     #[test]
     fn compact_preparation_removes_orphan_result_and_tool_image() {
         use std::sync::Arc;
-
-        use caudra_providers::{ImageMediaType, ImageSource};
 
         smol::block_on(async {
             let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
@@ -1940,6 +2204,7 @@ mod tests {
             output,
             cache_read,
             cache_creation,
+            reasoning: 0,
         };
         assert_eq!(
             is_overflow(&usage, &model, AgentConfig::default().compaction_buffer),
@@ -2018,7 +2283,6 @@ mod tests {
 
     #[test]
     fn strip_images_replaces_with_placeholder() {
-        use caudra_providers::{ImageMediaType, ImageSource};
         use std::sync::Arc;
         let source = ImageSource::new(ImageMediaType::Png, Arc::from("abc"));
         let mut messages = vec![Message::user_with_images("hello".into(), vec![source])];
@@ -2554,6 +2818,77 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert!(
             matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
+        );
+    }
+
+    fn caching_model() -> Model {
+        Model::from_spec(CACHING_MODEL_SPEC).unwrap()
+    }
+
+    fn uncached_model() -> Model {
+        let mut model = caching_model();
+        model.pricing = ModelPricing::ZERO;
+        model
+    }
+
+    #[test_case(caching_model(), caching_model(), true ; "the_chat_model_that_caches")]
+    #[test_case(Model::from_spec(OTHER_MODEL_SPEC).unwrap(), caching_model(), false ; "another_model")]
+    #[test_case(uncached_model(), uncached_model(), false ; "a_model_without_cache_pricing")]
+    fn only_the_caching_chat_model_reads_its_cache(compaction: Model, chat: Model, reads: bool) {
+        assert_eq!(reads_chat_cache(&compaction, &chat), reads);
+    }
+
+    /// `prior` user messages before the cut and `kept` in the tail begin with
+    /// [`KEPT_PROMPT`]; the tail starts at the first of the kept ones.
+    #[test_case(0, 1, false ; "a_unique_first_kept_message")]
+    #[test_case(0, 2, true ; "a_repeat_in_the_tail")]
+    #[test_case(1, 1, true ; "a_repeat_before_the_cut")]
+    fn cached_prompt_quotes_where_the_kept_tail_starts(prior: usize, kept: usize, counted: bool) {
+        let mut messages = vec![Message::user("first".into())];
+        for _ in 0..prior {
+            messages.push(assistant_text("reply"));
+            messages.push(Message::user(KEPT_PROMPT.into()));
+        }
+        messages.push(assistant_text("reply"));
+        let head_end = messages.len();
+        for _ in 0..kept {
+            messages.push(Message::user(KEPT_PROMPT.into()));
+            messages.push(assistant_text("reply"));
+        }
+
+        let prompt = cached_summary_prompt(&messages, head_end, &AgentConfig::default()).unwrap();
+
+        assert!(prompt.contains(crate::prompt::COMPACTION_USER));
+        assert!(prompt.contains(CACHED_SUMMARY_TEXT_ONLY));
+        assert!(prompt.contains(KEPT_TAIL_NOTICE));
+        assert!(prompt.ends_with(&format!("<kept-from>\n{KEPT_PROMPT}\n</kept-from>")));
+        assert_eq!(prompt.contains(&repeated_quote_notice(kept)), counted);
+    }
+
+    #[test]
+    fn cached_prompt_over_the_whole_conversation_names_no_tail() {
+        let messages = vec![Message::user("first".into()), assistant_text("reply")];
+        let prompt =
+            cached_summary_prompt(&messages, messages.len(), &AgentConfig::default()).unwrap();
+        assert!(!prompt.contains(KEPT_TAIL_NOTICE));
+    }
+
+    #[test]
+    fn cached_prompt_needs_text_to_quote() {
+        let messages = vec![
+            Message::user("first".into()),
+            assistant_text("reply"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Image {
+                    source: ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA)),
+                }],
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            cached_summary_prompt(&messages, 2, &AgentConfig::default()),
+            None
         );
     }
 }

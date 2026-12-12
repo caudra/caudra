@@ -8,8 +8,9 @@ use crate::experimental::{Feature, FeatureFlags};
 use crate::files::{self, CONFIG_FILES};
 use crate::images::{IMAGES_TABLE, ImagesConfig};
 use crate::link::LINK_TABLE;
-use crate::memory::{COLLECTIONS_TABLE, MEMORY_TABLE, MemoryConfig};
+use crate::memory::{MEMORY_TABLE, MemoryConfig};
 use crate::models::ModelsConfig;
+use crate::projects::{PROJECTS_TABLE, ProjectsConfig};
 use crate::push::{PUSH_TABLE, PushConfig};
 use crate::shell_env::ShellEnvConfig;
 use crate::steering::{SteeringConfig, SteeringRule, SteeringRulesConfig};
@@ -31,7 +32,7 @@ const USAGE: &str = "To change a setting, copy its line into your caudra.toml un
      <string>, marks a setting that has no default.";
 const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settings, except \
      [experimental], [hooks], [agent.shell_env], [images], [web], [websearch], [browser], \
-     [link], [memory], and the ones marked global-only.";
+     [link], [memory], [projects], and the ones marked global-only.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
 const EXPERIMENTAL_ABOUT: &str = "Experimental features stay off until you turn them on, and each \
@@ -75,8 +76,7 @@ const WEB_ABOUT: &str = "How `webfetch` and `websearch` reach the web: the \
      to a listed target only from another one. Only the global caudra.toml may hold this table, \
      and a change applies at once.";
 const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, besides \
-     localhost and the addresses it listens on. The web server needs `serve = true` under \
-     [experimental]. Only the global caudra.toml may hold this table, \
+     localhost and the addresses it listens on. Only the global caudra.toml may hold this table, \
      and a change applies when the server starts.";
 const LINK_ABOUT: &str = "Which hubs a process links to from here: `caudra node` on a \
      machine of its own, or the TUI. What those hubs may do here is the machine's link limits, \
@@ -88,11 +88,10 @@ const CONNECT_ABOUT: &str = "Whether `caudra serve` keeps a tunnel to a relay op
 const PUSH_ABOUT: &str = "Where `caudra serve` may send push notifications to the mobile apps. \
      It needs `push = true` under [experimental]. Only the global caudra.toml may hold this \
      table, and a change applies when the server starts.";
-const MEMORY_ABOUT: &str = "Global memory: where its collections live, and whether the \
-     decision engine may read them. Only the global caudra.toml may hold this table.";
-const COLLECTIONS_ABOUT: &str = "One rule per element. A project sees every collection whose \
-     rule matches its root, in file order, and writes to the first; a project no rule matches \
-     sees `default`.";
+const MEMORY_ABOUT: &str = "The topic index at the head of a project's memory view. Only the \
+     global caudra.toml may hold this table.";
+const PROJECTS_ABOUT: &str = "How this machine ties its folders to projects that hold across \
+     checkouts and machines. Only the global caudra.toml may hold this table.";
 const CODE_INTEL_ABOUT: &str = "Syntax diagnostics and name-based navigation, built in and \
      always local. The web editor uses them unless `web` is off. Agents get them only when \
      `edit_feedback` or `tool` asks.";
@@ -209,11 +208,8 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed(CONNECT_TABLE.into()), ConnectConfig::FIELDS).about(CONNECT_ABOUT),
         Table::of(Header::Fixed(PUSH_TABLE.into()), PushConfig::FIELDS).about(PUSH_ABOUT),
         Table::of(Header::Fixed(MEMORY_TABLE.into()), MemoryConfig::FIELDS).about(MEMORY_ABOUT),
-        Table::of(
-            Header::RecordArray(COLLECTIONS_TABLE.into()),
-            MemoryConfig::COLLECTION_FIELDS,
-        )
-        .about(COLLECTIONS_ABOUT),
+        Table::of(Header::Fixed(PROJECTS_TABLE.into()), ProjectsConfig::FIELDS)
+            .about(PROJECTS_ABOUT),
         Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),

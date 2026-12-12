@@ -32,7 +32,7 @@ use caudra_providers::credentials::{
     listed_providers, orderable, pinnable, pool_status, report_reading_to_hub, takes_fallback,
     takes_lend_only,
 };
-use caudra_providers::{AgentError, Timeouts};
+use caudra_providers::{AgentError, ProviderUsage, Timeouts};
 use caudra_storage::auth::now_millis;
 use caudra_storage::credentials::{CredentialSelection, SavedSelection};
 use caudra_storage::{StateDir, StorageError};
@@ -131,13 +131,13 @@ pub(crate) trait PoolSource: Send + Sync {
     /// Asks the provider for the credential's quota and records what it
     /// reports. Blocks until the provider answers.
     fn read_quota(&self, provider: &str, credential: &str) -> Result<(), AgentError>;
-    /// Asks the provider for the quota of `credential` alone, outside every
-    /// pool, `None` when the provider reports none. Blocks until the
+    /// Asks the provider for the usage limits of `credential` alone, outside
+    /// every pool, `None` when the provider reports none. Blocks until the
     /// provider answers.
     fn read_vault_quota(
         &self,
         credential: &ResolvedCredential,
-    ) -> Result<Option<Vec<QuotaWindow>>, AgentError>;
+    ) -> Result<Option<ProviderUsage>, AgentError>;
     /// Tells the hub that lends the credential the windows this process holds
     /// of it, read however long ago.
     fn tell_hub(&self, provider: &str, credential: &str) -> Result<(), AgentError>;
@@ -234,7 +234,7 @@ impl PoolSource for Registry {
     fn read_vault_quota(
         &self,
         credential: &ResolvedCredential,
-    ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+    ) -> Result<Option<ProviderUsage>, AgentError> {
         future::block_on(fetch_quota(credential, Timeouts::default()))
     }
 
@@ -942,10 +942,9 @@ fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
             pool.credentials
                 .iter()
                 .filter(move |credential| {
-                    matches!(
-                        credential.kind,
-                        CredentialKind::Subscription | CredentialKind::HubSubscription
-                    ) && reading_due(credential.read_at, now_ms)
+                    (credential.reads_own_quota()
+                        || credential.kind == CredentialKind::HubSubscription)
+                        && reading_due(credential.read_at, now_ms)
                 })
                 .map(|credential| (pool.provider.clone(), credential.name.clone()))
         })
@@ -1095,7 +1094,7 @@ mod tests {
         fn read_vault_quota(
             &self,
             _: &ResolvedCredential,
-        ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+        ) -> Result<Option<ProviderUsage>, AgentError> {
             Ok(None)
         }
 
@@ -1477,7 +1476,7 @@ mod tests {
         fn read_vault_quota(
             &self,
             _: &ResolvedCredential,
-        ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+        ) -> Result<Option<ProviderUsage>, AgentError> {
             Ok(None)
         }
 

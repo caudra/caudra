@@ -1,0 +1,416 @@
+//! Answers which project a folder belongs to: from its stored binding when
+//! it has one, else by matching its fingerprint against the registry and
+//! storing the verdict.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use caudra_files::scm::fingerprint::{Fingerprint, fingerprint};
+use caudra_storage::StateDir;
+use caudra_storage::auth::now_millis;
+use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
+use caudra_storage::project_registry::{
+    Binding, BindingState, DecidedBy, Decision, EvidenceKind, LOCAL_NODE, Matches, ProjectRecord,
+    ProjectRegistry,
+};
+use caudra_storage::sessions::SessionDatabase;
+use tracing::{info, warn};
+
+use super::matching::{Verdict, decide as judge, evidence, roots_agree};
+use super::{
+    ADOPTED_REVISION, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS, TOUCH_AFTER_MS,
+    bound, marker, open, project_kind,
+};
+
+pub(super) struct Resolver {
+    state: StateDir,
+    auto_bind: AtomicBool,
+    /// Opened on first use and kept, so a lookup opens no connection.
+    database: Mutex<Option<SessionDatabase>>,
+}
+
+impl Resolver {
+    pub(super) fn new(state: StateDir, auto_bind: bool) -> Self {
+        Self {
+            state,
+            auto_bind: AtomicBool::new(auto_bind),
+            database: Mutex::new(None),
+        }
+    }
+
+    /// Runs `work` on the kept connection, or a new one while another call
+    /// holds it, without holding the lock, as `work` may fingerprint.
+    /// Whether a sole match binds from now on, as `[projects] auto_bind` says.
+    pub(super) fn set_auto_bind(&self, auto_bind: bool) {
+        self.auto_bind.store(auto_bind, Ordering::Relaxed);
+    }
+
+    pub(super) fn with_registry<T>(
+        &self,
+        work: impl FnOnce(&ProjectRegistry<'_>) -> Result<T, ProjectsError>,
+    ) -> Result<T, ProjectsError> {
+        let kept = self.slot().take();
+        let database = match kept {
+            Some(database) => database,
+            None => open(&self.state)?,
+        };
+        let result = work(&database.project_registry());
+        self.slot().get_or_insert(database);
+        result
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<SessionDatabase>> {
+        self.database.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn project_at(&self, cwd: &Path, now: u64) -> Option<ProjectMatch> {
+        let folder = Folder::of(cwd);
+        self.with_registry(|registry| {
+            resolve(
+                registry,
+                &folder,
+                self.auto_bind.load(Ordering::Relaxed),
+                now,
+            )
+        })
+        .unwrap_or_else(|error| {
+            warn!(
+                local_id = folder.local_id,
+                cwd = %cwd.display(),
+                %error,
+                "cannot resolve the folder's project"
+            );
+            None
+        })
+    }
+}
+
+impl ProjectResolver for Resolver {
+    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch> {
+        self.project_at(cwd, now_millis())
+    }
+
+    fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool {
+        self.with_registry(|registry| Ok(registry.canonical(*a)? == registry.canonical(*b)?))
+            .unwrap_or_else(|error| {
+                warn!(%a, %b, %error, "cannot follow merged project ids; comparing them as given");
+                a == b
+            })
+    }
+}
+
+pub(super) fn resolve(
+    registry: &ProjectRegistry<'_>,
+    folder: &Folder,
+    auto_bind: bool,
+    now: u64,
+) -> Result<Option<ProjectMatch>, ProjectsError> {
+    let Some(binding) = registry.binding(&folder.local_id)? else {
+        return decide(registry, folder, auto_bind, now);
+    };
+    let decision = &binding.decision;
+    match (decision.state, decision.project, decision.decided_by) {
+        (BindingState::Bound | BindingState::Stale, Some(project), _) => {
+            serve(registry, folder, binding, project, now)
+        }
+        (BindingState::Refused, ..) => Ok(None),
+        (BindingState::Absent, None, Some(DecidedBy::Operator)) => {
+            registry.upsert_binding(&Binding {
+                decision: Decision {
+                    state: BindingState::Refused,
+                    ..binding.decision
+                },
+                last_seen_ms: now,
+                ..binding
+            })?;
+            Ok(None)
+        }
+        (BindingState::Absent, Some(project), Some(_)) => {
+            refresh(registry, folder, binding, project, now)
+        }
+        (BindingState::Suggested | BindingState::Pending, ..)
+            if now.saturating_sub(binding.fingerprinted_ms) < RECHECK_AFTER_MS =>
+        {
+            Ok(None)
+        }
+        _ => decide(registry, folder, auto_bind, now),
+    }
+}
+
+/// A bound or stale folder's project, fingerprinted again once a day.
+fn serve(
+    registry: &ProjectRegistry<'_>,
+    folder: &Folder,
+    binding: Binding,
+    project: ProjectId,
+    now: u64,
+) -> Result<Option<ProjectMatch>, ProjectsError> {
+    if now.saturating_sub(binding.fingerprinted_ms) >= RECHECK_AFTER_MS {
+        return refresh(registry, folder, binding, project, now);
+    }
+    if now.saturating_sub(binding.last_seen_ms) >= TOUCH_AFTER_MS {
+        registry.touch(&folder.local_id, now)?;
+    }
+    Ok(Some(folder.matched(
+        registry.canonical(project)?,
+        binding.decision.decided_by,
+    )))
+}
+
+/// Fingerprints a folder bound to `project` again. Roots that contradict the
+/// project's make the binding stale, else the folder's evidence is recorded
+/// for it, such as a remote renamed since. Never binds it elsewhere. A
+/// decision stored while the fingerprint was taken, such as an unbind, wins.
+fn refresh(
+    registry: &ProjectRegistry<'_>,
+    folder: &Folder,
+    binding: Binding,
+    project: ProjectId,
+    now: u64,
+) -> Result<Option<ProjectMatch>, ProjectsError> {
+    let fingerprint = fingerprint(&folder.tree);
+    registry.atomically(|registry| {
+        let current = registry.binding(&folder.local_id)?;
+        if current.as_ref().map(|current| &current.decision) != Some(&binding.decision) {
+            info!(
+                local_id = folder.local_id,
+                %project,
+                "the folder's binding changed while it was fingerprinted; keeping the new one"
+            );
+            return current_match(registry, folder, current);
+        }
+        let state = match contradicted(registry, project, &fingerprint)? {
+            true => BindingState::Stale,
+            false => {
+                if vouches(binding.decision.decided_by) {
+                    registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+                }
+                BindingState::Bound
+            }
+        };
+        if state != binding.decision.state {
+            info!(
+                local_id = folder.local_id,
+                root = %folder.tree.display(),
+                %project,
+                from = binding.decision.state.as_str(),
+                to = state.as_str(),
+                "the folder's binding changed on a new fingerprint"
+            );
+        }
+        let decided_by = binding.decision.decided_by;
+        registry.upsert_binding(&Binding {
+            decision: Decision {
+                state,
+                ..binding.decision
+            },
+            fingerprint: serde_json::to_string(&fingerprint)?,
+            fingerprinted_ms: now,
+            last_seen_ms: now,
+            ..binding
+        })?;
+        Ok(Some(
+            folder.matched(registry.canonical(project)?, decided_by),
+        ))
+    })
+}
+
+/// The project `binding` holds the folder to, if it is bound.
+fn current_match(
+    registry: &ProjectRegistry<'_>,
+    folder: &Folder,
+    binding: Option<Binding>,
+) -> Result<Option<ProjectMatch>, ProjectsError> {
+    let Some(decision) = binding.map(|binding| binding.decision) else {
+        return Ok(None);
+    };
+    match (decision.state, decision.project) {
+        (BindingState::Bound | BindingState::Stale, Some(project)) => Ok(Some(
+            folder.matched(registry.canonical(project)?, decision.decided_by),
+        )),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a binding made by `decided_by` makes the folder's evidence the
+/// project's. A marker can ship with any repository, so its remotes and
+/// roots never teach the registry what the project looks like.
+fn vouches(decided_by: Option<DecidedBy>) -> bool {
+    matches!(decided_by, Some(DecidedBy::Auto | DecidedBy::Operator))
+}
+
+/// Whether the folder's root commits rule out `project`'s.
+fn contradicted(
+    registry: &ProjectRegistry<'_>,
+    project: ProjectId,
+    fingerprint: &Fingerprint,
+) -> Result<bool, ProjectsError> {
+    let known: BTreeSet<String> = registry
+        .evidence(project)?
+        .into_iter()
+        .filter(|record| record.evidence.kind == EvidenceKind::Root)
+        .map(|record| record.evidence.value)
+        .collect();
+    let found = Matches {
+        roots: fingerprint
+            .roots
+            .iter()
+            .flatten()
+            .filter(|root| known.contains(*root))
+            .cloned()
+            .collect(),
+        roots_known: !known.is_empty(),
+        ..Matches::default()
+    };
+    Ok(!roots_agree(fingerprint, &found))
+}
+
+/// Decides a folder without a settled binding. The fingerprint is taken
+/// first, then the decision is made and stored in one transaction, so two
+/// sessions meeting a new folder at once create one project between them.
+fn decide(
+    registry: &ProjectRegistry<'_>,
+    folder: &Folder,
+    auto_bind: bool,
+    now: u64,
+) -> Result<Option<ProjectMatch>, ProjectsError> {
+    let fingerprint = fingerprint(&folder.tree);
+    let marked = marker::read(&folder.tree);
+    registry.atomically(|registry| {
+        let current = registry.binding(&folder.local_id)?;
+        if let Some(state) = current.as_ref().map(|binding| binding.decision.state)
+            && matches!(
+                state,
+                BindingState::Bound | BindingState::Stale | BindingState::Refused
+            )
+        {
+            return current_match(registry, folder, current);
+        }
+        let decision = match marked {
+            Some(project) => by_marker(registry, project, &fingerprint, auto_bind, now)?,
+            None => by_evidence(registry, &fingerprint, auto_bind)?,
+        };
+        let project = decision
+            .project
+            .filter(|_| decision.state == BindingState::Bound);
+        if let Some(project) = project
+            && vouches(decision.decided_by)
+        {
+            registry.record_evidence(project, LOCAL_NODE, &evidence(&fingerprint), now)?;
+        }
+        info!(
+            local_id = folder.local_id,
+            root = %folder.tree.display(),
+            state = decision.state.as_str(),
+            decided_by = decision.decided_by.map(DecidedBy::as_str),
+            project = ?project,
+            candidates = decision.candidates.len(),
+            "decided the folder's project"
+        );
+        let decided_by = decision.decided_by;
+        registry.upsert_binding(&folder.binding(decision, &fingerprint, now)?)?;
+        Ok(project.map(|project| folder.matched(project, decided_by)))
+    })
+}
+
+fn by_evidence(
+    registry: &ProjectRegistry<'_>,
+    fingerprint: &Fingerprint,
+    auto_bind: bool,
+) -> Result<Decision, ProjectsError> {
+    let matches = registry.matches(&evidence(fingerprint))?;
+    Ok(match judge(fingerprint, &matches, auto_bind) {
+        Verdict::Bind(project) => bound(project, DecidedBy::Auto),
+        Verdict::Suggest(candidates) => Decision {
+            state: BindingState::Suggested,
+            project: None,
+            decided_by: Some(DecidedBy::Auto),
+            candidates,
+        },
+        Verdict::Create => {
+            let created = registry.create(
+                &fingerprint.name,
+                project_kind(fingerprint),
+                LOCAL_NODE,
+                false,
+            )?;
+            bound(created.id, DecidedBy::Auto)
+        }
+        Verdict::Unbound => Decision {
+            state: BindingState::Pending,
+            project: None,
+            decided_by: None,
+            candidates: Vec::new(),
+        },
+    })
+}
+
+/// Adopts the id a marker names, so a clone of a marked checkout joins the
+/// project even before any registry knows it. A marker can ship with any
+/// repository, so it binds only what `auto_bind` and ownership allow and
+/// never against the project's root commits, and only a checkout of this
+/// machine's user adopts an id no registry knows.
+fn by_marker(
+    registry: &ProjectRegistry<'_>,
+    project: ProjectId,
+    fingerprint: &Fingerprint,
+    auto_bind: bool,
+    now: u64,
+) -> Result<Decision, ProjectsError> {
+    let known = registry.get(project)?.is_some();
+    if !known {
+        if !fingerprint.trusted {
+            return Ok(Decision {
+                state: BindingState::Pending,
+                project: None,
+                decided_by: None,
+                candidates: Vec::new(),
+            });
+        }
+        registry.insert(&ProjectRecord {
+            id: project,
+            name: fingerprint.name.clone(),
+            description: String::new(),
+            kind: project_kind(fingerprint),
+            issued_by: MARKER_ISSUER.to_owned(),
+            created_ms: now,
+            revision: ADOPTED_REVISION,
+            synced: false,
+        })?;
+    }
+    let project = registry.canonical(project)?;
+    let binds = auto_bind && fingerprint.trusted && !contradicted(registry, project, fingerprint)?;
+    Ok(match binds {
+        true => bound(project, DecidedBy::Marker),
+        false => Decision {
+            state: BindingState::Suggested,
+            project: None,
+            decided_by: Some(DecidedBy::Marker),
+            candidates: vec![project],
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const UNLOCKED: &str = "the resolver's lock must be free while its work runs";
+
+    #[test]
+    fn the_resolver_holds_no_lock_while_its_work_runs() {
+        let temp = TempDir::new().unwrap();
+        let resolver = Resolver::new(StateDir::from_path(temp.path().to_path_buf()), true);
+
+        let free = resolver
+            .with_registry(|_| Ok(resolver.database.try_lock().is_ok()))
+            .unwrap();
+
+        assert!(free, "{UNLOCKED}");
+        assert!(resolver.slot().is_some());
+    }
+}

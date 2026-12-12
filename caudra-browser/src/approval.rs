@@ -1,6 +1,6 @@
 //! Approval gates: the agent asks the user to approve one op on a tab before it runs, as when the
-//! user wants to confirm a message before it goes. Only the agent asks for one; nothing in the
-//! browser decides an op needs it. The tab stays the agent's but the agent may not use it until
+//! user wants to confirm a message before it goes, or to see one request's secrets. Only the
+//! agent asks for one; nothing in the browser decides an op needs it. The tab stays the agent's but the agent may not use it until
 //! the user answers: approving runs the op as the agent's, rejecting tells the agent no, and
 //! taking the tab over hands it to the user as a hold the agent waits for.
 
@@ -14,10 +14,11 @@ use crate::BrowserError;
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, Waiting};
 use crate::hold::{self, HandBack, HandBackState, Held};
 use crate::names::MAX_NAME;
+use crate::network::Secrets;
 use crate::observe::{Element, Op};
 use crate::perform::{self, Action};
 use crate::tabs::{Browser, now_millis};
-use crate::wire::TabApproval;
+use crate::wire::{ApprovalOp, BrowserOp, TabApproval};
 
 pub const APPROVAL_PREFIX: &str = "apr_";
 /// Most characters of what an op types an approval shows the user.
@@ -51,7 +52,25 @@ pub(crate) enum Decision {
     TakenOver,
 }
 
-/// The agent's request that the user approve `action` on a tab before it runs.
+/// What an approval lets run.
+#[derive(Debug, Clone)]
+pub(crate) enum Gate {
+    /// An op, its element named by id and guard, and the element as it was when the agent asked,
+    /// `None` for an op on the page.
+    Op {
+        action: Action,
+        element: Option<Box<Element>>,
+    },
+    /// Showing the agent request `request` of the tab with its secrets, its response body too
+    /// when `body`. `shown` is the request's method and URL with its secrets masked.
+    Reveal {
+        request: u64,
+        body: bool,
+        shown: String,
+    },
+}
+
+/// The agent's request that the user approve what `gate` runs on a tab before it does.
 #[derive(Debug, Clone)]
 pub(crate) struct Approval {
     pub id: String,
@@ -59,10 +78,7 @@ pub(crate) struct Approval {
     pub reason: String,
     /// When the agent asked, in milliseconds since the Unix epoch.
     pub since: u64,
-    /// The op, its element named by id and guard.
-    pub action: Action,
-    /// The element as it was when the agent asked, `None` for an op on the page.
-    pub element: Option<Element>,
+    pub gate: Gate,
     /// The user's takeovers of the tab when the agent asked: the op runs only while there are
     /// no more.
     pub takeovers: u64,
@@ -70,21 +86,14 @@ pub(crate) struct Approval {
 }
 
 impl Approval {
-    pub(crate) fn new(
-        waiter: &str,
-        reason: &str,
-        action: Action,
-        element: Option<Element>,
-        takeovers: u64,
-    ) -> Self {
+    pub(crate) fn new(waiter: &str, reason: &str, gate: Gate, takeovers: u64) -> Self {
         let reason = codrive::clip(reason, MAX_REASON_CHARS);
         Self {
             id: approval_id(&reason),
             waiter: waiter.to_owned(),
             reason,
             since: u64::try_from(now_millis()).unwrap_or(u64::MAX),
-            action,
-            element,
+            gate,
             takeovers,
             decision: None,
         }
@@ -108,27 +117,44 @@ impl Approval {
 
     /// The approval as the tab list shows it, before the server names the waiting session.
     pub(crate) fn summary(&self) -> TabApproval {
-        let element = self.element.as_ref();
+        let asked = TabApproval {
+            id: self.id.clone(),
+            session: self.waiter.clone(),
+            title: None,
+            reason: self.reason.clone(),
+            op: ApprovalOp::Browser(BrowserOp::Reveal),
+            label: None,
+            role: None,
+            value: None,
+            clipped: false,
+            rect: None,
+            since: self.since,
+        };
+        let (action, element) = match &self.gate {
+            Gate::Op { action, element } => (action, element.as_deref()),
+            Gate::Reveal { shown, .. } => {
+                return TabApproval {
+                    label: Some(shown.clone()),
+                    ..asked
+                };
+            }
+        };
         let secret = element.is_none_or(|element| element.sensitive);
-        let value = self.action.value.as_deref();
-        let shown = match self.action.op {
+        let value = action.value.as_deref();
+        let shown = match action.op {
             Op::Press => !secret || !value.is_some_and(perform::types_text),
             Op::Type | Op::Select => !secret,
             _ => false,
         };
         let preview = value.filter(|_| shown);
         TabApproval {
-            id: self.id.clone(),
-            session: self.waiter.clone(),
-            title: None,
-            reason: self.reason.clone(),
-            op: self.action.op,
+            op: ApprovalOp::Page(action.op),
             label: element.map(|element| element.label.clone()),
             role: element.map(|element| element.role.clone()),
             value: preview.map(|value| value.chars().take(MAX_PREVIEW_CHARS).collect()),
             clipped: preview.is_some_and(|value| value.chars().nth(MAX_PREVIEW_CHARS).is_some()),
             rect: element.map(|element| element.bbox),
-            since: self.since,
+            ..asked
         }
     }
 
@@ -249,6 +275,7 @@ impl Browser {
     pub fn take_over_approval(&self, id: &str, approval: &str) -> Result<(), BrowserError> {
         self.with_tab(id, |tab| tab.take_for_approval(approval))
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))??;
+        self.taken_over(id);
         self.holds_changed(true);
         self.publish_tabs();
         Ok(())
@@ -277,24 +304,42 @@ impl Browser {
         Ok(decided)
     }
 
-    /// Runs the op the user approved on tab `id` of project `project`, as the agent's actions
-    /// run: once the action under way finished, while the user did not take the tab over since
-    /// the agent asked, with its guard checked again. Its waiter hears what it did unless the
-    /// user took the tab over meanwhile.
+    /// Runs what the user approved on tab `id` of project `project`, while the user did not take
+    /// the tab over since the agent asked. Its waiter hears what it did unless the user took the
+    /// tab over meanwhile.
     async fn run_approved(self: Arc<Self>, id: String, approval: Approval, project: String) {
-        let ran = async {
-            let fence = self.fence(&id)?;
-            let _acting = fence.lock().await;
-            self.approved_runs(&id, &approval)?;
-            self.admit_action(&id)?;
-            let outcome = perform::perform(&self, &id, &project, approval.action.clone()).await?;
-            let _ = self.co_drive(&id, CoDrive::stepped);
-            Ok::<_, BrowserError>(json!(outcome))
-        }
-        .await;
+        let ran = match approval.gate.clone() {
+            Gate::Op { action, .. } => self.run_op(&id, &approval, &project, action).await,
+            Gate::Reveal { request, body, .. } => match self.approved_runs(&id, &approval) {
+                Ok(()) => {
+                    let waiter = Some(approval.waiter.as_str());
+                    self.request_answer(&id, waiter, request, body, Secrets::Revealed)
+                        .await
+                }
+                Err(error) => Err(error),
+            },
+        };
         let ran = Decision::Ran(ran.map_err(|error| error.to_string()));
         let recorded = self.with_tab(&id, |tab| tab.ran(&approval.id, ran));
         self.holds_changed(recorded.unwrap_or_default());
+    }
+
+    /// Runs `action` as the agent's actions run: once the action under way finished, with its
+    /// guard checked again.
+    async fn run_op(
+        &self,
+        id: &str,
+        approval: &Approval,
+        project: &str,
+        action: Action,
+    ) -> Result<Value, BrowserError> {
+        let fence = self.fence(id)?;
+        let _acting = fence.lock().await;
+        self.approved_runs(id, approval)?;
+        self.admit_action(id)?;
+        let outcome = perform::perform(self, id, project, action).await?;
+        let _ = self.co_drive(id, CoDrive::stepped);
+        Ok(json!(outcome))
     }
 }
 
@@ -312,6 +357,7 @@ mod tests {
     const ENTER: &str = "Enter";
     const CHARACTER: &str = "Shift+K";
     const SPACED: &str = "  indented\nlast line\n";
+    const SHOWN_REQUEST: &str = "POST https://h/login?code=<redacted, 6 chars>";
 
     fn element(sensitive: bool) -> Element {
         serde_json::from_value(json!({
@@ -331,7 +377,11 @@ mod tests {
             label: None,
             role: None,
         };
-        Approval::new(WAITER, REASON, action, Some(element(sensitive)), 0)
+        let gate = Gate::Op {
+            action,
+            element: Some(Box::new(element(sensitive))),
+        };
+        Approval::new(WAITER, REASON, gate, 0)
     }
 
     #[test]
@@ -362,6 +412,21 @@ mod tests {
         assert_eq!(summary.value.as_deref(), shown);
         assert_eq!(summary.label.as_deref(), Some("Message"));
         assert_eq!(summary.rect, Some([10, 20, 300, 40]));
+    }
+
+    #[test]
+    fn a_reveal_shows_the_user_which_request() {
+        let gate = Gate::Reveal {
+            request: 4,
+            body: true,
+            shown: SHOWN_REQUEST.to_owned(),
+        };
+
+        let summary = Approval::new(WAITER, REASON, gate, 0).summary();
+
+        assert_eq!(summary.op, ApprovalOp::Browser(BrowserOp::Reveal));
+        assert_eq!(summary.label.as_deref(), Some(SHOWN_REQUEST));
+        assert_eq!((summary.value, summary.rect), (None, None));
     }
 
     #[test]

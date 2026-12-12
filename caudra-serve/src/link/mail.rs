@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use caudra_agent::peers::PeerHost;
 use caudra_agent::peers::hub::{
-    self, HubHistory, InboxChanged, MailRouter, RouterOptions, SqliteMailStore,
+    self, ControlGate, HubHistory, InboxChanged, MailRouter, RouterOptions, SqliteMailStore,
 };
 use caudra_agent::peers::mail::{
     MAIL_BACKLOG, MailClient, MailError, MailFrame, SenderNode, read_frame, write_frame,
@@ -35,7 +35,7 @@ use super::headless::{Unnamed, host_label, named_among};
 #[cfg(unix)]
 use super::relay::relay;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
-use crate::access::{Action, Requester, Resource, Target, authorize};
+use crate::access::{Action, Requester, Resource, Scope, Target, authorize};
 
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
@@ -130,8 +130,9 @@ impl LinkHub {
             }
         };
         let node = self.mail_node(&id, kind).await;
+        let gate = self.control_gate(&id);
         match responder.accept().await {
-            Ok(channel) => serve_mail(router, node, channel, control).await,
+            Ok(channel) => serve_mail(router, node, gate, channel, control).await,
             Err(error) => tracing::debug!(node = %id, %error, "a mail channel did not open"),
         }
     }
@@ -203,6 +204,20 @@ impl LinkHub {
         }
     }
 
+    /// Whether the hub grants node `id` `mail:control` now, read each time
+    /// its owner would change the memberships of the node's sessions. A
+    /// process sharing the server's state holds every scope.
+    fn control_gate(self: &Arc<Self>, id: &str) -> ControlGate {
+        let (hub, id) = (Arc::downgrade(self), id.to_owned());
+        Arc::new(move || {
+            hub.upgrade().is_some_and(|hub| {
+                hub.linked()
+                    .get(&id)
+                    .is_some_and(|node| node.scopes.contains(&Scope::MailControl))
+            })
+        })
+    }
+
     pub(crate) fn own_mail_node(&self) -> SenderNode {
         SenderNode {
             id: self.acceptor.identity().node_id().to_string(),
@@ -224,11 +239,18 @@ impl LinkHub {
     }
 }
 
-/// Routes the frames of `channel`, the mail channel of `node`, until it ends.
+/// Routes the frames of `channel`, the mail channel of `node`, until it ends,
+/// letting the owner change its sessions' memberships while `gate` says so.
 /// A frame that breaks the protocol closes it, told on `control`.
-async fn serve_mail(router: HubRouter, node: SenderNode, channel: Channel, control: Control) {
+async fn serve_mail(
+    router: HubRouter,
+    node: SenderNode,
+    gate: ControlGate,
+    channel: Channel,
+    control: Control,
+) {
     let id = channel.id();
-    let (connection, frames) = router.connect(node);
+    let (connection, frames) = router.connect_controlled(node, gate);
     let (mut reader, mut writer) = split(channel);
     let working = Arc::new(Semaphore::new(MAX_MAIL_TASKS));
     let reading = async {
@@ -563,10 +585,10 @@ pub(super) async fn attach_mail(
     };
     let channel = link.open(header).await?;
     let (mut reader, mut writer) = split(channel);
-    let node = welcomed(&mut reader, &mut writer, host).await?;
+    let (node, control) = welcomed(&mut reader, &mut writer, host).await?;
     let (outbound, to_hub) = flume::bounded(MAIL_BACKLOG);
     let (from_hub, inbound) = flume::bounded(MAIL_BACKLOG);
-    MailClient::attach(host, node, outbound, inbound, None);
+    MailClient::attach(host, node, control, outbound, inbound, None);
     Ok(async move {
         let reading = async {
             while let Some(frame) = read_frame(&mut reader).await? {
@@ -589,15 +611,20 @@ pub(super) async fn attach_mail(
     .boxed())
 }
 
-/// Says `host`'s hello and answers the machine the hub's welcome names.
+/// Says `host`'s hello and answers the machine the hub's welcome names, and
+/// whether it lets its owner change the memberships of `host`'s sessions.
 async fn welcomed(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     host: &PeerHost,
-) -> Result<SenderNode, MailError> {
+) -> Result<(SenderNode, bool), MailError> {
     write_frame(writer, &host.mail_hello()).await?;
     match read_frame(reader).await? {
-        Some(MailFrame::Welcome { node, label }) => Ok(SenderNode { id: node, label }),
+        Some(MailFrame::Welcome {
+            node,
+            label,
+            control,
+        }) => Ok((SenderNode { id: node, label }, control)),
         _ => Err(MailError::Protocol(NO_WELCOME)),
     }
 }

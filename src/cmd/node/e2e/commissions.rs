@@ -70,9 +70,9 @@ const UNREACHABLE_PROVIDER: &str = "http://127.0.0.1:9/v1";
 const HUB_MACHINE: &str = "hub";
 const LEAD_MACHINE: &str = "lead-box";
 const BUILD_MACHINE: &str = "build-box";
-const LEAD: &str = "lead";
-const BUILDER: &str = "builder";
-const BUILDER_ADDRESS: &str = "@builder";
+const LEAD: &str = "peer_lead";
+const BUILDER: &str = "peer_builder";
+const BUILDER_ADDRESS: &str = "@peer_builder";
 const KEY: &str = "nightly-fix";
 const KICKOFF: &str = "Kickoff: ask @builder to fix the nightly build.";
 const TASK: &str = "Task: fix the nightly build.";
@@ -523,7 +523,6 @@ impl Machine {
                 r#"version = {CONFIG_VERSION}
 always_yolo = true
 [experimental]
-serve = true
 agent_messaging = true
 [provider]
 default_model = "fixture/{MODEL_ID}"

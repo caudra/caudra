@@ -60,7 +60,7 @@ fn refresh_quotas(slug: &str) -> Result<()> {
     let subscriptions = pool
         .credentials
         .iter()
-        .filter(|credential| credential.kind == CredentialKind::Subscription);
+        .filter(|credential| credential.reads_own_quota());
     for credential in subscriptions {
         let fetched = smol::block_on(fetch_credential_usage(
             slug,

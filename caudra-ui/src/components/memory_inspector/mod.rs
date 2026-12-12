@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::time::{Duration, Instant};
 
-use caudra_agent::decisions::memory_scope::{NoteScope, ScopeAdvice};
-use caudra_agent::memory::global::GLOBAL_VIEW;
+use caudra_agent::decisions::memory_placement::{Placement, PlacementAdvice};
+use caudra_agent::memory::collections::{LOCAL, SHARED_VIEW};
 use caudra_agent::memory::search::Hit;
 use caudra_agent::memory::snapshot::{EntryStatus, MemorySnapshot};
 use caudra_agent::memory::store::now_ms;
@@ -101,11 +101,10 @@ const MOVE_PROMPT: &str = " again moves ";
 const MOVE_TO: &str = " to ";
 const RETARGET_HINT: &str = " another place";
 const SUGGESTS: &str = "suggests ";
-const PROJECT_SCOPE: &str = "project";
-const GLOBAL_SCOPE: &str = "global ";
+const SHARED_SCOPE: &str = "shared ";
 const MACHINE_SCOPE: &str = "this machine only (AGENTS.local.md)";
 const KEEP_HERE: &str = "keeping it here";
-const NO_COLLECTIONS: &str = "This project sees no global collection";
+const NO_COLLECTIONS: &str = "This session sees no shared collection";
 const SESSION_IS_PROJECT: &str = "This session's prompt is shown for the project's notes only";
 const ENTER_LABEL: &str = "Enter";
 const TAB_LABEL: &str = "Tab";
@@ -298,13 +297,13 @@ pub(crate) struct MemoryInspector {
     reveal_cursor: bool,
     footer: FooterLine,
     footer_hits: FooterHits,
-    /// The global collections the project sees, write target first.
+    /// The shared collections the session sees, in visibility order.
     collections: Vec<String>,
     /// The scope on screen: 0 is the project, then each collection.
     scope: usize,
     /// The note last asked about, and where the engine would keep it once it
     /// answered with confidence.
-    advice: Option<(String, Option<ScopeAdvice>)>,
+    advice: Option<(String, Option<PlacementAdvice>)>,
 }
 
 impl MemoryInspector {
@@ -368,13 +367,13 @@ impl MemoryInspector {
         self.open && self.popup.contains(pos)
     }
 
-    /// The global collections the project sees, write target first, which
-    /// `g` steps through after the project.
+    /// The shared collections the session sees, in visibility order, which
+    /// `g` steps through after the project's own.
     pub(crate) fn offer_collections(&mut self, collections: Vec<String>) {
         self.collections = collections;
     }
 
-    pub(crate) fn fill_advice(&mut self, name: String, advice: Option<ScopeAdvice>) {
+    pub(crate) fn fill_advice(&mut self, name: String, advice: Option<PlacementAdvice>) {
         if self
             .advice
             .as_ref()
@@ -417,8 +416,8 @@ impl MemoryInspector {
             .checked_sub(1)
             .and_then(|index| self.collections.get(index))
         {
-            Some(collection) => format!("{GLOBAL_SCOPE}{collection}"),
-            None => PROJECT_SCOPE.to_owned(),
+            Some(collection) => format!("{SHARED_SCOPE}{collection}"),
+            None => LOCAL.to_owned(),
         }
     }
 
@@ -469,10 +468,10 @@ impl MemoryInspector {
         if asked != name {
             return None;
         }
-        let scope = match &advice.scope {
-            NoteScope::Machine => None,
-            NoteScope::Project => Some(0),
-            NoteScope::Collection(collection) => Some(
+        let scope = match &advice.placement {
+            Placement::Machine => None,
+            Placement::Local => Some(0),
+            Placement::Collection(collection) => Some(
                 self.collections
                     .iter()
                     .position(|known| known == collection.as_str())?
@@ -1123,8 +1122,8 @@ impl MemoryInspector {
         popup
     }
 
-    /// ` Memory · global work · 12 entries `, naming the scope once the
-    /// project sees a collection.
+    /// ` Memory · shared work · 12 entries `, naming the scope once the
+    /// session sees a shared collection.
     fn title(&self) -> String {
         let mut title = TITLE.to_owned();
         if !self.collections.is_empty() {
@@ -1146,7 +1145,7 @@ impl MemoryInspector {
     fn budget(&self) -> usize {
         match self.scope {
             0 => VIEW,
-            _ => GLOBAL_VIEW,
+            _ => SHARED_VIEW,
         }
     }
 
@@ -2350,8 +2349,8 @@ pub(super) mod tests {
         let _ = press(&mut inspector, KeyCode::End);
         let name = note_name(selected_part(&inspector).index);
         let _ = press_label(&mut inspector, MOVE_LABEL);
-        let advice = ScopeAdvice {
-            scope: NoteScope::Collection(Collection::new(COLLECTIONS[1]).unwrap()),
+        let advice = PlacementAdvice {
+            placement: Placement::Collection(Collection::new(COLLECTIONS[1]).unwrap()),
             confidence: CONFIDENT,
         };
         inspector.fill_advice(note_name(0), Some(advice.clone()));

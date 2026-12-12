@@ -21,6 +21,7 @@ const CREATE_CARD: &str = "board/card/create";
 const UPDATE_CARD: &str = "board/card/update";
 const MOVE_CARD: &str = "board/card/move";
 const DELETE_CARD: &str = "board/card/delete";
+const BULK: &str = "board/card/bulk";
 const LINK_SESSION: &str = "board/card/link";
 const UNLINK_SESSION: &str = "board/card/unlink";
 const ADD_REF: &str = "board/card/ref/add";
@@ -194,6 +195,53 @@ fn an_edit_with_a_lane_moves_the_card_to_its_end_once(_: ()) {
         card(&board, EDITED_TITLE)["revision"].as_u64(),
         created["revision"].as_u64().map(|revision| revision + 1)
     );
+}
+
+#[test_case((); "move")]
+fn a_bulk_move_takes_the_cards_to_the_end_of_the_lane_in_order(_: ()) {
+    let fixture = Fixture::new();
+    let todo = lane(&fixture.json(BOARD), TODO);
+    fixture.ok(CREATE_CARD, json!({"title": TITLE}));
+    let board = fixture.ok(CREATE_CARD, json!({"title": OTHER_TITLE}));
+    let ids = [
+        card(&board, OTHER_TITLE)["id"].clone(),
+        card(&board, TITLE)["id"].clone(),
+    ];
+
+    let moved = fixture.ok(BULK, json!({"cards": ids, "action": "move", "lane": todo}));
+
+    assert_eq!(titles_in(&moved, &todo), [OTHER_TITLE, TITLE]);
+    assert_eq!(
+        moved["clock"].as_u64(),
+        board["clock"].as_u64().map(|clock| clock + 1)
+    );
+    let labelled = fixture.ok(
+        BULK,
+        json!({"cards": ids, "action": "addLabel", "label": LABEL}),
+    );
+    assert_eq!(card(&labelled, TITLE)["labels"], json!([LABEL]));
+    assert_eq!(card(&labelled, OTHER_TITLE)["labels"], json!([LABEL]));
+}
+
+#[test_case(|known| json!({"cards": [known, CardId::generate()], "action": "archive"}), StatusCode::NOT_FOUND, NOT_FOUND ; "an_unknown_card")]
+#[test_case(|_| json!({"cards": [], "action": "delete"}), StatusCode::BAD_REQUEST, INVALID ; "no_cards")]
+fn a_refused_bulk_change_changes_nothing(
+    body: fn(&Value) -> Value,
+    status: StatusCode,
+    reason: &str,
+) {
+    let fixture = Fixture::new();
+    let board = fixture.ok(CREATE_CARD, json!({"title": TITLE}));
+
+    refused(
+        &fixture,
+        BULK,
+        body(&card(&board, TITLE)["id"]),
+        status,
+        reason,
+    );
+
+    assert_eq!(fixture.json(BOARD), board);
 }
 
 #[test_case((); "lanes")]

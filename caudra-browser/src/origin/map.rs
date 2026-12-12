@@ -120,6 +120,16 @@ pub(crate) struct Original<'a> {
     pub content: Option<&'a str>,
 }
 
+/// A generated position, counted from 0, and where it came from: the index of its source, as
+/// [`SourceMap::source`] reads it, and its line there, counted from 1. `None` for a segment that
+/// maps nowhere.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Mapping {
+    pub line: u32,
+    pub column: u32,
+    pub original: Option<(usize, u32)>,
+}
+
 /// Lines of a file around a focus line, which counts from 1.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Snippet {
@@ -180,6 +190,48 @@ impl SourceMap {
             .map
             .lookup(line - section.line, column, self.base.as_ref())
     }
+
+    /// Calls `visit` with every mapping in generated order. A section's mappings end where the
+    /// next section starts.
+    pub(crate) fn each_mapping(&self, mut visit: impl FnMut(Mapping)) {
+        let mut first_source = 0;
+        for (at, section) in self.sections.iter().enumerate() {
+            let next = self
+                .sections
+                .get(at + 1)
+                .map(|next| (next.line, next.column));
+            section.map.each_mapping(|line, column, original| {
+                let column = match line {
+                    0 => column.saturating_add(section.column),
+                    _ => column,
+                };
+                let line = line.saturating_add(section.line);
+                if next.is_none_or(|next| (line, column) < next) {
+                    let original = original.map(|(source, line)| (first_source + source, line));
+                    visit(Mapping {
+                        line,
+                        column,
+                        original,
+                    });
+                }
+            });
+            first_source += section.map.sources.len();
+        }
+    }
+
+    /// Source `index` of [`Mapping::original`], resolved as [`Self::lookup`] resolves it.
+    pub(crate) fn source(&self, mut index: usize) -> Option<String> {
+        for section in &self.sections {
+            match section.map.sources.get(index) {
+                Some(source) => {
+                    let source = source.as_deref().unwrap_or_default();
+                    return Some(resolve(&section.map.root, source, self.base.as_ref()));
+                }
+                None => index -= section.map.sources.len(),
+            }
+        }
+        None
+    }
 }
 
 impl Flat {
@@ -238,6 +290,36 @@ impl Flat {
             column: from_zero(state.column)?,
             content: self.contents.get(index).and_then(Option::as_deref),
         })
+    }
+
+    /// Calls `visit` with each segment's generated line and column, and its source and original
+    /// line when it maps somewhere the map names.
+    fn each_mapping(&self, mut visit: impl FnMut(u32, u32, Option<(usize, u32)>)) {
+        let mut state = State::default();
+        for (line, segments) in self.mappings.split(';').enumerate() {
+            let Ok(line) = u32::try_from(line) else {
+                return;
+            };
+            let mut generated = 0;
+            let decoded = each_segment(segments.as_bytes(), |fields| {
+                generated += fields[0];
+                state.apply(fields);
+                let Ok(column) = u32::try_from(generated) else {
+                    return;
+                };
+                let original = match fields.len() >= MAPPED_FIELDS {
+                    true => usize::try_from(state.source)
+                        .ok()
+                        .filter(|source| *source < self.sources.len())
+                        .zip(from_zero(state.line)),
+                    false => None,
+                };
+                visit(line, column, original);
+            });
+            if decoded.is_none() {
+                return;
+            }
+        }
     }
 }
 
@@ -574,6 +656,36 @@ mod tests {
         assert_eq!(found(&map, 5, 9), None);
         assert_eq!(found(&map, 5, 10), Some(("second.ts".to_owned(), 1, 1)));
         assert_eq!(found(&map, 6, 0), Some(("second.ts".to_owned(), 8, 1)));
+    }
+
+    #[test]
+    fn every_mapping_comes_in_order_each_section_ending_where_the_next_starts() {
+        let map = map(json!({
+            "sections": [
+                { "offset": { "line": 0, "column": 0 }, "map": { "sources": ["first.ts"], "mappings": mappings(&[&[&[0, 0, 0, 0]], &[&[0, 0, 7, 0], &[4]], &[], &[], &[], &[&[12, 0, 9, 0]]]) } },
+                { "offset": { "line": 5, "column": 10 }, "map": { "sources": ["second.ts"], "mappings": mappings(&[&[&[0, 0, 0, 0]], &[&[3, 0, 7, 0]]]) } },
+            ],
+        }));
+        let mut found = Vec::new();
+
+        map.each_mapping(|mapping| {
+            let original = mapping
+                .original
+                .map(|(source, line)| (map.source(source).unwrap(), line));
+            found.push((mapping.line, mapping.column, original));
+        });
+
+        let at = |source: &str, line: u32| Some((source.to_owned(), line));
+        assert_eq!(
+            found,
+            [
+                (0, 0, at("first.ts", 1)),
+                (1, 0, at("first.ts", 8)),
+                (1, 4, None),
+                (5, 10, at("second.ts", 1)),
+                (6, 3, at("second.ts", 8)),
+            ]
+        );
     }
 
     #[test_case("AAAA;AA!A" ; "foreign_digit")]

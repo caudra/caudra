@@ -8,7 +8,7 @@ use std::sync::Arc;
 use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
-use caudra_storage::id::{AgentId, MailTokenId};
+use caudra_storage::id::{AgentId, MailTokenId, PeerName, canonical_slug};
 use caudra_storage::messages::{
     HistoryChannel, MessageLog, MessageLogError, MessageRecipient, WorkItem,
 };
@@ -36,6 +36,9 @@ pub const MAX_COMMAND_ROWS: usize = 500;
 pub struct HubHistory {
     pub(super) history: MessageHistory,
     pub(super) max_fanout: usize,
+    /// Invalidates unsubmitted previews when this hub restarts. Accepted
+    /// requests replay from the durable ledger instead.
+    pub(super) preview_secret: String,
     /// Declared after `history`, so the queue closes before the join.
     _writer: HistoryWriter,
 }
@@ -46,6 +49,7 @@ impl HubHistory {
         Ok(Self {
             history,
             max_fanout: messaging.max_fanout,
+            preview_secret: token()?,
             _writer: writer,
         })
     }
@@ -57,6 +61,7 @@ impl HubHistory {
         Self {
             history,
             max_fanout: MessagingConfig::default().max_fanout,
+            preview_secret: String::new(),
             _writer: writer,
         }
     }
@@ -140,9 +145,14 @@ impl<S: MailStore> MailRouter<S> {
             }
         }
         self.refresh_detached();
-        let (holder, frozen) = {
+        let (holder, frozen, node) = {
             let mut state = lock(&router.state);
-            (state.alias_holder(&handle), state.qualified(&target))
+            let holder = state.alias_holder(&handle);
+            let node = match (&bound, &holder) {
+                (Some(_), Some(peer)) => state.recipient_node(&peer.target),
+                _ => state.recipient_node(&target),
+            };
+            (holder, state.qualified(&target), node)
         };
         let route = match (bound, &holder) {
             (None, _) => target.clone(),
@@ -161,6 +171,7 @@ impl<S: MailStore> MailRouter<S> {
                 .as_ref()
                 .map_or_else(|| handle_address(&handle), |peer| peer.name.clone()),
             handle: Some(handle.clone()),
+            node: None,
         };
         let recipient = MessageRecipient {
             session: destination.session.clone(),
@@ -193,13 +204,14 @@ impl<S: MailStore> MailRouter<S> {
                             &entry,
                             &plan,
                             |log, freeze| {
-                                log.record_fan_out(
+                                log.record_routed_fan_out(
                                     &entry,
                                     None,
-                                    &[recipient],
+                                    [(&recipient, node.as_deref())],
                                     usize::MAX,
                                     0,
                                     Some(freeze),
+                                    None,
                                 )
                                 .map(|recorded| recorded.seq)
                             },
@@ -207,7 +219,7 @@ impl<S: MailStore> MailRouter<S> {
                     })
                     .await
             }
-            None => history.history.record(entry, vec![recipient]).await.map(Ok),
+            None => history.record_direct(entry, recipient, node).await.map(Ok),
         };
         recorded
             .map_err(|error| format!("{NOT_RECORDED}: {error}"))?
@@ -393,7 +405,7 @@ impl<S: MailStore> MailRouter<S> {
         Ok(CommandAnswer::WorkItem { item })
     }
 
-    fn history(&self) -> Result<&HubHistory, String> {
+    pub(super) fn history(&self) -> Result<&HubHistory, String> {
         self.0.history.as_ref().ok_or_else(|| NO_HUB_HISTORY.into())
     }
 
@@ -446,12 +458,9 @@ fn read_log(
                 .filter(|topic| pattern_matches(&pattern, topic))
                 .collect(),
         ),
-        LogChannel::With { handle } => HistoryChannel::Named(
-            handle
-                .strip_prefix(HANDLE_PREFIX)
-                .unwrap_or(&handle)
-                .to_owned(),
-        ),
+        LogChannel::With { handle } => HistoryChannel::Named(canonical_slug::<PeerName>(
+            handle.strip_prefix(HANDLE_PREFIX).unwrap_or(&handle),
+        )),
     };
     let messages = log.history(&channel, None, rows(limit))?;
     let seqs: Vec<i64> = messages.iter().map(|message| message.seq).collect();
@@ -480,7 +489,7 @@ fn receipt(answered: Answered<PublishReceipt>) -> CommandAnswer {
 
 /// `receipt` without the addresses a sender outside every session cannot
 /// reach anyone at.
-fn untargeted(mut receipt: PublishReceipt) -> PublishReceipt {
+pub(super) fn untargeted(mut receipt: PublishReceipt) -> PublishReceipt {
     for recipient in &mut receipt.recipients {
         recipient.target.clear();
     }

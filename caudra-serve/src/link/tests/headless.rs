@@ -556,7 +556,6 @@ pub(super) fn parts(
         label: None,
         peer_host: None,
         mail_hub: None,
-        memory: false,
         limits: None,
     }
 }

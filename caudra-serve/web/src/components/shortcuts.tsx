@@ -46,6 +46,7 @@ import {
 } from "#web/lib/keybindings"
 import { WebhooksPanel } from "#web/webhooks/webhooks-panel"
 import { InboxPanel } from "#web/inbox/inbox-panel"
+import { MESSAGING_PATH } from "#web/messaging/search"
 import { WatchSheet } from "#web/watch/watch-sheet"
 import { useLeaveFleet, usePanel } from "#web/router"
 import { SELF_NODE } from "@/lib/node"
@@ -255,6 +256,10 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       openApps: () => show("/hub/apps"),
       openConnect: () => show("/hub/connect"),
       openPush: () => show("/hub/push"),
+      openMessaging: (view) => {
+        setSheet(null)
+        void router.navigate({ to: MESSAGING_PATH, search: { view } })
+      },
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),
@@ -477,6 +482,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         open={sheet === "inbox"}
         onOpenChange={(open) => setSheet(open ? "inbox" : null)}
         onCloseAutoFocus={returnFromSheet}
+        openMessaging={() => shell.openMessaging("inbox")}
       />
       <RestartServerDialog open={sheet === "restart"} onOpenChange={(open) => setSheet(open ? "restart" : null)} />
       <WatchSheet />

@@ -1,7 +1,7 @@
 use caudra_storage::auth::{NameError, validate_name};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use url::Url;
+use url::{Host, Url};
 
 use crate::named_endpoint::{self, ApiKey, INVALID_BASE_URL_MESSAGE, is_env_name, resolve_api_key};
 use crate::{ConfigField, ConfigValue};
@@ -16,6 +16,24 @@ const OPENAI_DEFAULT_MODEL: &str = "gpt-6-luna";
 const OPENAI_DEFAULT_API_KEY_ENV: &str = "OPENAI_API_KEY";
 const GOOGLE_DEFAULT_MODEL: &str = "gemini-decision-1";
 const GOOGLE_DEFAULT_API_KEY_ENV: &str = "GEMINI_API_KEY";
+const COPILOT_DEFAULT_MODEL: &str = "gpt-6-luna-decisions";
+pub const COPILOT_BASE_URL: &str = "https://api.githubcopilot.com";
+pub const COPILOT_PRESET: &str = "copilot";
+/// Its `base_url` is the signed-in enterprise account's, which login fills.
+pub const COPILOT_ENTERPRISE_PRESET: &str = "copilot-enterprise";
+const COPILOT_DECISIONS_PATH: &str = "/v1/decisions";
+const COPILOT_PATHS: &str = "/v1/decisions or /v1/systemone, by model";
+/// Copilot serves these models over System One; every other one over Decisions.
+const SYSTEM_ONE_MODEL_PREFIX: &str = "microsoft-decision";
+const COPILOT_DOMAIN: &str = "githubcopilot.com";
+const COPILOT_ENTERPRISE_PREFIX: &str = "copilot-api.";
+const COPILOT_HOST_MESSAGE: &str = "copilot takes https://api.githubcopilot.com, another githubcopilot.com host, or https://copilot-api.<enterprise host>, with no port or path";
+const COPILOT_HTTP_MESSAGE: &str = "copilot takes HTTPS only";
+const COPILOT_API_KEY_ENV_MESSAGE: &str =
+    "copilot signs in with your Copilot account and takes no key";
+const COPILOT_TEXT_ONLY_MESSAGE: &str = "microsoft-decision models take text only";
+const HTTPS_SCHEME: &str = "https";
+const ROOT_PATH: &str = "/";
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_RERANK_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_BROWSER_TIMEOUT_MS: u64 = 15_000;
@@ -44,20 +62,21 @@ pub struct DecisionPreset {
     pub protocol: DecisionProtocol,
     pub base_url: &'static str,
     pub model: &'static str,
-    pub api_key_env: &'static str,
+    /// `None` for Copilot, which signs in with the Copilot account.
+    pub api_key_env: Option<&'static str>,
     /// Where to get a key for it.
-    pub key_url: &'static str,
+    pub key_url: Option<&'static str>,
 }
 
-pub static DECISION_PRESETS: [DecisionPreset; 3] = [
+pub static DECISION_PRESETS: [DecisionPreset; 5] = [
     DecisionPreset {
         name: "typesafe",
         display_name: "TypeSafe Jev",
         protocol: DecisionProtocol::TypeSafe,
         base_url: "https://api.typesafe.ai",
         model: DEFAULT_MODEL,
-        api_key_env: DEFAULT_API_KEY_ENV,
-        key_url: "https://console.typesafe.ai",
+        api_key_env: Some(DEFAULT_API_KEY_ENV),
+        key_url: Some("https://console.typesafe.ai"),
     },
     DecisionPreset {
         name: "openai",
@@ -65,8 +84,8 @@ pub static DECISION_PRESETS: [DecisionPreset; 3] = [
         protocol: DecisionProtocol::OpenAI,
         base_url: "https://api.openai.com/v1",
         model: OPENAI_DEFAULT_MODEL,
-        api_key_env: OPENAI_DEFAULT_API_KEY_ENV,
-        key_url: "https://platform.openai.com/api-keys",
+        api_key_env: Some(OPENAI_DEFAULT_API_KEY_ENV),
+        key_url: Some("https://platform.openai.com/api-keys"),
     },
     DecisionPreset {
         name: "google",
@@ -74,8 +93,26 @@ pub static DECISION_PRESETS: [DecisionPreset; 3] = [
         protocol: DecisionProtocol::Google,
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         model: GOOGLE_DEFAULT_MODEL,
-        api_key_env: GOOGLE_DEFAULT_API_KEY_ENV,
-        key_url: "https://aistudio.google.com/apikey",
+        api_key_env: Some(GOOGLE_DEFAULT_API_KEY_ENV),
+        key_url: Some("https://aistudio.google.com/apikey"),
+    },
+    DecisionPreset {
+        name: COPILOT_PRESET,
+        display_name: "GitHub Copilot Luna Decisions",
+        protocol: DecisionProtocol::Copilot,
+        base_url: COPILOT_BASE_URL,
+        model: COPILOT_DEFAULT_MODEL,
+        api_key_env: None,
+        key_url: None,
+    },
+    DecisionPreset {
+        name: COPILOT_ENTERPRISE_PRESET,
+        display_name: "GitHub Copilot Enterprise",
+        protocol: DecisionProtocol::Copilot,
+        base_url: "",
+        model: COPILOT_DEFAULT_MODEL,
+        api_key_env: None,
+        key_url: None,
     },
 ];
 
@@ -89,7 +126,7 @@ impl DecisionPreset {
             protocol: self.protocol.clone(),
             base_url: self.base_url.into(),
             model: Some(self.model.into()),
-            api_key_env: Some(self.api_key_env.into()),
+            api_key_env: self.api_key_env.map(Into::into),
             allow_http: None,
             images: None,
         }
@@ -103,16 +140,20 @@ pub enum DecisionProtocol {
     TypeSafe,
     OpenAI,
     Google,
+    /// GitHub Copilot's API, signed in with the Copilot account, speaking
+    /// System One or OpenAI Decisions by model.
+    Copilot,
 }
 
 impl DecisionProtocol {
-    pub const ALL: [Self; 3] = [Self::TypeSafe, Self::OpenAI, Self::Google];
+    pub const ALL: [Self; 4] = [Self::TypeSafe, Self::OpenAI, Self::Google, Self::Copilot];
 
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::TypeSafe => "typesafe",
             Self::OpenAI => "openai",
             Self::Google => "google",
+            Self::Copilot => "copilot",
         }
     }
 
@@ -122,6 +163,7 @@ impl DecisionProtocol {
             Self::TypeSafe => &DECISION_PRESETS[0],
             Self::OpenAI => &DECISION_PRESETS[1],
             Self::Google => &DECISION_PRESETS[2],
+            Self::Copilot => &DECISION_PRESETS[3],
         }
     }
 
@@ -130,22 +172,27 @@ impl DecisionProtocol {
             Self::TypeSafe => DEFAULT_MODEL,
             Self::OpenAI => OPENAI_DEFAULT_MODEL,
             Self::Google => GOOGLE_DEFAULT_MODEL,
+            Self::Copilot => COPILOT_DEFAULT_MODEL,
         }
     }
 
-    pub const fn default_api_key_env(&self) -> &'static str {
+    /// `None` for Copilot, which takes no key.
+    pub const fn default_api_key_env(&self) -> Option<&'static str> {
         match self {
-            Self::TypeSafe => DEFAULT_API_KEY_ENV,
-            Self::OpenAI => OPENAI_DEFAULT_API_KEY_ENV,
-            Self::Google => GOOGLE_DEFAULT_API_KEY_ENV,
+            Self::TypeSafe => Some(DEFAULT_API_KEY_ENV),
+            Self::OpenAI => Some(OPENAI_DEFAULT_API_KEY_ENV),
+            Self::Google => Some(GOOGLE_DEFAULT_API_KEY_ENV),
+            Self::Copilot => None,
         }
     }
 
-    /// The path Caudra appends to `base_url`.
+    /// The path Caudra appends to `base_url`, as login flows describe it.
+    /// Copilot's depends on the model; see [`DecisionEndpoint::endpoint`].
     pub const fn endpoint_path(&self) -> &'static str {
         match self {
             Self::TypeSafe => SYSTEM_ONE_PATH,
             Self::OpenAI | Self::Google => DECISIONS_PATH,
+            Self::Copilot => COPILOT_PATHS,
         }
     }
 
@@ -154,6 +201,7 @@ impl DecisionProtocol {
             Self::TypeSafe => FULL_ENDPOINT_MESSAGE,
             Self::OpenAI => OPENAI_FULL_ENDPOINT_MESSAGE,
             Self::Google => GOOGLE_FULL_ENDPOINT_MESSAGE,
+            Self::Copilot => COPILOT_HOST_MESSAGE,
         }
     }
 }
@@ -338,8 +386,8 @@ features! {
         "When a new memory note is written, name existing notes that may cover the same topic in the write receipt. The write itself is never blocked or changed. Before a dream, also judge whether two notes a dream rereads together are duplicates, whether one supersedes or refines the other, or whether they are unrelated, as a hint to the dream. Sends redacted excerpts of the new note and of keyword-matched notes, or of both notes.";
     memory_nudge: [Advise],
         "Judge whether a new user message corrects the agent or states a rule for the project. When it does and `agent.memory_nudges` allows a reminder, the agent is reminded to save a note. Sends redacted excerpts of the message and of the reply before it.";
-    memory_scope: [Advise] = Advise,
-        "When you move a note in `/memory`, suggest where it belongs: the project, this machine only (`AGENTS.local.md`), or one of the global collections the project sees. The note never moves without you. Sends the project's directory name, the names of those collections, and the note's name and a redacted excerpt. Leaves a global note out unless `[memory] global_decisions` is on.";
+    memory_placement: [Advise, Enforce] = Advise,
+        "On every memory tool write, judge which collection the note belongs in: `local` or a shared collection the session sees, by each one's description, what belongs in it and what it excludes. `advise` names a better fit, picked at `routing_confidence` or above, in the write's receipt. `enforce` also refuses a write to a collection whose excludes rule covers the note, and names where it belongs instead; a collection with no excludes rule never refuses one. When you move a note in `/memory`, the suggestion shows beside the move, with this machine only (`AGENTS.local.md`) as one more choice, and the note never moves without you. Sends the project's directory name, each collection's name, description, belongs and excludes, and the note's name and a redacted excerpt.";
     todo_nudge: [Advise] = Shadow,
         "Judge whether a new user message asks for work of several distinct steps. Shadow only records the score. In `advise`, a score at or above `thresholds.todo_nudge` lets the todo-list reminder (`agent.todo_nudge_edits`) go in after one successful edit instead of the configured count across two files. Sends redacted excerpts of the message and, when it is short, of the request before it.";
     compaction_retention: [Enforce] = Enforce,
@@ -360,6 +408,8 @@ features! {
         "Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites.";
     browser: [Enforce] = Enforce,
         "Let the engine drive the built-in browser, picking each step's action and target on the page. `off` leaves the browser to the agent. Sends the goal, the page URL and title, a redacted excerpt of its elements and text, and, when the endpoint takes images, unredacted screenshots.";
+    task_outcome: [Enforce],
+        "Label finished turns for the Efficiency view of the Usage page: what the next prompt was (a new request, a correction, a continuation or an acceptance), how the turn ended, what kind of work it was, and how big. Labels go out in the background once a turn's task can close, never while a turn runs. `shadow` only logs them. Needs `[models] measure_efficiency`. Sends redacted excerpts of the prompt, the final reply and the next prompt, and the names of the tools the turn called.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -757,11 +807,10 @@ impl RawDecisionsConfig {
                 .clone()
                 .unwrap_or_else(|| preset.base_url.into()),
             model: self.legacy_model.clone(),
-            api_key_env: Some(
-                self.legacy_api_key_env
-                    .clone()
-                    .unwrap_or_else(|| protocol.default_api_key_env().into()),
-            ),
+            api_key_env: self
+                .legacy_api_key_env
+                .clone()
+                .or_else(|| protocol.default_api_key_env().map(Into::into)),
             allow_http: self.legacy_allow_http.filter(|allow| *allow),
             protocol,
             images: None,
@@ -1014,7 +1063,7 @@ impl DecisionEndpoint {
             max: None,
             env: None,
             choices: &[],
-            description: "Decision wire protocol: `typesafe`, `openai`, or `google`. Never inferred from the URL or model.",
+            description: "Decision wire protocol: `typesafe`, `openai`, `google`, or `copilot`. Never inferred from the URL. `copilot` signs in with your Copilot account and picks the wire by model: System One for `microsoft-decision` models, OpenAI Decisions for the rest.",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -1025,7 +1074,7 @@ impl DecisionEndpoint {
             max: None,
             env: None,
             choices: &[],
-            description: "Decision API base URL. TypeSafe takes a root such as `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take a versioned base, such as `https://api.openai.com/v1` or `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`. A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the base from the environment. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters.",
+            description: "Decision API base URL. TypeSafe takes a root such as `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take a versioned base, such as `https://api.openai.com/v1` or `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`. A path prefix stays, and a full endpoint is rejected. Copilot takes only an HTTPS root: `https://api.githubcopilot.com`, another `githubcopilot.com` host, or `https://copilot-api.<enterprise host>`, and appends `/v1/decisions` or `/v1/systemone`. `{env:NAME}` reads the base from the environment. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters.",
             secret: true,
             ..ConfigField::GLOBAL
         },
@@ -1033,7 +1082,7 @@ impl DecisionEndpoint {
             name: "model",
             ty: "string",
             default: ConfigValue::Varies(
-                "`jev-latest` for typesafe, `gpt-6-luna` for openai, `gemini-decision-1` for google",
+                "`jev-latest` for typesafe, `gpt-6-luna` for openai, `gemini-decision-1` for google, `gpt-6-luna-decisions` for copilot",
             ),
             min: None,
             max: None,
@@ -1050,7 +1099,7 @@ impl DecisionEndpoint {
             max: None,
             env: None,
             choices: &[],
-            description: "Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`.",
+            description: "Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`. Copilot takes none.",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -1067,12 +1116,14 @@ impl DecisionEndpoint {
         ConfigField {
             name: "images",
             ty: "boolean",
-            default: ConfigValue::Varies("`true` for openai and google, `false` for typesafe"),
+            default: ConfigValue::Varies(
+                "`true` for openai, google, and copilot, `false` for typesafe and copilot's `microsoft-decision` models",
+            ),
             min: None,
             max: None,
             env: None,
             choices: &[],
-            description: "Whether features such as `browser` may send screenshots to this endpoint. `false` keeps it to text. TypeSafe takes text only and refuses `true`.",
+            description: "Whether features such as `browser` may send screenshots to this endpoint. `false` keeps it to text. TypeSafe and Copilot's `microsoft-decision` models take text only and refuse `true`.",
             ..ConfigField::GLOBAL
         },
     ];
@@ -1091,18 +1142,34 @@ impl DecisionEndpoint {
         }
     }
 
-    /// Whether the endpoint may receive images: never over TypeSafe, else
+    /// The protocol the request speaks: its own, except that Copilot serves
+    /// `microsoft-decision` models over System One and every other model over
+    /// OpenAI Decisions.
+    pub fn wire(&self) -> DecisionProtocol {
+        match self.protocol {
+            DecisionProtocol::Copilot if self.model.starts_with(SYSTEM_ONE_MODEL_PREFIX) => {
+                DecisionProtocol::TypeSafe
+            }
+            DecisionProtocol::Copilot => DecisionProtocol::OpenAI,
+            ref protocol => protocol.clone(),
+        }
+    }
+
+    /// Whether the endpoint may receive images: never over System One, else
     /// unless its `images` switch is off.
     pub fn takes_images(&self) -> bool {
-        self.protocol != DecisionProtocol::TypeSafe && self.images.unwrap_or(true)
+        self.wire() != DecisionProtocol::TypeSafe && self.images.unwrap_or(true)
     }
 
     pub fn endpoint(&self) -> Url {
+        let path = match (&self.protocol, self.wire()) {
+            (DecisionProtocol::Copilot, DecisionProtocol::OpenAI) => COPILOT_DECISIONS_PATH,
+            (_, wire) => wire.endpoint_path(),
+        };
         let mut endpoint = self.base_url.clone();
         endpoint.set_path(&format!(
-            "{}{}",
+            "{}{path}",
             self.base_url.path().trim_end_matches('/'),
-            self.protocol.endpoint_path()
         ));
         endpoint
     }
@@ -1131,8 +1198,20 @@ impl DecisionEndpoint {
                 "must be nonempty and contain no control characters",
             ));
         }
-        if self.images == Some(true) && self.protocol == DecisionProtocol::TypeSafe {
-            return Err(invalid(IMAGES_FIELD, "typesafe takes text only"));
+        if self.images == Some(true) && self.wire() == DecisionProtocol::TypeSafe {
+            let message = match self.protocol {
+                DecisionProtocol::Copilot => COPILOT_TEXT_ONLY_MESSAGE,
+                _ => "typesafe takes text only",
+            };
+            return Err(invalid(IMAGES_FIELD, message));
+        }
+        if self.protocol == DecisionProtocol::Copilot {
+            if self.api_key_env.is_some() {
+                return Err(invalid(API_KEY_ENV_FIELD, COPILOT_API_KEY_ENV_MESSAGE));
+            }
+            if self.allow_http {
+                return Err(invalid("allow_http", COPILOT_HTTP_MESSAGE));
+            }
         }
         Ok(())
     }
@@ -1160,18 +1239,52 @@ fn parse_base_url(
     {
         return Err(invalid("base_url", protocol.full_endpoint_message()));
     }
+    if *protocol == DecisionProtocol::Copilot && copilot_host(&url).is_none() {
+        return Err(invalid("base_url", COPILOT_HOST_MESSAGE));
+    }
     named_endpoint::parse_base_url(base_url, allow_http)
         .map_err(|_| invalid("allow_http", PLAIN_HTTP_MESSAGE))
+}
+
+/// The Copilot account a Copilot API root signs in with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopilotHost<'a> {
+    /// A `githubcopilot.com` host.
+    Public,
+    /// `copilot-api.<host>`, for the enterprise account of `<host>`.
+    Enterprise(&'a str),
+}
+
+/// Which account `url` signs in with when it is the HTTPS root of a Copilot
+/// API host, the only place a Copilot sign-in's GitHub token may go.
+pub fn copilot_host(url: &Url) -> Option<CopilotHost<'_>> {
+    let Some(Host::Domain(host)) = url.host() else {
+        return None;
+    };
+    if url.scheme() != HTTPS_SCHEME || url.port().is_some() || url.path() != ROOT_PATH {
+        return None;
+    }
+    if host == COPILOT_DOMAIN
+        || host
+            .strip_suffix(COPILOT_DOMAIN)
+            .is_some_and(|subdomain| subdomain.ends_with('.'))
+    {
+        return Some(CopilotHost::Public);
+    }
+    host.strip_prefix(COPILOT_ENTERPRISE_PREFIX)
+        .filter(|tenant| tenant.contains('.'))
+        .map(CopilotHost::Enterprise)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        ApiKey, AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR,
-        DEFAULT_RERANK_TIMEOUT_MS, DecisionEndpoint, DecisionEndpointDef, DecisionPreset,
-        DecisionProtocol, DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE,
-        FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, IMAGES_FIELD, INVALID_BASE_URL_MESSAGE,
-        OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE, RawDecisionsConfig,
+        ApiKey, AutoRestriction, COPILOT_BASE_URL, COPILOT_ENTERPRISE_PRESET, COPILOT_PRESET,
+        DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS, DecisionEndpoint,
+        DecisionEndpointDef, DecisionPreset, DecisionProtocol, DecisionsConfig,
+        DecisionsConfigError, FULL_ENDPOINT_MESSAGE, FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE,
+        IMAGES_FIELD, INVALID_BASE_URL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE,
+        RawDecisionsConfig,
     };
     use crate::named_endpoint::{INVALID_CREDENTIAL_MESSAGE, KeySource};
     use crate::{ConfigError, RawConfig};
@@ -1179,6 +1292,13 @@ mod tests {
     use test_case::test_case;
 
     const NAME: &str = "tunnel";
+    const ENTERPRISE_BASE_URL: &str = "https://copilot-api.company.ghe.com";
+    /// The protocols that send to any host; Copilot sends only to its own.
+    const KEYED_PROTOCOLS: [DecisionProtocol; 3] = [
+        DecisionProtocol::TypeSafe,
+        DecisionProtocol::OpenAI,
+        DecisionProtocol::Google,
+    ];
     const LOCAL_BASE_URL: &str = "http://127.0.0.1:8000";
     const LOCAL_ENDPOINT: &str = "http://127.0.0.1:8000/v1/systemone";
     const PREFIXED_BASE_URL: &str = "http://127.0.0.1:8080/typesafe";
@@ -1280,16 +1400,21 @@ mod tests {
         assert_eq!(serde_json::to_value(&protocol).unwrap(), protocol.as_str());
     }
 
-    #[test_case("typesafe", "https://api.typesafe.ai/v1/systemone", "TYPESAFE_API_KEY"; "typesafe")]
-    #[test_case("openai", "https://api.openai.com/v1/decisions", "OPENAI_API_KEY"; "openai")]
-    #[test_case("google", "https://generativelanguage.googleapis.com/v1beta/decisions", "GEMINI_API_KEY"; "google")]
-    fn presets_resolve_to_their_hosted_endpoints(name: &str, endpoint: &str, api_key_env: &str) {
+    #[test_case("typesafe", "https://api.typesafe.ai/v1/systemone", Some("TYPESAFE_API_KEY"); "typesafe")]
+    #[test_case("openai", "https://api.openai.com/v1/decisions", Some("OPENAI_API_KEY"); "openai")]
+    #[test_case("google", "https://generativelanguage.googleapis.com/v1beta/decisions", Some("GEMINI_API_KEY"); "google")]
+    #[test_case(COPILOT_PRESET, "https://api.githubcopilot.com/v1/decisions", None; "copilot")]
+    fn presets_resolve_to_their_hosted_endpoints(
+        name: &str,
+        endpoint: &str,
+        api_key_env: Option<&str>,
+    ) {
         let preset = DecisionPreset::find(name).unwrap();
         assert_eq!(preset.protocol.preset(), preset);
         let resolved = preset.def().resolve(name).unwrap();
         assert_eq!(resolved.endpoint().as_str(), endpoint);
         assert_eq!(resolved.model, preset.protocol.default_model());
-        assert_eq!(resolved.api_key_env.as_deref(), Some(api_key_env));
+        assert_eq!(resolved.api_key_env.as_deref(), api_key_env);
         let table: toml::Table = toml::from_str(&preset.def().to_table(name)).unwrap();
         let reparsed: DecisionEndpointDef = table[super::DECISIONS_TABLE][name]
             .clone()
@@ -1349,6 +1474,69 @@ mod tests {
         );
     }
 
+    #[test_case(COPILOT_BASE_URL, Ok("https://api.githubcopilot.com/v1/decisions"); "public")]
+    #[test_case("https://api.business.githubcopilot.com/", Ok("https://api.business.githubcopilot.com/v1/decisions"); "business")]
+    #[test_case(ENTERPRISE_BASE_URL, Ok("https://copilot-api.company.ghe.com/v1/decisions"); "enterprise")]
+    #[test_case("https://githubcopilot.com.evil.test", Err("base_url"); "suffix_lookalike")]
+    #[test_case("https://evilgithubcopilot.com", Err("base_url"); "prefix_lookalike")]
+    #[test_case("https://copilot-api.localhost", Err("base_url"); "enterprise_without_domain")]
+    #[test_case("https://api.githubcopilot.com/v1", Err("base_url"); "path")]
+    #[test_case("https://api.githubcopilot.com:8443", Err("base_url"); "port")]
+    #[test_case("http://api.githubcopilot.com", Err("base_url"); "plain_http")]
+    #[test_case("http://127.0.0.1:8000", Err("base_url"); "loopback")]
+    #[test_case(REMOTE_BASE_URL, Err("base_url"); "elsewhere")]
+    fn copilot_sends_only_to_copilot_hosts(base_url: &str, expected: Result<&str, &'static str>) {
+        let resolved = def(DecisionProtocol::Copilot, base_url, false).resolve(NAME);
+        assert_eq!(
+            resolved
+                .as_ref()
+                .map(|endpoint| endpoint.endpoint().to_string())
+                .map_err(|error| invalid_field(error.clone()).unwrap()),
+            expected.map(str::to_owned)
+        );
+    }
+
+    #[test_case("gpt-6-luna-decisions", DecisionProtocol::OpenAI, "/v1/decisions", true; "luna")]
+    #[test_case("microsoft-decision-1", DecisionProtocol::TypeSafe, "/v1/systemone", false; "microsoft")]
+    fn copilot_picks_the_wire_by_model(
+        model: &str,
+        wire: DecisionProtocol,
+        path: &str,
+        images: bool,
+    ) {
+        let mut def = def(DecisionProtocol::Copilot, COPILOT_BASE_URL, false);
+        def.model = Some(model.into());
+        let endpoint = def.resolve(NAME).unwrap();
+        assert_eq!(endpoint.wire(), wire);
+        assert_eq!(endpoint.endpoint().path(), path);
+        assert_eq!(endpoint.takes_images(), images);
+    }
+
+    #[test_case("api_key_env = 'GH_TOKEN'", "api_key_env"; "key_variable")]
+    #[test_case("allow_http = true", "allow_http"; "plain_http_consent")]
+    #[test_case("model = 'microsoft-decision-1'\nimages = true", IMAGES_FIELD; "images_over_system_one")]
+    fn copilot_refuses_what_it_cannot_honour(extra: &str, field: &'static str) {
+        let parsed: DecisionEndpointDef = toml::from_str(&format!(
+            "protocol = 'copilot'\nbase_url = '{COPILOT_BASE_URL}'\n{extra}"
+        ))
+        .unwrap();
+        assert_eq!(
+            invalid_field(parsed.resolve(NAME).unwrap_err()),
+            Some(field)
+        );
+    }
+
+    #[test]
+    fn the_enterprise_preset_resolves_once_login_fills_its_host() {
+        let preset = DecisionPreset::find(COPILOT_ENTERPRISE_PRESET).unwrap();
+        assert!(preset.def().resolve(NAME).is_err());
+        let mut def = preset.def();
+        def.base_url = ENTERPRISE_BASE_URL.into();
+        let endpoint = def.resolve(NAME).unwrap();
+        assert_eq!(endpoint.model, DecisionProtocol::Copilot.default_model());
+        assert_eq!(endpoint.api_key_env, None);
+    }
+
     #[test]
     fn allow_remote_is_unknown_in_endpoint_tables() {
         let error = toml::from_str::<DecisionEndpointDef>(&format!(
@@ -1371,7 +1559,7 @@ mod tests {
     #[test_case("https://decisions.example.test?api_key=secret", false; "query")]
     #[test_case("file:///etc/passwd", false; "unsupported_scheme")]
     fn base_url_policy(base_url: &str, valid: bool) {
-        for protocol in DecisionProtocol::ALL {
+        for protocol in KEYED_PROTOCOLS {
             assert_eq!(def(protocol, base_url, false).resolve(NAME).is_ok(), valid);
         }
     }
@@ -1424,7 +1612,7 @@ mod tests {
     #[test_case("http://127.0.0.1.evil.test"; "loopback_lookalike")]
     #[test_case("HTTP://decisions.example.test:443"; "uppercase_scheme")]
     fn non_loopback_http_requires_allow_http(base_url: &str) {
-        for protocol in DecisionProtocol::ALL {
+        for protocol in KEYED_PROTOCOLS {
             assert_eq!(
                 def(protocol.clone(), base_url, false).resolve(NAME),
                 Err(invalid_endpoint("allow_http", PLAIN_HTTP_MESSAGE))
@@ -1673,7 +1861,7 @@ mod tests {
     #[test_case("subagent_routing", false, true)]
     #[test_case("question_tool_nudge", true, false)]
     #[test_case("memory_nudge", true, false)]
-    #[test_case("memory_scope", true, false)]
+    #[test_case("memory_placement", true, true)]
     #[test_case("todo_nudge", true, false)]
     #[test_case("memory_search", false, true)]
     #[test_case("memory_recall", true, false)]

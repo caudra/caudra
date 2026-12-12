@@ -29,6 +29,7 @@ use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMcpInventory, ContextReadiness,
     ContextSnapshot, ContextStore, MainPrefix, RequestPrefix,
 };
+use crate::efficiency::judge::{Judge, JudgeDeps};
 use crate::learning::runner::Spend;
 use crate::learning::{Learner, LearnerDeps, LearnerHandle};
 use crate::mcp::{McpSession, McpSnapshot};
@@ -250,6 +251,9 @@ pub struct SessionSidecars {
     learner: Option<Learner>,
     /// What `/learn` asks for a run through, swapped with the learner.
     learner_handle: Arc<ArcSwapOption<LearnerHandle>>,
+    /// Labels finished turns and settles their tasks for the Efficiency view.
+    /// `None` when the session is not stored.
+    judge: Option<Judge>,
     /// Shared by every run, so idle warming outlives the run that armed it.
     cache_warmer: CacheWarmer,
     prefix: PrefixPublisher,
@@ -280,6 +284,7 @@ impl SessionSidecars {
             memory_pumps: Vec::new(),
             learner: None,
             learner_handle: Arc::default(),
+            judge: None,
             cache_warmer,
             prefix: deps.prefix,
             context: deps.context,
@@ -317,6 +322,7 @@ impl SessionSidecars {
     pub async fn on_relocated(&mut self, assembler: &TurnAssembler) {
         self.on_memory_changed(assembler);
         self.restart_learner(assembler).await;
+        self.restart_judge(assembler);
     }
 
     /// One pump per memory, the project's and each visible collection's: a
@@ -327,16 +333,10 @@ impl SessionSidecars {
             self.memory_pumps.clear();
             return;
         }
-        let collections = assembler
-            .memory_global()
-            .collections()
-            .iter()
-            .map(|global| &global.store);
         let mut kept = mem::take(&mut self.memory_pumps);
         self.memory_pumps = assembler
-            .memory_store()
-            .into_iter()
-            .chain(collections)
+            .memory_collections()
+            .stores()
             .map(|store| {
                 match kept
                     .iter()
@@ -394,8 +394,8 @@ impl SessionSidecars {
     }
 
     /// The turn `turn` is about to run: the prefix it bound, a warmer that
-    /// stops once the selection moves past its model, and a learner that
-    /// waits for it.
+    /// stops once the selection moves past its model, and a learner and an
+    /// efficiency judge that wait for it.
     pub async fn before_turn(&mut self, assembler: &TurnAssembler, turn: &PreparedTurn) {
         self.prefix.publish(
             assembler,
@@ -410,6 +410,9 @@ impl SessionSidecars {
         if let Some(learner) = &self.learner {
             learner.hold();
         }
+        if let Some(judge) = &self.judge {
+            judge.hold();
+        }
     }
 
     /// A turn settled: the memory it wrote waits for its summaries, and the
@@ -421,6 +424,9 @@ impl SessionSidecars {
         }
         if let Some(learner) = &self.learner {
             learner.nudge();
+        }
+        if let Some(judge) = &self.judge {
+            judge.nudge();
         }
     }
 
@@ -469,6 +475,25 @@ impl SessionSidecars {
         });
         self.learner_handle.store(Some(Arc::new(learner.handle())));
         self.learner = Some(learner);
+    }
+}
+
+impl SessionSidecars {
+    fn restart_judge(&mut self, assembler: &TurnAssembler) {
+        self.judge = None;
+        let base = assembler.base();
+        let Some(ledger) = ledger(assembler).filter(|ledger| !ledger.state.is_ephemeral()) else {
+            return;
+        };
+        let Some(session) = base.session_id.as_ref().map(SessionRef::id) else {
+            return;
+        };
+        self.judge = Some(Judge::start(JudgeDeps {
+            state: ledger.state,
+            session,
+            permissions: Arc::clone(&base.permissions),
+            events: EventSender::new(self.events.clone(), MEMORY_EVENT_RUN_ID),
+        }));
     }
 }
 

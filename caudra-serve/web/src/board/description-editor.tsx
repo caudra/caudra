@@ -12,11 +12,21 @@ import { editorKeymap, multiCursor } from "#web/workbench/multi-cursor"
 
 export const DESCRIPTION_LABEL = "Description"
 export const DESCRIPTION_PLACEHOLDER = "Describe the work in Markdown"
+/** The tallest the description grows before it scrolls, leaving the rest of the card in reach. */
+export const DESCRIPTION_MAX_HEIGHT = "min(24rem, 45dvh)"
+/** {@link DESCRIPTION_MAX_HEIGHT} as a class, for the preview beside the editor. */
+export const DESCRIPTION_MAX_HEIGHT_CLASS = "max-h-[min(24rem,45dvh)]"
 
 const descriptionTheme = EditorView.theme({
   "&": { height: "auto" },
   ".cm-scroller": { minHeight: "10rem" },
   ".cm-gutters": { backgroundColor: "transparent" },
+})
+
+/** Ahead of {@link editorTheme}, whose scroller keeps the wheel to itself, so
+ * a wheel at either end of the description scrolls the card. */
+const boundedScroller = EditorView.theme({
+  ".cm-scroller": { maxHeight: DESCRIPTION_MAX_HEIGHT, overscrollBehavior: "auto" },
 })
 
 function editable(disabled: boolean) {
@@ -59,6 +69,7 @@ export function DescriptionEditor({ value, onChange, disabled }: { value: string
           drawSelection(),
           EditorView.lineWrapping,
           keymap.of([...editorKeymap, ...historyKeymap]),
+          boundedScroller,
           editorTheme,
           descriptionTheme,
           highlight.of(highlighting()),

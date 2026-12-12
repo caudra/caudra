@@ -537,6 +537,7 @@ impl TestNode {
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
                 limits: None,
                 model_tests: Arc::default(),
+                speed_fits: Arc::default(),
                 mcp_sign_ins: McpSignIns::default(),
                 hub_lending: None,
                 hub_links: None,
@@ -1623,10 +1624,10 @@ fn invitation_pairs_one_node_once() {
 }
 
 /// The node that redeems an invitation gets the scopes and the name it was
-/// minted with, or every scope and its own name without them, and is
-/// listed under the invitation's id.
-#[test_case(None, Scope::all(), None ; "no_terms")]
-#[test_case(Some(json!({})), Scope::all(), None ; "empty_terms")]
+/// minted with, or every scope but `mail:control` and its own name without
+/// them, and is listed under the invitation's id.
+#[test_case(None, Scope::paired(), None ; "no_terms")]
+#[test_case(Some(json!({})), Scope::paired(), None ; "empty_terms")]
 #[test_case(
     Some(json!({SCOPES_FIELD: [Scope::Sessions.name(), Scope::Mail.name()], LABEL_FIELD: GRANTED_LABEL})),
     BTreeSet::from([Scope::Sessions, Scope::Mail]),
@@ -2783,12 +2784,15 @@ mod manage;
 #[cfg(unix)]
 mod memory;
 #[cfg(unix)]
+mod memory_api;
+#[cfg(unix)]
 mod moves;
 mod native;
 #[cfg(unix)]
 mod node_relay;
 #[cfg(unix)]
 mod node_tuis;
+mod projects;
 mod quic;
 mod relay;
 mod stalled_disk;
@@ -3441,7 +3445,7 @@ mod over_the_socket {
         let id = node.id();
         rig.until_online(&id, true);
         let linked_at = linked_at(&rig, &id);
-        let every = Scope::ALL.map(Scope::name);
+        let every: Vec<&str> = Scope::paired().into_iter().map(Scope::name).collect();
 
         let changed = rig.send(
             Method::PATCH,
@@ -3451,6 +3455,30 @@ mod over_the_socket {
 
         assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
         assert_eq!(linked_at_now(&rig, &id), Some(linked_at));
+    }
+
+    /// A node learns whether the hub grants `mail:control` as its mail
+    /// channel opens, so granting it closes the node's links, and the node
+    /// links again under it.
+    #[test]
+    fn granting_mail_control_links_the_node_again() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let node = TestNode::local(Arc::default());
+        let _open = node.pair(&rig.invite()).unwrap();
+        let id = node.id();
+        rig.until_online(&id, true);
+        let every = Scope::ALL.map(Scope::name);
+
+        let changed = rig.send(
+            Method::PATCH,
+            &node_path(&id),
+            Some(json!({ SCOPES_FIELD: every })),
+        );
+        rig.until_online(&id, false);
+
+        assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+        let changed: Value = serde_json::from_str(&changed.body).unwrap();
+        assert_eq!(changed[SCOPES_FIELD], json!(every));
     }
 
     /// When the one process of node `id` linked.

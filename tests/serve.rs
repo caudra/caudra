@@ -18,9 +18,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use caudra_config::ProxyRoute;
 use caudra_config::client::{self, HttpClient};
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
-use caudra_config::{Feature, FeatureDisabled, ProxyRoute};
 use caudra_serve::{
     HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, NO_SERVER_LINE, PAIR_LINE,
     READY_LINE, RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE,
@@ -79,6 +79,9 @@ const SHORT_PARENT: &str = "/tmp";
 const SERVE_REPLACING: [&str; 4] = ["serve", "--port", "0", "--replace"];
 const HOLDERS_DIRECTORY: [&str; 2] = ["serve", "terminals"];
 const TERMINALS_PATH: &str = "/api/n/self/terminals";
+const PROJECTS_PATH: &str = "/api/n/self/projects";
+const ROOT_FIELD: &str = "root";
+const STARTED_IN: &str = "app";
 const BEARER: &str = "Bearer ";
 const JSON_TYPE: &str = "application/json";
 const TOKEN_FIELD: &str = "token";
@@ -129,7 +132,7 @@ fn plain_connect_requires_confirmation_before_moving_a_legacy_device(running: bo
         .join(NAMESPACE)
         .join(CONFIG_FILE);
     let config = format!(
-        "version = {CONFIG_VERSION}\n[experimental]\nserve = true\nconnect = true\n[connect]\nenabled = false\n"
+        "version = {CONFIG_VERSION}\n[experimental]\nconnect = true\n[connect]\nenabled = false\n"
     );
     fs::write(&config_path, &config).unwrap();
     let directory = home.state().join("connect");
@@ -162,23 +165,42 @@ fn plain_connect_requires_confirmation_before_moving_a_legacy_device(running: bo
     assert_eq!(fs::read_to_string(device).unwrap(), LEGACY_CONNECT_DEVICE);
 }
 
+#[test]
+fn a_first_server_lists_the_folder_it_starts_in_as_a_project() {
+    let home = Home::new();
+    let folder = home.0.path().join(STARTED_IN);
+    fs::create_dir(&folder).unwrap();
+    let mut command = home.serve();
+    command.current_dir(&folder);
+    let (mut server, browser) = home.started(command, None);
+
+    let projects = browser.json(Method::GET, PROJECTS_PATH, None);
+
+    let roots: Vec<&str> = projects
+        .as_array()
+        .expect("a list of projects")
+        .iter()
+        .filter_map(|project| project[ROOT_FIELD].as_str())
+        .collect();
+    let folder = folder.canonicalize().unwrap();
+    assert_eq!(roots, [folder.to_str().unwrap()]);
+    let (status, _) = server.stop(libc::SIGTERM);
+    assert!(status.success(), "{status}");
+}
+
 struct Home(TempDir);
 
 impl Home {
     /// Owner-only, as the state directory a user's Caudra trusts must be,
-    /// with the web server turned on.
+    /// with a current global config.
     fn new() -> Self {
-        Self::without_serve().serving()
+        Self::owner_only(TempDir::new().expect("tempdir")).configured()
     }
 
     /// In `/tmp` rather than the temporary directory, whose longer path
     /// could push a terminal holder's socket past its length limit.
     fn in_short_dir() -> Self {
-        Self::owner_only(Builder::new().tempdir_in(SHORT_PARENT).expect("tempdir")).serving()
-    }
-
-    fn without_serve() -> Self {
-        Self::owner_only(TempDir::new().expect("tempdir"))
+        Self::owner_only(Builder::new().tempdir_in(SHORT_PARENT).expect("tempdir")).configured()
     }
 
     fn owner_only(home: TempDir) -> Self {
@@ -187,15 +209,12 @@ impl Home {
         Self(home)
     }
 
-    fn serving(self) -> Self {
+    fn configured(self) -> Self {
         let config = self.0.path().join(CONFIG_HOME).join(NAMESPACE);
         fs::create_dir_all(&config).expect("config directory");
         fs::write(
             config.join(CONFIG_FILE),
-            format!(
-                "version = {CONFIG_VERSION}\n\n[experimental]\n{} = true\n",
-                Feature::Serve.key()
-            ),
+            format!("version = {CONFIG_VERSION}\n"),
         )
         .expect("global config");
         self
@@ -469,23 +488,6 @@ fn hangup_under_nohup_leaves_the_server_running() {
     let (status, rest) = server.stop(libc::SIGTERM);
     assert!(status.success(), "{status}");
     assert_eq!(rest, [STOPPED_LINE]);
-}
-
-#[test_case(&SERVE_ANY_PORT ; "serve")]
-#[test_case(&SERVE_PAIR ; "pair")]
-fn serve_needs_the_experiment(args: &[&str]) {
-    let home = Home::without_serve();
-
-    let refused = Home::output(home.caudra(args));
-
-    assert!(!refused.status.success());
-    assert!(refused.stdout.is_empty());
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        stderr.contains(&FeatureDisabled(Feature::Serve).to_string()),
-        "{stderr}"
-    );
-    assert!(!home.state().join(RECORD_FILE).exists());
 }
 
 #[test]

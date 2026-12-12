@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engine::{Billed, DecisionError};
+use crate::engine::DecisionError;
 use crate::question_set::{bounded_json, rendered_text};
 use crate::wire::{
     Answer, ChoiceAnswer, DecisionImage, DecisionRequest, DecisionResponse, ImageDetail,
@@ -265,12 +265,9 @@ struct BilledReply {
 }
 
 /// The model and usage of a reply whose answers may not decode.
-pub(crate) fn billed(bytes: &[u8]) -> Option<Billed> {
+pub(crate) fn billed(bytes: &[u8]) -> Option<(String, Usage)> {
     let reply: BilledReply = serde_json::from_slice(bytes).ok()?;
-    Some(Billed {
-        model: reply.model,
-        usage: reply.usage.normalized().ok()?,
-    })
+    Some((reply.model, reply.usage.normalized().ok()?))
 }
 
 #[derive(Deserialize)]

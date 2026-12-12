@@ -5,6 +5,7 @@ use test_case::test_case;
 
 const PEER_TOPICS_COMMAND: &str = "/topics subscribe ci.*";
 const PAIR_PHONE: &str = "/pair-phone";
+const WEB: &str = "/web";
 const SETUP_PHONE: &str = "caudra mobile setup";
 const QR_ROW: &str = "▄▄▀▀▄▄";
 
@@ -607,15 +608,11 @@ fn a_permission_prompt_suppresses_peer_manager_without_discarding_it() {
 
 #[test_case("/link off", false; "off")]
 #[test_case("/link on", true; "on")]
-fn linking_commands_are_native_actions_behind_serve(command: &str, enabled: bool) {
+fn linking_commands_are_native_actions(command: &str, enabled: bool) {
     use crate::LinkCommand;
 
     let mut app = test_app();
     app.features = FeatureFlags::NONE;
-    assert!(type_and_submit(&mut app, command).is_empty());
-    let expected = FeatureDisabled(Feature::Serve).to_string();
-    assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
     let actions = type_and_submit(&mut app, command);
     assert!(
         matches!(actions.as_slice(), [Action::Link(LinkCommand::Enabled(actual))] if *actual == enabled)
@@ -628,7 +625,6 @@ fn linking_commands_are_native_actions_behind_serve(command: &str, enabled: bool
 #[test_case("/move-to-server later", None; "unknown_word")]
 fn moving_to_the_server_waits_for_idle_unless_told_now(command: &str, when: Option<ReleaseWhen>) {
     let mut app = test_app();
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
     let actions = app.execute_command(cmd(command), 0);
     match when {
         Some(expected) => assert!(
@@ -639,6 +635,22 @@ fn moving_to_the_server_waits_for_idle_unless_told_now(command: &str, when: Opti
             assert_eq!(app.status_bar.flash_text(), Some(MOVE_TO_SERVER_USAGE));
         }
     }
+}
+
+#[test]
+fn web_is_a_builtin_the_palette_offers_and_opens_the_web_ui() {
+    let mut app = test_app();
+    assert!(BUILTIN_COMMANDS.iter().any(|command| command.name == WEB));
+    assert!(
+        app.command_palette
+            .rows(false)
+            .into_iter()
+            .any(|row| row.name == WEB)
+    );
+    assert!(matches!(
+        type_and_submit(&mut app, WEB).as_slice(),
+        [Action::OpenWeb]
+    ));
 }
 
 #[test_case(None, SETUP_PHONE; "no_server")]
@@ -681,7 +693,6 @@ fn link_status_without_linking_flashes_instead_of_opening() {
     use crate::components::link_modal::LINK_UNAVAILABLE;
 
     let mut app = test_app();
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
     assert!(type_and_submit(&mut app, "/link").is_empty());
     assert!(!app.link_modal.is_open());
     assert_eq!(app.status_bar.flash_text(), Some(LINK_UNAVAILABLE));
@@ -693,7 +704,6 @@ fn pairing_commands_keep_the_invitation_out_of_history_and_chat(invitation: &str
     use crate::LinkCommand;
 
     let mut app = test_app();
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
     let actions = type_and_submit(&mut app, &format!("/link {invitation}"));
     assert!(
         matches!(actions.as_slice(), [Action::Link(LinkCommand::Pair(actual))] if actual == invitation)

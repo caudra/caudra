@@ -10,14 +10,55 @@ use serde_json::Value;
 
 use crate::codrive::{Driving, Likely, StepStatus};
 use crate::discover::{Flavor, Found};
+use crate::emulation::Emulation;
 use crate::extensions::Extension;
 use crate::observe::Op;
+use crate::routes::RouteSummary;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 9;
+pub const STREAM_PROTOCOL_VERSION: u32 = 14;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
+/// The CSS cursor keywords a [`ServerMessage::Cursor`] carries, and the only ones.
+pub const CURSOR_KEYWORDS: &[&str] = &[
+    "auto",
+    "default",
+    "none",
+    "context-menu",
+    "help",
+    "pointer",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "text",
+    "vertical-text",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "all-scroll",
+    "col-resize",
+    "row-resize",
+    "n-resize",
+    "e-resize",
+    "s-resize",
+    "w-resize",
+    "ne-resize",
+    "nw-resize",
+    "se-resize",
+    "sw-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "zoom-in",
+    "zoom-out",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,6 +93,11 @@ pub struct TabSummary {
     pub hold: Option<TabHold>,
     /// An op the agent waits for the user to approve before it runs.
     pub approval: Option<TabApproval>,
+    /// What the agent emulates on the tab while it controls it, `None` when nothing.
+    pub emulating: Option<Emulation>,
+    /// The agent's routes of the tab's requests, oldest first, which stay through the user's
+    /// takeover.
+    pub routes: Vec<RouteSummary>,
 }
 
 /// An op on a tab the agent asked the user to approve, which runs only once they do.
@@ -64,8 +110,9 @@ pub struct TabApproval {
     /// The session's title, when the server knows the session.
     pub title: Option<String>,
     pub reason: String,
-    pub op: Op,
-    /// The label of the element the op works on, `None` for an op on the page.
+    pub op: ApprovalOp,
+    /// The label of the element the op works on, `None` for an op on the page; for a `reveal`,
+    /// the request's method and URL, its secrets masked.
     pub label: Option<String>,
     pub role: Option<String>,
     /// What the op types, chooses or presses, as typed but clipped, and `None` for a sensitive
@@ -78,6 +125,23 @@ pub struct TabApproval {
     pub rect: Option<[i64; 4]>,
     /// When the agent asked, in milliseconds since the Unix epoch.
     pub since: u64,
+}
+
+/// What an approval does once the user approves it: an op on the page, or one of the browser's
+/// own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApprovalOp {
+    Page(Op),
+    Browser(BrowserOp),
+}
+
+/// What an approval does in the browser rather than on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserOp {
+    /// Shows the agent one request with the secrets it otherwise sees masked.
+    Reveal,
 }
 
 /// The user's hold of a tab, while the session that used it waits for the hand-back.
@@ -122,18 +186,6 @@ pub struct ConsoleEntry {
     pub text: String,
     pub url: Option<String>,
     pub ts: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkEntry {
-    pub id: String,
-    pub method: String,
-    pub url: String,
-    pub resource: Option<String>,
-    pub status: Option<u16>,
-    pub mime: Option<String>,
-    pub failed: Option<String>,
 }
 
 /// A request a tab's policies blocked: what it asked for, as what, and why.
@@ -453,6 +505,12 @@ pub enum ServerMessage {
         y: f64,
         action: String,
     },
+    /// The page's own mouse cursor under the screencast viewer's pointer, one of
+    /// [`CURSOR_KEYWORDS`].
+    Cursor {
+        tab: String,
+        cursor: String,
+    },
     /// One decision of the run that drives the tab: the op it takes, the element it acts on in
     /// page CSS pixels, and the likeliest actions it weighed.
     RunStep {
@@ -674,6 +732,14 @@ pub enum ClientMessage {
         incognito: bool,
     },
     CloseTab {
+        id: String,
+    },
+    /// Clears what the agent emulates on tab `id`.
+    ClearEmulation {
+        id: String,
+    },
+    /// Removes every route the agent added to tab `id`.
+    ClearRoutes {
         id: String,
     },
     SwitchTab {
@@ -1065,6 +1131,11 @@ mod tests {
             serde_json::from_value::<ClientMessage>(value).unwrap(),
             expected
         );
+    }
+
+    #[test_case(ServerMessage::Cursor { tab: "t1".to_owned(), cursor: "pointer".to_owned() }, json!({"type": "cursor", "tab": "t1", "cursor": "pointer"}) ; "cursor")]
+    fn server_messages_serialize(message: ServerMessage, expected: Value) {
+        assert_eq!(serde_json::to_value(message).unwrap(), expected);
     }
 
     #[test_case(json!({"type": "ack", "seq": 1, "x": 0}) ; "message")]

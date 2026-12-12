@@ -30,7 +30,11 @@ import {
   thresholdProblem,
   UNLISTED_ORDER,
   type PoolDraft,
+  canSetLendOnly,
+  NOT_SAVED_HERE,
+  useOnHubLabel,
 } from "@/credentials/pool"
+import { USE_ON_HUB } from "@/env/text"
 import { credentialName, credentialStates, LEND_ONLY, readingAge } from "@/credentials/usage"
 import { strategyOperation } from "@/bulk/apply"
 import { APPLY_TO_OTHERS } from "@/bulk/words"
@@ -109,6 +113,11 @@ function PoolCard({ node, provider, editor }: { node: NodeId; provider: Provider
   const problem = thresholdProblem(draft)
   const byName = new Map(provider.credentials.map((credential) => [credential.name, credential]))
   const pinned = draft.selection !== AUTO
+  const useHere = editor.saving ? undefined : editor.useHere
+  const row = (credential: Credential, note?: string) => (
+    <CredentialRow credential={credential} thresholds={thresholds} draft={draft} edit={edit} note={note}
+      hub={node === SELF_NODE && credential.hub_credential === undefined} useHere={useHere && ((on) => useHere(provider.provider, credential.name, on))} />
+  )
   const nameOf = (credential: string) => {
     const listed = byName.get(credential)
     return listed ? credentialName(listed) : credential
@@ -190,7 +199,7 @@ function PoolCard({ node, provider, editor }: { node: NodeId; provider: Provider
             name={`${provider.name} ${ORDER}`}
             items={draft.order.flatMap((name) => {
               const credential = byName.get(name)
-              return credential ? [{ id: name, label: credentialName(credential), content: <CredentialRow credential={credential} thresholds={thresholds} draft={draft} edit={edit} /> }] : []
+              return credential ? [{ id: name, label: credentialName(credential), content: row(credential) }] : []
             })}
             onReorder={(order) => edit({ order })}
           />
@@ -200,7 +209,7 @@ function PoolCard({ node, provider, editor }: { node: NodeId; provider: Provider
                 <li key={credential.name} className="flex items-start gap-1" data-testid="fixed-credential">
                   <span className="mt-2 flex size-8 shrink-0 items-center justify-center text-muted-foreground pointer-coarse:size-11"><LockIcon aria-hidden className="size-4" /></span>
                   <div className="min-w-0 flex-1">
-                    <CredentialRow credential={credential} thresholds={thresholds} draft={draft} edit={edit} note={credential.hub_credential === undefined ? UNLISTED_ORDER : HUB_ORDER[draft.strategy]} />
+                    {row(credential, credential.hub_credential === undefined ? UNLISTED_ORDER : HUB_ORDER[draft.strategy])}
                   </div>
                 </li>
               ))}
@@ -251,10 +260,11 @@ function Threshold({ id, label, value, invalid, onChange }: { id: string; label:
 
 /** One credential: its state, plan and reading, its windows against the thresholds being edited, and the switch that lets
  * a saved key take over. */
-function CredentialRow({ credential, thresholds, draft, edit, note }: { credential: Credential; thresholds: { switch_below: number; prefer_below: number }; draft: PoolDraft; edit: (change: Partial<PoolDraft>) => void; note?: string }) {
+function CredentialRow({ credential, thresholds, draft, edit, note, hub, useHere }: { credential: Credential; thresholds: { switch_below: number; prefer_below: number }; draft: PoolDraft; edit: (change: Partial<PoolDraft>) => void; note?: string; hub: boolean; useHere?: (on: boolean) => void }) {
   const name = credentialName(credential)
   const switchId = useId()
   const fallback = draft.fallback[credential.name]
+  const saved = canSetLendOnly(credential)
   const reason = credential.lend_only ? LEND_ONLY_ORDER : note
   return (
     <div className={cn("flex flex-col gap-1.5 rounded-xl border bg-card px-3 py-2", credential.lend_only && "text-muted-foreground opacity-70")} data-testid="pool-credential">
@@ -267,6 +277,11 @@ function CredentialRow({ credential, thresholds, draft, edit, note }: { credenti
         <span className="ml-auto text-xs text-muted-foreground">{[credential.plan, readingAge(credential.reading_age_secs)].filter(Boolean).join(" · ")}</span>
       </div>
       {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
+      {hub && <div className="flex flex-wrap items-center gap-2">
+        <Checkbox id={`${switchId}-hub`} data-testid="pool-use-here" aria-label={useOnHubLabel(name)} checked={credential.lend_only !== true} disabled={!useHere || !saved} aria-describedby={!saved ? `${switchId}-fixed` : undefined} onCheckedChange={(on) => useHere?.(on === true)} />
+        <Label htmlFor={`${switchId}-hub`}>{USE_ON_HUB}</Label>
+        {!saved && <span id={`${switchId}-fixed`} className="text-xs text-muted-foreground">{NOT_SAVED_HERE}</span>}
+      </div>}
       {credential.windows.map((window) => (
         <QuotaWindowRow key={window.label} credential={name} label={window.label} used={window.used_percent} resetsAt={window.resets_at} thresholds={thresholds} ticks />
       ))}

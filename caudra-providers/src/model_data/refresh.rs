@@ -534,7 +534,7 @@ impl ProtectedRouting {
         env.extend(
             DECISION_PRESETS
                 .iter()
-                .map(|preset| preset.api_key_env.to_owned()),
+                .filter_map(|preset| preset.api_key_env.map(str::to_owned)),
         );
         env.extend(WebsearchBackendName::ALL.into_iter().flat_map(|backend| {
             backend
@@ -798,7 +798,7 @@ mod tests {
         fn config(&self) -> ModelsConfig {
             ModelsConfig {
                 url: format!("http://{}/models.json", self.address),
-                refresh: true,
+                ..ModelsConfig::default()
             }
         }
 
@@ -1531,7 +1531,10 @@ mod tests {
         let cache = cache(&dir, &[]);
         assert!(matches!(
             cache.refresh(
-                &ModelsConfig { url, refresh: true },
+                &ModelsConfig {
+                    url,
+                    ..ModelsConfig::default()
+                },
                 false,
                 NOW.parse().unwrap()
             ),

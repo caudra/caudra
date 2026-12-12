@@ -17,7 +17,7 @@ use caudra_storage::StateDir;
 use caudra_storage::thinking::{self, StoredThinking};
 
 use crate::credentials::{
-    Failover, QuotaWindow, ResolvedCredential, RoutedCredential, RoutedProvider, lend_only_here,
+    Failover, ResolvedCredential, RoutedCredential, RoutedProvider, lend_only_here,
     require_credential,
 };
 use crate::manifest::{ManifestRegistry, ProviderManifest};
@@ -43,9 +43,10 @@ use crate::providers::synthetic::Synthetic;
 use crate::providers::tensorx::TensorX;
 use crate::providers::xai::{self, Xai};
 use crate::providers::zai::{self, Zai};
+use crate::timing::timed;
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport,
-    RequestOptions, StreamResponse, UsageLimit,
+    RequestOptions, StreamResponse,
 };
 
 const STATIC_FALLBACK_NOTE: &str = "using static fallback";
@@ -549,18 +550,10 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// The quota windows alone, with nothing [`Self::fetch_usage`] asks
+    /// The usage limits alone, with nothing [`Self::fetch_usage`] asks
     /// beside them, such as the credential's profile.
-    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<Vec<QuotaWindow>>, AgentError>> {
-        Box::pin(async {
-            Ok(self.fetch_usage().await?.map(|usage| {
-                usage
-                    .limits
-                    .iter()
-                    .filter_map(UsageLimit::quota_window)
-                    .collect()
-            }))
-        })
+    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
+        self.fetch_usage()
     }
 
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
@@ -631,7 +624,7 @@ pub fn provider_for_slug(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provi
 }
 
 fn build_provider(slug: &str, timeouts: Timeouts) -> Result<Box<dyn Provider>, AgentError> {
-    Ok(Box::new(RoutedProvider::new(slug, timeouts)?))
+    Ok(timed(slug, Box::new(RoutedProvider::new(slug, timeouts)?)))
 }
 
 pub fn provider_available(slug: &str) -> bool {

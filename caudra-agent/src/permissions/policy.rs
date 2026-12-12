@@ -353,10 +353,20 @@ impl PluginRuleStore {
     }
 
     pub fn snapshot(&self) -> Vec<PermissionRule> {
-        self.lock().values().flatten().cloned().collect()
+        self.snapshot_without(&[])
     }
 
-    fn source_snapshot(&self) -> Vec<ActivePolicyRule> {
+    /// Every rule but those the owners in `withheld` registered.
+    pub(super) fn snapshot_without(&self, withheld: &[&str]) -> Vec<PermissionRule> {
+        self.lock()
+            .iter()
+            .filter(|(owner, _)| !withheld.contains(&owner.as_ref()))
+            .flat_map(|(_, rules)| rules)
+            .cloned()
+            .collect()
+    }
+
+    fn source_snapshot(&self, withheld: &[&str]) -> Vec<ActivePolicyRule> {
         let _revision = self
             .edit_revision
             .read()
@@ -368,6 +378,7 @@ impl PluginRuleStore {
             .unwrap_or_else(|error| error.into_inner());
         rules
             .iter()
+            .filter(|(plugin, _)| !withheld.contains(&plugin.as_ref()))
             .flat_map(|(plugin, rules)| {
                 let source = sources.get(plugin).cloned();
                 rules.iter().cloned().map(move |rule| ActivePolicyRule {
@@ -1152,7 +1163,10 @@ impl PermissionManager {
             rule,
             verified_local_source_locator: None,
         }));
-        entries.extend(self.plugin_rules.source_snapshot());
+        entries.extend(
+            self.plugin_rules
+                .source_snapshot(&self.withheld_plugin_rules),
+        );
         entries
     }
 
@@ -1194,7 +1208,9 @@ impl PermissionManager {
         let project = self.project_cwd();
         let config = self.active_config_rules();
         let builtin = self.project().builtin_rules.clone();
-        let plugin = self.plugin_rules.snapshot();
+        let plugin = self
+            .plugin_rules
+            .snapshot_without(&self.withheld_plugin_rules);
         let tagged = |origin| move |rule| (origin, rule);
         config
             .iter()
@@ -1264,7 +1280,7 @@ impl PermissionManager {
             .map(|rule| (RuleOrigin::Config, rule))
             .chain(
                 self.plugin_rules
-                    .snapshot()
+                    .snapshot_without(&self.withheld_plugin_rules)
                     .into_iter()
                     .map(|rule| (RuleOrigin::Plugin, rule)),
             );

@@ -11,8 +11,8 @@ use caudra_storage::chains::ChainStamp;
 use caudra_storage::id::AgentId;
 use caudra_storage::messages::{
     DeliveryRecord, Freeze, HistoryChannel, MessageLog, MessageLogError, MessageRecipient,
-    MessageRef, MessageThread, PENDING, PRINCIPAL_NODE_SEPARATOR, WorkFence, WorkFilter,
-    WorkRefusal, Worker,
+    MessageRef, MessageThread, NewMessage, OWNER_SESSION, PENDING, PRINCIPAL_NODE_SEPARATOR,
+    WorkFence, WorkFilter, WorkRefusal, Worker,
 };
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
@@ -30,9 +30,11 @@ use super::super::{
     STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED,
     STATUS_REJECTED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt, THREAD_FULL,
     THREAD_TOPIC_MISMATCH, ThreadStamp, UNKNOWN_THREAD, WorkAction, audience_members,
-    check_publication, forget_shared_handles, handle_address, lock, recipient_room, subscribed,
+    check_publication, forget_shared_handles, handle_address, lock, parse_handle_address,
+    recipient_room, subscribed,
 };
 use super::command::{HubHistory, NO_HUB_HISTORY, rows};
+use super::owner::{OwnerParticipant, owner_target};
 use super::requests::{
     self, AGENT_PRINCIPAL, Admitted, Earlier, KeyRefusal, KeyedRequest, Plan, REQUEST_IN_FLIGHT,
     SESSION_PRINCIPAL, Settled,
@@ -51,6 +53,8 @@ const NOTED_STATUSES: [&str; 6] = [
     STATUS_CONSUMED,
     STATUS_DROPPED,
 ];
+pub(super) const TOPIC_ARCHIVED: &str = "topic_archived";
+pub(super) const TOPIC_CONFLICT: &str = "topic_conflict";
 
 /// The status a recipient's delivery settled with, and why.
 pub(super) type Outcome = (String, Option<String>);
@@ -65,6 +69,9 @@ pub(super) struct Destination {
     pub(super) session: String,
     pub(super) title: String,
     pub(super) handle: Option<String>,
+    /// An owner-confirmed live route must still belong to this node at forward time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) node: Option<String>,
 }
 
 /// Where a thread reply sits, and the session the history keys the copy
@@ -77,7 +84,7 @@ pub(super) struct ThreadPlace {
 
 /// Where the author of a thread's root takes a reply in it, and the
 /// persistent agent it is, if any.
-struct RootAuthor {
+pub(super) struct RootAuthor {
     destination: Destination,
     agent: Option<AgentId>,
 }
@@ -91,30 +98,32 @@ pub(super) enum Publisher {
 }
 
 impl Destination {
-    fn live(peer: PeerInfo) -> Self {
+    pub(super) fn live(peer: PeerInfo) -> Self {
         Self {
             session: peer.session_id.to_string(),
             target: peer.target,
             title: peer.name,
             handle: peer.handle,
+            node: None,
         }
     }
 
-    fn durable_target(alias: &str, agent: AgentId) -> String {
+    pub(super) fn durable_target(alias: &str, agent: AgentId) -> String {
         format!("{}#{agent}", handle_address(alias))
     }
 
-    fn durable(subscriber: Subscriber) -> Self {
+    pub(super) fn durable(subscriber: Subscriber) -> Self {
         let target = Self::durable_target(&subscriber.alias, subscriber.agent);
         Self {
             session: target.clone(),
             target,
             title: subscriber.alias.clone(),
             handle: Some(subscriber.alias),
+            node: None,
         }
     }
 
-    fn recipient(&self) -> MessageRecipient {
+    pub(super) fn recipient(&self) -> MessageRecipient {
         MessageRecipient {
             session: self.session.clone(),
             name: Some(self.title.clone()),
@@ -134,6 +143,28 @@ impl Destination {
 }
 
 impl HubHistory {
+    pub(super) async fn record_direct(
+        &self,
+        entry: NewMessage,
+        recipient: MessageRecipient,
+        node: Option<String>,
+    ) -> Result<i64, String> {
+        self.history
+            .query(move |log| {
+                log.record_routed_fan_out(
+                    &entry,
+                    None,
+                    [(&recipient, node.as_deref())],
+                    usize::MAX,
+                    0,
+                    None,
+                    None,
+                )
+                .map(|recorded| recorded.seq)
+            })
+            .await
+    }
+
     /// Runs `op` for the session `route` names. It is queued before this
     /// returns, behind everything queued earlier.
     fn work(
@@ -161,7 +192,15 @@ impl HubHistory {
 
     /// Records `note` for `session`, or for `durable`, the queue of the
     /// persistent agent the session runs as, when the message went there.
-    fn note(&self, session: String, durable: Option<String>, note: HistoryNote, now_ms: u64) {
+    fn note(
+        &self,
+        session: String,
+        node: String,
+        durable: Option<String>,
+        owner: Option<OwnerParticipant>,
+        note: HistoryNote,
+        now_ms: u64,
+    ) {
         self.history.report(move |log| match note {
             HistoryNote::Reached {
                 sender_route,
@@ -171,15 +210,25 @@ impl HubHistory {
                 status,
                 reason,
             } => {
-                let queued = match (durable, log.recorded(&sender_route, &message_id)?) {
-                    (Some(durable), Some(seq)) => log
-                        .deliveries(&[seq])?
-                        .into_iter()
-                        .any(|delivery| delivery.recipient_session == durable)
-                        .then_some(durable),
-                    _ => None,
+                let queued = if let Some(owner) = owner {
+                    // History notes normally upsert a row (e.g. catch-up).
+                    // Never let one manufacture an owner reply capability.
+                    let Some(session) = owner.recipient(log, &sender_route, &message_id, false)?
+                    else {
+                        return Ok(());
+                    };
+                    Some(session)
+                } else {
+                    match (durable, log.recorded(&sender_route, &message_id)?) {
+                        (Some(durable), Some(seq)) => log
+                            .deliveries(&[seq])?
+                            .into_iter()
+                            .any(|delivery| delivery.recipient_session == durable)
+                            .then_some(durable),
+                        _ => None,
+                    }
                 };
-                log.transition(
+                log.transition_on_node(
                     &sender_route,
                     &message_id,
                     &MessageRecipient {
@@ -187,6 +236,7 @@ impl HubHistory {
                         name: Some(name),
                         handle,
                     },
+                    Some(&node),
                     &status,
                     reason.as_deref(),
                     now_ms,
@@ -573,15 +623,30 @@ impl<S: MailStore> MailConnection<S> {
 
     pub(super) fn note(&self, route: &str, note: HistoryNote) -> Result<(), MailError> {
         let router = &self.router.0;
-        let (route, durable) = {
-            let state = lock(&router.state);
+        let (route, durable, owner, node) = {
+            let mut state = lock(&router.state);
             state.helloed(self.endpoint)?;
             let route = state.attested_route(self.endpoint, route);
             let durable = route
                 .as_ref()
                 .ok()
                 .and_then(|route| state.durable_queue(self.endpoint, route));
-            (route, durable)
+            let owner = if matches!(&note, HistoryNote::Reached {sender_route, ..} if owner_target(sender_route))
+            {
+                let Ok(route) = &route else { return Ok(()) };
+                let Some(participant) = state.owner_participant(self.endpoint, route) else {
+                    return Ok(());
+                };
+                Some(participant)
+            } else {
+                None
+            };
+            (
+                route,
+                durable,
+                owner,
+                state.endpoints[&self.endpoint].node.id.clone(),
+            )
         };
         let noted = match &note {
             HistoryNote::Reached { status, .. } => NOTED_STATUSES.contains(&status.as_str()),
@@ -589,7 +654,14 @@ impl<S: MailStore> MailConnection<S> {
         };
         if let (Ok(route), Ok(ledger), true) = (route, router.ledger(), noted) {
             let session = route.session.to_string();
-            ledger.note(session, durable, note, (router.options.clock)());
+            ledger.note(
+                session,
+                node,
+                durable,
+                owner,
+                note,
+                (router.options.clock)(),
+            );
         }
         Ok(())
     }
@@ -629,13 +701,24 @@ impl<S: MailStore> MailConnection<S> {
         target: String,
         mut delivery: Delivery,
     ) -> Result<MailTask, MailError> {
+        if target == OWNER_SESSION || owner_target(&target) {
+            return self.reply_owner(id, target, delivery, None);
+        }
         let router = &self.router.0;
         let now = (router.options.clock)();
-        let (placed, outbound) = {
+        let (placed, outbound, node) = {
             let mut state = lock(&router.state);
             state.helloed(self.endpoint)?;
             let placed = state.placed(self.endpoint, &target, &mut delivery, now, &router.options);
-            (placed, state.endpoints[&self.endpoint].outbound.clone())
+            let node = placed
+                .as_ref()
+                .ok()
+                .and_then(|_| state.recipient_node(&target));
+            (
+                placed,
+                state.endpoints[&self.endpoint].outbound.clone(),
+                node,
+            )
         };
         let message_id = delivery.message_id.clone();
         let sender_route = delivery.sender.route.target();
@@ -653,11 +736,11 @@ impl<S: MailStore> MailConnection<S> {
                     name: None,
                     handle: None,
                 };
-                match future::block_on(
-                    ledger
-                        .history
-                        .record(delivery.history_entry(now), vec![recipient]),
-                ) {
+                match future::block_on(ledger.record_direct(
+                    delivery.history_entry(now),
+                    recipient,
+                    node,
+                )) {
                     Ok(_) => {
                         lock(&router.state).route(&target, delivery, stamp, now, &router.options)
                     }
@@ -703,6 +786,9 @@ impl<S: MailStore> MailConnection<S> {
         mut delivery: Delivery,
         key: String,
     ) -> Result<MailTask, MailError> {
+        if target == OWNER_SESSION || owner_target(&target) {
+            return self.reply_owner(id, target, delivery, Some(key));
+        }
         let router = &self.router.0;
         let now = (router.options.clock)();
         let (request, outbound) = {
@@ -755,9 +841,15 @@ impl<S: MailStore> MailConnection<S> {
             let mut state = lock(&router.state);
             state
                 .placed(self.endpoint, &target, &mut delivery, now, &router.options)
-                .map(|stamp| (stamp, state.qualified(&target)))
+                .map(|stamp| {
+                    (
+                        stamp,
+                        state.qualified(&target),
+                        state.recipient_node(&target),
+                    )
+                })
         };
-        let (stamp, frozen) = match placed {
+        let (stamp, frozen, node) = match placed {
             Ok(placed) => placed,
             Err(answer) => {
                 ledger
@@ -776,6 +868,7 @@ impl<S: MailStore> MailConnection<S> {
                 session: session.clone(),
                 title: String::new(),
                 handle: None,
+                node: None,
             }],
             skipped: 0,
             author: None,
@@ -791,7 +884,15 @@ impl<S: MailStore> MailConnection<S> {
             let entry = delivery.history_entry(now);
             move |log| {
                 requests::record_frozen(log, &request, &run, &entry, &plan, |log, freeze| {
-                    log.record_fan_out(&entry, None, &[recipient], usize::MAX, 0, Some(freeze))
+                    log.record_routed_fan_out(
+                        &entry,
+                        None,
+                        [(&recipient, node.as_deref())],
+                        usize::MAX,
+                        0,
+                        Some(freeze),
+                        None,
+                    )
                 })
             }
         }));
@@ -838,7 +939,7 @@ impl<S: MailStore> MailConnection<S> {
 }
 
 /// Answers the send `id` with `receipt`.
-fn sent(outbound: flume::Sender<MailFrame>, id: u64, receipt: SendReceipt) -> MailTask {
+pub(super) fn sent(outbound: flume::Sender<MailFrame>, id: u64, receipt: SendReceipt) -> MailTask {
     Box::pin(async move {
         let _ = outbound
             .send_async(MailFrame::Sent {
@@ -881,7 +982,7 @@ fn key_refusal(refusal: KeyRefusal) -> PublishRefusal {
 }
 
 /// Each recipient's outcome, in order.
-fn outcomes(receipts: &[RecipientReceipt]) -> Vec<Outcome> {
+pub(super) fn outcomes(receipts: &[RecipientReceipt]) -> Vec<Outcome> {
     receipts
         .iter()
         .map(|receipt| (receipt.status.clone(), receipt.reason.clone()))
@@ -912,7 +1013,7 @@ impl<S: MailStore> RouterState<S> {
 
     /// The listed sessions other than `sender`, and the persistent agents
     /// a publication may reach.
-    fn reachable(
+    pub(super) fn reachable(
         &mut self,
         sender: Option<&PeerInfo>,
     ) -> Result<(Vec<PeerInfo>, Vec<Subscriber>), PublishRefusal> {
@@ -1012,18 +1113,42 @@ impl<S: MailStore> RouterState<S> {
             .map_err(|refusal| (refusal.status(), refusal.reason()))
     }
 
+    /// Only for a newly resolved audience, under the same lock. A route is
+    /// attested by its host's registration, a queue by the pinned agent.
+    pub(super) fn recipient_node(&mut self, target: &str) -> Option<String> {
+        if let Some(address) = target.strip_prefix(HANDLE_PREFIX) {
+            let address = parse_handle_address(address).ok()?;
+            let (alias, agent) = match address.split_once(AGENT_SEPARATOR) {
+                Some((alias, id)) => (alias, Some(id.parse::<AgentId>().ok()?)),
+                None => (address.as_str(), None),
+            };
+            return match self.store.resolve(alias, agent.as_ref()) {
+                Ok(Resolution::Agent { agent, .. }) => Some(agent.node),
+                _ => None,
+            };
+        }
+        let route = Route::parse(target).ok()?;
+        self.endpoints
+            .values()
+            .find(|linked| {
+                linked.host.as_deref() == Some(route.host.as_str())
+                    && linked.roster.iter().any(|peer| peer.target == target)
+            })
+            .map(|linked| linked.node.id.clone())
+    }
+
     /// `target` naming the persistent agent an `@alias` resolves to now, so
     /// a resend reaches that agent even once the alias changes hands.
     pub(super) fn qualified(&mut self, target: &str) -> String {
-        let Some(alias) = target.strip_prefix(HANDLE_PREFIX) else {
+        let Some(Ok(alias)) = target.strip_prefix(HANDLE_PREFIX).map(parse_handle_address) else {
             return target.to_owned();
         };
         if alias.contains(AGENT_SEPARATOR) {
-            return target.to_owned();
+            return handle_address(&alias);
         }
-        match self.store.resolve(alias, None) {
-            Ok(Resolution::Agent { agent, .. }) => Destination::durable_target(alias, agent.id),
-            _ => target.to_owned(),
+        match self.store.resolve(&alias, None) {
+            Ok(Resolution::Agent { agent, .. }) => Destination::durable_target(&alias, agent.id),
+            _ => handle_address(&alias),
         }
     }
 }
@@ -1149,7 +1274,7 @@ impl<S: MailStore> MailRouter<S> {
             .map_err(|reason| PublishRefusal::new(PublishRefusalKind::GroupFull, reason))?;
         self.refresh_detached();
         let now = (router.options.clock)();
-        let (stamp, chosen, skipped, place, principal) = {
+        let (stamp, chosen, skipped, place, principal, recipients) = {
             let mut state = lock(&router.state);
             let (stamp, sender) =
                 state.published(publisher, &mut delivery, now, &router.options)?;
@@ -1173,11 +1298,19 @@ impl<S: MailStore> MailRouter<S> {
                 publisher,
                 author,
             );
-            (stamp, chosen, skipped, place, principal)
+            let recipients = chosen
+                .iter()
+                .map(|destination| {
+                    (
+                        destination.recipient(),
+                        state.recipient_node(&destination.target),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (stamp, chosen, skipped, place, principal, recipients)
         };
         delivery.thread = place.as_ref().map(|place| ThreadStamp::new(&place.thread));
         let entry = delivery.history_entry((router.options.clock)());
-        let recipients: Vec<MessageRecipient> = chosen.iter().map(Destination::recipient).collect();
         let max_work = ledger.max_fanout.saturating_sub(chosen.len());
         let author = place.as_ref().and_then(|place| place.author.clone());
         let plan = Plan {
@@ -1200,16 +1333,21 @@ impl<S: MailStore> MailRouter<S> {
                         } else {
                             recipients
                         };
-                        let recorded = match log.record_fan_out(
+                        let recorded = match log.record_routed_fan_out(
                             &entry,
                             principal.as_deref(),
-                            &recipients,
+                            recipients
+                                .iter()
+                                .map(|(recipient, node)| (recipient, node.as_deref())),
                             max_work,
                             skipped,
                             freeze,
+                            None,
                         ) {
                             Ok(recorded) => recorded,
                             Err(MessageLogError::ThreadFull) => return Ok(Err(THREAD_FULL)),
+                            Err(MessageLogError::TopicArchived) => return Ok(Err(TOPIC_ARCHIVED)),
+                            Err(MessageLogError::TopicConflict) => return Ok(Err(TOPIC_CONFLICT)),
                             Err(MessageLogError::UnknownThread) => return Ok(Err(UNKNOWN_THREAD)),
                             Err(error) => return Err(error),
                         };
@@ -1447,6 +1585,7 @@ impl<S: MailStore> MailRouter<S> {
                     session: delivery.recipient_session,
                     title: delivery.recipient_name.unwrap_or_default(),
                     handle: delivery.recipient_handle,
+                    node: None,
                 };
                 (destination, outcome)
             })
@@ -1458,7 +1597,7 @@ impl<S: MailStore> MailRouter<S> {
     /// session the history keys by `author` is marked as the thread root
     /// author's. A persistent agent's queue answers at once; its drain
     /// settles in the background.
-    async fn send_publication(
+    pub(super) async fn send_publication(
         &self,
         delivery: &Delivery,
         stamp: ChainStamp,
@@ -1477,7 +1616,16 @@ impl<S: MailStore> MailRouter<S> {
                     if settled.is_some() {
                         return None;
                     }
-                    Some(if destination.target.is_empty() {
+                    let stale = destination.node.as_ref().is_some_and(|node| {
+                        !state.endpoints.values().any(|linked| {
+                            linked.node.id == *node
+                                && linked
+                                    .roster
+                                    .iter()
+                                    .any(|peer| peer.target == destination.target)
+                        })
+                    });
+                    Some(if destination.target.is_empty() || stale {
                         Admission::Answer(SendReceipt::new(
                             STATUS_REFUSED,
                             &delivery.message_id,
@@ -1559,7 +1707,7 @@ impl<S: MailStore> MailRouter<S> {
 /// author's agent takes the reply in its queue only. They come in the order
 /// the history lists a message's deliveries, so a retry answers in the
 /// same order.
-fn audience(
+pub(super) fn audience(
     mut peers: Vec<PeerInfo>,
     subscribers: Vec<Subscriber>,
     audience: &PeerAudience,

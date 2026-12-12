@@ -3,7 +3,7 @@ title: "Presentations"
 description: "Build slide decks as Excalidraw drawings with the agent, present them with steps, speaker notes, a presenter view and ink, and export them to PDF or PNG (experimental)."
 ---
 
-A Caudra slide deck is an Excalidraw `.excalidraw` drawing, and each frame in it is a slide. The agent builds and checks decks with the `drawing` calls of the [`code` tool](/docs/code/#tools-reached-from-code). You present and export them in the web UI of [`caudra serve`](/docs/serve/), which is experimental and needs `serve = true` under [`[experimental]`](/docs/serve/#turn-it-on).
+A Caudra slide deck is an Excalidraw `.excalidraw` drawing, and each frame in it is a slide. The agent builds and checks decks with the `drawing` calls of the [`code` tool](/docs/code/#tools-reached-from-code). You present and export them in the web UI of [`caudra serve`](/docs/serve/).
 
 The deck stays an ordinary drawing, which excalidraw.com and Obsidian open.
 

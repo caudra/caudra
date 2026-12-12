@@ -21,9 +21,12 @@ use tokio::time::{self, Instant};
 use url::Url;
 
 use self::html::Signature;
-use self::map::{MAX_MAP_BYTES, SourceMap, data_url, mapping_url, snippet};
-use self::path::{dev_host, display, is_library};
+use self::map::{MAX_MAP_BYTES, data_url, mapping_url, snippet};
+pub(crate) use self::map::{Mapping, SourceMap};
+pub(crate) use self::path::is_library;
+use self::path::{dev_host, display};
 use self::sources::{MapRef, Sheet};
+use crate::network::StackFrame;
 use crate::tabs::Browser;
 
 /// How long reading where one grab's elements come from may take.
@@ -56,16 +59,16 @@ const ELEMENT_FRAMEWORK_KEYS: &[&str] = &["name", "component"];
 /// A place in a file. Lines and columns count from 1.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Location {
-    file: String,
-    line: u32,
-    column: u32,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    function: Option<String>,
+    pub function: Option<String>,
 }
 
 impl Location {
     /// `file` as its author knows it, and the names the page reports clipped.
-    fn new(file: &str, line: u32, column: u32, function: Option<&str>) -> Self {
+    pub(crate) fn new(file: &str, line: u32, column: u32, function: Option<&str>) -> Self {
         Self {
             file: clipped(display(file)),
             line,
@@ -179,6 +182,33 @@ pub(crate) async fn describe_shot(
     }
 }
 
+/// Where each of `frames`, the stack that started a request of tab `tab`, comes from through the
+/// page's source maps: `None` for a frame no map covers.
+pub(crate) async fn original_frames(
+    browser: &Browser,
+    tab: &str,
+    frames: &[StackFrame],
+) -> Vec<Option<Location>> {
+    let deadline = Instant::now() + ORIGINS_DEADLINE;
+    let Some(origins) = Origins::open(browser, tab, deadline).await else {
+        return vec![None; frames.len()];
+    };
+    let mut found = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let script = Some(frame.script.as_str()).filter(|script| !script.is_empty());
+        let function = Some(frame.function.as_str()).filter(|name| !name.is_empty());
+        let located = origins
+            .locate(script, &frame.url, frame.line, frame.column, function)
+            .await;
+        found.push(
+            located
+                .filter(|located| matches!(located.text, Text::Mapped { .. }))
+                .map(|located| located.at),
+        );
+    }
+    found
+}
+
 /// Takes out what [`describe_shot`] added, for a context too large to send with it.
 pub(crate) fn without_origins(context: &mut Value) {
     if let Some(matched) = context["match"].as_object_mut() {
@@ -217,7 +247,11 @@ fn hinted(hints: &Value) -> Option<Value> {
 }
 
 impl<'a> Origins<'a> {
-    async fn open(browser: &'a Browser, tab: &'a str, deadline: Instant) -> Option<Self> {
+    pub(crate) async fn open(
+        browser: &'a Browser,
+        tab: &'a str,
+        deadline: Instant,
+    ) -> Option<Self> {
         let session = browser.session_of(tab).ok()?;
         let (turn, page) = browser.with_tab(tab, |entry| {
             (Arc::clone(&entry.sources.turn), entry.url.clone())
@@ -384,7 +418,8 @@ impl<'a> Origins<'a> {
         .filter(|located| !is_library(&located.at.file))
     }
 
-    /// Where `line` and `column` of a script's resource, both from 0, come from.
+    /// Where `line` and `column` of a script's resource, both from 0, come from. A script the tab
+    /// no longer knows by its id, as after the page reloaded, is looked up by `url` instead.
     async fn locate(
         &self,
         script: Option<&str>,
@@ -395,9 +430,14 @@ impl<'a> Origins<'a> {
     ) -> Option<Located> {
         let known = self
             .browser
-            .with_tab(self.tab, |tab| match script {
-                Some(id) => tab.sources.script(id).map(|script| (id.to_owned(), script)),
-                None => tab.sources.script_at(url),
+            .with_tab(self.tab, |tab| {
+                script
+                    .and_then(|id| tab.sources.script(id).map(|script| (id.to_owned(), script)))
+                    .or_else(|| {
+                        Some(url)
+                            .filter(|url| !url.is_empty())
+                            .and_then(|url| tab.sources.script_at(url))
+                    })
             })
             .flatten();
         let url = known
@@ -499,6 +539,44 @@ impl<'a> Origins<'a> {
             Ok(_) => Err(Unread::Absent),
             Err(_) => Err(Unread::Late),
         }
+    }
+
+    /// Where script `id`, loaded from `url`, starts in its document, from 0, when it is inline
+    /// in one.
+    pub(crate) fn inline_at(&self, id: &str, url: &str) -> Option<(u32, u32)> {
+        let start = self
+            .browser
+            .with_tab(self.tab, |tab| tab.sources.script(id))
+            .flatten()
+            .map_or((0, 0), |script| (script.start_line, script.start_column));
+        (start != (0, 0) || url == self.page).then_some(start)
+    }
+
+    /// The text of script `id`, loaded from `url`, and its map. The map of a script the tab no
+    /// longer knows by its id is looked up by `url`.
+    pub(crate) async fn script_text(
+        &self,
+        id: &str,
+        url: &str,
+    ) -> Option<(String, Option<Arc<SourceMap>>)> {
+        let text = self.script_source(id).await?;
+        let known = self
+            .browser
+            .with_tab(self.tab, |tab| {
+                tab.sources
+                    .script(id)
+                    .map(|script| (id.to_owned(), script))
+                    .or_else(|| tab.sources.script_at(url))
+            })
+            .flatten();
+        let map = match known {
+            Some((known_id, script)) => {
+                self.map(Owner::Script(&known_id), &script.url, &script.map)
+                    .await
+            }
+            None => None,
+        };
+        Some((text, map))
     }
 
     async fn script_source(&self, id: &str) -> Option<String> {

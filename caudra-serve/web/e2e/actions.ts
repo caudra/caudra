@@ -50,16 +50,13 @@ export async function choosePlace(scope: Page | Locator, root: string): Promise<
   const flow = scope.getByTestId("new-session-flow").filter({ visible: true })
   await expect(flow).toBeVisible()
   const chip = flow.getByTestId("place-chip")
-  await expect(async () => {
-    if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click({ timeout: PICK_STEP_MS })
-    const picker = flow.getByTestId("place-picker")
-    const cwd = picker.getByTestId("cwd")
-    await expect(picker).toBeVisible({ timeout: PICK_STEP_MS })
-    if (!(await cwd.isVisible())) await picker.getByText("Advanced directory", { exact: true }).click({ timeout: PICK_STEP_MS })
-    await cwd.fill(root, { timeout: PICK_STEP_MS })
-    await picker.getByTestId("use-place").click({ timeout: PICK_STEP_MS })
-    await expect(chip).toHaveAttribute("title", root, { timeout: PICK_STEP_MS })
-  }).toPass()
+  if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+  await flow.getByRole("button", { name: "Browse folders…" }).click()
+  const folders = flow.page().getByTestId("folder-picker")
+  await expect(folders.getByTestId("folder-pick")).toBeEnabled()
+  await folders.getByTestId("folder-path").fill(root)
+  await folders.getByTestId("folder-pick").click()
+  await expect(chip).toHaveAttribute("title", root, { timeout: PICK_STEP_MS })
   await expect(chip).toHaveAttribute("aria-expanded", "false")
   return flow
 }

@@ -579,7 +579,7 @@ impl ToolInvocation for DeckCall {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            if let Some(reason) = browser::unavailable(ctx) {
+            if let Some(reason) = browser::unavailable() {
                 return Err(ToolError::new(ToolFailure::Other, reason));
             }
             let (path, to) = self.settled(ctx).await?;

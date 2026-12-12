@@ -144,7 +144,7 @@ pub enum NodeError {
     )]
     RemovedHub(String),
     #[error(
-        "a Caudra process on this machine uses its link key: caudra serve, caudra node, or a TUI with [experimental] serve on. Stop it, then run caudra link reset-key again"
+        "a Caudra process on this machine uses its link key: caudra serve, caudra node, or a TUI. Stop it, then run caudra link reset-key again"
     )]
     KeyInUse,
     #[error(
@@ -587,10 +587,6 @@ pub struct NodeParts {
     pub peer_host: Option<PeerHost>,
     /// The hub that holds this machine's mail, by id or label.
     pub mail_hub: Option<String>,
-    /// Keeps the global memory collections this machine accepted in step
-    /// with the hubs that offer them: off while `[memory] global_dir`
-    /// holds the collections.
-    pub memory: bool,
     /// Keeps `policy` at the machine's link limits in force, filling what
     /// they leave unset from these. `None` holds `policy` as it is.
     pub limits: Option<LimitDefaults>,
@@ -646,7 +642,6 @@ impl LinkedProcess {
             label,
             peer_host,
             mail_hub,
-            memory,
             limits,
         } = parts;
         let hubs = match kind {
@@ -683,7 +678,6 @@ impl LinkedProcess {
                 stop.clone(),
                 Arc::clone(&changing),
                 cause.clone(),
-                None,
             ));
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
@@ -797,6 +791,7 @@ impl LinkedProcess {
             managers: Some(store.managers()),
             limits,
             model_tests: Arc::default(),
+            speed_fits: Arc::default(),
             mcp_sign_ins: McpSignIns::default(),
             hub_lending: None,
             hub_links: None,
@@ -819,7 +814,7 @@ impl LinkedProcess {
                 relayed: relayed.clone(),
             }),
             mail,
-            memory: memory.then(|| NodeMemory::new(state_dir.clone())),
+            memory: Some(NodeMemory::new(state_dir.clone())),
             stop: stop.clone(),
         });
         #[cfg(unix)]

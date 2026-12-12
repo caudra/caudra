@@ -35,6 +35,11 @@ export function memorySearch(query: string): string {
   return `Search · ${query}`
 }
 
+/** Where a search hit lives: nothing for the project's own memory, else its shared collection. */
+export function hitCollection(collection: string | undefined): string {
+  return collection === undefined ? "" : ` · in ${collection}`
+}
+
 /** A command the environment looked for: whether it is there, and its version. */
 export function commandLine(command: OutputOf<"Environment">["commands"][number]): string {
   return `${command.available ? AVAILABLE_MARK : MISSING_MARK} ${command.id} ${command.version ?? ""}`

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_browser::agent::{self, AgentError, AgentRequest};
+use caudra_browser::capture::{CaptureError, CaptureInfo, CapturedFile};
 use caudra_browser::codrive::Waiting;
 use caudra_browser::cookies::{self, CookieError, Cookies};
 use caudra_browser::deck_export::{self, ExportOptions, Exported, Slot};
@@ -66,6 +67,7 @@ const FILES_DIRECTORY: &str = "files";
 const DOWNLOADS_DIRECTORY: &str = "downloads";
 const UPLOADS_DIRECTORY: &str = "uploads";
 const INCOGNITO_DIRECTORY: &str = "incognito";
+const CAPTURES_DIRECTORY: &str = "captures";
 const PROJECT_DOWNLOADS_DIRECTORY: &str = "project-downloads";
 const LOG_FILE: &str = "caudra-browser.log";
 const FILTERS_DIRECTORY: &str = "filters";
@@ -74,6 +76,7 @@ const RUNNING_FIELD: &str = "running";
 const TABS_FIELD: &str = "tabs";
 const ACTIVE_FIELD: &str = "active";
 const DOWNLOADS_FIELD: &str = "downloads";
+const CAPTURES_FIELD: &str = "captures";
 /// Marks a deleted profile's directory, moved aside until it is removed. A profile name holds no
 /// dot, so no profile ever takes this name.
 pub(crate) const DELETED_SUFFIX: &str = ".deleted-";
@@ -763,11 +766,42 @@ impl Browsers {
             .cloned()
     }
 
+    /// The supervisor whose running browser keeps capture `capture` of project `project`.
+    fn capture_holder(&self, project: &str, capture: &str) -> Option<Arc<Supervisor>> {
+        locked(&self.supervisors)
+            .values()
+            .find(|supervisor| {
+                supervisor
+                    .current()
+                    .is_some_and(|browser| browser.captures().holds(capture, project))
+            })
+            .cloned()
+    }
+
     /// The finished download `guid` of project `project`, and the file it wrote.
     pub(crate) fn download(&self, project: &str, guid: &str) -> Option<(Download, PathBuf)> {
         self.running_browsers()
             .iter()
             .find_map(|browser| browser.download(guid, project))
+    }
+
+    /// Project `project`'s captures in every running browser, oldest first, with the summaries
+    /// of the ready ones.
+    pub(crate) fn captures(&self, project: &str) -> Vec<CaptureInfo> {
+        let mut captures: Vec<CaptureInfo> = self
+            .running_browsers()
+            .iter()
+            .flat_map(|browser| browser.captures().reported(project))
+            .collect();
+        captures.sort_by(|a, b| (a.created, &a.capture).cmp(&(b.created, &b.capture)));
+        captures
+    }
+
+    /// The file of ready capture `capture` of project `project`.
+    pub(crate) fn capture_file(&self, project: &str, capture: &str) -> Option<CapturedFile> {
+        self.running_browsers()
+            .iter()
+            .find_map(|browser| browser.captures().file(capture, project).ok())
     }
 
     /// The DOM view capability `id` of one of project `project`'s tabs, in whichever browser
@@ -813,6 +847,7 @@ impl Browsers {
                 uploads: files.join(UPLOADS_DIRECTORY),
                 incognito: files.join(INCOGNITO_DIRECTORY),
                 shown: self.root.join(PROJECT_DOWNLOADS_DIRECTORY),
+                captures: files.join(CAPTURES_DIRECTORY),
             },
             sandbox: self.sandbox.clone(),
             names: self.tab_names.clone(),
@@ -907,11 +942,12 @@ impl Browsers {
 
     /// Runs one agent call for project `project`: an `open` in the profile it names, else in the
     /// project's own; a call that names a tab on the browser holding it; a `download` on whichever
-    /// browser holds it; any other on the browser holding the project's active tab, else the
-    /// project's own. A `status` lists the project's tabs and downloads in every browser and the
-    /// named profiles. An `open` holds the project's switch and
-    /// its profile's guard, so neither a switch nor a deletion strands its tab. Session `session`
-    /// opens no tab while it waits for one the user holds in any browser.
+    /// browser holds it; a call that names a capture on the browser that keeps it; any other on the
+    /// browser holding the project's active tab, else the project's own. A `status` lists the
+    /// project's tabs, downloads and captures in every browser and the named profiles. An `open`
+    /// holds the project's switch and its profile's guard, so neither a switch nor a deletion
+    /// strands its tab. Session `session` opens no tab while it waits for one the user holds in
+    /// any browser.
     pub(crate) async fn agent(
         &self,
         project: &str,
@@ -969,6 +1005,9 @@ impl Browsers {
             AgentRequest::Status | AgentRequest::Render { .. } | AgentRequest::Prerender { .. } => {
                 self.supervisor(project).await.map_err(failed)?
             }
+            request if let Some(capture) = request.capture() => self
+                .capture_holder(project, capture)
+                .ok_or_else(|| BrowserError::from(CaptureError::Missing(capture.to_owned())))?,
             request => match request.tab() {
                 Some(tab) => self.viewed(project, Some(tab)).await.map_err(failed)?,
                 None => match self.active_holder(project) {
@@ -985,10 +1024,17 @@ impl Browsers {
             answer[TABS_FIELD] = json!(agent::listed(&tabs));
             answer[ACTIVE_FIELD] = json!(active);
             answer[PROFILES_FIELD] = json!(self.names().await?);
+            let browsers = self.running_browsers();
             answer[DOWNLOADS_FIELD] = json!(
-                self.running_browsers()
+                browsers
                     .iter()
                     .flat_map(|browser| browser.downloads(project))
+                    .collect::<Vec<_>>()
+            );
+            answer[CAPTURES_FIELD] = json!(
+                browsers
+                    .iter()
+                    .flat_map(|browser| browser.captures().listed(project))
                     .collect::<Vec<_>>()
             );
         }
@@ -1568,7 +1614,7 @@ async fn tell_progress(mut progress: watch::Receiver<InstallProgress>, changes: 
 #[cfg(test)]
 mod tests {
     use caudra_browser::observe::Op;
-    use caudra_browser::wire::{Owner, TabApproval, TabHold};
+    use caudra_browser::wire::{ApprovalOp, Owner, TabApproval, TabHold};
     use caudra_storage::sessions::Session;
     use tempfile::TempDir;
 
@@ -1604,6 +1650,8 @@ mod tests {
                 since: 0,
             }),
             approval: None,
+            emulating: None,
+            routes: Vec::new(),
         }
     }
 
@@ -1648,7 +1696,7 @@ mod tests {
                 session: titled.id.to_string(),
                 title: None,
                 reason: TITLE.to_owned(),
-                op: Op::Click,
+                op: ApprovalOp::Page(Op::Click),
                 label: None,
                 role: None,
                 value: None,

@@ -1601,6 +1601,7 @@ pub(crate) mod tests {
             output: 5,
             cache_creation: 1,
             cache_read: 2,
+            reasoning: 0,
         }
     }
 

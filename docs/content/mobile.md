@@ -180,7 +180,6 @@ Push is off by default, and a server on Windows cannot send it. Set `push` under
 
 ```toml
 [experimental]
-serve = true
 push = true
 ```
 

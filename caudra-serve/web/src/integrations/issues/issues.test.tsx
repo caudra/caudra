@@ -153,12 +153,15 @@ test("start a session picks a place, starts there and attaches the issue to its 
     store.setState({ activeSessionId: SESSION })
     return SESSION
   })
-  store.setState({ projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {} })
+  const path = "/workspace/project"
+  store.setState({ projectTree: [], nodeListing: { kind: "listed", nodes: [] }, newSession: create, refreshModels: async () => {},
+    addProject: async () => true, listFolders: async () => ({ path, home: path, roots: null, truncated: false, parent: null, folders: [], repository: false }),
+  })
   await click(button("Start a session"))
   await act(async () => { await import("#web/sessions/session-starter"); await import("#web/sessions/place-picker") })
   expect(document.querySelector('[data-testid="new-session-flow"]')).not.toBeNull()
-  await type(document.querySelector<HTMLInputElement>('[data-testid="cwd"]')!, "/workspace/project")
-  await act(async () => { document.querySelector<HTMLFormElement>('[data-testid="place-picker"]')!.requestSubmit() })
+  await click(button("Browse folders…"))
+  await click(document.querySelector<HTMLButtonElement>('[data-testid="folder-pick"]')!)
   await act(async () => { document.querySelector<HTMLFormElement>('[data-testid="new-session-flow"] form')!.requestSubmit() })
   expect(create).toHaveBeenCalledTimes(1)
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", text: issueText(ISSUE) }])

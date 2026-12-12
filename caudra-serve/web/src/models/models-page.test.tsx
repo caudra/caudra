@@ -4,6 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { SIGN_IN_HINT } from "#web/models/endpoint-dialog"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { testNodeId } from "@/test/ids"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
@@ -224,6 +225,24 @@ test("adding Voyage asks for no width, tests the draft with the typed key, then 
     { path: endpointPath(GPU, "embeddings", "voyage"), method: "PUT", ifMatch: `"${REVISION}"`, body: draft },
   ])
   expect(testId("model-dialog")).toBeNull()
+})
+
+test("adding Copilot asks for no key and saves the draft without one", async () => {
+  const copilot = preset("copilot", { label: "GitHub Copilot Luna Decisions", protocol: "copilot", base_url: "https://api.githubcopilot.com", model: "gpt-6-luna-decisions", key_url: null })
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["typesafe", "openai", "google", "copilot"]), presets: [copilot] } }
+  const { writes } = await mount(({ path }) => {
+    if (path === endpointPath(GPU, "decisions", "copilot")) return Response.json({ revision: "rev-2", added: true, active: true, applies: "new_session" }, { status: 201 })
+    return undefined
+  }, OPERATIONS, () => reply)
+
+  await click(testId("models-add-decisions"))
+  await click(testId("model-preset-copilot"))
+  expect(testId("model-key")).toBeNull()
+  expect(testId("model-sign-in")?.textContent).toContain(SIGN_IN_HINT)
+  await click(testId("model-save"))
+
+  const draft = { protocol: "copilot", base_url: copilot.base_url, model: copilot.model, preset: "copilot" }
+  expect(writes()).toEqual([{ path: endpointPath(GPU, "decisions", "copilot"), method: "PUT", ifMatch: `"${REVISION}"`, body: draft }])
 })
 
 test("a test of an edited address asks for the key and never sends the saved one there", async () => {

@@ -93,6 +93,7 @@ const TURN: TokenUsage = TokenUsage {
     output: 20,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 
 /// What the learner's model answers: `responses` in order, and `report_turn` in order once
@@ -1014,6 +1015,130 @@ fn dreams_only_script(_: &[String]) -> Script {
             .collect(),
         ..Script::default()
     }
+}
+
+/// No forced wake, worklist candidate, or live provider: the idle dream pump
+/// must discover the operator's durable request and apply the reviewed move.
+#[test]
+fn placement_review_wakes_an_idle_pump_and_moves_local_to_shared() {
+    use caudra_storage::memory_collections::Collection;
+    use caudra_storage::memory_journal::MemoryJournal;
+    use caudra_storage::memory_placement::ReviewSpec;
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "placement_review_wakes_an_idle_pump_and_moves_local_to_shared",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let f = Fixture::new(
+        |_| Script {
+            responses: reported(json!({"placements":[{"item":0,"to":"default"}]})).into(),
+            ..Script::default()
+        },
+        None,
+    );
+    let exact = format!("---\r\ntags: [private]\r\n---\r\n{NOTE_BODY}");
+    f.memory
+        .write(NOTE, &exact, &EntryOrigin::External)
+        .unwrap();
+    let catalog = dream::placement::catalog(&f.state, &f.project).unwrap();
+    let row = &catalog[f.memory.scope()];
+    let scopes = catalog.keys().cloned().collect::<Vec<_>>();
+    let j = MemoryJournal::open(&f.state).unwrap();
+    let project = f.project.to_str().unwrap();
+    let spec = ReviewSpec {
+        metadata: row.metadata(),
+        changes: json!([]),
+        reason: "manual".into(),
+        preview: false,
+        add_nodes: vec![],
+    };
+    assert!(
+        j.start_placement(
+            &row.meta,
+            project,
+            &scopes,
+            &j.checkout_authority(&scopes, &crate::projects::binding_location(&f.project).0)
+                .unwrap(),
+            &crate::projects::binding_location(&f.project).0,
+            &spec
+        )
+        .unwrap()
+        .is_some()
+    );
+    let until = Instant::now() + RUN_WAIT;
+    loop {
+        let progress = j
+            .placement_progress(f.memory.scope(), project, None)
+            .unwrap()
+            .unwrap();
+        if progress.status == "completed" {
+            assert_eq!(
+                (
+                    progress.reviewed,
+                    progress.proposed,
+                    progress.moved,
+                    progress.failed
+                ),
+                (1, 0, 1, 0)
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "placement did not finish: {progress:?}"
+        );
+        f.events
+            .recv_timeout(until.saturating_duration_since(Instant::now()))
+            .unwrap();
+    }
+    assert!(j.live(f.memory.scope(), NOTE).unwrap().is_none());
+    let learning = LearningStore::open(&f.state).unwrap();
+    let run = learning
+        .runs(f.learner.handle().project(), 4)
+        .unwrap()
+        .into_iter()
+        .find(|r| !learning.edits(r.id).unwrap().is_empty())
+        .unwrap();
+    assert!(dream::placement::may_inspect(
+        &f.state, &f.project, &learning, run.id
+    ));
+    assert!(!dream::placement::may_inspect(
+        &f.state,
+        &f.project.join("other"),
+        &learning,
+        run.id
+    ));
+    assert!(learning.transcript(run.id).unwrap().is_none());
+    let at = |place: &Place| place.store(&f.state, &f.project);
+    let shared = at(&Place::Collection(Collection::fallback())).unwrap();
+    assert_eq!(shared.file(NOTE).unwrap().as_ref(), Some(&exact));
+    assert_eq!(
+        shared
+            .journal()
+            .live(shared.scope(), NOTE)
+            .unwrap()
+            .unwrap()
+            .body,
+        NOTE_BODY
+    );
+    // Frontmatter alone doesn't affect the journal hash. Undo still requires
+    // the exact image that the unattended move left on disk.
+    let note = shared.source().dir().join(NOTE);
+    fs::write(&note, NOTE_BODY).unwrap();
+    assert_eq!(
+        dream::revert_op(&learning, run.id, 0, &at).unwrap(),
+        Reverted::Changed
+    );
+    fs::write(&note, &exact).unwrap();
+    assert_eq!(
+        dream::revert_op(&learning, run.id, 0, &at).unwrap(),
+        Reverted::Reverted
+    );
+    assert_eq!(f.memory.file(NOTE).unwrap().as_ref(), Some(&exact));
+    f.memory.forget(NOTE).unwrap();
+    assert!(learning.edits(run.id).unwrap().is_empty());
 }
 
 /// A dream asked for runs without a learner run first. On an empty worklist it records a run

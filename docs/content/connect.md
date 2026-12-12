@@ -18,15 +18,14 @@ Connect is experimental and off by default.
 
 ## Turn it on
 
-Set both `serve` and `connect` under `[experimental]` in the global `caudra.toml`:
+Set `connect` under `[experimental]` in the global `caudra.toml`:
 
 ```toml
 [experimental]
-serve = true
 connect = true
 ```
 
-`caudra connect` refuses to run until both are on. Restart `caudra serve` after you turn on `connect`, because a running server keeps the switches it started with and answers that connect is off. See [Experimental features](/docs/configuration/#experimental-features).
+`caudra connect` refuses to run until it is on. Restart `caudra serve` after you turn on `connect`, because a running server keeps the switches it started with and answers that connect is off. See [Experimental features](/docs/configuration/#experimental-features).
 
 ## Set up
 
