@@ -379,8 +379,10 @@ mod tests {
     const FILLED: &str = "a session start must put its folder in the registry";
     const KEPT_AFTER_VANISHING: &str =
         "a folder must stay absent for the whole window after it vanished";
+    #[cfg(unix)]
     const ONE_BINDING: &str = "a folder reached through a symlink must share its binding";
     const MARKED_ABOVE: &str = "a subfolder must belong to the marked plain folder above it";
+    #[cfg(unix)]
     const LINK: &str = "link";
 
     struct Fixture {
