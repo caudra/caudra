@@ -13,8 +13,8 @@ use crate::routes::AppState;
 
 pub(crate) const RESTART_PATH: &str = "/api/restart";
 pub(crate) const CANNOT_RESTART: &str =
-    "This server cannot restart itself. Stop it and start it again.";
-pub(crate) const ALREADY_STOPPING: &str = "The server is already stopping.";
+    "This process cannot restart itself. Stop it and start it again.";
+pub(crate) const ALREADY_STOPPING: &str = "Already stopping.";
 const API_SOURCE: &str = "api";
 
 /// Why the binary a restart would start does not run, `Ok` when it does.

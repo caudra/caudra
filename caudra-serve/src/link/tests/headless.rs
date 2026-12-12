@@ -63,6 +63,7 @@ use crate::link::headless::{
     NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, manage_hub,
     own_node_id, pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
+use crate::link::node_controls::NODE_PAGE_PATH;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
 #[cfg(unix)]
 use crate::manage::CAPABILITIES_PATH;
@@ -78,6 +79,7 @@ use crate::node_instance::{NODE_RECORD_FILE, read_node_record};
 use crate::projects::path_id;
 use crate::projects::{PROJECTS_PATH, ProjectError, Projects};
 use crate::removals::HostClaim;
+use crate::restart::Restarts;
 use crate::roots::Roots;
 use crate::sessions::HostSessions;
 use crate::terminal::{
@@ -108,6 +110,10 @@ const ROOTS_FIELD: &str = "roots";
 const NO_POLICY: &str = "the hub never listed the node's policy";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const STILL_LINKS: &str = "a node with no hub left to link to started";
+const SILENT_HUB: &str = "ws://127.0.0.1:1/link";
+const SILENT_HUB_PAGE: &str = "http://127.0.0.1:1";
+const BINARY_FAILS: &str = "Not restarting: the binary failed.";
+const STOPPED_ON_REFUSAL: &str = "a refused restart stopped the node";
 #[cfg(unix)]
 const PROCESS_KIND_FIELD: &str = "process_kind";
 #[cfg(unix)]
@@ -1911,4 +1917,70 @@ fn stopping_a_headless_node_still_stops_its_host() {
 
     ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
     assert!(host.stopped.load(Ordering::Relaxed), "{RUNNING_HEADLESS}");
+}
+
+/// A node started as `caudra node` does, paired with a hub at an address
+/// nothing answers, so it dials until stopped.
+fn dialing(state: &TempDir) -> HeadlessNode {
+    let store = LinkStore::open(state.path()).unwrap();
+    let hub = NodeIdentity::generate().unwrap();
+    HubTrust::open(&state.path().canonicalize().unwrap())
+        .unwrap()
+        .save(&HubPin {
+            id: hub.public().node_id().to_string(),
+            url: SILENT_HUB.to_owned(),
+            url_kind: AddressKind::Direct,
+            addresses: Vec::new(),
+            label: HUB_LABEL.to_owned(),
+            identity: hub.public().clone(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+            removed_at: None,
+            management: Management::Operational,
+        })
+        .unwrap();
+    let state_dir = state_dir(state);
+    let parts = parts(&state_dir, state.path(), LinkService::ALL.into(), false);
+    HeadlessNode::start(store, parts, NodeClaim::take(&state_dir).unwrap()).unwrap()
+}
+
+/// `r` at a node's terminal stops it for a restart once its binary runs,
+/// and otherwise says why and leaves it running.
+#[test_case(Ok(()) ; "binary_runs")]
+#[test_case(Err(BINARY_FAILS) ; "binary_fails")]
+fn a_node_restarts_from_its_terminal_only_on_a_binary_that_runs(check: Result<(), &'static str>) {
+    let state = private_dir();
+    let node = dialing(&state);
+    let controls = node.controls(Some(Restarts {
+        check: Arc::new(move || check.map_err(str::to_owned)),
+    }));
+    let cause = node.stop_cause();
+    let (_stop, ended) = waited(node);
+
+    let restarted = controls.restart();
+
+    assert_eq!(restarted, check.map_err(str::to_owned));
+    assert_eq!(
+        (controls.stopping(), cause.restarts()),
+        (check.is_ok(), check.is_ok())
+    );
+    match check {
+        Ok(()) => ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap(),
+        Err(_) => assert!(ended.try_recv().is_err(), "{STOPPED_ON_REFUSAL}"),
+    }
+}
+
+#[test]
+fn a_node_opens_its_page_on_the_web_ui_of_the_hub_it_dials() {
+    let state = private_dir();
+    let node = dialing(&state);
+    let controls = node.controls(None);
+    let _running = waited(node);
+    let id = own_node_id(&state_dir(&state)).unwrap();
+
+    let page = controls.node_page().unwrap();
+
+    assert_eq!(page, Some(format!("{SILENT_HUB_PAGE}{NODE_PAGE_PATH}{id}")));
 }

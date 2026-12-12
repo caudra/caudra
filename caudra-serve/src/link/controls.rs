@@ -161,7 +161,7 @@ impl Default for LinkActivity {
 }
 
 /// The id [`LinkedHubStatus`] gives `hub`.
-fn hub_id(hub: &Hub) -> String {
+pub(super) fn hub_id(hub: &Hub) -> String {
     match hub {
         Hub::Paired { id, .. } => id.clone(),
         #[cfg(unix)]

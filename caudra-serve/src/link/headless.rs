@@ -49,6 +49,7 @@ use super::limits::{LimitDefaults, NodeLimits};
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
+use super::node_controls::{NodeControls, follow_hubs, hub_rows};
 use super::policy::LiveNodePolicy;
 use super::registry::NodeRegistry;
 #[cfg(unix)]
@@ -57,7 +58,7 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
-use crate::console::aligned;
+use crate::console::{self, Look, NodeScreen};
 use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
@@ -68,6 +69,7 @@ use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::node_instance::NodeClaim;
 use crate::projects::Changing;
+use crate::restart::Restarts;
 use crate::roots::Roots;
 use crate::take_over::TakeOvers;
 use crate::terminal::Terminals;
@@ -83,8 +85,6 @@ pub const NODE_READY_LINE: &str = "Caudra node ready";
 pub const NO_PAIRED_HUB_LINE: &str = "No hub is paired with this machine. On the hub, run caudra serve pair --node, then run the caudra link command it prints here.";
 const THREAD_NAME: &str = "caudra-node";
 const WORKER_THREADS: usize = 2;
-const HUBS_LABEL: &str = "Hubs";
-const REACHES_LABEL: &str = "Reaches";
 const REVOKED_LINE: &str = "revoked this machine, so caudra node no longer dials it";
 const REMOVED_LINE: &str = "removed this machine, so caudra node no longer dials it. A new invitation from it pairs it again";
 const FORGOTTEN_LINE: &str = "was removed with caudra link remove, so its link closed";
@@ -970,13 +970,27 @@ impl HeadlessNode {
     /// What a started node prints: [`NODE_READY_LINE`], then the hubs it
     /// links to and the directories those hubs reach, aligned.
     pub fn ready_lines(&self) -> String {
-        let hubs = self
-            .process
-            .control
-            .hubs()
-            .iter()
-            .map(|hub| hub.name().to_owned())
-            .collect();
+        self.ready_screen(Look::Plain).render()
+    }
+
+    /// Prints the started node's block in `look`. A styled block redraws
+    /// its hub rows as each link comes up, drops, or pauses, until the stop.
+    pub fn show_ready(&self, look: Look) {
+        let control = &self.process.control;
+        let changes = control.watch();
+        console::show_node(self.ready_screen(look));
+        if look != Look::Plain {
+            self.process.runtime.spawn(follow_hubs(
+                control.clone(),
+                control.hubs(),
+                changes,
+                self.process.stop.clone(),
+            ));
+        }
+    }
+
+    fn ready_screen(&self, look: Look) -> NodeScreen {
+        let control = &self.process.control;
         let roots = self
             .process
             .roots
@@ -984,12 +998,28 @@ impl HeadlessNode {
             .iter()
             .map(|root| root.display().to_string())
             .collect();
-        let rows = aligned(&[(HUBS_LABEL, hubs), (REACHES_LABEL, roots)]);
-        [NODE_READY_LINE.to_owned()]
-            .into_iter()
-            .chain(rows)
-            .collect::<Vec<_>>()
-            .join("\n")
+        NodeScreen::new(
+            control
+                .dialer
+                .hello
+                .label
+                .as_ref()
+                .map(|label| label.as_str().to_owned()),
+            hub_rows(control, &control.hubs()),
+            roots,
+            look,
+        )
+    }
+
+    /// What the node's own terminal drives it with, restarting in place
+    /// as `restarts` says.
+    pub fn controls(&self, restarts: Option<Restarts>) -> NodeControls {
+        NodeControls::new(
+            self.process.control.clone(),
+            self.process.stop.clone(),
+            self.process.cause.clone(),
+            restarts,
+        )
     }
 
     /// Blocks until a stop is requested, every hub it paired with revoked

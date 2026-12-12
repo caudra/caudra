@@ -12,6 +12,8 @@ mod endpoints;
 #[cfg(unix)]
 mod held_terminals;
 mod images;
+#[cfg(unix)]
+mod keys;
 mod link;
 mod logs;
 mod memory;
@@ -858,7 +860,7 @@ pub fn dispatch(
             name,
             invitation_file,
         }) => {
-            return node::run(roots, hubs, name, invitation_file, &cli, held).map(Finish::Exit);
+            return node::run(roots, hubs, name, invitation_file, &cli, held);
         }
         Some(Command::Link {
             action,
@@ -868,7 +870,7 @@ pub fn dispatch(
             pair_only,
         }) => {
             let serve = (!pair_only).then_some((&cli, held));
-            return link::run(action, url, label.as_deref(), !no_manage, serve).map(Finish::Exit);
+            return link::run(action, url, label.as_deref(), !no_manage, serve);
         }
         Some(Command::Connect {
             action,

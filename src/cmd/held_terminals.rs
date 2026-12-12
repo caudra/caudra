@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use caudra_serve::{Instance, StopSignal, TerminalHolders};
+use caudra_serve::{Instance, StopCause, StopSignal, TerminalHolders};
 use caudra_storage::StateDir;
 use caudra_terminal_holder::{Identity, close_these, holders as listed, lock_dir};
 use color_eyre::Result;
@@ -39,6 +39,15 @@ pub(super) enum Stop {
 }
 
 impl Stop {
+    /// How a server or node stopped, as `cause` tells once it did.
+    pub(super) fn of(cause: &StopCause) -> Self {
+        if cause.restarts() {
+            Self::Restart
+        } else {
+            Self::Signal(cause.signal())
+        }
+    }
+
     /// Ctrl+C and uninstalling stop on purpose. A service manager restarts
     /// with SIGTERM or SIGHUP, and `--replace` and a restart in place
     /// restart too, so the next server adopts the terminals.

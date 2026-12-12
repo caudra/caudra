@@ -1,7 +1,10 @@
-//! The terminal `caudra serve` runs in. The block a started server prints,
-//! its sign-in links and QR codes, stays redrawable while nothing printed
-//! below it, so a link that signs a device in, runs out, or is spent by
-//! signing out every device says so in its place.
+//! The terminal `caudra serve` or `caudra node` runs in. The block a started
+//! server prints, its sign-in links and QR codes, stays redrawable while
+//! nothing printed below it, so a link that signs a device in, runs out, or
+//! is spent by signing out every device says so in its place. A started
+//! node's block redraws its hub rows the same way.
+
+mod node;
 
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -17,6 +20,8 @@ use crossterm::terminal::{self, Clear, ClearType};
 use crate::auth::{PairingId, PairingState};
 use crate::interfaces::PairChoice;
 use crate::{PAIR_HINT, READY_LINE, SIGNED_IN_LINE, VERSION, qr};
+
+pub(crate) use node::{HubRow, NodeScreen};
 
 const ESCAPE: char = '\x1b';
 /// The last character of the colour escapes a QR code prints.
@@ -39,7 +44,8 @@ const VERSION_SEPARATOR: &str = " · ";
 const OPENED: &str = "Opened in your browser";
 const ONE_BROWSER: &str = "The link signs in one browser, once, within 5 minutes.";
 const KEYS: &str = "o open in browser · p sign in another device · r restart · q quit";
-const STARTING: &str = "Starting Caudra server…";
+const SERVER_STARTING: &str = "Starting Caudra server…";
+const NODE_STARTING: &str = "Starting Caudra node…";
 /// Set to anything but empty, turns colour off.
 const NO_COLOR: &str = "NO_COLOR";
 const OTHER_DEVICES_LINE: &str =
@@ -56,6 +62,13 @@ pub enum Look {
     /// A terminal's: the version, a link to bookmark, a QR code for other
     /// devices, and with `keys`, the keys that drive the server.
     Styled { colour: bool, keys: bool },
+}
+
+/// What a terminal says is starting until its block shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starting {
+    Server,
+    Node,
 }
 
 /// Whether a terminal shows colour, which a non-empty `NO_COLOR` in `env`
@@ -93,13 +106,15 @@ impl Paint {
 
 static CONSOLE: Mutex<Console> = Mutex::new(Console {
     ready: None,
+    node: None,
     pinned: None,
 });
 
-/// The started server's block, and what of it is still the last thing on
-/// the terminal.
+/// The started server's or node's block, and what of it is still the last
+/// thing on the terminal.
 struct Console {
     ready: Option<ReadyScreen>,
+    node: Option<NodeScreen>,
     pinned: Option<String>,
 }
 
@@ -346,10 +361,32 @@ impl Console {
         let Some(line) = ready.settle(pairing, state) else {
             return Settled::NotShown;
         };
-        let Some(printed) = &self.pinned else {
-            return Settled::Below(line);
-        };
         let rendered = ready.render();
+        match self.redraw(rendered) {
+            true => Settled::Redrawn,
+            false => Settled::Below(line),
+        }
+    }
+
+    /// Prints `rendered` in place of the starting line, kept redrawable on
+    /// a terminal until anything else is printed.
+    fn pin(&mut self, rendered: String) {
+        let mut stdout = io::stdout();
+        if let Some(starting) = self.pinned.take()
+            && let Err(error) = erase(&mut stdout, &starting)
+        {
+            tracing::debug!(%error, "terminal output lost");
+        }
+        write_line(&mut stdout, &rendered);
+        self.pinned = stdout.is_terminal().then_some(rendered);
+    }
+
+    /// Draws `rendered` over the pinned block, `false` once something
+    /// printed below it.
+    fn redraw(&mut self, rendered: String) -> bool {
+        let Some(printed) = &self.pinned else {
+            return false;
+        };
         let mut stdout = io::stdout();
         let drawn = erase(&mut stdout, printed)
             .and_then(|()| writeln!(stdout, "{rendered}"))
@@ -358,14 +395,17 @@ impl Console {
             tracing::debug!(%error, "terminal output lost");
         }
         self.pinned = Some(rendered);
-        Settled::Redrawn
+        true
     }
 }
 
-/// Says on a terminal that the server is starting, a line the started
-/// server's block takes the place of while nothing printed below it.
-pub fn show_starting(colour: bool) {
-    let line = Paint { colour }.dim(STARTING);
+/// Says on a terminal that the server or node is starting, a line its
+/// started block takes the place of while nothing printed below it.
+pub fn show_starting(colour: bool, starting: Starting) {
+    let line = Paint { colour }.dim(match starting {
+        Starting::Server => SERVER_STARTING,
+        Starting::Node => NODE_STARTING,
+    });
     let mut console = console();
     write_line(&mut io::stdout(), &line);
     console.pinned = Some(line);
@@ -376,15 +416,37 @@ pub fn show_starting(colour: bool) {
 pub(crate) fn show_ready(ready: ReadyScreen) {
     let rendered = ready.render();
     let mut console = console();
-    let mut stdout = io::stdout();
-    if let Some(starting) = console.pinned.take()
-        && let Err(error) = erase(&mut stdout, &starting)
-    {
-        tracing::debug!(%error, "terminal output lost");
-    }
-    write_line(&mut stdout, &rendered);
-    console.pinned = io::stdout().is_terminal().then_some(rendered);
+    console.pin(rendered);
     console.ready = Some(ready);
+}
+
+/// Prints the started node's block, kept redrawable on a terminal until
+/// anything else is printed.
+pub(crate) fn show_node(screen: NodeScreen) {
+    let rendered = screen.render();
+    let mut console = console();
+    console.pin(rendered);
+    console.node = Some(screen);
+}
+
+/// Shows the started node's links as `hubs` say they stand now: in place on
+/// its block, or on a terminal, a line for each hub whose link changed.
+pub(crate) fn node_hubs(hubs: Vec<HubRow>) {
+    let mut console = console();
+    let Some(screen) = console.node.as_mut() else {
+        return;
+    };
+    let changed = screen.update(hubs);
+    if changed.is_empty() {
+        return;
+    }
+    let rendered = screen.render();
+    if console.redraw(rendered) || !io::stdout().is_terminal() {
+        return;
+    }
+    for line in changed {
+        write_line(&mut io::stdout(), line);
+    }
 }
 
 /// Tells that a device signed in with the code `pairing` names: in place on
