@@ -946,7 +946,7 @@ A TypeSafe endpoint, or a Copilot endpoint with a `microsoft-decision-*` model, 
 
 Decision requests do not follow HTTP redirects. A request to a numeric loopback endpoint always connects directly. Other endpoints use the [network proxy](/docs/cli/#network-proxies), which a project `.env` cannot set.
 
-With an endpoint active, every feature except `memory_nudge` is on by default. To evaluate permission advice and Auto screening without changing any prompt, set both to `shadow`:
+With an endpoint active, every feature except `memory_nudge` and `task_outcome` is on by default. To evaluate permission advice and Auto screening without changing any prompt, set both to `shadow`:
 
 ```toml
 [decisions]

@@ -17,6 +17,7 @@ import { memoryClient, type MemoryClient } from "@/memory/api"
 import { modelsClient, type ModelsClient } from "@/models/api"
 import { usageClient, type UsageClient } from "@/usage/api"
 import { speedClient } from "@/speed/api"
+import { efficiencyClient, type EfficiencyClient } from "@/efficiency/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
 import { createSetupSlice, type SetupState } from "@/store/setup"
 import { BUNDLE_VERSION } from "@/lib/version"
@@ -137,6 +138,7 @@ export type AppState = ShellState &
     providersClient: ReturnType<typeof providersClient>
     usageClient: UsageClient
     speedClient: ReturnType<typeof speedClient>
+    efficiencyClient: EfficiencyClient
   }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
@@ -181,6 +183,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     providersClient: providersClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
     speedClient: speedClient(deps.fetch, deps.storage),
+    efficiencyClient: efficiencyClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createSetupSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),

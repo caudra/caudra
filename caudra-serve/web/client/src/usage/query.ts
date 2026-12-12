@@ -6,6 +6,8 @@ import { addSteps, monthsBefore, MS_PER_SECOND, startOf } from "@/usage/calendar
 
 const MONTHS_PER_YEAR = 12
 
+/** The page's views: spend, model speed, and task efficiency. */
+export const VIEWS = ["spend", "speed", "efficiency"] as const
 export const RANGES = ["24h", "7d", "30d", "90d", "12m", "all"] as const
 export const MEASURES = ["cost", "tokens", "turns"] as const
 /** Who paid the spend Cost shows. Caudra never adds the two together. */
@@ -17,12 +19,14 @@ export const CHART_SPLITS = [...SPLITS, "node"] as const
 /** The breakdowns the page shows: the ledger's, and across nodes one by node. */
 export const BREAKDOWNS = [...DIMENSIONS, "node"] as const
 export type BreakdownKey = (typeof BREAKDOWNS)[number]
+export type View = (typeof VIEWS)[number]
 export type Range = (typeof RANGES)[number]
 export type Measure = (typeof MEASURES)[number]
 export type Payer = (typeof PAYERS)[number]
 export type Scale = (typeof SCALES)[number]
 export type ChartSplit = (typeof CHART_SPLITS)[number]
 
+export const DEFAULT_VIEW: View = "spend"
 export const DEFAULT_RANGE: Range = "30d"
 export const DEFAULT_MEASURE: Measure = "cost"
 export const DEFAULT_SPLIT: ChartSplit = "model"
@@ -43,7 +47,7 @@ const optional = <T extends z.ZodType>(schema: T) => schema.optional().catch(und
 /** What a usage page's address holds. A field left out takes its default, so the address holds only what was
  * changed, and an unreadable field reads as left out. */
 export const usageSearchSchema = z.object({
-  view: optional(z.enum(["spend", "speed"])),
+  view: optional(z.enum(VIEWS)),
   range: optional(z.enum(RANGES)),
   measure: optional(z.enum(MEASURES)),
   payer: optional(z.enum(PAYERS)),

@@ -408,6 +408,8 @@ features! {
         "Before a learning run or a dream proposes a skill draft in `/learn`, judge whether it holds a reusable procedure rather than a fact, a one-off fix or a status. `enforce` leaves out a draft judged no procedure at `routing_confidence`. `advise` only logs the judgement. Sends the draft's name, description, a redacted excerpt of its steps, and how many sessions it cites.";
     browser: [Enforce] = Enforce,
         "Let the engine drive the built-in browser, picking each step's action and target on the page. `off` leaves the browser to the agent. Sends the goal, the page URL and title, a redacted excerpt of its elements and text, and, when the endpoint takes images, unredacted screenshots.";
+    task_outcome: [Enforce],
+        "Label finished turns for the Efficiency view of the Usage page: what the next prompt was (a new request, a correction, a continuation or an acceptance), how the turn ended, what kind of work it was, and how big. Labels go out in the background once a turn's task can close, never while a turn runs. `shadow` only logs them. Needs `[models] measure_efficiency`. Sends redacted excerpts of the prompt, the final reply and the next prompt, and the names of the tools the turn called.";
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

@@ -132,6 +132,7 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "decisions.features.memory_index" => "Topic index matching",
         "decisions.features.skill_candidate" => "Skill draft checks",
         "decisions.features.browser" => "Browser driving",
+        "decisions.features.task_outcome" => "Turn outcome labels",
         "decisions.thresholds.permission_flag" => "Permission warning",
         "decisions.thresholds.auto_flag" => "Auto escalation",
         "decisions.thresholds.content_injection" => "Injection attempt",

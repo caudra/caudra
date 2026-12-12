@@ -125,24 +125,32 @@ fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result
     Ok(())
 }
 
-fn speed_settings(startup: &Startup) -> Result<(bool, Duration)> {
+fn measurement_settings(startup: &Startup) -> Result<(bool, Duration, bool)> {
     let models = layer_global_settings(startup, |_| Ok(None))?
         .models
         .resolve()?;
-    Ok((models.measure_speed, models.speed_half_life()))
+    Ok((
+        models.measure_speed,
+        models.speed_half_life(),
+        models.measure_efficiency,
+    ))
 }
 
-/// Times every model response this process streams, unless the global
-/// `[models] measure_speed` is off.
-fn install_speed_models(startup: &Startup, storage: StateDir) {
-    let (enabled, half_life) = match speed_settings(startup) {
+/// Times every model response this process streams and records every turn
+/// it finishes, unless the global `[models] measure_speed` or
+/// `measure_efficiency` is off.
+fn install_measurements(startup: &Startup, storage: StateDir) {
+    let (speed, half_life, efficiency) = match measurement_settings(startup) {
         Ok(settings) => settings,
         Err(error) => {
-            tracing::warn!(%error, "model speeds not measured: global settings unreadable");
+            tracing::warn!(%error, "models not measured: global settings unreadable");
             return;
         }
     };
-    if let Err(error) = SpeedModels::new(storage, half_life, enabled).install() {
+    if efficiency {
+        caudra_agent::efficiency::install(storage.clone());
+    }
+    if let Err(error) = SpeedModels::new(storage, half_life, speed).install() {
         tracing::warn!(%error, "model speeds not measured: no thread to fit them");
     }
 }
@@ -684,7 +692,7 @@ pub fn dispatch(
             tracing::warn!(%error, "shell commands ignore the hub's own choice of entry per name");
         }
         if !cli.ephemeral {
-            install_speed_models(&cli.startup, storage);
+            install_measurements(&cli.startup, storage);
         }
     }
     apply_credential_overrides(&cli.credentials)?;

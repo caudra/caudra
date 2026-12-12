@@ -837,6 +837,13 @@ version = 13
 # Type: bool.
 # measure_speed = true
 
+# Record what each turn spent and how it ended, for the Efficiency view of the
+# Usage page. Caudra keeps token counts, costs, step and tool counts, never the
+# text, in the state database. When off, nothing is recorded. Takes effect
+# after a restart.
+# Type: bool.
+# measure_efficiency = true
+
 # Days until a timed response counts half as much toward a model's measured
 # speed. A shorter half-life follows a server that got faster or slower sooner.
 # Takes effect after a restart.
@@ -1334,6 +1341,16 @@ version = 13
 # enforce.
 # Type: string.
 # browser = "enforce"
+
+# Label finished turns for the Efficiency view of the Usage page: what the next
+# prompt was (a new request, a correction, a continuation or an acceptance),
+# how the turn ended, what kind of work it was, and how big. Labels go out in
+# the background once a turn's task can close, never while a turn runs.
+# `shadow` only logs them. Needs `[models] measure_efficiency`. Sends redacted
+# excerpts of the prompt, the final reply and the next prompt, and the names of
+# the tools the turn called. Modes: off, shadow, enforce.
+# Type: string.
+# task_outcome = "off"
 
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,

@@ -91,11 +91,11 @@ const ALL = "*"
 const UNLISTED_PATH = "\n"
 const TOGGLE_ITEM = "px-2.5 pointer-coarse:min-h-11"
 
-type Change = (changes: Partial<UsageSearch>, replace?: boolean) => void
+export type Change = (changes: Partial<UsageSearch>, replace?: boolean) => void
 
 /** The usage page's search, and a change of it that leaves the rest of the address, such as the Docs panel, as it is.
  * Each change is a new history entry, so Back shows the view before it, unless it `replace`s the current one. */
-function useUsageAddress(): { search: UsageSearch; change: Change } {
+export function useUsageAddress(): { search: UsageSearch; change: Change } {
   const router = useRouter()
   const raw = useRouterState({ select: (state) => state.location.search })
   const change: Change = (changes, replace = false) => void router.navigate({ to: ".", search: (previous: Record<string, unknown>) => scopedSearch({ ...scopedSearch(previous), ...changes }), replace })

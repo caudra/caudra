@@ -3,23 +3,26 @@ import { useRouter, useRouterState } from "@tanstack/react-router"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { PageHeader } from "#web/fleet/layout"
 import { useNodeParam } from "#web/router"
+import { EfficiencyView } from "#web/usage/efficiency-view"
 import { UsageView } from "#web/usage/usage-view"
 import { SpeedView } from "#web/usage/speed-view"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { DEFAULT_VIEW, validateUsageSearch, VIEWS, type View } from "@/usage/query"
 import { USAGE, USAGE_DETAIL } from "@/usage/text"
+
+const VIEW_LABELS: Record<View, string> = { spend: "Spend", speed: "Speed", efficiency: "Efficiency" }
 
 function UsageViews({ only }: { only?: NodeId }) {
   const router = useRouter()
-  const speed = useRouterState({ select: (state) => state.location.search.view === "speed" })
+  const view = useRouterState({ select: (state) => validateUsageSearch(state.location.search).view ?? DEFAULT_VIEW })
   return (
     <div className="flex min-w-0 flex-col gap-4">
-      <ToggleGroup type="single" variant="outline" size="sm" spacing={0} aria-label="Usage view" value={speed ? "speed" : "spend"} onValueChange={(value) => {
-        if (value) void router.navigate({ to: ".", search: (previous) => ({ ...previous, view: value === "speed" ? "speed" : undefined }) })
+      <ToggleGroup type="single" variant="outline" size="sm" spacing={0} aria-label="Usage view" value={view} onValueChange={(value) => {
+        if (value) void router.navigate({ to: ".", search: (previous) => ({ ...previous, view: value === DEFAULT_VIEW ? undefined : value as View }) })
       }}>
-        <ToggleGroupItem value="spend" className="px-3 pointer-coarse:min-h-11">Spend</ToggleGroupItem>
-        <ToggleGroupItem value="speed" className="px-3 pointer-coarse:min-h-11">Speed</ToggleGroupItem>
+        {VIEWS.map((shown) => <ToggleGroupItem key={shown} value={shown} className="px-3 pointer-coarse:min-h-11">{VIEW_LABELS[shown]}</ToggleGroupItem>)}
       </ToggleGroup>
-      {speed ? <SpeedView only={only} /> : <UsageView only={only} />}
+      {view === "speed" ? <SpeedView only={only} /> : view === "efficiency" ? <EfficiencyView only={only} /> : <UsageView only={only} />}
     </div>
   )
 }

@@ -67,6 +67,7 @@ pub mod context;
 pub mod decisions;
 pub mod diff;
 pub mod editable_queue;
+pub mod efficiency;
 pub mod embeddings;
 pub mod env_report;
 pub mod lent_env;
