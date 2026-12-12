@@ -605,6 +605,42 @@ pub struct HubProviderAccount {
     pub provider: String,
     pub provider_account: String,
     pub kind: HubProviderAccountKind,
+    /// An opaque digest that stays with the account when the hub renames
+    /// it and tells nothing of its secret, so a node follows the rename.
+    /// None for a keyless provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+impl HubProviderAccount {
+    /// `(from, to)` for each account of `before` that `after` lists under
+    /// another name: the one account of `after` new under its name with
+    /// the same provider, kind and origin, which no other leaver of
+    /// `before` shares.
+    pub fn renames<'a>(before: &'a [Self], after: &'a [Self]) -> Vec<(&'a Self, &'a Self)> {
+        let named = |list: &[Self], held: &Self| {
+            list.iter().any(|listed| {
+                listed.provider == held.provider && listed.provider_account == held.provider_account
+            })
+        };
+        let left: Vec<&Self> = before.iter().filter(|held| !named(after, held)).collect();
+        let arrived: Vec<&Self> = after.iter().filter(|held| !named(before, held)).collect();
+        let same = |left: &Self, arrived: &Self| {
+            left.origin.is_some()
+                && left.origin == arrived.origin
+                && left.provider == arrived.provider
+                && left.kind == arrived.kind
+        };
+        left.iter()
+            .filter_map(|from| {
+                let mut matches = arrived.iter().filter(|to| same(from, to));
+                let to = matches.next()?;
+                let alone = matches.next().is_none()
+                    && left.iter().filter(|other| same(other, to)).count() == 1;
+                alone.then_some((*from, *to))
+            })
+            .collect()
+    }
 }
 
 /// A custom provider the hub defines, which a node it lends the provider's
@@ -1863,15 +1899,22 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, Hello, INVALID_MOVE_RESULT,
-        LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message, MoveOutcome, MoveRefusal, MoveWhen,
-        PUNCH_FEATURE, PUNCH_KEY_BYTES, Policy, ProcessKind, PunchKey,
+        Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, Hello, HubProviderAccount,
+        HubProviderAccountKind, INVALID_MOVE_RESULT, LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE,
+        Message, MoveOutcome, MoveRefusal, MoveWhen, PUNCH_FEATURE, PUNCH_KEY_BYTES, Policy,
+        ProcessKind, PunchKey,
     };
     use crate::{
         CloseCode, LinkError, Management, NodeIdentity, WIRE_VERSION, identity::random_id,
     };
 
     const SESSION: &str = "session";
+    const PROVIDER: &str = "anthropic";
+    const WORK: &str = "work";
+    const TEAM: &str = "team";
+    const SPARE: &str = "spare";
+    const ORIGIN: &str = "4b1d";
+    const OTHER_ORIGIN: &str = "9c2e";
     const DEADLINE_MS: Counter = Counter(1_800_000_000_000);
     const HOLDER_EPOCH: Counter = Counter(42);
     const WRITE_VERSION: i64 = 17;
@@ -2233,5 +2276,34 @@ mod tests {
 
         assert!(!shown.contains(&BASE64_URL_SAFE_NO_PAD.encode(key.bytes())));
         assert!(!shown.contains(&format!("{:?}", key.bytes())));
+    }
+    fn lent(name: &str, origin: Option<&str>) -> HubProviderAccount {
+        HubProviderAccount {
+            provider: PROVIDER.to_owned(),
+            provider_account: name.to_owned(),
+            kind: HubProviderAccountKind::Subscription,
+            origin: origin.map(str::to_owned),
+        }
+    }
+
+    /// A name that left and one that arrived with the same origin are a
+    /// rename, unless no origin or more than one account names it.
+    #[test_case(vec![lent(WORK, Some(ORIGIN))], vec![lent(TEAM, Some(ORIGIN))], &[(WORK, TEAM)] ; "renamed")]
+    #[test_case(vec![lent(WORK, Some(ORIGIN))], vec![lent(TEAM, Some(OTHER_ORIGIN))], &[] ; "another_account")]
+    #[test_case(vec![lent(WORK, None)], vec![lent(TEAM, None)], &[] ; "no_origin")]
+    #[test_case(vec![lent(WORK, Some(ORIGIN))], vec![lent(WORK, Some(ORIGIN)), lent(TEAM, Some(ORIGIN))], &[] ; "kept")]
+    #[test_case(vec![lent(WORK, Some(ORIGIN))], vec![lent(TEAM, Some(ORIGIN)), lent(SPARE, Some(ORIGIN))], &[] ; "two_arrivals")]
+    #[test_case(vec![lent(WORK, Some(ORIGIN)), lent(SPARE, Some(ORIGIN))], vec![lent(TEAM, Some(ORIGIN))], &[] ; "two_leavers")]
+    fn a_rename_is_one_origin_under_a_new_name(
+        before: Vec<HubProviderAccount>,
+        after: Vec<HubProviderAccount>,
+        expected: &[(&str, &str)],
+    ) {
+        let renames: Vec<(&str, &str)> = HubProviderAccount::renames(&before, &after)
+            .into_iter()
+            .map(|(from, to)| (from.provider_account.as_str(), to.provider_account.as_str()))
+            .collect();
+
+        assert_eq!(renames, expected);
     }
 }

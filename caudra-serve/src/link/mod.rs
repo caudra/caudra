@@ -67,7 +67,7 @@ use caudra_agent::library::{LibraryListener, LibraryRoots, listen};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome, LeaseResource,
+    HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome, LeaseResource,
     MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PROJECTS_FEATURE,
     PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell,
     StatusSubagent,
@@ -2402,12 +2402,21 @@ pub(crate) fn duration_ms(duration: Duration) -> u64 {
 /// What a node hears as what the hub lends it moves from `before` to
 /// `after`: first the withdrawal of each lease of a provider account or endpoint
 /// key it lost or whose key the hub replaced, then the new list when it
-/// changed.
+/// changed. A provider account renamed with its key kept stays lent, as the
+/// node takes its lease over to the new name.
 fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
+    let key_of = |held: &HubProviderAccount| (held.provider.clone(), held.provider_account.clone());
+    let renamed = HubProviderAccount::renames(&before.provider_accounts, &after.provider_accounts);
     let provider_accounts = before.provider_accounts.iter().filter_map(|held| {
-        let key = (held.provider.clone(), held.provider_account.clone());
-        (!after.provider_accounts.contains(held) || after.keys.get(&key) != before.keys.get(&key))
-            .then_some(key)
+        let key = key_of(held);
+        let kept = match renamed.iter().find(|(from, _)| *from == held) {
+            Some((_, to)) => after.keys.get(&key_of(to)) == before.keys.get(&key),
+            None => {
+                after.provider_accounts.contains(held)
+                    && after.keys.get(&key) == before.keys.get(&key)
+            }
+        };
+        (!kept).then_some(key)
     });
     let endpoints = before.endpoints.iter().filter_map(|held| {
         let key = (held.class.as_str().to_owned(), held.name.clone());

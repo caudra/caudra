@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use caudra_config::providers::{PROVIDERS_FILE, ProviderAccountDef, ProviderDef, ProvidersFile};
 use caudra_link::control::{
     HubProviderAccount, HubProviderAccountKind as WireKind, LeaseGrant, LeaseOutcome,
-    Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
+    LeaseResource, Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
 };
 use caudra_link::{HubTrust, Management};
 use caudra_providers::provider_accounts::hub::{HubLeases as _, Lease};
@@ -47,11 +47,12 @@ use crate::instance::SERVE_DIRECTORY;
 use crate::link::NodeDeadlines;
 use crate::link::hub_leases::HubLeases;
 use crate::link::hub_provider_accounts::{
-    Assignment, HubProviderAccountsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, NODES_AT_ONCE,
-    NodeReading, ask_each, fits, lend, lent_to, lessees, managed_in,
+    Assignment, HubProviderAccountsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending,
+    NODES_AT_ONCE, NodeReading, ask_each, fits, lend, lent_to, lessees, managed_in,
 };
 use crate::link::hub_providers::tests::{NINFER, NINFER_WINDOW, ninfer, told};
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
+use crate::link::lending_changes;
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
 use crate::manage::provider_accounts::{
@@ -70,6 +71,8 @@ pub(super) const SPARE: &str = "spare";
 pub(super) const ACCESS: &str = "sk-ant-oat-canary-access";
 pub(super) const REFRESH: &str = "sk-ant-ort-canary-refresh";
 pub(super) const KEY: &str = "sk-or-canary-key";
+const MOVED_KEY: &str = "sk-or-canary-moved-key";
+const ORIGIN: &str = "4b1d";
 const CREATED_AT: u64 = 1_767_225_600_000;
 const STALE_REVISION: &str = "\"41\"";
 const PROVIDER_ACCOUNTS_FIELD: &str = "provider_accounts";
@@ -653,6 +656,37 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_provider_accounts_unlease
     );
 }
 
+/// A provider account the hub renamed keeps its lease, which the node takes
+/// over to the new name, unless its key was replaced too.
+#[test_case(KEY, false ; "same_key")]
+#[test_case(MOVED_KEY, true ; "replaced_key")]
+fn a_renamed_provider_account_is_revoked_only_with_a_new_key(key: &str, revoked: bool) {
+    let lending = |name: &str, key: &str| Lending {
+        provider_accounts: vec![HubProviderAccount {
+            provider: KEY_PROVIDER.to_owned(),
+            provider_account: name.to_owned(),
+            kind: WireKind::ApiKey,
+            origin: Some(ORIGIN.to_owned()),
+        }],
+        keys: [((KEY_PROVIDER.to_owned(), name.to_owned()), key.to_owned())].into(),
+        ..Lending::default()
+    };
+    let after = lending(SPARE, key);
+
+    let told = lending_changes(&lending(WORK, KEY), &after);
+
+    let revoke = ControlMessage::LeaseRevoked {
+        resource: LeaseResource::ProviderAccount,
+        provider: KEY_PROVIDER.to_owned(),
+        name: WORK.to_owned(),
+    };
+    let expected = match revoked {
+        true => vec![revoke, after.told()],
+        false => vec![after.told()],
+    };
+    assert_eq!(told, expected);
+}
+
 /// A node upgraded from a build that kept its list under an earlier name
 /// still lists what its hub gave it.
 #[test_case(RETIRED_NODE_FILE ; "credentials")]
@@ -991,6 +1025,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
                 provider: held.provider,
                 provider_account: held.provider_account.to_string(),
                 kind: WireKind::ApiKey,
+                origin: None,
             })
             .collect(),
         providers: Vec::new(),

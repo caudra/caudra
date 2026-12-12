@@ -39,6 +39,7 @@ use crate::providers::{custom, dynamic};
 type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
 
 const NO_HUB: &str = "no hub lends this server";
+const ORIGIN_DOMAIN: &[u8] = b"caudra hub provider account origin\0";
 const NOT_LEASABLE: &str = "a hub lends a Copilot account only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
 
 /// How a hub provider account signs in, which is all a node learns of it before a
@@ -62,6 +63,8 @@ pub struct VaultProviderAccount {
     /// A digest of an API key and its host, which moves when the key is
     /// replaced, so the hub withdraws what it lent of the old one.
     pub key_digest: Option<String>,
+    /// What stays the same when the account is renamed: [`origin`].
+    pub origin: Option<String>,
     /// Whether the hub may lend it at all.
     pub leasable: bool,
 }
@@ -193,6 +196,18 @@ pub struct HubAssignment {
     pub provider: String,
     pub provider_account: ProviderAccountName,
     pub kind: HubProviderAccountKind,
+}
+
+/// The hub `hub` renamed its `provider` account `from`, which it lends this
+/// node, to `to`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubRename {
+    pub hub: String,
+    pub provider: String,
+    pub from: ProviderAccountName,
+    pub to: ProviderAccountName,
+    /// The name this process's pool gave `from`, while it was loaded.
+    pub slot: Option<ProviderAccountName>,
 }
 
 /// What a hub lent for one of its provider accounts: an access token without the
@@ -484,6 +499,7 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultProviderAccount>, AgentError> {
             provider_account: provider_account.clone(),
             kind: HubProviderAccountKind::Keyless,
             key_digest: None,
+            origin: None,
             leasable: true,
         }));
     }
@@ -502,6 +518,7 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultProviderAccount>, AgentError> {
             };
             listed.push(VaultProviderAccount {
                 leasable: leasable(&provider, &stored.secret),
+                origin: Some(origin(&provider, stored.created_at, key_digest.as_deref())),
                 provider: provider.clone(),
                 provider_account,
                 kind,
@@ -510,6 +527,21 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultProviderAccount>, AgentError> {
         }
     }
     Ok(listed)
+}
+
+/// A digest of what a rename keeps of a stored provider account of
+/// `provider`: when it first signed in, and `key_digest` for a key, which
+/// tells two keys saved at once apart. A node matches it to follow a rename.
+fn origin(provider: &str, created_at: u64, key_digest: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ORIGIN_DOMAIN);
+    hasher.update(provider.as_bytes());
+    hasher.update([0]);
+    hasher.update(created_at.to_be_bytes());
+    if let Some(key_digest) = key_digest {
+        hasher.update(key_digest.as_bytes());
+    }
+    hex(hasher)
 }
 
 /// A digest of `key` for `host`, which moves when the key is replaced and
@@ -521,6 +553,10 @@ pub fn key_digest(key: &str, host: Option<&str>) -> String {
         hasher.update([0]);
         hasher.update(host.as_bytes());
     }
+    hex(hasher)
+}
+
+fn hex(hasher: Sha256) -> String {
     hasher
         .finalize()
         .iter()

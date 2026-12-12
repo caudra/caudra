@@ -16,19 +16,19 @@ use std::time::{Duration, Instant};
 use caudra_config::providers::{
     ProviderAccountDef, ProviderDef, ProvidersConfig, QuotaWindowName, SwitchStrategy, SwitchingDef,
 };
-use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::provider_accounts::{
     AccountIdentity, PendingRename, ProviderAccountId, ProviderAccountName,
     ProviderAccountSelection, SavedSelection, StoredProviderAccount, StoredProviderAccountHealth,
     StoredSecret, list_provider_accounts, list_providers_with_accounts,
     lock_provider_account_edits, pending_provider_account_rename, persist_saved_selection,
-    read_saved_selection, save_provider_account_health,
+    read_saved_selection, rename_provider_account_history, save_provider_account_health,
 };
-use tracing::warn;
+use caudra_storage::{StateDir, StorageError};
+use tracing::{info, warn};
 
 use super::health::{HealthBook, QuotaSource};
-use super::hub::{HubAssignment, HubProviderAccountKind, Lease, hub_leases};
+use super::hub::{HubAssignment, HubProviderAccountKind, HubRename, Lease, hub_leases};
 use super::manage::{PoolChangeError, finish_stopped_rename};
 use super::policy::{
     Candidate, Lineage, PolicyInput, Selection, Strategy, Thresholds, Unusable, assess, next_up,
@@ -708,13 +708,7 @@ fn resolve(
         SavedSelection::Hub {
             hub,
             provider_account,
-        } => provider_accounts
-            .iter()
-            .find(|slot| {
-                slot.hub.as_ref().is_some_and(|lent| {
-                    lent.hub == hub && lent.provider_account == provider_account
-                })
-            })
+        } => lent_slot(provider_accounts, &hub, &provider_account)
             .map_or(ProviderAccountSelection::Auto, |slot| {
                 ProviderAccountSelection::Pinned(slot.name.clone())
             }),
@@ -986,14 +980,7 @@ fn add_hub_slots(
     held: impl Fn(&HubAssignment) -> Option<Lease>,
 ) {
     for assignment in assigned {
-        let Some(name) = (1..=MAX_HUB_NAME_TRIES)
-            .map(|number| match number {
-                1 => format!("{}{HUB_SUFFIX}", assignment.provider_account),
-                _ => format!("{}{HUB_SUFFIX}-{number}", assignment.provider_account),
-            })
-            .filter_map(|name| ProviderAccountName::new(name).ok())
-            .find(|name| Some(name) != own_pin && slots.iter().all(|slot| &slot.name != name))
-        else {
+        let Some(name) = free_hub_name(&assignment.provider_account, own_pin, slots) else {
             warn!(provider = slug, provider_account = %assignment.provider_account, "left out a hub provider account with no free name");
             continue;
         };
@@ -1025,6 +1012,130 @@ fn add_hub_slots(
             }),
         });
     }
+}
+
+/// The name a slot of the hub's provider account `name` takes among `slots`:
+/// the hub's own name with [`HUB_SUFFIX`], and a number when another slot or
+/// `own_pin` has it.
+fn free_hub_name(
+    name: &ProviderAccountName,
+    own_pin: Option<&ProviderAccountName>,
+    slots: &[ProviderAccountSlot],
+) -> Option<ProviderAccountName> {
+    (1..=MAX_HUB_NAME_TRIES)
+        .map(|number| match number {
+            1 => format!("{name}{HUB_SUFFIX}"),
+            _ => format!("{name}{HUB_SUFFIX}-{number}"),
+        })
+        .filter_map(|name| ProviderAccountName::new(name).ok())
+        .find(|name| Some(name) != own_pin && slots.iter().all(|slot| &slot.name != name))
+}
+
+fn lent_slot<'a>(
+    slots: &'a [ProviderAccountSlot],
+    hub: &str,
+    name: &ProviderAccountName,
+) -> Option<&'a ProviderAccountSlot> {
+    slots.iter().find(|slot| {
+        slot.hub
+            .as_ref()
+            .is_some_and(|lent| lent.hub == hub && lent.provider_account == *name)
+    })
+}
+
+/// The name this process's pool of `provider` gives the hub `hub`'s
+/// provider account `name`, while the pool is loaded.
+pub fn lent_slot_name(
+    provider: &str,
+    hub: &str,
+    name: &ProviderAccountName,
+) -> Option<ProviderAccountName> {
+    let state = POOLS.lock().unwrap().get(provider).cloned()?;
+    lent_slot(&state.snapshot().provider_accounts, hub, name).map(|slot| slot.name.clone())
+}
+
+/// Follows `rename` on this node: a pin of the hub's account moves to its
+/// new name, and the quota readings, spend and switches kept under the
+/// name of its slot here, with this process's conversations on it, move to
+/// the name its slot has now. Blocks on storage.
+pub fn follow_hub_rename(rename: &HubRename) {
+    let HubRename {
+        hub,
+        provider,
+        from,
+        to,
+        ..
+    } = rename;
+    let storage = registry_storage();
+    if let Some(dir) = &storage
+        && let Err(error) = repin_hub_provider_account(dir, rename)
+    {
+        warn!(%provider, %hub, %from, %to, %error, "could not move a pin of a hub's renamed provider account");
+    }
+    let Ok(state) = slug_state(provider) else {
+        return;
+    };
+    let Some((before, after)) = renamed_slot(&state.snapshot().provider_accounts, rename) else {
+        return;
+    };
+    follow_rename(provider, &before, &after);
+    let Some(dir) = &storage else {
+        return;
+    };
+    match rename_provider_account_history(dir, provider, before.as_str(), after.as_str()) {
+        Ok(moved) => info!(
+            %provider,
+            %hub,
+            %from,
+            %to,
+            health = moved.health,
+            usage_buckets = moved.usage_buckets,
+            switches = moved.switches,
+            cache_warm_episodes = moved.cache_warm_episodes,
+            "followed a hub's rename of a provider account it lends"
+        ),
+        Err(error) => {
+            warn!(%provider, %hub, %from, %to, %error, "could not move the history of a hub's renamed provider account");
+        }
+    }
+}
+
+/// The name the slot of `rename`'s account had among `slots` and has now,
+/// while they differ. A pool not loaded before names the old slot as it
+/// would among the others.
+fn renamed_slot(
+    slots: &[ProviderAccountSlot],
+    rename: &HubRename,
+) -> Option<(ProviderAccountName, ProviderAccountName)> {
+    let after = lent_slot(slots, &rename.hub, &rename.to)?.name.clone();
+    let before = rename.slot.clone().or_else(|| {
+        let others: Vec<ProviderAccountSlot> = slots
+            .iter()
+            .filter(|other| other.name != after)
+            .cloned()
+            .collect();
+        free_hub_name(&rename.from, None, &others)
+    })?;
+    (before != after).then_some((before, after))
+}
+
+fn repin_hub_provider_account(dir: &StateDir, rename: &HubRename) -> Result<(), StorageError> {
+    let _edits = lock_provider_account_edits(dir)?;
+    let pinned = SavedSelection::Hub {
+        hub: rename.hub.clone(),
+        provider_account: rename.from.clone(),
+    };
+    if read_saved_selection(dir, &rename.provider) != pinned {
+        return Ok(());
+    }
+    persist_saved_selection(
+        dir,
+        &rename.provider,
+        &SavedSelection::Hub {
+            hub: rename.hub.clone(),
+            provider_account: rename.to.clone(),
+        },
+    )
 }
 
 /// Whether a pool that takes only `allowed` sources, or every source
@@ -1671,6 +1782,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -1688,6 +1800,7 @@ mod tests {
     const HUB: &str = "hub-node-id";
     const WORK_HUB: &str = "work-hub";
     const WORK_HUB_NUMBERED: &str = "work-hub-2";
+    const TEAM_HUB: &str = "team-hub";
     const EVERY_LEND_ONLY: &str = "every test-provider account here is lend only";
     const NO_CREDENTIALS: &str = "no saved credentials for 'test-provider'";
 
@@ -2156,6 +2269,65 @@ mod tests {
         assert_eq!(now.as_str(), WORK_HUB_NUMBERED);
         let slot = after.iter().find(|slot| slot.name == now).unwrap();
         assert!(slot.hub.is_some());
+    }
+
+    fn hub_rename(to: &str, slot: Option<&str>) -> HubRename {
+        let name = |name: &str| ProviderAccountName::new(name).unwrap();
+        HubRename {
+            hub: HUB.to_owned(),
+            provider: SLUG.to_owned(),
+            from: name(WORK),
+            to: name(to),
+            slot: slot.map(name),
+        }
+    }
+
+    /// A hub's rename moves the slot from the name the loaded pool gave it,
+    /// or else the name it would have had among the others, to the name it
+    /// has now, and a rename of an account the pool does not list moves none.
+    #[test_case(&[PERSONAL], TEAM, None, Some((WORK_HUB, TEAM_HUB)) ; "named_as_it_would_be")]
+    #[test_case(&[PERSONAL, WORK_HUB], TEAM, None, Some((WORK_HUB_NUMBERED, TEAM_HUB)) ; "numbered_as_it_would_be")]
+    #[test_case(&[PERSONAL], TEAM, Some(WORK_HUB_NUMBERED), Some((WORK_HUB_NUMBERED, TEAM_HUB)) ; "named_as_the_pool_had_it")]
+    #[test_case(&[PERSONAL], BOB, None, None ; "not_listed")]
+    fn a_hub_rename_moves_its_slot(
+        local: &[&str],
+        to: &str,
+        slot: Option<&str>,
+        expected: Option<(&str, &str)>,
+    ) {
+        let mut slots: Vec<ProviderAccountSlot> =
+            local.iter().map(|name| key_slot(name, OTHER_KEY)).collect();
+        add_hub_slots(
+            &mut slots,
+            SLUG,
+            &[assignment(TEAM, HubProviderAccountKind::ApiKey)],
+            None,
+            lent_key,
+        );
+
+        let moved = renamed_slot(&slots, &hub_rename(to, slot));
+
+        assert_eq!(
+            moved
+                .as_ref()
+                .map(|(before, after)| (before.as_str(), after.as_str())),
+            expected
+        );
+    }
+
+    /// A pin of the hub's renamed account follows it, and any other pin
+    /// stays.
+    #[test_case(SavedSelection::Hub { hub: HUB.to_owned(), provider_account: ProviderAccountName::new(WORK).unwrap() }, SavedSelection::Hub { hub: HUB.to_owned(), provider_account: ProviderAccountName::new(TEAM).unwrap() } ; "the_renamed_account")]
+    #[test_case(SavedSelection::Hub { hub: HUB.to_owned(), provider_account: ProviderAccountName::new(PERSONAL).unwrap() }, SavedSelection::Hub { hub: HUB.to_owned(), provider_account: ProviderAccountName::new(PERSONAL).unwrap() } ; "another_hub_account")]
+    #[test_case(SavedSelection::Own(ProviderAccountSelection::Pinned(ProviderAccountName::new(WORK).unwrap())), SavedSelection::Own(ProviderAccountSelection::Pinned(ProviderAccountName::new(WORK).unwrap())) ; "an_own_account_of_the_same_name")]
+    fn a_hub_rename_moves_only_its_own_pin(saved: SavedSelection, expected: SavedSelection) {
+        let state = TempDir::new().unwrap();
+        let dir = StateDir::from_path(state.path().to_path_buf());
+        persist_saved_selection(&dir, SLUG, &saved).unwrap();
+
+        repin_hub_provider_account(&dir, &hub_rename(TEAM, None)).unwrap();
+
+        assert_eq!(read_saved_selection(&dir, SLUG), expected);
     }
 
     /// A local pin keeps its name from a hub provider account, so the hub provider account

@@ -29,10 +29,11 @@ use caudra_link::control::{
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
 use caudra_providers::provider_accounts::hub::{
-    self, CustomProvider, HubAssignment, HubProviderAccountKind, Lease, Lent, LentEndpoints,
-    LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers, names_own_provider,
+    self, CustomProvider, HubAssignment, HubProviderAccountKind, HubRename, Lease, Lent,
+    LentEndpoints, LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers,
+    names_own_provider,
 };
-use caudra_providers::provider_accounts::invalidate;
+use caudra_providers::provider_accounts::{follow_hub_rename, invalidate, lent_slot_name};
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::paths::config_dir_path;
@@ -316,6 +317,47 @@ impl Leasing {
         due
     }
 
+    /// What `told`, what `hub` tells now in `tenure`, renamed of what it
+    /// told before in that tenure, with the lease of each old name taken
+    /// over to the new one, as the hub keeps lending the same secret.
+    fn renames(
+        &mut self,
+        hub: &str,
+        tenure: Option<&Locator>,
+        told: &[HubProviderAccount],
+    ) -> Vec<HubRename> {
+        let Some(before) = self
+            .assigned
+            .get(hub)
+            .filter(|before| Some(&before.tenure) == tenure)
+        else {
+            return Vec::new();
+        };
+        let renames: Vec<HubRename> = HubProviderAccount::renames(&before.provider_accounts, told)
+            .into_iter()
+            .filter_map(|(from, to)| {
+                let from_name = ProviderAccountName::new(from.provider_account.as_str()).ok()?;
+                Some(HubRename {
+                    hub: hub.to_owned(),
+                    provider: from.provider.clone(),
+                    slot: lent_slot_name(&from.provider, hub, &from_name),
+                    from: from_name,
+                    to: ProviderAccountName::new(to.provider_account.as_str()).ok()?,
+                })
+            })
+            .collect();
+        for rename in &renames {
+            let key = |name: &ProviderAccountName| {
+                (hub.to_owned(), rename.provider.clone(), name.to_string())
+            };
+            if let Some(held) = self.held.remove(&key(&rename.from)) {
+                self.held.insert(key(&rename.to), held);
+            }
+            tracing::info!(%hub, provider = %rename.provider, from = %rename.from, to = %rename.to, "following a hub's rename of a provider account it lends");
+        }
+        renames
+    }
+
     /// Whether `hub` told its provider accounts, endpoints, or MCP servers in
     /// `tenure`.
     fn told_in(&self, hub: &str, tenure: &Locator) -> bool {
@@ -559,7 +601,7 @@ impl HubLeases {
         let (taken, refused) = screen(defined);
         let (lent, refused_endpoints) = screen_endpoints(endpoints);
         let mcp = McpScreen::of(mcp);
-        let (providers, control, asking, answer) = {
+        let (providers, control, asking, answer, renames) = {
             let mut leasing = self.leasing();
             let mcp_before = leasing.mcp_servers().to_vec();
             let tenure = self
@@ -631,6 +673,7 @@ impl HubLeases {
                     .iter()
                     .any(|(class, name, _)| class == provider && name == provider_account)
             };
+            let renames = leasing.renames(hub, tenure.as_ref(), &provider_accounts);
             providers.extend(leasing.withdraw(hub, |provider, provider_account| {
                 !kept(provider, provider_account)
             }));
@@ -684,7 +727,9 @@ impl HubLeases {
                         hub.to_owned(),
                         provider.clone(),
                         provider_account.clone(),
-                    ))
+                    )) || renames.iter().any(|renamed| {
+                        renamed.provider == *provider && renamed.to.as_str() == provider_account
+                    })
                 })
                 .collect();
             match &tenure {
@@ -723,9 +768,10 @@ impl HubLeases {
                 leasing.links.get(hub).map(|(_, control)| control.clone()),
                 asking,
                 answer,
+                renames,
             )
         };
-        refresh_pools(providers);
+        refresh_pools_following(renames, providers);
         let Some(control) = control else {
             return;
         };
@@ -1225,7 +1271,13 @@ fn millis(duration: Duration) -> u64 {
 /// provider instances built with what was withdrawn, off the caller's
 /// thread since it reads storage, and with or without a runtime, as a
 /// link's end may come while the runtime stops.
-fn refresh_pools(mut providers: HashSet<String>) {
+fn refresh_pools(providers: HashSet<String>) {
+    refresh_pools_following(Vec::new(), providers);
+}
+
+/// Follows each of `renames` on this node, then makes `providers`' pools
+/// read what the hub lends again, off the caller's thread.
+fn refresh_pools_following(renames: Vec<HubRename>, mut providers: HashSet<String>) {
     providers.retain(|provider| ModelClass::of(provider).is_none());
     if providers.is_empty() {
         return;
@@ -1233,6 +1285,9 @@ fn refresh_pools(mut providers: HashSet<String>) {
     let spawned = thread::Builder::new()
         .name(REFRESH_THREAD.to_owned())
         .spawn(move || {
+            for rename in &renames {
+                follow_hub_rename(rename);
+            }
             for provider in providers {
                 invalidate(Some(&provider));
             }
@@ -1678,6 +1733,7 @@ mod tests {
     const PROVIDER: &str = "openrouter";
     const WORK: &str = "work";
     const SPARE: &str = "spare";
+    const ORIGIN_SUFFIX: &str = "-origin";
     const KEY: &str = "sk-canary-key";
     const REQUEST: &str = "request-one";
     const NOW_MS: u64 = 1_800_000_000_000;
@@ -1903,6 +1959,7 @@ mod tests {
             provider: PROVIDER.to_owned(),
             provider_account: name.to_owned(),
             kind: WireKind::ApiKey,
+            origin: Some(format!("{name}{ORIGIN_SUFFIX}")),
         }
     }
 
@@ -1942,6 +1999,7 @@ mod tests {
             provider: provider.to_owned(),
             provider_account: WORK.to_owned(),
             kind: WireKind::Keyless,
+            origin: None,
         }
     }
 
@@ -2056,6 +2114,28 @@ mod tests {
 
         assert_eq!(answer.try_recv().unwrap(), withdrawn());
         assert!(!node.held());
+    }
+
+    /// A hub's rename of a provider account keeps the lease the node holds
+    /// under the new name, while another account that takes the place of
+    /// one gone, with an origin of its own, holds none.
+    #[test_case(WORK, true ; "a_rename_keeps_the_lease")]
+    #[test_case(SPARE, false ; "another_account_holds_none")]
+    fn a_renamed_provider_account_keeps_its_lease(origin_of: &str, kept: bool) {
+        let node = Node::leased();
+        let renamed = HubProviderAccount {
+            provider_account: SPARE.to_owned(),
+            ..provider_account(origin_of)
+        };
+
+        node.told(vec![renamed]);
+
+        let spare = ProviderAccountName::new(SPARE).unwrap();
+        assert!(!node.held());
+        assert_eq!(
+            node.leases.held(&node.hub, PROVIDER, &spare).is_some(),
+            kept
+        );
     }
 
     /// A grant that arrives after its provider account was withdrawn reaches neither

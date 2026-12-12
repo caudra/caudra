@@ -121,6 +121,10 @@ pub(crate) const LEASE_FAILED: &str = "failed";
 pub(crate) const LEASE_BUSY: &str = "busy";
 /// What the hub would lend does not fit in one link message.
 pub(crate) const LEASE_TOO_LARGE: &str = "too_large";
+/// How long an origin is, in [`MEASURED_ORIGIN`] digits, which [`fits`]
+/// measures each provider account with.
+const ORIGIN_LENGTH: usize = 64;
+const MEASURED_ORIGIN: &str = "0";
 /// A tenure, each as long as any other, which measures a list's message.
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
 /// How many nodes a refresh asks at once to read their quota again.
@@ -1458,6 +1462,7 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
             provider: held.provider,
             provider_account: held.provider_account.to_string(),
             kind: wire_kind(provider_account.kind),
+            origin: provider_account.origin.clone(),
         });
     }
     lending.providers = definitions(&lending.provider_accounts, &exports);
@@ -1611,6 +1616,7 @@ pub(super) fn fits(
             provider: held.provider.clone(),
             provider_account: held.provider_account.to_string(),
             kind: WireKind::Subscription,
+            origin: Some(MEASURED_ORIGIN.repeat(ORIGIN_LENGTH)),
         })
         .collect();
     let providers = definitions(&provider_accounts, exports);
@@ -2531,6 +2537,7 @@ mod tests {
             provider: provider.to_owned(),
             provider_account: PROVIDER_ACCOUNT.to_owned(),
             kind: WireKind::ApiKey,
+            origin: None,
         }
     }
 

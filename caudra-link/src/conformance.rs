@@ -121,6 +121,7 @@ const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
 const LEASED_PROVIDER: &str = "anthropic";
 const LEASED_PROVIDER_ACCOUNT: &str = "work";
+const LEASED_ORIGIN: &str = "0f3a";
 const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
 const LEASED_KEY: &str = "sk-leased-key-canary";
 const LEASED_WINDOW: &str = "5h";
@@ -1400,6 +1401,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                     provider: LEASED_PROVIDER.into(),
                     provider_account: LEASED_PROVIDER_ACCOUNT.into(),
                     kind: HubProviderAccountKind::Subscription,
+                    origin: Some(LEASED_ORIGIN.into()),
                 }],
                 providers: Vec::new(),
                 endpoints: Vec::new(),
@@ -1415,6 +1417,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                     provider: DEFINED_PROVIDER.into(),
                     provider_account: LEASED_PROVIDER_ACCOUNT.into(),
                     kind: HubProviderAccountKind::Keyless,
+                    origin: None,
                 }],
                 providers: vec![defined_provider()],
                 endpoints: vec![lent_endpoint()],
