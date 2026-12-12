@@ -461,7 +461,6 @@ pub fn generate() -> String {
     writeln!(out, "\nThe single `plan` tool reads or replaces this session's plan. Use `{{\"action\":\"read\"}}` to read it or `{{\"action\":\"write\",\"content\":\"Complete plan document\"}}` to replace it. It accepts no path, reference, or session selector and has no patch, approval, or mode-switch action. A session gets its plan the first time it enters Plan. The plan survives Implement and every mode switch, and returning to Plan revises the same document. The main agent can read and replace it in Plan and Build, subject to the selected profile and [permissions](/docs/permissions/#plan-mode). Tasks and other subagents, in the foreground or background, can only read it. Without a session plan, `/tools` and `caudra tools` list `plan` as off with the reason `{PLAN_REQUIRED}`.").unwrap();
     writeln!(out, "\nImplement and Clear-and-Implement capture the validated content before they switch to Build or clear the session. The model-visible Build request opens with \"Implement the plan from `<path>`.\" followed by the content, so implementation does not need a tool call to read the plan. A capture failure leaves the plan available and does not start implementation.").unwrap();
     writeln!(out, "\nClear-and-Implement moves the plan to the new session, and the old session keeps none. The plan keeps its path.").unwrap();
-    writeln!(out, "\nSecure plan storage currently requires a Unix client. Windows and other non-Unix clients return `UnsupportedPlatform` for secure plan storage operations.").unwrap();
     writeln!(out, "\nThe `memory` tool reads, writes, and deletes named notes. Its `view`, `zoom`, and `search` commands find the notes worth reading, as [Memory](/docs/memory/#zoom-and-search) describes. Writes replace the complete note. Workbench saves retain revision-conflict checks.").unwrap();
     write_disabling_section(&mut out);
     write_code_hosted_section(&mut out);
@@ -578,7 +577,6 @@ mod tests {
             "model-visible Build request",
             "A capture failure leaves the plan available",
             "Clear-and-Implement moves the plan to the new session",
-            "Windows and other non-Unix clients return `UnsupportedPlatform`",
             "The `memory` tool reads, writes, and deletes named notes",
             "Workbench saves retain revision-conflict checks",
         ];

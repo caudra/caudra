@@ -31,10 +31,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-#[cfg(unix)]
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
-#[cfg(not(unix))]
-use caudra_storage::{StorageError, atomic_write_permissions};
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::ORIGIN;
 use http::{HeaderMap, StatusCode};
@@ -51,8 +48,6 @@ use crate::{Ingress, Local};
 pub(crate) const CHALLENGE_PATH: &str = "/auth/challenge";
 pub(crate) const PAIRING_PATH: &str = "/api/devices/self/pairing";
 const KEY_FILE: &str = "pairing.key";
-#[cfg(not(unix))]
-const KEY_MODE: u32 = 0o600;
 const KEY_BYTES: usize = 32;
 pub(crate) const NONCE_BYTES: usize = 32;
 const SERVER_ID_BYTES: usize = 16;
@@ -84,12 +79,8 @@ type Digest = [u8; KEY_BYTES];
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PairingKeyError {
-    #[cfg(unix)]
     #[error(transparent)]
     File(#[from] PrivateFileError),
-    #[cfg(not(unix))]
-    #[error(transparent)]
-    File(#[from] StorageError),
     #[error("no secure random source: {0}")]
     Random(getrandom::Error),
     #[error(
@@ -216,7 +207,6 @@ fn random_key() -> Result<Digest, PairingKeyError> {
 
 /// The owner-only file at `path`, which refuses a link or another owner's
 /// file, written with a fresh key when it is missing.
-#[cfg(unix)]
 fn load_or_make(path: &Path) -> Result<(Vec<u8>, KeyAge), PairingKeyError> {
     let file = PrivateFile::new(path.to_owned(), KEY_BYTES)?;
     loop {
@@ -237,25 +227,6 @@ fn load_or_make(path: &Path) -> Result<(Vec<u8>, KeyAge), PairingKeyError> {
             Err(error) => return Err(error.into()),
         }
     }
-}
-
-/// The file at `path` in the state directory, which only its owner reads,
-/// written as `devices.json` is when it is missing. The serve lock keeps a
-/// second server from writing it meanwhile.
-#[cfg(not(unix))]
-fn load_or_make(path: &Path) -> Result<(Vec<u8>, KeyAge), PairingKeyError> {
-    match std::fs::read(path) {
-        Ok(data) => return Ok((data, KeyAge::Kept)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(StorageError::from(error).into()),
-    }
-    if let Some(directory) = path.parent() {
-        std::fs::create_dir_all(directory).map_err(StorageError::from)?;
-    }
-    let key = random_key()?;
-    atomic_write_permissions(path, &key, KEY_MODE)?;
-    tracing::info!(path = %path.display(), "made the device pairing key");
-    Ok((key.to_vec(), KeyAge::New))
 }
 
 fn mac(key: &[u8], fields: &[&[u8]]) -> Digest {
