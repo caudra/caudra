@@ -1177,6 +1177,31 @@ When you ask the agent to check with you before a step such as sending, buying, 
 
 Taking the tab over also ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, cancelling the call or the wait in the session, or closing the session ends the approval, and an action you approved that has not started never runs. Other sessions' `browser.status()` lists the tab as `awaiting_approval`, without its page or the action. With [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**.
 
+### Inspect network and performance
+
+The agent can debug its tabs the way you would in Chrome's DevTools. Answers come back as short summaries, with functions and elements named in the project's source files when the page ships source maps.
+
+`browser.network()` lists the requests of a tab's page, its dedicated workers, and its frames from other sites, one row per redirect hop, with status, timing, size, and cache use. A summary names failures, the slowest requests, repeated requests, and the ones that block rendering. `browser.request(id, { body: true })` adds the headers, the timing breakdown, the script that started the request, and the response body. `browser.har()` writes the requests as a HAR file. The answers mask tokens, cookies, authorization headers, and sign-in bodies as `<redacted, N chars>`. When the task needs a secret itself, the agent passes `reveal` with its reason, and the browser panel asks you to approve, as for [an action](#approve-an-action). The agent never sees requests made while you held the tab.
+
+`browser.emulate()` slows a tab's network or takes it offline, slows its CPU, or turns its cache off. The emulation ends when you take the tab over, when the agent hands it to you, and when the tab closes. CPU throttling slows the tab's whole renderer process, which other tabs may share. `browser.route({ url })` blocks, answers, or delays the tab's requests to `url`, to test how a page handles an error or a slow API. A request that the profile's [filter lists](#filter-lists) block stays blocked whatever a route says. Routes stay when you take the tab over. They end when the agent or you remove them, when they have answered the number of requests the agent set, or when the tab closes. The toolbar shows a badge while a tab emulates or has routes, and its popover clears them without taking the tab from the agent.
+
+`browser.measure({ reload: true })` records a reload and returns web vitals, the work the load cost, and its requests. For longer work, the agent starts a capture with `capture_start` and stops it with `capture_stop`:
+
+| Kind | Records | Summary |
+|------|---------|---------|
+| `cpu` | A CPU profile | The functions with the most time, split into project code, libraries, and garbage collection |
+| `trace` | A DevTools performance trace | Long tasks, forced layouts, LCP, layout shifts, and the main thread's time |
+| `heap_sampling` | Allocations | The functions that allocated the most memory still alive |
+| `coverage` | JavaScript and CSS use | Used and unused bytes per script and stylesheet |
+
+A `cpu` capture also profiles the tab's dedicated workers and frames from other sites, while `heap_sampling` and `coverage` record the page alone. Service workers and shared workers, which every tab of a site can share, stay out of the tab's requests and captures.
+
+`browser.heap_snapshot()` takes a heap snapshot, and `heap_diff` compares two, including DOM nodes that no document holds. The page freezes while the browser takes a snapshot. `browser.inspect(capture, query)` reads more of a capture, such as the callers of a function, what one long task did, or what keeps an object alive. Summaries name functions, constructors, and properties, and never quote text from the page. The files themselves hold everything the browser recorded, page text and memory included.
+
+Chromium traces a whole browser at once. A profile records one trace at a time and refuses a second one, from any project, and one while you record in the DevTools **Performance** panel. A trace file can hold the work of the profile's other tabs, tabs you hold included, but never of another profile, and `browser.save()` copies it whole.
+
+The browser keeps captures outside the project, readable only by you, up to 2 GiB per browser. It deletes each one a day after it started, and all of them when it restarts. Taking a tab over cancels its captures. `browser.save(capture, path)` copies one into the project, as for a download. **Captures** in the browser toolbar lists the project's captures with a download button, and **Open in DevTools** shows a trace in the DevTools panel.
+
 ### Filter lists
 
 Filter lists block ads and trackers in Adblock Plus syntax. An entry is `easylist`, `easyprivacy`, the `http` or `https` URL of a list, or the absolute path of a list on the server's machine. The server downloads lists through the [network proxy](/docs/cli/#network-proxies) and refreshes them every 24 hours. A local list applies again once its file changes. Filters block what a page loads and hide the elements a list names, but never the page a tab navigates to. They apply to every tab of the profile, incognito ones too. Renders, such as `render.screenshot` and pages that `webfetch` renders, run outside them.
