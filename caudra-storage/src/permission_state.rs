@@ -2186,7 +2186,10 @@ mod command_template_tests {
     use std::collections::BTreeMap;
     use test_case::test_case;
 
+    #[cfg(not(windows))]
     const WORKDIR: &str = "/project";
+    #[cfg(windows)]
+    const WORKDIR: &str = r"C:\project";
 
     fn template_rule() -> StructuredPermissionRule {
         let definition = PatternDefinition {
