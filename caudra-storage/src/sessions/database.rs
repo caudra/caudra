@@ -2171,7 +2171,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}{}{}{SPEED_SAMPLES_TABLES}{}",
+        "{SCHEMA}{usage_ledger}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}{}{}{SPEED_SAMPLES_TABLES}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -2184,9 +2184,9 @@ fn full_schema() -> String {
         crate::engine_decisions::TABLE,
         crate::goal_log::TABLES,
         crate::history_search::TABLES,
-        crate::provider_accounts::health::TABLE_V67,
-        crate::provider_account_switches::TABLE_V67,
-        crate::cache_warming::TABLES,
+        provider_account_names(crate::provider_accounts::health::TABLE_V67),
+        provider_account_names(crate::provider_account_switches::TABLE_V67),
+        provider_account_names(crate::cache_warming::TABLES),
         crate::token_calibration::TABLE,
         crate::learning::TABLES,
         crate::learning::TRANSCRIPTS,
@@ -2220,10 +2220,25 @@ fn full_schema() -> String {
             crate::memory_collections::GENERATIONS,
             crate::speed_samples::RESPONSES_COLUMNS,
             crate::memory_collections::USED_HERE,
-            PROVIDER_ACCOUNT_RENAMES,
         ]
-        .concat()
+        .concat(),
+        usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
     )
+}
+
+/// `sql` as schema 83's renames leave it, written as SQLite writes a rename: a
+/// renamed table's name quoted, a renamed column's bare. A fresh database
+/// creates the tables that way, since each rename parses the whole schema.
+fn provider_account_names(sql: &str) -> String {
+    sql.replace(
+        "TABLE credential_health",
+        "TABLE \"provider_account_health\"",
+    )
+    .replace(
+        "TABLE credential_switches",
+        "TABLE \"provider_account_switches\"",
+    )
+    .replace("credential", "provider_account")
 }
 
 /// What schema 71 runs: the automation rows go and the hook tables take their place.
@@ -19425,7 +19440,6 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
-                    .replace(PROVIDER_ACCOUNT_RENAMES, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")
@@ -19463,10 +19477,19 @@ CREATE TABLE subagent_history_items (
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
                     .replace(crate::token_calibration::TABLE, "")
-                    .replace(crate::cache_warming::TABLES, "")
-                    .replace(crate::provider_account_switches::TABLE_V67, "")
-                    .replace(crate::provider_accounts::health::TABLE_V67, "")
-                    .replace(USAGE_LEDGER_TABLE, USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS)
+                    .replace(&provider_account_names(crate::cache_warming::TABLES), "")
+                    .replace(
+                        &provider_account_names(crate::provider_account_switches::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(crate::provider_accounts::health::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(USAGE_LEDGER_TABLE),
+                        USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS,
+                    )
                     .replace(SESSION_PURPOSE_USAGE_TABLE, "")
                     .replace(crate::engine_decisions::TABLE, "")
                     .replace(crate::history_search::TABLES, "")
@@ -19576,7 +19599,6 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
-                    .replace(PROVIDER_ACCOUNT_RENAMES, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")
@@ -19614,10 +19636,19 @@ CREATE TABLE subagents (
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
                     .replace(crate::token_calibration::TABLE, "")
-                    .replace(crate::cache_warming::TABLES, "")
-                    .replace(crate::provider_account_switches::TABLE_V67, "")
-                    .replace(crate::provider_accounts::health::TABLE_V67, "")
-                    .replace(USAGE_LEDGER_TABLE, USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS)
+                    .replace(&provider_account_names(crate::cache_warming::TABLES), "")
+                    .replace(
+                        &provider_account_names(crate::provider_account_switches::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(crate::provider_accounts::health::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(USAGE_LEDGER_TABLE),
+                        USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS,
+                    )
                     .replace(SESSION_PURPOSE_USAGE_TABLE, "")
                     .replace(crate::engine_decisions::TABLE, "")
                     .replace(crate::history_search::TABLES, "")
