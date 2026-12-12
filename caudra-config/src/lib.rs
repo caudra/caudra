@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fmt::{self, Write};
@@ -5221,7 +5222,7 @@ pub fn global_env_value(key: &str) -> Result<Option<String>, std::env::VarError>
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
-        .and_then(|fallbacks| fallbacks.get(key))
+        .and_then(|fallbacks| fallbacks.get(&*env_key(key)))
     {
         return Ok(fallback.clone());
     }
@@ -5260,14 +5261,14 @@ pub fn env_source(name: &str) -> EnvSource {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
-        .is_some_and(|fallbacks| fallbacks.contains_key(name));
+        .is_some_and(|fallbacks| fallbacks.contains_key(&*env_key(name)));
     if from_project {
         return EnvSource::ProjectEnvFile;
     }
     let from_env_file = ENV_FILE_KEYS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains(name);
+        .contains(&*env_key(name));
     if from_env_file {
         EnvSource::GlobalEnvFile
     } else {
@@ -5288,10 +5289,10 @@ pub fn shell_visible_environment() -> Vec<(String, OsString)> {
         .as_ref()
     {
         for (name, fallback) in fallbacks {
-            match fallback {
-                Some(value) => visible.insert(name.clone(), value.into()),
-                None => visible.remove(name),
-            };
+            visible.retain(|visible_name, _| env_key(visible_name) != env_key(name));
+            if let Some(value) = fallback {
+                visible.insert(name.clone(), value.into());
+            }
         }
     }
     visible.into_iter().collect()
@@ -5303,7 +5304,7 @@ fn inherited_env_value(key: &str) -> Result<Option<String>, std::env::VarError> 
     let from_env_file = ENV_FILE_KEYS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .contains(key);
+        .contains(&*env_key(key));
     if from_env_file {
         return Ok(None);
     }
@@ -5328,7 +5329,9 @@ fn current_env_value_in(
     if let Some(dir) = global {
         collect_env_vars(&dir.join(ENV_FILE), &mut vars);
     }
-    Ok(vars.remove(key).filter(|_| env_file_var_is_allowed(key)))
+    Ok(vars
+        .remove(&*env_key(key))
+        .filter(|_| env_file_var_is_allowed(key)))
 }
 
 pub fn load_global_env_file() {
@@ -5339,8 +5342,17 @@ fn collect_env_vars(path: &Path, vars: &mut HashMap<String, String>) {
     let Ok(iter) = dotenvy::from_path_iter(path) else {
         return;
     };
-    for item in iter.flatten() {
-        vars.insert(item.0, item.1);
+    for (name, value) in iter.flatten() {
+        vars.insert(env_key(&name).into_owned(), value);
+    }
+}
+
+/// `name` as the process environment compares it: Windows ignores case.
+fn env_key(name: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(name.to_uppercase())
+    } else {
+        Cow::Borrowed(name)
     }
 }
 

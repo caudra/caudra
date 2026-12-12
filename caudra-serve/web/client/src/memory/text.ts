@@ -307,7 +307,6 @@ const MEMBER_REASONS: Record<string, string> = {
   unknown_node: "No such node is paired.",
   no_memory_grant: NO_GRANT_DETAIL,
   mirrored: "This server mirrors the collection from a hub of its own.",
-  unsupported: "Memory sync runs on Linux and macOS only.",
 }
 export const memberReason = (reason: string | undefined) => (reason === undefined ? undefined : (MEMBER_REASONS[reason] ?? reason))
 

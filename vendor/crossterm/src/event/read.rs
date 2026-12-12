@@ -1,8 +1,8 @@
 #[cfg(unix)]
 use crate::event::TerminalGraphics;
+use crate::event::filter::ProgramStatusFilter;
 #[cfg(unix)]
-use crate::event::filter::{KittyGraphicsFilter, ProgramStatusFilter, TerminalReplyFilter};
-#[cfg(unix)]
+use crate::event::filter::{KittyGraphicsFilter, TerminalReplyFilter};
 use std::io::Write;
 use std::{collections::vec_deque::VecDeque, io, time::Duration};
 
@@ -82,13 +82,19 @@ impl InternalEventReader {
         result
     }
 
-    #[cfg(unix)]
     pub(crate) fn query_program_status(
         &mut self,
         timeout: Duration,
         output: &mut impl Write,
     ) -> io::Result<bool> {
         const QUERY: &[u8] = b"\x1b]7501;?\x1b\\\x1b[c";
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| !source.reads_terminal_replies())
+        {
+            return Ok(false);
+        }
         if let Some(source) = self.source.as_mut() {
             source.set_program_status_query(true);
         }

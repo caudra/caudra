@@ -607,6 +607,8 @@ fn indexed_tool(
 
 #[cfg(test)]
 mod tests {
+    use std::path::MAIN_SEPARATOR;
+
     use test_case::test_case;
 
     use super::super::ProjectScope;
@@ -817,7 +819,7 @@ mod tests {
         let (_temp, mut database) = database();
         let here = session_with(PROJECT, TITLE, vec![user("zebra here")]);
         let nested = session_with(
-            &format!("{PROJECT}/crate"),
+            &format!("{PROJECT}{MAIN_SEPARATOR}crate"),
             TITLE,
             vec![user("zebra nested")],
         );

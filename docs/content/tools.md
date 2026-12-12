@@ -13,8 +13,6 @@ Implement and Clear-and-Implement capture the validated content before they swit
 
 Clear-and-Implement moves the plan to the new session, and the old session keeps none. The plan keeps its path.
 
-Secure plan storage currently requires a Unix client. Windows and other non-Unix clients return `UnsupportedPlatform` for secure plan storage operations.
-
 The `memory` tool reads, writes, and deletes named notes. Its `view`, `zoom`, and `search` commands find the notes worth reading, as [Memory](/docs/memory/#zoom-and-search) describes. Writes replace the complete note. Workbench saves retain revision-conflict checks.
 
 ## Disabling tools

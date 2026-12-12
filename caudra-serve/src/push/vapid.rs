@@ -116,10 +116,11 @@ impl Vapid {
     }
 }
 
-/// Only Unix keeps a private file, so elsewhere the key never opens.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use base64::Engine;
@@ -141,8 +142,11 @@ mod tests {
     const IDN_ENDPOINT: &str = "https://xn--bcher-kva.example:8443/push/abc";
     const IDN_AUDIENCE: &str = "https://bücher.example:8443";
     const NOW: i64 = 1_700_000_000;
+    #[cfg(unix)]
     const OWNER_READ_WRITE: u32 = 0o600;
+    #[cfg(unix)]
     const OWNER_ONLY: u32 = 0o700;
+    #[cfg(unix)]
     const MODE_BITS: u32 = 0o777;
 
     #[test_case(ENDPOINT, AUDIENCE ; "ascii")]
@@ -194,13 +198,17 @@ mod tests {
         let reopened = Vapid::open(state.path()).unwrap().public_key();
 
         let directory = state.path().join(KEY_DIRECTORY);
-        let directory_mode = fs::metadata(&directory).unwrap().permissions().mode();
-        let file_mode = fs::metadata(directory.join(KEY_FILE))
-            .unwrap()
-            .permissions()
-            .mode();
         assert_eq!(made, reopened);
-        assert_eq!(directory_mode & MODE_BITS, OWNER_ONLY);
-        assert_eq!(file_mode & MODE_BITS, OWNER_READ_WRITE);
+        assert!(directory.join(KEY_FILE).is_file());
+        #[cfg(unix)]
+        {
+            let directory_mode = fs::metadata(&directory).unwrap().permissions().mode();
+            let file_mode = fs::metadata(directory.join(KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(directory_mode & MODE_BITS, OWNER_ONLY);
+            assert_eq!(file_mode & MODE_BITS, OWNER_READ_WRITE);
+        }
     }
 }

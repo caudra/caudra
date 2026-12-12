@@ -710,6 +710,8 @@ fn is_past_grace(metadata: &fs::Metadata, now: SystemTime) -> Result<bool, Sessi
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
     use std::sync::Arc;
 
     use jiff::civil::date;
@@ -717,6 +719,10 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    #[cfg(windows)]
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+    };
 
     use super::*;
     use crate::media::{MEDIA_GRACE, MediaStore};
@@ -755,6 +761,23 @@ mod tests {
     }
 
     type TestSession = Session<TestMessage, Value, Value>;
+
+    /// Moves `path`'s modification time `age` into the past. Windows sets it only through a
+    /// handle with write access, and opens a directory only with backup semantics.
+    fn backdate(path: &Path, age: Duration) {
+        let mut options = fs::File::options();
+        #[cfg(not(windows))]
+        options.read(true);
+        #[cfg(windows)]
+        options
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        options
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+    }
 
     fn state_dir() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -1003,10 +1026,7 @@ mod tests {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("object"), b"bytes").unwrap();
         }
-        fs::File::open(&stale_dir)
-            .unwrap()
-            .set_modified(SystemTime::now() - ORPHAN_GRACE - MARGIN)
-            .unwrap();
+        backdate(&stale_dir, ORPHAN_GRACE + MARGIN);
 
         let preview = prune(&mut database, &state_dir, STORE_BUDGET, true).unwrap();
         assert!(preview.dry_run);
@@ -1168,10 +1188,7 @@ mod tests {
         let state = path.join(CHANGE_STORE_STATE_FILE);
         fs::write(&state, b"state").unwrap();
         if stale {
-            fs::File::open(&state)
-                .unwrap()
-                .set_modified(SystemTime::now() - ORPHAN_GRACE - MARGIN)
-                .unwrap();
+            backdate(&state, ORPHAN_GRACE + MARGIN);
         }
         let store = FakeStore {
             usage: StoreUsage {

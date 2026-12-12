@@ -202,7 +202,7 @@ impl Worker {
                 per_file: MAX_PER_FILE,
             };
             if let Some(root) = &self.confined {
-                let Some(relative) = path.strip_prefix(root.path()).ok().and_then(Path::to_str)
+                let Some(relative) = path.strip_prefix(&self.root).ok().and_then(Path::to_str)
                 else {
                     continue;
                 };
@@ -364,6 +364,8 @@ pub(super) fn walk(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::path::Path;
 
     use tempfile::TempDir;
@@ -462,6 +464,17 @@ mod tests {
         let search =
             Run::start_confined(dir.path(), &query, "", include_ignored).expect("a search");
         assert_eq!(names(&collect(search)), expected, "{LEAKED}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_confined_search_reached_through_a_linked_root_finds_its_files() {
+        let dir = fixture();
+        let parent = TempDir::new().expect("a temporary directory");
+        let linked = parent.path().join("linked");
+        symlink(dir.path(), &linked).expect("a link");
+        let search = Run::start_confined(&linked, &query("needle"), "", false).expect("a search");
+        assert_eq!(names(&collect(search)), vec!["a.rs", "b.txt"], "{NO_HITS}");
     }
 
     #[test]

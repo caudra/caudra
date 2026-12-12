@@ -496,8 +496,14 @@ mod fixtures {
 
     pub(super) type TestSession = Session<Value, Value, Value>;
 
+    #[cfg(not(windows))]
     pub(super) const PROJECT: &str = "/work/project";
+    #[cfg(windows)]
+    pub(super) const PROJECT: &str = r"C:\work\project";
+    #[cfg(not(windows))]
     pub(super) const OTHER_PROJECT: &str = "/work/other";
+    #[cfg(windows)]
+    pub(super) const OTHER_PROJECT: &str = r"C:\work\other";
     pub(super) const MODEL: &str = "test/model";
     pub(super) const BASE_MS: u64 = 1_767_225_600_000;
     pub(super) const SHELL: &str = "shell";

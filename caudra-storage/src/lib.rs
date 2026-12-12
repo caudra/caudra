@@ -62,6 +62,8 @@ pub mod memory_placement;
 pub mod memory_sync;
 pub mod messages;
 pub mod model;
+#[cfg(windows)]
+mod nt;
 pub mod origin_spool;
 pub mod paths;
 pub mod permission_config_trust;
@@ -511,6 +513,46 @@ fn try_lock(
         Ok(()) => Ok(Some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// Turns the shared lock `file` holds into an exclusive one. Windows locks
+/// stack rather than convert, so there the shared lock is released first and
+/// taken again when another holder keeps the exclusive lock out.
+pub(crate) fn try_upgrade_lock(file: &File) -> Result<(), fs::TryLockError> {
+    #[cfg(windows)]
+    {
+        unlock_once(file).map_err(fs::TryLockError::Error)?;
+        file.try_lock().or_else(|error| {
+            file.lock_shared().map_err(fs::TryLockError::Error)?;
+            Err(error)
+        })
+    }
+    #[cfg(not(windows))]
+    file.try_lock()
+}
+
+/// Turns the exclusive lock `file` holds back into a shared one. On Windows
+/// the shared lock stacks on the exclusive one, and one unlock then releases
+/// the exclusive one first, so other readers never see the file unlocked.
+pub(crate) fn downgrade_lock(file: &File) -> io::Result<()> {
+    file.lock_shared()?;
+    #[cfg(windows)]
+    unlock_once(file)?;
+    Ok(())
+}
+
+/// Releases one of the locks `file` holds, where `File::unlock` releases both
+/// an exclusive and a shared one.
+#[cfg(windows)]
+fn unlock_once(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+
+    if unsafe { UnlockFile(file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

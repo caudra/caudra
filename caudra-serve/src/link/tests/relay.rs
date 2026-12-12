@@ -115,7 +115,6 @@ impl Process {
     }
 
     /// [`Self::link`] for a process too old to offer `feature`.
-    #[cfg(unix)]
     pub(super) async fn link_older(hub: &Arc<LinkHub>, feature: &str) -> Self {
         Self::paired(hub, Policy::default(), Some(feature)).await
     }

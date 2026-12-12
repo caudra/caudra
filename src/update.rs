@@ -22,8 +22,9 @@ use tempfile::Builder;
 #[cfg(not(windows))]
 use archive::{ARCHIVE_ENV, Archive};
 
-#[cfg(not(windows))]
 mod archive;
+#[cfg(windows)]
+mod windows;
 
 const RELEASE_DOWNLOAD_URL: &str = "https://github.com/caudra/caudra/releases/download";
 const CHECKSUM_FILE: &str = "sha256sums.txt";
@@ -37,7 +38,6 @@ const REDIRECT_LIMIT: u32 = 5;
 const CHECKSUM_INVALID: &str = "invalid release checksum manifest";
 const CHECKSUM_MISSING: &str = "release checksum manifest must list the asset exactly once";
 const CHECKSUM_MISMATCH: &str = "release installer checksum mismatch";
-const WINDOWS_ROLLBACK: &str = "in-process rollback is not supported on Windows; close all Caudra processes and run the versioned PowerShell installer for the previous release";
 const BACKUP_FILENAME: &str = "caudra_backup";
 const INSTALL_DIR_ENV: &str = "CAUDRA_INSTALL_DIR";
 #[cfg(not(windows))]
@@ -63,6 +63,7 @@ const BUNDLE_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const HASH_BUFFER_BYTES: usize = 32 * 1024;
 #[cfg(windows)]
 const UNSAFE_FILE_ATTRIBUTES: u32 = 0x440;
+#[cfg(not(windows))]
 const SNAPSHOT_ENV: &str = "CAUDRA_UPDATE_SNAPSHOT";
 const RESTORE_PREFIX: &str = ".caudra-rollback.";
 const LEGACY_WARNING: &str =
@@ -145,12 +146,14 @@ pub enum UpdateError {
     #[error("this installation is managed by {0}; update it through that package manager")]
     Managed(&'static str),
 
-    #[error("{0}")]
-    Unsupported(&'static str),
+    #[cfg(windows)]
+    #[error("could not update {path}: {source}")]
+    Install { path: PathBuf, source: io::Error },
 
     #[error("failed to determine current binary path: {0}")]
     CurrentExe(std::io::Error),
 
+    #[cfg(not(windows))]
     #[error("failed to back up binary and licenses to {path}: {source}")]
     Backup {
         path: PathBuf,
@@ -158,6 +161,7 @@ pub enum UpdateError {
         source: std::io::Error,
     },
 
+    #[cfg(not(windows))]
     #[error("failed to write install script: {0}")]
     WriteScript(std::io::Error),
 
@@ -170,7 +174,6 @@ pub enum UpdateError {
     InstallFailed(Option<i32>),
 
     #[error("could not download the release archive ({0})")]
-    #[cfg(not(windows))]
     Download(io::Error),
 
     #[error("no backup found at {0}")]
@@ -194,14 +197,7 @@ pub enum UpdateError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Updated {
     /// The release is installed as this binary.
-    #[cfg_attr(
-        windows,
-        expect(dead_code, reason = "Windows installs after Caudra exits")
-    )]
     Installed(PathBuf),
-    /// The install waits for the command printed for the user to run.
-    #[cfg(windows)]
-    Prepared,
     /// Nothing was installed: no newer release, or the script was declined.
     Current,
 }
@@ -214,12 +210,11 @@ pub fn flow(ephemeral: bool) -> UpdateFlow {
     }
 }
 
-/// An ephemeral run keeps no sessions to reopen, and Windows installs only
-/// once every Caudra has exited.
+/// An ephemeral run keeps no sessions to reopen.
 fn flow_for(exe: &Path, ephemeral: bool) -> UpdateFlow {
     match package_manager(exe) {
         Some(manager) => UpdateFlow::Unavailable(UpdateError::Managed(manager).to_string()),
-        None if cfg!(windows) || ephemeral => UpdateFlow::Exit,
+        None if ephemeral => UpdateFlow::Exit,
         None => UpdateFlow::Restart,
     }
 }
@@ -365,6 +360,7 @@ fn fetch_script(release: &Release, checksums: &[u8]) -> Result<String, UpdateErr
     String::from_utf8(bytes).map_err(|_| UpdateError::Integrity("release installer is not UTF-8"))
 }
 
+#[cfg(not(windows))]
 fn backup_binary(exe_path: &Path, storage: &StateDir) -> Result<PathBuf, UpdateError> {
     let backup_path = storage.path().join(BACKUP_FILENAME);
     save_snapshot(exe_path, &backup_path).map_err(|source| UpdateError::Backup {
@@ -754,8 +750,21 @@ fn restore_files(
     let remove_displaced = is_complete_compact_bundle(licenses);
     let license_stage = license_stage.keep();
     replace_installation(binary_stage.path(), &license_stage, exe_path, licenses)?;
+    #[cfg(windows)]
+    if let Err(error) = cleanup_displaced(&license_stage, remove_displaced) {
+        eprintln!(
+            "warning: could not clean up {}: {error}",
+            license_stage.display()
+        );
+    }
+    #[cfg(not(windows))]
+    cleanup_displaced(&license_stage, remove_displaced)?;
+    Ok(())
+}
+
+fn cleanup_displaced(license_stage: &Path, remove_displaced: bool) -> io::Result<()> {
     if remove_displaced || !license_stage.join("previous").try_exists()? {
-        fs::remove_dir_all(&license_stage)?;
+        fs::remove_dir_all(license_stage)?;
     } else {
         println!("Displaced licenses retained at {}", license_stage.display());
     }
@@ -779,6 +788,9 @@ fn replace_installation(
             fs::rename(&next, licenses)?;
             installed = true;
         }
+        #[cfg(windows)]
+        return windows::publish(&binary_stage.join("next"), exe_path);
+        #[cfg(not(windows))]
         fs::rename(binary_stage.join("next"), exe_path)
     })();
     if let Err(error) = result {
@@ -803,13 +815,14 @@ fn replace_installation(
 }
 
 fn prompt_yes(install_dir: &Path) -> bool {
-    let action = if cfg!(windows) {
-        "Prepare an external update for"
-    } else {
-        "Install to"
-    };
+    #[cfg(windows)]
     eprint!(
-        "{action} {} using this script? [y/N] ",
+        "Install to {} without running PowerShell? [y/N] ",
+        install_dir.display()
+    );
+    #[cfg(not(windows))]
+    eprint!(
+        "Install to {} using this script? [y/N] ",
         install_dir.display()
     );
     let _ = std::io::stderr().flush();
@@ -857,41 +870,10 @@ fn package_manager(exe: &Path) -> Option<&'static str> {
 }
 
 #[cfg(windows)]
-fn prepare_windows_update(
-    script: &str,
-    install_dir: &Path,
-    tag: &str,
-    backup: &Path,
-) -> Result<(), UpdateError> {
-    let mut file = Builder::new()
-        .prefix("caudra-update-")
-        .suffix(".ps1")
-        .tempfile()
-        .map_err(UpdateError::WriteScript)?;
-    file.write_all(script.as_bytes())
-        .map_err(UpdateError::WriteScript)?;
-    let (_, path) = file
-        .keep()
-        .map_err(|error| UpdateError::WriteScript(error.error))?;
-    let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
-    println!("Not installed yet. Close all Caudra processes, then run in PowerShell:");
-    println!(
-        "$env:{INSTALL_DIR_ENV} = {}",
-        quote(&install_dir.to_string_lossy())
-    );
-    println!("$env:{SNAPSHOT_ENV} = {}", quote(&backup.to_string_lossy()));
-    println!("{}", windows_update_command(&path, tag));
-    println!(
-        "Remove the saved installer after it completes: {}",
-        path.display()
-    );
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn windows_update_command(path: &Path, tag: &str) -> String {
-    let script = path.to_string_lossy().replace('\'', "''");
-    format!("powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{script}' '{tag}'")
+pub fn cleanup_previous() {
+    if let Ok(exe) = current_exe_resolved() {
+        windows::cleanup(&exe);
+    }
 }
 
 pub fn update(
@@ -914,12 +896,11 @@ pub fn update(
         return Ok(Updated::Current);
     }
 
-    let action = if cfg!(windows) {
-        "Preparing the update"
-    } else {
-        "Updating Caudra"
-    };
-    println!("{action} from v{} to {}", version::CURRENT, release.tag);
+    println!(
+        "Updating Caudra from v{} to {}",
+        version::CURRENT,
+        release.tag
+    );
 
     let install_dir = match std::env::var_os(INSTALL_DIR_ENV).filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir),
@@ -935,9 +916,12 @@ pub fn update(
     let storage = StateDir::resolve()?;
 
     let checksums = fetch_asset(&asset_url(&release, CHECKSUM_FILE), CHECKSUM_BYTES)?;
+    #[cfg(not(windows))]
     let script = fetch_script(&release, &checksums)?;
 
     if show_script {
+        #[cfg(windows)]
+        let script = fetch_script(&release, &checksums)?;
         println!("{script}");
         if !skip_confirm && !prompt_yes(&install_dir) {
             println!("Aborted.");
@@ -946,15 +930,33 @@ pub fn update(
     }
 
     #[cfg(windows)]
-    {
-        let backup_path = backup_binary(&exe_path, &storage)?;
-        prepare_windows_update(&script, &install_dir, &release.tag, &backup_path)?;
-        println!("Previous version saved to: {}", backup_path.display());
-        Ok(Updated::Prepared)
-    }
+    let installed = {
+        if install_dir
+            .canonicalize()
+            .map_err(UpdateError::CurrentExe)?
+            != exe_path.parent().unwrap_or(&exe_path)
+        {
+            return Err(UpdateError::Integrity(
+                "CAUDRA_INSTALL_DIR must point to the running binary's directory for an in-place update",
+            ));
+        }
+        let target = version::current_target()?;
+        let archive = archive::download(&release, &checksums, target)?;
+        windows::install(
+            archive.path(),
+            target,
+            &exe_path,
+            &storage.path().join(BACKUP_FILENAME),
+        )
+        .map_err(|source| UpdateError::Install {
+            path: exe_path.clone(),
+            source,
+        })?;
+        exe_path
+    };
 
     #[cfg(not(windows))]
-    {
+    let installed = {
         let archive = archive::download(&release, &checksums)?;
         let backup_path = backup_binary(&exe_path, &storage)?;
         execute_script(
@@ -964,21 +966,17 @@ pub fn update(
             &backup_path,
             archive.as_ref(),
         )?;
-        println!(
-            "Updated to {}. Run `caudra rollback` to return to v{}.",
-            release.tag,
-            version::CURRENT
-        );
-        Ok(Updated::Installed(
-            install_dir.join(format!("{BINARY}{}", std::env::consts::EXE_SUFFIX)),
-        ))
-    }
+        install_dir.join(format!("{BINARY}{}", std::env::consts::EXE_SUFFIX))
+    };
+    println!(
+        "Updated to {}. Run `caudra rollback` to return to v{}.",
+        release.tag,
+        version::CURRENT
+    );
+    Ok(Updated::Installed(installed))
 }
 
 pub fn rollback() -> Result<(), UpdateError> {
-    if cfg!(windows) {
-        return Err(UpdateError::Unsupported(WINDOWS_ROLLBACK));
-    }
     let exe_path = current_exe_resolved()?;
     if let Some(manager) = package_manager(&exe_path) {
         return Err(UpdateError::Managed(manager));
@@ -986,6 +984,13 @@ pub fn rollback() -> Result<(), UpdateError> {
     let storage = StateDir::resolve()?;
     let backup_path = storage.path().join(BACKUP_FILENAME);
 
+    #[cfg(windows)]
+    let _locks = windows::lock_installation(&exe_path, &backup_path).map_err(|source| {
+        UpdateError::Restore {
+            path: backup_path.clone(),
+            source,
+        }
+    })?;
     if !backup_path.exists() {
         return Err(UpdateError::NoBackup(backup_path));
     }
@@ -1000,6 +1005,8 @@ pub fn rollback() -> Result<(), UpdateError> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(windows)]
+    use std::io::Write;
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -1009,6 +1016,8 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
+    #[cfg(windows)]
+    use zip::{ZipWriter, write::SimpleFileOptions};
 
     #[cfg(unix)]
     use super::RESTORE_SCRIPT;
@@ -1017,7 +1026,7 @@ mod tests {
         CHECKSUM_MISSING, INSTALL_DIR_ENV, LEGACY_CONTENT, LEGACY_MARKER, LICENSE_ATTRIBUTION,
         LICENSE_MANIFEST, LICENSE_NOTICE, RESTORE_PREFIX, UpdateError, asset_url_allowed, flow_for,
         installer_command, license_path, needs_sudo, package_manager, replace_installation,
-        restore_backup, save_snapshot, snapshot_licenses, verify_checksum, windows_update_command,
+        restore_backup, save_snapshot, snapshot_licenses, verify_checksum,
     };
     use super::{COMPACT_FILES, COMPACT_MARKER, check_bundle, is_complete_compact_bundle};
     use caudra_ui::update::UpdateFlow;
@@ -1033,6 +1042,10 @@ mod tests {
     const INSTALLER_CONTENT: &[u8] = b"set -eu\n";
     const RELEASE_TAG: &str = "v0.2.0-preview.1";
     const COMPACT_TARGET: &str = "x86_64-unknown-linux-musl";
+    #[cfg(windows)]
+    const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+    #[cfg(windows)]
+    const WINDOWS_BINARY: &[u8] = b"MZ test release";
     const COMPANION: &[u8] = &[
         31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 237, 205, 49, 10, 131, 64, 20, 132, 225, 87, 123, 10,
         241, 0, 225, 169, 155, 20, 185, 76, 88, 194, 138, 6, 92, 193, 103, 108, 130, 119, 119, 147,
@@ -1067,23 +1080,72 @@ mv() {
         assert_eq!(asset_url_allowed(url), allowed);
     }
 
-    #[test_case("temp/install.ps1", "temp/install.ps1"; "ordinary_path")]
-    #[test_case("user's directory/install.ps1", "user''s directory/install.ps1"; "quoted_path")]
-    fn windows_handoff_uses_process_scoped_execution_policy(path: &str, escaped: &str) {
+    #[test_case("temp"; "ordinary_path")]
+    #[test_case("user's directory"; "quoted_path")]
+    fn windows_update_restores_in_place_without_a_shell(path: &str) {
+        let (root, exe, _, backup) = installation(false);
+        let destination = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(path)
+            .join("bin/caudra.exe");
+        fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        fs::write(&destination, NEW_BINARY).unwrap();
+        save_snapshot(&exe, &backup).unwrap();
+        restore_backup(&backup, &destination).unwrap();
+        assert_eq!(fs::read_to_string(destination).unwrap(), OLD_BINARY);
+    }
+
+    #[cfg(windows)]
+    #[test_case(WINDOWS_TARGET, "caudra.exe", true; "matching_release")]
+    #[test_case(COMPACT_TARGET, "caudra.exe", false; "wrong_target")]
+    #[test_case(WINDOWS_TARGET, "../caudra.exe", false; "path_traversal")]
+    fn windows_release_installs_and_rolls_back_as_a_pair(target: &str, name: &str, valid: bool) {
+        let (root, exe, licenses, backup) = installation(true);
+        let bundle = root.path().join(BACKUP_LICENSES);
+        write_compact_bundle_for(&bundle, target);
+        let archive = root.path().join("release.zip");
+        let mut zip = ZipWriter::new(fs::File::create_new(&archive).unwrap());
+        let options = SimpleFileOptions::default();
+        zip.start_file(name, options).unwrap();
+        zip.write_all(WINDOWS_BINARY).unwrap();
+        zip.add_directory("licenses/", options).unwrap();
+        for file in COMPACT_FILES.into_iter().chain([LICENSE_MANIFEST]) {
+            zip.start_file(format!("licenses/{file}"), options).unwrap();
+            zip.write_all(&fs::read(bundle.join(file)).unwrap())
+                .unwrap();
+        }
+        zip.finish().unwrap();
+        let result = super::windows::install(&archive, WINDOWS_TARGET, &exe, &backup);
+        if valid {
+            result.unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), WINDOWS_BINARY);
+            assert!(is_complete_compact_bundle(&licenses));
+            super::windows::cleanup(&exe);
+            restore_backup(&backup, &exe).unwrap();
+        } else {
+            assert!(result.is_err());
+            assert!(!backup.exists());
+        }
+        assert_eq!(fs::read_to_string(exe).unwrap(), OLD_BINARY);
         assert_eq!(
-            windows_update_command(Path::new(path), RELEASE_TAG),
-            format!(
-                "powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{escaped}' '{RELEASE_TAG}'"
-            )
+            fs::read_to_string(licenses.join(LICENSE_NOTICE)).unwrap(),
+            OLD_NOTICE
         );
     }
 
     #[cfg(windows)]
     #[test]
-    fn windows_rollback_refuses_before_touching_files() {
+    fn windows_rollback_refuses_an_invalid_backup_before_touching_files() {
+        let (_root, exe, licenses, backup) = installation(true);
+        save_snapshot(&exe, &backup).unwrap();
+        fs::remove_file(backup.join(BACKUP_LICENSES).join(LICENSE_NOTICE)).unwrap();
+        assert!(restore_backup(&backup, &exe).is_err());
+        assert_eq!(fs::read_to_string(exe).unwrap(), OLD_BINARY);
         assert_eq!(
-            super::rollback().unwrap_err().to_string(),
-            super::WINDOWS_ROLLBACK
+            fs::read_to_string(licenses.join(LICENSE_NOTICE)).unwrap(),
+            OLD_NOTICE
         );
     }
 
@@ -1156,7 +1218,6 @@ mv() {
         );
     }
 
-    #[cfg(unix)]
     #[test_case(false => UpdateFlow::Restart; "restarts_onto_saved_sessions")]
     #[test_case(true => UpdateFlow::Exit; "an_ephemeral_run_has_nothing_to_reopen")]
     fn an_installer_build_updates_in_place(ephemeral: bool) -> UpdateFlow {
@@ -1206,6 +1267,10 @@ mv() {
     }
 
     fn write_compact_bundle(path: &Path) {
+        write_compact_bundle_for(path, COMPACT_TARGET);
+    }
+
+    fn write_compact_bundle_for(path: &Path, target: &str) {
         fs::create_dir_all(path).unwrap();
         let mut files = Vec::new();
         for name in COMPACT_FILES {
@@ -1226,7 +1291,7 @@ mv() {
             serde_json::to_vec(&serde_json::json!({
                 "schema_version": 2,
                 "layout": "compact",
-                "target": COMPACT_TARGET,
+                "target": target,
                 "files": files,
             }))
             .unwrap(),

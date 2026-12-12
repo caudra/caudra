@@ -1,8 +1,10 @@
 //! The `Cookies` database of a Chrome-family profile: Chrome, Chromium, Edge or Brave. It is read
-//! from a copy, never in place, so a running browser's lock never matters and the source is never
-//! touched. A value Chrome encrypted is decrypted with the key the operating system keeps for the
-//! browser: on Linux `v10` with Chrome's fixed key and `v11` with the Secret Service's, on macOS
-//! `v10` with the Keychain's. Chrome's Windows encryption, app-bound or not, is not read.
+//! from a copy, never in place, so a running browser's SQLite lock never matters and the source is
+//! never touched. On Windows a running browser opens the file without sharing it, so it must be
+//! closed first. A value Chrome encrypted is decrypted with the key the operating system keeps for
+//! the browser: on Linux `v10` with Chrome's fixed key and `v11` with the Secret Service's, on
+//! macOS `v10` with the Keychain's, on Windows `v10` with the key that DPAPI keeps for the user in
+//! the user data directory's `Local State`. Windows' app-bound `v20` values are not read.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -15,8 +17,11 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(not(windows), test))]
 use aes::Aes128;
+#[cfg(any(not(windows), test))]
 use cbc::cipher::block_padding::Pkcs7;
+#[cfg(any(not(windows), test))]
 use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use ring::pbkdf2;
@@ -50,13 +55,15 @@ const HASH_BYTES: usize = 32;
 const CHROME_EPOCH_OFFSET: f64 = 11_644_473_600.0;
 const MICROSECONDS: f64 = 1_000_000.0;
 const PREFIX_BYTES: usize = 3;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const V10: &[u8; PREFIX_BYTES] = b"v10";
 #[cfg(target_os = "linux")]
 const V11: &[u8; PREFIX_BYTES] = b"v11";
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 const SALT: &[u8] = b"saltysalt";
+#[cfg(any(not(windows), test))]
 const IV: [u8; 16] = [b' '; 16];
+#[cfg(any(not(windows), test))]
 const KEY_BYTES: usize = 16;
 #[cfg(target_os = "linux")]
 const LINUX_PASSWORD: &[u8] = b"peanuts";
@@ -73,15 +80,20 @@ const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const UNSUPPORTED_NOTE: &str = "encrypted in a way Caudra cannot read on this system. Export them from the browser as cookies.txt or JSON and import that";
 
+#[cfg(any(not(windows), test))]
 type Key = Zeroizing<[u8; KEY_BYTES]>;
+#[cfg(not(windows))]
+type StoreKey = Key;
+#[cfg(windows)]
+type StoreKey = os_crypt::Key;
 
 /// The keys values of one encryption version may be under, and why the key store gave none.
 #[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos")),
+    not(any(target_os = "linux", target_os = "macos", windows)),
     allow(dead_code, reason = "no key store is read here")
 )]
 struct Keys {
-    keys: Vec<Key>,
+    keys: Vec<StoreKey>,
     missing: Option<String>,
 }
 
@@ -172,13 +184,16 @@ pub(super) fn read(
             Some((prefix, ciphertext)) => {
                 match keys
                     .entry(*prefix)
-                    .or_insert_with(|| keys_for(prefix, vendor))
+                    .or_insert_with(|| keys_for(prefix, vendor, store))
                 {
                     None => Err(Skip::Unsupported),
                     Some(found) => {
                         let hash: Option<[u8; HASH_BYTES]> =
                             hashed.then(|| Sha256::digest(host_key.as_bytes()).into());
+                        #[cfg(not(windows))]
                         let opened = decrypt(&found.keys, ciphertext, hash.as_ref());
+                        #[cfg(windows)]
+                        let opened = os_crypt::open(&found.keys, ciphertext, hash.as_ref());
                         if opened.is_none() && found.missing.is_some() {
                             *missed.entry(*prefix).or_default() += 1;
                         }
@@ -339,6 +354,7 @@ fn derive(password: &[u8], iterations: NonZeroU32) -> Key {
 
 /// `ciphertext` decrypted with the first of `keys` that opens it: its padding holds, it starts
 /// with `hash` where one is given, and the rest is text.
+#[cfg(any(not(windows), test))]
 fn decrypt(
     keys: &[Key],
     ciphertext: &[u8],
@@ -350,20 +366,25 @@ fn decrypt(
         let plain = cbc::Decryptor::<Aes128>::new(key.into(), &IV.into())
             .decrypt_padded::<Pkcs7>(&mut buffer)
             .ok()?;
-        let plain = match hash {
-            Some(hash) => plain.strip_prefix(hash.as_slice())?,
-            None => plain,
-        };
-        str::from_utf8(plain)
-            .ok()
-            .map(|text| Zeroizing::new(text.to_owned()))
+        text_after(plain, hash)
     })
+}
+
+/// The text of decrypted `plain`, which must start with `hash` where one is given.
+fn text_after(plain: &[u8], hash: Option<&[u8; HASH_BYTES]>) -> Option<Zeroizing<String>> {
+    let plain = match hash {
+        Some(hash) => plain.strip_prefix(hash.as_slice())?,
+        None => plain,
+    };
+    str::from_utf8(plain)
+        .ok()
+        .map(|text| Zeroizing::new(text.to_owned()))
 }
 
 /// The keys the values that start with `prefix` may be under on Linux: Chrome's fixed one or the
 /// one the Secret Service keeps, each also tried empty as Chrome does without a key store.
 #[cfg(target_os = "linux")]
-fn keys_for(prefix: &[u8; PREFIX_BYTES], vendor: Option<Vendor>) -> Option<Keys> {
+fn keys_for(prefix: &[u8; PREFIX_BYTES], vendor: Option<Vendor>, _store: &Path) -> Option<Keys> {
     let empty = derive(b"", LINUX_ITERATIONS);
     match prefix {
         V10 => Some(Keys {
@@ -390,7 +411,7 @@ fn keys_for(prefix: &[u8; PREFIX_BYTES], vendor: Option<Vendor>) -> Option<Keys>
 
 /// The key the values that start with `prefix` are under on macOS: the Keychain's.
 #[cfg(target_os = "macos")]
-fn keys_for(prefix: &[u8; PREFIX_BYTES], vendor: Option<Vendor>) -> Option<Keys> {
+fn keys_for(prefix: &[u8; PREFIX_BYTES], vendor: Option<Vendor>, _store: &Path) -> Option<Keys> {
     (prefix == V10).then(|| match keychain(vendor) {
         Ok(password) => Keys {
             keys: vec![derive(&password, MAC_ITERATIONS)],
@@ -403,8 +424,25 @@ fn keys_for(prefix: &[u8; PREFIX_BYTES], vendor: Option<Vendor>) -> Option<Keys>
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn keys_for(_prefix: &[u8; PREFIX_BYTES], _vendor: Option<Vendor>) -> Option<Keys> {
+/// The key the values that start with `prefix` are under on Windows: the one DPAPI keeps for the
+/// user in `Local State`. App-bound `v20` values need the browser's elevated service, so they
+/// stay unsupported.
+#[cfg(windows)]
+fn keys_for(prefix: &[u8; PREFIX_BYTES], _vendor: Option<Vendor>, store: &Path) -> Option<Keys> {
+    (prefix == V10).then(|| match os_crypt::key(store) {
+        Ok(key) => Keys {
+            keys: vec![key],
+            missing: None,
+        },
+        Err(reason) => Keys {
+            keys: Vec::new(),
+            missing: Some(reason),
+        },
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn keys_for(_prefix: &[u8; PREFIX_BYTES], _vendor: Option<Vendor>, _store: &Path) -> Option<Keys> {
     None
 }
 
@@ -436,6 +474,148 @@ fn keychain(vendor: Option<Vendor>) -> Result<Zeroizing<Vec<u8>>, String> {
         refused = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     }
     Err(format!("{NO_ENTRY}: {refused}"))
+}
+
+/// Chrome's Windows encryption: AES-256-GCM under one key per user data directory, which
+/// `Local State` keeps encrypted by DPAPI for the user.
+#[cfg(any(windows, test))]
+mod os_crypt {
+    #[cfg(windows)]
+    use std::fs;
+    #[cfg(windows)]
+    use std::path::Path;
+    #[cfg(windows)]
+    use std::{io, ptr, slice};
+
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+    use serde::Deserialize;
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::LocalFree;
+    #[cfg(windows)]
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
+    };
+    #[cfg(windows)]
+    use zeroize::Zeroize;
+    use zeroize::Zeroizing;
+
+    use super::{HASH_BYTES, text_after};
+
+    pub(super) const KEY_BYTES: usize = 32;
+    pub(super) const DPAPI_PREFIX: &[u8] = b"DPAPI";
+    #[cfg(windows)]
+    pub(super) const LOCAL_STATE: &str = "Local State";
+    /// `Local State` sits in the user data directory, two levels above `Network/Cookies`.
+    #[cfg(windows)]
+    const LOCAL_STATE_DEPTH: usize = 3;
+    pub(super) const NO_KEY: &str = "the browser's Local State holds no key Caudra can read";
+    #[cfg(windows)]
+    pub(super) const NO_LOCAL_STATE: &str = "no Local State file was found beside the profile";
+    #[cfg(windows)]
+    const NOT_UNPROTECTED: &str = "Windows could not decrypt the browser's key";
+
+    pub(super) type Key = Zeroizing<[u8; KEY_BYTES]>;
+
+    #[derive(Deserialize)]
+    struct LocalState {
+        os_crypt: OsCrypt,
+    }
+
+    #[derive(Deserialize)]
+    struct OsCrypt {
+        encrypted_key: String,
+    }
+
+    /// `ciphertext`, a nonce followed by the sealed value, opened with the first of `keys` that
+    /// authenticates it, when it starts with `hash` where one is given and the rest is text.
+    pub(super) fn open(
+        keys: &[Key],
+        ciphertext: &[u8],
+        hash: Option<&[u8; HASH_BYTES]>,
+    ) -> Option<Zeroizing<String>> {
+        let (nonce, sealed) = ciphertext.split_first_chunk::<NONCE_LEN>()?;
+        keys.iter().find_map(|key| {
+            let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key.as_slice()).ok()?);
+            let mut buffer = Zeroizing::new(sealed.to_vec());
+            let plain = key
+                .open_in_place(
+                    Nonce::assume_unique_for_key(*nonce),
+                    Aad::empty(),
+                    &mut buffer,
+                )
+                .ok()?;
+            text_after(plain, hash)
+        })
+    }
+
+    /// The DPAPI blob that `local_state` keeps the key in.
+    pub(super) fn sealed_key(local_state: &[u8]) -> Result<Vec<u8>, &'static str> {
+        let state: LocalState = serde_json::from_slice(local_state).map_err(|_| NO_KEY)?;
+        let decoded = STANDARD
+            .decode(state.os_crypt.encrypted_key)
+            .map_err(|_| NO_KEY)?;
+        decoded
+            .strip_prefix(DPAPI_PREFIX)
+            .map(<[u8]>::to_vec)
+            .ok_or(NO_KEY)
+    }
+
+    /// The key of the user data directory `store` is in.
+    #[cfg(windows)]
+    pub(super) fn key(store: &Path) -> Result<Key, String> {
+        let path = store
+            .ancestors()
+            .skip(1)
+            .take(LOCAL_STATE_DEPTH)
+            .map(|directory| directory.join(LOCAL_STATE))
+            .find(|path| path.is_file())
+            .ok_or(NO_LOCAL_STATE)?;
+        let local_state = fs::read(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let opened = unprotect(&sealed_key(&local_state)?)?;
+        if opened.len() != KEY_BYTES {
+            return Err(NO_KEY.to_owned());
+        }
+        let mut key = Zeroizing::new([0; KEY_BYTES]);
+        key.copy_from_slice(&opened);
+        Ok(key)
+    }
+
+    /// `sealed` decrypted by DPAPI for the current user, never showing a prompt.
+    #[cfg(windows)]
+    fn unprotect(sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(sealed.len()).map_err(|_| NO_KEY)?,
+            pbData: sealed.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: `input` points at `sealed`, which DPAPI only reads, and every optional
+        // argument is null. On success `output` holds a LocalAlloc'd buffer of `cbData` bytes.
+        let unprotected = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if unprotected == 0 {
+            return Err(format!("{NOT_UNPROTECTED}: {}", io::Error::last_os_error()));
+        }
+        // SAFETY: DPAPI succeeded, so `pbData` holds `cbData` bytes that this function owns
+        // until it frees them below.
+        let opened = unsafe { slice::from_raw_parts_mut(output.pbData, output.cbData as usize) };
+        let key = Zeroizing::new(opened.to_vec());
+        opened.zeroize();
+        // SAFETY: `pbData` came from DPAPI's LocalAlloc and is freed once.
+        unsafe { LocalFree(output.pbData.cast()) };
+        Ok(key)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -508,16 +688,30 @@ mod tests {
     #[cfg(unix)]
     use std::process::Command;
 
+    #[cfg(windows)]
+    use std::{ptr, slice};
+
+    #[cfg(windows)]
+    use base64::Engine;
+    #[cfg(windows)]
+    use base64::engine::general_purpose::STANDARD;
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
     use rusqlite::{Connection, params};
     use tempfile::TempDir;
     use test_case::test_case;
+    #[cfg(windows)]
+    use windows_sys::Win32::Foundation::LocalFree;
+    #[cfg(windows)]
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    };
     use zeroize::Zeroizing;
 
     #[cfg(unix)]
     use super::open_copy;
     use super::{
         COOKIES_FILE, HASH_BYTES, Key, LINUX_ITERATIONS, MAC_ITERATIONS, Vendor, decrypt, derive,
-        read, store_in,
+        os_crypt, read, store_in,
     };
     #[cfg(unix)]
     use crate::cookies::CookieError;
@@ -551,6 +745,9 @@ mod tests {
     /// 2030-01-01 in Chrome's microseconds since 1601, and in Unix seconds.
     const EXPIRES_UTC: i64 = 13_537_929_600_000_000;
     const EXPIRES_UNIX: f64 = 1_893_456_000.0;
+    const WINDOWS_NONCE_BYTE: u8 = 9;
+    #[cfg(windows)]
+    const WINDOWS_KEY_BYTE: u8 = 7;
     /// Opens under neither of Chrome's Linux keys.
     #[cfg(target_os = "linux")]
     const UNREADABLE: &str = "42424242424242424242424242424242";
@@ -666,6 +863,52 @@ mod tests {
     #[test]
     fn a_wrong_key_opens_nothing() {
         assert_eq!(decrypt(&[key(KEYRING_KEY)], &hex(SESSION_ONE), None), None);
+    }
+
+    fn windows_key(byte: u8) -> os_crypt::Key {
+        Zeroizing::new([byte; os_crypt::KEY_BYTES])
+    }
+
+    /// `plain` as Chrome encrypts it on Windows: a nonce, then the AES-256-GCM sealed value.
+    fn sealed(key: &os_crypt::Key, plain: &[u8]) -> Vec<u8> {
+        let nonce = [WINDOWS_NONCE_BYTE; NONCE_LEN];
+        let mut value = plain.to_vec();
+        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key.as_slice()).unwrap())
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::empty(),
+                &mut value,
+            )
+            .unwrap();
+        [nonce.as_slice(), &value].concat()
+    }
+
+    #[test]
+    fn a_windows_value_opens_only_under_its_key_and_hosts_hash() {
+        let hash: [u8; HASH_BYTES] = hex(EXAMPLE_HASH).try_into().unwrap();
+        let value = sealed(
+            &windows_key(1),
+            &[hash.as_slice(), b"hashed-value"].concat(),
+        );
+        let keys = [windows_key(0), windows_key(1)];
+
+        let opened = os_crypt::open(&keys, &value, Some(&hash));
+        let elsewhere = os_crypt::open(&keys, &value, Some(&[0; HASH_BYTES]));
+        let other_key = os_crypt::open(&[windows_key(2)], &value, Some(&hash));
+
+        assert_eq!(opened.as_deref().map(String::as_str), Some("hashed-value"));
+        assert_eq!(elsewhere, None);
+        assert_eq!(other_key, None);
+    }
+
+    #[test_case(r#"{"os_crypt":{"encrypted_key":"RFBBUElibG9i"}}"#, Ok(b"blob".as_slice()) ; "dpapi_blob")]
+    #[test_case(r#"{"os_crypt":{"encrypted_key":"YmxvYg=="}}"#, Err(os_crypt::NO_KEY) ; "without_the_dpapi_prefix")]
+    #[test_case(r#"{"os_crypt":{}}"#, Err(os_crypt::NO_KEY) ; "without_a_key")]
+    fn local_state_keeps_the_key_as_a_dpapi_blob(local_state: &str, expected: Result<&[u8], &str>) {
+        assert_eq!(
+            os_crypt::sealed_key(local_state.as_bytes()),
+            expected.map(<[u8]>::to_vec)
+        );
     }
 
     #[test_case("/home/me/.config/google-chrome/Default", Some(Vendor::Chrome) ; "chrome_on_linux")]
@@ -829,5 +1072,71 @@ mod tests {
             .map(|(_, read)| read.map(|cookie| cookie.value.to_string()))
             .collect();
         assert_eq!(read, [expected.map(str::to_owned)]);
+    }
+
+    /// `key` encrypted by DPAPI for the current user, as Chrome keeps it in `Local State`.
+    #[cfg(windows)]
+    fn local_state(key: &os_crypt::Key) -> String {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: os_crypt::KEY_BYTES as u32,
+            pbData: key.as_ptr().cast_mut(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // SAFETY: `input` points at the key, which DPAPI only reads, and every optional argument
+        // is null. On success `output` holds a LocalAlloc'd buffer of `cbData` bytes.
+        let protected = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        assert_ne!(protected, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: DPAPI succeeded, so `pbData` holds `cbData` bytes, freed once below.
+        let blob = unsafe { slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+        // SAFETY: `pbData` came from DPAPI's LocalAlloc.
+        unsafe { LocalFree(output.pbData.cast()) };
+        let encrypted_key = STANDARD.encode([os_crypt::DPAPI_PREFIX, &blob].concat());
+        format!(r#"{{"os_crypt":{{"encrypted_key":"{encrypted_key}"}}}}"#)
+    }
+
+    #[cfg(windows)]
+    #[test_case(true, Ok("hashed-value") ; "v10_with_its_local_state")]
+    #[test_case(false, Err(Skip::Undecryptable) ; "v10_without_a_local_state")]
+    fn a_windows_v10_value_decrypts_with_the_key_dpapi_keeps(
+        with_local_state: bool,
+        expected: Result<&str, Skip>,
+    ) {
+        let key = windows_key(WINDOWS_KEY_BYTE);
+        let hash = hex(EXAMPLE_HASH);
+        let value = [
+            b"v10".as_slice(),
+            &sealed(&key, &[hash.as_slice(), b"hashed-value"].concat()),
+        ]
+        .concat();
+        let (profile, path) = store(24, &[row(".example.com", "sid", value)]);
+        if with_local_state {
+            fs::write(
+                profile.path().join(os_crypt::LOCAL_STATE),
+                local_state(&key),
+            )
+            .unwrap();
+        }
+
+        let (entries, notes) = read(&path, wanted).unwrap();
+
+        let read: Vec<Result<String, Skip>> = entries
+            .into_iter()
+            .map(|(_, read)| read.map(|cookie| cookie.value.to_string()))
+            .collect();
+        assert_eq!(read, [expected.map(str::to_owned)]);
+        let noted = notes
+            .iter()
+            .any(|text| text.ends_with(os_crypt::NO_LOCAL_STATE));
+        assert_eq!(noted, !with_local_state, "{notes:?}");
     }
 }

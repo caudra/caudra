@@ -45,6 +45,7 @@ secret-service = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 tokio-tungstenite = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 http = { workspace = true }

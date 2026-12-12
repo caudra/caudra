@@ -21,8 +21,13 @@ pub(crate) trait EventSource: Sync + Send {
     /// Returns `Ok(None)` if there's no event available and timeout expires.
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>>;
 
-    #[cfg(unix)]
     fn set_program_status_query(&mut self, _enabled: bool) {}
+
+    /// Whether replies the terminal writes into the input reach the parser
+    /// rather than arriving as typed keys.
+    fn reads_terminal_replies(&self) -> bool {
+        true
+    }
 
     #[cfg(unix)]
     fn set_graphics_query(&mut self, _enabled: bool) {}

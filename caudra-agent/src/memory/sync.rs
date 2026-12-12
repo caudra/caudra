@@ -112,6 +112,14 @@ pub fn tell_changed() {
     CHANGED.notify(usize::MAX);
 }
 
+/// The journal name `name` is, when this machine reads it as exactly that
+/// name. A name another node sent that reads as a different one, such as a
+/// name holding a `\`, which Windows reads as a folder separator, names no
+/// note here.
+fn exact_note_name(name: &str) -> Option<String> {
+    note_name(name).ok().filter(|read| read == name)
+}
+
 #[derive(Debug, Error)]
 pub enum SyncError {
     #[error(transparent)]
@@ -132,8 +140,6 @@ pub enum SyncError {
     Accepted(String),
     #[error("no free name for a conflict sibling of {0}")]
     NoSibling(String),
-    #[error("memory sync runs on Linux and macOS only")]
-    Unsupported,
 }
 
 impl From<CollectionStoreError> for SyncError {
@@ -416,7 +422,7 @@ fn synced_store(
     collection: &Collection,
 ) -> Result<Option<Arc<MemoryStore>>, MemoryError> {
     let store = MemoryStore::global(state, collection)?;
-    let usable = cfg!(unix) && matches!(store.source(), Source::Anchored(_)) && store.available();
+    let usable = matches!(store.source(), Source::Anchored(_)) && store.available();
     if !usable {
         debug!(%collection, "a memory collection whose folder is missing or reached through a link does not sync now");
     }
@@ -731,9 +737,6 @@ impl HubSync {
         node: &str,
         asked: &SharedMeta,
     ) -> Result<Result<u64, CreateRefusal>, SyncError> {
-        if !cfg!(unix) {
-            return Err(SyncError::Unsupported);
-        }
         let Ok(collection) = Collection::new(&asked.name) else {
             return Ok(Err(CreateRefusal::Invalid));
         };
@@ -824,9 +827,6 @@ impl HubSync {
     /// False when it was already. Refused for a collection this machine
     /// mirrors from a hub.
     pub fn share(&self, collection: &Collection, node: &str) -> Result<bool, SyncError> {
-        if !cfg!(unix) {
-            return Err(SyncError::Unsupported);
-        }
         let added = match self.journal().add_sync_member(collection.as_str(), node)? {
             Membership::OtherRole => return Err(SyncError::Accepted(collection.to_string())),
             membership => membership == Membership::Changed,
@@ -941,7 +941,7 @@ impl HubSync {
             let row = rows.get(&stat.name);
             let recorded = hashes.get(&stat.name);
             if pending.contains(&stat.name)
-                || !note_name(&stat.name).is_ok_and(|name| name == stat.name)
+                || exact_note_name(&stat.name).is_none()
                 || recorded.is_none()
                 || recorded == row.and_then(|row| row.hash.as_ref())
             {
@@ -1206,8 +1206,8 @@ impl HubSync {
         if !authorized {
             return Ok(refused(id, Refusal::NotMember));
         }
-        let (Ok(name), true) = (
-            note_name(&change.name),
+        let (Some(name), true) = (
+            exact_note_name(&change.name),
             change
                 .body
                 .as_ref()
@@ -1734,7 +1734,7 @@ impl NodeSync {
                 .get(file)
                 .is_some_and(|change| !change.forget && change.hash.as_ref() == Some(recorded));
             if pending.contains(file)
-                || !note_name(file).is_ok_and(|name| name == file)
+                || exact_note_name(file).is_none()
                 || mirror.hash.as_ref() == Some(recorded)
                 || queued
             {
@@ -1869,7 +1869,7 @@ impl NodeSync {
         name: &str,
         version: u64,
     ) -> Result<(), SyncError> {
-        let Ok(name) = note_name(name) else {
+        let Some(name) = exact_note_name(name) else {
             return Ok(());
         };
         let _running = self.run();
@@ -1918,7 +1918,7 @@ impl NodeSync {
         erased: Option<u64>,
         body: Option<&str>,
     ) -> Result<(), SyncError> {
-        let Ok(name) = note_name(name) else {
+        let Some(name) = exact_note_name(name) else {
             return Ok(());
         };
         let _running = self.run();
@@ -2077,9 +2077,10 @@ impl NodeSync {
         let _running = self.run();
         let settle = match settle {
             Settle::Taken(answer)
-                if answer.sibling.as_ref().is_some_and(|sibling| {
-                    !note_name(&sibling.name).is_ok_and(|name| name == sibling.name)
-                }) =>
+                if answer
+                    .sibling
+                    .as_ref()
+                    .is_some_and(|sibling| exact_note_name(&sibling.name).is_none()) =>
             {
                 warn!(%collection, id, "the hub named a conflict sibling no note can be called");
                 Settle::Taken(Answer {
@@ -2097,10 +2098,11 @@ impl NodeSync {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::sync::Arc;
@@ -2140,6 +2142,7 @@ mod tests {
     const OP: u64 = 11;
     const ERASED: u64 = 3;
     const OTHER_NAME: &str = "deploy.md";
+    const NESTED_NAME: &str = "ops/release.md";
     const COLLECTIONS_FIELD: &str = "collections";
     const USED_HERE_FIELD: &str = "used_here";
     fn collection() -> Collection {
@@ -2213,7 +2216,7 @@ mod tests {
     }
 
     struct Hub {
-        root: TempDir,
+        _root: TempDir,
         state: StateDir,
         sync: HubSync,
     }
@@ -2224,7 +2227,11 @@ mod tests {
             let state = StateDir::from_path(root.path().to_path_buf());
             let sync = HubSync::open(state.clone()).unwrap();
             sync.share(&collection(), NODE).unwrap();
-            Self { root, state, sync }
+            Self {
+                _root: root,
+                state,
+                sync,
+            }
         }
 
         fn store(&self) -> Arc<MemoryStore> {
@@ -2529,6 +2536,44 @@ mod tests {
                 id: OP,
                 code: Refusal::Invalid
             }]
+        );
+    }
+
+    #[cfg_attr(windows, test_case("ops\\release.md"; "a_backslash_windows_reads_as_a_separator"))]
+    #[test_case("ops/./release.md"; "a_current_folder_part")]
+    fn a_change_named_as_another_note_here_is_refused_as_invalid(alias: &str) {
+        let hub = Hub::new();
+        let mut aliased = change(OP, None, Some(EDIT), false);
+        aliased.name = alias.to_owned();
+
+        let frames = hub.sync.change(NODE, LABEL, &aliased).unwrap();
+
+        assert_eq!(
+            frames,
+            [SyncFrame::Refused {
+                id: OP,
+                code: Refusal::Invalid
+            }]
+        );
+        assert!(hub.files().is_empty());
+    }
+
+    #[cfg_attr(windows, test_case("ops\\release.md"; "a_backslash_windows_reads_as_a_separator"))]
+    #[test_case("ops/./release.md"; "a_current_folder_part")]
+    fn a_hub_version_named_as_another_note_here_is_left_alone(alias: &str) {
+        let node = Node::new();
+        node.sync
+            .apply(&collection(), NESTED_NAME, 1, None, Some(BODY))
+            .unwrap();
+
+        node.sync
+            .apply(&collection(), alias, 2, None, Some(EDIT))
+            .unwrap();
+        node.sync.forgotten(&collection(), alias, 3).unwrap();
+
+        assert_eq!(
+            node.store().file(NESTED_NAME).unwrap().as_deref(),
+            Some(BODY)
         );
     }
 
@@ -3092,6 +3137,7 @@ mod tests {
 
     #[derive(Debug, Clone, Copy)]
     enum Occupant {
+        #[cfg(unix)]
         Link,
         Folder,
     }
@@ -3100,27 +3146,27 @@ mod tests {
     /// a folder.
     fn occupy(path: &Path, occupant: Occupant, outside: &Path) {
         fs::remove_file(path).unwrap();
+        fs::write(outside, OTHER_EDIT).unwrap();
         match occupant {
-            Occupant::Link => {
-                fs::write(outside, OTHER_EDIT).unwrap();
-                symlink(outside, path).unwrap();
-            }
+            #[cfg(unix)]
+            Occupant::Link => symlink(outside, path).unwrap(),
             Occupant::Folder => fs::create_dir(path).unwrap(),
         }
     }
 
-    /// Whether `occupant` is still at `path` as [`occupy`] left it.
+    /// Whether `occupant` is still at `path` as [`occupy`] left it, and
+    /// `outside` untouched.
     fn still_occupied(path: &Path, occupant: Occupant, outside: &Path) -> bool {
         let kind = fs::symlink_metadata(path).unwrap().file_type();
-        match occupant {
-            Occupant::Link => {
-                kind.is_symlink() && fs::read_to_string(outside).unwrap() == OTHER_EDIT
+        fs::read_to_string(outside).unwrap() == OTHER_EDIT
+            && match occupant {
+                #[cfg(unix)]
+                Occupant::Link => kind.is_symlink(),
+                Occupant::Folder => kind.is_dir(),
             }
-            Occupant::Folder => kind.is_dir(),
-        }
     }
 
-    #[test_case(Occupant::Link ; "a_link")]
+    #[cfg_attr(unix, test_case(Occupant::Link ; "a_link"))]
     #[test_case(Occupant::Folder ; "a_folder")]
     fn a_hub_leaves_a_note_name_holding_what_it_cannot_read_and_syncs_the_rest(occupant: Occupant) {
         let hub = Hub::new();
@@ -3151,7 +3197,7 @@ mod tests {
         assert_eq!(other.body.as_deref(), Some(EDIT));
     }
 
-    #[test_case(Occupant::Link ; "a_link")]
+    #[cfg_attr(unix, test_case(Occupant::Link ; "a_link"))]
     #[test_case(Occupant::Folder ; "a_folder")]
     fn a_node_never_counts_a_note_name_holding_what_it_cannot_read_as_missing(occupant: Occupant) {
         let node = Node::new();
@@ -3304,7 +3350,7 @@ mod tests {
 
     /// What a debug build's fault points show: steps another writer races,
     /// a step that fails, and processes that die.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, unix))]
     mod faults {
         use std::env;
         use std::fs;
@@ -3413,7 +3459,7 @@ mod tests {
             let hub = Hub::new();
             let base = hub.written(FRONTED_BODY);
 
-            died_in(DIED_WRITING, hub.root.path());
+            died_in(DIED_WRITING, hub.state.path());
             let read_meanwhile = hub.sync.note(&collection(), NAME).unwrap();
             let store = hub.store();
             store.journal().lapse_pending(store.scope()).unwrap();
@@ -3443,7 +3489,7 @@ mod tests {
             let hub = Hub::new();
             hub.written(BODY);
 
-            died_in(DIED_FORGETTING, hub.root.path());
+            died_in(DIED_FORGETTING, hub.state.path());
             if left {
                 hub.sync.unshare(&collection(), NODE).unwrap();
             }
@@ -3459,7 +3505,7 @@ mod tests {
             }
             let hub = Hub::new();
             hub.written(BODY);
-            died_in(DIED_FORGETTING, hub.root.path());
+            died_in(DIED_FORGETTING, hub.state.path());
             let store = hub.store();
             let late = store.journal().forget_intents(store.scope()).unwrap();
 

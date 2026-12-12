@@ -479,8 +479,14 @@ mod tests {
     const MODEL: &str = "claude-opus-5-5";
     const RUNNING: &str = "running";
     const AGENT: &str = "main";
+    #[cfg(not(windows))]
     const CWD: &str = "/project";
+    #[cfg(windows)]
+    const CWD: &str = r"C:\project";
+    #[cfg(not(windows))]
     const MOVED_CWD: &str = "/moved-project";
+    #[cfg(windows)]
+    const MOVED_CWD: &str = r"C:\moved-project";
     const WARMING_MOVES: &str = "moving a directory's usage must take its warming along";
     const WARM_COST: f64 = 0.03;
     const SAVED_COST: f64 = 0.72;

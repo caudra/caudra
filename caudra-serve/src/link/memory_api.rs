@@ -124,8 +124,6 @@ pub(crate) enum MemberRefusal {
     NoMemoryGrant,
     /// This machine mirrors the collection from a hub of its own.
     Mirrored,
-    /// Memory sync runs on Linux and macOS only.
-    Unsupported,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -554,9 +552,6 @@ impl LinkHub {
         Ok(match changed {
             Ok(changed) => (outcome(changed, adding), None),
             Err(SyncError::Accepted(_)) => (MemberOutcome::Refused, Some(MemberRefusal::Mirrored)),
-            Err(SyncError::Unsupported) => {
-                (MemberOutcome::Refused, Some(MemberRefusal::Unsupported))
-            }
             Err(error) => return Err(sync_error(error)),
         })
     }

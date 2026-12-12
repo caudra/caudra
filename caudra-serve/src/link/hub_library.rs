@@ -55,7 +55,7 @@ use crate::auth::Principal;
 use crate::manage::library::mirror::read_manifest;
 use crate::manage::library::store::{
     self, EntryFile, Kind, LibraryError, MAX_ENTRY_ID_BYTES, MAX_SKILL_BYTES, OwnId, Precondition,
-    SaveRequest, revision_of,
+    SaveRequest,
 };
 use crate::manage::library::{
     FileReply, LIBRARY_PATH, SaveBody, SentFile, decoded, file_reply, library_error_kind,
@@ -1027,13 +1027,7 @@ fn add(
 ) -> Result<LibraryEntry, LibraryFailure> {
     store::checked_name(kind, &name)?;
     let files = store::checked_files(kind, &name, files)?;
-    let entry = LibraryEntry {
-        id: LibraryEntryId::generate().to_string(),
-        kind,
-        description: store::describe(kind, &name, &files)?,
-        revision: revision_of(kind, &name, &files),
-        name,
-    };
+    let entry = LibraryEntry::stored(LibraryEntryId::generate().to_string(), kind, name, &files)?;
     free(own_conflict(
         &links.hub_library.own_ids()?,
         kind,
@@ -1140,21 +1134,21 @@ fn replace_stored(
         files,
     );
     let files = store::checked_files(current.kind, &name, files)?;
-    let description = store::describe(current.kind, &name, &files)?;
-    let revision = revision_of(current.kind, &name, &files);
-    let renamed = name != current.name;
+    let replacement = LibraryEntry::stored(current.id, current.kind, name, &files)?;
+    let name = &replacement.name;
+    let renamed = *name != current.name;
     if renamed {
         free(own_conflict(
             &links.hub_library.own_ids()?,
             current.kind,
-            &name,
+            name,
             id,
         ))?;
     }
     links
         .hub_library
-        .edit(id, Some((&revision, &files)), |stored| {
-            free(stored.conflict(current.kind, &name, id))?;
+        .edit(id, Some((&replacement.revision, &files)), |stored| {
+            free(stored.conflict(current.kind, name, id))?;
             let entry = stored
                 .entries
                 .iter_mut()
@@ -1163,9 +1157,7 @@ fn replace_stored(
             if entry.revision != expected {
                 return Err(stale());
             }
-            entry.name.clone_from(&name);
-            entry.description.clone_from(&description);
-            entry.revision.clone_from(&revision);
+            entry.clone_from(&replacement);
             Ok(())
         })?;
     tracing::info!(acting = ?principal.acting(), %id, kind = current.kind.manifest_kind(), %name, renamed, "replaced an entry of the hub library");

@@ -909,8 +909,14 @@ mod tests {
     const OTHER_PROVIDER: &str = "openrouter";
     const MODEL: &str = "claude-opus-4";
     const OTHER_MODEL: &str = "claude-haiku-4";
+    #[cfg(not(windows))]
     const CWD: &str = "/repo";
+    #[cfg(windows)]
+    const CWD: &str = r"C:\repo";
+    #[cfg(not(windows))]
     const RELOCATED_CWD: &str = "/relocated";
+    #[cfg(windows)]
+    const RELOCATED_CWD: &str = r"C:\relocated";
     const HOUR: u64 = BUCKET_SECONDS;
     /// What [`turn`] spends: 40 cached reads out of 10 + 30 + 40 prompt tokens.
     const TURN_HIT_RATE: f64 = 0.5;

@@ -665,18 +665,12 @@ fn select_notification(
     }
 }
 
-#[cfg(not(windows))]
 fn terminal_focus_event(event: &Event) -> Option<bool> {
     match event {
         Event::FocusGained => Some(true),
         Event::FocusLost => Some(false),
         _ => None,
     }
-}
-
-#[cfg(windows)]
-fn terminal_focus_event(_event: &Event) -> Option<bool> {
-    None
 }
 
 #[cfg(not(windows))]
@@ -7723,7 +7717,6 @@ mod tests {
         assert_eq!(selected, Some(first_prompt));
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn focus_events_map_to_terminal_focus_state() {
         assert_eq!(terminal_focus_event(&Event::FocusGained), Some(true));

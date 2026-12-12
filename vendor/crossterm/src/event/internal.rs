@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use std::io::{self, stdout};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -23,8 +22,11 @@ pub(crate) fn lock_event_reader() -> MappedMutexGuard<'static, InternalEventRead
     })
 }
 
-#[cfg(unix)]
 pub(crate) fn query_program_status(timeout: Duration) -> io::Result<bool> {
+    #[cfg(windows)]
+    if !crate::ansi_support::supports_ansi() {
+        return Ok(false);
+    }
     let timeout = PollTimeout::new(Some(timeout));
     let Some(mut reader) = try_lock_event_reader_for(timeout.leftover().unwrap_or_default()) else {
         return Ok(false);

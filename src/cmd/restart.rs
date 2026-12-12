@@ -293,8 +293,13 @@ fn forwarded_args(argv: impl IntoIterator<Item = OsString>) -> Result<Vec<OsStri
     Ok(args)
 }
 
-/// Only returns when the restart failed, saying how to finish it by hand.
-pub fn restart(restart: Restart) -> ExitCode {
+#[cfg(windows)]
+type RestartCode = i32;
+#[cfg(not(windows))]
+type RestartCode = ExitCode;
+
+/// Windows waits for the child and passes its full status back to main.
+pub fn restart(restart: Restart) -> RestartCode {
     let Restart {
         commands,
         failed,
@@ -308,6 +313,9 @@ pub fn restart(restart: Restart) -> ExitCode {
         };
         #[cfg(not(unix))]
         let error = match command.status() {
+            #[cfg(windows)]
+            Ok(status) => return status.code().unwrap_or(1),
+            #[cfg(not(windows))]
             Ok(status) => {
                 return ExitCode::from(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1));
             }
@@ -316,6 +324,9 @@ pub fn restart(restart: Restart) -> ExitCode {
         eprintln!("{failed} ({}): {error}", command.get_program().display());
     }
     eprintln!("{hint}");
+    #[cfg(windows)]
+    return 1;
+    #[cfg(not(windows))]
     ExitCode::FAILURE
 }
 
@@ -324,6 +335,8 @@ mod tests {
     use std::collections::HashSet;
     use std::ffi::OsString;
     use std::path::Path;
+    #[cfg(windows)]
+    use std::process::Command;
 
     use clap::CommandFactory;
     use clap::builder::ArgAction;
@@ -335,7 +348,10 @@ mod tests {
     const UNCLASSIFIED: &str = "every flag is either forwarded on restart or dropped";
     const NO_LONG: &str = "a forwarded flag needs a long name to be repeated";
     const UNSUPPORTED_ACTION: &str = "a forwarded flag is a switch or takes values";
+    #[cfg(not(windows))]
     const RUNS: &str = "true";
+    #[cfg(windows)]
+    const RUNS: &str = "cmd.exe";
     const MISSING: &str = "/nonexistent/caudra";
 
     fn args(argv: &[&str]) -> Vec<String> {
@@ -384,6 +400,15 @@ mod tests {
     #[test_case(&["--dangerously-skip-permissions"], &[CONTINUE, "--yolo"]; "aliases_forward_by_their_name")]
     fn restart_keeps_run_wide_flags(argv: &[&str], expected: &[&str]) {
         assert_eq!(args(argv), expected);
+    }
+
+    #[cfg(windows)]
+    #[test_case(789; "above_a_byte")]
+    #[test_case(-42; "high_bit_set")]
+    fn restart_reports_the_full_child_status(code: i32) {
+        let mut command = Command::new("cmd.exe");
+        command.args(["/d", "/c", "exit", &code.to_string()]);
+        assert_eq!(super::restart(super::Restart::resuming(command)), code);
     }
 
     #[test_case(RUNS, true ; "a_binary_that_runs")]

@@ -1545,6 +1545,8 @@ mod tests {
             name: NAME.to_owned(),
             description: None,
             revision: revision.to_owned(),
+            #[cfg(not(unix))]
+            executables: Default::default(),
         }
     }
 

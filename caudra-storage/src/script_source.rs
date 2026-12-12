@@ -38,10 +38,18 @@ pub fn read_bounded_regular_file(
 /// descriptor itself, that it is a regular file.
 fn open_regular(path: &Path) -> Result<File, SourceReadError> {
     #[cfg(not(unix))]
-    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(SourceReadError::Symlink {
-            path: path.to_path_buf(),
-        });
+    {
+        let file_type = std::fs::symlink_metadata(path)?.file_type();
+        if file_type.is_symlink() {
+            return Err(SourceReadError::Symlink {
+                path: path.to_path_buf(),
+            });
+        }
+        if !file_type.is_file() {
+            return Err(SourceReadError::NotRegular {
+                path: path.to_path_buf(),
+            });
+        }
     }
     let mut options = OpenOptions::new();
     options.read(true);

@@ -338,6 +338,8 @@ fn rewrite_archive(file: &Path) -> Result<(), SessionError> {
                 .map_err(StorageError::from)?;
         }
     }
+    // Windows refuses to replace a file while any handle to it is open.
+    drop(input);
     if changed {
         temporary
             .as_file()

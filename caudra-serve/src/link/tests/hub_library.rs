@@ -123,7 +123,7 @@ const NAMED_NODE_SKILL_TEXT: &str =
 const RENAMED_NODE_SKILL_TEXT: &str =
     "---\nname: audit\ndescription: The node's review\n---\nReview as the node does.\n";
 /// A file name no skill's layout takes.
-const UNLAID_FILE: &str = "a:b.md";
+const UNLAID_FILE: &str = "a\u{7f}b.md";
 /// Where a copy of an own skill is made before it takes the skill's place.
 const STAGED_EXTENSION: &str = "staged";
 #[cfg(unix)]

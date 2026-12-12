@@ -86,7 +86,6 @@ const OS_JUNK: [&str; 4] = ["__MACOSX", ".DS_Store", "Thumbs.db", "desktop.ini"]
 const TOOL_DIRS: [&str; 5] = [".agents", ".caudra", ".claude", ".config", ".opencode"];
 const SKILLS_DIR: &str = "skills";
 const COMMANDS_DIR: &str = "commands";
-#[cfg(unix)]
 const EXECUTABLE_BITS: u32 = 0o111;
 const FRONTMATTER_OPEN: &str = "---\n";
 const FRONTMATTER_CLOSE: &str = "\n---";
@@ -527,15 +526,8 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     ))
 }
 
-#[cfg(unix)]
 fn is_executable(mode: Option<u32>) -> bool {
     mode.is_some_and(|mode| mode & EXECUTABLE_BITS != 0)
-}
-
-/// Off Unix no file is executable, as a write keeps it.
-#[cfg(not(unix))]
-fn is_executable(_: Option<u32>) -> bool {
-    false
 }
 
 /// The entries the files of a folder hold, none executable, never decoding
@@ -786,8 +778,8 @@ mod tests {
 
     use caudra_agent::tools::native::skill::SKILL_FILE;
     use test_case::test_case;
-    use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
+    use zip::{System, ZipWriter};
 
     use axum::body::Body;
     use base64::Engine;
@@ -841,9 +833,10 @@ mod tests {
     fn zipped(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for (path, bytes, mode) in files {
-            writer
-                .start_file(*path, SimpleFileOptions::default().unix_permissions(*mode))
-                .unwrap();
+            let options = SimpleFileOptions::default()
+                .system(System::Unix)
+                .unix_permissions(*mode);
+            writer.start_file(*path, options).unwrap();
             writer.write_all(bytes).unwrap();
         }
         writer.finish().unwrap().into_inner()
@@ -976,7 +969,7 @@ mod tests {
                 (SKILL_FILE, false),
                 (NESTED_SKILL_FILE, false),
                 (NOTES_PATH, false),
-                (SCRIPT_PATH, cfg!(unix)),
+                (SCRIPT_PATH, true),
             ]
         );
         assert!(skill.problems.is_empty(), "{:?}", skill.problems);

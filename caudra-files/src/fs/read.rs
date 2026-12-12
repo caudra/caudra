@@ -1113,7 +1113,11 @@ mod tests {
     #[test_case("missing/../policy.lua" ; "parent_traversal")]
     fn local_source_rejects_unsafe_absolute_paths(relative: &str) {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().canonicalize().unwrap().join(relative);
+        #[cfg(not(windows))]
+        let root = dir.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let root = dir.path().to_path_buf();
+        let path = root.join(relative);
         let result = load_local_source(&path, |_| panic!("{SOURCE_REFUSED}"));
         assert!(matches!(result, Err(LocalSourceError::InvalidPath(_))));
     }
