@@ -452,7 +452,7 @@ fn assembled(
             id: entry.id.clone(),
         });
     }
-    store::checked_files(entry.kind, &entry.name, files).map_err(invalid(entry))
+    store::checked_local_files(entry.kind, &entry.name, files).map_err(invalid(entry))
 }
 
 /// Puts the entry staged at `staging` in place in `root`, over whatever its

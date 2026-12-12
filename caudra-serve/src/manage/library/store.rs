@@ -886,7 +886,6 @@ pub(crate) fn describe(
 }
 
 /// `files` as the entry `name` of `kind` keeps them, or why they do not fit.
-/// Off Unix no file is executable, so what a write keeps reads back alike.
 pub(crate) fn checked_files(
     kind: Kind,
     name: &str,
@@ -898,11 +897,6 @@ pub(crate) fn checked_files(
         file.path = single_file_name(name);
         file.executable = false;
     }
-    if cfg!(not(unix)) {
-        for file in &mut files {
-            file.executable = false;
-        }
-    }
     let layout: Vec<(&str, u64)> = files
         .iter()
         .map(|file| (file.path.as_str(), file.bytes.len() as u64))
@@ -910,6 +904,22 @@ pub(crate) fn checked_files(
     checked_layout(kind, &layout)?;
     describe(kind, name, &files)?;
     Ok(files)
+}
+
+#[cfg(unix)]
+pub(super) use checked_files as checked_local_files;
+
+/// Local copies have only the file system to keep their executable bits.
+#[cfg(not(unix))]
+pub(super) fn checked_local_files(
+    kind: Kind,
+    name: &str,
+    mut files: Vec<EntryFile>,
+) -> Result<Vec<EntryFile>, LibraryError> {
+    for file in &mut files {
+        file.executable = false;
+    }
+    checked_files(kind, name, files)
 }
 
 /// Refuses `files`, each a path and a size, unless they fit an entry of
@@ -982,7 +992,7 @@ pub(crate) fn save(roots: &LibraryRoots, request: SaveRequest) -> Result<Saved, 
     let final_name = rename.unwrap_or_else(|| name.clone());
     checked_name(kind, &name)?;
     checked_name(kind, &final_name)?;
-    let files = checked_files(
+    let files = checked_local_files(
         kind,
         &final_name,
         renamed_files(kind, &name, &final_name, files),

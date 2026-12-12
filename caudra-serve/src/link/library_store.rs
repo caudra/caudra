@@ -75,6 +75,33 @@ pub(crate) struct LibraryEntry {
     /// The digest of its kind, name and files, which names the directory
     /// they live in.
     pub revision: String,
+    /// Paths whose mode the revision directory cannot keep.
+    #[cfg(not(unix))]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub executables: BTreeSet<String>,
+}
+
+impl LibraryEntry {
+    pub(crate) fn stored(
+        id: String,
+        kind: Kind,
+        name: String,
+        files: &[EntryFile],
+    ) -> Result<Self, LibraryError> {
+        Ok(Self {
+            id,
+            kind,
+            description: store::describe(kind, &name, files)?,
+            revision: revision_of(kind, &name, files),
+            name,
+            #[cfg(not(unix))]
+            executables: files
+                .iter()
+                .filter(|file| file.executable)
+                .map(|file| file.path.clone())
+                .collect(),
+        })
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -341,6 +368,8 @@ fn own_entry(kind: Kind, dir: &Path, name: String, generation: Option<String>) -
             description,
             revision: revision_of(kind, &name, &files),
             name,
+            #[cfg(not(unix))]
+            executables: BTreeSet::new(),
         },
         problem,
         generation,
@@ -669,6 +698,12 @@ impl HubLibrary {
             .map_err(content)?
             .filter(|read| !read.symlink && !read.oversized)
             .ok_or_else(|| content(ErrorKind::NotFound.into()))?;
+        #[cfg(not(unix))]
+        let mut read = read;
+        #[cfg(not(unix))]
+        for file in &mut read.files {
+            file.executable = entry.executables.contains(&file.path);
+        }
         Ok(read.files)
     }
 
@@ -874,6 +909,13 @@ impl HubLibrary {
             name: entry.name.clone(),
             description: None,
             revision: entry.revision.clone(),
+            #[cfg(not(unix))]
+            executables: entry
+                .files
+                .iter()
+                .filter(|file| file.executable)
+                .map(|file| file.path.clone())
+                .collect(),
         };
         self.files(&listed).map_err(io::Error::other)
     }
@@ -920,10 +962,12 @@ mod tests {
         Stored, decode, resolve_clashes,
     };
     use crate::link::hub_library::SKILL_COMMAND_CLASH_KIND;
-    use crate::manage::library::store::{EntryFile, Kind, OwnId, revision_of};
+    use crate::manage::library::store::{EntryFile, Kind, OwnId, checked_files, revision_of};
     use crate::test_server::private_dir;
 
     const SKILL_TEXT: &str = "---\ndescription: Review\n---\nRead the diff.\n";
+    const SCRIPT_PATH: &str = "scripts/review.sh";
+    const SCRIPT: &[u8] = b"#!/bin/sh\ngit diff\n";
     const NAME: &str = "review";
     const OLD_REVISION: u64 = 3;
     const KEPT_ID: &str = "kept";
@@ -965,13 +1009,7 @@ mod tests {
     }
 
     fn entry(id: &str, files: &[EntryFile]) -> LibraryEntry {
-        LibraryEntry {
-            id: id.to_owned(),
-            kind: Kind::Skill,
-            name: NAME.to_owned(),
-            description: None,
-            revision: revision_of(Kind::Skill, NAME, files),
-        }
+        LibraryEntry::stored(id.to_owned(), Kind::Skill, NAME.to_owned(), files).unwrap()
     }
 
     /// Adds `entry` with `files` to `library`.
@@ -1017,6 +1055,8 @@ mod tests {
             name: name.to_owned(),
             description: None,
             revision: revision_of(kind, name, &[]),
+            #[cfg(not(unix))]
+            executables: Default::default(),
         }
     }
 
@@ -1068,6 +1108,40 @@ mod tests {
             })
             .collect();
         assert_eq!(problems, expected);
+    }
+
+    #[test]
+    fn a_stored_skill_keeps_its_executable_script_and_revision_when_sent() {
+        let directory = private_dir();
+        let id = LibraryEntryId::generate().to_string();
+        let mut sent = files();
+        sent.push(EntryFile {
+            path: SCRIPT_PATH.to_owned(),
+            executable: true,
+            bytes: SCRIPT.to_vec(),
+        });
+        let revision = revision_of(Kind::Skill, NAME, &sent);
+        let checked = checked_files(Kind::Skill, NAME, sent.clone()).unwrap();
+        add(&library(&directory), &entry(&id, &checked), &checked);
+
+        let reopened = library(&directory);
+        let catalog = reopened.catalog().unwrap();
+        let stored = catalog.stored.entry(&id).unwrap();
+        assert_eq!(stored.revision, revision);
+        assert_eq!(reopened.files(stored).unwrap(), sent);
+
+        let manifest = reopened.manifest(NAME, &catalog, &[id]).unwrap();
+        let listed = &manifest.entries[0];
+        assert_eq!(listed.revision, revision);
+        assert!(
+            listed
+                .files
+                .iter()
+                .any(|file| file.path == SCRIPT_PATH && file.executable)
+        );
+        let synced = reopened.entry_files(listed).unwrap();
+        assert_eq!(revision_of(listed.kind, &listed.name, &synced), revision);
+        assert_eq!(synced, sent);
     }
 
     #[test]
