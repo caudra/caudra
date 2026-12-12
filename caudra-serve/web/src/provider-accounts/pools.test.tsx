@@ -6,7 +6,7 @@ import { PROVIDER } from "@/provider-accounts/fixture"
 import { PROVIDER_ACCOUNTS_SAVED, PROVIDER_ACCOUNTS_SAVED_RESTART, AUTO, HUB_ORDER, LEND_ONLY_ORDER, lockedText, nextUpText, partlySavedText, STALE_PROVIDER_ACCOUNTS, STRATEGY_LABELS } from "@/provider-accounts/pool"
 import { LEND_ONLY } from "@/provider-accounts/usage"
 import { NOT_SAVED_HERE, useOnHubLabel } from "@/provider-accounts/pool"
-import { AUTO_RESERVED, existsText, HUB_PROVIDERS, lendingKeptText, NAME_RULES, renamedText, renameLabel, SAVE_BEFORE_RENAMING, STALE_RENAME } from "@/provider-accounts/rename"
+import { AUTO_RESERVED, existsText, HUB_PROVIDERS, lendingKeptText, NAME_RULES, PARTLY_RENAMED, renamedText, renameLabel, SAVE_BEFORE_RENAMING, STALE_RENAME } from "@/provider-accounts/rename"
 import { testNodeId } from "@/test/ids"
 import { SELF_NODE } from "@/lib/node"
 import { ProviderAccountPools } from "#web/provider-accounts/pools"
@@ -333,6 +333,16 @@ test("a rename against accounts changed elsewhere reads them again and asks to r
 
   expect(reloads()).toBe(1)
   expect(document.querySelector('[data-testid="rename-provider-account-failure"]')?.textContent).toBe(STALE_RENAME)
+  expect(submitRename().disabled).toBe(false)
+})
+
+test("a rename that did not finish reads the accounts again and asks to rename again", async () => {
+  const { reloads } = await pools(listed(), { status: SERVER_ERROR_STATUS, kind: "partly_renamed" })
+  await typeRename(WORK, TEAM)
+  await click(submitRename())
+
+  expect(reloads()).toBe(1)
+  expect(document.querySelector('[data-testid="rename-provider-account-failure"]')?.textContent).toBe(PARTLY_RENAMED)
   expect(submitRename().disabled).toBe(false)
 })
 

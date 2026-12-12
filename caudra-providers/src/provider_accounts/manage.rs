@@ -18,11 +18,12 @@ use caudra_config::providers::{
 };
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::provider_accounts::{
-    ProviderAccountId, ProviderAccountName, ProviderAccountSelection, SavedSelection,
-    delete_provider_account, delete_provider_account_health, load_provider_account,
-    lock_provider_account_edits, persist_provider_account_selection, persist_saved_selection,
-    read_provider_account_selection, rename_provider_account_history,
-    try_read_provider_account_selections,
+    HistoryMoved, PendingRename, ProviderAccountId, ProviderAccountName, ProviderAccountSelection,
+    SavedSelection, begin_provider_account_rename, delete_provider_account,
+    delete_provider_account_health, end_provider_account_rename, load_provider_account,
+    lock_provider_account_edits, pending_provider_account_rename,
+    persist_provider_account_selection, persist_saved_selection, read_provider_account_selection,
+    rename_provider_account_history, try_read_provider_account_selections,
 };
 use caudra_storage::{StateDir, StorageError};
 use sha2::{Digest, Sha256};
@@ -181,8 +182,8 @@ impl PoolChange {
 }
 
 /// Why a [`change_pool`], [`change_provider_order`] or [`rename_provider_account`]
-/// failed. Only [`Self::PartlySaved`] and [`Self::LendingKept`] leave part of the
-/// change made.
+/// failed. Only [`Self::PartlySaved`], [`Self::PartlyRenamed`] and
+/// [`Self::LendingKept`] leave part of the change made.
 #[derive(Debug, Error)]
 pub enum PoolChangeError {
     #[error("the provider accounts changed since they were read")]
@@ -233,6 +234,16 @@ pub enum PoolChangeError {
         from: String,
         to: String,
         reason: String,
+    },
+    /// A rename stopped after its first change. The next rename finishes it.
+    #[error(
+        "{provider} account `{from}` was not fully renamed to `{to}` ({source}). Rename it again to finish"
+    )]
+    PartlyRenamed {
+        provider: String,
+        from: String,
+        to: String,
+        source: Box<PoolChangeError>,
     },
     #[error(transparent)]
     Switching(#[from] ProviderAccountsConfigError),
@@ -543,16 +554,20 @@ fn rename_follower() -> Option<Arc<dyn RenameFollower>> {
 }
 
 /// Renames `from` everywhere this machine names it, with `expected` while
-/// the provider accounts are still at that [`provider_accounts_revision`]:
-/// the history the state database keeps under it, the pin on it, its
-/// `providers.toml` entry, the stored credential, then what a hub lends of
-/// it. Each step does nothing a second time, and each runs before the one
-/// that makes `from` unknown, so an attempt that failed midway is finished by
-/// the next. `to` is refused while any provider account goes by it, but for
-/// an entry `providers.toml` lists signed out, which a stored provider account
-/// with no entry of its own fills. Conversations on it in this process stay on
-/// it, and every other process follows at its next request. Answers the
-/// revision after.
+/// the provider accounts are still at that [`provider_accounts_revision`].
+/// `to` is refused while any provider account goes by it, but for an entry
+/// `providers.toml` lists signed out, which a stored provider account with
+/// no entry of its own fills. Answers the revision after.
+///
+/// A [`PendingRename`] on disk comes first, then the stored record, the
+/// `providers.toml` entry, the history the state database keeps, the pin,
+/// this process's conversations and `--account`, what a hub lends, and the
+/// history once more for turns that finished under the old name meanwhile;
+/// the pending record goes last. The account exists under `to` before
+/// anything names it there, and each step does nothing a second time, so the
+/// next rename finishes one a failure or a crash stopped, before its own; the
+/// same rename again finishes it at any revision. Every other process follows
+/// at its next request.
 pub fn rename_provider_account(
     dir: &StateDir,
     provider: &str,
@@ -561,60 +576,147 @@ pub fn rename_provider_account(
     from: &ProviderAccountName,
     to: &ProviderAccountName,
 ) -> Result<String, PoolChangeError> {
+    rename_provider_account_with(
+        dir,
+        provider,
+        expected,
+        locking,
+        from,
+        to,
+        rename_provider_account_history,
+    )
+}
+
+type MoveHistory = fn(&StateDir, &str, &str, &str) -> Result<HistoryMoved, StorageError>;
+
+fn rename_provider_account_with(
+    dir: &StateDir,
+    provider: &str,
+    expected: Option<&str>,
+    locking: Locking,
+    from: &ProviderAccountName,
+    to: &ProviderAccountName,
+    move_history: MoveHistory,
+) -> Result<String, PoolChangeError> {
     let _edits = lock_provider_account_edits(dir)?;
     let mut file = ProvidersFile::load()?;
-    check_revision(dir, &file, expected)?;
-    let listed = |name: &ProviderAccountName| {
-        file.get(provider).is_some_and(|definition| {
-            definition
-                .accounts
-                .iter()
-                .any(|provider_account| provider_account.name == name.as_str())
-        })
+    let requested = PendingRename {
+        provider: provider.to_owned(),
+        from: from.clone(),
+        to: to.clone(),
     };
-    let stored = |name: &ProviderAccountName| {
-        load_provider_account(dir, &ProviderAccountId::new(provider, name.clone()))
-            .map(|record| record.is_some())
-    };
-    let (configured, saved) = (listed(from), stored(from)?);
-    if !configured && !saved {
+    let pending = pending_provider_account_rename(dir)?;
+    if pending.as_ref() != Some(&requested) {
+        check_revision(dir, &file, expected)?;
+    }
+    if let Some(pending) = pending {
+        finish_rename(dir, &mut file, locking, &pending, move_history)?;
+        if pending == requested {
+            return Ok(provider_accounts_revision(dir, Some(&file))?);
+        }
+    }
+    let configured = listed(&file, provider, from);
+    if !configured && !stored(dir, provider, from)? {
         return Err(PoolChangeError::UnknownProviderAccount {
             provider: provider.to_owned(),
             name: from.to_string(),
         });
     }
-    if from == to || stored(to)? || (configured && listed(to)) || signed_in_as(provider, to) {
+    if from == to
+        || stored(dir, provider, to)?
+        || (configured && listed(&file, provider, to))
+        || signed_in_as(provider, to)
+    {
         return Err(PoolChangeError::ProviderAccountExists {
             provider: provider.to_owned(),
             name: to.to_string(),
         });
     }
-    let moved = rename_provider_account_history(dir, provider, from.as_str(), to.as_str())?;
-    let repinned = read_provider_account_selection(dir, provider)
-        == ProviderAccountSelection::Pinned(from.clone());
-    if repinned {
-        persist_provider_account_selection(
-            dir,
-            provider,
-            &ProviderAccountSelection::Pinned(to.clone()),
-        )?;
-    }
-    if configured {
-        file.rename_provider_account(provider, from.as_str(), to.as_str())?;
-        file.save_with(locking)?;
-    }
+    begin_provider_account_rename(dir, &requested)?;
+    finish_rename(dir, &mut file, locking, &requested, move_history)?;
+    Ok(provider_accounts_revision(dir, Some(&file))?)
+}
+
+fn listed(file: &ProvidersFile, provider: &str, name: &ProviderAccountName) -> bool {
+    file.get(provider).is_some_and(|definition| {
+        definition
+            .accounts
+            .iter()
+            .any(|provider_account| provider_account.name == name.as_str())
+    })
+}
+
+fn stored(
+    dir: &StateDir,
+    provider: &str,
+    name: &ProviderAccountName,
+) -> Result<bool, StorageError> {
+    load_provider_account(dir, &ProviderAccountId::new(provider, name.clone()))
+        .map(|record| record.is_some())
+}
+
+/// Runs every step of `rename` [`begin_provider_account_rename`] recorded
+/// that is not done yet. The stored record moves first, so while it has not
+/// moved nothing else has: a failure there, or a login that took `to`
+/// meanwhile, drops the pending record and refuses as if nothing began.
+/// Any later failure keeps it and answers [`PoolChangeError::PartlyRenamed`].
+fn finish_rename(
+    dir: &StateDir,
+    file: &mut ProvidersFile,
+    locking: Locking,
+    rename: &PendingRename,
+    move_history: MoveHistory,
+) -> Result<(), PoolChangeError> {
+    let PendingRename { provider, from, to } = rename;
+    let partly = |source: PoolChangeError| PoolChangeError::PartlyRenamed {
+        provider: provider.clone(),
+        from: from.to_string(),
+        to: to.to_string(),
+        source: Box::new(source),
+    };
+    let saved = stored(dir, provider, from).map_err(|error| partly(error.into()))?;
     if saved {
-        caudra_storage::provider_accounts::rename_provider_account(dir, provider, from, to)
-            .map_err(|error| match error {
-                StorageError::ProviderAccountExists(_) => PoolChangeError::ProviderAccountExists {
-                    provider: provider.to_owned(),
-                    name: to.to_string(),
-                },
-                error => error.into(),
-            })?;
+        let moved =
+            caudra_storage::provider_accounts::rename_provider_account(dir, provider, from, to)
+                .map_err(|error| match error {
+                    StorageError::ProviderAccountExists(_) => {
+                        PoolChangeError::ProviderAccountExists {
+                            provider: provider.clone(),
+                            name: to.to_string(),
+                        }
+                    }
+                    error => error.into(),
+                });
+        if let Err(refused) = moved {
+            end_provider_account_rename(dir).map_err(|error| partly(error.into()))?;
+            return Err(refused);
+        }
     }
+    let configured = listed(file, provider, from);
+    let rest = (|| -> Result<(HistoryMoved, bool), PoolChangeError> {
+        if configured {
+            file.rename_provider_account(provider, from.as_str(), to.as_str())?;
+            file.save_with(locking)?;
+        }
+        let moved = move_history(dir, provider, from.as_str(), to.as_str())?;
+        let repinned = read_provider_account_selection(dir, provider)
+            == ProviderAccountSelection::Pinned(from.clone());
+        if repinned {
+            persist_provider_account_selection(
+                dir,
+                provider,
+                &ProviderAccountSelection::Pinned(to.clone()),
+            )?;
+        }
+        Ok((moved, repinned))
+    })();
     follow_rename(provider, from, to);
     invalidate(Some(provider));
+    let (moved, repinned) = rest.map_err(partly)?;
+    let lending = rename_follower().map(|follower| follower.follow(dir, provider, from, to));
+    let late = move_history(dir, provider, from.as_str(), to.as_str())
+        .map_err(|error| partly(error.into()))?;
+    end_provider_account_rename(dir).map_err(|error| partly(error.into()))?;
     info!(
         %provider,
         %from,
@@ -622,23 +724,21 @@ pub fn rename_provider_account(
         configured,
         stored = saved,
         repinned,
-        health = moved.health,
-        usage_buckets = moved.usage_buckets,
-        switches = moved.switches,
-        cache_warm_episodes = moved.cache_warm_episodes,
+        health = moved.health + late.health,
+        usage_buckets = moved.usage_buckets + late.usage_buckets,
+        switches = moved.switches + late.switches,
+        cache_warm_episodes = moved.cache_warm_episodes + late.cache_warm_episodes,
         "renamed a provider account"
     );
-    if let Some(follower) = rename_follower() {
-        follower.follow(dir, provider, from, to).map_err(|reason| {
-            PoolChangeError::LendingKept {
-                provider: provider.to_owned(),
-                from: from.to_string(),
-                to: to.to_string(),
-                reason: reason.to_string(),
-            }
-        })?;
+    if let Some(Err(reason)) = lending {
+        return Err(PoolChangeError::LendingKept {
+            provider: provider.clone(),
+            from: from.to_string(),
+            to: to.to_string(),
+            reason: reason.to_string(),
+        });
     }
-    Ok(provider_accounts_revision(dir, Some(&file))?)
+    Ok(())
 }
 
 /// Whether `provider`'s pool, read again now, lists a provider account named
@@ -1606,6 +1706,121 @@ mod tests {
                     };
                     assert_eq!((stored(SAVED), stored(RENAMED)), (false, true));
                     assert_eq!(entries(), [WORK, PERSONAL, RENAMED]);
+                },
+            );
+        }
+
+        fn refuse_history(
+            _: &StateDir,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<HistoryMoved, StorageError> {
+            Err(StorageError::ProviderAccountsBusy)
+        }
+
+        fn pinned(dir: &StateDir) -> ProviderAccountSelection {
+            read_provider_account_selection(dir, PROVIDER)
+        }
+
+        /// The entry reads its key from a variable, so once it moved the
+        /// pool lists the new name signed in, which a fresh rename would
+        /// refuse.
+        #[test]
+        fn the_same_rename_again_finishes_one_that_stopped() {
+            in_own_config("the_same_rename_again_finishes_one_that_stopped", |dir| {
+                persist_provider_account_selection(
+                    dir,
+                    PROVIDER,
+                    &ProviderAccountSelection::Pinned(name(WORK)),
+                )
+                .unwrap();
+                let read = revision(dir);
+
+                let stopped = rename_provider_account_with(
+                    dir,
+                    PROVIDER,
+                    Some(&read),
+                    Locking::BestEffort,
+                    &name(WORK),
+                    &name(RENAMED),
+                    refuse_history,
+                );
+
+                assert!(
+                    matches!(stopped, Err(PoolChangeError::PartlyRenamed { .. })),
+                    "{stopped:?}"
+                );
+                assert_eq!(entries(), [RENAMED, PERSONAL]);
+                assert_eq!(pinned(dir), ProviderAccountSelection::Pinned(name(WORK)));
+
+                rename_provider_account(
+                    dir,
+                    PROVIDER,
+                    Some(&read),
+                    Locking::BestEffort,
+                    &name(WORK),
+                    &name(RENAMED),
+                )
+                .unwrap();
+
+                assert_eq!(entries(), [RENAMED, PERSONAL]);
+                assert_eq!(pinned(dir), ProviderAccountSelection::Pinned(name(RENAMED)));
+                assert_eq!(pending_provider_account_rename(dir).unwrap(), None);
+            });
+        }
+
+        /// A crash right after the rename began leaves only its pending
+        /// record, and a rename of another account finishes it first.
+        #[test]
+        fn another_rename_finishes_one_a_crash_stopped_first() {
+            in_own_config("another_rename_finishes_one_a_crash_stopped_first", |dir| {
+                save_key(dir, SAVED);
+                begin_provider_account_rename(
+                    dir,
+                    &PendingRename {
+                        provider: PROVIDER.to_owned(),
+                        from: name(SAVED),
+                        to: name(NOBODY),
+                    },
+                )
+                .unwrap();
+
+                rename(dir, WORK, RENAMED).unwrap();
+
+                let stored = |provider_account: &str| {
+                    stored(dir, PROVIDER, &name(provider_account)).unwrap()
+                };
+                assert_eq!((stored(SAVED), stored(NOBODY)), (false, true));
+                assert_eq!(entries(), [RENAMED, PERSONAL]);
+                assert_eq!(pending_provider_account_rename(dir).unwrap(), None);
+            });
+        }
+
+        /// A login that took the new name after a crash stopped the rename
+        /// before it moved anything wins: the rename is dropped.
+        #[test]
+        fn a_stopped_rename_whose_name_a_login_took_is_dropped() {
+            in_own_config(
+                "a_stopped_rename_whose_name_a_login_took_is_dropped",
+                |dir| {
+                    save_key(dir, SAVED);
+                    let stopped = PendingRename {
+                        provider: PROVIDER.to_owned(),
+                        from: name(SAVED),
+                        to: name(NOBODY),
+                    };
+                    begin_provider_account_rename(dir, &stopped).unwrap();
+                    save_key(dir, NOBODY);
+
+                    let retried = rename(dir, SAVED, NOBODY);
+
+                    assert!(
+                        matches!(retried, Err(PoolChangeError::ProviderAccountExists { .. })),
+                        "{retried:?}"
+                    );
+                    assert_eq!(pending_provider_account_rename(dir).unwrap(), None);
+                    assert!(stored(dir, PROVIDER, &name(SAVED)).unwrap());
                 },
             );
         }

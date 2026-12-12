@@ -9,6 +9,7 @@ const KIND = {
   gone: "unknown_provider_account",
   busy: "provider_accounts_busy",
   lendingKept: "lending_kept",
+  partlyRenamed: "partly_renamed",
 } as const
 
 export const RENAME_PROVIDER_ACCOUNT = "Rename account"
@@ -19,9 +20,11 @@ export const RENAME_DETAIL = "Its usage history, pin and lending to nodes move t
 export const NAME_RULES = "Use up to 64 lowercase letters, digits, - and _, starting with a letter or digit."
 export const AUTO_RESERVED = "auto is reserved for automatic switching."
 export const SAVE_BEFORE_RENAMING = "Save or discard the changes on this page first."
+export const WAIT_BEFORE_RENAMING = "Another change to these accounts is still saving. Rename once it finishes."
 export const STALE_RENAME = "This node's accounts changed since this page read them. The page read them again, so check the name and rename again."
 export const GONE_RENAME = "This node no longer has this account. The page read its accounts again."
 export const BUSY_RENAME = "Another Caudra process on this node is changing its accounts. Try again in a moment."
+export const PARTLY_RENAMED = "The rename did not finish. Rename again to finish it."
 export const HUB_PROVIDERS = "Hub providers"
 export const renameLabel = (name: string) => `Rename ${name}`
 export const renamedText = (from: string, to: string) => `Renamed ${from} to ${to}.`
@@ -47,6 +50,7 @@ export function renameFailure(error: unknown, provider: string, from: string, to
     case KIND.gone: return { kind: "reread", message: GONE_RENAME }
     case KIND.busy: return { kind: "refused", message: BUSY_RENAME }
     case KIND.lendingKept: return { kind: "renamed", message: lendingKeptText(from, to) }
+    case KIND.partlyRenamed: return { kind: "reread", message: PARTLY_RENAMED }
     default: return { kind: "refused", message: error.message }
   }
 }

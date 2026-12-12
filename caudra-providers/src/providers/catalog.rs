@@ -790,7 +790,7 @@ mod tests {
     };
     use crate::model::Model;
     use crate::provider::Provider;
-    use crate::provider_accounts::credential::test_support::{
+    use crate::provider_accounts::resolved::test_support::{
         api_key_provider_account, keyless_provider_account,
     };
     use crate::providers::Timeouts;

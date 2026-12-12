@@ -15,7 +15,6 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use super::across::{self, CrossRoute, Departure};
-use super::credential::{CredentialSource, ResolvedProviderAccount};
 use super::health::{
     BLOCKED_BILLING, BLOCKED_RATE_LIMITED, ProviderAccountHealth, QUOTA_STALE, QuotaSource,
 };
@@ -27,6 +26,7 @@ use super::registry::{
     PoolSnapshot, SlugState, no_local_provider_account_error, no_provider_account_error,
     only_lend_only, percent, slug_state,
 };
+use super::resolved::{CredentialSource, ResolvedProviderAccount};
 use super::route::{
     Failover, ProviderAccountAlternative, ProviderAccountExhaustion, ProviderAccountSwitch,
     ProviderAccountTier, Reroute, RoutedProviderAccount, SwitchReason,
@@ -171,7 +171,7 @@ impl Standing {
 /// The provider account a request resolved to.
 struct Routed {
     index: usize,
-    credential: ResolvedProviderAccount,
+    provider_account: ResolvedProviderAccount,
     switch: Option<SwitchReason>,
 }
 
@@ -198,14 +198,14 @@ impl RoutedProvider {
             model_data: current(),
         };
         let snapshot = router.state.snapshot();
-        let credential = router
+        let provider_account = router
             .preferred(&snapshot, "")
-            .map(|routed| routed.credential)
+            .map(|routed| routed.provider_account)
             .or_else(|_| {
                 snapshot
                     .provider_accounts
                     .iter()
-                    .find_map(|slot| slot.local_credential().cloned())
+                    .find_map(|slot| slot.local_provider_account().cloned())
                     .ok_or_else(|| {
                         no_local_provider_account_error(
                             &router.state.slug,
@@ -215,7 +215,7 @@ impl RoutedProvider {
             })?;
         router
             .state
-            .instance(&credential, timeouts, &router.model_data)?;
+            .instance(&provider_account, timeouts, &router.model_data)?;
         Ok(router)
     }
 
@@ -308,15 +308,15 @@ impl RoutedProvider {
         let slug = &self.state.slug;
         match decision {
             Decision::Use { index, switch, .. } => {
-                let credential = snapshot.provider_accounts[index]
-                    .local_credential()
+                let provider_account = snapshot.provider_accounts[index]
+                    .local_provider_account()
                     .cloned()
                     .ok_or_else(|| {
                         no_local_provider_account_error(slug, &snapshot.provider_accounts)
                     })?;
                 Ok(Routed {
                     index,
-                    credential,
+                    provider_account,
                     switch,
                 })
             }
@@ -341,7 +341,7 @@ impl RoutedProvider {
         let snapshot = self.state.snapshot();
         let routed = self.preferred(&snapshot, model_id)?;
         self.state
-            .instance(&routed.credential, self.timeouts, &self.model_data)
+            .instance(&routed.provider_account, self.timeouts, &self.model_data)
     }
 
     fn standing(
@@ -375,10 +375,10 @@ impl RoutedProvider {
         let snapshot = self.state.snapshot();
         let ttl = snapshot
             .position(&current)
-            .and_then(|index| snapshot.provider_accounts[index].local_credential())
-            .and_then(|credential| {
+            .and_then(|index| snapshot.provider_accounts[index].local_provider_account())
+            .and_then(|provider_account| {
                 self.state
-                    .instance(credential, self.timeouts, &self.model_data)
+                    .instance(provider_account, self.timeouts, &self.model_data)
                     .ok()
             })
             .and_then(|instance| instance.prompt_cache_ttl(model))
@@ -419,8 +419,8 @@ impl RoutedProvider {
             .clone();
         let snapshot = self.refreshed_snapshot();
         let index = snapshot.position(&name)?;
-        let credential = snapshot.provider_accounts[index]
-            .local_credential()?
+        let provider_account = snapshot.provider_accounts[index]
+            .local_provider_account()?
             .clone();
         let routed = self.routed_provider_account(&snapshot, index, &model.id, self.state.now_ms());
         if !may_warm(&routed) {
@@ -428,7 +428,7 @@ impl RoutedProvider {
         }
         let instance = self
             .state
-            .instance(&credential, self.timeouts, &self.model_data)
+            .instance(&provider_account, self.timeouts, &self.model_data)
             .ok()?;
         Some((instance, routed))
     }
@@ -468,7 +468,7 @@ impl RoutedProvider {
             return;
         }
         for (index, slot) in snapshot.provider_accounts.iter().enumerate() {
-            let Some(credential) = slot.credential.clone() else {
+            let Some(provider_account) = slot.provider_account.clone() else {
                 continue;
             };
             if index == chosen || !self.state.health.claim_fetch(slot.name.as_str(), now_ms) {
@@ -478,8 +478,8 @@ impl RoutedProvider {
             let timeouts = self.timeouts;
             let model_data = Arc::clone(&self.model_data);
             smol::spawn(async move {
-                let name = credential.id.name.to_string();
-                let Ok(instance) = state.instance(&credential, timeouts, &model_data) else {
+                let name = provider_account.id.name.to_string();
+                let Ok(instance) = state.instance(&provider_account, timeouts, &model_data) else {
                     return;
                 };
                 match instance.fetch_usage().await {
@@ -732,7 +732,7 @@ impl CacheWarm for RoutedWarm {
                 .position(&self.provider_account.name)
                 .filter(|index| {
                     snapshot.provider_accounts[*index]
-                        .local_credential()
+                        .local_provider_account()
                         .is_some()
                 })
                 .map(|index| {
@@ -813,7 +813,7 @@ impl Provider for RoutedProvider {
             let now_ms = self.state.now_ms();
             let decision = self.decide(&snapshot, &model.id, standing.lineage(), now_ms);
             let routed = self.resolve(&snapshot, decision, &model.id)?;
-            let name = routed.credential.id.name.to_string();
+            let name = routed.provider_account.id.name.to_string();
             let before = self.routed_provider_account(&snapshot, routed.index, &model.id, now_ms);
             let (pending, followed) = self.take_pending(key);
             let moved_from = standing
@@ -867,7 +867,7 @@ impl Provider for RoutedProvider {
             self.refresh_stale_quota(&snapshot, routed.index, now_ms);
             let instance =
                 self.state
-                    .instance(&routed.credential, self.timeouts, &self.model_data)?;
+                    .instance(&routed.provider_account, self.timeouts, &self.model_data)?;
             let mut response = instance
                 .stream_message(model, messages, system, tools, event_tx, opts, cache_key)
                 .await?;
@@ -921,18 +921,18 @@ impl Provider for RoutedProvider {
                 .map(|lineage| lineage.provider_account.clone())
         });
         let snapshot = self.state.snapshot();
-        let credential = match lineage_name
+        let provider_account = match lineage_name
             .and_then(|name| snapshot.position(&name))
             .and_then(|index| {
                 snapshot.provider_accounts[index]
-                    .local_credential()
+                    .local_provider_account()
                     .cloned()
             }) {
-            Some(credential) => credential,
-            None => self.preferred(&snapshot, &model.id)?.credential,
+            Some(provider_account) => provider_account,
+            None => self.preferred(&snapshot, &model.id)?.provider_account,
         };
         self.state
-            .instance(&credential, self.timeouts, &self.model_data)?
+            .instance(&provider_account, self.timeouts, &self.model_data)?
             .wire_request(model, messages, system, tools, opts, cache_key)
     }
 
@@ -987,7 +987,7 @@ impl Provider for RoutedProvider {
                     .filter(|index| Some(*index) != preferred)
                     .filter(|index| {
                         snapshot.provider_accounts[*index]
-                            .local_credential()
+                            .local_provider_account()
                             .is_some()
                     }),
             );
@@ -995,12 +995,12 @@ impl Provider for RoutedProvider {
                 .into_iter()
                 .filter_map(|index| {
                     snapshot.provider_accounts[index]
-                        .local_credential()
+                        .local_provider_account()
                         .cloned()
                 })
-                .filter_map(|credential| {
+                .filter_map(|provider_account| {
                     self.state
-                        .instance(&credential, self.timeouts, &self.model_data)
+                        .instance(&provider_account, self.timeouts, &self.model_data)
                         .ok()
                 })
                 .collect();
@@ -1032,10 +1032,10 @@ impl Provider for RoutedProvider {
         Box::pin(async move {
             let snapshot = self.state.snapshot();
             let routed = self.preferred(&snapshot, "")?;
-            let name = routed.credential.id.name.to_string();
+            let name = routed.provider_account.id.name.to_string();
             let usage = self
                 .state
-                .instance(&routed.credential, self.timeouts, &self.model_data)?
+                .instance(&routed.provider_account, self.timeouts, &self.model_data)?
                 .fetch_usage()
                 .await?;
             if let Some(usage) = &usage {
@@ -1133,7 +1133,7 @@ impl Provider for RoutedProvider {
                 Some(found) => found,
                 None => match self.preferred(&snapshot, "") {
                     Ok(routed) => (
-                        routed.credential.id.name.to_string(),
+                        routed.provider_account.id.name.to_string(),
                         String::new(),
                         None,
                         0,
@@ -1150,9 +1150,11 @@ impl Provider for RoutedProvider {
                 return Failover::STAY;
             };
             let stored = snapshot.provider_accounts[current]
-                .credential
+                .provider_account
                 .as_ref()
-                .is_some_and(|credential| credential.source == CredentialSource::Stored);
+                .is_some_and(|provider_account| {
+                    provider_account.source == CredentialSource::Stored
+                });
             if matches!(refusal, Refusal::Auth) && stored && self.followed_rename(key).await {
                 return Failover::Switched;
             }
@@ -1249,11 +1251,11 @@ impl Provider for RoutedProvider {
         };
         if let Ok(instance) =
             self.state
-                .instance(&routed.credential, self.timeouts, &self.model_data)
+                .instance(&routed.provider_account, self.timeouts, &self.model_data)
         {
             instance.adjust_model(model);
         }
-        model.billing = routed.credential.billing();
+        model.billing = routed.provider_account.billing();
     }
 
     fn reasoning_transport(&self, model: &Model) -> ReasoningTransport {

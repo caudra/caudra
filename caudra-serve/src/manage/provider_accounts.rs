@@ -113,6 +113,9 @@ const BUSY: &str =
 const BUSY_KIND: &str = "provider_accounts_busy";
 const PARTLY_SAVED: &str = "The node saved the change except the selection, and could not undo the rest. Read the provider accounts again";
 const PARTLY_SAVED_KIND: &str = "partly_saved";
+const PARTLY_RENAMED: &str = "The rename did not finish. Rename again to finish it";
+const PARTLY_RENAMED_KIND: &str = "partly_renamed";
+const RENAME_UNFINISHED: &str = "a provider account rename did not finish";
 const SELECTIONS_UNREADABLE: &str =
     "The node could not read which provider account each provider uses";
 const SELECTIONS_UNREADABLE_KIND: &str = "selections_unreadable";
@@ -408,11 +411,11 @@ pub(crate) struct ProviderAccounts {
     /// provider account's name, or `hub:HUB/PROVIDER_ACCOUNT` for a hub's provider account.
     pub selection: String,
     /// The selection the serving process uses, named as `selection` is,
-    /// which `--provider_account` or `CAUDRA_ACCOUNT` may hold apart from it.
+    /// which `--account` or `CAUDRA_ACCOUNT` may hold apart from it.
     pub effective_selection: String,
-    /// The selection comes from `--provider_account` or `CAUDRA_ACCOUNT`.
+    /// The selection comes from `--account` or `CAUDRA_ACCOUNT`.
     pub overridden: bool,
-    /// What `--provider_account` or `CAUDRA_ACCOUNT` chose for the serving process,
+    /// What `--account` or `CAUDRA_ACCOUNT` chose for the serving process,
     /// as `PROVIDER:PROVIDER_ACCOUNT` or `PROVIDER:auto`, which a saved selection
     /// does not change there until it runs without them.
     pub locked_by: Option<String>,
@@ -593,7 +596,7 @@ pub(crate) struct Changed {
     pub revision: String,
     /// When the serving process follows the change: at once, for a new
     /// session (the providers to move across, which a running one keeps), or
-    /// for a selection that `--provider_account` or `CAUDRA_ACCOUNT` overrides there,
+    /// for a selection that `--account` or `CAUDRA_ACCOUNT` overrides there,
     /// once it restarts without them. Every other process on the node
     /// follows a change of its own pools at its next request.
     pub applies: Applies,
@@ -869,6 +872,19 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 LENDING_KEPT,
                 LENDING_KEPT_KIND,
+            )
+        }
+        PoolChangeError::PartlyRenamed { source, .. } => {
+            match source.as_ref() {
+                PoolChangeError::File(file) => {
+                    tracing::error!(%target, kind = file.kind(), "{RENAME_UNFINISHED}");
+                }
+                _ => tracing::error!(%target, %error, "{RENAME_UNFINISHED}"),
+            }
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PARTLY_RENAMED,
+                PARTLY_RENAMED_KIND,
             )
         }
         PoolChangeError::Switching(_)
@@ -2080,7 +2096,7 @@ mod tests {
         );
     }
 
-    /// `--provider_account` holds the serving process to its choice, so a saved pin
+    /// `--account` holds the serving process to its choice, so a saved pin
     /// reaches it only once it runs without one.
     #[test]
     fn a_selection_the_process_overrides_applies_at_restart() {

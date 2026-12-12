@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { ProviderAccounts, ProviderAccountPool } from "@/provider-accounts/api"
-import { renamedText, renameFailure, SAVE_BEFORE_RENAMING, type RenameFailure } from "@/provider-accounts/rename"
+import { renamedText, renameFailure, SAVE_BEFORE_RENAMING, WAIT_BEFORE_RENAMING, type RenameFailure } from "@/provider-accounts/rename"
 import {
   PROVIDER_ACCOUNTS_SAVED,
   PROVIDER_ACCOUNTS_SAVED_NEW_SESSION,
@@ -190,7 +190,8 @@ export function useProviderAccountsEditor(node: NodeId, providerAccounts: Provid
       }
     },
     rename: read === undefined ? undefined : async (provider, from, to) => {
-      if (inFlight.current || changes > 0) return { kind: "refused", message: SAVE_BEFORE_RENAMING }
+      if (inFlight.current) return { kind: "refused", message: WAIT_BEFORE_RENAMING }
+      if (changes > 0) return { kind: "refused", message: SAVE_BEFORE_RENAMING }
       inFlight.current = true
       setSaving(true)
       setFailure(null)

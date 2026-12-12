@@ -150,7 +150,7 @@ pub enum ProvidersAction {
         selection: ProviderAccountSelection,
         retry: bool,
     },
-    /// For the rest of this process only, as `--provider_account` would.
+    /// For the rest of this process only, as `--account` would.
     UseForRun(ProviderAccountName),
     /// `None` adds a provider account; a name signs in to that one again.
     SignIn(Option<ProviderAccountName>),

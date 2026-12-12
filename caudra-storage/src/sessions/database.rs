@@ -20664,7 +20664,7 @@ CREATE TABLE subagents (
     }
 
     #[test]
-    fn provider_account_tables_migrate_from_eighty_one_keeping_their_rows() {
+    fn provider_account_tables_migrate_from_the_previous_schema_keeping_their_rows() {
         let (_temp, state) = state_dir();
         let database = seed_provider_account_rows(&state);
         let before = PROVIDER_ACCOUNT_TABLES.map(|table| table_rows(&database.connection, table));

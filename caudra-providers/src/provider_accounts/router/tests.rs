@@ -7,13 +7,13 @@ use flume::Receiver;
 use test_case::test_case;
 
 use super::*;
-use crate::provider_accounts::credential::{CredentialSource, ProviderAccountSecret};
 use crate::provider_accounts::hub::{HubAssignment, HubProviderAccountKind, Lease};
 use crate::provider_accounts::quota::{QuotaWindow, WindowKind};
 use crate::provider_accounts::registry::test_support::{slot, snapshot, with_hub_slot};
 use crate::provider_accounts::registry::{
     ProviderAccountSlot, ProviderFactory, follow_rename, register_pool,
 };
+use crate::provider_accounts::resolved::{CredentialSource, ProviderAccountSecret};
 use crate::provider_accounts::route::RerouteReason;
 use crate::provider_accounts::route::SelectionMode;
 
@@ -158,12 +158,13 @@ impl Harness {
     fn on(slug: &str, provider_accounts: &[&str], selection: ProviderAccountSelection) -> Self {
         let script = Arc::new(Mutex::new(Script::default()));
         let factory_script = Arc::clone(&script);
-        let factory: ProviderFactory = Arc::new(move |credential: &ResolvedProviderAccount, _| {
-            Ok(Box::new(FakeProviderAccount {
-                name: credential.id.name.to_string(),
-                script: Arc::clone(&factory_script),
-            }) as Box<dyn Provider>)
-        });
+        let factory: ProviderFactory =
+            Arc::new(move |provider_account: &ResolvedProviderAccount, _| {
+                Ok(Box::new(FakeProviderAccount {
+                    name: provider_account.id.name.to_string(),
+                    script: Arc::clone(&factory_script),
+                }) as Box<dyn Provider>)
+            });
         let slots = provider_accounts
             .iter()
             .map(|name| slot(subscription_on(slug, name), false))
@@ -303,9 +304,9 @@ fn subscription_on(slug: &str, name: &str) -> ResolvedProviderAccount {
 
 /// A login whose provider names its provider account `subject`, so a rename finds it.
 fn identified(name: &str, subject: &str) -> ProviderAccountSlot {
-    let mut credential = subscription(name);
-    credential.identity.subject = Some(subject.to_owned());
-    slot(credential, false)
+    let mut provider_account = subscription(name);
+    provider_account.identity.subject = Some(subject.to_owned());
+    slot(provider_account, false)
 }
 
 fn pinned(name: &str) -> ProviderAccountSelection {
@@ -1063,9 +1064,9 @@ fn list_models_skips_a_lend_only_provider_account() {
 /// asking for it by name says why.
 #[test]
 fn a_provider_with_only_lend_only_provider_accounts_is_not_built() {
-    let factory: ProviderFactory = Arc::new(|credential: &ResolvedProviderAccount, _| {
+    let factory: ProviderFactory = Arc::new(|provider_account: &ResolvedProviderAccount, _| {
         Ok(Box::new(FakeProviderAccount {
-            name: credential.id.name.to_string(),
+            name: provider_account.id.name.to_string(),
             script: Arc::default(),
         }) as Box<dyn Provider>)
     });

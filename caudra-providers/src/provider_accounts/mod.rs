@@ -3,7 +3,6 @@
 //! them, keeping it there while its prompt cache is warm.
 
 pub mod across;
-pub mod credential;
 mod health;
 pub mod hub;
 mod keepalive;
@@ -13,11 +12,11 @@ pub mod manage;
 pub mod policy;
 pub mod quota;
 pub mod registry;
+pub mod resolved;
 pub mod route;
 mod router;
 
 pub use across::{CrossRoute, cross_route};
-pub use credential::{CredentialSource, ProviderAccountSecret, ResolvedProviderAccount};
 pub use health::QUOTA_STALE;
 pub use keepalive::start_provider_account_refresh;
 pub use login::{
@@ -40,6 +39,7 @@ pub use registry::{
     report_reading_to_hub, require_provider_account, select_provider_account,
     set_process_selection,
 };
+pub use resolved::{CredentialSource, ProviderAccountSecret, ResolvedProviderAccount};
 pub use route::{
     Failover, ProviderAccountAlternative, ProviderAccountExhaustion, ProviderAccountSwitch,
     ProviderAccountTier, Reroute, RerouteReason, RoutedProviderAccount, SelectionMode,

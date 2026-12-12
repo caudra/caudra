@@ -11,9 +11,9 @@ use caudra_storage::StateDir;
 use caudra_storage::provider_accounts::list_providers_with_accounts;
 use tracing::warn;
 
-use super::credential::CredentialSource;
 use super::hub::hub_leases;
 use super::registry::{SlugState, slug_state};
+use super::resolved::CredentialSource;
 use crate::model_data::{Current, current};
 use crate::providers::Timeouts;
 
@@ -67,16 +67,16 @@ async fn refresh_pass() {
 async fn renew_pool(state: &SlugState, data: &Arc<Current>) {
     let snapshot = state.snapshot();
     for slot in &snapshot.provider_accounts {
-        let Some(credential) = slot.credential.as_ref().filter(|credential| {
-            credential.is_oauth()
+        let Some(provider_account) = slot.provider_account.as_ref().filter(|provider_account| {
+            provider_account.is_oauth()
                 && matches!(
-                    credential.source,
+                    provider_account.source,
                     CredentialSource::Stored | CredentialSource::Hub { .. }
                 )
         }) else {
             continue;
         };
-        let renewed = match state.instance(credential, Timeouts::default(), data) {
+        let renewed = match state.instance(provider_account, Timeouts::default(), data) {
             Ok(instance) => instance.renew_auth().await,
             Err(error) => Err(error),
         };
@@ -101,9 +101,9 @@ mod tests {
     use crate::AgentError;
     use crate::model::{Model, ModelInfo};
     use crate::provider::{BoxFuture, Provider};
-    use crate::provider_accounts::credential::{ProviderAccountSecret, ResolvedProviderAccount};
     use crate::provider_accounts::registry::ProviderFactory;
     use crate::provider_accounts::registry::test_support::{slot, snapshot};
+    use crate::provider_accounts::resolved::{ProviderAccountSecret, ResolvedProviderAccount};
     use crate::types::{CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse};
 
     const SLUG: &str = "test-keepalive";
@@ -154,7 +154,7 @@ mod tests {
         }
     }
 
-    fn credential(
+    fn provider_account(
         name: &str,
         secret: ProviderAccountSecret,
         source: CredentialSource,
@@ -181,15 +181,15 @@ mod tests {
             renewed: Mutex::new(Vec::new()),
         });
         let factory_renewals = Arc::clone(&renewals);
-        let factory: ProviderFactory = Arc::new(move |credential, _| {
+        let factory: ProviderFactory = Arc::new(move |provider_account, _| {
             Ok(Box::new(FakeProviderAccount {
-                name: credential.id.name.to_string(),
+                name: provider_account.id.name.to_string(),
                 renewals: Arc::clone(&factory_renewals),
             }) as Box<dyn Provider>)
         });
         let slots = credentials
             .into_iter()
-            .map(|credential| slot(credential, false))
+            .map(|provider_account| slot(provider_account, false))
             .collect();
         let state = SlugState::fixed(
             SLUG,
@@ -203,9 +203,9 @@ mod tests {
     #[test]
     fn only_stored_subscriptions_are_renewed() {
         let renewed = renewed_by_pass(vec![
-            credential("first", oauth(), CredentialSource::Stored),
-            credential("env", oauth(), CredentialSource::Env("TOKEN".into())),
-            credential(
+            provider_account("first", oauth(), CredentialSource::Stored),
+            provider_account("env", oauth(), CredentialSource::Env("TOKEN".into())),
+            provider_account(
                 "key",
                 ProviderAccountSecret::ApiKey {
                     key: "sk".into(),
@@ -213,7 +213,7 @@ mod tests {
                 },
                 CredentialSource::Stored,
             ),
-            credential("second", oauth(), CredentialSource::Stored),
+            provider_account("second", oauth(), CredentialSource::Stored),
         ]);
         assert_eq!(renewed, ["first", "second"]);
     }
@@ -221,8 +221,8 @@ mod tests {
     #[test]
     fn a_failed_renewal_does_not_stop_the_rest() {
         let renewed = renewed_by_pass(vec![
-            credential(BROKEN, oauth(), CredentialSource::Stored),
-            credential("after", oauth(), CredentialSource::Stored),
+            provider_account(BROKEN, oauth(), CredentialSource::Stored),
+            provider_account("after", oauth(), CredentialSource::Stored),
         ]);
         assert_eq!(renewed, [BROKEN, "after"]);
     }

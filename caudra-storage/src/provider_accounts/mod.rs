@@ -27,10 +27,12 @@ pub use health::{
 pub use history::{HistoryMoved, rename_provider_account_history};
 pub use migrate::{ensure_legacy_auth_migrated, migrate_legacy_auth};
 pub use store::{
-    StoredProviderAccount, StoredSecret, delete_provider_account, list_provider_accounts,
+    PendingRename, StoredProviderAccount, StoredSecret, begin_provider_account_rename,
+    delete_provider_account, end_provider_account_rename, list_provider_accounts,
     list_providers_with_accounts, load_provider_account, lock_provider_account,
-    lock_provider_account_edits, rename_provider_account, save_provider_account,
-    save_provider_account_tokens_locked, try_lock_provider_account, write_provider_account_locked,
+    lock_provider_account_edits, pending_provider_account_rename, rename_provider_account,
+    save_provider_account, save_provider_account_tokens_locked, try_lock_provider_account,
+    write_provider_account_locked,
 };
 
 /// The selection value that means "let the switching policy choose", so no

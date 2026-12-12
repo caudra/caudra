@@ -30,6 +30,9 @@ const EDITS_LOCK: &str = "edits.lock";
 /// Every edit holds the lock for one file write and one row, so a longer
 /// wait means another process is stuck.
 pub(super) const EDITS_LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Beside the provider directories, where no listing takes it for one.
+const PENDING_RENAME: &str = "renaming.json";
+const MAX_PENDING_RENAME_BYTES: usize = 4 * 1024;
 
 /// What signs a provider account in. Tagged by `kind` so a record names its own
 /// shape rather than leaving a reader to sniff fields.
@@ -252,6 +255,60 @@ pub fn rename_provider_account(
     durable_rename(&origin, &destination)?;
     sync_parent_dir(&destination);
     Ok(())
+}
+
+/// A rename of a provider account that began and has not finished every
+/// step, kept on disk so the next rename can tell an interrupted one from a
+/// name in use and finish it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRename {
+    pub provider: String,
+    pub from: ProviderAccountName,
+    pub to: ProviderAccountName,
+}
+
+fn pending_rename_file(dir: &StateDir) -> PathBuf {
+    provider_accounts_root(dir).join(PENDING_RENAME)
+}
+
+/// Records `rename` before its first change. For a caller holding
+/// [`lock_provider_account_edits`].
+pub fn begin_provider_account_rename(
+    dir: &StateDir,
+    rename: &PendingRename,
+) -> Result<(), StorageError> {
+    validate_provider_slug(&rename.provider)?;
+    save_auth(&pending_rename_file(dir), rename)
+}
+
+pub fn pending_provider_account_rename(
+    dir: &StateDir,
+) -> Result<Option<PendingRename>, StorageError> {
+    let path = pending_rename_file(dir);
+    let Some(data) = read_private_credential(
+        &path,
+        MAX_PENDING_RENAME_BYTES,
+        StorageError::InvalidProviderAccountRecord,
+    )?
+    else {
+        return Ok(None);
+    };
+    let rename: PendingRename = serde_json::from_str(&data).map_err(|error| {
+        StorageError::InvalidProviderAccountRecord(format!("{}: {error}", path.display()))
+    })?;
+    validate_provider_slug(&rename.provider)?;
+    Ok(Some(rename))
+}
+
+pub fn end_provider_account_rename(dir: &StateDir) -> Result<(), StorageError> {
+    let path = pending_rename_file(dir);
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => {
+            sync_parent_dir(&path);
+            Ok(())
+        }
+    }
 }
 
 /// Oldest first, then by name. An unreadable entry is skipped with a warning

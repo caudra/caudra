@@ -7,7 +7,7 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::provider_accounts::{
     AccountIdentity, DEFAULT_PROVIDER_ACCOUNT, ProviderAccountId, ProviderAccountName,
     StoredProviderAccount, StoredSecret, list_provider_accounts, load_provider_account,
-    save_provider_account,
+    lock_provider_account_edits, save_provider_account,
 };
 use caudra_storage::{StateDir, StorageError};
 
@@ -72,12 +72,15 @@ pub fn login_target(
 
 /// Stores `login` as `name`, or else in the provider account it signs in as again, or
 /// else in a new provider account named by [`suggest_provider_account_name`].
+/// Holds [`lock_provider_account_edits`] so a rename never finds its new name
+/// free and then loses it to a login.
 pub fn save_login(
     dir: &StateDir,
     provider: &str,
     login: LoginCredential,
     name: Option<&ProviderAccountName>,
 ) -> Result<SavedLogin, AgentError> {
+    let _edits = lock_provider_account_edits(dir)?;
     let (name, previous) = match name {
         Some(name) => (
             name.clone(),

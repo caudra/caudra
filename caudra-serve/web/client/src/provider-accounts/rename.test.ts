@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
-import { AUTO_RESERVED, BUSY_RENAME, existsText, GONE_RENAME, lendingKeptText, NAME_RULES, nameProblem, renameFailure, STALE_RENAME, type RenameFailure } from "@/provider-accounts/rename"
+import { AUTO_RESERVED, BUSY_RENAME, existsText, GONE_RENAME, lendingKeptText, NAME_RULES, nameProblem, PARTLY_RENAMED, renameFailure, STALE_RENAME, type RenameFailure } from "@/provider-accounts/rename"
 
 const PROVIDER = "Anthropic"
 const FROM = "work"
@@ -33,6 +33,7 @@ test.each<[unknown, RenameFailure]>([
   [refused(409, "provider_account_exists"), { kind: "refused", message: existsText(PROVIDER, TO) }],
   [refused(503, "provider_accounts_busy"), { kind: "refused", message: BUSY_RENAME }],
   [refused(500, "lending_kept"), { kind: "renamed", message: lendingKeptText(FROM, TO) }],
+  [refused(500, "partly_renamed"), { kind: "reread", message: PARTLY_RENAMED }],
   [refused(409, "migration_pending"), { kind: "refused", message: SAID }],
   [new Error(SAID), { kind: "refused", message: SAID }],
 ])("a refusal reads as what the page does next", (error, failure) => {

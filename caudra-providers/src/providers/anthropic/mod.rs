@@ -1672,7 +1672,7 @@ mod tests {
                 expires: 0,
                 account_id: None,
             }),
-            ..crate::provider_accounts::credential::test_support::api_key_provider_account(
+            ..crate::provider_accounts::resolved::test_support::api_key_provider_account(
                 PROVIDER,
                 PROVIDER_ACCOUNT_NAME,
                 CREDENTIAL,

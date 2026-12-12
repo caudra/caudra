@@ -26,8 +26,8 @@ use caudra_storage::provider_accounts::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::credential::ProviderAccountSecret;
 use super::registry::KEYLESS_PROVIDER_ACCOUNT;
+use super::resolved::ProviderAccountSecret;
 use crate::AgentError;
 use crate::model_data::current;
 use crate::provider::ProviderKind;
@@ -611,8 +611,8 @@ mod tests {
 
     use super::*;
     use crate::RequestOptions;
-    use crate::provider_accounts::credential::{CredentialSource, ResolvedProviderAccount};
     use crate::provider_accounts::registry::hub_provider_accounts_join;
+    use crate::provider_accounts::resolved::{CredentialSource, ResolvedProviderAccount};
     use crate::providers::Timeouts;
 
     const CREATED_AT: u64 = 1_767_225_600_000;
