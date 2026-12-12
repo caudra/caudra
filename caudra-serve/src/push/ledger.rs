@@ -874,8 +874,6 @@ mod tests {
         assert_eq!(&*listed.alerts[0].payload, PAYLOADS[1]);
     }
 
-    /// Only Unix keeps a private file, so elsewhere the ledger never opens.
-    #[cfg(unix)]
     mod reserve {
         use std::fs;
 

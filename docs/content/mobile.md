@@ -176,7 +176,7 @@ The report leaves out prompts, session titles and IDs, tokens, pairing keys, add
 
 ## Push notifications (experimental)
 
-Push is off by default, and a server on Windows cannot send it. Set `push` under `[experimental]` in the server's global `caudra.toml`, then restart `caudra serve`:
+Push is off by default. Set `push` under `[experimental]` in the server's global `caudra.toml`, then restart `caudra serve`:
 
 ```toml
 [experimental]
