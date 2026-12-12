@@ -475,7 +475,9 @@ fn storage_error(error: LocalDocumentError) -> ToolError {
             PrivateFileError::UnsafePath
             | PrivateFileError::NotRegular
             | PrivateFileError::Permissions { .. }
-            | PrivateFileError::DirectoryPermissions { .. } => ToolFailure::Denied,
+            | PrivateFileError::DirectoryPermissions { .. }
+            | PrivateFileError::Access { .. }
+            | PrivateFileError::DirectoryAccess { .. } => ToolFailure::Denied,
             PrivateFileError::TooLarge => ToolFailure::InvalidInput,
             PrivateFileError::Io(kind) => ToolFailure::from(&Error::from(*kind)),
             _ => ToolFailure::Other,
