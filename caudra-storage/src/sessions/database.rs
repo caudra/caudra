@@ -748,7 +748,7 @@ const RELOCATION_PENDING_REVERT: &str = "the source workspace has a pending reve
 const RELOCATION_HOOK: &str = "stop running hook firings before relocating";
 /// The character after [`MAIN_SEPARATOR`], so every path below a directory
 /// sorts before `<directory>` followed by this.
-pub(crate) const AFTER_SEPARATOR: char = '0';
+pub(crate) const AFTER_SEPARATOR: char = (MAIN_SEPARATOR as u8 + 1) as char;
 /// Session metadata about the plan, whose file is kept in the project state a
 /// relocation may leave behind.
 const RELOCATION_PLAN_FIELDS: [&str; 3] = ["plan_path", "plan_target", "plan_written"];
