@@ -699,6 +699,14 @@ impl BatchToolEntry {
         }
         self.output.as_ref()?.plan_write_result()
     }
+
+    /// The todo list this child replaced the plan with, once it succeeded.
+    pub fn todo_list(&self) -> Option<&[TodoItem]> {
+        match (self.status, &self.output) {
+            (BatchToolStatus::Success, Some(ToolOutput::TodoList(items))) => Some(items),
+            _ => None,
+        }
+    }
 }
 
 /// Declared in the order a child moves through, which is what lets a reader
@@ -2713,16 +2721,11 @@ impl ToolOutput {
     pub fn todo_update_at(&self, is_error: bool) -> Option<(Option<usize>, &[TodoItem])> {
         match self {
             Self::TodoList(items) if !is_error => Some((None, items)),
-            Self::Batch { entries, .. } => {
-                entries.iter().enumerate().rev().find_map(|(index, entry)| {
-                    match (entry.status, &entry.output) {
-                        (BatchToolStatus::Success, Some(Self::TodoList(items))) => {
-                            Some((Some(index), items.as_slice()))
-                        }
-                        _ => None,
-                    }
-                })
-            }
+            Self::Batch { entries, .. } => entries
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, entry)| Some((Some(index), entry.todo_list()?))),
             _ => None,
         }
     }

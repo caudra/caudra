@@ -102,6 +102,27 @@ describe("the list a conversation shows", () => {
 
     expect(todosOf(after, null)).toBe(todosOf(before, null))
   })
+
+  const BATCH_CALL = "batch-1"
+  const batchEntry = (status: "Success" | "Error") => ({ tool: TODO_TOOL, effect: "isolated", summary: "", status, output: { TodoList: SECOND } }) as const
+  const batchStarted = says({ sessionUpdate: "tool_call", toolCallId: BATCH_CALL, title: "Batching 1 tool", status: "in_progress", _meta: { caudra: { toolName: "batch" } } })
+  const batchProgress = (status: "Success" | "Error"): ChatEvent => ({
+    type: "structured",
+    notification: { sessionId: PARENT, runId: 1, event: { type: "batch_progress", id: BATCH_CALL, index: 0, entry: batchEntry(status) } },
+  })
+  const batchSaved = (status: "Success" | "Error"): ChatEvent =>
+    says({ sessionUpdate: "tool_call", toolCallId: BATCH_CALL, title: "Batching 1 tool", status: "completed", _meta: { caudra: { toolName: "batch", output: { Batch: { entries: [batchEntry(status)], text: "" } } } } })
+
+  test.each([
+    ["Success", SECOND],
+    ["Error", FIRST],
+  ] as const)("follows a todo_write a batch ran after a direct one, live and after a reload, once the child's status is %s", (status, expected) => {
+    const live = session([prompt("u1"), written(FIRST_CALL, FIRST), batchStarted, batchProgress(status)])
+    const reloaded = session([prompt("u1"), written(FIRST_CALL, FIRST), batchSaved(status)], null)
+
+    expect(todosOf(live, null)).toEqual(expected)
+    expect(todosOf(reloaded, null)).toEqual(expected)
+  })
 })
 
 describe("a child's list", () => {
