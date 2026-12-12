@@ -3,6 +3,15 @@
 //! followed and no path is resolved again after it was checked. The walk
 //! keeps every directory on the path open without `FILE_SHARE_DELETE`, so
 //! none of them can be renamed or removed until the operation ends.
+//!
+//! As on Unix, every process running as the same user is trusted, including
+//! ones at a lower integrity level, and files get the default (medium) label.
+//!
+//! A drive letter that `subst` or a mapped network drive points elsewhere
+//! hides the folders above its target, so the walk asks Windows where the
+//! drive's root really is and walks from that root instead. UNC paths are
+//! checked from the share root down; what the server keeps above the share,
+//! or where a DFS link leads, is out of reach.
 
 #[cfg(test)]
 use super::AFTER_OPEN;
@@ -12,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::mem::{self, MaybeUninit};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
@@ -47,10 +56,10 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE, FILE_WRITE_DATA,
-    FileAttributeTagInfo, FileStandardInfo, GetFileInformationByHandleEx, READ_CONTROL,
-    SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE,
+    FILE_WRITE_DATA, FileAttributeTagInfo, FileStandardInfo, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -71,14 +80,19 @@ const TRUSTED_INSTALLER: &[u32] = &[
     2_271_478_464,
 ];
 const ACL_HEADER_BYTES: usize = 8;
+const ACL_REVISIONS: [u8; 2] = [2, 4];
 const ACE_HEADER_BYTES: usize = 4;
 const ACE_SID_OFFSET: usize = 8;
 const ACCESS_ALLOWED_ACE: u8 = 0;
-const ACCESS_ALLOWED_OBJECT_ACE: u8 = 5;
 const ACCESS_ALLOWED_CALLBACK_ACE: u8 = 9;
-const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE: u8 = 11;
+/// Entry types that grant nothing: deny entries (1, 6, 10, 12), audit and
+/// alarm entries (2, 3, 7, 8, 13 to 16), and the mandatory label, resource
+/// attribute, scoped policy, process trust label and access filter entries
+/// (17 to 21), which can only narrow what the allow entries grant.
+const NON_GRANTING_ACES: [u8; 17] = [1, 2, 3, 6, 7, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
 /// What an ACE this walk cannot read is taken to grant.
 const ANY_ACCESS: u32 = u32::MAX;
+const FINAL_PATH_CAPACITY: usize = 260;
 const READ_ONLY: u32 = READ_CONTROL
     | SYNCHRONIZE
     | FILE_READ_DATA
@@ -324,7 +338,9 @@ fn set_information_or<T: ?Sized, U: ?Sized>(
 }
 
 /// Removes the file `handle` is open on from its directory at once, even
-/// while readers hold it open.
+/// while readers hold it open. Where the filesystem refuses POSIX semantics,
+/// the plain disposition leaves the name delete-pending until the last
+/// reader closes it, so creating the file again right away can fail.
 fn dispose(handle: &impl AsRawHandle) -> Result<(), NTSTATUS> {
     set_information_or(
         handle,
@@ -417,18 +433,34 @@ pub(super) fn sid_string(sid: &[u8]) -> String {
 }
 
 /// The union of the access that allow entries applying to the object
-/// itself grant SIDs `trusted` refuses. An entry this cannot read
-/// counts as granting everything.
+/// itself grant SIDs `trusted` refuses. An entry this cannot read, of a
+/// type it does not know, or that grants by object type, and an ACL whose
+/// header does not match its bytes, count as granting everything.
 pub(super) fn untrusted_access(dacl: &[u8], trusted: impl Fn(&[u8]) -> bool) -> u32 {
-    let Some(count) = dacl
-        .get(4..6)
-        .map(|count| u16::from_le_bytes([count[0], count[1]]))
+    let Some(
+        &[
+            revision,
+            _,
+            size_low,
+            size_high,
+            count_low,
+            count_high,
+            _,
+            _,
+        ],
+    ) = dacl.get(..ACL_HEADER_BYTES)
     else {
         return ANY_ACCESS;
     };
-    let mut rest = dacl.get(ACL_HEADER_BYTES..).unwrap_or_default();
+    let size = usize::from(u16::from_le_bytes([size_low, size_high]));
+    let Some(mut rest) = dacl
+        .get(ACL_HEADER_BYTES..size)
+        .filter(|_| ACL_REVISIONS.contains(&revision))
+    else {
+        return ANY_ACCESS;
+    };
     let mut granted = 0;
-    for _ in 0..count {
+    for _ in 0..u16::from_le_bytes([count_low, count_high]) {
         let Some(&[kind, flags, low, high]) = rest.get(..ACE_HEADER_BYTES) else {
             return ANY_ACCESS;
         };
@@ -437,28 +469,47 @@ pub(super) fn untrusted_access(dacl: &[u8], trusted: impl Fn(&[u8]) -> bool) -> 
             return ANY_ACCESS;
         };
         rest = &rest[size..];
-        if u32::from(flags) & INHERIT_ONLY_ACE != 0 {
+        if u32::from(flags) & INHERIT_ONLY_ACE != 0 || NON_GRANTING_ACES.contains(&kind) {
             continue;
         }
-        match kind {
-            ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE => {
-                let mask = ace
-                    .get(ACE_HEADER_BYTES..ACE_SID_OFFSET)
-                    .map(|mask| u32::from_le_bytes([mask[0], mask[1], mask[2], mask[3]]));
-                let sid = ace.get(ACE_SID_OFFSET..).and_then(leading_sid);
-                match (mask, sid) {
-                    (Some(mask), Some(sid)) if !trusted(sid) => granted |= mask,
-                    (Some(_), Some(_)) => {}
-                    _ => return ANY_ACCESS,
-                }
-            }
-            ACCESS_ALLOWED_OBJECT_ACE | ACCESS_ALLOWED_CALLBACK_OBJECT_ACE => {
-                return ANY_ACCESS;
-            }
-            _ => {}
+        if !matches!(kind, ACCESS_ALLOWED_ACE | ACCESS_ALLOWED_CALLBACK_ACE) {
+            return ANY_ACCESS;
+        }
+        let mask = ace
+            .get(ACE_HEADER_BYTES..ACE_SID_OFFSET)
+            .map(|mask| u32::from_le_bytes([mask[0], mask[1], mask[2], mask[3]]));
+        match (mask, ace.get(ACE_SID_OFFSET..).and_then(leading_sid)) {
+            (Some(mask), Some(sid)) if !trusted(sid) => granted |= mask,
+            (Some(_), Some(_)) => {}
+            _ => return ANY_ACCESS,
         }
     }
     granted
+}
+
+/// Where `handle` is open, as Windows names it with its drive letter, or as
+/// a UNC path.
+fn final_path(handle: &impl AsRawHandle) -> io::Result<PathBuf> {
+    let mut buffer = vec![0_u16; FINAL_PATH_CAPACITY];
+    loop {
+        // SAFETY: the buffer holds `buffer.len()` units.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                VOLUME_NAME_DOS | FILE_NAME_NORMALIZED,
+            )
+        } as usize;
+        match length {
+            0 => return Err(io::Error::last_os_error()),
+            length if length < buffer.len() => {
+                buffer.truncate(length);
+                return Ok(OsString::from_wide(&buffer).into());
+            }
+            length => buffer.resize(length, 0),
+        }
+    }
 }
 
 /// The account this process runs as, and the owner Windows gives what
@@ -761,14 +812,29 @@ impl Directory {
         create: bool,
         public_read: bool,
     ) -> Result<Option<Self>, PrivateFileError> {
-        let (root, mut walked, names) = split(path)?;
+        let (root, walked, names) = split(path)?;
         let (name, parents) = names.split_last().ok_or(PrivateFileError::UnsafePath)?;
         let identity = Identity::current()?;
-        let mut directory =
-            open_handle(None, &root, &DIRECTORY, FILE_OPEN, None).map_err(status_error)?;
+        let drive = open_handle(None, &root, &DIRECTORY, FILE_OPEN, None).map_err(status_error)?;
+        let backing = final_path(&drive)?;
+        let (backing_root, backing_walked, backing_names) = split(&backing)?;
+        let (mut directory, mut walked, parents) =
+            if backing_names.is_empty() && backing_root.eq_ignore_ascii_case(&root) {
+                (drive, walked, parents.to_vec())
+            } else {
+                (
+                    open_handle(None, &backing_root, &DIRECTORY, FILE_OPEN, None)
+                        .map_err(status_error)?,
+                    backing_walked,
+                    backing_names
+                        .into_iter()
+                        .chain(parents.iter().copied())
+                        .collect(),
+                )
+            };
         let mut ancestors = Vec::with_capacity(parents.len());
         let mut descriptor = None;
-        for parent in parents {
+        for parent in &parents {
             validate_directory(&directory, &walked, false, &identity)?;
             let child = match open_handle(Some(&directory), parent, &DIRECTORY, FILE_OPEN, None) {
                 Ok(child) => child,
@@ -911,9 +977,12 @@ impl Directory {
     }
 
     /// Renames by handle relative to the pinned directory with POSIX
-    /// semantics, so readers holding the old file keep reading it.
-    /// Flushing the renamed file afterwards is what
-    /// `MOVEFILE_WRITE_THROUGH` does, as Windows has no directory flush.
+    /// semantics, so readers holding the old file keep reading it. Where the
+    /// filesystem refuses them, the plain replace fails while a reader holds
+    /// the old file, and the rename retries for about 18 seconds, as it does
+    /// for a virus scanner.
+    /// Windows cannot flush a directory, so durability rests on flushing the
+    /// file before and after the rename, not on its directory entry.
     pub(super) fn publish(&self, contents: Option<&[u8]>) -> Result<(), PrivateFileError> {
         let Some(contents) = contents else {
             let file = self

@@ -62,9 +62,9 @@ pub enum PrivateFileError {
     Permissions { path: PathBuf, mode: u32 },
     #[error("private file directory {0} must be owner-only (mode {1:o}); try: chmod 700 {0}", .path.display(), .mode)]
     DirectoryPermissions { path: PathBuf, mode: u32 },
-    #[error("private file {0} must be owned by the current user and grant no other account access; try: icacls \"{0}\" /inheritance:r /grant:r \"%USERNAME%:F\"", .path.display())]
+    #[error("another account owns private file {0} or has access to it; in the file's Properties, open Security, then Advanced, make your account the owner and remove every other account except SYSTEM and Administrators", .path.display())]
     Access { path: PathBuf },
-    #[error("private file directory {0} must be owned by the current user and writable by no other account; try: icacls \"{0}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\"", .path.display())]
+    #[error("another account owns folder {0}, which holds a private file, or can change it; in the folder's Properties, open Security, then Advanced, make your account the owner and remove the entries that let other accounts change it", .path.display())]
     DirectoryAccess { path: PathBuf },
     #[error("private file exceeds its size limit")]
     TooLarge,
@@ -586,6 +586,12 @@ mod tests {
     #[cfg(windows)]
     const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
     #[cfg(windows)]
+    const SUBST: &str = "subst";
+    #[cfg(windows)]
+    const SUBST_DELETE: &str = "/D";
+    #[cfg(windows)]
+    const SUBST_LETTERS: &str = "GHIJKLMNOPQRSTUVWXYZ";
+    #[cfg(windows)]
     const EVERYONE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
     #[cfg(windows)]
     const LOCAL_SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
@@ -598,7 +604,23 @@ mod tests {
     #[cfg(windows)]
     const DENIED: u8 = 1;
     #[cfg(windows)]
+    const ALLOWED_COMPOUND: u8 = 4;
+    #[cfg(windows)]
     const ALLOWED_OBJECT: u8 = 5;
+    #[cfg(windows)]
+    const UNKNOWN_ACE: u8 = 0x30;
+    #[cfg(windows)]
+    const UNKNOWN_REVISION: u8 = 3;
+    #[cfg(windows)]
+    const ACL_HEADER_BYTES: usize = 8;
+    #[cfg(windows)]
+    const ACE_HEADER_BYTES: usize = 4;
+    #[cfg(windows)]
+    const ACL_SIZE_OFFSET: usize = 2;
+    #[cfg(windows)]
+    const ACE_COUNT_OFFSET: usize = 4;
+    #[cfg(windows)]
+    const FIRST_ACE_SIZE_OFFSET: usize = ACL_HEADER_BYTES + 2;
     #[cfg(windows)]
     const INHERIT_ONLY: u8 = 0x08;
     #[cfg(windows)]
@@ -889,44 +911,29 @@ mod tests {
         assert_eq!(fs::read(file.path()).unwrap(), ORIGINAL);
     }
 
+    /// Documents may let other accounts read them; private files may not.
     #[cfg(windows)]
-    #[test_case(EVERYONE_FULL; "everyone_full")]
-    #[test_case(EVERYONE_READ; "everyone_read")]
-    #[test_case(EVERYONE_WRITE; "everyone_write")]
-    #[test_case(USERS_MODIFY; "users_modify")]
-    #[test_case(USERS_READ; "users_read")]
-    fn rejects_files_other_accounts_may_open_on_load_and_save(aces: &str) {
+    #[test_case(false, EVERYONE_FULL, false; "private_everyone_full")]
+    #[test_case(false, EVERYONE_READ, false; "private_everyone_read")]
+    #[test_case(false, EVERYONE_WRITE, false; "private_everyone_write")]
+    #[test_case(false, USERS_MODIFY, false; "private_users_modify")]
+    #[test_case(false, USERS_READ, false; "private_users_read")]
+    #[test_case(true, EVERYONE_READ, true; "document_everyone_read")]
+    #[test_case(true, USERS_READ, true; "document_users_read")]
+    #[test_case(true, EVERYONE_WRITE, false; "document_everyone_write")]
+    #[test_case(true, USERS_DELETE, false; "document_users_delete")]
+    fn file_acls_decide_whether_a_file_is_used(document: bool, aces: &str, accepted: bool) {
         if wine_drops(aces) {
             return;
         }
         let temp = tempdir().unwrap();
-        let file = PrivateFile::new(temp.path().join(FILE_NAME), LIMIT).unwrap();
-        let revision = file
-            .compare_exchange(&FileRevision::Missing, Some(ORIGINAL))
-            .unwrap();
-        set_dacl(file.path(), aces);
-        let refused = || PrivateFileError::Access {
-            path: file.path().to_path_buf(),
-        };
-        assert_eq!(file.load().err(), Some(refused()));
-        assert_eq!(
-            file.compare_exchange(&revision, Some(UPDATED)),
-            Err(refused())
-        );
-        assert_eq!(fs::read(file.path()).unwrap(), ORIGINAL);
-    }
-
-    #[cfg(windows)]
-    #[test_case(EVERYONE_READ, true; "everyone_read")]
-    #[test_case(USERS_READ, true; "users_read")]
-    #[test_case(EVERYONE_WRITE, false; "everyone_write")]
-    #[test_case(USERS_DELETE, false; "users_delete")]
-    fn documents_may_be_readable_but_never_writable_by_other_accounts(aces: &str, accepted: bool) {
-        if wine_drops(aces) {
-            return;
+        let path = temp.path().join(FILE_NAME);
+        let file = if document {
+            PrivateFile::document(path, LIMIT)
+        } else {
+            PrivateFile::new(path, LIMIT)
         }
-        let temp = tempdir().unwrap();
-        let file = PrivateFile::document(temp.path().join(FILE_NAME), LIMIT).unwrap();
+        .unwrap();
         let revision = file
             .compare_exchange(&FileRevision::Missing, Some(ORIGINAL))
             .unwrap();
@@ -946,9 +953,22 @@ mod tests {
         }
     }
 
-    /// A file in `temp\directory\inner`, holding [`ORIGINAL`].
+    /// Others may add entries to an ancestor, as to a sticky directory on
+    /// Unix, and only read the directory holding the file.
     #[cfg(windows)]
-    fn nested_private_file(temp: &TempDir) -> PrivateFile {
+    #[test_case(EVERYONE_WRITE, false, false; "everyone_write_leaf")]
+    #[test_case(USERS_MODIFY, false, false; "users_modify_leaf")]
+    #[test_case(EVERYONE_READ, false, true; "everyone_read_leaf")]
+    #[test_case(USERS_READ, false, true; "users_read_leaf")]
+    #[test_case(USERS_MODIFY, true, false; "users_modify_ancestor")]
+    #[test_case(USERS_DELETE, true, false; "users_delete_ancestor")]
+    #[test_case(EVERYONE_FULL, true, false; "everyone_full_ancestor")]
+    #[test_case(EVERYONE_WRITE, true, true; "everyone_write_ancestor")]
+    fn directory_acls_decide_whether_a_file_is_used(aces: &str, ancestor: bool, accepted: bool) {
+        if wine_drops(aces) || (under_wine() && ancestor && accepted) {
+            return;
+        }
+        let temp = tempdir().unwrap();
         let file = PrivateFile::new(
             temp.path().join("directory").join("inner").join(FILE_NAME),
             LIMIT,
@@ -956,63 +976,89 @@ mod tests {
         .unwrap();
         file.compare_exchange(&FileRevision::Missing, Some(ORIGINAL))
             .unwrap();
-        file
-    }
-
-    #[cfg(windows)]
-    #[test_case(EVERYONE_WRITE, false; "everyone_write_leaf")]
-    #[test_case(USERS_MODIFY, false; "users_modify_leaf")]
-    #[test_case(USERS_MODIFY, true; "users_modify_ancestor")]
-    #[test_case(USERS_DELETE, true; "users_delete_ancestor")]
-    #[test_case(EVERYONE_FULL, true; "everyone_full_ancestor")]
-    fn rejects_directories_other_accounts_may_write(aces: &str, ancestor: bool) {
-        if wine_drops(aces) {
-            return;
-        }
-        let temp = tempdir().unwrap();
-        let file = nested_private_file(&temp);
         let leaf = file.path().parent().unwrap();
-        let refused_directory = if ancestor {
+        let directory = if ancestor {
             leaf.parent().unwrap()
         } else {
             leaf
         };
-        set_dacl(refused_directory, aces);
-        let refused = || PrivateFileError::DirectoryAccess {
-            path: refused_directory.to_path_buf(),
-        };
-        assert_eq!(file.load().err(), Some(refused()));
-        assert_eq!(
-            file.compare_exchange(&FileRevision::Missing, Some(UPDATED)),
-            Err(refused())
-        );
-        set_dacl(refused_directory, "");
-        assert_eq!(file.load().unwrap().data.as_deref(), Some(ORIGINAL));
+        set_dacl(directory, aces);
+        let loaded = file.load().map(|snapshot| snapshot.data);
+        let saved = file.compare_exchange(&FileRevision::Missing, Some(UPDATED));
+        if accepted {
+            assert_eq!(loaded, Ok(Some(ORIGINAL.to_vec())));
+            assert_eq!(saved, Err(PrivateFileError::Conflict));
+        } else {
+            let refused = || PrivateFileError::DirectoryAccess {
+                path: directory.to_path_buf(),
+            };
+            assert_eq!(loaded, Err(refused()));
+            assert_eq!(saved, Err(refused()));
+        }
+        assert_eq!(fs::read(file.path()).unwrap(), ORIGINAL);
     }
 
-    /// Others may add entries to an ancestor, as to a sticky directory on
-    /// Unix, and only read the directory holding the file.
+    /// Runs `subst` for the first free drive letter, and removes it on drop.
     #[cfg(windows)]
-    #[test_case(EVERYONE_WRITE, true; "everyone_write_ancestor")]
-    #[test_case(EVERYONE_READ, false; "everyone_read_leaf")]
-    #[test_case(USERS_READ, false; "users_read_leaf")]
-    fn accepts_directories_other_accounts_cannot_tamper_with(aces: &str, ancestor: bool) {
-        if under_wine() && ancestor {
+    struct Substituted(String);
+
+    #[cfg(windows)]
+    impl Substituted {
+        fn new(target: &Path) -> Self {
+            SUBST_LETTERS
+                .chars()
+                .rev()
+                .map(|letter| format!("{letter}:"))
+                .find(|drive| {
+                    Command::new(SUBST)
+                        .arg(drive)
+                        .arg(target)
+                        .output()
+                        .unwrap()
+                        .status
+                        .success()
+                })
+                .map(Self)
+                .unwrap()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Substituted {
+        fn drop(&mut self) {
+            let _ = Command::new(SUBST).arg(&self.0).arg(SUBST_DELETE).output();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checks_the_folders_above_a_substituted_drive() {
+        if under_wine() {
             return;
         }
         let temp = tempdir().unwrap();
-        let file = nested_private_file(&temp);
-        let leaf = file.path().parent().unwrap();
-        set_dacl(
-            if ancestor {
-                leaf.parent().unwrap()
-            } else {
-                leaf
-            },
-            aces,
+        let outer = temp.path().join("outer");
+        let backing = outer.join("backing");
+        fs::create_dir_all(&backing).unwrap();
+        let drive = Substituted::new(&backing);
+        let file = PrivateFile::new(
+            Path::new(&format!("{}\\", drive.0))
+                .join("inner")
+                .join(FILE_NAME),
+            LIMIT,
+        )
+        .unwrap();
+        file.compare_exchange(&FileRevision::Missing, Some(ORIGINAL))
+            .unwrap();
+        assert_eq!(
+            fs::read(backing.join("inner").join(FILE_NAME)).unwrap(),
+            ORIGINAL
         );
-        let revision = file.load().unwrap().revision;
-        assert!(file.compare_exchange(&revision, Some(UPDATED)).is_ok());
+        set_dacl(&outer, EVERYONE_FULL);
+        assert!(matches!(
+            file.load(),
+            Err(PrivateFileError::DirectoryAccess { path }) if path.ends_with("outer")
+        ));
     }
 
     #[cfg(unix)]
@@ -1170,35 +1216,64 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn dacl(aces: &[(u8, u8, u32, &[u8])]) -> Vec<u8> {
+        let mut dacl = vec![ACL_REVISION, 0, 0, 0, 0, 0, 0, 0];
+        set_u16(&mut dacl, ACE_COUNT_OFFSET, aces.len());
+        for &(kind, flags, mask, sid) in aces {
+            dacl.extend([kind, flags]);
+            dacl.extend(
+                u16::try_from(ACE_PREFIX_BYTES + sid.len())
+                    .unwrap()
+                    .to_le_bytes(),
+            );
+            dacl.extend(mask.to_le_bytes());
+            dacl.extend(sid);
+        }
+        let size = dacl.len();
+        set_u16(&mut dacl, ACL_SIZE_OFFSET, size);
+        dacl
+    }
+
+    #[cfg(windows)]
+    fn set_u16(bytes: &mut [u8], offset: usize, value: usize) {
+        bytes[offset..offset + 2].copy_from_slice(&u16::try_from(value).unwrap().to_le_bytes());
+    }
+
+    #[cfg(windows)]
     #[test_case(&[], 0; "empty")]
     #[test_case(&[(ALLOWED, 0, FULL_ACCESS, EVERYONE.as_slice())], FULL_ACCESS; "allowed_to_everyone")]
     #[test_case(&[(ALLOWED, INHERIT_ONLY, FULL_ACCESS, EVERYONE.as_slice())], 0; "inherit_only")]
     #[test_case(&[(DENIED, 0, FULL_ACCESS, EVERYONE.as_slice())], 0; "denied")]
     #[test_case(&[(ALLOWED, 0, FULL_ACCESS, LOCAL_SYSTEM.as_slice())], 0; "trusted")]
     #[test_case(&[(ALLOWED_OBJECT, 0, FULL_ACCESS, EVERYONE.as_slice())], u32::MAX; "object_ace")]
+    #[test_case(&[(ALLOWED_COMPOUND, 0, FULL_ACCESS, EVERYONE.as_slice())], u32::MAX; "compound_ace")]
+    #[test_case(&[(UNKNOWN_ACE, 0, FULL_ACCESS, EVERYONE.as_slice())], u32::MAX; "unknown_ace")]
     fn counts_only_what_untrusted_accounts_are_allowed(
         aces: &[(u8, u8, u32, &[u8])],
         expected: u32,
     ) {
-        let mut dacl = vec![ACL_REVISION, 0, 0, 0];
-        dacl.extend(u16::try_from(aces.len()).unwrap().to_le_bytes());
-        dacl.extend([0, 0]);
-        for &(kind, flags, mask, sid) in aces {
-            let size = u16::try_from(ACE_PREFIX_BYTES + sid.len()).unwrap();
-            dacl.extend([kind, flags]);
-            dacl.extend(size.to_le_bytes());
-            dacl.extend(mask.to_le_bytes());
-            dacl.extend(sid);
-        }
         assert_eq!(
-            windows::untrusted_access(&dacl, |sid| sid == LOCAL_SYSTEM.as_slice()),
+            windows::untrusted_access(&dacl(aces), |sid| sid == LOCAL_SYSTEM.as_slice()),
             expected
         );
-        dacl.pop();
-        assert_eq!(
-            windows::untrusted_access(&dacl, |sid| sid == LOCAL_SYSTEM.as_slice()),
-            if aces.is_empty() { 0 } else { u32::MAX }
-        );
+    }
+
+    /// Each starts from a DACL that grants untrusted accounts nothing.
+    #[cfg(windows)]
+    #[test_case(|dacl| dacl.truncate(ACL_HEADER_BYTES - 1); "truncated_header")]
+    #[test_case(|dacl| dacl[0] = UNKNOWN_REVISION; "unknown_revision")]
+    #[test_case(|dacl| set_u16(dacl, ACL_SIZE_OFFSET, ACL_HEADER_BYTES - 1); "acl_size_below_header")]
+    #[test_case(|dacl| { dacl.pop(); }; "acl_size_past_the_bytes")]
+    #[test_case(|dacl| set_u16(dacl, ACE_COUNT_OFFSET, 2); "count_past_the_entries")]
+    #[test_case(|dacl| set_u16(dacl, FIRST_ACE_SIZE_OFFSET, ACE_HEADER_BYTES - 1); "entry_size_below_header")]
+    #[test_case(|dacl| set_u16(dacl, FIRST_ACE_SIZE_OFFSET, usize::from(u16::MAX)); "entry_size_past_the_end")]
+    #[test_case(|dacl| set_u16(dacl, FIRST_ACE_SIZE_OFFSET, ACE_PREFIX_BYTES); "entry_without_sid")]
+    fn counts_a_dacl_it_cannot_read_as_granting_everything(corrupt: fn(&mut Vec<u8>)) {
+        let mut dacl = dacl(&[(ALLOWED, 0, FULL_ACCESS, LOCAL_SYSTEM.as_slice())]);
+        let trusted = |sid: &[u8]| sid == LOCAL_SYSTEM.as_slice();
+        assert_eq!(windows::untrusted_access(&dacl, trusted), 0);
+        corrupt(&mut dacl);
+        assert_eq!(windows::untrusted_access(&dacl, trusted), u32::MAX);
     }
 
     #[cfg(unix)]
