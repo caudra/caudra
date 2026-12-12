@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test"
-import { readFile } from "node:fs/promises"
+import { readFile, writeFile } from "node:fs/promises"
 import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { join } from "node:path"
@@ -42,11 +42,13 @@ async function addEmbedding(page: Page, name: string, baseUrl: string, key?: str
 async function menuAction(page: Page, card: Locator, action: string) {
   await card.getByTestId("model-menu").click()
   await page.getByTestId(action).click()
+  await expect(page.getByRole("menu")).toHaveCount(0)
 }
 
 test("a renamed embedding model keeps its key and stays in use, and cannot take another model's name", async ({ page }, info) => {
   const hub = await runtime()
   const providersFile = join(hub.env.XDG_CONFIG_HOME!, hub.env.CAUDRA_NAMESPACE!, "providers.toml")
+  const original = await readFile(providersFile, "utf8")
   const { origin, server, keys } = await fakeEmbeddings()
   const suffix = info.project.name
   const from = `vectors-${suffix}`
@@ -80,8 +82,7 @@ test("a renamed embedding model keeps its key and stays in use, and cannot take 
     expect(providers).not.toContain(`[embeddings.${from}]`)
 
     const sent = keys.length
-    await card(to).getByTestId("model-menu").click()
-    await page.getByTestId("model-test-menu").click()
+    await menuAction(page, card(to), "model-test-menu")
     await expect(card(to).getByTestId("model-test-result")).toHaveAttribute("data-outcome", "passed")
     expect(keys.slice(sent)).toEqual([`Bearer ${API_KEY}`])
 
@@ -92,5 +93,6 @@ test("a renamed embedding model keeps its key and stays in use, and cannot take 
     }
   } finally {
     server.close()
+    await writeFile(providersFile, original)
   }
 })
