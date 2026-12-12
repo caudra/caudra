@@ -216,6 +216,15 @@ pub fn lock_provider_account_edits(dir: &StateDir) -> Result<File, StorageError>
     .ok_or(StorageError::ProviderAccountsBusy)
 }
 
+/// [`lock_provider_account_edits`] without waiting: `None` while another
+/// change holds it.
+pub fn try_lock_provider_account_edits(dir: &StateDir) -> Result<Option<File>, StorageError> {
+    try_exclusive_state_lock(
+        &provider_accounts_root(dir).join(EDITS_LOCK),
+        AUTH_FILE_MODE,
+    )
+}
+
 pub fn delete_provider_account(
     dir: &StateDir,
     id: &ProviderAccountId,

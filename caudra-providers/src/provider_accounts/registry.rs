@@ -19,16 +19,17 @@ use caudra_config::providers::{
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::provider_accounts::{
-    AccountIdentity, ProviderAccountId, ProviderAccountName, ProviderAccountSelection,
-    SavedSelection, StoredProviderAccount, StoredProviderAccountHealth, StoredSecret,
-    list_provider_accounts, list_providers_with_accounts, lock_provider_account_edits,
-    persist_saved_selection, read_saved_selection, save_provider_account_health,
+    AccountIdentity, PendingRename, ProviderAccountId, ProviderAccountName,
+    ProviderAccountSelection, SavedSelection, StoredProviderAccount, StoredProviderAccountHealth,
+    StoredSecret, list_provider_accounts, list_providers_with_accounts,
+    lock_provider_account_edits, pending_provider_account_rename, persist_saved_selection,
+    read_saved_selection, save_provider_account_health,
 };
 use tracing::warn;
 
 use super::health::{HealthBook, QuotaSource};
 use super::hub::{HubAssignment, HubProviderAccountKind, Lease, hub_leases};
-use super::manage::PoolChangeError;
+use super::manage::{PoolChangeError, finish_stopped_rename};
 use super::policy::{
     Candidate, Lineage, PolicyInput, Selection, Strategy, Thresholds, Unusable, assess, next_up,
 };
@@ -200,6 +201,9 @@ pub(crate) struct SlugState {
 impl SlugState {
     fn live(slug: &str) -> Result<Self, AgentError> {
         let storage = registry_storage();
+        if let Some(dir) = &storage {
+            finish_stopped_rename(dir, slug);
+        }
         let snapshot = build_snapshot(slug, storage.as_ref(), &current())?;
         Ok(Self::new(slug, SnapshotSource::Live, storage, snapshot))
     }
@@ -649,9 +653,20 @@ fn build_snapshot(
     let switching = definition
         .and_then(|definition| definition.switching.clone())
         .unwrap_or_default();
+    let renaming = match (&saved, storage) {
+        (SavedSelection::Own(ProviderAccountSelection::Pinned(name)), Some(dir))
+            if provider_accounts.iter().all(|slot| &slot.name != name) =>
+        {
+            pending_provider_account_rename(dir)
+                .ok()
+                .flatten()
+                .filter(|renaming| renaming.provider == slug)
+        }
+        _ => None,
+    };
     let (selection, overridden) = match overridden {
         Some(selection) => (selection, true),
-        None => (resolve(saved, &provider_accounts), false),
+        None => (resolve(saved, &provider_accounts, renaming.as_ref()), false),
     };
     Ok(PoolSnapshot {
         provider_accounts,
@@ -671,12 +686,24 @@ fn build_snapshot(
 
 /// The selection `saved` names in a pool of `provider_accounts`: a pin of this
 /// machine's own provider account as it is, and a pin of a hub's provider account by the name
-/// its slot has now, automatic once the pool no longer lists it.
+/// its slot has now, automatic once the pool no longer lists it. A pin of a
+/// provider account the pool no longer lists that `renaming`, a rename not
+/// finished yet, moves, reads its new name.
 fn resolve(
     saved: SavedSelection,
     provider_accounts: &[ProviderAccountSlot],
+    renaming: Option<&PendingRename>,
 ) -> ProviderAccountSelection {
     match saved {
+        SavedSelection::Own(ProviderAccountSelection::Pinned(name)) => match renaming {
+            Some(renaming)
+                if renaming.from == name
+                    && provider_accounts.iter().all(|slot| slot.name != name) =>
+            {
+                ProviderAccountSelection::Pinned(renaming.to.clone())
+            }
+            _ => ProviderAccountSelection::Pinned(name),
+        },
         SavedSelection::Own(selection) => selection,
         SavedSelection::Hub {
             hub,
@@ -2123,7 +2150,7 @@ mod tests {
 
         let after = pool(&[PERSONAL, WORK_HUB]);
 
-        let ProviderAccountSelection::Pinned(now) = resolve(hub_pin, &after) else {
+        let ProviderAccountSelection::Pinned(now) = resolve(hub_pin, &after, None) else {
             panic!("the hub pin read as automatic");
         };
         assert_eq!(now.as_str(), WORK_HUB_NUMBERED);
@@ -2157,9 +2184,33 @@ mod tests {
         };
 
         assert_eq!(
-            resolve(hub_pin, &[key_slot(PERSONAL, KEY)]),
+            resolve(hub_pin, &[key_slot(PERSONAL, KEY)], None),
             ProviderAccountSelection::Auto
         );
+    }
+
+    /// A pin a stopped rename left on the old name reads the new one, while
+    /// a pin the pool still lists, or another rename, keeps it.
+    #[test_case(PERSONAL, &[WORK], WORK ; "a_pin_on_the_renamed_account_reads_its_new_name")]
+    #[test_case(PERSONAL, &[PERSONAL, WORK], PERSONAL ; "a_pin_the_pool_still_lists_stays")]
+    #[test_case(TEAM, &[WORK], TEAM ; "a_pin_on_another_account_stays")]
+    fn a_pin_follows_a_rename_that_has_not_finished(pinned: &str, listed: &[&str], expected: &str) {
+        let name = |name: &str| ProviderAccountName::new(name).unwrap();
+        let renaming = PendingRename {
+            provider: SLUG.to_owned(),
+            from: name(PERSONAL),
+            to: name(WORK),
+        };
+        let slots: Vec<ProviderAccountSlot> =
+            listed.iter().map(|listed| key_slot(listed, KEY)).collect();
+
+        let resolved = resolve(
+            SavedSelection::Own(ProviderAccountSelection::Pinned(name(pinned))),
+            &slots,
+            Some(&renaming),
+        );
+
+        assert_eq!(resolved, ProviderAccountSelection::Pinned(name(expected)));
     }
 
     #[test_case(PERSONAL, WORK ; "a_pin_on_the_provider_account_follows_it")]

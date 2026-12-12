@@ -32,7 +32,7 @@ pub use store::{
     list_providers_with_accounts, load_provider_account, lock_provider_account,
     lock_provider_account_edits, pending_provider_account_rename, rename_provider_account,
     save_provider_account, save_provider_account_tokens_locked, try_lock_provider_account,
-    write_provider_account_locked,
+    try_lock_provider_account_edits, write_provider_account_locked,
 };
 
 /// The selection value that means "let the switching policy choose", so no

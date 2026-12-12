@@ -23,7 +23,8 @@ use caudra_storage::provider_accounts::{
     delete_provider_account_health, end_provider_account_rename, load_provider_account,
     lock_provider_account_edits, pending_provider_account_rename,
     persist_provider_account_selection, persist_saved_selection, read_provider_account_selection,
-    rename_provider_account_history, try_read_provider_account_selections,
+    rename_provider_account_history, try_lock_provider_account_edits,
+    try_read_provider_account_selections,
 };
 use caudra_storage::{StateDir, StorageError};
 use sha2::{Digest, Sha256};
@@ -664,6 +665,46 @@ fn rename_provider_account_with(
     begin_provider_account_rename(dir, &requested)?;
     finish_rename(dir, &mut file, locking, &requested, move_history)?;
     Ok(provider_accounts_revision(dir, Some(&file))?)
+}
+
+/// Finishes a rename of one of `provider`'s accounts that a crash stopped,
+/// unless another change holds the provider accounts now, as a rename still
+/// under way does.
+pub(crate) fn finish_stopped_rename(dir: &StateDir, provider: &str) {
+    let stopped = || {
+        pending_provider_account_rename(dir)
+            .ok()
+            .flatten()
+            .filter(|pending| pending.provider == provider)
+    };
+    if stopped().is_none() {
+        return;
+    }
+    let _edits = match try_lock_provider_account_edits(dir) {
+        Ok(Some(edits)) => edits,
+        Ok(None) => return,
+        Err(error) => {
+            warn!(%provider, %error, "could not finish a provider account rename that stopped");
+            return;
+        }
+    };
+    let Some(pending) = stopped() else {
+        return;
+    };
+    let finished = ProvidersFile::load()
+        .map_err(PoolChangeError::from)
+        .and_then(|mut file| {
+            finish_rename(
+                dir,
+                &mut file,
+                Locking::BestEffort,
+                &pending,
+                rename_provider_account_history,
+            )
+        });
+    if let Err(error) = finished {
+        warn!(%provider, from = %pending.from, to = %pending.to, %error, "could not finish a provider account rename that stopped");
+    }
 }
 
 fn listed(file: &ProvidersFile, provider: &str, name: &ProviderAccountName) -> bool {
@@ -1838,6 +1879,51 @@ mod tests {
                 assert_eq!(entries(), [RENAMED, PERSONAL]);
                 assert_eq!(pending_provider_account_rename(dir).unwrap(), None);
             });
+        }
+
+        /// A crash after the record moved leaves the pin on the old name:
+        /// the pool's first load finishes the rename, unless another change
+        /// holds the provider accounts then.
+        #[test]
+        fn a_pool_that_loads_finishes_a_stopped_rename_no_change_holds() {
+            in_own_config(
+                "a_pool_that_loads_finishes_a_stopped_rename_no_change_holds",
+                |dir| {
+                    save_key(dir, SAVED);
+                    persist_provider_account_selection(
+                        dir,
+                        PROVIDER,
+                        &ProviderAccountSelection::Pinned(name(SAVED)),
+                    )
+                    .unwrap();
+                    begin_provider_account_rename(
+                        dir,
+                        &PendingRename {
+                            provider: PROVIDER.to_owned(),
+                            from: name(SAVED),
+                            to: name(NOBODY),
+                        },
+                    )
+                    .unwrap();
+                    caudra_storage::provider_accounts::rename_provider_account(
+                        dir,
+                        PROVIDER,
+                        &name(SAVED),
+                        &name(NOBODY),
+                    )
+                    .unwrap();
+
+                    let held = lock_provider_account_edits(dir).unwrap();
+                    finish_stopped_rename(dir, PROVIDER);
+                    assert_eq!(pinned(dir), ProviderAccountSelection::Pinned(name(SAVED)));
+                    assert!(pending_provider_account_rename(dir).unwrap().is_some());
+                    drop(held);
+                    finish_stopped_rename(dir, PROVIDER);
+
+                    assert_eq!(pinned(dir), ProviderAccountSelection::Pinned(name(NOBODY)));
+                    assert_eq!(pending_provider_account_rename(dir).unwrap(), None);
+                },
+            );
         }
 
         /// A login that took the new name after a crash stopped the rename
