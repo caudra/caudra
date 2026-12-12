@@ -33,6 +33,7 @@ use crate::{ConfigField, ConfigValue};
 mod editor;
 mod hub_defined;
 mod provider_accounts;
+mod renaming;
 
 pub use editor::{
     API_KEY_FIELD, ApiKeyState, AppliesTo, FieldSchema, HIDDEN_API_KEY, KeyEdit, ProviderForm,
@@ -40,6 +41,7 @@ pub use editor::{
     provider_schema,
 };
 pub use hub_defined::{hub_defined, replace_hub_defined};
+pub use renaming::{GlobalConfigRenamed, rename_provider_in_global_config};
 
 use provider_accounts::ACCOUNTS_KEY;
 pub use provider_accounts::{

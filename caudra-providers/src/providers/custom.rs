@@ -19,6 +19,7 @@ use crate::model::{
 };
 use crate::provider::{BoxFuture, Provider, ProviderKind, WireRequest, provider_for_slug};
 use crate::provider_accounts::ResolvedProviderAccount;
+use crate::provider_rename::renamed_provider;
 use crate::providers::Timeouts;
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig,
@@ -86,9 +87,16 @@ pub fn create(
     provider_account: &ResolvedProviderAccount,
     timeouts: Timeouts,
 ) -> Result<Box<dyn Provider>, AgentError> {
-    let kind = base_kind(slug).ok_or_else(|| AgentError::Config {
-        message: format!("unknown custom provider '{slug}'"),
-    })?;
+    let (kind, slug) = base_kind(slug)
+        .map(|kind| (kind, slug.to_owned()))
+        .or_else(|| {
+            let renamed = renamed_provider(slug)?;
+            Some((base_kind(&renamed)?, renamed))
+        })
+        .ok_or_else(|| AgentError::Config {
+            message: format!("unknown custom provider '{slug}'"),
+        })?;
+    let slug = slug.as_str();
     let config = ProvidersConfig::load();
     let def = config.get(slug);
     let base_url = if config.is_hub_defined(slug) {

@@ -73,7 +73,7 @@ struct Record {
     created_at: u64,
 }
 
-pub(super) fn provider_accounts_root(dir: &StateDir) -> PathBuf {
+pub(crate) fn provider_accounts_root(dir: &StateDir) -> PathBuf {
     dir.persistent_path()
         .join(AUTH_DIR)
         .join(PROVIDER_ACCOUNTS_DIR)
@@ -233,31 +233,65 @@ pub fn delete_provider_account(
     delete_auth(&provider_account_file(dir, id, RECORD_EXTENSION)?)
 }
 
-/// Both locks are taken in name order, so two renames of the same pair in
-/// opposite directions cannot deadlock.
 pub fn rename_provider_account(
     dir: &StateDir,
     provider: &str,
     from: &ProviderAccountName,
     to: &ProviderAccountName,
 ) -> Result<(), StorageError> {
-    let source = ProviderAccountId::new(provider, from.clone());
-    let target = ProviderAccountId::new(provider, to.clone());
-    if from == to {
+    move_record(
+        dir,
+        &ProviderAccountId::new(provider, from.clone()),
+        &ProviderAccountId::new(provider, to.clone()),
+    )
+}
+
+/// Moves every provider account stored for `from` to `to`, keeping each
+/// name, and answers how many moved. Refuses before moving any while `to`
+/// stores one of the same name, so a second run moves nothing.
+pub fn move_provider_accounts(dir: &StateDir, from: &str, to: &str) -> Result<usize, StorageError> {
+    validate_provider_slug(to)?;
+    let names: Vec<ProviderAccountName> = list_provider_accounts(dir, from)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    for name in &names {
+        let target = ProviderAccountId::new(to, name.clone());
+        if provider_account_exists(dir, &target)? {
+            return Err(StorageError::ProviderAccountExists(target.to_string()));
+        }
+    }
+    for name in &names {
+        let source = ProviderAccountId::new(from, name.clone());
+        move_record(dir, &source, &ProviderAccountId::new(to, name.clone()))?;
+        let _ = fs::remove_file(provider_account_file(dir, &source, LOCK_EXTENSION)?);
+    }
+    let _ = fs::remove_dir(provider_accounts_root(dir).join(from));
+    Ok(names.len())
+}
+
+/// Both locks are taken in id order, so two moves of the same pair in
+/// opposite directions cannot deadlock.
+fn move_record(
+    dir: &StateDir,
+    source: &ProviderAccountId,
+    target: &ProviderAccountId,
+) -> Result<(), StorageError> {
+    if source == target {
         return Err(StorageError::ProviderAccountExists(target.to_string()));
     }
-    let (first, second) = if from < to {
-        (&source, &target)
+    let (first, second) = if source < target {
+        (source, target)
     } else {
-        (&target, &source)
+        (target, source)
     };
     let _first = lock_provider_account(dir, first)?;
     let _second = lock_provider_account(dir, second)?;
-    let destination = provider_account_file(dir, &target, RECORD_EXTENSION)?;
+    let destination = provider_account_file(dir, target, RECORD_EXTENSION)?;
     if record_exists(&destination)? {
         return Err(StorageError::ProviderAccountExists(target.to_string()));
     }
-    let origin = provider_account_file(dir, &source, RECORD_EXTENSION)?;
+    let origin = provider_account_file(dir, source, RECORD_EXTENSION)?;
     if !record_exists(&origin)? {
         return Err(StorageError::NotFound(format!("provider account {source}")));
     }
@@ -742,6 +776,44 @@ mod tests {
         assert_eq!(
             load_provider_account(&dir, &id(PROVIDER, WORK)).unwrap(),
             Some(api_key(CREATED_AT)),
+            "{TARGET_KEPT}"
+        );
+    }
+
+    #[test]
+    fn moving_a_provider_takes_every_account_and_leaves_no_directory() {
+        let (_temp, dir) = state();
+        save_provider_account(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
+        save_provider_account(&dir, &id(PROVIDER, WORK), &api_key(CREATED_AT)).unwrap();
+
+        let moved = move_provider_accounts(&dir, PROVIDER, OTHER_PROVIDER).unwrap();
+        let again = move_provider_accounts(&dir, PROVIDER, OTHER_PROVIDER).unwrap();
+
+        assert_eq!((moved, again), (2, 0));
+        assert_eq!(list_provider_accounts(&dir, PROVIDER).unwrap(), Vec::new());
+        assert_eq!(
+            load_provider_account(&dir, &id(OTHER_PROVIDER, WORK)).unwrap(),
+            Some(api_key(CREATED_AT))
+        );
+        assert!(!provider_accounts_root(&dir).join(PROVIDER).exists());
+    }
+
+    #[test]
+    fn moving_a_provider_onto_an_account_of_the_same_name_moves_none() {
+        let (_temp, dir) = state();
+        save_provider_account(&dir, &id(PROVIDER, PERSONAL), &oauth(CREATED_AT)).unwrap();
+        save_provider_account(&dir, &id(PROVIDER, WORK), &oauth(CREATED_AT)).unwrap();
+        save_provider_account(&dir, &id(OTHER_PROVIDER, WORK), &api_key(CREATED_AT)).unwrap();
+
+        let refused = move_provider_accounts(&dir, PROVIDER, OTHER_PROVIDER);
+
+        assert!(
+            matches!(refused, Err(StorageError::ProviderAccountExists(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            list_provider_accounts(&dir, PROVIDER).unwrap().len(),
+            2,
             "{TARGET_KEPT}"
         );
     }

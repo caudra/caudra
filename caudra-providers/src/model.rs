@@ -23,6 +23,7 @@ use crate::manifest::{
 use crate::model_registry::{self, Binding};
 use crate::pricing::DatedRates;
 use crate::provider::provider_display_name;
+use crate::provider_rename::renamed_provider;
 use crate::providers::{anthropic, custom, dynamic};
 use crate::types::{DOCUMENT_TOKENS_PER_PAGE, ThinkingFields};
 
@@ -1165,6 +1166,10 @@ impl Model {
 
         if let Some(meta) = crate::providers::catalog::model_meta(slug, model_id) {
             return Ok(Self::from_catalog(slug, model_id, meta));
+        }
+
+        if let Some(renamed) = renamed_provider(slug) {
+            return Self::resolve_spec(&format!("{renamed}/{model_id}"));
         }
 
         Err(ModelError::UnsupportedProvider(slug.to_string()))

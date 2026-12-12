@@ -19,6 +19,7 @@ use caudra_providers::calibration;
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::provider_accounts::{self, Reroute};
+use caudra_providers::provider_rename::renamed_provider;
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HistoryItem, HistoryItemKind, Message, Model, ModelError, ModelPurpose,
@@ -4760,7 +4761,7 @@ impl<'h> Agent<'h> {
     async fn refresh_model_revision(&mut self) {
         let data = caudra_providers::model_data::current();
         let revision = data.revision;
-        if revision == self.model_revision {
+        if revision == self.model_revision && renamed_provider(&self.model.provider).is_none() {
             return;
         }
         self.model_revision = revision;

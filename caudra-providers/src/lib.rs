@@ -14,6 +14,7 @@ pub mod pdf;
 pub mod pricing;
 pub mod provider;
 pub mod provider_accounts;
+pub mod provider_rename;
 pub(crate) mod providers;
 /// Names for auth lifecycle events, shared so the three OAuth providers report
 /// the same shape under `caudra::provider`.

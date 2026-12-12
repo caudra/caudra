@@ -77,6 +77,7 @@ pub mod prompt_stash;
 #[path = "sessions/provider_account_switches.rs"]
 pub mod provider_account_switches;
 pub mod provider_accounts;
+pub mod provider_rename;
 pub mod remote_content;
 pub mod retention;
 #[path = "sessions/script_runs.rs"]

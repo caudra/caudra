@@ -44,6 +44,7 @@ use crate::model_data::{Current, current};
 use crate::provider::{
     CredentialSpec, Provider, create_for_provider_account, credential_spec, credential_spec_in,
 };
+use crate::provider_rename::finish_stopped_provider_rename;
 use crate::providers::{Timeouts, custom};
 use crate::types::ProviderUsage;
 
@@ -202,6 +203,7 @@ impl SlugState {
     fn live(slug: &str) -> Result<Self, AgentError> {
         let storage = registry_storage();
         if let Some(dir) = &storage {
+            finish_stopped_provider_rename(dir);
             finish_stopped_rename(dir, slug);
         }
         let snapshot = build_snapshot(slug, storage.as_ref(), &current())?;

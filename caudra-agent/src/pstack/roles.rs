@@ -9,17 +9,13 @@ pub use caudra_pstack::{
     AutoReason, DEFAULT_EFFORT, Kind, ResolvedSeat, RoleRow, RoleTable, Seat, Source, StoredRoles,
 };
 use caudra_pstack::{Candidate, ModelFacts};
-use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
-use caudra_storage::{StateClass, StateDir, StorageError};
+use caudra_storage::model::PSTACK_ROLES as ROLES_KEY;
+use caudra_storage::state::{self, SCOPE_GLOBAL};
+use caudra_storage::{StateDir, StorageError};
 use tracing::warn;
 
 use crate::agent::favorites;
 use crate::agent::subagent::resolve_task_model_offline;
-
-const ROLES_KEY: StateKey = StateKey {
-    name: "pstack.roles",
-    class: StateClass::Persistent,
-};
 
 /// What the user stored, or every kind on auto when nothing readable is.
 pub fn load() -> StoredRoles {

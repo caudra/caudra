@@ -3,8 +3,9 @@
 //! managing hub defines, and each built-in the file leaves alone, `GET
 //! manage/provider-schema` the keys the form edits, `PUT
 //! manage/providers/{slug}` saves one from the form, `PUT
-//! manage/providers/{slug}/toml` from its text, and `DELETE
-//! manage/providers/{slug}` removes a custom one. Each write names the
+//! manage/providers/{slug}/toml` from its text, `DELETE
+//! manage/providers/{slug}` removes a custom one, and `POST
+//! manage/providers/{slug}/rename` gives one a new slug. Each write names the
 //! revision it read in `If-Match`. A key goes one way: a write takes it, and
 //! no answer or log carries it back.
 
@@ -14,7 +15,7 @@ use std::sync::{Arc, Weak};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::interpolation::holds_reference;
@@ -28,6 +29,9 @@ use caudra_config::providers::{
 use caudra_link::control::{MAX_HUB_PROVIDER_URL_CHARS, base_url_takes};
 use caudra_providers::provider_accounts::hub::{built_in, hub_assignments, rescreen_lent};
 use caudra_providers::provider_accounts::{invalidate, sign_out};
+use caudra_providers::provider_rename::{
+    ProviderRenameError, ProviderRenameWarning, rename_provider,
+};
 use caudra_storage::StateDir;
 use caudra_storage::provider_accounts::list_provider_accounts;
 use http::{HeaderMap, StatusCode};
@@ -48,6 +52,7 @@ pub(crate) const PROVIDERS_PATH: &str = "/manage/providers";
 pub(crate) const SCHEMA_PATH: &str = "/manage/provider-schema";
 pub(crate) const PROVIDER_PATH: &str = "/manage/providers/{slug}";
 pub(crate) const TEXT_PATH: &str = "/manage/providers/{slug}/toml";
+pub(crate) const RENAME_PATH: &str = "/manage/providers/{slug}/rename";
 /// The operations [`super::Capabilities`] lists for these routes.
 pub(super) const READ_OPERATION: &str = "providers.read";
 pub(super) const WRITE_OPERATION: &str = "providers.write";
@@ -129,6 +134,13 @@ const LOCK_UNAVAILABLE: &str =
 const WRITE_FAILED: &str = "The node could not save the change";
 const WRITE_FAILED_KIND: &str = "write_failed";
 const NOT_SAVED: &str = "provider change not saved";
+const BUILTIN_PROVIDER_KIND: &str = "builtin_provider";
+const HUB_PROVIDER_KIND: &str = "hub_provider";
+const PROVIDER_EXISTS_KIND: &str = "provider_exists";
+const LENT_PROVIDER: &str =
+    "The hub lends this provider to nodes, so it keeps its name. Take it off those nodes first";
+const LENT_PROVIDER_KIND: &str = "lent_provider";
+const PARTLY_RENAMED_KIND: &str = "partly_renamed";
 
 /// Which providers read a provider table, and who may change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -216,6 +228,19 @@ struct Text {
     keep_credentials_for_new_origin: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    to: String,
+}
+
+#[derive(Serialize)]
+struct Renamed {
+    revision: String,
+    slug: String,
+    warnings: Vec<ProviderRenameWarning>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Removal {
@@ -288,6 +313,11 @@ pub(crate) enum Refusal {
     Failed(String),
     #[error(transparent)]
     Managing(Box<ManageRefusal>),
+    /// Nodes this hub lends the provider to hold it by its slug.
+    #[error("{LENT_PROVIDER}")]
+    LentProvider(Vec<String>),
+    #[error(transparent)]
+    Rename(ProviderRenameError),
 }
 
 impl Refusal {
@@ -300,8 +330,10 @@ impl Refusal {
             | Self::Builtin
             | Self::HubDefined
             | Self::Lent(_)
+            | Self::LentProvider(_)
             | Self::Broken
             | Self::OthersBroken(_) => StatusCode::CONFLICT,
+            Self::Rename(error) => rename_status(error),
             Self::Slug(_)
             | Self::Incomplete
             | Self::BuiltinKey(_)
@@ -322,7 +354,9 @@ impl Refusal {
     /// The fields the answer adds beside the error and its kind.
     fn details(&self) -> Vec<(&'static str, Value)> {
         match self {
-            Self::Lent(nodes) | Self::TooLarge(nodes) => vec![(NODES_FIELD, json!(nodes))],
+            Self::Lent(nodes) | Self::LentProvider(nodes) | Self::TooLarge(nodes) => {
+                vec![(NODES_FIELD, json!(nodes))]
+            }
             Self::Unlendable(code) => vec![(CODE_FIELD, json!(code))],
             Self::KeyForOldOrigin {
                 written_key,
@@ -360,7 +394,46 @@ impl Refusal {
             Self::Check(ProvidersCheckError::Reference) => REFERENCE_KIND,
             Self::Text(error) => text_kind(error),
             Self::File(_) | Self::Failed(_) | Self::Managing(_) => WRITE_FAILED_KIND,
+            Self::LentProvider(_) => LENT_PROVIDER_KIND,
+            Self::Rename(error) => rename_kind(error),
         }
+    }
+}
+
+fn rename_status(error: &ProviderRenameError) -> StatusCode {
+    match error {
+        ProviderRenameError::Invalid(..) => StatusCode::UNPROCESSABLE_ENTITY,
+        ProviderRenameError::UnknownProvider(_) => StatusCode::NOT_FOUND,
+        ProviderRenameError::Stale => StatusCode::PRECONDITION_FAILED,
+        ProviderRenameError::BuiltinProvider(_)
+        | ProviderRenameError::HubProvider(_)
+        | ProviderRenameError::ProviderExists(_)
+        | ProviderRenameError::NameInUse(_)
+        | ProviderRenameError::Lent(_)
+        | ProviderRenameError::Busy(_) => StatusCode::CONFLICT,
+        ProviderRenameError::PartlyRenamed { .. }
+        | ProviderRenameError::File(_)
+        | ProviderRenameError::GlobalConfig(_)
+        | ProviderRenameError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn rename_kind(error: &ProviderRenameError) -> &'static str {
+    match error {
+        ProviderRenameError::Invalid(..) => INVALID_KIND,
+        ProviderRenameError::UnknownProvider(_) => UNKNOWN_KIND,
+        ProviderRenameError::BuiltinProvider(_) => BUILTIN_PROVIDER_KIND,
+        ProviderRenameError::HubProvider(_) => HUB_PROVIDER_KIND,
+        ProviderRenameError::ProviderExists(_) | ProviderRenameError::NameInUse(_) => {
+            PROVIDER_EXISTS_KIND
+        }
+        ProviderRenameError::Lent(_) => LENT_PROVIDER_KIND,
+        ProviderRenameError::Stale => STALE_KIND,
+        ProviderRenameError::Busy(_) => BUSY_KIND,
+        ProviderRenameError::PartlyRenamed { .. } => PARTLY_RENAMED_KIND,
+        ProviderRenameError::File(_)
+        | ProviderRenameError::GlobalConfig(_)
+        | ProviderRenameError::Storage(_) => WRITE_FAILED_KIND,
     }
 }
 
@@ -370,6 +443,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
         .route(SCHEMA_PATH, get(schema))
         .route(PROVIDER_PATH, put(save_form).delete(remove))
         .route(TEXT_PATH, put(save_text))
+        .route(RENAME_PATH, post(rename))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
@@ -838,6 +912,59 @@ async fn remove(
     .await
 }
 
+/// Renames the custom provider `slug` everywhere the node names it, as
+/// [`rename_provider`] does, at the revision `If-Match` names. A rename that
+/// stopped finishes at any revision when asked for again.
+async fn rename(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
+    };
+    let Ok(Rename { to }) = serde_json::from_slice(&body) else {
+        return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
+    };
+    let links = hub_links(&state);
+    let state_dir = state.state_dir.clone();
+    blocking(move || {
+        let _turn = links.as_deref().map(LinkHub::granting);
+        if let Some(links) = &links {
+            let holders = links
+                .hub_provider_accounts()
+                .holders_of(&slug)
+                .map_err(|error| Refusal::Failed(error.to_string()))?;
+            if !holders.is_empty() {
+                return Err(Refusal::LentProvider(holders));
+            }
+        }
+        let renamed = guarded(&guard, || {
+            rename_provider(&state_dir, &slug, &to, Locking::Required, |file| {
+                revision_of(file) == expected
+            })
+            .map_err(Refusal::Rename)
+        })?;
+        let revision = ProvidersFile::load()
+            .map(|file| revision_of(&file))
+            .map_err(Refusal::File)?;
+        rescreen_lent();
+        told(links.as_deref());
+        Ok(with_etag(
+            &revision.clone(),
+            Json(Renamed {
+                revision,
+                slug: to,
+                warnings: renamed.warnings,
+            }),
+        ))
+    })
+    .await
+}
+
 /// Signs out of every provider account saved for `slug`, as `caudra auth logout
 /// --all` does, answering how many there were.
 fn sign_out_all(state_dir: &StateDir, slug: &str) -> Result<usize, Refusal> {
@@ -1004,8 +1131,13 @@ async fn blocking(answer: impl FnOnce() -> Result<Response, Refusal> + Send + 's
 impl From<Refusal> for Response {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::File(error) => file_refusal(&error),
+            Refusal::File(error) | Refusal::Rename(ProviderRenameError::File(error)) => {
+                file_refusal(&error)
+            }
             Refusal::Managing(refusal) => refusal.into_response(),
+            Refusal::Rename(
+                error @ (ProviderRenameError::GlobalConfig(_) | ProviderRenameError::Storage(_)),
+            ) => Refusal::Failed(error.to_string()).into(),
             Refusal::Failed(error) => {
                 tracing::error!(%error, "{NOT_SAVED}");
                 refused(
@@ -1094,6 +1226,7 @@ mod tests {
     use std::path::PathBuf;
     use std::{env, fs, thread};
 
+    use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::providers::{HIDDEN_API_KEY, PROVIDERS_FILE, PROVIDERS_FORMAT};
     use caudra_link::control::{
         MAX_HUB_EFFORT_VALUE_CHARS, MAX_HUB_EFFORT_VALUES, MAX_HUB_MODEL_ID_CHARS,
@@ -1180,6 +1313,10 @@ strategy = "drain"
     const BUILTIN_THINKING: &str = "supports_thinking = true";
     const BUILTIN_CHANGED_WINDOW: &str = "context_window = 200000";
     const EFFORT_TYPE: &str = "effort";
+    const TO_FIELD: &str = "to";
+    const RENAMED_SLUG: &str = "ninfer";
+    const HUB_SLUG: &str = "hubbed";
+    const BROKEN_TOML: &str = "[[[";
 
     /// Whether this run is the one in a config of its own, else runs `test`
     /// there.
@@ -1273,6 +1410,20 @@ strategy = "drain"
 
     fn provider_path(slug: &str) -> String {
         PROVIDER_PATH.replace("{slug}", slug)
+    }
+
+    fn rename_path(slug: &str) -> String {
+        RENAME_PATH.replace("{slug}", slug)
+    }
+
+    fn rename_to(node: &Node, from: &str, to: &str) -> (Reply, Value) {
+        let revision = node.revision();
+        node.write(
+            Method::POST,
+            &rename_path(from),
+            Some(&revision),
+            Some(json!({ (TO_FIELD): to })),
+        )
     }
 
     fn listed<'a>(list: &'a Value, slug: &str) -> &'a Value {
@@ -1552,8 +1703,18 @@ strategy = "drain"
             node.write(Method::PUT, &provider_path(SLUG), revision, Some(form));
         let (removed, removed_body) =
             node.write(Method::DELETE, &provider_path(SLUG), revision, None);
+        let (renamed, renamed_body) = node.write(
+            Method::POST,
+            &rename_path(SLUG),
+            revision,
+            Some(json!({ (TO_FIELD): RENAMED_SLUG })),
+        );
 
-        for (reply, body) in [(saved, saved_body), (removed, removed_body)] {
+        for (reply, body) in [
+            (saved, saved_body),
+            (removed, removed_body),
+            (renamed, renamed_body),
+        ] {
             assert_eq!(reply.status, status, "{}", reply.body);
             assert_eq!(body[KIND_FIELD], kind);
         }
@@ -1603,6 +1764,111 @@ strategy = "drain"
                 .unwrap()
                 .is_empty()
         );
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_rename_lists_the_provider_and_its_accounts_by_the_new_slug() {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let node = Node::start();
+        save_key(&node.server.state_dir);
+
+        let (reply, body) = rename_to(&node, SLUG, RENAMED_SLUG);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(body["slug"], RENAMED_SLUG);
+        assert_eq!(body["warnings"], json!([]));
+        assert_eq!(
+            reply.headers[ETAG],
+            format!("\"{}\"", body[REVISION_FIELD].as_str().unwrap())
+        );
+        let list = node.list();
+        assert!(listed(&list, SLUG).is_null());
+        let renamed = listed(&list, RENAMED_SLUG);
+        assert_eq!(renamed["kind"], "custom");
+        assert_eq!(renamed["saved_provider_accounts"], true);
+        assert!(written().contains(&format!("[[{RENAMED_SLUG}.accounts]]")));
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test_case(SLUG, "Ninfer", StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND ; "invalid")]
+    #[test_case("absent", RENAMED_SLUG, StatusCode::NOT_FOUND, UNKNOWN_KIND ; "unknown")]
+    #[test_case(BUILTIN_SLUG, RENAMED_SLUG, StatusCode::CONFLICT, BUILTIN_PROVIDER_KIND ; "builtin")]
+    #[test_case(SLUG, UNTOUCHED_BUILTIN, StatusCode::CONFLICT, PROVIDER_EXISTS_KIND ; "onto_a_builtin")]
+    #[test_case(HUB_SLUG, RENAMED_SLUG, StatusCode::CONFLICT, HUB_PROVIDER_KIND ; "hub_defined")]
+    fn a_refused_rename_changes_nothing(from: &str, to: &str, status: StatusCode, kind: &str) {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let hubbed = ProvidersFile::load().unwrap().get(SLUG).cloned().unwrap();
+        define_hub_providers(vec![CustomProvider::of(HUB_SLUG, &hubbed).unwrap()]);
+        let before = written();
+        let node = Node::start();
+
+        let (reply, body) = rename_to(&node, from, to);
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        assert_eq!(body[KIND_FIELD], kind);
+        assert_eq!(written(), before);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_provider_the_hub_lends_keeps_its_slug() {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let before = written();
+        let node = Node::start();
+        save_key(&node.server.state_dir);
+        lend(&node, SLUG);
+
+        let (reply, body) = rename_to(&node, SLUG, RENAMED_SLUG);
+
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(body[KIND_FIELD], LENT_PROVIDER_KIND);
+        assert_eq!(body[NODES_FIELD], json!([NODE]));
+        assert_eq!(written(), before);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A global `caudra.toml` that does not load stops the rename after
+    /// `providers.toml` took it, and the same rename finishes it once the
+    /// file loads, whatever revision it names.
+    #[test]
+    fn a_rename_that_stopped_finishes_when_asked_again() {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let node = Node::start();
+        let global = config_dir_path().unwrap().join(CONFIG_FILE);
+        fs::write(&global, BROKEN_TOML).unwrap();
+
+        let (stopped, stopped_body) = rename_to(&node, SLUG, RENAMED_SLUG);
+        fs::remove_file(&global).unwrap();
+        let (finished, finished_body) = node.write(
+            Method::POST,
+            &rename_path(SLUG),
+            Some(STALE_REVISION),
+            Some(json!({ (TO_FIELD): RENAMED_SLUG })),
+        );
+
+        assert_eq!(
+            stopped.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            stopped.body
+        );
+        assert_eq!(stopped_body[KIND_FIELD], PARTLY_RENAMED_KIND);
+        assert_eq!(finished.status, StatusCode::OK, "{}", finished.body);
+        assert_eq!(finished_body["slug"], RENAMED_SLUG);
+        assert!(ProvidersFile::load().unwrap().get(RENAMED_SLUG).is_some());
         println!("{OWN_CONFIG_DONE}");
     }
 

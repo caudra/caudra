@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{MAX_NAME_BYTES, NameError, validate_name};
 
 pub(crate) use active::ACTIVE as ACTIVE_PROVIDER_ACCOUNT_SELECTIONS;
+pub(crate) use history::merge_usage;
+pub(crate) use store::provider_accounts_root;
 pub use active::{
     ProviderAccountSelection, SavedSelection, persist_provider_account_selection,
     persist_saved_selection, read_provider_account_selection, read_provider_account_selections,
@@ -30,7 +32,8 @@ pub use store::{
     PendingRename, StoredProviderAccount, StoredSecret, begin_provider_account_rename,
     delete_provider_account, end_provider_account_rename, list_provider_accounts,
     list_providers_with_accounts, load_provider_account, lock_provider_account,
-    lock_provider_account_edits, pending_provider_account_rename, rename_provider_account,
+    lock_provider_account_edits, move_provider_accounts, pending_provider_account_rename,
+    rename_provider_account,
     save_provider_account, save_provider_account_tokens_locked, try_lock_provider_account,
     try_lock_provider_account_edits, write_provider_account_locked,
 };
