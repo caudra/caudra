@@ -524,12 +524,12 @@ mod tests {
         AFTER_OPEN, FileRevision, MAX_PRIVATE_FILE_BYTES, PrivateFile, PrivateFileError,
         REPLACED_SETTLE, STALLED,
     };
+    #[cfg(windows)]
+    use crate::nt::{Descriptor, junction, under_wine};
     #[cfg(all(unix, not(target_vendor = "apple")))]
     use rustix::fs::{CWD, Mode, mkfifoat};
     #[cfg(unix)]
     use rustix::process::geteuid;
-    #[cfg(windows)]
-    use std::ffi::CStr;
     #[cfg(unix)]
     use std::fs::Permissions;
     use std::fs::{self, File};
@@ -555,8 +555,6 @@ mod tests {
     use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetFileSecurityW};
     #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL};
-    #[cfg(windows)]
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
     const FILE_NAME: &str = "providers.toml";
     const LIMIT: usize = 128;
@@ -628,29 +626,6 @@ mod tests {
 
     #[cfg(windows)]
     const EVERYONE_ACE_SUFFIX: &str = ";;;WD)";
-    #[cfg(windows)]
-    const NTDLL: &str = "ntdll.dll";
-    #[cfg(windows)]
-    const WINE_VERSION_EXPORT: &CStr = c"wine_get_version";
-
-    /// Wine, which runs these tests on Linux, keeps no DACL of its own: it
-    /// derives one from the Unix mode, which drops entries for groups and
-    /// turns write access into write and delete. Its NT layer has no reparse
-    /// points, follows Unix symbolic links, and refuses to rename a file over
-    /// one that is open.
-    #[cfg(windows)]
-    fn under_wine() -> bool {
-        let ntdll: Vec<u16> = NTDLL.encode_utf16().chain(iter::once(0)).collect();
-        // SAFETY: both names end in a zero, and ntdll is loaded in every process.
-        unsafe {
-            GetProcAddress(
-                GetModuleHandleW(ntdll.as_ptr()),
-                WINE_VERSION_EXPORT.as_ptr().cast(),
-            )
-        }
-        .is_some()
-    }
-
     /// Whether a reader holding a file open lets a writer rename another file over it.
     fn renames_over_open_files() -> bool {
         #[cfg(windows)]
@@ -692,8 +667,7 @@ mod tests {
     #[cfg(windows)]
     fn set_dacl(path: &Path, aces: &str) {
         let user = windows::sid_string(&windows::Identity::current().unwrap().user);
-        let descriptor =
-            windows::Descriptor::parse(&format!("D:P(A;OICI;FA;;;{user}){aces}")).unwrap();
+        let descriptor = Descriptor::parse(&format!("D:P(A;OICI;FA;;;{user}){aces}")).unwrap();
         let path: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -1109,19 +1083,6 @@ mod tests {
             Err(PrivateFileError::UnsafePath)
         );
         assert!(!file.path().exists());
-    }
-
-    #[cfg(windows)]
-    fn junction(link: &Path, target: &Path) {
-        let created = Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(created.status.success(), "{created:?}");
     }
 
     #[cfg(windows)]
