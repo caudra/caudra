@@ -1,34 +1,58 @@
+#[cfg(unix)]
+mod keys;
+
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, IsTerminal};
+use std::path::{self, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use caudra_agent::worktree::Backend;
 use caudra_config::Feature;
 #[cfg(unix)]
 use caudra_serve::TerminalHolders;
 use caudra_serve::{
-    HeadlessNode, HostSessions, LimitDefaults, LinkStore, LiveNodePolicy, NodeClaim, NodeError,
-    NodeLabel, NodeParts, Projects, StatusFeed, pair_unless_paired, print_line,
+    HeadlessNode, HostSessions, LimitDefaults, LinkStore, LiveNodePolicy, Look, NodeClaim,
+    NodeError, NodeLabel, NodeParts, Projects, Starting, StatusFeed, colour, pair_unless_paired,
+    print_line, show_starting, stop_node,
 };
+#[cfg(unix)]
+use caudra_serve::{ServeError, pid_line, restart_node};
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, OptionExt};
 
-use super::HeldToExit;
 use super::acp::{self, Served, ServedGuards};
 #[cfg(unix)]
 use super::held_terminals::{self, Stop};
 use super::link::failed;
+use super::mobile::confirm;
+use super::restart::Relaunch;
 use super::serve::{SharedHost, told_to};
+use super::service::{self, Invocation};
+use super::{Finish, HeldToExit};
 use crate::cli::Cli;
 use crate::setup;
 
 /// A hub may start sessions on a `caudra node` unless the link limits say
 /// not.
 const NODE_ALLOWS_NEW_SESSIONS: bool = true;
+const RESTARTING_LINE: &str = "Caudra node stopped, restarting";
+#[cfg(unix)]
+const NOT_RUNNING: &str = "No Caudra node runs. Start one with caudra node.";
+#[cfg(not(unix))]
+const NO_RESTART: &str =
+    "caudra node restart works only on Unix. Stop the node and start it again.";
+/// How long `caudra node restart` waits for the restarted node, and
+/// `caudra node install` for a running node to stop. A stop that finishes a
+/// worktree change may take longer.
+const STOP_BUDGET: Duration = Duration::from_secs(60);
+const START_NODE: &str = "Start the node now? Restarting stops any sessions it is running.";
+const ROOT_ARG: &str = "--root=";
+const HUB_ARG: &str = "--hub=";
+const NAME_ARG: &str = "--name=";
 
 /// `caudra node`: serves this machine to the hubs it paired with, inside
 /// the link limits, until stopped, as `name` to a hub that has no name for
@@ -43,16 +67,17 @@ pub fn run(
     invitation_file: Option<PathBuf>,
     cli: &Cli,
     held: &mut HeldToExit,
-) -> Result<ExitCode> {
+) -> Result<Finish> {
     let started = Instant::now();
+    let relaunch = Relaunch::of_this_process();
     let storage = StateDir::resolve().context("resolve data directory")?;
     let store = match LinkStore::open(storage.persistent_path()) {
         Ok(store) => store,
-        Err(refused) => return Ok(failed(&refused.into())),
+        Err(refused) => return Ok(failed(&refused.into()).into()),
     };
     let claim = match NodeClaim::take(&storage) {
         Ok(claim) => claim,
-        Err(error) => return Ok(failed(&error)),
+        Err(error) => return Ok(failed(&error).into()),
     };
     if let Some(file) = invitation_file {
         let url = fs::read_to_string(&file)
@@ -60,8 +85,13 @@ pub fn run(
         match pair_unless_paired(&store, url.trim()) {
             Ok(Some(paired)) => print_line(paired),
             Ok(None) => {}
-            Err(error) => return Ok(failed(&error)),
+            Err(error) => return Ok(failed(&error).into()),
         }
+    }
+    let terminal = io::stdout().is_terminal();
+    let colour = colour(|name| env::var_os(name));
+    if terminal {
+        show_starting(colour, Starting::Node);
     }
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
     let served = acp::prepare(None, cli, storage, setup::MODE_NODE, started)?;
@@ -75,34 +105,132 @@ pub fn run(
         },
     ) = match node_parts(&store, served, roots, hubs, name, graphs)? {
         Ok(prepared) => prepared,
-        Err(error) => return Ok(failed(&error)),
+        Err(error) => return Ok(failed(&error).into()),
     };
     #[cfg(unix)]
     let holders = TerminalHolders::of_node(&parts.state_dir);
-    let node = match HeadlessNode::start(store, parts, claim) {
+    let node = match HeadlessNode::start(
+        store,
+        parts,
+        claim,
+        relaunch.as_ref().map(Relaunch::restarts),
+    ) {
         Ok(node) => node,
-        Err(error) => return Ok(failed(&error)),
+        Err(error) => return Ok(failed(&error).into()),
     };
-    print_line(node.ready_lines());
     #[cfg(unix)]
+    let keys = terminal.then(|| keys::read(node.controls())).flatten();
+    #[cfg(unix)]
+    let reads_keys = keys.is_some();
+    #[cfg(not(unix))]
+    let reads_keys = false;
+    node.show_ready(match terminal {
+        true => Look::Styled {
+            colour,
+            keys: reads_keys,
+        },
+        false => Look::Plain,
+    });
     let cause = node.stop_cause();
     let waited = node.wait();
     #[cfg(unix)]
+    drop(keys);
+    #[cfg(unix)]
     if let Some(holders) = holders {
-        held_terminals::settle(holders.dir(), Stop::Signal(cause.signal()));
+        held_terminals::settle(holders.dir(), Stop::of(&cause));
     }
-    match waited {
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(error) => {
-            if error.sessions_may_run() {
-                if let Some(root) = ephemeral_root {
-                    root.leave_behind();
-                }
-                held.hold((logging, hold));
-            }
-            Ok(failed(&error))
+    if let Err(error) = &waited
+        && error.sessions_may_run()
+    {
+        if let Some(root) = ephemeral_root {
+            root.leave_behind();
         }
+        held.hold((logging, hold));
     }
+    if let Some(relaunch) = relaunch.filter(|_| cause.restarts()) {
+        if let Err(error) = &waited {
+            tracing::warn!(%error, "the node stopped uncleanly; restarting it all the same");
+            eprintln!("{error}");
+        }
+        print_line(RESTARTING_LINE);
+        return Ok(Finish::Restart(relaunch.node()));
+    }
+    Ok(match waited {
+        Ok(()) => ExitCode::SUCCESS.into(),
+        Err(error) => failed(&error).into(),
+    })
+}
+
+/// Restarts the running node in place and waits for it to publish its
+/// record again.
+#[cfg(unix)]
+pub fn restart() -> Result<ExitCode> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    match restart_node(&storage, STOP_BUDGET) {
+        Ok(Some(restarted)) => {
+            println!(
+                "Caudra node restarted: {} on Caudra {}",
+                pid_line(restarted.pid),
+                restarted.version
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Ok(None) => {
+            eprintln!("{NOT_RUNNING}");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(NodeError::Serve(ServeError::Refused { said, .. })) if !said.is_empty() => {
+            eprintln!("{said}");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn restart() -> Result<ExitCode> {
+    eprintln!("{NO_RESTART}");
+    Ok(ExitCode::FAILURE)
+}
+
+/// Installs the login service that runs `caudra node` with `roots`, `hubs`,
+/// and `name` in the current directory, and starts it in place of a node
+/// that runs now.
+pub fn install(
+    roots: Vec<PathBuf>,
+    hubs: Vec<String>,
+    name: Option<NodeLabel>,
+    yes: bool,
+) -> Result<()> {
+    if !confirm(yes, START_NODE)? {
+        return Ok(());
+    }
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    let invocation = Invocation::node(
+        service_args(&roots, &hubs, name.as_ref())?,
+        env::current_dir().context("resolve the current directory")?,
+    );
+    let service = service::install(&invocation, || Ok(stop_node(&storage, STOP_BUDGET)?))?;
+    println!("{}", service.installed_help());
+    Ok(())
+}
+
+/// The arguments of `caudra node` that start it with `roots`, made
+/// absolute, `hubs`, and `name`.
+fn service_args(
+    roots: &[PathBuf],
+    hubs: &[String],
+    name: Option<&NodeLabel>,
+) -> Result<Vec<String>> {
+    let roots = roots.iter().map(|root| {
+        let root =
+            path::absolute(root).with_context(|| format!("resolve the root {}", root.display()))?;
+        let root = root.to_str().ok_or_eyre("a root path is not UTF-8")?;
+        Ok(format!("{ROOT_ARG}{root}"))
+    });
+    let hubs = hubs.iter().map(|hub| Ok(format!("{HUB_ARG}{hub}")));
+    let name = name.map(|name| Ok(format!("{NAME_ARG}{}", name.as_str())));
+    roots.chain(hubs).chain(name).collect()
 }
 
 /// What `caudra node` serves its hubs with, from what `acp::prepare` set up,
@@ -180,3 +308,47 @@ fn node_parts(
 
 #[cfg(all(test, unix))]
 pub(super) mod e2e;
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+
+    use super::service_args;
+    use crate::cli::{Cli, Command};
+
+    const ROOT: &str = "/srv/my projects";
+    const HUB: &str = "-home";
+    const NAME: &str = "-build box";
+    const NODE_ARGS: [&str; 2] = ["caudra", "node"];
+    const NOT_A_NODE_RUN: &str = "the service's arguments did not parse as a caudra node run";
+
+    #[test]
+    fn the_service_starts_the_node_with_the_roots_hubs_and_name_given() {
+        let args = service_args(
+            &[PathBuf::from(ROOT)],
+            &[HUB.to_owned()],
+            Some(&NAME.parse().unwrap()),
+        )
+        .unwrap();
+
+        let cli =
+            Cli::try_parse_from(NODE_ARGS.map(str::to_owned).into_iter().chain(args)).unwrap();
+
+        let Some(Command::Node {
+            action: None,
+            roots,
+            hubs,
+            name: Some(name),
+            invitation_file: None,
+        }) = cli.command
+        else {
+            panic!("{NOT_A_NODE_RUN}");
+        };
+        assert_eq!(
+            (roots, hubs, name.as_str()),
+            (vec![PathBuf::from(ROOT)], vec![HUB.to_owned()], NAME)
+        );
+    }
+}

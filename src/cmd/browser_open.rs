@@ -4,6 +4,9 @@ use std::env;
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 
+#[cfg(unix)]
+use caudra_serve::{print_line, print_warning};
+
 /// Set in a session that came in over SSH, whose browser is elsewhere.
 const SSH_VARIABLES: [&str; 2] = ["SSH_CONNECTION", "SSH_TTY"];
 /// Set where an X or Wayland desktop shows windows.
@@ -36,6 +39,23 @@ pub(super) fn open(url: &str) -> io::Result<()> {
 /// What a terminal says when [`open`] failed with `error`.
 pub(super) fn not_opened(error: &io::Error) -> String {
     format!("Could not open your browser ({error}). Open the link yourself.")
+}
+
+/// Opens `url` in this desktop's browser for a key typed at a server's or
+/// node's terminal, saying `opened` once it did. Without a desktop, prints
+/// it under `heading`.
+#[cfg(unix)]
+pub(super) fn open_from_terminal(url: &str, opened: &str, heading: &str) {
+    if !at_desktop() {
+        return print_line(format_args!("{heading}\n{url}"));
+    }
+    match open(url) {
+        Ok(()) => print_line(opened),
+        Err(error) => {
+            print_warning(not_opened(&error));
+            print_line(url);
+        }
+    }
 }
 
 #[cfg(test)]

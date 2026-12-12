@@ -12,7 +12,7 @@ use color_eyre::eyre::Context;
 use serde_json::json;
 
 use super::mobile::confirm;
-use super::{HeldToExit, node};
+use super::{Finish, HeldToExit, node};
 use crate::cli::{Cli, LinkAction};
 
 const RESET_KEY_QUESTION: &str = "Make a new link key?";
@@ -29,14 +29,14 @@ pub fn run(
     label: Option<&str>,
     manage: bool,
     serve: Option<(&Cli, &mut HeldToExit)>,
-) -> Result<ExitCode> {
+) -> Result<Finish> {
     let storage = StateDir::resolve().context("resolve data directory")?;
     if let Some(LinkAction::Whoami { json }) = action {
-        return Ok(finish(node_id_line(&storage, json)));
+        return Ok(finish(node_id_line(&storage, json)).into());
     }
     let store = match LinkStore::open(storage.persistent_path()) {
         Ok(store) => store,
-        Err(refused) => return Ok(failed(&refused.into())),
+        Err(refused) => return Ok(failed(&refused.into()).into()),
     };
     let printed = match (action, url) {
         (Some(LinkAction::List), _) | (None, None) => hub_lines(&store),
@@ -46,7 +46,7 @@ pub fn run(
         (Some(LinkAction::Manage { hub, .. }), _) => manage_hub(&store, hub.as_deref()),
         (Some(LinkAction::ResetKey { yes }), _) => {
             drop(store);
-            return reset(&storage, yes);
+            return reset(&storage, yes).map(Finish::from);
         }
         (
             Some(LinkAction::Limits {
@@ -78,7 +78,7 @@ pub fn run(
             return pair(paired, serve);
         }
     };
-    Ok(finish(printed))
+    Ok(finish(printed).into())
 }
 
 /// Tells how pairing went, then once paired, serves the paired hubs with
@@ -86,14 +86,14 @@ pub fn run(
 fn pair(
     paired: Result<String, NodeError>,
     serve: Option<(&Cli, &mut HeldToExit)>,
-) -> Result<ExitCode> {
+) -> Result<Finish> {
     let paired = match paired {
         Ok(paired) => paired,
-        Err(error) => return Ok(failed(&error)),
+        Err(error) => return Ok(failed(&error).into()),
     };
     let Some((cli, held)) = serve else {
         println!("{paired} {SERVE_HINT}");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(ExitCode::SUCCESS.into());
     };
     println!("{paired}");
     node::run(Vec::new(), Vec::new(), None, None, cli, held)

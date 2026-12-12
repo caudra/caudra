@@ -543,13 +543,16 @@ pub enum Command {
     /// Serve this machine's sessions, files, and terminals to the hubs it
     /// paired with, until stopped
     ///
-    /// It runs without a terminal. It needs [link] auto_local = false in
-    /// caudra.toml unless this machine runs caudra serve, which it otherwise
-    /// also dials and waits for. Neither
+    /// On a terminal it shows the hubs it links to and reads single keys.
+    /// Without one, it prints "Caudra node ready" once it starts. It needs
+    /// [link] auto_local = false in caudra.toml unless this machine runs
+    /// caudra serve, which it otherwise also dials and waits for. Neither
     /// the state directory nor its parents may be writable by your group or
-    /// by others. It prints "Caudra node ready" once it starts, and stops on
-    /// SIGINT or SIGTERM
+    /// by others. It stops on SIGINT or SIGTERM
+    #[command(args_conflicts_with_subcommands = true)]
     Node {
+        #[command(subcommand)]
+        action: Option<NodeAction>,
         /// A directory hubs may start sessions in and reach files,
         /// terminals, and browser file URLs under. Repeat for more.
         /// Replaces the roots of this machine's own link limits, but not
@@ -1551,6 +1554,33 @@ pub enum ServeAction {
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum NodeAction {
+    /// Start the node at login under your OS user, in the current directory
+    Install {
+        /// Accept restarting the node without prompting
+        #[arg(long)]
+        yes: bool,
+        /// A directory hubs may start sessions in, as caudra node --root
+        /// takes it. Repeat for more
+        #[arg(long = "root", value_name = "DIR")]
+        roots: Vec<PathBuf>,
+        /// A paired hub to link to, as caudra node --hub takes it. Repeat
+        /// for more
+        #[arg(long = "hub", value_name = "HUB")]
+        hubs: Vec<String>,
+        /// What a hub lists this machine as when it links for the first
+        /// time, as caudra node --name takes it
+        #[arg(long, value_name = "NAME")]
+        name: Option<NodeLabel>,
+    },
+    /// Stop the login service and remove it
+    Uninstall,
+    /// Restart the running node in place, on the binary it started from,
+    /// such as a newer build at the same path
+    Restart,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum LinkAction {
     /// List the id, label, and address of each hub this machine paired with
     List,
@@ -2398,6 +2428,49 @@ mod tests {
                 ..
             }) if action == expected
         ));
+    }
+
+    #[test_case(&["caudra", "node", "restart"], NodeAction::Restart ; "restart")]
+    #[test_case(&["caudra", "node", "uninstall"], NodeAction::Uninstall ; "uninstall")]
+    #[test_case(
+        &["caudra", "node", "install", "--root", PROJECT_DIR, "--root", EXTENSION_DIR, "--hub", HUB, "--name", PROFILE, "--yes"],
+        NodeAction::Install {
+            yes: true,
+            roots: vec![PathBuf::from(PROJECT_DIR), PathBuf::from(EXTENSION_DIR)],
+            hubs: vec![HUB.to_owned()],
+            name: Some(PROFILE.parse().unwrap()),
+        } ;
+        "install_with_roots_hubs_and_name"
+    )]
+    fn node_actions_parse(args: &[&str], expected: NodeAction) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Node {
+                action: Some(action),
+                ..
+            }) if action == expected
+        ));
+    }
+
+    #[test]
+    fn a_node_run_still_takes_its_flags_without_an_action() {
+        let cli =
+            Cli::try_parse_from(["caudra", "node", "--root", PROJECT_DIR, "--hub", HUB]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Node { action: None, roots, hubs, name: None, invitation_file: None })
+                if roots == [PathBuf::from(PROJECT_DIR)] && hubs == [HUB]
+        ));
+    }
+
+    #[test]
+    fn a_node_action_refuses_the_flags_of_a_node_run() {
+        let refused = Cli::try_parse_from(["caudra", "node", "--root", PROJECT_DIR, "restart"]);
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(ErrorKind::ArgumentConflict)
+        );
     }
 
     #[test]

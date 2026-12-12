@@ -1080,7 +1080,7 @@ Closing a terminal hangs up on its shell and everything the shell started, and k
 
 On Linux and macOS, each terminal runs in a small holder process and keeps running when the server stops. The next server on the same [state directory](/docs/configuration/#directory-layout) takes it back under the same id, shows its screen again from the last 2 MiB of output, and sends it your input again. That output starts outside any escape sequence, and the terminal first gets back the modes set before it, such as the alternate screen of a full-screen program, mouse reporting, and bracketed paste. A new terminal never reuses an id. Terminals keep running through a [restart](#restarting), `caudra serve --replace`, a stop by `SIGTERM`, `SIGHUP`, or [`POST /api/shutdown`](#api), a crash, and `kill -9`. Under systemd, a [login service](#start-at-login) starts the holders in a scope of their own, so they keep running when the service restarts or stops. When `systemd-run` is missing or fails, the server logs a warning, and those terminals end with the service. `caudra node` keeps its terminals the same way.
 
-`Ctrl+C` or `q` on `caudra serve`, `Ctrl+C` on `caudra node`, and `caudra serve uninstall` stop on purpose. When they run in the foreground of a terminal, they ask `Keep 2 terminals running? [Y/n]`, counting the terminals whose shells still run, and Enter keeps them. Without a terminal to ask in, such as in a script or a background job, they close those terminals. A server that starts while the question waits takes the terminals over, and the answer then closes none of them. A [restart](#restarting) keeps every terminal without asking.
+`Ctrl+C` or `q` on `caudra serve` or `caudra node`, `caudra serve uninstall`, and `caudra node uninstall` stop on purpose. When they run in the foreground of a terminal, they ask `Keep 2 terminals running? [Y/n]`, counting the terminals whose shells still run, and Enter keeps them. Without a terminal to ask in, such as in a script or a background job, they close those terminals. A server that starts while the question waits takes the terminals over, and the answer then closes none of them. A [restart](#restarting) keeps every terminal without asking.
 
 A shell that exits while no server runs keeps its exit status for up to 24 hours, so the next server shows its tab as **Exited**. A file that a program asked to [open](#open-files-from-a-terminal) while no server ran does not open after the restart. The holders keep their sockets and logs in `serve/terminals/` in the state directory, or `serve/node-terminals/` for `caudra node`. A holder deletes its log when it ends normally and keeps it after an error, and the next server deletes kept logs after 7 days. When a holder cannot start, the terminal runs inside the server and ends with it. When a holder starts but the server cannot connect to it, the server closes the holder and the terminal does not open. One server or `caudra node` at a time uses the holders of a state directory. Another `caudra node` on the same state directory logs a warning and runs its terminals inside itself, so they end when it stops. On Windows, stopping the server closes every terminal.
 
@@ -1441,7 +1441,29 @@ caudra node --root ~/projects
 
 An invitation pairs one node, once. When the hub refuses one because it expired or another node used it, `caudra link` says so and exits with code 1. On a machine already paired with that hub, it says that the machine needs no invitation and serves the hub all the same.
 
-`caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. It prints `Caudra node ready`, then the hubs it links to and the directories they may reach, and a `Linked to` line each time a link opens. It runs until you stop it:
+`caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. `--name` gives the name a hub lists this machine under, and the machine's host name is the default. A hub takes the name on the node's first link, and a **Rename** on the hub wins over it. In a terminal, it prints `Caudra node ready` with its version, the name it gives hubs, each hub with how its link stands, and the directories the hubs may reach. Each hub's state changes in place as its link opens, drops, or pauses. Once something else prints below the block, each change prints as a line of its own. It runs until you stop it:
+
+```text
+Caudra node ready · 0.3.0
+  Name     studio
+  Hubs     box                                linked over LAN
+           the Caudra server of this machine  dialing…
+  Reaches  /home/me/projects
+
+  r restart · p pause or resume links · o open on hub · s link status · q quit
+```
+
+On Linux and macOS, the node reads these keys from its terminal:
+
+| Key | Action |
+|---|---|
+| `r` | Restart the node from its binary, which may be a newer build, as [Restarting](#restarting) describes for the server |
+| `p` | Pause every link, or resume them |
+| `o` | Open this node's page on its hub in your browser, or print the address when this machine has no desktop |
+| `s` | Print how each hub's link stands, then each paired hub's trust and management, as `caudra link status` does |
+| `q` | Stop the node, as `Ctrl+C` does |
+
+`o` picks the hub that manages the node, else the first linked hub. Output to a pipe or a file gets plain lines, without the version, name, or states, and then a `Linked to` line each time a link opens:
 
 ```text
 Caudra node ready
@@ -1464,7 +1486,7 @@ caudra link reset-key [--yes]
 
 `caudra node --invitation-file <file>` pairs and serves in one command. It reads the pairing URL from the file, which keeps the URL out of the process list that other users of the machine can read. When this machine already paired with that hub, and the hub has neither revoked nor removed it, the node skips pairing, so the same command works after a restart. Otherwise it pairs as `caudra link <url>` does and then serves. When pairing fails, it exits with code 1 and says so. An invitation that another node used or that expired fails this way, so ask the hub for a new one.
 
-`caudra node` runs without a terminal, such as under systemd. Set `auto_local = false` under `[link]` unless this machine also runs `caudra serve`, or the node dials that server too and waits for one. Keep the state directory private, as described below. The node prints `Caudra node ready` once it starts, and stops on `SIGINT` or `SIGTERM`.
+`caudra node` runs without a terminal, such as under systemd or as a [login service](#start-a-node-at-login). Set `auto_local = false` under `[link]` unless this machine also runs `caudra serve`, or the node dials that server too and waits for one. Keep the state directory private, as described below. The node prints `Caudra node ready` once it starts, and stops on `SIGINT` or `SIGTERM`.
 
 `caudra link whoami` prints this machine's node id, which `GET /api/nodes` on a hub lists as `id`. `--json` prints `{"node_id": "…"}`. A machine without a link key fails with code 1, and the command makes no key.
 
@@ -1473,6 +1495,14 @@ caudra link reset-key [--yes]
 `caudra link reset-key` makes a new link key for this machine and forgets every paired hub, since each knows only the old key. To link to one again, pair with a new invitation from it. Each hub still trusts the old key, so if it may be compromised, revoke this machine on each hub. It lists the hubs it will forget and asks first, unless you add `--yes`. It saves a copy of `link/hubs.json` under `backups/link/` in the state directory before it forgets them. This machine's own `caudra serve` uses the same key, so the nodes paired with it need a new invitation too, and the command names the old key's node id to pass to `caudra link remove` on each. It fails with code 1 while `caudra serve`, `caudra node`, or a TUI that links uses the key. Stop them first.
 
 `caudra link` and `caudra node` open this machine's key and `link/hubs.json` before they do anything else. When the state directory or one of its parents is writable by your group or by others, as Ubuntu's default umask of `002` leaves `~/.local/state`, they exit with code 1 before anything dials and print which directory to `chmod 700`. `link/hubs.json` records which hub manages the node, and a Caudra built before [management](#manage-a-node) refuses to read the file.
+
+#### Restart a node
+
+On Linux and macOS, `r` in the node's terminal or `caudra node restart` in any shell of the same user restarts the node of this state directory in place, as [Restarting](#restarting) describes for the server. The node prints `Caudra node stopped, restarting` and starts again with the same arguments. `caudra node restart` waits up to 60 seconds for the node to come back, then prints `Caudra node restarted: PID <pid> on Caudra <version>`. It exits with code 1 when no node runs, and when the node refuses because its binary does not run, printing why.
+
+#### Start a node at login
+
+`caudra node install` replaces a running node and installs a service that runs `caudra node` as your user at login, in the directory you ran the command in. Put `--root`, `--hub`, or `--name` after `install` to keep them in the service. Linux uses `~/.config/systemd/user/caudra-node.service`. To keep the node running after logout, run `loginctl enable-linger "$USER"`. On macOS, launchd loads `~/Library/LaunchAgents/ai.caudra.node.plist`. Both services restart after a failure. A node with no hub to link to exits, so pair this machine with a hub first. The installer prints how to check the service, such as `systemctl --user status caudra-node.service` on Linux. Run `caudra node uninstall` to stop and remove the service. Service installation is unavailable on Windows.
 
 ### Manage a node
 

@@ -281,7 +281,7 @@ fn a_lent_key_signs_the_nodes_request_and_never_reaches_its_disk_or_logs() {
         .unwrap()
         .unwrap();
         let claim = NodeClaim::take(&parts.state_dir).unwrap();
-        let node = HeadlessNode::start(store, parts, claim).unwrap();
+        let node = HeadlessNode::start(store, parts, claim, None).unwrap();
         let id = hub.until_linked();
         assign(&hub, &id);
         eventually(NEVER_LENT, || lent(&hub, &id).then_some(()));

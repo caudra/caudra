@@ -7,8 +7,10 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::path::{self, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
+use caudra_serve::Restarts;
 use caudra_ui::SessionAddress;
 use clap::CommandFactory;
 use clap::parser::ValueSource;
@@ -25,6 +27,8 @@ const VERSION_FLAG: &str = "--version";
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
 const SERVE_RESTART_FAILED: &str = "Could not restart the Caudra server";
 const SERVE_HINT: &str = "Run `caudra serve` to start it again.";
+const NODE_RESTART_FAILED: &str = "Could not restart the Caudra node";
+const NODE_HINT: &str = "Run `caudra node` to start it again.";
 /// The binary this process runs from, even once replaced or removed on disk.
 const OWN_BINARY: &str = "/proc/self/exe";
 
@@ -127,13 +131,48 @@ impl Restart {
             hint: RESUME_HINT,
         })
     }
+}
 
-    /// `caudra serve` again from `binary` with `args`.
-    pub(super) fn serving(binary: &Path, args: &[OsString]) -> Self {
-        Self {
-            commands: falling_back(binary, args),
-            failed: SERVE_RESTART_FAILED,
-            hint: SERVE_HINT,
+/// How this `caudra serve` or `caudra node` started, to start it again for
+/// a restart in place: the program as it was invoked, so a binary rebuilt
+/// or updated at that path, or found first on `PATH`, runs, and its
+/// arguments.
+pub(super) struct Relaunch {
+    binary: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl Relaunch {
+    pub(super) fn of_this_process() -> Option<Self> {
+        Some(Self {
+            binary: invoked_binary()?,
+            args: env::args_os().skip(1).collect(),
+        })
+    }
+
+    /// Checks the binary before each restart.
+    pub(super) fn restarts(&self) -> Restarts {
+        let binary = self.binary.clone();
+        Restarts {
+            check: Arc::new(move || binary_runs(&binary)),
+        }
+    }
+
+    /// `caudra serve` again.
+    pub(super) fn serving(self) -> Restart {
+        self.restart(SERVE_RESTART_FAILED, SERVE_HINT)
+    }
+
+    /// `caudra node` again.
+    pub(super) fn node(self) -> Restart {
+        self.restart(NODE_RESTART_FAILED, NODE_HINT)
+    }
+
+    fn restart(self, failed: &'static str, hint: &'static str) -> Restart {
+        Restart {
+            commands: falling_back(&self.binary, &self.args),
+            failed,
+            hint,
         }
     }
 }

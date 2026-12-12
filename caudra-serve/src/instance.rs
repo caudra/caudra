@@ -651,7 +651,7 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<(), ServeError> {
 /// Calls `attempt` with the time left until `deadline` until it finds
 /// something or too little time is left for another try. It runs at least
 /// once.
-fn poll<T>(
+pub(crate) fn poll<T>(
     deadline: Instant,
     mut attempt: impl FnMut(Duration) -> Result<Option<T>, ServeError>,
 ) -> Result<Option<T>, ServeError> {

@@ -383,7 +383,7 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
         .unwrap()
         .unwrap();
         let claim = NodeClaim::take(&parts.state_dir).unwrap();
-        let node = HeadlessNode::start(store, parts, claim).unwrap();
+        let node = HeadlessNode::start(store, parts, claim, None).unwrap();
         let id = hub.until_linked();
         let on_hub = register(&hub_host, &cwd);
         let on_node = register(&node_host, &cwd);
