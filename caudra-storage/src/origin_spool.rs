@@ -467,10 +467,19 @@ mod tests {
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     const REWRITTEN: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    #[cfg(not(windows))]
     const REPOSITORY: &str = "/project/.git";
+    #[cfg(windows)]
+    const REPOSITORY: &str = r"C:\project\.git";
+    #[cfg(not(windows))]
     const WORKTREE_ROOT: &str = "/project.worktrees/login";
+    #[cfg(windows)]
+    const WORKTREE_ROOT: &str = r"C:\project.worktrees\login";
     const CREATED: u64 = 1_795_188_198;
+    #[cfg(not(windows))]
     const ADDED_IN: &str = "/project/app";
+    #[cfg(windows)]
+    const ADDED_IN: &str = r"C:\project\app";
     const ROUND_TRIP: &str = "events must read back as they were written";
     #[cfg(unix)]
     const PRIVATE: &str = "the spool must be private to its user";
@@ -536,17 +545,20 @@ mod tests {
         assert!(spool.waiting().unwrap().is_empty());
     }
 
-    #[test_case("made\tnot-an-id\t/project/.git\t0123456789abcdef0123456789abcdef01234567" ; "bad_session")]
+    #[test_case("made\tnot-an-id\tREPOSITORY\t0123456789abcdef0123456789abcdef01234567" ; "bad_session")]
     #[test_case("made\tSESSION\trelative/.git\t0123456789abcdef0123456789abcdef01234567" ; "relative_repository")]
-    #[test_case("made\tSESSION\t/project/.git\tHEAD" ; "not_an_object_id")]
-    #[test_case("rewritten\tSESSION\t/project/.git\t0123456789abcdef0123456789abcdef01234567" ; "rewrite_without_old")]
-    #[test_case("moved\tSESSION\t/project/.git\t0123456789abcdef0123456789abcdef01234567" ; "unknown_kind")]
-    #[test_case("worktree\tSESSION\t/project/.git\trelative/login\t1795188198" ; "relative_worktree_root")]
-    #[test_case("worktree\tSESSION\t/project/.git\t/project.worktrees/login\tsoon" ; "worktree_time_not_a_number")]
-    #[test_case("worktree\tSESSION\t/project/.git\t/project.worktrees/login" ; "worktree_without_time")]
-    #[test_case("worktree\tSESSION\t/project/.git\t/project.worktrees/login\t1795188198\trelative/app" ; "relative_added_in")]
+    #[test_case("made\tSESSION\tREPOSITORY\tHEAD" ; "not_an_object_id")]
+    #[test_case("rewritten\tSESSION\tREPOSITORY\t0123456789abcdef0123456789abcdef01234567" ; "rewrite_without_old")]
+    #[test_case("moved\tSESSION\tREPOSITORY\t0123456789abcdef0123456789abcdef01234567" ; "unknown_kind")]
+    #[test_case("worktree\tSESSION\tREPOSITORY\trelative/login\t1795188198" ; "relative_worktree_root")]
+    #[test_case("worktree\tSESSION\tREPOSITORY\tROOT\tsoon" ; "worktree_time_not_a_number")]
+    #[test_case("worktree\tSESSION\tREPOSITORY\tROOT" ; "worktree_without_time")]
+    #[test_case("worktree\tSESSION\tREPOSITORY\tROOT\t1795188198\trelative/app" ; "relative_added_in")]
     fn a_malformed_line_is_skipped(line: &str) {
-        let line = line.replace("SESSION", &SessionId::generate().to_string());
+        let line = line
+            .replace("SESSION", &SessionId::generate().to_string())
+            .replace("REPOSITORY", REPOSITORY)
+            .replace("ROOT", WORKTREE_ROOT);
 
         assert_eq!(SpoolEvent::parse(&line), None);
     }

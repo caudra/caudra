@@ -617,7 +617,10 @@ mod tests {
     use crate::{StateDir, now_epoch};
 
     const MODEL: &str = "permission-test";
+    #[cfg(not(windows))]
     const PROJECT: &str = "/permission-project";
+    #[cfg(windows)]
+    const PROJECT: &str = r"C:\permission-project";
     const INITIAL_MESSAGE: &str = "before edit";
     const LATE_MESSAGE: &str = "chat written after edit";
     const LABEL: &str = "Reviewed display label";
