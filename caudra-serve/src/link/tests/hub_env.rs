@@ -849,11 +849,20 @@ fn a_refused_name_is_refused_at_save(name: &str, kind: &str) {
 }
 
 /// A node told an entry of a name no shell command may receive shows it
-/// refused, asks for no value, and tells the hub.
+/// refused, asks for no value, and tells the hub. The hub lends an entry
+/// first, as a hub that lends nothing forgets what the node refused, and
+/// it tells the node its managed tenure only after the node shows managed.
 #[test]
 fn a_refused_name_is_refused_on_receipt() {
     let linked = managed(TestNode::local(Arc::default()).with_store());
+    create(
+        &linked.rig,
+        entry(NAME, PROD, VARIABLE, PROD_VALUE, &[&linked.id]),
+    );
     let leases = leases(&linked);
+    eventually(NEVER_HELD, || {
+        held(&leases, NAME).as_deref() == Some(PROD_VALUE)
+    });
     let tenure = linked
         .node
         .trust
