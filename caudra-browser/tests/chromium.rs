@@ -700,6 +700,52 @@ const BLOCKED_FIELD: &str = "blocked";
 const ROUTED_FIELD: &str = "routed";
 const STATUS_FIELD: &str = "status";
 const INTERCEPTED_FIELD: &str = "intercepted";
+const WORKERS: &str = "/workers";
+const WORKER_SCRIPT: &str = "/workers/worker.js";
+/// The frame [`WORKERS_PAGE`] loads from `localhost`, another site than the lab's `127.0.0.1`.
+const WORKERS_FRAME: &str = "/workers/frame";
+const WORKER_DATA: &str = "/workers/data";
+const FRAME_DATA: &str = "/workers/frame-data";
+const WORKERS_DATA_BODY: &str = r#"{"from":"a worker or frame"}"#;
+/// What fetching [`WORKER_DATA`] or [`FRAME_DATA`] answers, as `status|x-mock|body`.
+const WORKERS_DATA_FETCHED: &str = r#"200||{"from":"a worker or frame"}"#;
+const WORKER_HOT_FUNCTION: &str = "burnInWorker";
+/// Fetches what it is told, past the HTTP cache, as [`FETCH_ROUTED`] answers, or burns 400 ms
+/// in [`WORKER_HOT_FUNCTION`] when told `burn`.
+const WORKER_SCRIPT_BODY: &str = "const fetched = url => fetch(url, { cache: 'no-store' }).then(response => response.text().then(text => [response.status, response.headers.get('x-mock'), text].join('|')), () => 'blocked');
+function burnInWorker(ms) { const end = performance.now() + ms; let spun = 0; while (performance.now() < end) spun += Math.sqrt(spun + 1); return spun; }
+onmessage = async ({ data }) => postMessage(data === 'burn' ? String(burnInWorker(400) > 0) : await fetched(data));";
+/// Starts a worker and a frame of another site, which has a worker of its own and says it is
+/// ready once that answered. `inWorker` and `inFrame` hand a message to either.
+const WORKERS_PAGE: &str = r#"<!doctype html><title>Workers</title><script>
+const worker = new Worker('/workers/worker.js');
+window.inWorker = message => new Promise(resolve => { worker.onmessage = ({ data }) => resolve(data); worker.postMessage(message); });
+const frame = document.createElement('iframe');
+frame.src = location.origin.replace('127.0.0.1', 'localhost') + '/workers/frame';
+const fromFrame = () => new Promise(resolve => addEventListener('message', function heard({ data, source }) { if (source === frame.contentWindow) { removeEventListener('message', heard); resolve(data); } }));
+window.frameReady = fromFrame();
+window.inFrame = message => { const answer = fromFrame(); frame.contentWindow.postMessage(message, '*'); return answer; };
+document.documentElement.append(frame);
+</script>"#;
+const WORKERS_FRAME_PAGE: &str = r#"<!doctype html><title>Frame</title><script>
+const fetched = url => fetch(url, { cache: 'no-store' }).then(response => response.text().then(text => [response.status, response.headers.get('x-mock'), text].join('|')), () => 'blocked');
+addEventListener('message', async ({ data, source }) => source.postMessage(await fetched(data), '*'));
+const worker = new Worker('/workers/worker.js');
+worker.onmessage = ({ data }) => parent.postMessage(data, '*');
+worker.postMessage('/workers/data');
+</script>"#;
+const FRAME_READY: &str = "window.frameReady";
+/// At the site's root, so its scope covers [`WORKERS`].
+const SERVICE_WORKER: &str = "/workers-sw.js";
+const SERVICE_WORKER_BODY: &str = "addEventListener('fetch', () => {});";
+const SERVICE_WORKER_ACTIVE: &str = "active";
+const REGISTER_SERVICE_WORKER: &str = "navigator.serviceWorker.register('/workers-sw.js').then(() => navigator.serviceWorker.ready).then(registration => registration.active.state === 'activated' || registration.active.state === 'activating' ? 'active' : registration.active.state)";
+const IN_WORKER: &str = "inWorker";
+const IN_FRAME: &str = "inFrame";
+const BURN_MESSAGE: &str = "burn";
+const IFRAME_TARGET: &str = "iframe";
+const TARGET_FIELD: &str = "target";
+const MS_FIELD: &str = "ms";
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -926,6 +972,11 @@ fn page(request: &str) -> (&'static str, &'static str) {
         COVERED_SCRIPT_PATH => (JAVASCRIPT, COVERED_SCRIPT),
         COVERED_SCRIPT_MAP_PATH => (JSON, COVERED_SCRIPT_MAP.as_str()),
         COVERED_STYLES_PATH => (CSS, COVERED_STYLES),
+        WORKERS => (HTML, WORKERS_PAGE),
+        WORKER_SCRIPT => (JAVASCRIPT, WORKER_SCRIPT_BODY),
+        SERVICE_WORKER => (JAVASCRIPT, SERVICE_WORKER_BODY),
+        WORKERS_FRAME => (HTML, WORKERS_FRAME_PAGE),
+        WORKER_DATA | FRAME_DATA => (JSON, WORKERS_DATA_BODY),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -7439,5 +7490,150 @@ async fn the_user_clears_the_agents_emulation_and_routes_and_leaves_it_the_tab()
     assert_eq!(
         browser.clear_routes(UNKNOWN_TAB).await,
         Err(BrowserError::NoTab(UNKNOWN_TAB.to_owned()))
+    );
+}
+
+/// What `inWorker` or `inFrame` of [`WORKERS_PAGE`] answers to `message`.
+fn handing(asked: &str, message: &str) -> String {
+    format!("{asked}('{message}')")
+}
+
+/// A tab on [`WORKERS_PAGE`] once its frame's worker answered.
+async fn workers_tab(lab: &Lab, incognito: bool) -> String {
+    let tab = match incognito {
+        true => open_incognito(lab, WORKERS).await,
+        false => open(lab, WORKERS).await,
+    };
+    evaluates_to(lab, &tab, FRAME_READY, WORKERS_DATA_FETCHED).await;
+    tab
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_requests_of_a_tabs_workers_and_frames_of_other_sites_reach_its_log_with_bodies() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, false).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let from_worker = evaluate(&lab, &tab, &handing(IN_WORKER, WORKER_DATA)).await;
+    let from_frame = evaluate(&lab, &tab, &handing(IN_FRAME, FRAME_DATA)).await;
+    let targets = browser
+        .attach(&tab)
+        .await
+        .unwrap()
+        .call("Target.getTargets", json!({}))
+        .await
+        .unwrap();
+    let worker_row = logged(&lab, &tab, WORKER_DATA, &[STATUS_FIELD, MS_FIELD]).await;
+    let frame_row = logged(&lab, &tab, FRAME_DATA, &[STATUS_FIELD, MS_FIELD]).await;
+    let worker_body = request_with_body(&lab, &tab, &worker_row["id"]).await;
+    let frame_body = request_with_body(&lab, &tab, &frame_row["id"]).await;
+    let log = network(&lab, &tab, Filter::default()).await;
+
+    assert_eq!(
+        (from_worker, from_frame),
+        (json!(WORKERS_DATA_FETCHED), json!(WORKERS_DATA_FETCHED))
+    );
+    assert!(
+        targets["targetInfos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|info| info["type"] == IFRAME_TARGET
+                && info["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with(WORKERS_FRAME))),
+        "{targets:#}"
+    );
+    assert_eq!(
+        (&worker_row[TARGET_FIELD], &frame_row[TARGET_FIELD]),
+        (&json!("worker"), &json!("frame"))
+    );
+    assert_eq!(
+        (&worker_body["body"]["text"], &frame_body["body"]["text"]),
+        (&json!(WORKERS_DATA_BODY), &json!(WORKERS_DATA_BODY)),
+        "{worker_body:#} {frame_body:#}"
+    );
+    assert_eq!(worker_body["request"][TARGET_FIELD], json!("worker"));
+    assert!(row(&log, WORKERS).get(TARGET_FIELD).is_none(), "{log:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policies_and_routes_hold_the_requests_of_a_tabs_workers_and_frames_of_other_sites() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, true).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&tab).unwrap();
+    let policy: Arc<dyn RequestPolicy> =
+        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
+            true => Verdict::Block(CONTEXT_POLICY.into()),
+            false => Verdict::Allow,
+        });
+    let asked = [
+        handing(IN_WORKER, SECOND),
+        handing(IN_FRAME, SECOND),
+        handing(IN_WORKER, ROUTED),
+        handing(IN_FRAME, ROUTED),
+    ];
+    let held = json!([FETCH_BLOCKED, FETCH_BLOCKED, MOCKED, MOCKED]);
+
+    browser.set_context_policy(&context, Some(policy)).await;
+    add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, None).await;
+    let mut running = Vec::new();
+    for expression in &asked {
+        running.push(evaluate(&lab, &tab, expression).await);
+    }
+    let loaded = evaluate(&lab, &tab, "performance.timeOrigin").await;
+    browser
+        .navigate(&tab, &format!("{}{WORKERS}", lab.site))
+        .await
+        .unwrap();
+    let reloaded = format!("performance.timeOrigin > {loaded} ? {FRAME_READY} : false");
+    evaluates_to(&lab, &tab, &reloaded, WORKERS_DATA_FETCHED).await;
+    let mut started = Vec::new();
+    for expression in &asked {
+        started.push(evaluate(&lab, &tab, expression).await);
+    }
+    let blocked = logged(&lab, &tab, SECOND, &[BLOCKED_FIELD]).await;
+
+    assert_eq!(json!(running), held);
+    assert_eq!(json!(started), held);
+    assert_eq!(blocked[BLOCKED_FIELD], json!(CONTEXT_POLICY), "{blocked:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_names_the_hot_function_of_a_worker_beside_the_pages_profile() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, false).await;
+
+    let capture = start_cpu(&lab, &tab).await.unwrap();
+    let burnt = evaluate(&lab, &tab, &handing(IN_WORKER, BURN_MESSAGE)).await;
+    let stopped = stop(&lab, &capture).await;
+
+    assert_eq!(burnt, json!("true"));
+    let summary = stopped.summary.expect("a ready capture has a summary");
+    let threads = summary["threads"].as_array().unwrap();
+    assert!(
+        threads.iter().any(|thread| thread[TARGET_FIELD] == "worker"
+            && thread["self"][0]["function"] == WORKER_HOT_FUNCTION),
+        "{summary:#}"
+    );
+    assert!(
+        threads.iter().any(|thread| thread[TARGET_FIELD] == "frame"
+            && thread["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with(WORKERS_FRAME))),
+        "{summary:#}"
+    );
+    assert_eq!(summary["threads_left_out"], json!(0), "{summary:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_worker_a_tabs_page_registers_runs_without_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, false).await;
+
+    assert_eq!(
+        evaluate(&lab, &tab, REGISTER_SERVICE_WORKER).await,
+        json!(SERVICE_WORKER_ACTIVE)
     );
 }

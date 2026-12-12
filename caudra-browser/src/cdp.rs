@@ -34,6 +34,8 @@ const REPLACEMENT_ESCAPE: &[u8] = b"\\uFFFD";
 const SURROGATES: RangeInclusive<u16> = 0xD800..=0xDFFF;
 const HIGH_SURROGATES: RangeInclusive<u16> = 0xD800..=0xDBFF;
 const LOW_SURROGATES: RangeInclusive<u16> = 0xDC00..=0xDFFF;
+/// A call every session answers, which [`Cdp::mark`] sends for its reply's place in the stream.
+const PROBE: &str = "Target.getTargetInfo";
 
 /// One CDP event as Chromium sent it, `sessionId` included.
 pub type Event = Arc<Value>;
@@ -54,6 +56,11 @@ enum Pending {
     Foreign {
         reply: mpsc::UnboundedSender<Event>,
         id: Value,
+    },
+    /// [`Cdp::mark`]'s probe: its reply hands `event` to `session`'s subscribers.
+    Mark {
+        session: String,
+        event: Value,
     },
 }
 
@@ -245,6 +252,16 @@ impl Cdp {
         self.send(id, method, message(id, method, params, session));
     }
 
+    /// Hands `event` to `session`'s subscribers, as one of its own, once they got every event of
+    /// it that Chromium sent before now: Chromium answers a call after the events it sent first.
+    pub(crate) fn mark(&self, session: &str, event: Value) {
+        let id = self.id();
+        let session = session.to_owned();
+        let sent = message(id, PROBE, json!({}), Some(&session));
+        locked(&self.pending).insert(id, Pending::Mark { session, event });
+        self.send(id, PROBE, sent);
+    }
+
     /// Passes a foreign client's message on under an id of ours.
     pub(crate) fn forward(&self, mut message: Value, reply: mpsc::UnboundedSender<Event>) {
         let id = self.id();
@@ -297,6 +314,7 @@ impl Cdp {
                     message["id"] = id;
                     let _ = reply.send(Arc::new(message));
                 }
+                Some(Pending::Mark { session, event }) => self.deliver(&session, event),
                 None => {}
             }
             return;
@@ -306,8 +324,12 @@ impl Cdp {
             .and_then(Value::as_str)
             .unwrap_or(BROWSER_SESSION)
             .to_owned();
-        let event = Arc::new(message);
-        if let Some(subscribers) = locked(&self.subscribers).get_mut(&session) {
+        self.deliver(&session, message);
+    }
+
+    fn deliver(&self, session: &str, event: Value) {
+        let event = Arc::new(event);
+        if let Some(subscribers) = locked(&self.subscribers).get_mut(session) {
             subscribers.retain(|subscriber| subscriber.send(Arc::clone(&event)).is_ok());
         }
     }
@@ -446,6 +468,28 @@ mod tests {
             events.recv().await.unwrap()["method"],
             "Page.loadEventFired"
         );
+    }
+
+    #[tokio::test]
+    async fn a_mark_follows_the_events_sent_before_its_probe_was_answered() {
+        const EARLIER: &str = "Network.requestWillBeSent";
+        const MARK: &str = "Caudra.mark";
+        let (cdp, mut sent) = Cdp::new();
+        let mut events = cdp.subscribe(SESSION);
+        cdp.mark(SESSION, json!({ "method": MARK }));
+        let probe: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+        assert_eq!(probe["sessionId"], SESSION);
+        cdp.receive(&json!({ "method": EARLIER, "sessionId": SESSION }));
+        assert!(
+            events
+                .try_recv()
+                .is_ok_and(|event| event["method"] == EARLIER)
+        );
+        assert!(events.try_recv().is_err());
+
+        cdp.receive(&json!({ "id": probe["id"], "error": { "message": "no target" } }));
+
+        assert!(events.try_recv().is_ok_and(|event| event["method"] == MARK));
     }
 
     #[tokio::test]

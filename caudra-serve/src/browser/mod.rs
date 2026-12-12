@@ -26,7 +26,7 @@ use axum::{Extension, Json, Router};
 use caudra_agent::tools::native::browser::{self, BrowserReach};
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply};
-use caudra_browser::capture::CaptureInfo;
+use caudra_browser::capture::{CaptureInfo, CaptureKind};
 use caudra_browser::deck_export::MAX_ENCODED_DECK_BYTES;
 use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
 use caudra_browser::ports::{self, ListeningPort};
@@ -499,8 +499,8 @@ async fn capture_ticket(
 }
 
 /// A ready capture as an attachment, as [`ticketed_download`] sends a download. Any origin may
-/// read it, since DevTools loads a trace from its sandboxed frame, whose origin is opaque: the
-/// ticket is the credential.
+/// read a trace, since DevTools loads one from its sandboxed frame, whose origin is opaque: the
+/// ticket is the credential. Other kinds only download.
 async fn ticketed_capture(
     State(state): State<Arc<NodeState>>,
     Path((project, capture)): Path<(String, String)>,
@@ -522,10 +522,12 @@ async fn ticketed_capture(
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_CAPTURE))?;
     let name = format!("{}.{}", file.capture, file.kind.extension());
     let mut response = ticketed_file(file.path, &name, &headers, closed, NO_SUCH_CAPTURE).await?;
-    response.headers_mut().insert(
-        ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static(ANY_ORIGIN),
-    );
+    if file.kind == CaptureKind::Trace {
+        response.headers_mut().insert(
+            ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static(ANY_ORIGIN),
+        );
+    }
     Ok(response)
 }
 

@@ -42,7 +42,7 @@ pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 21;
+pub const AGENT_PROTOCOL_VERSION: u32 = 22;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";

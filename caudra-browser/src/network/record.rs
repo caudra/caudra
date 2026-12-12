@@ -4,6 +4,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::child::ChildKind;
+
 /// The initiator stack frames a record keeps, nearest first.
 const MAX_INITIATOR_FRAMES: usize = 5;
 /// What a record costs beyond its strings, roughly: its fields and their allocations.
@@ -264,6 +266,10 @@ pub(crate) struct NetworkRecord {
     /// What an agent route did to it, which answered or delayed it.
     pub routed: Option<String>,
     pub from_memory_cache: bool,
+    /// The worker or frame of another site that made it, `None` for the page.
+    pub target: Option<ChildKind>,
+    /// The session of the worker or frame that holds its response body, `None` for the tab's own.
+    pub session: Option<String>,
     /// What the record costs the tab's budget.
     pub cost: usize,
 }
@@ -300,6 +306,8 @@ impl NetworkRecord {
             blocked: None,
             routed: None,
             from_memory_cache: false,
+            target: None,
+            session: None,
             cost: 0,
         };
         record.cost = record.estimate();
@@ -324,6 +332,7 @@ impl NetworkRecord {
             + self.failed.as_ref().map_or(0, String::len)
             + self.blocked.as_ref().map_or(0, String::len)
             + self.routed.as_ref().map_or(0, String::len)
+            + self.session.as_ref().map_or(0, String::len)
     }
 
     pub(crate) fn status(&self) -> Option<u16> {

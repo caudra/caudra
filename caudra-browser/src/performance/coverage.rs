@@ -20,7 +20,6 @@ use tokio::time::Instant;
 use super::cpu::TOP;
 use super::{MAX_INSPECT_BYTES, STOP_DEADLINE, TOO_LARGE_TO_INSPECT, bad_query};
 use crate::capture::{CaptureError, CaptureSession, Spool};
-use crate::network::COVERAGE;
 use crate::origin::{Location, Mapping, Origins, SourceMap, is_library};
 use crate::tabs::Browser;
 use crate::{BrowserError, CdpError};
@@ -703,7 +702,6 @@ fn summary(files: &[FileReport], counts: Counts) -> Value {
         "top_unused": files.iter().filter(|file| file.unused_bytes > 0).take(TOP).map(entry).collect::<Vec<_>>(),
         "excluded": { "scripts": counts.excluded_scripts, "stylesheets": counts.excluded_sheets },
         "unread": counts.unread,
-        "coverage": COVERAGE,
         "untrusted": true,
     })
 }
@@ -738,12 +736,42 @@ pub(super) async fn start(session: &CaptureSession) -> Result<(), CdpError> {
     Ok(())
 }
 
-/// Stops recording on `session`, writes the coverage of tab `tab` into `spool` and answers its
-/// summary.
+/// The stylesheets a coverage capture heard of while it records, at most [`MAX_SHEETS`], and
+/// which of them went.
+#[derive(Debug, Default)]
+pub(super) struct Sheets {
+    headers: HashMap<String, SheetHeader>,
+    removed: HashSet<String>,
+}
+
+impl Sheets {
+    /// Takes in `event` of the capture's session.
+    pub(super) fn heard(&mut self, event: &Value) {
+        let params = &event["params"];
+        match event["method"].as_str() {
+            Some(STYLE_SHEET_ADDED) if self.headers.len() < MAX_SHEETS => {
+                if let Ok(header) = SheetHeader::deserialize(&params["header"]) {
+                    self.headers.insert(header.style_sheet_id.clone(), header);
+                }
+            }
+            Some(STYLE_SHEET_REMOVED) => {
+                let sheet = params["styleSheetId"].as_str().unwrap_or_default();
+                if self.headers.contains_key(sheet) {
+                    self.removed.insert(sheet.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Stops recording on `session`, writes the coverage of tab `tab`, with `sheets` it heard of,
+/// into `spool` and answers its summary.
 pub(super) async fn finish(
     browser: &Browser,
     tab: &str,
     mut session: CaptureSession,
+    mut sheets: Sheets,
     spool: &mut Spool,
 ) -> Result<Value, CaptureError> {
     let mut taken = session
@@ -758,27 +786,10 @@ pub(super) async fn finish(
     let mut tracked = session
         .call_within("CSS.stopRuleUsageTracking", json!({}), STOP_DEADLINE)
         .await?;
-    let mut headers: HashMap<String, SheetHeader> = HashMap::new();
-    let mut removed: HashSet<String> = HashSet::new();
     while let Ok(event) = session.events.try_recv() {
-        let params = &event["params"];
-        match event["method"].as_str() {
-            Some(STYLE_SHEET_ADDED) if headers.len() < MAX_SHEETS => {
-                if let Ok(header) = SheetHeader::deserialize(&params["header"]) {
-                    headers.insert(header.style_sheet_id.clone(), header);
-                }
-            }
-            Some(STYLE_SHEET_REMOVED) => {
-                removed.insert(
-                    params["styleSheetId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                );
-            }
-            _ => {}
-        }
+        sheets.heard(&event);
     }
+    let Sheets { headers, removed } = sheets;
     let (scripts, rules) = task::spawn_blocking(move || {
         let scripts: Vec<ScriptCoverage> = serde_json::from_value(taken["result"].take())?;
         let rules: Vec<RuleUsage> = serde_json::from_value(tracked["ruleUsage"].take())?;
@@ -1088,7 +1099,6 @@ fn inspected(files: &[FileReport], wanted: &str, limit: usize) -> Value {
     json!({
         "files": listed,
         "more": matched.len().saturating_sub(MAX_INSPECT_FILES),
-        "coverage": COVERAGE,
         "untrusted": true,
     })
 }

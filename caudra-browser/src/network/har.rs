@@ -58,13 +58,9 @@ fn har_headers(headers: &Headers) -> Vec<Value> {
     headers
         .iter()
         .flat_map(|(name, values)| {
-            values.split('\n').map(move |value| {
-                let value = match redact::secret_header(name) {
-                    true => redact::mask(value),
-                    false => value.to_owned(),
-                };
-                json!({ "name": name, "value": value })
-            })
+            values
+                .split('\n')
+                .map(move |value| json!({ "name": name, "value": redact::header(name, value).0 }))
         })
         .collect()
 }
@@ -157,6 +153,9 @@ pub(crate) fn entry(record: &NetworkRecord, content: Option<Content>) -> Value {
     }
     if let Some(routed) = &record.routed {
         entry["_routed"] = json!(routed);
+    }
+    if let Some(target) = record.target {
+        entry["_target"] = json!(target);
     }
     entry
 }

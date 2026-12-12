@@ -7,7 +7,6 @@ use serde_json::{Map, Value, json};
 use crate::BrowserError;
 use crate::agent::{DIALOG_OPEN, page_exception};
 use crate::capture::CaptureSession;
-use crate::network::COVERAGE;
 use crate::tabs::Browser;
 
 const WORLD: &str = "caudra-metrics";
@@ -126,7 +125,6 @@ pub(crate) async fn metrics(browser: &Browser, tab: &str) -> Result<Value, Brows
     let mut answer = vitals["result"]["value"].clone();
     answer["tab"] = json!(tab);
     answer["counters"] = counters(&counted, GAUGES);
-    answer["coverage"] = json!(COVERAGE);
     answer["untrusted"] = json!(true);
     Ok(answer)
 }

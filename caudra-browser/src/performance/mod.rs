@@ -8,6 +8,7 @@ mod cpu;
 mod memory;
 mod metrics;
 mod snapshot;
+mod threads;
 mod trace;
 
 use std::fs::File;
@@ -23,11 +24,13 @@ use tokio::{task, time};
 
 use self::allocation::{Allocations, SamplingProfile};
 pub use self::coverage::NO_COVERAGE_QUERY;
+use self::coverage::Sheets;
 use self::cpu::{CpuQuery, Function, Place, Profile, ProfileError, Tree};
 pub(crate) use self::memory::memory;
 pub use self::memory::{FREEZES, NOT_A_SNAPSHOT};
 pub(crate) use self::metrics::{Activity, metrics, painted};
 pub use self::snapshot::NO_HEAP_QUERY;
+use self::threads::Threads;
 use self::trace::{Timeline, TraceQuery};
 use crate::capture::{CaptureError, CaptureKind, CaptureSession, Spool};
 use crate::cdp::Event;
@@ -95,10 +98,10 @@ pub struct Started {
 
 /// What records a capture on its session until stopped.
 enum Recorder {
-    Cpu { interval_us: u32 },
+    Cpu { interval_us: u32, threads: Threads },
     Trace { screenshots: bool },
     HeapSampling { interval_bytes: u32 },
-    Coverage,
+    Coverage(Sheets),
 }
 
 /// How a recording ended before it was stopped to be written.
@@ -123,13 +126,13 @@ impl Recorder {
     /// while anything else traces it, such as the user's DevTools.
     async fn start(
         kind: CaptureKind,
-        session: &CaptureSession,
+        session: &mut CaptureSession,
         options: &CaptureOptions,
     ) -> Result<Self, BrowserError> {
         recordable(kind)?;
         if kind == CaptureKind::Coverage {
             coverage::start(session).await?;
-            return Ok(Self::Coverage);
+            return Ok(Self::Coverage(Sheets::default()));
         }
         if kind == CaptureKind::HeapSampling {
             session.call("HeapProfiler.enable", json!({})).await?;
@@ -163,13 +166,37 @@ impl Recorder {
             )
             .await?;
         session.call("Profiler.start", json!({})).await?;
-        Ok(Self::Cpu { interval_us })
+        let mut recorder = Self::Cpu {
+            interval_us,
+            threads: Threads::watch(session).await?,
+        };
+        while let Ok(attached) = session.events.try_recv() {
+            recorder.heard(session, &attached).await;
+        }
+        Ok(recorder)
+    }
+
+    /// Whether the recording takes in what its session hears while it records.
+    fn hears(&self) -> bool {
+        matches!(self, Self::Cpu { .. } | Self::Coverage(_))
+    }
+
+    /// Takes in `event` its session heard while it records.
+    async fn heard(&mut self, session: &CaptureSession, event: &Value) {
+        match self {
+            Self::Cpu {
+                interval_us,
+                threads,
+            } => threads.heard(session, event, *interval_us).await,
+            Self::Coverage(sheets) => sheets.heard(event),
+            _ => {}
+        }
     }
 
     /// What `capture_start` answers of the recording beside its id.
     fn described(&self) -> Map<String, Value> {
         match self {
-            Self::Cpu { interval_us } => {
+            Self::Cpu { interval_us, .. } => {
                 Map::from_iter([("interval_us".to_owned(), json!(interval_us))])
             }
             Self::Trace { screenshots } => Map::from_iter([
@@ -179,7 +206,7 @@ impl Recorder {
             Self::HeapSampling { interval_bytes } => {
                 Map::from_iter([("interval_bytes".to_owned(), json!(interval_bytes))])
             }
-            Self::Coverage => Map::new(),
+            Self::Coverage(_) => Map::new(),
         }
     }
 
@@ -220,23 +247,42 @@ impl Recorder {
                 summary["scope"] = json!(TRACE_SCOPE);
                 Ok(summary)
             }
-            Self::Cpu { interval_us } => {
+            Self::Cpu {
+                interval_us,
+                threads,
+            } => {
                 let mut stopped = session
                     .call_within("Profiler.stop", json!({}), STOP_DEADLINE)
                     .await?;
+                let (threads, mut left_out) = threads.stop(&session).await;
                 drop(session);
                 let profile = stopped["profile"].take();
-                let (bytes, tree) = task::spawn_blocking(move || {
+                let (bytes, tree, briefs) = task::spawn_blocking(move || {
                     let bytes = serde_json::to_vec(&profile).map_err(unreadable)?;
                     let tree = Tree::of(serde_json::from_value(profile).map_err(unreadable)?)?;
-                    Ok::<_, ProfileError>((bytes, tree))
+                    let briefs: Vec<Result<Value, ProfileError>> =
+                        threads.into_iter().map(|thread| thread.brief()).collect();
+                    Ok::<_, ProfileError>((bytes, tree, briefs))
                 })
                 .await
                 .map_err(|error| CaptureError::Io(error.to_string()))?
                 .map_err(|error| CaptureError::Io(error.to_string()))?;
                 spool.write(&bytes)?;
                 let places = profile_places(browser, Some(tab), &tree).await;
-                Ok(tree.summary(&places, interval_us))
+                let mut summary = tree.summary(&places, interval_us);
+                let stopped = briefs.len();
+                let threads: Vec<Value> = briefs
+                    .into_iter()
+                    .filter_map(|brief| {
+                        brief
+                            .inspect_err(|error| tracing::debug!(%error, tab, "a worker's or frame's profile is unreadable"))
+                            .ok()
+                    })
+                    .collect();
+                left_out += stopped - threads.len();
+                summary["threads"] = json!(threads);
+                summary["threads_left_out"] = json!(left_out);
+                Ok(summary)
             }
             Self::HeapSampling { interval_bytes } => {
                 let mut stopped = session
@@ -258,7 +304,7 @@ impl Recorder {
                     places(browser, Some(tab), &frames, allocations.summary_functions()).await;
                 Ok(allocations.summary(&places, interval_bytes))
             }
-            Self::Coverage => coverage::finish(browser, tab, session, spool).await,
+            Self::Coverage(sheets) => coverage::finish(browser, tab, session, sheets, spool).await,
         }
     }
 }
@@ -279,12 +325,12 @@ impl Browser {
         let spool = self.begin_capture(tab, session, kind)?;
         let started = async {
             let rendered = self.rendered(tab).await?;
-            let recording = CaptureSession::attach(self, tab).await?;
+            let mut recording = CaptureSession::attach(self, tab).await?;
             if let Ok(Err(error)) = time::timeout(ORIGINS_DEADLINE, self.capture_sources(tab)).await
             {
                 tracing::debug!(%error, tab, "could not track the tab's sources");
             }
-            let recorder = Recorder::start(kind, &recording, options).await?;
+            let recorder = Recorder::start(kind, &mut recording, options).await?;
             Ok::<_, BrowserError>((rendered, recording, recorder))
         };
         let (rendered, recording, recorder) = match started.await {
@@ -457,8 +503,8 @@ async fn record(
     browser: Arc<Browser>,
     tab: String,
     mut spool: Spool,
-    session: CaptureSession,
-    recorder: Recorder,
+    mut session: CaptureSession,
+    mut recorder: Recorder,
     rendered: Rendered,
 ) {
     let (ended, stopped, closed) = (
@@ -466,13 +512,20 @@ async fn record(
         spool.stopped().clone(),
         session.closed().clone(),
     );
-    let interrupted = tokio::select! {
-        () = ended.cancelled() => Some(Interrupted::Ended),
-        () = closed.cancelled() => Some(Interrupted::Closed),
-        () = stopped.cancelled() => None,
-        () = time::sleep(MAX_RECORDING) => {
-            tracing::info!(capture = spool.id(), "{STOPPED_ITSELF}");
-            spool.finishing().err().map(|_| Interrupted::Ended)
+    let limit = time::sleep(MAX_RECORDING);
+    tokio::pin!(limit);
+    let interrupted = loop {
+        tokio::select! {
+            () = ended.cancelled() => break Some(Interrupted::Ended),
+            () = closed.cancelled() => break Some(Interrupted::Closed),
+            () = stopped.cancelled() => break None,
+            () = &mut limit => {
+                tracing::info!(capture = spool.id(), "{STOPPED_ITSELF}");
+                break spool.finishing().err().map(|_| Interrupted::Ended);
+            }
+            Some(event) = session.events.recv(), if recorder.hears() => {
+                recorder.heard(&session, &event).await;
+            }
         }
     };
     drop(rendered);

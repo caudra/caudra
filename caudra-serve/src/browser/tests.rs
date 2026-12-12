@@ -2375,7 +2375,7 @@ fn only_the_project_lists_its_captures_and_fetches_one_by_ticket() {
             .unwrap()
             .contains(&format!("{capture}.har"))
     );
-    assert_eq!(fetched.headers[ACCESS_CONTROL_ALLOW_ORIGIN], ANY_ORIGIN);
+    assert!(!fetched.headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
 }
 
 #[test]

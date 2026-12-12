@@ -8,10 +8,9 @@ use serde_json::{Value, json};
 
 use super::har::{CLOSING, Content, entry, opening};
 use super::inspect::{Row, Secrets, detail, shown_url};
+use super::redact;
 use super::summary::Summary;
-use super::{
-    COVERAGE, DEFAULT_LIMIT, Filter, MAX_LIMIT, MAX_RESOURCE_BUFFER, NO_REQUEST, NetworkRecord,
-};
+use super::{DEFAULT_LIMIT, Filter, MAX_LIMIT, MAX_RESOURCE_BUFFER, NO_REQUEST, NetworkRecord};
 use crate::BrowserError;
 use crate::capture::CaptureKind;
 use crate::origin;
@@ -66,7 +65,6 @@ impl Browser {
                 "summary": Summary::of(&selection.matched),
                 "hidden": selection.hidden,
                 "dropped": log.dropped(),
-                "coverage": COVERAGE,
                 "untrusted": true,
             })
         })
@@ -92,7 +90,6 @@ impl Browser {
             json!({
                 "since": since,
                 "summary": Summary::of(&selection.hops),
-                "coverage": COVERAGE,
             })
         })
         .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))
@@ -127,7 +124,8 @@ impl Browser {
     ) -> Result<Value, BrowserError> {
         let record = self.visible_request(tab, id)?;
         let (mut request, mut redacted) = detail(&record, secrets);
-        if !record.initiator.frames.is_empty() {
+        // A worker or frame of another site numbers its scripts apart from the page's sources.
+        if record.target.is_none() && !record.initiator.frames.is_empty() {
             let sources = origin::original_frames(self, tab, &record.initiator.frames).await;
             let frames = request["initiator"]["frames"].as_array_mut();
             for (frame, source) in frames.into_iter().flatten().zip(sources) {
@@ -147,6 +145,13 @@ impl Browser {
                         false => json!({ "text": text, "bytes": text.len() }),
                     };
                 }
+                Ok(Body::Binary(bytes))
+                    if secrets == Secrets::Masked && redact::auth_endpoint(&record.url) =>
+                {
+                    redacted = true;
+                    answer["body"] =
+                        json!({ "bytes": bytes.len(), "binary": true, "redacted": true });
+                }
                 Ok(Body::Binary(bytes)) => {
                     answer["body"] = self.captured(tab, session, &record, bytes, true)?;
                 }
@@ -157,7 +162,6 @@ impl Browser {
             Secrets::Masked => answer["redacted"] = json!(redacted),
             Secrets::Revealed => answer["revealed"] = json!(true),
         }
-        answer["coverage"] = json!(COVERAGE);
         answer["untrusted"] = json!(true);
         Ok(answer)
     }
@@ -188,11 +192,12 @@ impl Browser {
                     .response_body(tab, hop)
                     .await
                     .ok()
-                    .map(|body| match body {
-                        Body::Text(text) => {
-                            Content::Text(Secrets::Masked.response_body(hop.mime(), text).0)
-                        }
-                        Body::Binary(bytes) => Content::Base64(STANDARD.encode(bytes)),
+                    .and_then(|body| match body {
+                        Body::Text(text) => Some(Content::Text(
+                            Secrets::Masked.response_body(hop.mime(), text).0,
+                        )),
+                        Body::Binary(_) if redact::auth_endpoint(&hop.url) => None,
+                        Body::Binary(bytes) => Some(Content::Base64(STANDARD.encode(bytes))),
                     }),
                 false => None,
             };
@@ -212,7 +217,6 @@ impl Browser {
             "bodies": with_bodies,
             "hidden": hidden,
             "dropped": dropped,
-            "coverage": COVERAGE,
         }))
     }
 
@@ -227,7 +231,10 @@ impl Browser {
         if record.decoded > MAX_RESOURCE_BUFFER {
             return Err(BodyState::TooLarge);
         }
-        let session = self.session_of(tab).map_err(|_| BodyState::Unavailable)?;
+        let session = match &record.session {
+            Some(child) => child.clone(),
+            None => self.session_of(tab).map_err(|_| BodyState::Unavailable)?,
+        };
         let reply = self
             .cdp
             .call(

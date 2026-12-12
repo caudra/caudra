@@ -194,6 +194,8 @@ pub struct Subject {
     pub tab: String,
     pub takeovers: u64,
     pub session: Option<String>,
+    /// The incognito browser context of the tab, whose captures go with it.
+    pub incognito: Option<String>,
 }
 
 struct Capture {
@@ -518,11 +520,21 @@ impl Captures {
     /// the Unix epoch, and deletes their files.
     fn sweep(&self, now: u64) {
         let ttl = TTL.as_millis() as u64;
+        self.forget_where(|capture| capture.created.saturating_add(ttl) <= now);
+    }
+
+    /// Forgets the captures of tabs of incognito browser context `context`, which went, and
+    /// deletes their files, as it deletes its downloads.
+    pub(crate) fn context_gone(&self, context: &str) {
+        self.forget_where(|capture| capture.subject.incognito.as_deref() == Some(context));
+    }
+
+    fn forget_where(&self, forgets: impl Fn(&Capture) -> bool) {
         let expired: Vec<(String, Capture)> = {
             let mut kept = self.kept();
             let expired: Vec<_> = kept
                 .captures
-                .extract_if(|_, capture| capture.created.saturating_add(ttl) <= now)
+                .extract_if(|_, capture| forgets(capture))
                 .collect();
             for (_, capture) in &expired {
                 kept.used -= capture.bytes;
@@ -683,6 +695,7 @@ mod tests {
             tab: tab.to_owned(),
             takeovers,
             session: Some(SESSION.to_owned()),
+            incognito: None,
         }
     }
 
@@ -796,6 +809,34 @@ mod tests {
         );
         assert!(!captures.ready(&id, CaptureKind::Har).exists());
         assert_eq!(captures.kept().used, 0);
+    }
+
+    #[test]
+    fn an_incognito_tabs_captures_go_with_its_context() {
+        const CONTEXT: &str = "incognito-1";
+        let directory = TempDir::new().unwrap();
+        let captures = captures(&directory, DEFAULT_QUOTA);
+        let ready = |incognito: Option<&str>| {
+            let subject = Subject {
+                incognito: incognito.map(str::to_owned),
+                ..subject(PROJECT, TAB, 0)
+            };
+            let mut spool = captures.start(subject, CaptureKind::Har).unwrap();
+            spool.write(CHUNK).unwrap();
+            let id = spool.id().to_owned();
+            spool.publish(None).unwrap();
+            id
+        };
+        let (private, kept) = (ready(Some(CONTEXT)), ready(None));
+
+        captures.context_gone(CONTEXT);
+
+        assert_eq!(
+            captures.status(&private, PROJECT),
+            Err(CaptureError::Missing(private.clone()))
+        );
+        assert!(!captures.ready(&private, CaptureKind::Har).exists());
+        assert!(captures.holds(&kept, PROJECT));
     }
 
     #[test_case(|captures, id| captures.status(id, OTHER_PROJECT).map(drop) ; "status")]

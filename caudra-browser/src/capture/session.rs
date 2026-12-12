@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CaptureError, Spool};
 use crate::cdp::{Cdp, Event};
+use crate::child::DETACH;
 use crate::tabs::Browser;
 use crate::{BrowserError, CdpError};
 
@@ -67,6 +68,25 @@ impl CaptureSession {
         self.cdp
             .call_within(method, params, Some(&self.id), deadline)
             .await
+    }
+
+    /// [`Self::call_within`] on `child`, a target Chromium attached to this session.
+    pub(crate) async fn call_child(
+        &self,
+        child: &str,
+        method: &str,
+        params: Value,
+        deadline: Duration,
+    ) -> Result<Value, CdpError> {
+        self.cdp
+            .call_within(method, params, Some(child), deadline)
+            .await
+    }
+
+    /// Detaches `child`, a target Chromium attached to this session.
+    pub(crate) fn detach_child(&self, child: &str) {
+        self.cdp
+            .notify(DETACH, json!({ "sessionId": child }), Some(&self.id));
     }
 
     /// [`Self::call_within`] that hands each event the session hears until Chromium answers to

@@ -16,6 +16,8 @@ const SECRET_HEADERS: &[&str] = &[
     "x-csrf-token",
     "x-xsrf-token",
 ];
+/// Header names whose values hold a URL, which can carry a secret parameter, lowercased.
+const URL_HEADERS: &[&str] = &["location", "content-location", "referer", "refresh"];
 /// Parts of a lowercased header name that mark it as a secret.
 const SECRET_HEADER_PARTS: &[&str] = &[
     "token", "secret", "session", "key", "auth", "password", "cookie", "csrf", "xsrf",
@@ -81,6 +83,21 @@ pub(crate) fn secret_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     SECRET_HEADERS.contains(&name.as_str())
         || SECRET_HEADER_PARTS.iter().any(|part| name.contains(part))
+}
+
+/// The value of header `name` as the agent sees it, and whether anything was masked: a secret
+/// header's whole, a URL header's secret parameters.
+pub(crate) fn header(name: &str, value: &str) -> (String, bool) {
+    if secret_header(name) {
+        return (mask(value), true);
+    }
+    match URL_HEADERS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        true => url(value),
+        false => (value.to_owned(), false),
+    }
 }
 
 fn secret_param(name: &str) -> bool {
@@ -270,6 +287,14 @@ mod tests {
     #[test_case("Location", false ; "location")]
     fn secret_headers_are_named_by_their_name(name: &str, secret: bool) {
         assert_eq!(secret_header(name), secret);
+    }
+
+    #[test_case("Authorization", "Bearer abc", "<redacted, 10 chars>", true ; "secret_header")]
+    #[test_case("Location", "https://h/cb?code=xyz&state=s1", "https://h/cb?code=<redacted, 3 chars>&state=s1", true ; "location")]
+    #[test_case("referer", "https://h/a?access_token=abc", "https://h/a?access_token=<redacted, 3 chars>", true ; "referer")]
+    #[test_case("Content-Type", "text/html", "text/html", false ; "plain_header")]
+    fn header_values_mask_their_secrets(name: &str, value: &str, shown: &str, redacted: bool) {
+        assert_eq!(header(name, value), (shown.to_owned(), redacted));
     }
 
     #[test_case("https://h/a?access_token=abc&page=2", "https://h/a?access_token=<redacted, 3 chars>&page=2", true ; "access_token")]

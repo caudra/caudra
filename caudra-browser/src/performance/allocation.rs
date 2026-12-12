@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::cpu::{Place, TOP};
-use crate::network::{COVERAGE, StackFrame};
+use crate::network::StackFrame;
 use crate::origin::is_library;
 
 const ANONYMOUS: &str = "(anonymous)";
@@ -269,7 +269,6 @@ impl Allocations {
             "interval_bytes": interval_bytes,
             "mapped_pct": percent(mapped, page),
             "self": largest,
-            "coverage": COVERAGE,
             "untrusted": true,
         })
     }

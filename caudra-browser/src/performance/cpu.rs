@@ -8,11 +8,13 @@ use std::mem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::network::{COVERAGE, StackFrame};
+use crate::network::StackFrame;
 use crate::origin::{Location, is_library};
 
 /// The most functions each top list of a summary names.
 pub(crate) const TOP: usize = 15;
+/// The most functions a worker's or frame's [`Tree::brief`] names.
+const BRIEF_TOP: usize = 5;
 const ROOT: &str = "(root)";
 const PROGRAM: &str = "(program)";
 const IDLE: &str = "(idle)";
@@ -376,8 +378,31 @@ impl Tree {
             "mapped_pct": percent(mapped, project + library),
             "self": entries(&hottest),
             "total": entries(&longest),
-            "coverage": COVERAGE,
             "untrusted": true,
+        })
+    }
+
+    /// The profile of a worker or frame of another site in brief: its [`BRIEF_TOP`] functions
+    /// that ran longest themselves, where they ran, since the page's source maps never read its
+    /// scripts.
+    pub(crate) fn brief(&self) -> Value {
+        let places: Vec<Place> = self
+            .functions
+            .iter()
+            .map(|function| Place::generated(&function.frame()))
+            .collect();
+        let hottest = self.hottest();
+        let script_us: f64 = hottest.iter().map(|at| self.functions[*at].self_us).sum();
+        let entries: Vec<Entry<'_>> = hottest
+            .iter()
+            .take(BRIEF_TOP)
+            .map(|at| self.entry(*at, &places[*at]))
+            .collect();
+        json!({
+            "duration_ms": millis(self.duration_us),
+            "samples": self.samples,
+            "script_ms": millis(script_us),
+            "self": entries,
         })
     }
 
@@ -471,7 +496,6 @@ impl Tree {
             "callers": weighted(callers),
             "callees": weighted(callees),
             "stacks": stacks,
-            "coverage": COVERAGE,
             "untrusted": true,
         })
     }
@@ -663,6 +687,18 @@ mod tests {
 
         assert_eq!(summary["self"].as_array().unwrap().len(), TOP);
         assert_eq!(summary["mapped_pct"], json!(0.0));
+    }
+
+    #[test]
+    fn a_brief_names_where_the_hottest_functions_ran() {
+        let brief = tree().brief();
+
+        assert_eq!(brief["script_ms"], json!(6.0));
+        assert_eq!(
+            brief["self"][0],
+            json!({ "function": "burn", "file": "src/app.js", "line": 5, "column": 3, "self_ms": 4.0, "total_ms": 4.0, "mapped": false })
+        );
+        assert_eq!(brief["self"].as_array().unwrap().len(), 3);
     }
 
     #[test]

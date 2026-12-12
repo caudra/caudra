@@ -1,12 +1,13 @@
-//! A tab's network log: every hop of every request since the tab opened, kept within a byte
-//! budget across navigations, which the agent's `network`, `request` and `har` calls read. Hops
-//! recorded while the user held the tab never reach the agent, and secrets reach it masked.
+//! A tab's network log: every hop of every request since the tab opened, its page's and those of
+//! its dedicated workers and frames of other sites, kept within a byte budget across navigations,
+//! which the agent's `network`, `request` and `har` calls read. Hops recorded while the user held
+//! the tab never reach the agent, and secrets reach it masked.
 
 mod answer;
 mod har;
 mod inspect;
 mod record;
-mod redact;
+pub(crate) mod redact;
 mod summary;
 
 use std::collections::{HashMap, VecDeque};
@@ -14,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::child::ChildKind;
 pub(crate) use inspect::Secrets;
 pub(crate) use record::{NetworkRecord, StackFrame};
 
@@ -38,9 +40,6 @@ const DOCUMENT: &str = "Document";
 const NET_BLOCKED_BY_CLIENT: &str = "net::ERR_BLOCKED_BY_CLIENT";
 const STATUS_CLASS: u16 = 100;
 const HTTP_OK: u16 = 200;
-/// What `network`, `request` and `har` cover until workers and frames of other sites are
-/// recorded too.
-pub const COVERAGE: &str = "main target";
 pub const NO_REQUEST: &str = "this tab has no request with that id; browser.network lists them";
 
 /// The parameters of a tab's `Network.enable`.
@@ -169,6 +168,15 @@ pub(crate) struct Seen<'a> {
     pub main_frame: &'a str,
     pub user_held: bool,
     pub intercepted: bool,
+    /// The worker or frame of another site whose session told of it, `None` for the tab's own.
+    pub from: Option<(ChildKind, &'a str)>,
+}
+
+impl Seen<'_> {
+    /// The session that holds the body of a response the event tells of.
+    fn holder(&self) -> Option<String> {
+        self.from.map(|(_, session)| session.to_owned())
+    }
 }
 
 /// A response the tab already loaded, which `Network.getResponseBody` can read again.
@@ -269,6 +277,7 @@ impl NetworkLog {
             "Network.responseReceivedExtraInfo" => self.extra(Extra::of(Side::Received, params)),
             "Network.responseReceived" => self.update(id, |record| {
                 record.response = Some(Response::of(&params["response"]));
+                record.session = seen.holder();
             }),
             "Network.requestServedFromCache" => {
                 self.update(id, |record| record.from_memory_cache = true);
@@ -281,6 +290,7 @@ impl NetworkLog {
             }
             "Network.loadingFinished" => self.update(id, |record| {
                 record.finished = true;
+                record.session = seen.holder();
                 record.ended = params["timestamp"].as_f64();
                 record.transfer = params["encodedDataLength"]
                     .as_f64()
@@ -452,6 +462,8 @@ impl NetworkLog {
             intercepted: seen.intercepted,
         };
         let mut record = NetworkRecord::sent(seq, params, stamp, previous);
+        record.target = seen.from.map(|(kind, _)| kind);
+        record.session = seen.holder();
         for side in [Side::Sent, Side::Received] {
             let waiting = self.pending.iter().position(|extra| {
                 extra.request_id == id && extra.side == side && extra.fits(&record)
@@ -528,12 +540,21 @@ mod tests {
     const FRAME: &str = "F1";
     const SITE: &str = "https://shop.example";
     const ROUTED: &str = "fulfilled by agent route rt_1 with 200";
+    const CHILD_SESSION: &str = "S2";
 
     fn seen() -> Seen<'static> {
         Seen {
             main_frame: FRAME,
             user_held: false,
             intercepted: false,
+            from: None,
+        }
+    }
+
+    fn told_by(from: Option<ChildKind>) -> Seen<'static> {
+        Seen {
+            from: from.map(|kind| (kind, CHILD_SESSION)),
+            ..seen()
         }
     }
 
@@ -909,6 +930,36 @@ mod tests {
             Some("d1".to_owned())
         );
         assert!(log.loaded(&format!("{SITE}/gone")).is_none());
+    }
+
+    #[test_case(Some(ChildKind::Worker), Some(ChildKind::Worker) ; "a_workers_own_request")]
+    #[test_case(Some(ChildKind::Frame), Some(ChildKind::Frame) ; "a_frames_own_request")]
+    #[test_case(None, Some(ChildKind::Worker) ; "a_workers_script_the_page_requested")]
+    #[test_case(None, None ; "the_pages_request")]
+    fn a_hop_names_who_made_it_and_whose_session_holds_its_body(
+        sent_by: Option<ChildKind>,
+        finished_in: Option<ChildKind>,
+    ) {
+        let mut log = NetworkLog::default();
+        log.on_event(
+            "Network.requestWillBeSent",
+            &sent("r1", SITE),
+            told_by(sent_by),
+        );
+        log.on_event("Network.responseReceived", &responded("r1", 200), seen());
+        log.on_event(
+            "Network.loadingFinished",
+            &json!({ "requestId": "r1", "timestamp": 2.0, "encodedDataLength": 10 }),
+            told_by(finished_in),
+        );
+
+        let record = log.visible(1).unwrap();
+        assert_eq!(record.target, sent_by);
+        assert_eq!(
+            record.session.as_deref(),
+            finished_in.map(|_| CHILD_SESSION)
+        );
+        assert_eq!(log.cost, record.cost);
     }
 
     #[test_case(json!({ "status": "4xx", "all_pages": true, "limit": 5 }), Filter { status: Some(StatusFilter::Class(StatusClass::ClientError)), all_pages: true, limit: Some(5), ..Filter::default() } ; "class")]

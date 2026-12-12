@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use super::har::{header, iso};
 use super::record::{Headers, NetworkRecord};
 use super::redact;
+use crate::child::ChildKind;
 use crate::perform::is_false;
 
 const CONTENT_TYPE: &str = "content-type";
@@ -36,12 +37,13 @@ impl Secrets {
         let shown = headers
             .iter()
             .map(|(name, value)| {
-                let value = match self == Self::Masked && redact::secret_header(name) {
-                    true => {
-                        redacted = true;
-                        redact::mask(value)
+                let value = match self {
+                    Self::Masked => {
+                        let (shown, masked) = redact::header(name, value);
+                        redacted |= masked;
+                        shown
                     }
-                    false => value.clone(),
+                    Self::Revealed => value.clone(),
                 };
                 (name.clone(), Value::String(value))
             })
@@ -92,6 +94,9 @@ pub(crate) struct Row<'a> {
     failed: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     redirect_of: Option<u64>,
+    /// The worker or frame of another site that made it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<ChildKind>,
     page: u64,
 }
 
@@ -115,6 +120,7 @@ impl<'a> Row<'a> {
             routed: record.routed.as_deref(),
             failed: record.failed.as_deref(),
             redirect_of: record.redirect_of,
+            target: record.target,
             page: record.stamp.page,
         }
     }
@@ -142,6 +148,7 @@ pub(crate) fn detail(record: &NetworkRecord, secrets: Secrets) -> (Value, bool) 
     put("url", json!(url));
     put("type", json!(record.resource));
     put("page", json!(record.stamp.page));
+    put("target", json!(record.target));
     put("redirect_of", json!(record.redirect_of));
     put("redirected_to", json!(record.redirected_to));
     put("started", json!(iso(record.wall_time)));

@@ -61,6 +61,12 @@ const DESCRIPTION: &str = " (";
 const STEP: &str = " → ";
 const ELIDED: &str = "…";
 const INDEXED_EDGE: &str = "[]";
+const PROPERTY: &str = "property";
+const SYMBOL_PREFIX: &str = "<symbol ";
+const SYMBOL: &str = "<symbol>";
+/// The longest property name a retainer path shows; a longer one reads as data the page keyed
+/// its objects by.
+const MAX_KEY_CHARS: usize = 40;
 const NO_META: &str = "its nodes come before its meta";
 const NO_NODES: &str = "its edges or strings come before its nodes";
 const CUT_SHORT: &str = "a record is cut short";
@@ -127,6 +133,8 @@ struct Layout {
     to_node: usize,
     /// By edge type, whether its `name_or_index` is an index rather than a name.
     indexed: Vec<bool>,
+    /// By edge type, whether its name is a property's, which the page's data can choose.
+    keyed: Vec<bool>,
     weak: Vec<bool>,
 }
 
@@ -173,6 +181,7 @@ impl Layout {
                 .iter()
                 .map(|kind| [ELEMENT, HIDDEN].contains(&kind.as_str()))
                 .collect(),
+            keyed: edge_types.iter().map(|kind| kind == PROPERTY).collect(),
             weak: edge_types.iter().map(|kind| kind == WEAK).collect(),
         })
     }
@@ -962,9 +971,14 @@ impl Snapshot {
 
     /// Edge `edge` as a path step names it: `.name`, or `[]` for an index.
     fn edge_name(&self, graph: &Graph, edge: usize) -> String {
-        match self.layout.indexed[usize::from(graph.edge_kinds[edge])] {
-            true => INDEXED_EDGE.to_owned(),
-            false => format!(".{}", edge_name(self.string(graph.edge_names[edge]))),
+        let kind = usize::from(graph.edge_kinds[edge]);
+        if self.layout.indexed[kind] {
+            return INDEXED_EDGE.to_owned();
+        }
+        let name = edge_name(self.string(graph.edge_names[edge]));
+        match self.layout.keyed[kind] {
+            true => format!(".{}", property_name(&name)),
+            false => format!(".{name}"),
         }
     }
 
@@ -1031,6 +1045,29 @@ fn edge_name(name: &str) -> String {
         _ => name,
     };
     clip(name, MAX_NAME_CHARS)
+}
+
+/// Property `name` as a retainer path shows it: a name code would write, such as `items` or
+/// `Symbol.iterator`, or else only its length, as a page that keys objects by an address or a
+/// token chose it.
+fn property_name(name: &str) -> String {
+    let (symbol, key) = match name
+        .strip_prefix(SYMBOL_PREFIX)
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        Some(description) => (true, description),
+        None => (false, name),
+    };
+    let written =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '-') || (symbol && c == '.');
+    match (
+        key.chars().count() <= MAX_KEY_CHARS && key.chars().all(written),
+        symbol,
+    ) {
+        (true, _) => name.to_owned(),
+        (false, true) => SYMBOL.to_owned(),
+        (false, false) => format!("<key, {} chars>", key.chars().count()),
+    }
 }
 
 fn file_size(path: &Path) -> Result<u64, SnapshotError> {
@@ -1376,6 +1413,16 @@ mod tests {
     #[test_case("leaked", "leaked" ; "a_property")]
     fn edge_names_leave_out_the_nodes_they_describe(name: &str, edge: &str) {
         assert_eq!(edge_name(name), edge);
+    }
+
+    #[test_case("items", "items" ; "an_identifier")]
+    #[test_case("aria-label", "aria-label" ; "a_dashed_name")]
+    #[test_case("<symbol Symbol.iterator>", "<symbol Symbol.iterator>" ; "a_well_known_symbol")]
+    #[test_case("ada@example.com", "<key, 15 chars>" ; "an_address_as_a_key")]
+    #[test_case("<symbol ada@example.com>", "<symbol>" ; "an_address_as_a_symbol")]
+    #[test_case("a key with spaces", "<key, 17 chars>" ; "text_as_a_key")]
+    fn property_names_hide_keys_the_page_chose(name: &str, shown: &str) {
+        assert_eq!(property_name(name), shown);
     }
 
     #[test]

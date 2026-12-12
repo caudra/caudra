@@ -7,6 +7,7 @@ pub mod agent;
 pub mod approval;
 pub mod capture;
 mod cdp;
+mod child;
 pub mod codrive;
 pub mod cookies;
 pub mod deck_export;
