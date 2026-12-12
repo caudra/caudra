@@ -854,8 +854,8 @@ mod tests {
     };
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
-        RuntimeRetry, SessionDatabase, StoredMode, StoredPlanTarget, StoredSubagent,
-        StoredSubagentOutcome,
+        RuntimeRetry, SessionDatabase, StoredMode, StoredPeerControls, StoredPlanTarget,
+        StoredSubagent, StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputRef, ToolOutputStore};
@@ -897,6 +897,8 @@ mod tests {
     const NESTED_ARTIFACT: &str = "nested artifact";
     const OUTPUT_ID: &str = "calm-blue-wren";
     const PROFILE: &str = "review";
+    const CHOSEN_HANDLE: &str = "peer_ci-watcher";
+    const DERIVED_HANDLE: &str = "peer_nightly-triage";
 
     fn storage(temp: &TempDir) -> StateDir {
         StateDir::from_path(temp.path().join("state"))
@@ -1632,6 +1634,28 @@ mod tests {
             serde_json::to_value(history_messages(history)).unwrap(),
             serde_json::to_value([Message::user(FORK_HISTORY.into())]).unwrap()
         );
+    }
+
+    /// A fork stores none of its source's messaging names, so it takes one from its own title.
+    #[test]
+    fn fork_drops_the_derived_name() {
+        let temp = TempDir::new().unwrap();
+        let storage = storage(&temp);
+        let mut source = StoredSession::new(MODEL_SPEC, CWD);
+        source.meta.peer_controls = Some(StoredPeerControls {
+            handle: Some(CHOSEN_HANDLE.into()),
+            derived_handle: Some(DERIVED_HANDLE.into()),
+            ..StoredPeerControls::default()
+        });
+        source
+            .replace_messages(History::new(vec![Message::user(FORK_HISTORY.into())]).into_items());
+        source.save(&storage).unwrap();
+        let target_id = SessionRef::generate();
+
+        fork_stored_session(&storage, &source, target(&target_id)).unwrap();
+
+        let fork = crate::open_stored_session(target_id.id(), &storage).unwrap();
+        assert_eq!(fork.meta.peer_controls, None);
     }
 
     #[test_case(None; "mode_left_to_the_front_end")]

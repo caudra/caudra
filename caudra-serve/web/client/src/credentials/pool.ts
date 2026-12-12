@@ -23,6 +23,9 @@ export const HUB_ORDER: Record<Strategy, string> = {
   paced: "Tried after this node's own credentials when two are otherwise equal.",
 }
 export const LEND_ONLY_ORDER = "This machine's sessions never use it, so Auto skips it and no pin can choose it. It goes only to the nodes it is lent to."
+export const NOT_SAVED_HERE = "Only a credential saved with caudra auth login can be lend only."
+export const useOnHubLabel = (name: string) => `Use ${name} on this hub`
+export const canSetLendOnly = (credential: Credential) => credential.takes_lend_only === true || (credential.lend_only === true && credential.orderable === true)
 export const UNLISTED_ORDER = "Comes after the credentials above in the order. An entry in providers.toml lets it move."
 export const FALLBACK_LABEL = "Take over when every subscription is spent"
 export const FALLBACK_DETAIL = "Auto moves a conversation onto this key only once no subscription has quota left."

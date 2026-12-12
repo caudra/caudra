@@ -5,6 +5,8 @@ import { providerCredentialsPath, switchingPath, type Credential, type Credentia
 import { PROVIDER } from "@/credentials/fixture"
 import { CREDENTIALS_SAVED, CREDENTIALS_SAVED_RESTART, AUTO, HUB_ORDER, LEND_ONLY_ORDER, lockedText, nextUpText, partlySavedText, STALE_CREDENTIALS, STRATEGY_LABELS } from "@/credentials/pool"
 import { LEND_ONLY } from "@/credentials/usage"
+import { NOT_SAVED_HERE, useOnHubLabel } from "@/credentials/pool"
+import { testNodeId } from "@/test/ids"
 import { SELF_NODE } from "@/lib/node"
 import { CredentialPools } from "#web/credentials/pools"
 import { dropped, pickedUp, REORDER_HELP } from "#web/credentials/reorder-list"
@@ -50,14 +52,14 @@ interface Answers {
 }
 
 /** The pools of `credentials`, answering each change as `answers` say, and what the page sent and read again. */
-async function pools(credentials: Credentials, { status = 200, applies = "now", gate, unread = false }: Answers = {}) {
+async function pools(credentials: Credentials, { status = 200, applies = "now", gate, unread = false }: Answers = {}, node = SELF_NODE) {
   const sent: Sent[] = []
   let reloads = 0
   const reload = async () => {
     reloads += 1
     if (unread) throw new Error(UNREAD)
   }
-  const { container } = await mount(<CredentialPools node={SELF_NODE} credentials={credentials} reload={reload} />, async (path, init) => {
+  const { container } = await mount(<CredentialPools node={node} credentials={credentials} reload={reload} />, async (path, init) => {
     const headers = new Headers(init?.headers)
     const method = init?.method ?? "GET"
     sent.push({ method, path, match: headers.get("If-Match"), body: JSON.parse(String(init?.body)) })
@@ -78,6 +80,44 @@ function twoProviders(): Credentials {
 const byTestId = (container: HTMLElement, id: string) => container.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 const key = (element: HTMLElement, pressed: string) => act(async () => { element.dispatchEvent(new KeyboardEvent("keydown", { key: pressed, bubbles: true })) })
 const save = (container: HTMLElement) => click(byTestId(container, "credentials-save")!)
+
+test.each([true, false])("changing local use saves the opposite of lend-only %p at the listed revision", async (lendOnly) => {
+  const { sent, container, reloads } = await pools(listed({ credentials: [credential(WORK, { lend_only: lendOnly, takes_lend_only: !lendOnly })] }))
+  const box = byTestId(container, "pool-use-here")!
+  expect(box.getAttribute("aria-checked")).toBe(String(!lendOnly))
+  await click(box)
+  expect(sent).toEqual([{ method: "PATCH", path: providerCredentialsPath(SELF_NODE, "anthropic"), match: `"${REVISION}"`, body: { lend_only: { [WORK]: !lendOnly } } }])
+  expect(reloads()).toBe(1)
+})
+
+test("unsaved credentials have a fixed checkbox, borrowed and remote credentials have none", async () => {
+  const { container } = await pools(listed())
+  const boxes = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="pool-use-here"]')]
+  expect(boxes).toHaveLength(2)
+  expect(boxes[0]!.disabled).toBe(true)
+  expect(boxes[0]!.parentElement!.textContent).toContain(NOT_SAVED_HERE)
+  const remote = await pools(listed(), {}, testNodeId("gpu"))
+  expect(byTestId(remote.container, "pool-use-here")).toBeNull()
+})
+
+test("rapid clicks on a named hub-use checkbox send a single PATCH", async () => {
+  let release = () => {}
+  const { container, sent } = await pools(listed({ credentials: [credential(WORK, { takes_lend_only: true })] }), { gate: new Promise<void>((resolve) => { release = resolve }) })
+  const box = byTestId(container, "pool-use-here") as HTMLButtonElement
+  expect(box.getAttribute("aria-label")).toBe(useOnHubLabel(WORK))
+  await act(async () => { box.click(); box.click() })
+  expect(box.disabled).toBe(true)
+  expect(sent.map((request) => request.method)).toEqual(["PATCH"])
+  await act(async () => release())
+  expect(box.disabled).toBe(false)
+})
+
+test("a stale local use change reloads credentials and says they changed", async () => {
+  const { container, reloads } = await pools(listed({ credentials: [credential(WORK, { takes_lend_only: true })] }), { status: STALE_STATUS })
+  await click(byTestId(container, "pool-use-here")!)
+  expect(reloads()).toBe(1)
+  expect(byTestId(container, "credentials-conflict")?.textContent).toContain(STALE_CREDENTIALS)
+})
 
 test("a card says which credential comes next, how Auto chooses, and marks both thresholds on each bar", async () => {
   const { container } = await pools(listed())

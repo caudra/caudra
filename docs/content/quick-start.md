@@ -120,6 +120,22 @@ Type what you want done and press Enter. These are worth knowing on day one:
 - **Help.** `F1` lists every keybinding, and `/` filters the list. Or see [Keybindings](/docs/keybindings/).
 - **These docs.** `/docs` opens this manual inside Caudra, for the version you run, and `/` searches every page. The agent reads the same pages through the [`caudra-docs` skill](/docs/skills/#caudra-docs).
 
+## Use Caudra in your browser
+
+Caudra also runs as a web server on your machine, with the same sessions in a browser:
+
+```bash
+cd ~/code/my-app
+caudra serve
+```
+
+1. The terminal shows a sign-in link and opens it in your browser, which signs in. Over SSH, forward the port with `ssh -L 22837:127.0.0.1:22837 <host>` and open the link on your own computer.
+2. The first time, the server adds the folder you started it in as a project. To add another, select **Add a project folder** under **Getting started** on Home and pick a folder.
+3. When the default model has no credential, select **Connect a model provider** and sign in or paste a key.
+4. Type a prompt in the box under the heading and press Enter.
+
+In the TUI, `/web` opens the web UI in your browser, and starts the server first when none runs. See [Web server](/docs/serve/) for the terminal's keys, other devices, and everything the web UI does.
+
 ## Default model (optional)
 
 ```toml
@@ -132,7 +148,7 @@ Without it, Caudra remembers the last model you used in each mode. Pick a strong
 
 With nothing remembered and no `default_model`, Caudra opens on the default model of the first signed-in built-in provider. When no built-in provider is signed in, it opens on a model of a [custom provider](/docs/providers/#providers-toml) with a usable credential or one that needs no key. Custom providers go in slug order. Within one, Caudra tries its own `default_model` first, then its `models` entries in file order, then the models that `discover_models` found. Among the entries and found models, those that match its `best` prefixes go first. `allowed_models` and `excluded_models` still apply.
 
-Caudra keeps no copy of a provider's model list between runs. So a model that should be the default while its server is down needs a `models` entry. When `caudra acp` or the experimental [`caudra serve`](/docs/serve/) started on a model with no credential, and discovery then lists a model that has one, new sessions open on that model, and editors get [`_caudra/models/changed`](/docs/acp/#model-catalog).
+Caudra keeps no copy of a provider's model list between runs. So a model that should be the default while its server is down needs a `models` entry. When `caudra acp` or [`caudra serve`](/docs/serve/) started on a model with no credential, and discovery then lists a model that has one, new sessions open on that model, and editors get [`_caudra/models/changed`](/docs/acp/#model-catalog).
 
 Settings live in `caudra.toml` (Windows: `%APPDATA%\caudra\caudra.toml`) and need no Lua. Lua plugins and agent messaging are experimental and stay off until you turn them on in the global file. See [Experimental features](/docs/configuration/#experimental-features).
 

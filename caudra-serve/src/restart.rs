@@ -5,21 +5,20 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use futures_lite::future::Boxed;
 use http::StatusCode;
+use tokio_util::sync::CancellationToken;
 
+use crate::StopCause;
 use crate::routes::AppState;
 
 pub(crate) const RESTART_PATH: &str = "/api/restart";
 pub(crate) const CANNOT_RESTART: &str =
     "This server cannot restart itself. Stop it and start it again.";
 pub(crate) const ALREADY_STOPPING: &str = "The server is already stopping.";
+const API_SOURCE: &str = "api";
 
 /// Why the binary a restart would start does not run, `Ok` when it does.
 pub type BinaryCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
-/// Asks on the server's terminal whether a Ctrl+C restarts it: `true` to
-/// restart, `false` to stop.
-pub type RestartQuestion = Arc<dyn Fn() -> Boxed<bool> + Send + Sync>;
 
 /// How a server restarts in place once it stopped.
 #[derive(Clone)]
@@ -27,38 +26,47 @@ pub struct Restarts {
     /// Runs before the server stops for a restart, which it refuses when
     /// the binary does not run, so the server keeps serving instead.
     pub check: BinaryCheck,
-    /// `None` without a terminal to ask on, where Ctrl+C only stops.
-    pub ask: Option<RestartQuestion>,
 }
 
-impl Restarts {
-    pub(crate) async fn checked(&self) -> Result<(), String> {
-        let check = Arc::clone(&self.check);
-        tokio::task::spawn_blocking(move || check())
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()))
+/// Checks the binary, then stops the server for a restart in place, or
+/// says why it keeps serving instead. Blocks while the check runs.
+pub(crate) fn restart_in_place(
+    restarts: Option<&Restarts>,
+    stop: &CancellationToken,
+    cause: &StopCause,
+    source: &str,
+) -> Result<(), String> {
+    let restarts = restarts.ok_or(CANNOT_RESTART)?;
+    if stop.is_cancelled() {
+        return Err(ALREADY_STOPPING.to_owned());
     }
+    (restarts.check)().inspect_err(|reason| {
+        tracing::warn!(%reason, source, "refused a restart, as the binary does not run");
+    })?;
+    if !cause.restart() {
+        return Err(ALREADY_STOPPING.to_owned());
+    }
+    tracing::info!(source, "restart requested");
+    stop.cancel();
+    Ok(())
 }
 
-/// Checks the binary, then stops the server for a restart in place,
-/// answering `202 Accepted` before it winds down.
+/// [`restart_in_place`], answering `202 Accepted` before the server winds
+/// down.
 pub(crate) async fn restart(State(state): State<Arc<AppState>>) -> Response {
-    let Some(restarts) = &state.restarts else {
-        return (StatusCode::CONFLICT, CANNOT_RESTART).into_response();
-    };
-    if state.stop.is_cancelled() {
-        return (StatusCode::CONFLICT, ALREADY_STOPPING).into_response();
+    let restarting = tokio::task::spawn_blocking(move || {
+        restart_in_place(
+            state.restarts.as_ref(),
+            &state.stop,
+            &state.cause,
+            API_SOURCE,
+        )
+    });
+    match restarting.await {
+        Ok(Ok(())) => StatusCode::ACCEPTED.into_response(),
+        Ok(Err(reason)) => (StatusCode::CONFLICT, reason).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
-    if let Err(reason) = restarts.checked().await {
-        tracing::warn!(%reason, "refused a restart, as the binary does not run");
-        return (StatusCode::CONFLICT, reason).into_response();
-    }
-    if !state.cause.restart() {
-        return (StatusCode::CONFLICT, ALREADY_STOPPING).into_response();
-    }
-    tracing::info!(source = "api", "restart requested");
-    state.stop.cancel();
-    StatusCode::ACCEPTED.into_response()
 }
 
 #[cfg(test)]
@@ -79,7 +87,6 @@ mod tests {
         Access {
             restarts: check.map(|check| Restarts {
                 check: Arc::new(move || check.map_err(str::to_owned)),
-                ask: None,
             }),
             ..Access::default()
         }

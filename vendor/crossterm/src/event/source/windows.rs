@@ -184,6 +184,14 @@ impl EventSource for WindowsEventSource {
         }
     }
 
+    fn set_program_status_query(&mut self, enabled: bool) {
+        self.parser.set_program_status_query(enabled);
+    }
+
+    fn reads_terminal_replies(&self) -> bool {
+        self.vt_input_enabled
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.poll.waker()

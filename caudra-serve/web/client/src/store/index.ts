@@ -13,9 +13,13 @@ import type { CredentialsClient } from "@/credentials/fleet"
 import { hubCredentialsClient, type HubCredentialsClient } from "@/hub-credentials/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
 import { mcpClient, type McpClient } from "@/mcp-servers/api"
+import { memoryClient, type MemoryClient } from "@/memory/api"
 import { modelsClient, type ModelsClient } from "@/models/api"
 import { usageClient, type UsageClient } from "@/usage/api"
+import { speedClient } from "@/speed/api"
+import { efficiencyClient, type EfficiencyClient } from "@/efficiency/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
+import { createSetupSlice, type SetupState } from "@/store/setup"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createActivitySlice, type ActivitySourcesState } from "@/store/activity"
@@ -32,7 +36,9 @@ import { createControlsSlice, type ControlsState } from "@/store/controls"
 import { createConnectSlice, type ConnectState, type PageLocation } from "@/store/connect"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
+import { createHubProjectsSlice, type HubProjectsState } from "@/store/hub-projects"
 import { createInboxSlice, type InboxState } from "@/store/inbox"
+import { createMessagingSlice, type MessagingState } from "@/store/messaging"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
@@ -66,6 +72,7 @@ export * from "@/store/composer"
 export * from "@/store/controls"
 export * from "@/store/devices"
 export * from "@/store/docs"
+export * from "@/store/hub-projects"
 export * from "@/store/inbox"
 export * from "@/store/nodes"
 export * from "@/store/notifications"
@@ -87,6 +94,7 @@ export * from "@/store/webhooks"
  * browsers signed in, the nodes linked, the hub's webhook tokens, and the
  * mail waiting on its owner. */
 export type AppState = ShellState &
+  SetupState &
   ActivitySourcesState &
   AppsState &
   BoardState &
@@ -111,11 +119,13 @@ export type AppState = ShellState &
   IntegrationsState &
   IntelState &
   DocsState &
+  HubProjectsState &
   NodesState &
   NotificationsState &
   OfflineState &
   WebhooksState &
   WatchState &
+  MessagingState &
   InboxState & {
     credentialsClient: CredentialsClient
     credentialsWriter: CredentialsWriter
@@ -126,8 +136,11 @@ export type AppState = ShellState &
     mcpClient: McpClient
     envClient: EnvClient
     libraryClient: LibraryClient
+    memoryClient: MemoryClient
     providersClient: ReturnType<typeof providersClient>
     usageClient: UsageClient
+    speedClient: ReturnType<typeof speedClient>
+    efficiencyClient: EfficiencyClient
   }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
@@ -168,9 +181,13 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     mcpClient: mcpClient(deps.fetch, deps.storage),
     envClient: envClient(deps.fetch, deps.storage),
     libraryClient: libraryClient(deps.fetch, deps.storage),
+    memoryClient: memoryClient(deps.fetch, deps.storage),
     providersClient: providersClient(deps.fetch, deps.storage),
     usageClient: usageClient(deps.fetch, deps.storage),
+    speedClient: speedClient(deps.fetch, deps.storage),
+    efficiencyClient: efficiencyClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
+    ...createSetupSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
     ...createAppsSlice(deps.fetch, deps.storage)(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
@@ -193,6 +210,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage, deps.beforeSignOut)(...slice),
     ...createDocsSlice(deps.fetch, deps.storage)(...slice),
+    ...createHubProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntegrationsSlice(deps.fetch, deps.storage)(...slice),
     ...createIntelSlice(deps.storage)(...slice),
     ...createNodesSlice(deps.fetch, deps.storage)(...slice),
@@ -200,6 +218,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createOfflineSlice(deps.snapshotCache)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
     ...createInboxSlice(deps.fetch, deps.storage)(...slice),
+    ...createMessagingSlice(deps.fetch, deps.storage)(...slice),
     ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
@@ -234,7 +253,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
-      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
+      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
     }
   })
   return store

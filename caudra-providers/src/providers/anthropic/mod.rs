@@ -928,6 +928,7 @@ impl Anthropic {
 
         if status == STATUS_OK {
             let quota = quota::from_anthropic_headers(response.headers());
+            event_tx.send_async(ProviderEvent::ResponseHead).await?;
             let mut streamed = parse_sse_inner(
                 response,
                 event_tx,
@@ -1361,16 +1362,8 @@ impl Provider for Anthropic {
         })
     }
 
-    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<Vec<QuotaWindow>>, AgentError>> {
-        Box::pin(async move {
-            Ok(self.usage_without_plan().await?.map(|usage| {
-                usage
-                    .limits
-                    .iter()
-                    .filter_map(UsageLimit::quota_window)
-                    .collect()
-            }))
-        })
+    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
+        Box::pin(self.usage_without_plan())
     }
 
     fn adjust_model(&self, model: &mut Model) {
@@ -1936,6 +1929,7 @@ mod tests {
                 output: 0,
                 cache_creation: 0,
                 cache_read: 150_000,
+                reasoning: 0,
             }
         );
     }
@@ -2146,7 +2140,8 @@ data: {\"type\":\"message_stop\"}\n";
                     input: 42,
                     output: 10,
                     cache_creation: 5,
-                    cache_read: 8
+                    cache_read: 8,
+                    reasoning: 0,
                 }
             );
             assert!(

@@ -9,7 +9,8 @@ import { promisify } from "node:util"
 import { SELF_NODE } from "../client/src/lib/node"
 import { testNodeId } from "../client/src/test/ids"
 import { authPath, mcpPath, serverPath } from "../client/src/mcp-servers/api"
-import { assignedTo, EDIT, HUB_MCP_WORDS, HUB_REMOVE_DETAIL, NODES_ONLY, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, THIS_HUB_ITSELF, timeoutText, unlendableText } from "../client/src/mcp-servers/text"
+import { usedBy } from "../client/src/hub-credentials/text"
+import { EDIT, HUB_MCP_WORDS, HUB_REMOVE_DETAIL, NODES_ONLY, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, timeoutText, unlendableText } from "../client/src/mcp-servers/text"
 import { loggedSince } from "./actions"
 import { openServerPage } from "./settings"
 
@@ -271,7 +272,7 @@ test("the hub's MCP page assigns a server to two nodes, warns they share its sig
 
   await expect(local.getByTestId("hub-mcp-unlendable")).toBeVisible()
   await expect(local.getByTestId("manage-nodes")).toHaveCount(0)
-  await expect(wiki.getByTestId("hub-mcp-assigned")).toContainText("Assigned to no node")
+  await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(usedBy(null, []))
 
   await wiki.getByTestId("manage-nodes").click()
   const dialog = page.getByTestId("manage-nodes-dialog")
@@ -283,7 +284,7 @@ test("the hub's MCP page assigns a server to two nodes, warns they share its sig
   await dialog.getByTestId("manage-nodes-save").click()
   await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText("2 assigned")
   await dialog.getByTestId("manage-nodes-done").click()
-  await expect(wiki.getByTestId("hub-mcp-assigned")).toContainText("Assigned to gpu, nas")
+  await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(usedBy(false, ["gpu", "nas"]))
   await expect(wiki.getByTestId("hub-mcp-shared")).toHaveText(SHARED_IDENTITY)
   await expect(wiki.getByTestId("manage-nodes")).toBeFocused()
 
@@ -294,7 +295,7 @@ test("the hub's MCP page assigns a server to two nodes, warns they share its sig
   await dialog.getByTestId("manage-nodes-save").click()
   await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText("1 removed")
   await dialog.getByTestId("manage-nodes-done").click()
-  await expect(wiki.getByTestId("hub-mcp-assigned")).toContainText("Assigned to gpu")
+  await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(usedBy(false, ["gpu"]))
   await expect(wiki.getByTestId("hub-mcp-shared")).toHaveCount(0)
 
   expect(posts).toEqual([
@@ -319,7 +320,7 @@ test("the hub's MCP page adds its own server, turns it off and on, edits it, and
     await expect(main.getByTestId("mcp-notice")).toContainText("Saved wiki.")
     const card = main.locator('[data-testid="hub-mcp-server"][data-server="wiki"]')
     await expect(card.getByTestId("mcp-url-shown")).toHaveText("https://mcp.example.com/mcp")
-    await expect(card.getByTestId("hub-mcp-assigned")).toHaveText(assignedTo([THIS_HUB_ITSELF]))
+    await expect(card.getByTestId("hub-mcp-assigned")).toHaveText(usedBy(true, []))
     await expect(card.getByTestId("manage-nodes")).toBeVisible()
 
     await card.getByTestId("mcp-switch").click()
@@ -404,7 +405,7 @@ test("a server turned off for this hub goes to a node through Manage nodes, and 
     expect(await readFile(file, "utf8")).toContain("enabled = false")
     await expect(wiki.getByTestId("mcp-off")).toHaveText(NODES_ONLY)
     await expect(wiki.getByTestId("mcp-switch")).toHaveAttribute("aria-checked", "false")
-    await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(assignedTo(["gpu"]))
+    await expect(wiki.getByTestId("hub-mcp-assigned")).toHaveText(usedBy(false, ["gpu"]))
 
     await local.getByTestId("manage-nodes").click()
     await expect(dialog.getByTestId("manage-nodes-hub").getByRole("checkbox")).toBeEnabled()

@@ -271,7 +271,7 @@ pub use components::link_modal::{
 pub use event_loop::{
     Access, AttachLister, CommissionDesk, DeskError, EventLoopParams, LinkCommand, LinkControl,
     LinkedTabs, ModelsListed, OwnerCommission, ServerMover, SessionAddress, SettingsReloader,
-    TabAttacher, TabHandoff, TabOpener,
+    TabAttacher, TabHandoff, TabOpener, WebOpener,
 };
 
 pub struct SessionTab {

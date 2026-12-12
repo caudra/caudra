@@ -1266,6 +1266,20 @@ pub struct CredentialStatus {
 }
 
 impl CredentialStatus {
+    /// Whether this process asks the provider for its quota: a subscription
+    /// signed in here, which a Copilot token is as much as a login. A hub
+    /// reads the credentials it lends.
+    pub fn reads_own_quota(&self) -> bool {
+        self.billing == Billing::Subscription
+            && !matches!(
+                self.kind,
+                CredentialKind::HubSubscription
+                    | CredentialKind::HubKey
+                    | CredentialKind::HubUnreachable
+                    | CredentialKind::SignedOut
+            )
+    }
+
     /// The saved selection that pins it: a hub's credential by its hub and the
     /// hub's own name, which keep naming it whatever name the pool gives it.
     pub fn pin(&self) -> Option<SavedSelection> {
@@ -1490,13 +1504,13 @@ pub fn report_reading_to_hub(provider: &str, credential: &str) -> Result<(), Age
     Ok(())
 }
 
-/// Asks the provider for the quota windows of `credential` alone, outside
+/// Asks the provider for the usage limits of `credential` alone, outside
 /// every pool, so nothing it answers reaches switching or persisted health.
 /// `None` when the provider reports no quota.
 pub async fn fetch_quota(
     credential: &ResolvedCredential,
     timeouts: Timeouts,
-) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+) -> Result<Option<ProviderUsage>, AgentError> {
     create_for_credential(&credential.id.provider, credential, timeouts, &current())?
         .fetch_quota()
         .await

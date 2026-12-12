@@ -5,12 +5,15 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use caudra_config::{AgentConfig, CompactionBuffer, MemoryConfig, ProfileToolPolicy};
+use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
-use caudra_providers::{AgentError, Message, Model, ModelPurpose, RequestOptions, ThinkingConfig};
+use caudra_providers::{
+    AgentError, ContentBlock, Message, Model, ModelPurpose, ReasoningTransport, RequestOptions,
+    ThinkingConfig,
+};
 use caudra_storage::id::SessionRef;
 use caudra_storage::media::MediaStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -28,20 +31,22 @@ use crate::cancel::CancelToken;
 use crate::code::CodeSession;
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
-    ContextReadiness, ContextSnapshot, MainPrefix,
+    ContextReadiness, ContextSnapshot, MainPrefix, RequestPrefix,
 };
 use crate::mcp::config::McpServerStatus;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::prompt_preamble;
 use crate::memory::baseline::MemoryBaseline;
-use crate::memory::global::GlobalMemory;
+use crate::memory::collections::Collections;
 use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
+use crate::projects;
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile, TaskProfileBindings};
 use crate::session::control::SessionSettings;
 use crate::template::{self, Vars};
 use crate::tools::execution::{configure_declared, execution_slots};
+use crate::tools::native::memory::{SHARED_RULE_OWNER, folder_rules};
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{
     DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolDefinitions, ToolFilter,
@@ -68,7 +73,6 @@ pub struct PreparedContext<'a> {
     tools: Cow<'a, Value>,
     messages: Cow<'a, [Message]>,
     cwd: PathBuf,
-    memory: MemoryConfig,
     inventory: ContextInventory,
 }
 
@@ -83,7 +87,6 @@ impl PreparedContext<'_> {
             tools: Cow::Owned(self.tools.into_owned()),
             messages: Cow::Owned(self.messages.into_owned()),
             cwd: self.cwd,
-            memory: self.memory,
             inventory: self.inventory,
         }
     }
@@ -103,7 +106,7 @@ impl PreparedContext<'_> {
     /// Reads the project's memory and counts the request.
     fn counted(self) -> (ContextPublisher, ContextSnapshot) {
         let mut inventory = self.inventory;
-        inventory.memory = ContextMemoryInventory::at(&self.cwd, &self.memory);
+        inventory.memory = ContextMemoryInventory::at(&self.cwd);
         let snapshot = ContextSnapshot::capture(ContextCapture {
             readiness: ContextReadiness::PreparedNextRequest,
             mode: &self.mode,
@@ -423,6 +426,11 @@ impl TurnAssembler {
         &self.context_options
     }
 
+    /// What the session's last main request sent, while a run has bound one.
+    pub fn last_request(&self) -> Option<Arc<RequestPrefix>> {
+        self.main_prefix.as_ref().and_then(|slot| slot.load_full())
+    }
+
     pub fn loaded_instructions(&self) -> &agent::LoadedInstructions {
         self.instructions.loaded()
     }
@@ -431,8 +439,20 @@ impl TurnAssembler {
         self.memory.store()
     }
 
-    pub fn memory_global(&self) -> &GlobalMemory {
-        self.memory.global()
+    pub fn memory_collections(&self) -> &Collections {
+        self.memory.collections()
+    }
+
+    /// Lets the tools work without asking in the folders of the shared
+    /// collections the session sees now, once they are no longer `before`:
+    /// a collection it stopped seeing loses its grant.
+    fn regrant_memory_folders(&self, before: &[PathBuf]) {
+        let now = self.memory.collections().shared_dirs();
+        if now != before {
+            self.base
+                .permissions
+                .replace_plugin_rules(SHARED_RULE_OWNER, folder_rules(now));
+        }
     }
 
     pub fn mode(&self) -> Arc<AgentMode> {
@@ -546,6 +566,7 @@ impl TurnAssembler {
     pub async fn initialize(&mut self, history: &mut History) -> Result<(), AgentError> {
         let instructions = self.read_instructions().await;
         self.instructions = InstructionBaseline::adopt(instructions, history.epoch());
+        self.resolve_project().await;
         self.memory = self.open_memory(history).await;
         if let Some(outputs) = &self.base.tool_output_store {
             history
@@ -672,7 +693,8 @@ impl TurnAssembler {
 
     /// The prefix of the turn whose last input is `inputs`'s, on `route`:
     /// instructions and memory as they stand, the prompt slots collected now,
-    /// and the cached prefix kept unless it went stale.
+    /// and the cached prefix kept unless it went stale or the memory view was
+    /// taken again.
     pub async fn prepare(
         &mut self,
         history: &History,
@@ -701,22 +723,28 @@ impl TurnAssembler {
         let rebuild = self.surface.stale(
             &key,
             epoch,
-            route
-                .effective
-                .provider
-                .prompt_cache_ttl(&route.effective.model),
+            rebuild_after(
+                history.as_slice(),
+                route
+                    .effective
+                    .provider
+                    .prompt_cache_ttl(&route.effective.model),
+            ),
             Instant::now(),
         );
+        let origin = self.base.session_id.clone();
+        let shared_dirs = self.memory.collections().shared_dirs();
+        let memory = self
+            .memory
+            .refresh(history, origin.as_ref().map(SessionRef::as_str), rebuild)
+            .await;
+        let rebuild = rebuild || memory.retaken;
         let instructions = if rebuild {
             self.instructions.rebase(current, epoch)
         } else {
             self.instructions.drift(current, epoch)
         };
-        let origin = self.base.session_id.clone();
-        let memory = self
-            .memory
-            .refresh(history, origin.as_ref().map(SessionRef::as_str), rebuild)
-            .await;
+        self.regrant_memory_folders(&shared_dirs);
         self.install(mode, plan, &thinking, &route);
         for input in inputs.iter_mut() {
             if let Some(prompt) = &input.prompt {
@@ -765,7 +793,7 @@ impl TurnAssembler {
             system,
             options,
             instructions: instructions.filter(|_| !custom),
-            memory: memory.filter(|_| !custom),
+            memory: memory.notice.filter(|_| !custom),
             configuration,
             tool_filter,
             slots,
@@ -791,7 +819,7 @@ impl TurnAssembler {
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();
         let memory_store = self.memory.store().cloned();
-        let recall_collections = self.memory.global().for_decisions().cloned().collect();
+        let recall_collections = self.memory.collections().for_decisions().cloned().collect();
         let mcp = self.mcp.clone();
         let local_tools = Arc::clone(&self.local_tools);
         let main_prefix = self.main_prefix.clone();
@@ -976,9 +1004,25 @@ impl TurnAssembler {
             tools: Cow::Borrowed(&self.tools),
             messages,
             cwd: PathBuf::from(self.cwd()),
-            memory: self.base.config.memory.clone(),
             inventory,
         })
+    }
+
+    /// Resolves the project of the folder the session works in, so the
+    /// registry knows the folder before anything asks.
+    async fn resolve_project(&self) {
+        let Some(state) = self
+            .base
+            .tool_output_store
+            .as_deref()
+            .map(ToolOutputStore::state_dir)
+            .cloned()
+        else {
+            return;
+        };
+        let config = self.base.config.projects;
+        let cwd = PathBuf::from(self.cwd());
+        smol::unblock(move || projects::resolve_session(&state, &config, &cwd)).await;
     }
 
     async fn open_memory(&self, history: &History) -> MemoryBaseline {
@@ -1043,11 +1087,13 @@ impl ContextRefresh for TurnAssembler {
                 crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
                 crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
             );
+            let shared_dirs = self.memory.collections().shared_dirs();
             let mut memory = self.memory.clone();
             let origin = self.base.session_id.clone();
             let memory_notice = memory
                 .refresh(history, origin.as_ref().map(SessionRef::as_str), true)
                 .await
+                .notice
                 .or_else(|| {
                     restored_notice(
                         history,
@@ -1129,11 +1175,12 @@ impl ContextRefresh for TurnAssembler {
                 loaded_instructions: instructions.loaded().clone(),
                 task_environment: vars.clone(),
                 memory_store: memory.store().cloned(),
-                recall_collections: memory.global().for_decisions().cloned().collect(),
+                recall_collections: memory.collections().for_decisions().cloned().collect(),
             };
             self.base.task_environment = vars;
             self.instructions = instructions;
             self.memory = memory;
+            self.regrant_memory_folders(&shared_dirs);
             self.tools = tools;
             self.hosted = definitions.hosted;
             self.mcp = self
@@ -1305,15 +1352,39 @@ fn config_error(message: String) -> AgentError {
     AgentError::Config { message }
 }
 
+/// How long the prefix may sit unused before the next turn rebuilds it, as
+/// the cache is cold by then. Not while `history` holds Anthropic thinking:
+/// Anthropic signs each block over the prefix before it, so a rebuilt system
+/// prompt would cost the model every earlier block, while a kept one only
+/// costs the cache that expired anyway.
+fn rebuild_after(history: &[Message], cache_ttl: Option<Duration>) -> Option<Duration> {
+    cache_ttl.filter(|_| !binds_thinking(history))
+}
+
+fn binds_thinking(history: &[Message]) -> bool {
+    history.iter().any(|message| {
+        message
+            .reasoning_source
+            .as_ref()
+            .is_some_and(|source| source.transport == ReasoningTransport::AnthropicMessages)
+            && message.content.iter().any(ContentBlock::is_thinking)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use caudra_providers::ModelPurpose;
+    use caudra_providers::{
+        ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, Role,
+    };
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{framed_system, model_purpose, refreshed_environment, restored_notice, tool_names};
+    use super::{
+        Duration, framed_system, model_purpose, rebuild_after, refreshed_environment,
+        restored_notice, tool_names,
+    };
     use crate::template::{self, Vars};
     use crate::{AgentMode, History, Message};
 
@@ -1323,6 +1394,41 @@ mod tests {
     const SESSION_PLATFORM: &str = "session-os";
     const SCRATCH: &str = "session-specific scratch";
     const PLAN_FILE: &str = "plan.md";
+    const CACHE_TTL: Duration = Duration::from_secs(300);
+    const REASONING_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const THOUGHT: &str = "thought";
+    const SIGNATURE: &str = "signature";
+    const REPLY: &str = "reply";
+
+    fn reply(transport: ReasoningTransport, thought: bool) -> Message {
+        let mut content = vec![ContentBlock::Text { text: REPLY.into() }];
+        if thought {
+            content.insert(
+                0,
+                ContentBlock::thinking(THOUGHT.into(), Some(SIGNATURE.into())),
+            );
+        }
+        Message {
+            role: Role::Assistant,
+            content,
+            reasoning_source: Some(ReasoningSource::new(
+                &Model::from_spec(REASONING_MODEL).unwrap(),
+                transport,
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test_case(vec![], Some(CACHE_TTL) ; "no_replies")]
+    #[test_case(vec![reply(ReasoningTransport::AnthropicMessages, false)], Some(CACHE_TTL) ; "anthropic_reply_without_thinking")]
+    #[test_case(vec![reply(ReasoningTransport::OpenAiResponses, true)], Some(CACHE_TTL) ; "openai_reasoning")]
+    #[test_case(vec![reply(ReasoningTransport::AnthropicMessages, true)], None ; "signed_anthropic_thinking")]
+    fn an_expired_cache_rebuilds_the_prefix_unless_thinking_is_bound_to_it(
+        history: Vec<Message>,
+        expected: Option<Duration>,
+    ) {
+        assert_eq!(rebuild_after(&history, Some(CACHE_TTL)), expected);
+    }
 
     #[test_case(None, None, "built"; "built_prompt")]
     #[test_case(Some("override"), None, "override"; "override_is_exact")]

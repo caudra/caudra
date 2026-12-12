@@ -195,7 +195,7 @@ pub struct Cli {
     #[arg(long)]
     pub exit_on_done: bool,
 
-    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs [experimental] serve and a server running on this machine with this state directory
+    /// Open the session another node runs, addressed as <node>/<session>, in a tab of its own; repeat for more. Needs a server running on this machine with this state directory
     #[arg(
         long,
         value_name = "NODE/SESSION",
@@ -204,7 +204,7 @@ pub struct Cli {
     )]
     pub attach: Vec<SessionAddress>,
 
-    /// Give the initial session this messaging name instead of a generated one; a new session also takes it as its title
+    /// Give the initial session this messaging name instead of one derived from its title or worktree; `peer_` is added when missing, and a new session also takes the name as its title
     #[arg(long, value_name = "NAME", value_parser = parse_handle, conflicts_with = "print")]
     pub name: Option<String>,
 
@@ -339,12 +339,7 @@ impl Cli {
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::AgentMessaging))
             })
-            .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
-            .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
-            .mut_subcommand("link", |command| command.hide(off(Feature::Serve)))
-            .mut_subcommand("connect", |command| {
-                command.hide(off(Feature::Serve) || off(Feature::Connect))
-            })
+            .mut_subcommand("connect", |command| command.hide(off(Feature::Connect)))
     }
 
     pub fn validate(self) -> Result<Self, CliError> {
@@ -435,10 +430,32 @@ fn parse_bind(value: &str) -> Result<IpAddr, String> {
     }
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, PartialEq, Eq, Subcommand)]
 pub enum ModelsAction {
     /// Fetch and verify model updates now, even when automatic refresh is disabled
     Refresh,
+    /// Show measured inference speeds by endpoint
+    #[command(args_conflicts_with_subcommands = true)]
+    Speed {
+        /// Print the estimates and fitted parameters as JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<SpeedAction>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq, Subcommand)]
+pub enum SpeedAction {
+    /// Delete speed measurements for one endpoint or all endpoints
+    #[command(group(ArgGroup::new("target").required(true).args(["endpoint_id", "all"])))]
+    Reset {
+        /// ID shown by `caudra models speed`
+        endpoint_id: Option<i64>,
+        /// Delete measurements for all endpoints
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -448,7 +465,7 @@ pub enum Command {
         #[command(subcommand)]
         action: AuthAction,
     },
-    /// List available models or refresh the signed model file
+    /// List models, refresh the model file, or inspect inference speeds
     Models {
         #[command(subcommand)]
         action: Option<ModelsAction>,
@@ -519,13 +536,16 @@ pub enum Command {
         /// Do not mint or print a sign-in link at startup
         #[arg(long)]
         no_startup_link: bool,
+        /// Do not open the sign-in link in a browser at startup
+        #[arg(long)]
+        no_open: bool,
     },
     /// Serve this machine's sessions, files, and terminals to the hubs it
     /// paired with, until stopped
     ///
-    /// It runs without a terminal. It needs [experimental] serve = true in
-    /// caudra.toml, and [link] auto_local = false unless this machine runs
-    /// caudra serve, which it otherwise also dials and waits for. Neither
+    /// It runs without a terminal. It needs [link] auto_local = false in
+    /// caudra.toml unless this machine runs caudra serve, which it otherwise
+    /// also dials and waits for. Neither
     /// the state directory nor its parents may be writable by your group or
     /// by others. It prints "Caudra node ready" once it starts, and stops on
     /// SIGINT or SIGTERM
@@ -697,10 +717,21 @@ pub enum Command {
         #[command(subcommand)]
         action: CommissionAction,
     },
-    /// Share global memory collections between this machine and its hub or nodes (experimental)
+    /// List the shared memory collections this machine syncs with its hub or nodes (experimental)
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
+    },
+    /// Show which project a folder belongs to, or manage this machine's project registry
+    Project {
+        /// Use this directory instead of the working directory
+        #[arg(long, global = true, value_name = "DIR", default_value = ".")]
+        path: PathBuf,
+        /// Print the result as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<ProjectAction>,
     },
     /// Manage the built-in browser of caudra serve
     Browser {
@@ -1619,44 +1650,47 @@ pub enum ConnectAction {
     },
 }
 
-#[derive(Subcommand, Debug, PartialEq, Eq)]
-pub enum MemoryAction {
-    /// List the collections this machine shares with nodes, accepted from
-    /// hubs, or is offered, or change which of them sync
-    Collections {
-        #[command(subcommand)]
-        action: Option<CollectionsAction>,
+#[derive(Subcommand)]
+pub enum ProjectAction {
+    /// Resolve the folder and show its project or suggested matches
+    Show,
+    /// List projects, their local folders, and folders still waiting for a match
+    List,
+    /// Confirm the folder belongs to a project, by id or unique name
+    Bind {
+        project: String,
+        /// Write .caudra/project.toml in the checkout so other clones can identify the project
+        #[arg(long)]
+        marker: bool,
+        /// Replace a conflicting project marker
+        #[arg(long, requires = "marker")]
+        force: bool,
+    },
+    /// Refuse all project matches for this folder until an explicit bind
+    Unbind,
+    /// Edit the bound project's name, description, or both
+    Rename {
+        #[arg(required_unless_present = "description")]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Merge one project into another, keeping the old id as an alias
+    Merge {
+        from: String,
+        into: String,
+        /// Confirm the merge without prompting
+        #[arg(long)]
+        yes: bool,
     },
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
-pub enum CollectionsAction {
-    /// On a node: sync a collection the hub shares into this machine's
-    /// collection of the same name. Notes already in that collection go to
-    /// the hub and its other nodes
-    Accept {
-        collection: String,
-        /// The hub's id or label, as caudra link list prints it. Needed
-        /// only when more than one hub could offer the collection
-        #[arg(long)]
-        hub: Option<String>,
-    },
-    /// On a node: stop syncing a collection. Its notes stay
-    Leave { collection: String },
-    /// On a hub: share a collection with a paired node, which syncs it once
-    /// it accepts it
-    Share {
-        collection: String,
-        /// The node's id, as caudra serve nodes list prints it
-        node: String,
-    },
-    /// On a hub: stop sharing a collection with a node. The node keeps its
-    /// copy
-    Unshare {
-        collection: String,
-        /// The node's id, as caudra serve nodes list prints it
-        node: String,
-    },
+pub enum MemoryAction {
+    /// List the collections this machine shares with nodes, with each
+    /// node, the collections it mirrors from hubs, with each hub, and the
+    /// collections its hub refused to create, with the reason
+    Collections,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -1664,7 +1698,7 @@ pub enum NodesAction {
     /// List every paired node and each process of this machine linked now
     List,
     /// Grant a node exactly the scopes named, among sessions, workbench, terminal, browser,
-    /// mail, mail:wake, and memory
+    /// mail, mail:wake, memory, and mail:control
     Grant {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
@@ -2252,7 +2286,6 @@ mod tests {
     const LEGACY_NODE_ID: &str = "-AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
-    const COLLECTION: &str = "team";
     const PROFILE: &str = "work";
     const PROJECT_DIR: &str = "/work/app";
     const EXTENSION_DIR: &str = "/work/extension";
@@ -2263,7 +2296,7 @@ mod tests {
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
     const MESSAGE_NOT_PARSED: &str = "expected a message subcommand";
-    const MESSAGING_NAME: &str = "ci-watcher";
+    const MESSAGING_NAME: &str = "peer_ci-watcher";
     const MESSAGE_TEXT: &str = "Nightly build failed";
     const SENDER_LABEL: &str = "nightly-ci";
     const GROUP_NAME: &str = "reviewers";
@@ -2326,7 +2359,7 @@ mod tests {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Serve { action: None, bind, port, replace: false, no_startup_link: false }) if bind == ip && port == expected_port
+            Some(Command::Serve { action: None, bind, port, replace: false, no_startup_link: false, no_open: false }) if bind == ip && port == expected_port
         ));
     }
 
@@ -2367,32 +2400,14 @@ mod tests {
         ));
     }
 
-    #[test_case(&["caudra", "memory", "collections"], None ; "list_collections")]
-    #[test_case(
-        &["caudra", "memory", "collections", "accept", COLLECTION, "--hub", HUB],
-        Some(CollectionsAction::Accept { collection: COLLECTION.to_owned(), hub: Some(HUB.to_owned()) }) ;
-        "accept_from_a_named_hub"
-    )]
-    #[test_case(
-        &["caudra", "memory", "collections", "leave", COLLECTION],
-        Some(CollectionsAction::Leave { collection: COLLECTION.to_owned() }) ;
-        "leave"
-    )]
-    #[test_case(
-        &["caudra", "memory", "collections", "share", COLLECTION, NODE_ID],
-        Some(CollectionsAction::Share { collection: COLLECTION.to_owned(), node: NODE_ID.to_owned() }) ;
-        "share_with_a_node"
-    )]
-    #[test_case(
-        &["caudra", "memory", "collections", "unshare", COLLECTION, NODE_ID],
-        Some(CollectionsAction::Unshare { collection: COLLECTION.to_owned(), node: NODE_ID.to_owned() }) ;
-        "unshare_with_a_node"
-    )]
-    fn memory_collection_actions_parse(args: &[&str], expected: Option<CollectionsAction>) {
-        let cli = Cli::try_parse_from(args).unwrap();
+    #[test]
+    fn memory_collections_parses_as_a_list() {
+        let cli = Cli::try_parse_from(["caudra", "memory", "collections"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Memory { action: MemoryAction::Collections { action } }) if action == expected
+            Some(Command::Memory {
+                action: MemoryAction::Collections
+            })
         ));
     }
 
@@ -2911,6 +2926,38 @@ mod tests {
         assert_eq!(cli.model.as_deref(), expected_model);
     }
 
+    #[test_case(&[], None; "list_models")]
+    #[test_case(&["refresh"], Some(ModelsAction::Refresh); "refresh_models")]
+    #[test_case(&["speed"], Some(ModelsAction::Speed { json: false, action: None }); "list_speeds")]
+    #[test_case(&["speed", "--json"], Some(ModelsAction::Speed { json: true, action: None }); "list_speeds_json")]
+    #[test_case(&["speed", "reset", "3"], Some(ModelsAction::Speed { json: false, action: Some(SpeedAction::Reset {endpoint_id: Some(3), all: false}) }); "reset_endpoint")]
+    #[test_case(&["speed", "reset", "--all"], Some(ModelsAction::Speed { json: false, action: Some(SpeedAction::Reset {endpoint_id: None, all: true}) }); "reset_all")]
+    fn models_action(args: &[&str], expected: Option<ModelsAction>) {
+        let cli = Cli::try_parse_from(["caudra", "models"].into_iter().chain(args.iter().copied()))
+            .unwrap();
+        let Some(Command::Models {
+            jobs: false,
+            action,
+        }) = cli.command
+        else {
+            panic!("{MODELS_NOT_PARSED}")
+        };
+        assert_eq!(action, expected);
+    }
+
+    #[test_case(&[], ErrorKind::MissingRequiredArgument; "neither")]
+    #[test_case(&["3", "--all"], ErrorKind::ArgumentConflict; "both")]
+    fn models_speed_reset_requires_one_target(args: &[&str], expected: ErrorKind) {
+        let error = Cli::try_parse_from(
+            ["caudra", "models", "speed", "reset"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), expected);
+    }
+
     #[test]
     fn normalize_tool_name_rejects_unknown() {
         let result = normalize_tool_name("NonExistentTool", &[]);
@@ -2940,20 +2987,18 @@ mod tests {
         );
     }
 
-    #[test_case("ci-watcher", true; "lowercase_words")]
-    #[test_case("9lives", true; "leading_digit")]
-    #[test_case("CI-watcher", false; "uppercase")]
-    #[test_case("-watcher", false; "leading_hyphen")]
-    #[test_case("@ci-watcher", false; "address_prefix")]
-    fn messaging_name_is_validated_while_parsing(name: &str, valid: bool) {
+    #[test_case("ci-watcher", Some(MESSAGING_NAME); "bare")]
+    #[test_case(MESSAGING_NAME, Some(MESSAGING_NAME); "prefixed")]
+    #[test_case("9lives", Some("peer_9lives"); "leading_digit")]
+    #[test_case("CI-watcher", None; "uppercase")]
+    #[test_case("-watcher", None; "leading_hyphen")]
+    #[test_case("@ci-watcher", None; "address_prefix")]
+    fn messaging_name_is_validated_while_parsing(name: &str, parsed: Option<&str>) {
         let flag = format!("--name={name}");
         match Cli::try_parse_from(["caudra", flag.as_str()]) {
-            Ok(cli) => {
-                assert!(valid);
-                assert_eq!(cli.name.as_deref(), Some(name));
-            }
+            Ok(cli) => assert_eq!(cli.name.as_deref(), parsed),
             Err(error) => {
-                assert!(!valid);
+                assert_eq!(parsed, None);
                 assert!(error.to_string().contains(INVALID_HANDLE), "{error}");
             }
         }
@@ -2994,18 +3039,6 @@ mod tests {
         assert_eq!(
             command
                 .find_subcommand("message")
-                .map(ClapCommand::is_hide_set),
-            Some(hidden)
-        );
-    }
-
-    #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Serve), false; "experiment_on")]
-    fn serve_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
-        let command = Cli::command_for(features);
-        assert_eq!(
-            command
-                .find_subcommand("serve")
                 .map(ClapCommand::is_hide_set),
             Some(hidden)
         );
@@ -3170,7 +3203,8 @@ mod tests {
         }
     }
 
-    #[test_case(MESSAGING_NAME; "bare_name")]
+    #[test_case("ci-watcher"; "bare_name")]
+    #[test_case(MESSAGING_NAME; "prefixed_name")]
     #[test_case("@ci-watcher"; "address")]
     fn message_send_takes_a_name_with_or_without_its_prefix(to: &str) {
         let args = ["caudra", "message", "send", "--to", to, MESSAGE_TEXT];

@@ -1,17 +1,25 @@
+use std::time::Duration;
+
 use caudra_config_macro::ConfigSection;
 use serde::Deserialize;
 use thiserror::Error;
 use url::{Host, Url};
 
-use crate::{ConfigError, ConfigField, ConfigValue, FieldScope, global_env_value};
+use crate::{ConfigError, ConfigField, ConfigValue, FieldScope, check, global_env_value};
 
 pub const DEFAULT_URL: &str = "https://models.caudra.ai/v1/models.json";
+pub const DEFAULT_SPEED_HALF_LIFE_DAYS: u32 = 3;
+pub const MIN_SPEED_HALF_LIFE_DAYS: u32 = 1;
 const REFRESH_ENV: &str = "CAUDRA_MODELS_REFRESH";
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelsFileConfig {
     pub refresh: Option<bool>,
     pub url: Option<String>,
+    pub measure_speed: Option<bool>,
+    pub measure_efficiency: Option<bool>,
+    pub speed_half_life_days: Option<u32>,
     #[serde(skip)]
     pub(crate) project_disabled: bool,
 }
@@ -30,6 +38,22 @@ pub struct ModelsConfig {
     #[config(ty = "String", default = DEFAULT_URL,
         desc = "Global-only signed model file URL. Project values are ignored. Requires HTTPS, or HTTP to loopback. The signature is fetched from the same URL with .sig appended. Takes effect after a restart")]
     pub url: String,
+    #[config(
+        default = true,
+        desc = "Time every model response to learn how fast each model answers on each server. Caudra keeps the timings and token counts, never the text, in the state database. When off, nothing is timed or recorded. Takes effect after a restart"
+    )]
+    pub measure_speed: bool,
+    #[config(
+        default = true,
+        desc = "Record what each turn spent and how it ended, for the Efficiency view of the Usage page. Caudra keeps token counts, costs, step and tool counts, never the text, in the state database. When off, nothing is recorded. Takes effect after a restart"
+    )]
+    pub measure_efficiency: bool,
+    #[config(
+        default = DEFAULT_SPEED_HALF_LIFE_DAYS,
+        min = MIN_SPEED_HALF_LIFE_DAYS,
+        desc = "Days until a timed response counts half as much toward a model's measured speed. A shorter half-life follows a server that got faster or slower sooner. Takes effect after a restart"
+    )]
+    pub speed_half_life_days: u32,
 }
 
 #[derive(Debug, Error)]
@@ -43,6 +67,9 @@ impl Default for ModelsConfig {
         Self {
             refresh: true,
             url: DEFAULT_URL.to_owned(),
+            measure_speed: true,
+            measure_efficiency: true,
+            speed_half_life_days: DEFAULT_SPEED_HALF_LIFE_DAYS,
         }
     }
 }
@@ -52,9 +79,12 @@ impl ModelsFileConfig {
         self.project_disabled |= overlay.project_disabled;
         self.refresh = overlay.refresh.or(self.refresh);
         self.url = overlay.url.or(self.url.take());
+        self.measure_speed = overlay.measure_speed.or(self.measure_speed);
+        self.measure_efficiency = overlay.measure_efficiency.or(self.measure_efficiency);
+        self.speed_half_life_days = overlay.speed_half_life_days.or(self.speed_half_life_days);
     }
 
-    pub(crate) fn resolve(self) -> Result<ModelsConfig, ModelsConfigError> {
+    pub fn resolve(self) -> Result<ModelsConfig, ConfigError> {
         let refresh = global_env_value(REFRESH_ENV)
             .unwrap_or_else(|_| {
                 tracing::warn!(
@@ -80,13 +110,23 @@ impl ModelsFileConfig {
         let config = ModelsConfig {
             refresh,
             url: self.url.unwrap_or_else(|| DEFAULT_URL.to_owned()),
+            measure_speed: self.measure_speed.unwrap_or(true),
+            measure_efficiency: self.measure_efficiency.unwrap_or(true),
+            speed_half_life_days: self
+                .speed_half_life_days
+                .unwrap_or(DEFAULT_SPEED_HALF_LIFE_DAYS),
         };
         config.validate_url()?;
+        config.validate()?;
         Ok(config)
     }
 }
 
 impl ModelsConfig {
+    pub fn speed_half_life(&self) -> Duration {
+        Duration::from_secs(u64::from(self.speed_half_life_days) * SECONDS_PER_DAY)
+    }
+
     pub fn validate_url(&self) -> Result<(), ModelsConfigError> {
         let url = Url::parse(&self.url).map_err(|_| ModelsConfigError::Url)?;
         let loopback = match url.host() {
@@ -106,7 +146,9 @@ impl ModelsConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_URL, ModelsConfig, ModelsFileConfig, REFRESH_ENV};
+    use super::{
+        DEFAULT_SPEED_HALF_LIFE_DAYS, DEFAULT_URL, ModelsConfig, ModelsFileConfig, REFRESH_ENV,
+    };
     use crate::{ENV_FILE, PROJECT_DIR, RawConfig, load_env_files_scoped};
     use std::fs;
     use tempfile::TempDir;
@@ -216,5 +258,28 @@ mod tests {
         let config = base.models.resolve().unwrap();
         assert_eq!(config.url, DEFAULT_URL);
         assert_eq!(config.refresh, expected);
+    }
+
+    #[test_case(Some(0), false ; "zero_days")]
+    #[test_case(Some(1), true ; "one_day")]
+    #[test_case(None, true ; "unset")]
+    fn speed_half_life_has_a_minimum(days: Option<u32>, valid: bool) {
+        let config = ModelsFileConfig {
+            speed_half_life_days: days,
+            ..Default::default()
+        };
+        assert_eq!(config.resolve().is_ok(), valid);
+    }
+
+    #[test]
+    fn project_cannot_change_speed_measurement() {
+        let mut base = RawConfig::default();
+        let mut overlay = RawConfig::default();
+        overlay.models.measure_speed = Some(false);
+        overlay.models.speed_half_life_days = Some(1);
+        base.merge(overlay);
+        let config = base.models.resolve().unwrap();
+        assert!(config.measure_speed);
+        assert_eq!(config.speed_half_life_days, DEFAULT_SPEED_HALF_LIFE_DAYS);
     }
 }

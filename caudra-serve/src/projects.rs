@@ -130,6 +130,7 @@ const CLONE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Over SSH, then over HTTPS.
 const CLONE_ATTEMPTS: u32 = 2;
 const CLONE_LIFETIME: Duration = CLONE_TIMEOUT.saturating_mul(CLONE_ATTEMPTS);
+const GIT_INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CLONE_ID: usize = 64;
 const MAX_FOLDER_NAME: usize = 255;
 const GIT_SUFFIX: &str = ".git";
@@ -181,6 +182,20 @@ pub(crate) enum ProjectError {
         #[source]
         source: io::Error,
     },
+    #[error("{} does not exist", .0.display())]
+    Missing(PathBuf),
+    #[error("{} already exists", .0.display())]
+    FolderExists(PathBuf),
+    #[error("could not create {}: {source}", path.display())]
+    Uncreatable {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{FOLDER_NAME}")]
+    BadFolderName,
+    #[error("git init failed in {}: {}", .0.display(), .1)]
+    GitInit(PathBuf, String),
     #[error("{} is outside the directories this machine lets a hub reach", .0.display())]
     OutsideRoots(PathBuf),
     #[error("choose a folder: this machine has no home folder or allowed root")]
@@ -307,6 +322,7 @@ impl ProjectError {
             | Self::Git(_)
             | Self::Unrecorded { .. }
             | Self::Unmoved { .. }
+            | Self::GitInit(..)
             | Self::Stopped(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Worktree(error) => worktree_status(error),
             Self::Relative(_)
@@ -315,13 +331,17 @@ impl ProjectError {
             | Self::BadArchived(_)
             | Self::OptionLikeUpstream
             | Self::BadClone(_)
+            | Self::BadFolderName
             | Self::ChooseDestination
             | Self::DestinationNotDirectory(_)
             | Self::DestinationNotEmpty(_) => StatusCode::BAD_REQUEST,
-            Self::OutsideRoots(_) | Self::Unreadable { .. } => StatusCode::FORBIDDEN,
-            Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
-                StatusCode::NOT_FOUND
+            Self::OutsideRoots(_) | Self::Unreadable { .. } | Self::Uncreatable { .. } => {
+                StatusCode::FORBIDDEN
             }
+            Self::Missing(_)
+            | Self::UnknownProject(_)
+            | Self::UnknownWorktree(_)
+            | Self::UnknownSession(_) => StatusCode::NOT_FOUND,
             Self::NotARepository(_)
             | Self::MainCheckout(_)
             | Self::BeingRemoved(_)
@@ -334,6 +354,7 @@ impl ProjectError {
             | Self::TracksAnother { .. }
             | Self::CloningThere(_)
             | Self::CloneCancelled
+            | Self::FolderExists(_)
             | Self::NoStart => StatusCode::CONFLICT,
             Self::CloneFailed(_) => StatusCode::BAD_GATEWAY,
             Self::ServerStopping
@@ -446,6 +467,14 @@ struct BlockedRefusal<'a> {
     blockers: Vec<Blocker<'a>>,
 }
 
+/// A refusal for a folder that does not exist yet, which the browser
+/// offers to create.
+#[derive(Serialize)]
+struct MissingRefusal<'a> {
+    error: String,
+    missing: &'a Path,
+}
+
 /// Git a stop kept from starting reads as the stopping server's refusal,
 /// and git refused for too much still running as changes stuck: a change
 /// here runs no git after the one that changes the worktree, so nothing
@@ -511,6 +540,10 @@ impl IntoResponse for ProjectError {
         let status = self.status();
         if status.is_server_error() {
             tracing::error!(error = %self, "projects request failed");
+        }
+        if let Self::Missing(missing) = &self {
+            let error = self.message();
+            return (status, Json(MissingRefusal { error, missing })).into_response();
         }
         match self.blockers() {
             Some(blockers) => (
@@ -698,6 +731,14 @@ pub(crate) struct Checkout {
 #[derive(Deserialize)]
 pub(crate) struct AddProject {
     pub path: PathBuf,
+    /// Makes the folder a git repository first, unless one holds it.
+    #[serde(default)]
+    pub git: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateFolder {
+    pub path: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -749,10 +790,28 @@ pub(crate) async fn list(
 
 pub(crate) async fn add(
     State(state): State<Arc<NodeState>>,
+    Extension(lifetime): Extension<Lifetime>,
     Json(request): Json<AddProject>,
 ) -> Result<(StatusCode, Json<Project>), ProjectError> {
-    let project = run(state, move |projects| projects.add(&request.path)).await?;
+    let git = request.git;
+    let add = move |projects: &Projects| projects.add_with(&request.path, git);
+    let project = if git {
+        let _hold = lifetime.hold(GIT_INIT_TIMEOUT);
+        change(state, add).await?
+    } else {
+        run(state, add).await?
+    };
     Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// `POST /api/n/<node>/folders`: creates the folder `path` names and the
+/// missing folders above it, and lists it.
+pub(crate) async fn create_folder(
+    State(state): State<Arc<NodeState>>,
+    Json(request): Json<CreateFolder>,
+) -> Result<(StatusCode, Json<Folders>), ProjectError> {
+    let folders = run(state, move |projects| projects.create_folder(&request.path)).await?;
+    Ok((StatusCode::CREATED, Json(folders)))
 }
 
 /// `GET /api/n/<node>/folders`: the subfolders of `path`, or of where
@@ -1698,10 +1757,21 @@ impl Projects {
     /// Adds the project `path` is in, its main checkout when it is a
     /// checkout of a repository, and keeps it listed from now on.
     pub(crate) fn add(&self, path: &Path) -> Result<Project, ProjectError> {
+        self.add_with(path, false)
+    }
+
+    /// [`Self::add`], which with `git` first makes the folder a git
+    /// repository when none holds it.
+    pub(crate) fn add_with(&self, path: &Path, git: bool) -> Result<Project, ProjectError> {
         let directory = absolute_directory(&expand_home(path, home().as_deref()))?;
-        let root = locate(&directory).map_or(directory, |(root, _)| root);
-        if self.roots.as_ref().is_some_and(|roots| !roots.holds(&root)) {
+        let (root, repository) =
+            locate(&directory).map_or((directory, false), |(root, found)| (root, found.is_some()));
+        if !self.within_roots(&root) {
             return Err(ProjectError::OutsideRoots(root));
+        }
+        if git && !repository {
+            init_repository(&root, self.changing.processes())
+                .map_err(|said| ProjectError::GitInit(root.clone(), said))?;
         }
         let mut store = StateStore::open(&self.storage, ADDED_PROJECTS.class)?;
         store.update(SCOPE_GLOBAL, ADDED_PROJECTS, |roots: &mut Vec<PathBuf>| {
@@ -1719,6 +1789,54 @@ impl Projects {
         self.project(&id)
     }
 
+    /// Adds the project `folder` is in while no project is listed and none
+    /// was ever removed, so the folder a first `caudra serve` starts in is
+    /// listed without a step. Never the home folder or the file system root,
+    /// where a service starts. The root it added, if any.
+    pub fn adopt_first(&self, folder: &Path) -> Option<PathBuf> {
+        self.adopt_first_within(folder, home())
+            .inspect_err(|error| {
+                tracing::warn!(
+                    folder = %folder.display(),
+                    %error,
+                    "could not add the folder the server started in as a project"
+                );
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn adopt_first_within(
+        &self,
+        folder: &Path,
+        home: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, ProjectError> {
+        let directory = absolute_directory(folder)?;
+        let root = locate(&directory).map_or(directory, |(root, _)| root);
+        let home = home.and_then(|home| home.canonicalize().ok());
+        if root.parent().is_none()
+            || home.as_ref() == Some(&root)
+            || !self.within_roots(&root)
+            || !self.untouched()?
+        {
+            return Ok(None);
+        }
+        self.add(&root).map(|project| Some(project.root))
+    }
+
+    /// Whether no project is listed and none was ever removed.
+    fn untouched(&self) -> Result<bool, ProjectError> {
+        let removed: Vec<RemovedProject> = self.read(
+            &self.storage.for_class(StateClass::Persistent),
+            |database| {
+                Ok(database
+                    .state_get(SCOPE_GLOBAL, REMOVED_PROJECTS.name)?
+                    .unwrap_or_default())
+            },
+        )?;
+        Ok(removed.is_empty() && self.list()?.is_empty())
+    }
+
     /// The subfolders of `path`, a leading `~` read as the home folder, its
     /// dot folders only when `hidden`. With no `path`, those of the home
     /// folder, or of the first root when the roots leave home out.
@@ -1728,6 +1846,28 @@ impl Projects {
         hidden: bool,
     ) -> Result<Folders, ProjectError> {
         self.folders_within(path, hidden, home(), MAX_FOLDERS)
+    }
+
+    /// Creates the folder `path` names, a leading `~` read as the home
+    /// folder, with the folders missing above it, and lists it.
+    pub(crate) fn create_folder(&self, path: &Path) -> Result<Folders, ProjectError> {
+        let home = home();
+        let path = expand_home(path, home.as_deref());
+        let (existing, missing) = missing_below(&path, |path| self.within_roots(path))?;
+        if missing.is_empty() {
+            return Err(ProjectError::FolderExists(path));
+        }
+        let created = existing.join(missing.iter().collect::<PathBuf>());
+        fs::create_dir_all(&created).map_err(|source| ProjectError::Uncreatable {
+            path: created.clone(),
+            source,
+        })?;
+        self.folders_within(Some(&created), false, home, MAX_FOLDERS)
+    }
+
+    /// Whether the roots, when they restrict anything, hold `path`.
+    fn within_roots(&self, path: &Path) -> bool {
+        self.roots.as_deref().is_none_or(|roots| roots.holds(path))
     }
 
     /// [`Self::folders`] with `home` as the home folder, naming at most
@@ -1740,7 +1880,7 @@ impl Projects {
         most: usize,
     ) -> Result<Folders, ProjectError> {
         let roots = self.roots.as_deref();
-        let held = |path: &Path| roots.is_none_or(|roots| roots.holds(path));
+        let held = |path: &Path| self.within_roots(path);
         let typed = path.map(|path| expand_home(path, home.as_deref()));
         let home = home
             .and_then(|home| home.canonicalize().ok())
@@ -1753,7 +1893,15 @@ impl Projects {
                 .or_else(|| root_paths.as_ref()?.first().cloned())
                 .ok_or(ProjectError::NoStart)?,
         };
-        let directory = absolute_directory(&start)?;
+        let directory = match absolute_directory(&start) {
+            Err(ProjectError::NotADirectory { source, .. })
+                if source.kind() == io::ErrorKind::NotFound =>
+            {
+                missing_below(&start, held)?;
+                return Err(ProjectError::Missing(start));
+            }
+            directory => directory?,
+        };
         if !held(&directory) {
             return Err(ProjectError::OutsideRoots(directory));
         }
@@ -2019,11 +2167,11 @@ impl Projects {
             _ => repository_name(&request.https_url),
         };
         if !folder_name(&name) {
-            return Err(ProjectError::BadClone(FOLDER_NAME));
+            return Err(ProjectError::BadFolderName);
         }
         let destination = parent.join(name);
         if destination.parent() != Some(parent.as_path()) {
-            return Err(ProjectError::BadClone(FOLDER_NAME));
+            return Err(ProjectError::BadFolderName);
         }
         Ok(destination)
     }
@@ -2669,6 +2817,37 @@ fn absolute_directory(path: &Path) -> Result<PathBuf, ProjectError> {
         })
 }
 
+/// The nearest folder above absolute `path` that exists, resolved, and the
+/// names below it that do not exist yet, none when `path` exists. That
+/// folder must be one `held` takes, and each name one [`folder_name`] takes.
+fn missing_below(
+    path: &Path,
+    held: impl Fn(&Path) -> bool,
+) -> Result<(PathBuf, Vec<String>), ProjectError> {
+    let nearest = path
+        .ancestors()
+        .find(|ancestor| ancestor.symlink_metadata().is_ok())
+        .ok_or_else(|| ProjectError::Relative(path.to_path_buf()))?;
+    let existing = absolute_directory(nearest)?;
+    if !held(&existing) {
+        return Err(ProjectError::OutsideRoots(existing));
+    }
+    let missing = path
+        .strip_prefix(nearest)
+        .unwrap_or(Path::new(""))
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => name
+                .to_str()
+                .filter(|name| folder_name(name))
+                .map(str::to_owned)
+                .ok_or(ProjectError::BadFolderName),
+            _ => Err(ProjectError::BadFolderName),
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((existing, missing))
+}
+
 /// Whether `directory` holds a repository's `.git`, a folder or a file.
 fn repository_at(directory: &Path) -> bool {
     directory.join(GIT_ENTRY).exists()
@@ -2810,16 +2989,35 @@ fn folder_name(name: &str) -> bool {
 /// never prompting: git runs with no terminal to ask on and ssh in batch
 /// mode. The error is what git said.
 fn clone_into(url: &str, destination: &Path, processes: &ProcessGroups) -> Result<(), String> {
+    let mut git = unprompted_git();
+    git.args(["clone", "--quiet", "--", url]).arg(destination);
+    ops::batch_ssh(&mut git, None);
+    run_git(git, CLONE_TIMEOUT, processes)
+}
+
+/// Makes `directory` a git repository with the machine's git defaults. The
+/// error is what git said.
+fn init_repository(directory: &Path, processes: &ProcessGroups) -> Result<(), String> {
+    let mut git = unprompted_git();
+    git.args(["init", "--quiet", "--"]).arg(directory);
+    run_git(git, GIT_INIT_TIMEOUT, processes)
+}
+
+/// Git that never asks on a terminal and reads no other repository than
+/// the one it is pointed at.
+fn unprompted_git() -> Command {
     let mut git = Command::new("git");
-    git.args(["clone", "--quiet", "--", url])
-        .arg(destination)
-        .env("GIT_TERMINAL_PROMPT", "0");
+    git.env("GIT_TERMINAL_PROMPT", "0");
     for key in FOREIGN_REPOSITORY {
         git.env_remove(key);
     }
-    ops::batch_ssh(&mut git, None);
-    let finished =
-        run_detached(git, CLONE_TIMEOUT, processes).map_err(|error| error.to_string())?;
+    git
+}
+
+/// Runs `git` apart in `processes` for up to `timeout`. The error is what
+/// git said.
+fn run_git(git: Command, timeout: Duration, processes: &ProcessGroups) -> Result<(), String> {
+    let finished = run_detached(git, timeout, processes).map_err(|error| error.to_string())?;
     if finished.status.success() {
         return Ok(());
     }
@@ -3177,6 +3375,12 @@ mod tests {
     const ALLOWED: &str = "allowed";
     const ALLOWED_FILE: &str = "allowed/notes.txt";
     const OUTSIDE: &str = "outside";
+    const NEW_FOLDER: &str = "allowed/new/inner";
+    const NEW_PARENT: &str = "allowed/new";
+    const NEW_OUTSIDE: &str = "outside/new";
+    const CLIMBING_OUT: &str = "allowed/new/../escape";
+    const NEW_DOT_FOLDER: &str = "allowed/.hidden";
+    const BELOW_A_FILE: &str = "allowed/notes.txt/new";
     const MACHINE: &str = "machine";
     const HOME_FOLDER: &str = "machine/home";
     const WORK_FOLDER: &str = "machine/work";
@@ -3215,6 +3419,8 @@ mod tests {
     const TRUNCATED_FIELD: &str = "truncated";
     const HOME_FIELD: &str = "home";
     const ROOTS_FIELD: &str = "roots";
+    const MISSING_FIELD: &str = "missing";
+    const GIT_FIELD: &str = "git";
     const PATH_FIELD: &str = "path";
     const BRANCH_FIELD: &str = "branch";
     const ID_FIELD: &str = "id";
@@ -5248,6 +5454,98 @@ mod tests {
         assert_eq!(fixture.only_project().root, main);
     }
 
+    #[test_case(None, true ; "a_repository")]
+    #[test_case(Some(NESTED), true ; "a_folder_inside_a_repository")]
+    #[test_case(None, false ; "a_plain_folder")]
+    fn a_first_server_adds_the_project_it_starts_in(inside: Option<&str>, repository: bool) {
+        let fixture = Fixture::new();
+        let root = if repository {
+            fixture.repository(MAIN)
+        } else {
+            let plain = fixture.path(PLAIN);
+            fs::create_dir(&plain).unwrap();
+            plain
+        };
+        let folder = inside.map_or_else(|| root.clone(), |inside| root.join(inside));
+        fs::create_dir_all(&folder).unwrap();
+
+        let adopted = fixture.projects.adopt_first_within(&folder, None).unwrap();
+
+        assert_eq!(adopted, Some(root.clone()));
+        assert_eq!(fixture.only_project().root, root);
+    }
+
+    #[test_case(false ; "another_project_listed")]
+    #[test_case(true ; "a_project_removed")]
+    fn a_server_that_had_a_project_adds_none(removed: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let added = fixture.projects.add(&main).unwrap();
+        if removed {
+            fixture.projects.remove_project(&added.id).unwrap();
+        }
+        let plain = fixture.path(PLAIN);
+        fs::create_dir(&plain).unwrap();
+
+        let adopted = fixture.projects.adopt_first_within(&plain, None).unwrap();
+
+        assert_eq!(adopted, None);
+        let roots: Vec<PathBuf> = fixture
+            .projects
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|project| project.root)
+            .collect();
+        assert_eq!(roots, if removed { Vec::new() } else { vec![main] });
+    }
+
+    #[test_case(None ; "the_home_folder")]
+    #[test_case(Some(NESTED) ; "a_folder_of_a_repository_at_home")]
+    fn a_server_started_at_home_adds_none(inside: Option<&str>) {
+        let fixture = Fixture::new();
+        let home = fixture.repository(MAIN);
+        let folder = inside.map_or_else(|| home.clone(), |inside| home.join(inside));
+        fs::create_dir_all(&folder).unwrap();
+
+        let adopted = fixture
+            .projects
+            .adopt_first_within(&folder, Some(home))
+            .unwrap();
+
+        assert_eq!(adopted, None);
+        assert!(
+            fixture.projects.list().unwrap().is_empty(),
+            "{STILL_LISTED}"
+        );
+    }
+
+    #[test]
+    fn a_server_started_at_the_file_system_root_adds_none() {
+        let fixture = Fixture::new();
+        let temp = fixture.path(PLAIN);
+        let root = temp.ancestors().last().unwrap();
+
+        let adopted = fixture.projects.adopt_first_within(root, None).unwrap();
+
+        assert_eq!(adopted, None);
+    }
+
+    #[test]
+    fn a_server_started_outside_the_roots_adds_none() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path(ALLOWED)).unwrap();
+        fs::create_dir(fixture.path(OUTSIDE)).unwrap();
+        let projects = within(&fixture, &[ALLOWED]);
+
+        let adopted = projects
+            .adopt_first_within(&fixture.path(OUTSIDE), None)
+            .unwrap();
+
+        assert_eq!(adopted, None);
+        assert!(projects.list().unwrap().is_empty(), "{STILL_LISTED}");
+    }
+
     fn saved_again(fixture: &Fixture, id: SessionId, _: &Path) {
         let mut session = TestSession::load(id, &fixture.state_dir).unwrap();
         session.updated_at = now_epoch() + 1;
@@ -5852,6 +6150,118 @@ mod tests {
         let inside: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(inside[PARENT_FIELD], json!(allowed));
         assert_eq!(inside[REPOSITORY_FIELD], true);
+    }
+
+    #[test_case(NEW_FOLDER, StatusCode::NOT_FOUND ; "below_a_root")]
+    #[test_case(NEW_OUTSIDE, StatusCode::FORBIDDEN ; "outside_the_roots")]
+    fn listing_a_folder_that_does_not_exist_names_it_over_the_api(asked: &str, status: StatusCode) {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path(ALLOWED)).unwrap();
+        fs::create_dir(fixture.path(OUTSIDE)).unwrap();
+        let server =
+            TestServer::start_with_projects(SERVE_LIMITS, |_| within(&fixture, &[ALLOWED]));
+        let asked = fixture.path(asked);
+
+        let (answered, body) = signed_in(&server, Method::GET, &folders_path(&asked), None);
+
+        assert_eq!(answered, status, "{body}");
+        if status == StatusCode::NOT_FOUND {
+            let refusal: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(refusal[MISSING_FIELD], json!(asked));
+        }
+    }
+
+    #[test]
+    fn creating_a_folder_makes_the_folders_missing_above_it_and_lists_it() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path(ALLOWED)).unwrap();
+        let server =
+            TestServer::start_with_projects(SERVE_LIMITS, |_| within(&fixture, &[ALLOWED]));
+        let created = fixture.path(NEW_FOLDER);
+
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            FOLDERS_PATH,
+            Some(json!({ PATH_FIELD: created })),
+        );
+
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed[PATH_FIELD], json!(created));
+        assert_eq!(listed[PARENT_FIELD], json!(fixture.path(NEW_PARENT)));
+        assert_eq!(listed[FOLDERS_FIELD], json!([]));
+        assert!(created.is_dir());
+    }
+
+    #[test_case(ALLOWED, true, StatusCode::CONFLICT ; "one_that_exists")]
+    #[test_case(NEW_OUTSIDE, true, StatusCode::FORBIDDEN ; "outside_the_roots")]
+    #[test_case(CLIMBING_OUT, true, StatusCode::BAD_REQUEST ; "climbing_out")]
+    #[test_case(NEW_DOT_FOLDER, true, StatusCode::BAD_REQUEST ; "a_dot_folder")]
+    #[test_case(BELOW_A_FILE, true, StatusCode::BAD_REQUEST ; "below_a_file")]
+    #[test_case(RELATIVE, false, StatusCode::BAD_REQUEST ; "relative")]
+    fn a_folder_that_may_not_be_created_is_refused_over_the_api(
+        asked: &str,
+        in_fixture: bool,
+        status: StatusCode,
+    ) {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path(ALLOWED)).unwrap();
+        fs::create_dir(fixture.path(OUTSIDE)).unwrap();
+        fs::write(fixture.path(ALLOWED_FILE), TITLE).unwrap();
+        let server =
+            TestServer::start_with_projects(SERVE_LIMITS, |_| within(&fixture, &[ALLOWED]));
+        let asked = if in_fixture {
+            fixture.path(asked)
+        } else {
+            PathBuf::from(asked)
+        };
+        let watched = [ALLOWED, OUTSIDE].map(|folder| fixture.path(folder));
+        let before = watched.each_ref().map(|folder| files_under(folder));
+
+        let (answered, body) = signed_in(
+            &server,
+            Method::POST,
+            FOLDERS_PATH,
+            Some(json!({ PATH_FIELD: asked })),
+        );
+
+        assert_eq!(answered, status, "{body}");
+        assert_eq!(watched.each_ref().map(|folder| files_under(folder)), before);
+    }
+
+    #[test]
+    fn adding_with_git_makes_a_plain_folder_a_repository_over_the_api() {
+        let fixture = Fixture::new();
+        let plain = fixture.path(NOT_GIT);
+        fs::create_dir(&plain).unwrap();
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |_| fixture.rebuilt());
+
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: plain, GIT_FIELD: true })),
+        );
+
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let added: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(added[ROOT_FIELD], json!(plain));
+        assert_eq!(added[WORKTREES_FIELD][0][ROOT_FIELD], json!(plain));
+        assert!(plain.join(GIT_DIR).is_dir());
+    }
+
+    #[test]
+    fn adding_with_git_inside_a_repository_adds_the_repository_and_nests_none() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAKER_DIR);
+        let nested = main.join(NESTED);
+        fs::create_dir(&nested).unwrap();
+
+        let added = fixture.projects.add_with(&nested, true).unwrap();
+
+        assert_eq!(added.root, main);
+        assert!(!nested.join(GIT_DIR).exists());
     }
 
     fn signed_in(

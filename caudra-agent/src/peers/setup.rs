@@ -5,12 +5,11 @@ use caudra_config::decisions::FeatureMode;
 use serde::{Deserialize, Serialize};
 
 use super::mail::{HubStatus, RegisteredAgent};
-use super::{NEEDS_SERVE, NO_HUB, handle_address};
+use super::{NO_HUB, handle_address};
 
 pub const MESSAGING_ON: &str = "Agent messaging is on";
 pub const MESSAGING_OFF: &str =
     "Agent messaging is off. Set `agent_messaging = true` under [experimental] in caudra.toml";
-pub const SERVE_ON: &str = "The serve switch is on";
 pub const MAIL_SERVICE_ON: &str = "This machine's link carries mail";
 pub const MAIL_SERVICE_OFF: &str = "The link limits leave out mail, so this machine sends and takes none through a paired hub. Name mail with each other service in caudra link limits --service, or change the limits on the hub that manages this machine";
 pub const LOCAL_HUB: &str = "Hub: this machine's own server";
@@ -55,7 +54,6 @@ pub struct Screening {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupFacts {
     pub messaging: bool,
-    pub serve: bool,
     pub mail_service: Option<bool>,
     pub hub: HubReach,
     pub screening: Option<Screening>,
@@ -119,18 +117,11 @@ impl SetupReport {
 
 /// What `facts` mean for messaging, one line each, errors and how to fix them.
 pub fn check(facts: &SetupFacts) -> Vec<SetupLine> {
-    let mut lines = vec![
-        if facts.messaging {
-            SetupLine::new(Level::Ok, MESSAGING_ON)
-        } else {
-            SetupLine::new(Level::Error, MESSAGING_OFF)
-        },
-        if facts.serve {
-            SetupLine::new(Level::Ok, SERVE_ON)
-        } else {
-            SetupLine::new(Level::Error, NEEDS_SERVE)
-        },
-    ];
+    let mut lines = vec![if facts.messaging {
+        SetupLine::new(Level::Ok, MESSAGING_ON)
+    } else {
+        SetupLine::new(Level::Error, MESSAGING_OFF)
+    }];
     lines.extend(facts.mail_service.map(|on| {
         if on {
             SetupLine::new(Level::Ok, MAIL_SERVICE_ON)
@@ -218,8 +209,8 @@ mod tests {
         AGENT_ASLEEP, HubReach, Level, MAIL_SERVICE_OFF, MESSAGING_OFF, NO_ENGINE, SCREENING_OFF,
         Screening, SetupFacts, check, passed,
     };
+    use crate::peers::NO_HUB;
     use crate::peers::mail::{HubStatus, RegisteredAgent, SenderNode};
-    use crate::peers::{NEEDS_SERVE, NO_HUB};
 
     const HUB: &str = "studio";
     const ENGINE: &str = "local";
@@ -253,7 +244,6 @@ mod tests {
     fn healthy() -> SetupFacts {
         SetupFacts {
             messaging: true,
-            serve: true,
             mail_service: Some(true),
             hub: HubReach::Paired {
                 status: status(vec![agent(None)]),
@@ -286,7 +276,6 @@ mod tests {
     #[test_case(|facts| facts.hub = HubReach::Failed { reason: UNREACHABLE.into() }, UNREACHABLE; "unreachable_hub")]
     #[test_case(|facts| facts.mail_service = Some(false), MAIL_SERVICE_OFF; "mail_service_off")]
     #[test_case(|facts| facts.messaging = false, MESSAGING_OFF; "messaging_flag_off")]
-    #[test_case(|facts| facts.serve = false, NEEDS_SERVE; "serve_flag_off")]
     fn a_failure_fails_the_check_and_says_how_to_fix_it(
         break_it: fn(&mut SetupFacts),
         expected: &str,

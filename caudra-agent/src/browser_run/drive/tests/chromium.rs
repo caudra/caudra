@@ -94,6 +94,7 @@ fn supervisor(state: &Path) -> Option<Arc<Supervisor>> {
             uploads: files.join("uploads"),
             incognito: files.join("incognito"),
             shown: state.join("project-downloads"),
+            captures: files.join("captures"),
         },
         log: state.join("browser.log"),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),

@@ -86,6 +86,7 @@ const USAGES: [(&str, TokenUsage); 3] = [
             output: 10_000,
             cache_creation: 20_000,
             cache_read: 50_000,
+            reasoning: 0,
         },
     ),
     (
@@ -95,6 +96,7 @@ const USAGES: [(&str, TokenUsage); 3] = [
             output: 10_000,
             cache_creation: 20_000,
             cache_read: 30_000,
+            reasoning: 0,
         },
     ),
     (
@@ -104,6 +106,7 @@ const USAGES: [(&str, TokenUsage); 3] = [
             output: 1_000_000,
             cache_creation: 100_000,
             cache_read: 100_000,
+            reasoning: 0,
         },
     ),
 ];

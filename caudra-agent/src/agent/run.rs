@@ -30,7 +30,7 @@ use super::budget::CallAllowance;
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
 use super::call_ids::{CallIds, SessionCallIds};
 use super::commit_preamble;
-use super::compaction;
+use super::compaction::{self, CachePrefix};
 use super::goal::{
     EvaluationDraft, Evaluator, GOAL_EVALUATOR_ROLE, GoalApply, GoalHandle, GoalSnapshot,
     GoalStatus, GoalVerdict, ResolvedEvaluator, continuation_message, is_unrecoverable,
@@ -83,7 +83,7 @@ use crate::decisions::{
 use crate::hooks::handle::HookHandle;
 use crate::hooks::outbox::claim_message;
 use crate::mcp::McpSession;
-use crate::memory::global::GlobalStore;
+use crate::memory::collections::SharedStore;
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
 use crate::memory::store::{MemoryStore, now_ms};
@@ -662,7 +662,7 @@ pub struct AgentRunParams<'h> {
     pub memory_store: Option<Arc<MemoryStore>>,
     /// The global collections recall pools with the project's notes: only
     /// those the decision engine may read.
-    pub recall_collections: Vec<GlobalStore>,
+    pub recall_collections: Vec<SharedStore>,
 }
 
 pub struct Agent<'h> {
@@ -788,7 +788,7 @@ pub struct Agent<'h> {
     /// The group work item this run last reminded autopilot's agent to report.
     work_reminded: Option<String>,
     memory_store: Option<Arc<MemoryStore>>,
-    recall_collections: Vec<GlobalStore>,
+    recall_collections: Vec<SharedStore>,
     /// Provider requests since the last recall, which spaces the recalls the
     /// agent starts on its own.
     requests_since_recall: usize,
@@ -1126,6 +1126,12 @@ impl<'h> Agent<'h> {
 
     pub fn with_cache_warmer(mut self, warmer: CacheWarmer) -> Self {
         self.cache_warmer = Some(warmer);
+        self
+    }
+
+    /// What every turn's requests are for, in place of `chat`.
+    pub fn with_purpose(mut self, purpose: &'static str) -> Self {
+        self.opts.purpose = Some(purpose);
         self
     }
 
@@ -1607,6 +1613,7 @@ impl<'h> Agent<'h> {
                 &self.model_policy,
             )
             .map(Arc::new),
+            purpose: self.opts.purpose,
         };
 
         // One budget for every attachment the turn carries, spent in the order
@@ -2954,7 +2961,13 @@ impl<'h> Agent<'h> {
                 &self.event_tx,
                 &self.cancel,
                 &self.retry_now,
-                self.opts.clone(),
+                RequestOptions {
+                    purpose: self
+                        .opts
+                        .purpose
+                        .or(Some(LedgerPurpose::Chat.storage_name())),
+                    ..self.opts.clone()
+                },
                 self.cache_key.as_ref(),
                 self.speculative.as_ref(),
                 CallIds::new(self.history.call_ids(), &self.call_ids),
@@ -5271,6 +5284,19 @@ impl<'h> Agent<'h> {
             None
         };
         let retention = compaction::Retention::new(&self.permissions, &self.goal, self.history);
+        let projected = compaction::reads_chat_cache(&compact_model, &self.model)
+            .then(|| self.projected_history(&self.tools));
+        let cache = projected.as_deref().map(|messages| CachePrefix {
+            system: &self.system,
+            tools: &self.tools,
+            options: RequestOptions {
+                purpose: Some(LedgerPurpose::Compaction.storage_name()),
+                cross: None,
+                ..self.opts.clone()
+            },
+            cache_key: self.cache_key.as_ref(),
+            messages,
+        });
         let mut compacted = compaction::prepare_compaction(
             &*compact_provider,
             &compact_model,
@@ -5279,14 +5305,15 @@ impl<'h> Agent<'h> {
             &self.config,
             extractor.as_ref(),
             retention,
+            cache,
             &self.cancel,
             &self.retry_now,
         )
         .await?;
+        drop(projected);
         let usage = compacted.spend.usage;
-        let cost = compact_model.billed_cost(&usage, false);
         self.total_usage += usage;
-        self.record_spend(usage, cost, compact_model.billing);
+        self.record_spend(usage, compacted.spend.cost, compact_model.billing);
         if let Some(spend) = compacted.spend.extraction {
             self.total_usage += spend.usage;
             self.record_spend(spend.usage, spend.cost, spend.billing);
@@ -6648,9 +6675,9 @@ mod tests {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, AutopilotOrigin, ContentBlock, HookEventOrigin, ImageMediaType,
-        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
-        Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
-        TokenUsage, invalid_tool_input, project_messages,
+        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
+        RequestOptions, Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse,
+        TaskEventOrigin, TokenUsage, invalid_tool_input, project_messages,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
@@ -8715,14 +8742,24 @@ mod tests {
         output: 7,
         cache_creation: 3,
         cache_read: 5,
+        reasoning: 0,
     };
     const MAIN_REQUEST_USAGE: TokenUsage = TokenUsage {
         input: 73,
         output: 11,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
     const LARGE_CONTEXT: u64 = 170_000;
+    const COMPACTION_SUMMARY: &str = "summary of the earlier turns";
+    const COMPACTION_CACHE_TASK: &str = "compaction-cache";
+    const COMPACTION_THINKING_BUDGET: u32 = 4_096;
+    /// The tool round, the compaction, and the turn after it.
+    const COMPACTING_RUN_REQUESTS: usize = 3;
+    const PRIOR_TURNS: usize = 10;
+    const CONTEXT_OVERFLOW_STATUS: u16 = 400;
+    const CONTEXT_OVERFLOW_BODY: &str = "prompt is too long: input exceeds the maximum context";
     const AUTH_ERROR_MESSAGE: &str = "expired";
     const EXPECTED_AUTH_ERROR: &str = "expected terminal authentication error";
     /// Distinctive so `adjust_model` is provably what set it, but wide enough
@@ -9593,6 +9630,8 @@ mod tests {
         captured_models: Arc<Mutex<Vec<String>>>,
         captured_messages: Arc<Mutex<Vec<Vec<Message>>>>,
         captured_thinking: Arc<Mutex<Vec<ThinkingConfig>>>,
+        captured_options: Arc<Mutex<Vec<RequestOptions>>>,
+        captured_cache_keys: Arc<Mutex<Vec<Option<CacheKey>>>>,
     }
 
     struct PartialStreamProvider {
@@ -9703,6 +9742,8 @@ mod tests {
                 captured_models: Arc::default(),
                 captured_messages: Arc::default(),
                 captured_thinking: Arc::default(),
+                captured_options: Arc::default(),
+                captured_cache_keys: Arc::default(),
             }
         }
     }
@@ -9716,9 +9757,14 @@ mod tests {
             tools: &'a Value,
             _: &'a flume::Sender<ProviderEvent>,
             opts: RequestOptions,
-            _: Option<&'a CacheKey>,
+            cache_key: Option<&'a CacheKey>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
+                self.captured_cache_keys
+                    .lock()
+                    .unwrap()
+                    .push(cache_key.cloned());
+                self.captured_options.lock().unwrap().push(opts.clone());
                 self.captured_thinking.lock().unwrap().push(opts.thinking);
                 self.captured_tools.lock().unwrap().push(tools.clone());
                 self.captured_system.lock().unwrap().push(system.to_owned());
@@ -13466,6 +13512,156 @@ mod tests {
                 event,
                 AgentEvent::Nudge { .. }
             )));
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum CompactionFallback {
+        NoCachePricing,
+        Overflow,
+        ToolCall,
+    }
+
+    fn summary_response() -> StreamResponse {
+        assistant_response(vec![ContentBlock::Text {
+            text: COMPACTION_SUMMARY.into(),
+        }])
+    }
+
+    /// A tool round that reports a context past the compaction threshold,
+    /// then `compaction`'s replies, then the turn that follows the summary.
+    fn compacting_provider(compaction: Vec<Result<StreamResponse, AgentError>>) -> MockProvider {
+        let mut first = tool_use_response(TEST_TOOL, json!({}));
+        first.usage.input = LARGE_CONTEXT;
+        let mut responses = vec![Ok(first)];
+        responses.extend(compaction);
+        responses.push(Ok(text_response(StopReason::EndTurn)));
+        MockProvider::with_results(responses)
+    }
+
+    fn arm_compaction(agent: &mut Agent<'_>) {
+        agent.auto_compact = true;
+        agent.model = Arc::new(small_context_model(200_000, 8_192));
+        agent.cache_key = Some(CacheKey::task(None, COMPACTION_CACHE_TASK));
+        agent.tools = json!([{"name": TEST_TOOL, "input_schema": {"type": "object"}}]);
+        agent.local_tools = Arc::new(HashMap::from([(
+            TEST_TOOL.into(),
+            local_tool(|_, _| Box::pin(async { Ok(TEST_TOOL_RESULT.into()) })),
+        )]));
+    }
+
+    fn compacting_input() -> AgentInput {
+        AgentInput {
+            thinking: ThinkingConfig::Budget(COMPACTION_THINKING_BUDGET),
+            ..default_input()
+        }
+    }
+
+    #[track_caller]
+    fn assert_summarized(history: &History) {
+        assert!(history.as_slice().iter().any(|message| {
+            message.is_compaction_summary
+                && message.first_text_content() == Some(COMPACTION_SUMMARY)
+        }));
+    }
+
+    #[test]
+    fn compaction_repeats_the_chat_request_when_the_model_caches() {
+        smol::block_on(async {
+            let provider = compacting_provider(vec![Ok(summary_response())]);
+            let systems = Arc::clone(&provider.captured_system);
+            let tools = Arc::clone(&provider.captured_tools);
+            let messages = Arc::clone(&provider.captured_messages);
+            let options = Arc::clone(&provider.captured_options);
+            let keys = Arc::clone(&provider.captured_cache_keys);
+            let mut history = History::new(vec![Message::user(GO.into()); PRIOR_TURNS]);
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            arm_compaction(&mut agent);
+            assert_eq!(
+                agent.run(compacting_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            drop(agent);
+            assert_summarized(&history);
+
+            let messages = messages.lock().unwrap();
+            assert_eq!(messages.len(), COMPACTING_RUN_REQUESTS);
+            let (chat, compaction) = (&messages[0], &messages[1]);
+            assert!(compaction.len() > chat.len());
+            assert_eq!(
+                serde_json::to_value(&compaction[..chat.len()]).unwrap(),
+                serde_json::to_value(chat).unwrap()
+            );
+            let instruction = compaction.last().unwrap();
+            assert_eq!(instruction.role, Role::User);
+            assert!(
+                instruction
+                    .first_text_content()
+                    .unwrap()
+                    .contains(crate::agent::CACHED_SUMMARY_TEXT_ONLY)
+            );
+            let systems = systems.lock().unwrap();
+            assert_eq!(systems[1], systems[0]);
+            let tools = tools.lock().unwrap();
+            assert_eq!(tools[1], tools[0]);
+            let options = options.lock().unwrap();
+            assert_eq!(
+                options[1].thinking,
+                ThinkingConfig::Budget(COMPACTION_THINKING_BUDGET)
+            );
+            assert_eq!(options[1].thinking, options[0].thinking);
+            assert_eq!(options[1].fast, options[0].fast);
+            assert_eq!(
+                options[1].purpose,
+                Some(LedgerPurpose::Compaction.storage_name())
+            );
+            let keys = keys.lock().unwrap();
+            assert_eq!(keys[1], Some(CacheKey::task(None, COMPACTION_CACHE_TASK)));
+            assert_eq!(keys[1], keys[0]);
+        });
+    }
+
+    #[test_case(CompactionFallback::NoCachePricing ; "a_model_without_cache_pricing")]
+    #[test_case(CompactionFallback::Overflow ; "a_cached_request_past_the_window")]
+    #[test_case(CompactionFallback::ToolCall ; "a_cached_reply_that_calls_a_tool")]
+    fn compaction_falls_back_to_the_trimmed_request(fallback: CompactionFallback) {
+        smol::block_on(async {
+            let mut compaction = match fallback {
+                CompactionFallback::NoCachePricing => Vec::new(),
+                CompactionFallback::Overflow => vec![Err(AgentError::Api {
+                    status: CONTEXT_OVERFLOW_STATUS,
+                    message: CONTEXT_OVERFLOW_BODY.into(),
+                    retry_after: None,
+                })],
+                CompactionFallback::ToolCall => {
+                    vec![Ok(tool_use_response(TEST_TOOL, json!({})))]
+                }
+            };
+            let cached_attempts = compaction.len();
+            compaction.push(Ok(summary_response()));
+            let provider = compacting_provider(compaction);
+            let systems = Arc::clone(&provider.captured_system);
+            let tools = Arc::clone(&provider.captured_tools);
+            let mut history = History::new(vec![Message::user(GO.into()); PRIOR_TURNS]);
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            arm_compaction(&mut agent);
+            if matches!(fallback, CompactionFallback::NoCachePricing) {
+                let mut model = (*agent.model).clone();
+                model.pricing = ModelPricing::ZERO;
+                agent.model = Arc::new(model);
+            }
+            assert_eq!(
+                agent.run(compacting_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            drop(agent);
+            assert_summarized(&history);
+
+            let systems = systems.lock().unwrap();
+            assert_eq!(systems.len(), COMPACTING_RUN_REQUESTS + cached_attempts);
+            let trimmed = 1 + cached_attempts;
+            assert_eq!(systems[trimmed], crate::prompt::COMPACTION_SYSTEM);
+            assert_eq!(tools.lock().unwrap()[trimmed], json!([]));
         });
     }
 

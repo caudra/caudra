@@ -4175,6 +4175,7 @@ mod tests {
             let handle = session.spawn_session(true).await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
+            loop_rested(&handle).await;
             let peer = handle.peer().current().unwrap();
             peer.set_inbound(inbound).unwrap();
 

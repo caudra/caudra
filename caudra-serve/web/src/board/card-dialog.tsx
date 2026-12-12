@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { cn } from "cn"
 import { ArchiveIcon, ArchiveRestoreIcon, ClipboardCopyIcon, Trash2Icon, XIcon } from "lucide-react"
 
 import { CHANGES_LOST, DONT_SAVE, SAVE } from "#web/center/close-tabs"
@@ -16,7 +17,7 @@ import type { Worktree } from "@/projects/api"
 import type { workbenchClient } from "@/workbench/client"
 import { staleCard, type Board, type BoardApi, type BoardCard } from "@/board/api"
 import { CardLinks, useCardCommits } from "./card-links"
-import { collapseCursors, DescriptionEditor } from "./description-editor"
+import { collapseCursors, DESCRIPTION_MAX_HEIGHT_CLASS, DescriptionEditor } from "./description-editor"
 import { LabelInput } from "./label-input"
 import { LabelChip } from "./lane"
 import { cardMarkdown, COPIED_CARD, COPY_SOURCE } from "./markdown"
@@ -176,7 +177,7 @@ export function CardDialog({ card, board, api, client, tree, apply, remove, star
             <TabsContent value="edit" forceMount className="data-[state=inactive]:hidden">
               <DescriptionEditor value={draft.description} disabled={busy} onChange={description => edit({ description })} />
             </TabsContent>
-            <TabsContent value="preview" className="min-h-40 rounded-md border p-3" data-testid="card-preview">
+            <TabsContent value="preview" className={cn("min-h-40 overflow-y-auto rounded-md border p-3", DESCRIPTION_MAX_HEIGHT_CLASS)} data-testid="card-preview">
               {draft.description.trim() ? <Markdown text={draft.description} density="document" /> : <p className="text-sm text-muted-foreground">Nothing to preview.</p>}
             </TabsContent>
           </Tabs>

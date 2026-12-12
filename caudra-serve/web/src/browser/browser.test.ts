@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test"
 import { z } from "zod"
 import { browserClient, decodeFrame, parseMessage } from "./client"
 import {
-  FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, assignProfileSchema, clientMessageSchema,
-  cookieImportSchema, cookieReportSchema, createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
+  FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, assignProfileSchema, capturesSchema, clientMessageSchema,
+  captureTicketSchema, cookieImportSchema, cookieReportSchema, createProfileSchema, cursorSchema, devtoolsTicketReplySchema,
+  profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
   regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
@@ -14,12 +15,16 @@ const TAB = "tab_github-pulls"
 const HOST = "caudra.test:4111"
 const JPEG = [0xff, 0xd8, 0xff, 0xd9]
 const HEADER_LENGTH_BYTES = 4
+const CAPTURE = "cap_000000000004"
+const TICKET = "a".repeat(43)
+const CAPTURE_LINK = `/f/self/browser/p%201/captures/${CAPTURE}?ticket=${TICKET}`
 
 const fixtureSchema = z.strictObject({
   protocol: z.literal(STREAM_PROTOCOL_VERSION),
   frameFormat: z.literal(FRAME_FORMAT_VERSION),
   server: z.array(serverMessageSchema),
   client: z.array(clientMessageSchema),
+  cursors: z.array(cursorSchema),
   blankSteers: z.array(z.unknown()),
   frameHeader: frameHeaderSchema,
   frame: z.array(z.number().int().min(0).max(255)),
@@ -43,6 +48,7 @@ const fixtureSchema = z.strictObject({
   installRequest: installRequestSchema,
   install: z.array(installProgressSchema),
   ports: z.array(portSchema),
+  captures: capturesSchema,
 })
 
 const golden = fixtureSchema.parse(await Bun.file(new URL("./fixtures/golden.json", import.meta.url)).json())
@@ -72,6 +78,13 @@ describe("browser wire contracts", () => {
     expect(domTargetSchema.safeParse({ ...target, url: "javascript:alert(1)" }).success).toBe(false)
     expect(clientMessageSchema.safeParse({ type: "domInput", seq: 1, input: { kind: "navigate", target } }).success).toBe(false)
     expect(clientMessageSchema.safeParse({ type: "domRegions", nodes }).success).toBe(false)
+  })
+
+  test("takes the cursor keywords the server sends and no CSS beyond them", () => {
+    expect(golden.cursors).toEqual(cursorSchema.options)
+    const cursor = (value: string) => serverMessageSchema.safeParse({ type: "cursor", tab: TAB, cursor: value }).success
+    expect(cursor("pointer")).toBe(true)
+    expect(cursor("url(https://example.com/x.png), pointer")).toBe(false)
   })
 
   test("rejects the steer texts the server refuses", () => {
@@ -149,6 +162,31 @@ describe("browser client", () => {
       { path: "/api/n/self/browser/p%201/cookies/preview", body: { from, domains, declined: [] } },
       { path: "/api/n/self/browser/p%201/cookies", body: golden.cookieImport },
     ])
+  })
+
+  test("lists the project's captures and opens a trace through its link", async () => {
+    const sent: { path: string; method: string }[] = []
+    const client = browserClient(PROJECT, async (path, init) => {
+      sent.push({ path, method: init?.method ?? "GET" })
+      return Response.json(path.endsWith("/ticket") ? { url: CAPTURE_LINK, expiresAt: "2026-12-11T12:00:00Z" } : golden.captures)
+    }, { protocol: "https:", host: HOST })
+
+    expect(await client.captures()).toEqual(golden.captures)
+    expect(await client.captureLink(CAPTURE)).toBe(CAPTURE_LINK)
+    expect(await client.traceViewer(CAPTURE)).toBe(
+      `/f/self/browser/p%201/devtools-ui/trace_app.html?traceURL=${encodeURIComponent(CAPTURE_LINK)}`
+    )
+
+    const ticket = { path: `/api/n/self/browser/p%201/captures/${CAPTURE}/ticket`, method: "POST" }
+    expect(sent).toEqual([{ path: "/api/n/self/browser/p%201/captures", method: "GET" }, ticket, ticket])
+  })
+
+  test("refuses a capture link outside the project's captures", () => {
+    const parse = (url: string) => captureTicketSchema.safeParse({ url, expiresAt: "2026-12-11T12:00:00Z" }).success
+
+    expect(parse(CAPTURE_LINK)).toBe(true)
+    expect(parse(CAPTURE_LINK.replace("/captures/", "/downloads/"))).toBe(false)
+    expect(parse(`https://evil.example${CAPTURE_LINK}`)).toBe(false)
   })
 
   test("a download carries the user's consent", async () => {

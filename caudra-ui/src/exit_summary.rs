@@ -219,6 +219,7 @@ mod tests {
         output: 45_300,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
     const NO_PRICE: &str = "an unpriced session must not invent a dollar amount";
     const NO_SPEND: &str = "a session that never sent a turn has no usage to report";

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use arc_swap::ArcSwapOption;
-use caudra_config::{AgentConfig, CompactionBuffer, MemoryConfig, ProfileToolPolicy};
+use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::calibration;
 use caudra_providers::provider::Provider;
 use caudra_providers::{
@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::agent::{compaction_reserve, estimate_message_tokens};
 use crate::code::hosted::hosted_module;
 use crate::mcp::{McpSession, McpToolStatus};
-use crate::memory::tree::Block;
+use crate::memory::collections::view_range;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, TaskProfileBindings};
 use crate::session::query::Revisioned;
 use crate::tools::native::plan::PlanTarget;
@@ -348,8 +348,8 @@ pub struct ContextMemoryInventory {
 impl ContextMemoryInventory {
     /// The notes of the project memory `cwd` works in and of the global
     /// collections it sees, as they stand on disk.
-    pub fn at(cwd: &Path, config: &MemoryConfig) -> Self {
-        memory::inventory(cwd, config).map_or_else(Self::default, |found| Self {
+    pub fn at(cwd: &Path) -> Self {
+        memory::inventory(cwd).map_or_else(Self::default, |found| Self {
             directory: Some(found.directory),
             files: found
                 .notes
@@ -580,11 +580,8 @@ impl ContextInventory {
         builtins: Option<&BuiltinToolsInput<'_>>,
         mcp: Option<&McpSession>,
     ) -> Self {
-        let memory = builtins
-            .map(|input| input.config.memory.clone())
-            .unwrap_or_default();
         Self {
-            memory: ContextMemoryInventory::at(cwd, &memory),
+            memory: ContextMemoryInventory::at(cwd),
             ..Self::configured(
                 registry,
                 profiles,
@@ -916,7 +913,7 @@ impl RequestAccounting {
 
 fn account_system(system: &str) -> (u32, u32) {
     let total = estimate_tokens_cached(system);
-    let Some(memory_prompt) = Block::view_range(system) else {
+    let Some(memory_prompt) = view_range(system) else {
         return (total, 0);
     };
     let before = system[..memory_prompt.start].trim_end();
@@ -1219,7 +1216,7 @@ mod tests {
 
     use super::*;
     use crate::code::names::HOST_MODULE;
-    use crate::memory::tree::{Line, Part};
+    use crate::memory::tree::{Block, Line, Part};
     use crate::tools::EXECUTION_ENVIRONMENT_TOOL_NAME;
     use crate::tools::report::REASON_CONFIG;
     use crate::tools::test_support::NamedMock;

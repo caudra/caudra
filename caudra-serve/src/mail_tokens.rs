@@ -170,14 +170,16 @@ impl CreateToken {
         }
     }
 
-    fn validated(self) -> Result<NewIngressToken, MailError> {
+    fn validated(mut self) -> Result<NewIngressToken, MailError> {
         parse_label(&self.label).map_err(|_| MailError::bad(INVALID_TOKEN))?;
+        self.scopes.aliases = self
+            .scopes
+            .aliases
+            .iter()
+            .map(|alias| parse_handle_address(alias))
+            .collect::<Result<_, _>>()
+            .map_err(|_| MailError::bad(INVALID_TOKEN))?;
         if self.scopes.aliases.len() > MAX_SCOPES
-            || self
-                .scopes
-                .aliases
-                .iter()
-                .any(|alias| parse_handle_address(alias).is_err())
             || validate_patterns(&self.scopes.topics).is_err()
             || self.rate_per_minute == 0
             || self.daily_messages == 0

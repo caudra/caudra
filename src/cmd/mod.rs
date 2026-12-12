@@ -1,5 +1,6 @@
 mod acp;
 mod agents;
+mod browser_open;
 mod browser_profiles;
 mod commissions;
 mod config;
@@ -19,10 +20,15 @@ mod mobile;
 mod node;
 mod open;
 mod permissions;
+mod project;
+#[cfg(unix)]
 mod prompt;
 mod restart;
 mod serve;
+#[cfg(unix)]
+mod serve_keys;
 mod service;
+mod speed;
 mod storage;
 mod subcmd;
 mod tui;
@@ -35,10 +41,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::browser;
 use caudra_agent::tools::native::skill::{
@@ -59,7 +67,7 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ServeAction,
+    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, ServeAction,
     normalize_tool_name,
 };
 use crate::docs;
@@ -115,6 +123,36 @@ fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result
         set_process_selection(&provider, Some(selection));
     }
     Ok(())
+}
+
+fn measurement_settings(startup: &Startup) -> Result<(bool, Duration, bool)> {
+    let models = layer_global_settings(startup, |_| Ok(None))?
+        .models
+        .resolve()?;
+    Ok((
+        models.measure_speed,
+        models.speed_half_life(),
+        models.measure_efficiency,
+    ))
+}
+
+/// Times every model response this process streams and records every turn
+/// it finishes, unless the global `[models] measure_speed` or
+/// `measure_efficiency` is off.
+fn install_measurements(startup: &Startup, storage: StateDir) {
+    let (speed, half_life, efficiency) = match measurement_settings(startup) {
+        Ok(settings) => settings,
+        Err(error) => {
+            tracing::warn!(%error, "models not measured: global settings unreadable");
+            return;
+        }
+    };
+    if efficiency {
+        caudra_agent::efficiency::install(storage.clone());
+    }
+    if let Err(error) = SpeedModels::new(storage, half_life, speed).install() {
+        tracing::warn!(%error, "model speeds not measured: no thread to fit them");
+    }
 }
 
 fn run_storage(persistent: StateDir, ephemeral: bool) -> Result<(StateDir, Option<EphemeralRoot>)> {
@@ -423,17 +461,16 @@ fn resolve_config(
 }
 
 /// Notes live outside the project, where every effectful tool would otherwise
-/// prompt. Registered under a reserved owner so a plugin reload replaces these
-/// rules rather than stacking duplicates.
+/// prompt. Registered under reserved owners so a plugin reload replaces these
+/// rules rather than stacking duplicates, and a run without global memory can
+/// withhold the shared collections' ones.
 fn install_native_permission_rules(
     plugin_rules: &caudra_agent::permissions::PluginRuleStore,
     cwd: &Path,
-    memory: &caudra_config::MemoryConfig,
 ) {
-    plugin_rules.replace(
-        caudra_agent::tools::native::memory::RULE_OWNER,
-        caudra_agent::tools::native::memory::permission_rules(cwd, memory),
-    );
+    for (owner, rules) in caudra_agent::tools::native::memory::permission_rules(cwd) {
+        plugin_rules.replace(owner, rules);
+    }
 }
 
 /// A linked worktree's one-time import of the notes and plans it kept before
@@ -515,9 +552,7 @@ fn configure_native_tools(config: &Config) {
     }
     caudra_agent::tools::native::task::set_max_concurrent(agent.task_max_concurrent);
     caudra_workcell::configure_web(&config.web);
-    if agent.features.enabled(Feature::Serve)
-        && let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir())
-    {
+    if let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir()) {
         browser::install(caudra_serve::browser_reach(
             storage,
             agent.browser.executable.clone(),
@@ -589,20 +624,7 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
         Some(Command::Message { .. } | Command::Agents { .. } | Command::Commissions { .. }) => {
             features.require(Feature::AgentMessaging)
         }
-        Some(Command::Serve {
-            action: Some(ServeAction::Uninstall),
-            ..
-        }) => Ok(()),
-        Some(
-            Command::Serve { .. }
-            | Command::Node { .. }
-            | Command::Link { .. }
-            | Command::Memory { .. }
-            | Command::Browser { .. },
-        ) => features.require(Feature::Serve),
-        Some(Command::Connect { .. }) => features
-            .require(Feature::Serve)
-            .and_then(|()| features.require(Feature::Connect)),
+        Some(Command::Connect { .. }) => features.require(Feature::Connect),
         _ => Ok(()),
     }
 }
@@ -669,6 +691,9 @@ pub fn dispatch(
         if let Err(error) = install_hub_choices(&storage) {
             tracing::warn!(%error, "shell commands ignore the hub's own choice of entry per name");
         }
+        if !cli.ephemeral {
+            install_measurements(&cli.startup, storage);
+        }
     }
     apply_credential_overrides(&cli.credentials)?;
     match cli.command.take() {
@@ -687,7 +712,8 @@ pub fn dispatch(
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
-        Some(Command::Memory { action }) => return memory::run(action, &cli).map(Finish::Exit),
+        Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
+        Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
@@ -753,7 +779,11 @@ pub fn dispatch(
         Some(Command::Index { path }) => {
             subcmd::index(&cli, &path)?;
         }
-        Some(Command::Models { jobs, action }) => subcmd::models(&cli, jobs, action.is_some())?,
+        Some(Command::Models { jobs, action }) => match action {
+            None => subcmd::models(&cli, jobs)?,
+            Some(ModelsAction::Refresh) => subcmd::refresh_models(&cli)?,
+            Some(ModelsAction::Speed { json, action }) => speed::run(&cli.startup, json, action)?,
+        },
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
@@ -820,7 +850,8 @@ pub fn dispatch(
             bind,
             replace,
             no_startup_link,
-        }) => return serve::run(port, bind, replace, no_startup_link, &cli, held),
+            no_open,
+        }) => return serve::run(port, bind, replace, no_startup_link, no_open, &cli, held),
         Some(Command::Node {
             roots,
             hubs,
@@ -909,7 +940,7 @@ mod tests {
     use crate::cli::Cli;
     use crate::startup::Startup;
 
-    const MESSAGING_NAME: &str = "ci-watcher";
+    const MESSAGING_NAME: &str = "peer_ci-watcher";
     const MESSAGING_TOPIC: &str = "ci.**";
     const MESSAGING_GROUP: &str = "reviewers";
     const GLOBAL_TOML: &str = "config/caudra.toml";
@@ -1187,21 +1218,6 @@ mod tests {
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
             (!allowed).then_some(Feature::AgentMessaging)
-        );
-    }
-
-    #[test_case(FeatureFlags::NONE, &["serve"], false; "serve_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve"], true; "serve_experiment_on")]
-    #[test_case(FeatureFlags::NONE, &["serve", "pair"], false; "pair_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve", "pair"], true; "pair_experiment_on")]
-    fn serve_requires_the_experiment(features: FeatureFlags, args: &[&str], allowed: bool) {
-        let mut cli = Cli::parse_from(["caudra"].iter().chain(args));
-        cli.startup.features = features;
-        assert_eq!(
-            require_requested_features(&cli)
-                .err()
-                .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::Serve)
         );
     }
 

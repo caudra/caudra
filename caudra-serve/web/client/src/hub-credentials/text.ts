@@ -1,5 +1,5 @@
 import { LEND_ONLY, readingAge } from "@/credentials/usage"
-import type { HubCredentialKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaReading } from "@/hub-credentials/api"
+import type { HubCredentialKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaNote, QuotaReading } from "@/hub-credentials/api"
 import { heldConflict, variableRefused } from "@/env/text"
 import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
 import type { ModelClass } from "@/models/api"
@@ -94,8 +94,11 @@ export const hubModelWords = (kind: ModelClass, current: string | null) => ({
 })
 export const hubOwnModelsFailed = (reason: string) => `Could not read which models this hub uses, so Manage nodes shows no This hub row: ${reason}`
 export const REFUSED = "Refused"
-export const LENT_TO_NONE = "Not lent to any node"
-export const lentTo = (nodes: readonly string[]) => (nodes.length === 0 ? LENT_TO_NONE : `Lent to ${nodes.join(", ")}`)
+export function usedBy(hub: boolean | null, nodes: readonly string[]) {
+  if (hub) return `${USED_ON_THIS_HUB}, lent to ${nodes.length ? nodes.join(", ") : "no node"}`
+  if (nodes.length) return `Lent to ${nodes.join(", ")}`
+  return hub === null ? "Not lent to any node" : "Not used on this hub or lent to any node"
+}
 /** Why the node refused one of the hub's model endpoints, for the node's Models tab. */
 export const endpointRefusedBecause = (name: string, code: string) => `The node refused ${name}: ${ENDPOINT_REFUSALS[code] ?? code}.`
 
@@ -238,6 +241,8 @@ export function enterpriseHostProblem(host: string): string | null {
 export function resetsAt(window: QuotaReading["windows"][number]): string | null {
   return window.resets_at_ms === undefined ? null : new Date(window.resets_at_ms).toISOString()
 }
+
+export const noteText = (note: QuotaNote) => `${note.label} · ${note.detail}`
 
 export function readingAgeOf(reading: Pick<QuotaReading, "observed_at_ms">, now = Date.now()): string {
   return readingAge(Math.max(0, (now - reading.observed_at_ms) / MS_PER_SECOND))

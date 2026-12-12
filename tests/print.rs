@@ -21,6 +21,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_case::test_case;
 use wait_timeout::ChildExt;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
@@ -57,9 +58,10 @@ const SESSIONS_SNIPPET: &str = "return await messaging.sessions()";
 const CALL_ID: &str = "call-1";
 const TOOL_USE: &str = "tool_use";
 const END_TURN: &str = "end_turn";
+const TEXT: &str = "text";
 const JSON: &str = "json";
 const STREAM_JSON: &str = "stream-json";
-const MESSAGING: [&str; 2] = ["serve", "agent_messaging"];
+const MESSAGING: [&str; 1] = ["agent_messaging"];
 const TYPE: &str = "type";
 const USER: &str = "user";
 const DONE: &str = "done";
@@ -76,6 +78,11 @@ const LUA_PLUGINS: &str = "lua_plugins";
 const PLUGIN_MANIFEST: &str = "plugin.toml";
 const HOOK_LOG: &str = "hooks.log";
 const ANSWER_SNIPPET: &str = "return 1";
+const SUMMARY: &str = "## Objective\nLook something up.";
+const EARLIER_TEXT: &str = "Looking it up.";
+/// More than any model's window, so the next request compacts first.
+const FULL_CONTEXT: u64 = 4_000_000;
+const RESULT: &str = "result";
 const FAILED_TURN_KEEPS_ITS_LENGTH: &str = "a print run that fails records its failure before it stores the turn, so the turn keeps its length";
 
 fn answer(content: Value, stop_reason: &str) -> Value {
@@ -265,4 +272,41 @@ fn a_print_run_with_no_hub_finishes_and_its_messaging_tools_say_so() {
         matches!(results.as_slice(), [result] if result.contains(NO_HUB)),
         "{results:?}"
     );
+}
+
+/// The result is the final answer alone: neither the text before a tool call nor the summary a
+/// compaction streamed on the way.
+#[test_case(TEXT ; "text")]
+#[test_case(JSON ; "json")]
+fn a_print_run_that_compacts_prints_only_its_final_answer(format: &str) {
+    let home = home_with(&[]);
+    let mut call = answer(
+        json!([
+            {"type": "text", "text": EARLIER_TEXT},
+            {"type": "tool_use", "id": CALL_ID, "name": CODE_TOOL_NAME, "input": {"code": ANSWER_SNIPPET}},
+        ]),
+        TOOL_USE,
+    );
+    call["usage"]["input_tokens"] = json!(FULL_CONTEXT);
+    let mut summary = answer(json!([{"type": "text", "text": SUMMARY}]), END_TURN);
+    summary["lane"] = json!(MODEL_SPEC);
+    write_cassette(
+        home.path(),
+        &[
+            call,
+            summary,
+            answer(json!([{"type": "text", "text": DONE}]), END_TURN),
+        ],
+    );
+
+    let output = print_run(home.path(), format, &[YOLO]);
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let printed = if format == JSON {
+        serde_json::from_slice::<Value>(&output.stdout).expect("a JSON result")[RESULT].clone()
+    } else {
+        json!(String::from_utf8_lossy(&output.stdout))
+    };
+    assert_eq!(printed, DONE, "{said}");
 }

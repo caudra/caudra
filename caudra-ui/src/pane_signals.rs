@@ -3,9 +3,6 @@
 //! terminals and Orca label the tab with. The routing itself lives in
 //! `caudra-terminal-host`; this is where the UI feeds it.
 
-use std::io;
-use std::time::Duration;
-
 use caudra_config::NotificationMethod;
 use caudra_terminal_host::alert::Notifier;
 use caudra_terminal_host::host::TerminalHost;
@@ -14,6 +11,7 @@ use caudra_terminal_host::reporter::{Reporter, ReporterHandle};
 use caudra_terminal_host::routing::{AlertPreference, StatusRoute, route};
 use caudra_terminal_host::status::{PaneMetadata, PaneStatus};
 use caudra_terminal_host::terminal_detect::detect_osc9_support;
+use crossterm::event::query_program_status;
 use tracing::warn;
 
 use crate::terminal;
@@ -61,18 +59,6 @@ fn preference(method: NotificationMethod) -> AlertPreference {
     }
 }
 
-fn query_osc7501(timeout: Duration) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        crossterm::event::query_program_status(timeout)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = timeout;
-        Ok(false)
-    }
-}
-
 impl PaneSignals {
     /// Routes the pane's signals; only the immediate terminal is probed, and
     /// only outside a host, so this has to run in raw mode.
@@ -82,7 +68,7 @@ impl PaneSignals {
             host_reporter
                 .as_ref()
                 .map(ReporterHandle::raises_notifications),
-            query_osc7501,
+            query_program_status,
             detect_osc9_support,
         );
         let osc7501 = (routing.status == StatusRoute::Osc7501)

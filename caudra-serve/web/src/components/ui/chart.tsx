@@ -8,7 +8,16 @@ import type { TooltipValueType } from "recharts"
 const THEMES = { light: "", dark: ".dark" } as const
 
 const INITIAL_DIMENSION = { width: 320, height: 200 } as const
+const rounded = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 }).format
 type TooltipNameType = number | string
+
+export function chartNumber(value: number) {
+  return Number.isInteger(value) ? value.toLocaleString() : rounded(value)
+}
+
+function chartValue(value: number | string) {
+  return typeof value === "number" ? chartNumber(value) : value
+}
 
 export type ChartConfig = Record<
   string,
@@ -253,9 +262,9 @@ function ChartTooltipContent({
                       </div>
                       {item.value != null && (
                         <span className="font-mono font-medium text-foreground tabular-nums">
-                          {typeof item.value === "number"
-                            ? item.value.toLocaleString()
-                            : String(item.value)}
+                          {typeof item.value === "object"
+                            ? item.value.map(chartValue).join("–")
+                            : chartValue(item.value)}
                         </span>
                       )}
                     </div>

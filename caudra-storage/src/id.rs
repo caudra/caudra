@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::words::DESCRIPTIVE_ID_MAX_LEN;
 
-const ID_BYTES: usize = 16;
+pub(crate) const ID_BYTES: usize = 16;
 pub(crate) const UUID_VERSION_BYTE: usize = 6;
 pub(crate) const UUID_VARIANT_BYTE: usize = 8;
 const UUID_VERSION_SHIFT: u32 = 4;
@@ -32,6 +32,8 @@ const LEGACY_BASE58_MAX_LEN: usize = 22;
 /// A SHA-256 digest in unpadded base64url, the form node ids had.
 const LEGACY_NODE_LEN: usize = 43;
 pub const PREFIX_SEPARATOR: char = '_';
+/// The longest body a messaging name may have, without its `peer_` prefix.
+pub const MAX_PEER_NAME_BODY: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum IdParseError {
@@ -399,6 +401,8 @@ slug_kinds! {
     /// A goal the browser driver pursues over several steps, which a later call resumes:
     /// `brn_sign-in-staging`.
     BrowserRun / BrowserRunId,
+    /// A session's messaging name: `peer_fix-login-bug`.
+    PeerName / PeerNameId,
 }
 
 impl SlugKind for Task {
@@ -417,6 +421,16 @@ impl SlugKind for BrowserRun {
 
 impl SlugKind for PeerMessage {
     const PREFIX: &'static str = "pmsg";
+}
+
+impl SlugKind for PeerName {
+    const PREFIX: &'static str = "peer";
+
+    /// A slug of at most [`MAX_PEER_NAME_BODY`] bytes. Bare input is what a
+    /// person types, so it gains the prefix.
+    fn canonical_body(body: &str) -> Option<String> {
+        (is_slug(body) && body.len() <= MAX_PEER_NAME_BODY).then(|| body.to_owned())
+    }
 }
 
 impl SlugKind for Output {
@@ -911,6 +925,44 @@ mod tests {
             raw.parse::<BrowserRunId>().map(|id| id.body().to_owned()),
             body.map(str::to_owned)
         );
+    }
+
+    const PEER_NAME: &str = "peer_fix-login-bug";
+
+    #[test_case("fix-login-bug" ; "bare")]
+    #[test_case(PEER_NAME ; "prefixed")]
+    fn a_peer_name_reads_with_or_without_its_prefix(raw: &str) {
+        let name: PeerNameId = raw.parse().unwrap();
+        assert_eq!(name.as_str(), PEER_NAME);
+        assert_eq!(name.as_str().parse::<PeerNameId>().unwrap(), name);
+    }
+
+    #[test]
+    fn a_peer_name_refuses_another_kinds_prefix() {
+        assert_eq!(
+            "tsk_fix-login-bug".parse::<PeerNameId>(),
+            Err(IdParseError::WrongKind {
+                expected: "peer",
+                found: "tsk_fix-login-bug".to_owned(),
+            })
+        );
+    }
+
+    #[test_case(0, true ; "at_bound")]
+    #[test_case(1, false ; "above_bound")]
+    fn a_peer_name_body_holds_at_most_its_bound(extra: usize, valid: bool) {
+        let body = "a".repeat(MAX_PEER_NAME_BODY + extra);
+        assert_eq!(body.parse::<PeerNameId>().is_ok(), valid);
+        assert_eq!(format!("peer_{body}").parse::<PeerNameId>().is_ok(), valid);
+    }
+
+    #[test_case("" ; "empty")]
+    #[test_case("peer_" ; "empty_body")]
+    #[test_case("a--b" ; "double_hyphen")]
+    #[test_case("-ab" ; "leading_hyphen")]
+    #[test_case("Fix" ; "uppercase")]
+    fn a_peer_name_refuses(raw: &str) {
+        assert!(raw.parse::<PeerNameId>().is_err());
     }
 
     #[test_case(0, true ; "at_bound")]

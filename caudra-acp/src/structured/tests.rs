@@ -309,6 +309,7 @@ fn structured_output_contract(_: ()) {
 #[test_case("code-rejected", json!({"Code": {"code": SNIPPET, "outcome": {"status": "rejected", "message": "Unexpected token at 1:3"}}}); "code_rejected")]
 #[test_case("code-limited", json!({"Code": {"code": SNIPPET, "outcome": {"status": "limited", "message": "The run made more than 200 calls"}}}); "code_limited")]
 #[test_case("code-unavailable", json!({"Code": {"code": SNIPPET, "outcome": {"status": "unavailable", "message": "No runtime can run JavaScript here"}}}); "code_unavailable")]
+#[test_case("memory-hits-shared", json!({"Memory": {"kind": "hits", "query": "ssh", "hits": [{"seq": 3, "name": "ssh.md", "heading": "SSH hosts", "collection": "work"}]}}); "memory_hit_in_a_shared_collection")]
 #[test_case("code-timed_out", json!({"Code": {"code": SNIPPET, "outcome": {"status": "timed_out", "after_secs": 120}}}); "code_timed_out")]
 fn structured_output_shape_contract(name: &str, sample: Value) {
     let output: ToolOutput = serde_json::from_value(sample).unwrap();

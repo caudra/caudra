@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_link::control::QuotaWindowReading;
-use caudra_providers::AgentError;
 use caudra_providers::credentials::{QUOTA_STALE, QuotaWindow, ResolvedCredential};
+use caudra_providers::{AgentError, ProviderUsage, UsageLimit};
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::credentials::{CredentialId, load_credential};
@@ -68,11 +68,53 @@ enum Outcome {
     Read {
         observed_at_ms: u64,
         windows: Vec<QuotaWindow>,
+        notes: Vec<QuotaNote>,
     },
     Unsupported,
     Failed {
         reason: String,
     },
+}
+
+impl Outcome {
+    /// What the provider reported at `observed_at_ms`: its refilling windows,
+    /// and the lines beside them, such as a credit balance.
+    fn of(usage: ProviderUsage, observed_at_ms: u64) -> Self {
+        let windows: Vec<QuotaWindow> = usage
+            .limits
+            .iter()
+            .filter_map(UsageLimit::quota_window)
+            .collect();
+        let notes: Vec<QuotaNote> = usage
+            .limits
+            .into_iter()
+            .filter(|limit| limit.window.is_none())
+            .filter_map(|limit| {
+                Some(QuotaNote {
+                    detail: limit.detail?,
+                    label: limit.label,
+                })
+            })
+            .collect();
+        if windows.is_empty() && notes.is_empty() {
+            Self::Unsupported
+        } else {
+            Self::Read {
+                observed_at_ms,
+                windows,
+                notes,
+            }
+        }
+    }
+}
+
+/// A line of a reading that is no refilling window, such as a credit
+/// balance, which switching never reads.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct QuotaNote {
+    pub label: String,
+    pub detail: String,
 }
 
 #[derive(Default)]
@@ -122,6 +164,8 @@ pub(crate) enum LastReading {
         /// Older than the router lets a reading get before it asks again.
         stale: bool,
         windows: Vec<QuotaWindowReading>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<QuotaNote>,
     },
     /// The provider reports no quota for the credential.
     Unsupported,
@@ -151,6 +195,7 @@ impl VaultQuota {
                 Some(Outcome::Read {
                     observed_at_ms,
                     windows,
+                    notes,
                 }) => LastReading::Read {
                     observed_at_ms: *observed_at_ms,
                     stale: Duration::from_millis(now_ms.saturating_sub(*observed_at_ms))
@@ -163,6 +208,7 @@ impl VaultQuota {
                             resets_at_ms: window.resets_at,
                         })
                         .collect(),
+                    notes: notes.clone(),
                 },
                 Some(Outcome::Unsupported) => LastReading::Unsupported,
                 Some(Outcome::Failed { reason }) => LastReading::Failed {
@@ -205,11 +251,8 @@ impl VaultQuota {
             }
         };
         match self.source.read_vault_quota(&credential) {
-            Ok(Some(windows)) if !windows.is_empty() => Outcome::Read {
-                observed_at_ms: now_millis(),
-                windows,
-            },
-            Ok(_) => Outcome::Unsupported,
+            Ok(Some(usage)) => Outcome::of(usage, now_millis()),
+            Ok(None) => Outcome::Unsupported,
             Err(error) => {
                 tracing::warn!(
                     provider = %assignment.provider,

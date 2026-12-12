@@ -13,12 +13,11 @@ use crossterm::Command;
 use crossterm::ExecutableCommand;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{
-    DisableBracketedPaste, DisableColorSchemeReporting, DisableMouseCapture, EnableBracketedPaste,
-    EnableColorSchemeReporting, EnableMouseCapture, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags, RequestColorScheme,
+    DisableBracketedPaste, DisableColorSchemeReporting, DisableFocusChange, DisableMouseCapture,
+    EnableBracketedPaste, EnableColorSchemeReporting, EnableFocusChange, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    RequestColorScheme,
 };
-#[cfg(not(windows))]
-use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::inline_image;
@@ -296,21 +295,13 @@ fn write_appearance_reporting(output: &mut impl Write, enabled: bool) -> io::Res
     }
 }
 
-#[cfg(not(windows))]
 fn enable_focus_change() {
     stdout().execute(EnableFocusChange).ok();
 }
 
-#[cfg(windows)]
-fn enable_focus_change() {}
-
-#[cfg(not(windows))]
 fn disable_focus_change() {
     stdout().execute(DisableFocusChange).ok();
 }
-
-#[cfg(windows)]
-fn disable_focus_change() {}
 
 fn push_keyboard_enhancement() {
     if let Err(e) = stdout().execute(PushKeyboardEnhancementFlags(KEYBOARD_ENHANCEMENTS)) {

@@ -27,7 +27,6 @@ import {
   ENV_TITLE,
   entryCount,
   FROM_CONFIG,
-  heldBy,
   HUB_ENV_DETAIL,
   inUseOnHub,
   KIND,
@@ -44,7 +43,6 @@ import {
   SAVING,
   SECRET_VALUE_HINT,
   USE_ON_HUB,
-  USED_ON_HUB,
   VALUE,
   VALUE_HINT,
   VALUE_REQUIRED,
@@ -53,6 +51,7 @@ import {
 import { entryGroups, inUse, siblingsOf, usesByDefault, useHubEnv, type HubEnv } from "@/headless/use-hub-env"
 import { useNodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE } from "@/lib/node"
+import { usedBy } from "@/hub-credentials/text"
 
 const REFRESH = "Refresh"
 const CHANGE_VALUE = "Change the value"
@@ -171,13 +170,12 @@ function EntryRow({ hub, group, entry, label, onEdit }: { hub: HubEnv; group: Hu
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <span className="font-medium break-words" data-testid="hub-env-entry-label">{entry.label}</span>
         <StatusPill size="sm" label={KIND_LABELS[entry.kind]} />
-        {entry.used_on_hub && <StatusPill size="sm" tone="ok" label={USED_ON_HUB} data-testid="hub-env-used" />}
         {entry.config_backed && <StatusPill size="sm" label={FROM_CONFIG} data-testid="hub-env-config" />}
         {entry.reference !== undefined
           ? <span className="font-mono text-xs break-all text-muted-foreground">{entry.reference}</span>
           : <MaskedValue reveal={entry.kind === "variable" ? () => hub.reveal(entry) : null} testId="hub-env-value-shown" />}
       </div>
-      <p className="text-xs text-muted-foreground" data-testid="hub-env-held" title={entry.holders.map(label).join(", ")}>{heldBy(entry.holders.length)}</p>
+      <p className="text-xs text-muted-foreground" data-testid={entry.used_on_hub ? "hub-env-used" : "hub-env-held"}>{usedBy(entry.used_on_hub, entry.holders.map(label))}</p>
       {entry.refusals.map((refusal) => (
         <p key={refusal.node} className="text-xs text-destructive">{`${label(refusal.node)}: ${variableRefused(refusal.code)}`}</p>
       ))}

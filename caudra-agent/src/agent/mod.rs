@@ -40,13 +40,15 @@ mod tool_todos;
 mod work_nudge;
 
 pub use call_ids::SessionCallIds;
+#[cfg(test)]
+pub(crate) use compaction::CACHED_SUMMARY_TEXT_ONLY;
 pub(crate) use compaction::compaction_reserve;
 #[cfg(test)]
 pub(crate) use compaction::retention::{ToolResultView, retention_query, select_tool_results};
 pub use compaction::{
-    COMPACT_DESCRIPTION, COMPACTION_ANCHOR, CompactionSpend, PreparedCompaction, Retention, Spend,
-    append_post_compaction_instructions, auto_compact_enabled, compact, compact_with_session,
-    prepare_compaction, resolve_extractor,
+    COMPACT_DESCRIPTION, COMPACTION_ANCHOR, CachePrefix, CompactionSpend, PreparedCompaction,
+    Retention, Spend, append_post_compaction_instructions, auto_compact_enabled, compact,
+    compact_with_session, prepare_compaction, reads_chat_cache, resolve_extractor,
 };
 pub use goal::{
     DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, GoalHandle, GoalPhase, GoalResult, GoalSnapshot,

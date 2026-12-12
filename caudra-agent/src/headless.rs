@@ -1579,6 +1579,9 @@ pub fn direct_shell_command(prompt: &str) -> Option<&str> {
 
 pub struct HeadlessHandle {
     pub event_rx: Receiver<Envelope>,
+    /// The run's final answer once it ends, without the text that compaction summaries and
+    /// earlier turns streamed.
+    pub answer: Receiver<Option<String>>,
     pub tool_names: Vec<String>,
     pub session_id: SessionRef,
     pub cwd: String,
@@ -1654,6 +1657,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
 
     let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
     let (run_tx, run_rx) = flume::unbounded::<Envelope>();
+    let (answer_tx, answer) = flume::bounded(1);
 
     let session_id = SessionId::generate();
     let hooks = params.session_hooks.take().map(|hooks| {
@@ -1723,7 +1727,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 match host.register_with_controls(
                     PeerDescriptor {
                         session_id,
-                        name: "Print session".into(),
+                        name: peer_name(&store.session.title),
                         cwd: params.initial_wd.clone(),
                         mode: mode.clone(),
                         permission_mode: permissions.mode(),
@@ -1890,6 +1894,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 futures_lite::future::pending().await
             })
             .await;
+            let _ = answer_tx.send(agent.response_text().map(str::to_owned));
             drop(agent);
             for envelope in agent_rx.try_iter() {
                 forward_print_event(&mut store, envelope, &error_tx);
@@ -1930,6 +1935,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
 
     Ok(HeadlessHandle {
         event_rx,
+        answer,
         tool_names,
         session_id: session_ref,
         cwd: working_dir,

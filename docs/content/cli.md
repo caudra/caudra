@@ -41,7 +41,7 @@ caudra decisions purge --yes
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
-`stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_scope`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral`.
+`stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_placement`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral`.
 
 Labels are partial evidence, not a complete evaluation dataset. Tool-search actual-use labels and shell-effect observed-filesystem labels are not collected. Effect fields are a partial action record. A value of `none` does not prove that no advice or routing was applied. Redaction is best effort. Review exported states and question text before sharing them. See [decision engine advice](/docs/permissions/#decision-engine-advice) and [configuration](/docs/configuration/#decisions).
 
@@ -307,8 +307,8 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--yolo` | Skip permission prompts on gated tools (alias: `--dangerously-skip-permissions`). Deny rules still apply |
 | `--auto` | Start in [Auto mode](/docs/permissions/#auto-mode). Cannot be combined with `--yolo` |
 | `--exit-on-done` | Exit when the agent finishes (TUI wrapper scripts) |
-| `--attach <NODE/SESSION>` | Open the session another node runs in a remote tab (repeatable). Needs `experimental.serve` and a server running on this machine with this state directory. Not available on Windows. An update restart reopens your local tabs only, so attach remote sessions again with `/attach`. See [Attach a TUI to a session](/docs/serve/#attach-a-tui-to-a-session) |
-| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of a generated one. Needs `experimental.agent_messaging` |
+| `--attach <NODE/SESSION>` | Open the session another node runs in a remote tab (repeatable). Needs a server running on this machine with this state directory. Not available on Windows. An update restart reopens your local tabs only, so attach remote sessions again with `/attach`. See [Attach a TUI to a session](/docs/serve/#attach-a-tui-to-a-session) |
+| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of one derived from its title or worktree. Caudra adds the `peer_` prefix when you leave it out. Needs `experimental.agent_messaging` |
 | `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.agent_messaging` |
 | `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.agent_messaging` |
 | `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist. Needs `experimental.agent_messaging` |
@@ -583,6 +583,22 @@ The plain command streams every model Caudra currently knows about from built-in
 
 `refresh` checks for a newer [model list](/docs/providers/#model-list) now, even when automatic refresh is off.
 
+#### `caudra models speed`
+
+```bash
+caudra models speed [--json]
+caudra models speed reset <ENDPOINT_ID>
+caudra models speed reset --all
+```
+
+Each row shows one endpoint. Prefill and decode rates are in tokens per second at its reference context (the median recent prompt size for a measured endpoint). TTFT estimates time to the first token for an uncached prompt of that size, after the typical hidden reasoning. The range in parentheses after a value, such as `0.20s (0.11–0.38)`, is its 80% confidence interval, which narrows as responses arrive. Spread gives the 10th and 90th percentiles of actual total time as multiples of the prediction made before each recent response that did not reason first. It is no promise about the next one. `--json` adds `reasoning_spread` for responses that did.
+
+A failed or cancelled response counts only toward the overhead. A response that was sent again does not change the rates. One sent while other requests to the same endpoint were open teaches the estimate how long a request waits behind them.
+
+`prior` means the estimate comes from comparable endpoints. `buffered` means recent responses arrived in batches instead of streaming. To delete measurements, pass the ID from the table or use `--all`.
+
+A model marked `(decision)` is a [decision endpoint](/docs/providers/#decision-endpoints). Its replies arrive whole, so its decode rate shows `-` and its TTFT is the time to the whole reply. `--json` names each row's `kind` and whether it `decodes`.
+
 ### `caudra mcp`
 
 ```bash
@@ -640,6 +656,7 @@ caudra serve --port 0
 caudra serve --bind ::1
 caudra serve --bind 0.0.0.0
 caudra serve --replace
+caudra serve --no-open
 caudra serve restart
 caudra serve install
 caudra serve uninstall
@@ -652,11 +669,17 @@ caudra serve nodes remove <id>
 caudra serve nodes revoke <id>
 ```
 
-Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/#web-ui). It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features), as does `caudra serve pair`. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `caudra serve restart` has the running server [restart](/docs/serve/#restarting) itself from its binary, which may be a newer build, then prints the new server's process ID and version. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device, and in a terminal waits until a device signs in with it. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes with the scopes the server grants each, `caudra serve nodes grant` replaces a node's [scopes](/docs/serve/#node-scopes) with the ones named, or takes them all away with `--none`, `caudra serve nodes remove` closes a process's links and forgets it until a new invitation pairs it again, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/#linked-processes-experimental) describes.
+Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/#web-ui). On a desktop, it opens the link in your browser, and `--no-open` keeps the browser closed. In a terminal on Linux and macOS, the [keys](/docs/serve/#start-the-server) `o`, `p`, `r`, and `q` open a fresh link, sign in another device, restart, and stop. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, opens it on a desktop, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `caudra serve restart` has the running server [restart](/docs/serve/#restarting) itself from its binary, which may be a newer build, then prints the new server's process ID and version. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device, and in a terminal waits until a device signs in with it. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes with the scopes the server grants each, `caudra serve nodes grant` replaces a node's [scopes](/docs/serve/#node-scopes) with the ones named, or takes them all away with `--none`, `caudra serve nodes remove` closes a process's links and forgets it until a new invitation pairs it again, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/#linked-processes-experimental) describes.
+
+Pairing does not grant `mail:control`, the scope that lets the server change the subscriptions and groups of a node's sessions from the [Messaging page](/docs/messaging/#change-memberships). `grant` replaces the node's scopes, so name the ones it keeps along with it:
+
+```bash
+caudra serve nodes grant <id> sessions workbench terminal browser mail mail:wake memory mail:control
+```
 
 `caudra serve install` asks before replacing the running server with a [login service](/docs/serve/#start-at-login). Pass `--yes` for unattended installation. Put `--bind IP` or `--port PORT` after `install` to set the service address. The installer copies `PATH` and, when set, `CAUDRA_NAMESPACE`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME`. The service does not read shell startup files. Keep API keys in [Caudra secrets](/docs/secrets/) or use `caudra auth login`. `caudra serve uninstall` stops and removes the service, and on Linux and macOS asks whether to keep the server's [terminals](/docs/serve/#terminals) running.
 
-The login service runs with `--no-startup-link`, so it does not mint a sign-in link at startup. Run `caudra serve pair` when you need one.
+The login service runs with `--no-startup-link`, so it does not mint a sign-in link at startup. Run `caudra serve` for a sign-in link on this machine, or `caudra serve pair` for another device.
 
 ### `caudra open`
 
@@ -682,7 +705,7 @@ caudra link reset-key [--yes]
 caudra link whoami [--json]
 ```
 
-Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub, then serve the paired hubs as [`caudra node`](#caudra-node) does. `--pair-only` exits once paired. `--label` names the hub. Otherwise, its name is its host and port. An invitation that expired or that another node used fails with code 1, unless this machine is already paired with that hub and needs none. The hub [manages](/docs/serve/#manage-a-node) this machine when no other hub does, unless you add `--no-manage`. A managing hub can add MCP servers whose commands run on this machine as your user. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, URL, and whether it manages this machine. `caudra link status` prints each hub's label, whether it is `paired`, `pending`, `expired`, `revoked`, or `removed`, with the time, and whether it manages this machine. `caudra link manage <hub>` hands management to the hub named by id or label, and `caudra link manage --none` stops every hub from managing this machine. `caudra link limits` prints or changes this machine's own [link limits](/docs/serve/#link-limits) while no hub manages it. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. `caudra link reset-key` makes a new link key for this machine and forgets every paired hub. To link to one again, pair with a new invitation from it. Those hubs still trust the old key, so if it may be compromised, revoke this machine on each one. It asks first unless you add `--yes`, and fails with code 1 while a Caudra process uses the key. `caudra link whoami` prints the node id a hub lists this machine under, or `{"node_id": "…"}` with `--json`, and fails with code 1 when this machine has no link key yet. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub, then serve the paired hubs as [`caudra node`](#caudra-node) does. `--pair-only` exits once paired. `--label` names the hub. Otherwise, its name is its host and port. An invitation that expired or that another node used fails with code 1, unless this machine is already paired with that hub and needs none. The hub [manages](/docs/serve/#manage-a-node) this machine when no other hub does, unless you add `--no-manage`. A managing hub can add MCP servers whose commands run on this machine as your user. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, URL, and whether it manages this machine. `caudra link status` prints each hub's label, whether it is `paired`, `pending`, `expired`, `revoked`, or `removed`, with the time, and whether it manages this machine. `caudra link manage <hub>` hands management to the hub named by id or label, and `caudra link manage --none` stops every hub from managing this machine. `caudra link limits` prints or changes this machine's own [link limits](/docs/serve/#link-limits) while no hub manages it. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. `caudra link reset-key` makes a new link key for this machine and forgets every paired hub. To link to one again, pair with a new invitation from it. Those hubs still trust the old key, so if it may be compromised, revoke this machine on each one. It asks first unless you add `--yes`, and fails with code 1 while a Caudra process uses the key. `caudra link whoami` prints the node id a hub lists this machine under, or `{"node_id": "…"}` with `--json`, and fails with code 1 when this machine has no link key yet. See [Run a node](/docs/serve/#run-a-node).
 
 ### `caudra node`
 
@@ -694,7 +717,28 @@ caudra node --name build-box
 caudra node --invitation-file /run/invitation --name build-box --root ~/projects
 ```
 
-Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its [link limits](/docs/serve/#link-limits), and prints `Caudra node ready`. Each `--root` replaces the roots of the machine's own link limits for this process, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. `--name` gives the name a hub lists this machine under, from its first link until someone renames the node on the hub. It defaults to the host name. A name has 1 to 64 characters, not all spaces, and no control characters, and any other name fails with code 2. `--invitation-file` names a file that holds a pairing URL. The node pairs with that hub first, unless it already paired with it, and exits with code 1 when pairing fails. It runs without a terminal. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its [link limits](/docs/serve/#link-limits), and prints `Caudra node ready`. Each `--root` replaces the roots of the machine's own link limits for this process, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. `--name` gives the name a hub lists this machine under, from its first link until someone renames the node on the hub. It defaults to the host name. A name has 1 to 64 characters, not all spaces, and no control characters, and any other name fails with code 2. `--invitation-file` names a file that holds a pairing URL. The node pairs with that hub first, unless it already paired with it, and exits with code 1 when pairing fails. It runs without a terminal. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. See [Run a node](/docs/serve/#run-a-node).
+
+### `caudra project`
+
+```bash
+caudra project [show]
+caudra project list
+caudra project bind <project> [--marker [--force]]
+caudra project unbind
+caudra project rename [<name>] [--description <text>]
+caudra project merge <from> <into> [--yes]
+```
+
+Works on the [project](/docs/projects/) of the working directory, or of `--path <dir>`. `--json` prints JSON. `caudra project`, or `show`, prints the folder's project, how it was bound, and whether that is confirmed, or the projects Caudra suggests. `list` prints every project with its local folders, then the folders that wait for a project. `bind` binds the folder to a project named by id or by a name only one project has, and that binding is confirmed. `--marker` also writes [`.caudra/project.toml`](/docs/projects/#the-project-marker), and `--force` replaces a marker that names another project. `unbind` refuses every project for the folder until the next `bind`. `rename` changes the name or description of the folder's project. `merge` folds `<from>` into `<into>`, and the old id keeps working as another name for `<into>`. It asks first unless you add `--yes`.
+
+### `caudra memory`
+
+```bash
+caudra memory collections
+```
+
+Lists the shared memory collections this machine syncs. [Sync through a hub](/docs/memory/#sync-through-a-hub-experimental) is experimental. On a hub, it prints each collection it shares with the nodes that sync it. On a node, it prints each collection it mirrors with its hub, then each collection its hub refused to create, with the reason.
 
 ### `caudra index`
 

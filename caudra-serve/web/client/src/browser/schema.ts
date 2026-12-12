@@ -2,7 +2,7 @@ import { z } from "zod"
 import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 9
+export const STREAM_PROTOCOL_VERSION = 14
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -17,8 +17,19 @@ const optionalNatural = natural.optional()
 export const viewerKindSchema = z.enum(["screencast", "dom"])
 export const ownerSchema = z.enum(["unclaimed", "user", "agent"])
 export const flavorSchema = z.enum(["headlessShell", "full"])
+/** The page's mouse cursor, a CSS keyword and never a page's image: `CURSOR_KEYWORDS` in `caudra-browser/src/wire.rs`. */
+export const cursorSchema = z.enum([
+  "auto", "default", "none", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text",
+  "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "all-scroll", "col-resize",
+  "row-resize", "n-resize", "e-resize", "s-resize", "w-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize",
+  "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "zoom-in", "zoom-out",
+])
+export type PageCursor = z.infer<typeof cursorSchema>
 /** What the agent does on a page: `Op` in `caudra-browser/src/observe.rs`. */
 export const opSchema = z.enum(["click", "type", "select", "press", "scroll_up", "scroll_down", "wait"])
+/** What an approval does: an op on the page, or `reveal`, which shows the agent one request's
+ * secrets: `ApprovalOp` in `caudra-browser/src/wire.rs`. */
+export const approvalOpSchema = z.union([opSchema, z.literal("reveal")])
 
 export const tabSchema = z.strictObject({
   id: z.string(),
@@ -47,13 +58,13 @@ export const tabSchema = z.strictObject({
   /** An op the agent asked the user to approve, which runs only once they do: `TabApproval` in
    * `caudra-browser/src/wire.rs`. `rect` is where the element was, `[x, y, width, height]` in CSS
    * pixels of the viewport, `value` is `null` for a sensitive field, and `clipped` says it stops
-   * short of what the op types. */
+   * short of what the op types. For a `reveal`, `label` is the request's method and URL. */
   approval: z.strictObject({
     id: z.string(),
     session: z.string(),
     title: z.string().nullable(),
     reason: z.string(),
-    op: opSchema,
+    op: approvalOpSchema,
     label: z.string().nullable(),
     role: z.string().nullable(),
     value: z.string().nullable(),
@@ -61,6 +72,29 @@ export const tabSchema = z.strictObject({
     rect: z.tuple([z.number().int(), z.number().int(), natural, natural]).nullable(),
     since: natural,
   }).nullable(),
+  /** What the agent emulates on the tab while it controls it: `Emulation` in
+   * `caudra-browser/src/emulation.rs`. `cpu` is how many times slower the CPU runs. */
+  emulating: z.strictObject({
+    network: z.strictObject({
+      preset: z.enum(["slow-3g", "fast-3g", "offline"]).nullable(),
+      offline: z.boolean(),
+      latencyMs: z.number(),
+      downloadKbps: z.number(),
+      uploadKbps: z.number(),
+    }).nullable(),
+    cpu: z.number().nullable(),
+    cache: z.enum(["enabled", "disabled"]),
+  }).nullable(),
+  /** The agent's routes of the tab's requests, oldest first, which stay through the user's
+   * takeover: `RouteSummary` in `caudra-browser/src/routes.rs`. `url` is the route's URL pattern
+   * and `remaining` the requests left before it goes, `null` for every one. */
+  routes: z.array(z.strictObject({
+    id: z.string(),
+    url: z.string(),
+    method: z.string().nullable(),
+    action: z.enum(["block", "fulfill", "delay"]),
+    remaining: natural.nullable(),
+  })),
 })
 
 export const runStepStatusSchema = z.enum(["acting", "waiting", "stopped", "done"])
@@ -77,6 +111,28 @@ export const downloadTicketSchema = z.strictObject({
   url: z.string().regex(new RegExp(`^\\/f\\/${NODE_ID_SOURCE}\\/browser\\/[^/?#]+\\/downloads\\/[^/?#]+\\?ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)),
   expiresAt: z.iso.datetime(),
 })
+/** A link that fetches one ready capture: `capture_ticket` in `caudra-serve/src/browser/mod.rs`. */
+export const captureTicketSchema = z.strictObject({
+  url: z.string().regex(new RegExp(`^\\/f\\/${NODE_ID_SOURCE}\\/browser\\/[^/?#]+\\/captures\\/cap_[0-9a-f]+\\?ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)),
+  expiresAt: z.iso.datetime(),
+})
+export const captureKindSchema = z.enum(["har", "body", "cpu", "trace", "heap_sampling", "heap_snapshot", "coverage"])
+const captureFields = {
+  capture: z.string(),
+  kind: captureKindSchema,
+  tab: z.string(),
+  session: z.string().nullable(),
+  bytes: natural,
+  created: natural,
+  /** What a ready capture found, read from the page: its shape depends on `kind`. */
+  summary: z.record(z.string(), z.unknown()).optional(),
+}
+/** One capture of the project: `CaptureInfo` in `caudra-browser/src/capture/mod.rs`. */
+export const captureSchema = z.discriminatedUnion("state", [
+  z.strictObject({ ...captureFields, state: z.enum(["recording", "finishing", "ready"]) }),
+  z.strictObject({ ...captureFields, state: z.enum(["failed", "cancelled"]), reason: z.string() }),
+])
+export const capturesSchema = z.array(captureSchema)
 const downloadSchema = z.strictObject({
   guid: z.string(),
   url: z.string(),
@@ -152,6 +208,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("selection"), tab: z.string(), text: z.string() }),
   z.strictObject({ type: z.literal("download"), download: downloadSchema, path: z.string().optional() }),
   z.strictObject({ type: z.literal("agentCursor"), tab: z.string(), x: z.number(), y: z.number(), action: z.string() }),
+  z.strictObject({ type: z.literal("cursor"), tab: z.string(), cursor: cursorSchema }),
   z.strictObject({
     type: z.literal("runStep"), tab: z.string(), run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),
     top: z.array(z.strictObject({ label: z.string(), probability: z.number() })), status: runStepStatusSchema,
@@ -198,6 +255,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("stop") }),
   z.strictObject({ type: z.literal("newTab"), url: z.string().nullable().optional(), incognito: z.boolean().optional() }),
   z.strictObject({ type: z.literal("closeTab"), id: z.string() }),
+  z.strictObject({ type: z.literal("clearEmulation"), id: z.string() }),
+  z.strictObject({ type: z.literal("clearRoutes"), id: z.string() }),
   z.strictObject({ type: z.literal("switchTab"), id: z.string() }),
   z.strictObject({ type: z.literal("grab"), on: z.boolean() }),
   z.strictObject({ type: z.literal("screenshot"), area: shotAreaSchema }),
@@ -329,6 +388,8 @@ export type RegionHeader = z.infer<typeof regionHeaderSchema>
 export type ShotArea = z.infer<typeof shotAreaSchema>
 export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>
 export type BlockedRequest = z.infer<typeof blockedRequestSchema>
+export type Capture = z.infer<typeof captureSchema>
+export type CaptureKind = z.infer<typeof captureKindSchema>
 export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
 export type Driving = NonNullable<Tab["driving"]>
 export type TabHold = NonNullable<Tab["hold"]>

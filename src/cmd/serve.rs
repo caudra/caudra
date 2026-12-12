@@ -24,12 +24,12 @@ use caudra_serve::TerminalHolders;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
-    Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PLAIN_HTTP, PairChoice,
-    PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, RestartQuestion,
-    Restarts, Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility,
-    StatusFeed, VERSION, erase, find_interface, grant_node, invite_node, no_interface_line,
-    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, remove_node,
-    revoke_node, sessions_may_run, settled_pairing,
+    Look, Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PLAIN_HTTP,
+    PairChoice, PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, Restarts,
+    Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
+    VERSION, colour, erase, find_interface, grant_node, invite_node, no_interface_line,
+    no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, print_warning,
+    remove_node, revoke_node, sessions_may_run, settled_pairing, show_starting,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -43,7 +43,9 @@ use super::acp::{self, HostForks, Served, ServedGuards};
 #[cfg(unix)]
 use super::held_terminals::{self, Stop};
 use super::restart::{Restart, binary_runs, invoked_binary};
-use super::{Finish, HeldToExit, prompt};
+#[cfg(unix)]
+use super::serve_keys::Keys;
+use super::{Finish, HeldToExit, browser_open};
 use crate::cli::{Cli, NodesAction};
 use crate::docs;
 use crate::setup;
@@ -64,7 +66,6 @@ const QUIT: &str = "q";
 const PAIR_QUIT_PROMPT: &str = "Waiting for the other device to sign in. Press Enter to quit: ";
 const PAIR_CANCELLED: &str =
     "Signing out every device spent this link. Run caudra serve pair again for a fresh one.";
-const RESTART_QUESTION: &str = "Restart the server once it stops? [Y/n] ";
 const RESTARTING_LINE: &str = "Caudra server stopped, restarting";
 const NOT_RUNNING: &str = "No Caudra server runs. Start one with caudra serve.";
 /// How long `caudra serve restart` waits for the restarted server. A stop
@@ -453,19 +454,26 @@ pub fn run(
     bind: IpAddr,
     replace: bool,
     no_startup_link: bool,
+    no_open: bool,
     cli: &Cli,
     held: &mut HeldToExit,
 ) -> Result<Finish> {
     let started = Instant::now();
     let relaunch = Relaunch::of_this_process();
+    let opens = !no_startup_link && !no_open && browser_open::at_desktop();
     let storage = StateDir::resolve().context("resolve data directory")?;
     let instance = match Instance::claim(&storage, CLAIM_BUDGET)? {
         Claim::Won(instance) => instance,
         Claim::Running(running) if replace => {
             Instance::replace(&storage, &running.record, STOP_BUDGET)?
         }
-        Claim::Running(running) => return Ok(report_running(&running).into()),
+        Claim::Running(running) => return Ok(report_running(&running, opens).into()),
     };
+    let terminal = io::stdout().is_terminal();
+    let colour = colour(|name| env::var_os(name));
+    if terminal {
+        show_starting(colour);
+    }
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
     let Served {
         params,
@@ -486,8 +494,8 @@ pub fn run(
         forks,
         peer_host,
         messaging,
-        memory_sync,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
+    let credentials = Arc::clone(&params.credentials);
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
@@ -506,8 +514,12 @@ pub fn run(
     .with_graphs(cli.startup.features.enabled(Feature::Graphs));
     #[cfg(unix)]
     let projects = projects.holding_terminals(terminal_holders.clone());
+    let added = env::current_dir()
+        .ok()
+        .and_then(|folder| projects.adopt_first(&folder));
 
     let access = Access {
+        default_model: Some(Arc::new(move || credentials.default_model())),
         allowed_hosts: serve.allowed_hosts,
         allowed_origins: serve.allowed_origins,
         connect,
@@ -521,7 +533,7 @@ pub fn run(
                 config: messaging,
             }),
         push,
-        memory: memory_sync,
+        memory: true,
         restarts: relaunch.as_ref().map(Relaunch::restarts),
         apps: cli.startup.features.enabled(Feature::Apps),
     };
@@ -536,13 +548,32 @@ pub fn run(
     if no_startup_link && !bind.is_loopback() {
         eprintln!("{PLAIN_HTTP}");
     }
+    #[cfg(unix)]
+    let keys = (terminal && !no_startup_link)
+        .then(|| Keys::read(server.controls()))
+        .flatten();
+    #[cfg(unix)]
+    let reads_keys = keys.is_some();
+    #[cfg(not(unix))]
+    let reads_keys = false;
+    let look = match terminal {
+        true => Look::Styled {
+            colour,
+            keys: reads_keys,
+        },
+        false => Look::Plain,
+    };
     let ready = if no_startup_link {
         Ok(None)
     } else {
-        server.ready_screen(io::stdout().is_terminal()).map(Some)
+        server
+            .ready_screen(look)
+            .map(|ready| Some(opened_if(ready.added_project(added), opens)))
     };
     let cause = server.stop_cause();
     let served = served(server, ready, ephemeral_root, (logging, hold), held);
+    #[cfg(unix)]
+    drop(keys);
     #[cfg(unix)]
     if let Some(holders) = terminal_holders {
         let stop = if cause.restarts() {
@@ -581,20 +612,11 @@ impl Relaunch {
         })
     }
 
-    /// Checks the binary before each restart, and on a terminal, has Ctrl+C
-    /// ask whether to restart.
+    /// Checks the binary before each restart.
     fn restarts(&self) -> Restarts {
         let binary = self.binary.clone();
-        let ask: RestartQuestion = Arc::new(|| {
-            Box::pin(async {
-                prompt::ask(RESTART_QUESTION)
-                    .await
-                    .is_some_and(|answer| !prompt::says_no(&answer))
-            })
-        });
         Restarts {
             check: Arc::new(move || binary_runs(&binary)),
-            ask: prompt::interactive().then_some(ask),
         }
     }
 
@@ -624,6 +646,21 @@ pub fn restart() -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Opens `ready`'s link in this desktop's browser when `opens`, and notes it
+/// on the block, or says it could not.
+fn opened_if(ready: ReadyScreen, opens: bool) -> ReadyScreen {
+    if !opens {
+        return ready;
+    }
+    match browser_open::open(ready.local_url()) {
+        Ok(()) => ready.opened(),
+        Err(error) => {
+            print_warning(browser_open::not_opened(&error));
+            ready
+        }
     }
 }
 
@@ -931,13 +968,18 @@ fn running_hub() -> Result<Option<Running>> {
     }
 }
 
-fn report_running(running: &Running) -> ExitCode {
+/// Prints the running server's sign-in link, and when `opens`, opens it in
+/// this desktop's browser.
+fn report_running(running: &Running, opens: bool) -> ExitCode {
     let record = &running.record;
     println!(
         "{RUNNING_LINE}\n{}\n{}",
         running.login_url,
         pid_line(record.pid)
     );
+    if opens && let Err(error) = browser_open::open(&running.login_url) {
+        eprintln!("{}", browser_open::not_opened(&error));
+    }
     if record.version == VERSION {
         return ExitCode::SUCCESS;
     }
@@ -1470,7 +1512,7 @@ mod tests {
         let replacing = storage.clone();
         thread::spawn(move || Instance::replace(&replacing, &running.record, STOP_BUDGET));
         let mut held = HeldToExit::default();
-        let ready = ready.and_then(|()| server.ready_screen(false).map(Some));
+        let ready = ready.and_then(|()| server.ready_screen(Look::Plain).map(Some));
         let stopped = served(server, ready, Some(root), hold, &mut held);
         (stopped, held, storage, root_path)
     }

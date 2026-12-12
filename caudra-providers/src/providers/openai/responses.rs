@@ -320,6 +320,7 @@ pub(crate) async fn do_stream(
 
     if status == 200 {
         let quota = quota::from_codex_headers(response.headers(), now_millis());
+        event_tx.send_async(ProviderEvent::ResponseHead).await?;
         let mut streamed = parse_sse(
             BufReader::new(response.into_body()),
             event_tx,
@@ -931,12 +932,16 @@ fn parse_usage(u: &Value) -> TokenUsage {
     let details = &u["input_tokens_details"];
     let cached = details["cached_tokens"].as_u64().unwrap_or(0);
     let written = details["cache_write_tokens"].as_u64().unwrap_or(0);
+    let reasoning = u["output_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .unwrap_or(0);
 
     TokenUsage {
         input: input_tokens.saturating_sub(cached).saturating_sub(written),
         output: output_tokens,
         cache_read: cached,
         cache_creation: written,
+        reasoning: reasoning.min(output_tokens),
     }
 }
 
@@ -1459,6 +1464,20 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
         assert_eq!(usage.output, 10);
         assert_eq!(usage.cache_read, cache_read);
         assert_eq!(usage.cache_creation, cache_creation);
+    }
+
+    #[test_case(json!({"reasoning_tokens": 4}), 4 ; "reasoning_reported")]
+    #[test_case(json!({"reasoning_tokens": 40}), 10 ; "reasoning_capped_at_output")]
+    #[test_case(json!({}), 0 ; "no_details")]
+    fn usage_reads_reasoning_out_of_output(details: Value, reasoning: u64) {
+        let usage = parse_usage(&json!({
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "output_tokens_details": details,
+        }));
+
+        assert_eq!(usage.output, 10);
+        assert_eq!(usage.reasoning, reasoning);
     }
 
     #[test]

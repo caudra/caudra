@@ -42,6 +42,7 @@ import type {
 import type { GrabControl } from "./screencast"
 
 type AgentCursor = Extract<ServerMessage, { type: "agentCursor" }>
+type PageCursorMessage = Extract<ServerMessage, { type: "cursor" }>
 export type PageSize = { width: number; height: number }
 const NO_LINES: ConsoleLine[] = []
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
@@ -52,6 +53,8 @@ interface Feed {
   tabs: Tab[]
   console: ConsoleLog
   cursor: AgentCursor | null
+  /** The page's own mouse cursor under the screencast's pointer. */
+  pageCursor: PageCursorMessage | null
   selection: string
   /** The newest decision of a run that drives a tab, and the page size it is in. */
   step: RunStepMessage | null
@@ -64,6 +67,7 @@ export const pageFeed = (): PageFeed =>
     tabs: [],
     console: EMPTY_CONSOLE,
     cursor: null,
+    pageCursor: null,
     selection: "",
     step: null,
     viewport: null
@@ -74,6 +78,9 @@ export const useConsoleLines = (feed: PageFeed, tab: string) =>
 
 export const useAgentCursor = (feed: PageFeed, tab: string) =>
   useStore(feed, (state) => (state.cursor?.tab === tab ? state.cursor : null))
+
+export const usePageCursor = (feed: PageFeed, tab: string) =>
+  useStore(feed, (state) => (state.pageCursor?.tab === tab ? state.pageCursor.cursor : null))
 
 export const usePageSelection = (feed: PageFeed) => useStore(feed, (state) => state.selection)
 
@@ -256,6 +263,9 @@ export function useBrowserPage(
           case "agentCursor":
             feed.setState({ cursor: message })
             break
+          case "cursor":
+            feed.setState({ pageCursor: message })
+            break
           case "runStep":
             feed.setState({ step: message })
             break
@@ -324,7 +334,7 @@ export function useBrowserPage(
       send({ type: "newTab", incognito })
     }
     setPicker(null)
-    feed.setState({ cursor: null, selection: "", step: null })
+    feed.setState({ cursor: null, pageCursor: null, selection: "", step: null })
     setGrabbing(false)
     setSelecting(false)
     setShooting(false)

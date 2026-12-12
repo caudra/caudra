@@ -212,6 +212,25 @@ describe("DOM touch and text", () => {
       field.remove()
     }
   })
+  test.each([
+    ["mouse", ["mousePressed", "mouseReleased"]],
+    ["pen", ["mousePressed", "mouseReleased"]],
+    ["touch", []]
+  ])("relays a %s press and release as mouse input, and leaves touch to touch events", (pointerType, events) => {
+    const button = document.createElement("button")
+    document.body.append(button)
+    const messages: DomInput[] = []
+    const { stop } = install({ input: (message) => messages.push(message) })
+    try {
+      for (const type of ["pointerdown", "pointerup"])
+        button.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerType, button: 0 }))
+      const sent: string[] = messages.map((message) => (message.kind === "mouse" ? message.event : message.kind))
+      expect(sent).toEqual(events)
+    } finally {
+      stop()
+      button.remove()
+    }
+  })
 })
 
 type InputOptions = Parameters<typeof installInput>[0]

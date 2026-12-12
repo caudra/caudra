@@ -6,13 +6,13 @@
 //! The cursor moves only for a run that finished and applied all it could,
 //! so a failed or conflicting run leaves its history for the next one.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use caudra_config::LearningTarget;
 use caudra_config::decisions::FeatureMode;
-use caudra_config::{LearningTarget, MemoryConfig};
 use caudra_providers::Billing;
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryScope};
@@ -29,7 +29,7 @@ use smol::{Task, Timer};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use super::apply::{self, ApplyError, Dropped, Evidence, Report, RunCounts};
+use super::apply::{self, ApplyError, Dropped, Evidence, Report, RunCounts, SharedGround};
 use super::digest::{self, Digest, Entry};
 use super::runner::{self, RUN_TIMEOUT, Shown, Spend};
 use super::skills::{self, SkillDraft, SkillGround, SkillItem, SkillRemoval};
@@ -38,12 +38,14 @@ use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::history::{HistoryProject, HistoryStore};
-use crate::memory::global::{self, GlobalStore};
-use crate::memory::store::{MemoryStore, now_ms};
+use crate::memory::collections::{Collections, SharedStore};
+use crate::memory::store::{MemoryError, MemoryStore, now_ms};
+use crate::memory::visibility::session_resolver;
 use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
 
 mod dreaming;
+mod placement;
 
 use dreaming::DreamCue;
 pub use dreaming::{MAX_DREAMS_PER_DAY, NOTHING_TO_DREAM};
@@ -161,6 +163,7 @@ enum Wake {
     Now,
     /// Dream now, without a learner run first.
     Dream,
+    Placement,
 }
 
 /// A project's learner. Dropping it stops a run in flight, which then
@@ -298,6 +301,8 @@ impl Shared {
     async fn run(self: Arc<Self>, woken: Receiver<Wake>) {
         let mut grace = None;
         let mut catching_up = false;
+        let mut busy = false;
+        let mut placement_delay = Duration::ZERO;
         loop {
             let wake = match grace {
                 Some(grace) => {
@@ -307,19 +312,41 @@ impl Shared {
                     })
                     .await
                 }
-                None => Some(woken.recv_async().await),
+                None if busy || self.memory().is_none() => Some(woken.recv_async().await),
+                None => Some(
+                    future::or(woken.recv_async(), async {
+                        Timer::after(placement_delay).await;
+                        Ok(Wake::Placement)
+                    })
+                    .await,
+                ),
             };
             let cue = match wake {
                 Some(Err(_)) => return,
                 Some(Ok(Wake::Settled)) => {
+                    busy = false;
                     grace = Some(IDLE_GRACE);
                     continue;
                 }
                 Some(Ok(Wake::Busy)) => {
+                    busy = true;
                     grace = None;
                     continue;
                 }
                 Some(Ok(Wake::Dream)) => DreamCue::Asked,
+                Some(Ok(Wake::Placement)) => {
+                    let more = self
+                        .placement()
+                        .await
+                        .inspect_err(|error| warn!(%error,"placement review deferred"))
+                        .unwrap_or(false);
+                    placement_delay = if more {
+                        Duration::ZERO
+                    } else {
+                        placement::POLL
+                    };
+                    continue;
+                }
                 Some(Ok(Wake::Now)) => self.learn_first(true, catching_up).await,
                 None => self.learn_first(false, catching_up).await,
             };
@@ -533,19 +560,26 @@ impl Shared {
     ) -> FinishedRun {
         let files = self.files().await;
         let memory = self.memory();
-        let memory_view = match &memory {
+        let (memory_view, collections) = match &memory {
             Some(memory) => {
                 let memory = Arc::clone(memory);
-                smol::unblock(move || memory.view().map(|view| view.render()))
-                    .await
-                    .ok()
+                let shared = self.deps.targets.contains(&LearningTarget::Global);
+                let (state, cwd) = (self.deps.state.clone(), self.deps.cwd.clone());
+                smol::unblock(move || {
+                    let view = memory.view().map(|view| view.render()).ok();
+                    let collections = shared
+                        .then(|| Collections::open(&state, &cwd, Some(memory)).placement(true));
+                    (view, collections)
+                })
+                .await
             }
-            None => None,
+            None => (None, None),
         };
         let ground = self.skill_ground().await;
         let prompt = runner::prompt(&Shown {
             digest,
             memory_view,
+            collections,
             files: &files,
             targets: &self.deps.targets,
             skills: ground.as_ref().map(SkillGround::section),
@@ -678,33 +712,25 @@ impl Shared {
         scope: &HistoryScope,
     ) -> Result<Recorded, LearnError> {
         let evidence = self.evidence(report.cited(), scope).await?;
-        let (notes, global_notes, global) = {
+        let (notes, shared) = {
             let memory = memory.clone();
-            let (targets, state) = (self.deps.targets.clone(), self.deps.state.clone());
-            let (config, cwd) = (self.host.config.memory.clone(), self.deps.cwd.clone());
+            let (targets, state, cwd) = (
+                self.deps.targets.clone(),
+                self.deps.state.clone(),
+                self.deps.cwd.clone(),
+            );
             smol::unblock(move || {
-                let global = global_target(&targets, memory.as_deref(), &state, &config, &cwd);
                 Ok::<_, LearnError>((
                     memory.as_deref().map(apply::note_names).transpose()?,
-                    global
-                        .as_ref()
-                        .map(|global| apply::note_names(&global.store))
-                        .transpose()?,
-                    global,
+                    shared_ground(&targets, memory, &state, &cwd)?,
                 ))
             })
             .await?
         };
-        let plan = apply::validate(
-            report,
-            &files,
-            notes.as_ref(),
-            global_notes.as_ref(),
-            &evidence,
-        );
+        let plan = apply::validate(report, &files, notes.as_ref(), shared.as_ref(), &evidence);
         let writes: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
         let _guards = self.host.path_locks.acquire(&writes, &[]).await;
-        let dropped = plan.dropped.clone();
+        let mut dropped = plan.dropped.clone();
         let contradicted = serde_json::to_string(&plan.contradicted).unwrap_or_default();
         let model = model.to_owned();
         let applied = smol::unblock(move || {
@@ -712,12 +738,13 @@ impl Shared {
                 &plan,
                 &files,
                 memory.as_deref(),
-                global.as_ref(),
+                shared.as_ref(),
                 run_id,
                 &model,
             )
         })
         .await?;
+        dropped.extend(applied.dropped.iter().cloned());
         Ok(Recorded {
             applied,
             dropped,
@@ -973,26 +1000,33 @@ struct Recorded {
     evidence: Evidence,
 }
 
-/// The collection a run writes global notes to: the project's write target,
-/// when the global and memory targets are both on and the collection's
-/// folder is there.
-fn global_target(
+/// The shared collections a run at `cwd` writes notes to: those the project
+/// sees whose folder is there, when the global and memory targets are both
+/// on.
+fn shared_ground(
     targets: &[LearningTarget],
-    memory: Option<&MemoryStore>,
+    memory: Option<Arc<MemoryStore>>,
     state: &StateDir,
-    config: &MemoryConfig,
     cwd: &Path,
-) -> Option<GlobalStore> {
+) -> Result<Option<SharedGround>, MemoryError> {
     if !targets.contains(&LearningTarget::Global) || memory.is_none() {
-        return None;
+        return Ok(None);
     }
-    let collection = global::visible(config, cwd).into_iter().next()?;
-    let store = MemoryStore::global(state, &collection, config.global_dir.as_deref())
-        .inspect_err(|error| warn!(%collection, %error, "global notes not learned"))
-        .ok()?;
-    store
-        .available()
-        .then_some(GlobalStore { collection, store })
+    let stores: Vec<SharedStore> = Collections::open(state, cwd, memory)
+        .shared()
+        .filter(|shared| shared.store.available())
+        .cloned()
+        .collect();
+    let mut names = HashMap::new();
+    for shared in &stores {
+        names.insert(shared.collection.clone(), apply::note_names(&shared.store)?);
+    }
+    Ok(Some(SharedGround {
+        state: state.clone(),
+        stores,
+        names,
+        project: session_resolver(state).project_for(cwd),
+    }))
 }
 
 /// A run that needed no learner: the cursor moves to the digest's end.
@@ -1060,17 +1094,22 @@ mod tests {
     use caudra_storage::id::{ItemId, SessionId};
     use caudra_storage::learning::DREAM;
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_storage::project_identity::{ProjectId, Target};
     use test_case::test_case;
 
     use super::*;
     use crate::decisions::learning_salience::tests::enforced;
+    use crate::learning::apply::CollectionItem;
     use crate::learning::digest::Signal;
+    use crate::projects::write_marker;
 
     const NOW_MS: i64 = 1_767_225_600_000;
     const DOCUMENT_PROJECT: &str = "learned-project";
     const OWNER: &str = "this-process";
     const ITEMS: usize = 2 * MAX_MISSES;
     const SHORT_SCREEN: Duration = Duration::from_millis(20);
+    const STATE_FOLDER: &str = "state";
+    const NEW_COLLECTION: &str = "team-notes";
 
     /// An engine nobody can reach, counting the calls it refused.
     struct Unreachable(Arc<AtomicUsize>);
@@ -1218,13 +1257,13 @@ mod tests {
         Local,
     }
 
-    #[test_case(Notes::Local, &[LearningTarget::Memory, LearningTarget::Global] => Some(DEFAULT_COLLECTION.to_owned()) ; "local_memory_and_both_targets")]
+    #[test_case(Notes::Local, &[LearningTarget::Memory, LearningTarget::Global] => Some(vec![DEFAULT_COLLECTION.to_owned()]) ; "local_memory_and_both_targets")]
     #[test_case(Notes::Local, &[LearningTarget::Memory] => None ; "the_global_target_off")]
     #[test_case(Notes::Off, &[LearningTarget::Global] => None ; "the_memory_target_off")]
-    fn global_notes_go_to_the_write_target_only_beside_local_memory(
+    fn shared_notes_go_to_visible_collections_only_beside_local_memory(
         notes: Notes,
         targets: &[LearningTarget],
-    ) -> Option<String> {
+    ) -> Option<Vec<String>> {
         let root = tempfile::tempdir().unwrap();
         let state = StateDir::from_path(root.path().join("state"));
         let memory = match notes {
@@ -1232,14 +1271,52 @@ mod tests {
             Notes::Local => Some(MemoryStore::for_cwd(&state, root.path()).unwrap()),
         };
 
-        global_target(
-            targets,
-            memory.as_deref(),
+        let ground = shared_ground(targets, memory, &state, root.path()).unwrap()?;
+
+        assert!(ground.project.is_none());
+        Some(
+            ground
+                .stores
+                .iter()
+                .map(|shared| shared.collection.to_string())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn a_new_collection_targets_the_project_the_run_folder_resolves_to() {
+        crate::engine::run_in_process();
+        let root = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(root.path().join(STATE_FOLDER));
+        let project = ProjectId::generate();
+        write_marker(root.path(), project, false).unwrap();
+        let memory = MemoryStore::for_cwd(&state, root.path()).unwrap();
+        let item = CollectionItem {
+            name: NEW_COLLECTION.to_owned(),
+            description: NEW_COLLECTION.to_owned(),
+            belongs: NEW_COLLECTION.to_owned(),
+            excludes: String::new(),
+            sensitive: false,
+            everywhere: false,
+        };
+
+        let ground = shared_ground(
+            &[LearningTarget::Memory, LearningTarget::Global],
+            Some(memory),
             &state,
-            &MemoryConfig::default(),
             root.path(),
         )
-        .map(|global| global.collection.to_string())
+        .unwrap()
+        .unwrap();
+        let planned = apply::new_collection(&item, ground.project.as_ref()).unwrap();
+
+        assert_eq!(
+            planned.draft.targets,
+            [Target {
+                project,
+                subpath: None,
+            }]
+        );
     }
 
     #[test]

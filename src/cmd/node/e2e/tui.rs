@@ -330,7 +330,6 @@ fn configure(
         format!(
             r#"version = {CONFIG_VERSION}
 [experimental]
-serve = true
 lua_plugins = {lua}
 [models]
 refresh = false

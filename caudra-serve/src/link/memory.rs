@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use caudra_agent::memory::sync::{
     self, Held, HubSync, MEMORY_SYNC_VERSION, NodeChange, NodeSync, Plan, Planned, Refusal,
-    SyncError, SyncFrame, collections, read_frame, write_frame,
+    SharedMeta, SyncError, SyncFrame, read_frame, write_frame,
 };
+use caudra_agent::projects::sync as projects_sync;
 use caudra_config::LinkService;
 use caudra_link::control::{Control, MEMORY_FEATURE, Message};
 use caudra_link::identity::random_id;
@@ -36,8 +37,8 @@ use super::{LinkHub, NodeKind};
 use crate::access::{Action, Requester, Resource, Target, authorize};
 
 /// How often each side looks for changes made outside this process, such
-/// as a note edited in an editor, or a collection accepted from the
-/// command line.
+/// as a note edited in an editor, or a collection shared from the command
+/// line.
 pub(crate) const RESCAN: Duration = Duration::from_secs(30);
 const FRAME_BACKLOG: usize = 64;
 const MEMORY_OFF: &str = "this server shares no memory collections";
@@ -300,8 +301,7 @@ async fn serve_memory(syncing: &Syncing, label: String, channel: Channel, contro
         sync: Arc::clone(&syncing.memory.sync),
         node: syncing.node.clone(),
         label,
-        accepted: BTreeSet::new(),
-        offered: BTreeSet::new(),
+        shared: BTreeMap::new(),
         heads: HashMap::new(),
         manifests: HashMap::new(),
     };
@@ -326,8 +326,8 @@ struct HubChannel {
     sync: Arc<HubSync>,
     node: String,
     label: String,
-    accepted: BTreeSet<String>,
-    offered: BTreeSet<String>,
+    /// The row of each collection shared with the node, as it was told.
+    shared: BTreeMap<Collection, SharedMeta>,
     /// The newest version of each collection the node was sent, once it
     /// sent its manifest, and the epoch of the membership it was sent
     /// under, which ends what it is sent once it changes.
@@ -349,10 +349,13 @@ impl HubChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         let mut changed = sync::changed();
-        let Some(SyncFrame::Hello { v, accepted }) = frames.recv().await.transpose()? else {
+        let Some(SyncFrame::Hello { v }) = frames.recv().await.transpose()? else {
             return Err(SyncError::Protocol(NO_HELLO));
         };
-        self.hello(v, accepted, writer).await?;
+        if v != MEMORY_SYNC_VERSION {
+            return Err(SyncError::Protocol(OTHER_VERSION));
+        }
+        self.welcome(writer).await?;
         let mut rescans = rescans();
         loop {
             tokio::select! {
@@ -369,46 +372,60 @@ impl HubChannel {
         }
     }
 
-    fn synced(&self) -> BTreeSet<Collection> {
-        collections(&self.offered.intersection(&self.accepted).cloned().collect())
-    }
-
-    async fn hello(
-        &mut self,
-        v: u64,
-        accepted: BTreeSet<String>,
-        writer: &mut (impl AsyncWrite + Unpin),
-    ) -> Result<(), SyncError> {
-        if v != MEMORY_SYNC_VERSION {
-            return Err(SyncError::Protocol(OTHER_VERSION));
-        }
-        self.accepted = accepted;
-        self.welcome(writer).await
+    fn syncs(&self, collection: &Collection) -> bool {
+        self.shared.contains_key(collection)
     }
 
     async fn welcome(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
         let node = self.node.clone();
-        let welcome = off(&self.sync, move |sync| sync.welcome(&node)).await?;
-        if let SyncFrame::Welcome { offered, .. } = &welcome {
-            self.offered.clone_from(offered);
-        }
-        let synced = self.synced();
-        self.heads
-            .retain(|collection, _| synced.contains(collection));
-        self.manifests
-            .retain(|collection, _| synced.contains(collection));
+        self.shared = off(&self.sync, move |sync| sync.shared_with(&node)).await?;
+        let welcome = SyncFrame::Welcome {
+            v: MEMORY_SYNC_VERSION,
+            collections: self.shared.values().cloned().collect(),
+        };
         write_frame(writer, &welcome).await
     }
 
-    /// Sends what changed since the node was last sent anything: a new
-    /// welcome when its memberships changed, else every Forget, tombstone
-    /// and note above what each collection it synced was sent.
-    async fn push(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
+    /// Tells the node what changed of the collections shared with it since
+    /// it was last told: each one no longer shared, then the row of each one
+    /// shared since or whose row changed, and of `again`, whose membership
+    /// changed meanwhile, whatever its row.
+    async fn tell(
+        &mut self,
+        again: Option<&Collection>,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
         let node = self.node.clone();
-        let offered = off(&self.sync, move |sync| sync.offered(&node)).await?;
-        if offered != self.offered {
-            return self.welcome(writer).await;
+        let shared = off(&self.sync, move |sync| sync.shared_with(&node)).await?;
+        for collection in self.shared.keys() {
+            if !shared.contains_key(collection) {
+                let removed = SyncFrame::Removed {
+                    collection: collection.to_string(),
+                };
+                write_frame(writer, &removed).await?;
+            }
         }
+        for (collection, meta) in &shared {
+            if self.shared.get(collection) != Some(meta) || again == Some(collection) {
+                let told = SyncFrame::Meta {
+                    collection: meta.clone(),
+                };
+                write_frame(writer, &told).await?;
+            }
+        }
+        self.heads
+            .retain(|collection, _| shared.contains_key(collection));
+        self.manifests
+            .retain(|collection, _| shared.contains_key(collection));
+        self.shared = shared;
+        Ok(())
+    }
+
+    /// Sends what changed since the node was last sent anything: what
+    /// changed of the collections shared with it, then every Forget,
+    /// tombstone and note above what each collection it synced was sent.
+    async fn push(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
+        self.tell(None, writer).await?;
         for (collection, head) in self.heads.clone() {
             let read = collection.clone();
             let (newest, planned) = off(&self.sync, move |sync| {
@@ -434,8 +451,8 @@ impl HubChannel {
     }
 
     /// Forgets what was sent of `collection`, whose membership changed in
-    /// the middle of a send, and welcomes the node again with what it is
-    /// offered now.
+    /// the middle of a send, and tells the node again whether it is shared,
+    /// so the node sends its manifest anew.
     async fn membership_ended(
         &mut self,
         collection: &Collection,
@@ -443,7 +460,7 @@ impl HubChannel {
     ) -> Result<(), SyncError> {
         tracing::debug!(node = %self.node, %collection, "stopped a memory send: the membership changed");
         self.heads.remove(collection);
-        self.welcome(writer).await
+        self.tell(Some(collection), writer).await
     }
 
     /// Sends `planned` of `collection`, reading the notes of a few frames at
@@ -480,7 +497,7 @@ impl HubChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         match frame {
-            SyncFrame::Hello { v, accepted } => self.hello(v, accepted, writer).await,
+            SyncFrame::Create { collection } => self.create(collection, writer).await,
             SyncFrame::Manifest {
                 collection: name,
                 held,
@@ -491,6 +508,7 @@ impl HubChannel {
                     .await
             }
             SyncFrame::Change {
+                epoch,
                 id,
                 low,
                 collection: name,
@@ -499,6 +517,7 @@ impl HubChannel {
                 body,
             } => {
                 let change = NodeChange {
+                    epoch,
                     id,
                     low,
                     collection: collection(&name)?,
@@ -510,6 +529,7 @@ impl HubChannel {
                 self.change(change, writer).await
             }
             SyncFrame::Forget {
+                epoch,
                 id,
                 low,
                 collection: name,
@@ -517,6 +537,7 @@ impl HubChannel {
                 base,
             } => {
                 let change = NodeChange {
+                    epoch,
                     id,
                     low,
                     collection: collection(&name)?,
@@ -544,7 +565,7 @@ impl HubChannel {
         done: bool,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
-        if !self.synced().contains(&collection) {
+        if !self.syncs(&collection) {
             return Ok(());
         }
         missing.retain(|name| held.contains_key(name));
@@ -601,14 +622,38 @@ impl HubChannel {
         Ok(())
     }
 
-    /// Takes a change or Forget from the node, refused for a collection it
-    /// does not both accept and get offered.
+    /// Creates the collection the node asked for, and answers whether it
+    /// did. Once it did, the node is told its row.
+    async fn create(
+        &mut self,
+        asked: SharedMeta,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        let collection = asked.name.clone();
+        let node = self.node.clone();
+        let answer = match off(&self.sync, move |sync| sync.create(&node, &asked)).await? {
+            Ok(epoch) => SyncFrame::Created { collection, epoch },
+            Err(reason) => {
+                tracing::info!(node = %self.node, %collection, %reason, "did not create the memory collection a node asked for");
+                SyncFrame::NotCreated { collection, reason }
+            }
+        };
+        write_frame(writer, &answer).await?;
+        let again = match &answer {
+            SyncFrame::Created { collection, .. } => Collection::new(collection).ok(),
+            _ => None,
+        };
+        self.tell(again.as_ref(), writer).await
+    }
+
+    /// Takes a change or Forget from the node, refused for a collection not
+    /// shared with it.
     async fn change(
         &mut self,
         change: NodeChange,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
-        if !self.synced().contains(&change.collection) {
+        if !change.forget && !self.syncs(&change.collection) {
             let refused = SyncFrame::Refused {
                 id: change.id,
                 code: Refusal::NotMember,
@@ -624,8 +669,8 @@ impl HubChannel {
     }
 }
 
-/// A process's way to keep the collections its machine accepted in step
-/// with each paired hub that offers them.
+/// A process's way to keep the collections each paired hub shares with its
+/// machine in step.
 pub(crate) struct NodeMemory {
     state: StateDir,
 }
@@ -635,7 +680,7 @@ impl NodeMemory {
         Self { state }
     }
 
-    /// Keeps the collections accepted from `hub` in step over `link`, a
+    /// Keeps the collections `hub` shares in step over `link`, a
     /// link to it just made, until the task ends with the link. A hub this
     /// machine shares state with has nothing to sync.
     pub(crate) fn open(
@@ -733,9 +778,9 @@ async fn sync_over(
     let (frames, reading) = incoming(reader);
     let mut node = NodeChannel {
         sync: Arc::clone(sync),
-        accepted: BTreeSet::new(),
         synced: BTreeSet::new(),
         in_flight: HashMap::new(),
+        creating: HashSet::new(),
     };
     let served = future::or(reading, async {
         tokio::select! {
@@ -757,12 +802,14 @@ struct InFlight {
 /// A node's end of its memory channel.
 struct NodeChannel {
     sync: Arc<NodeSync>,
-    accepted: BTreeSet<String>,
-    /// The collections both accepted here and offered by the hub.
+    /// The collections the hub shares with this node that it mirrors.
     synced: BTreeSet<Collection>,
     /// The queued changes sent on this channel and not yet answered. Only
     /// answers to these count.
     in_flight: HashMap<u64, InFlight>,
+    /// The collections this channel asked the hub to create, not yet
+    /// answered.
+    creating: HashSet<String>,
 }
 
 impl NodeChannel {
@@ -772,11 +819,12 @@ impl NodeChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         let mut changed = sync::changed();
-        self.hello(writer).await?;
-        let Some(SyncFrame::Welcome { v, offered }) = frames.recv().await.transpose()? else {
+        write_frame(writer, &self.sync.hello()).await?;
+        let mut projects = projects_sync::changed();
+        let Some(SyncFrame::Welcome { v, collections }) = frames.recv().await.transpose()? else {
             return Err(SyncError::Protocol(NO_WELCOME));
         };
-        self.welcome(v, offered, writer).await?;
+        self.welcome(v, collections, writer).await?;
         let mut rescans = rescans();
         loop {
             tokio::select! {
@@ -788,58 +836,91 @@ impl NodeChannel {
                     changed = sync::changed();
                     self.wake(writer).await?;
                 }
+                () = &mut projects => {
+                    projects = projects_sync::changed();
+                    self.send_creates(writer).await?;
+                }
                 _ = rescans.tick() => self.wake(writer).await?,
             }
         }
     }
 
-    async fn hello(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
-        let hello = off(&self.sync, NodeSync::hello).await?;
-        if let SyncFrame::Hello { accepted, .. } = &hello {
-            self.accepted.clone_from(accepted);
-        }
-        write_frame(writer, &hello).await
-    }
-
-    /// Takes the hub's welcome, then sends the manifest of each collection
-    /// it syncs, which the hub answers with what it lacks, Forgets first.
+    /// Takes the hub's welcome: mirrors what it shares, drops what it no
+    /// longer does, asks for the collections created here, then sends the
+    /// manifest of each collection it syncs, which the hub answers with what
+    /// it lacks, Forgets first.
     async fn welcome(
         &mut self,
         v: u64,
-        offered: BTreeSet<String>,
+        collections: Vec<SharedMeta>,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         if v != MEMORY_SYNC_VERSION {
             return Err(SyncError::Protocol(OTHER_VERSION));
         }
-        self.synced = collections(&offered.intersection(&self.accepted).cloned().collect());
-        off(&self.sync, move |sync| sync.offered(&offered)).await?;
-        self.manifests(writer).await
+        self.synced = off(&self.sync, move |sync| sync.welcomed(&collections)).await?;
+        self.wake(writer).await
     }
 
-    /// Queues what changed here in each collection it syncs, and sends the
-    /// hub its manifest. A collection whose folder is missing sends none,
-    /// so nothing is applied to it or sent from it until it is back.
-    async fn manifests(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
+    /// Asks the hub to create each collection created here since, and
+    /// sends the manifest of each collection it syncs.
+    async fn wake(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
+        self.send_creates(writer).await?;
+        for frame in off(&self.sync, NodeSync::detached_forgets).await? {
+            if let SyncFrame::Forget {
+                id,
+                collection: name,
+                ..
+            } = &frame
+                && !self.in_flight.contains_key(id)
+            {
+                write_frame(writer, &frame).await?;
+                self.in_flight.insert(
+                    *id,
+                    InFlight {
+                        collection: collection(name)?,
+                        forget: true,
+                    },
+                );
+            }
+        }
         for collection in self.synced.clone() {
-            let pages = off(&self.sync, move |sync| {
-                sync.collect(&collection)?;
-                sync.manifest(&collection)
-            })
-            .await?;
-            for page in pages.into_iter().flatten() {
-                write_frame(writer, &page).await?;
+            self.manifest(collection, writer).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_creates(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        for create in off(&self.sync, NodeSync::creates).await? {
+            if let SyncFrame::Create { collection } = &create
+                && self.creating.insert(collection.name.clone())
+            {
+                write_frame(writer, &create).await?;
             }
         }
         Ok(())
     }
 
-    async fn wake(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
-        let accepted = off(&self.sync, NodeSync::accepted).await?;
-        if accepted != self.accepted {
-            return self.hello(writer).await;
+    /// Queues what changed here in `collection`, and sends the hub its
+    /// manifest. A collection whose folder is missing sends none, so nothing
+    /// is applied to it or sent from it until it is back.
+    async fn manifest(
+        &mut self,
+        collection: Collection,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), SyncError> {
+        let pages = off(&self.sync, move |sync| {
+            sync.collect(&collection)?;
+            sync.manifest(&collection)
+        })
+        .await?;
+        for page in pages.into_iter().flatten() {
+            write_frame(writer, &page).await?;
         }
-        self.manifests(writer).await
+        Ok(())
     }
 
     async fn receive(
@@ -848,7 +929,37 @@ impl NodeChannel {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), SyncError> {
         match frame {
-            SyncFrame::Welcome { v, offered } => self.welcome(v, offered, writer).await,
+            SyncFrame::Meta { collection: meta } => {
+                let Some(collection) = off(&self.sync, move |sync| sync.adopt(&meta)).await? else {
+                    return Ok(());
+                };
+                self.synced.insert(collection.clone());
+                self.manifest(collection, writer).await
+            }
+            SyncFrame::Removed { collection: name } => {
+                let Ok(collection) = collection(&name) else {
+                    tracing::warn!(collection = %name, "ignored removal of an invalid memory collection");
+                    return Ok(());
+                };
+                self.synced.remove(&collection);
+                self.in_flight
+                    .retain(|_, sent| sent.collection != collection);
+                off(&self.sync, move |sync| sync.removed(&collection)).await
+            }
+            SyncFrame::Created { collection, epoch } => {
+                tracing::debug!(%collection, "the hub created a memory collection this machine asked for");
+                if self.creating.remove(&collection) {
+                    off(&self.sync, move |sync| sync.created(&collection, epoch)).await?;
+                }
+                Ok(())
+            }
+            SyncFrame::NotCreated { collection, reason } => {
+                self.creating.remove(&collection);
+                off(&self.sync, move |sync| {
+                    sync.not_created(&collection, reason)
+                })
+                .await
+            }
             SyncFrame::Forgotten {
                 collection: name,
                 name: note,
@@ -992,9 +1103,45 @@ impl NodeChannel {
         if !off(&self.sync, move |sync| sync.settle(&read, id, &settle)).await? {
             tracing::debug!(
                 id,
-                "a memory change's collection is no longer accepted from the hub"
+                "a memory change's collection is no longer mirrored from the hub"
             );
         }
         self.send_outbox(sent.collection, writer).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeChannel;
+    use caudra_agent::memory::sync::{NodeSync, SyncFrame};
+    use caudra_storage::StateDir;
+    use caudra_storage::memory_collections::Collection;
+    use futures_lite::future::block_on;
+    use futures_lite::io::Cursor;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use test_case::test_case;
+
+    #[test_case("../not-a-collection" ; "invalid_name")]
+    fn an_invalid_removal_does_not_close_the_channel(name: &str) {
+        let root = tempdir().unwrap();
+        let sync =
+            NodeSync::open(StateDir::from_path(root.path().to_owned()), String::new()).unwrap();
+        let synced = BTreeSet::from([Collection::fallback()]);
+        let mut channel = NodeChannel {
+            sync: Arc::new(sync),
+            synced: synced.clone(),
+            creating: HashSet::new(),
+            in_flight: HashMap::new(),
+        };
+        block_on(channel.receive(
+            SyncFrame::Removed {
+                collection: name.to_owned(),
+            },
+            &mut Cursor::new(Vec::new()),
+        ))
+        .unwrap();
+        assert_eq!(channel.synced, synced);
     }
 }

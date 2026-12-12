@@ -30,9 +30,9 @@ use caudra_engine::frame::{Layout, MAGIC_START};
 use caudra_engine::{
     self as engine, EngineError, EngineProcess, MEBIBYTE, Slot, Slots, Spec, process,
 };
-use gix::ObjectId;
 use gix::hash::Kind as HashKind;
 use gix::index::entry::{Mode, Stage};
+use gix::{ObjectId, Repository};
 use serde::{Deserialize, Serialize};
 
 pub use caudra_engine::Limits;
@@ -64,6 +64,7 @@ pub const INTERACTIVE_LIMITS: Limits = Limits {
     memory: 1024 * MEBIBYTE,
 };
 pub const WALK_LIMITS: Limits = INTERACTIVE_LIMITS;
+const MAX_ROOT_WALK: usize = 2_000_000;
 /// The most commits one page of a graph walks to lay out.
 pub const GRAPH_PAGE_LIMIT: usize = 200;
 /// The most lanes a graph page lays out side by side: each runs to a commit, and a walk finds no
@@ -741,6 +742,8 @@ enum Job {
     Sources { git_dir: PathBuf },
     /// Finds the repository whose worktree holds `folder`.
     Locate { folder: PathBuf },
+    /// Parentless commits reachable from this checkout's HEAD, or unknown.
+    Roots { repository: Checked },
     /// Reads the blob `id`, refused past [`MAX_FILE_BYTES`]. Gives its bytes.
     Blob { repository: Checked, id: String },
     /// Reads the file at `relative` in the commit `revision` names exactly. Gives its bytes, or
@@ -890,6 +893,7 @@ enum Answer {
     Done,
     Sources(Vec<PathBuf>),
     Located(Checked),
+    Roots(Option<BTreeSet<String>>),
     /// Gives the blob's bytes.
     Blob,
     /// Gives the file's bytes, or nothing when the commit has no such file.
@@ -951,7 +955,8 @@ impl Job {
             | Self::Entries { .. } => Class::Interactive,
             Self::Status { .. } => Class::Status,
             Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
-            Self::FileLog { .. }
+            Self::Roots { .. }
+            | Self::FileLog { .. }
             | Self::Graph { .. }
             | Self::Refs { .. }
             | Self::NamedRefs { .. }
@@ -989,6 +994,23 @@ impl Engine {
             }
         }
         Self::Own
+    }
+
+    pub(super) fn roots(&self, repo: &Repository) -> Result<Option<BTreeSet<String>>, ScmError> {
+        let job = Job::Roots {
+            repository: Checked::found(repo)?,
+        };
+        match self.run(job, &never)? {
+            (Answer::Roots(roots), files) if files.is_empty() => {
+                let valid = roots.as_ref().is_none_or(|ids| {
+                    !ids.is_empty()
+                        && ids.len() <= MAX_ROOT_WALK
+                        && ids.iter().all(|id| is_full_id(id, repo.object_hash()))
+                });
+                held(roots, valid)
+            }
+            _ => Err(mismatched()),
+        }
     }
 
     /// Starts an engine that does nothing, as a measure of what one costs.
@@ -2145,6 +2167,32 @@ fn checked_logs(logs: Logs, checkouts: &[usize], limit: usize) -> Result<Logs, S
     held(logs, holds)
 }
 
+#[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
+fn reachable_roots(repo: &Repository) -> Result<Option<BTreeSet<String>>, ScmError> {
+    if repo.is_shallow().map_err(read_error)? {
+        return Ok(None);
+    }
+    let Some(head) = repo
+        .head()
+        .map_err(read_error)?
+        .try_into_peeled_id()
+        .map_err(read_error)?
+    else {
+        return Ok(None);
+    };
+    let mut roots = BTreeSet::new();
+    for (index, info) in repo.rev_walk([head]).all().map_err(read_error)?.enumerate() {
+        if index >= MAX_ROOT_WALK {
+            return Ok(None);
+        }
+        let info = info.map_err(read_error)?;
+        if info.parent_ids.is_empty() {
+            roots.insert(info.id.to_string());
+        }
+    }
+    Ok((!roots.is_empty()).then_some(roots))
+}
+
 /// Runs `job`: what the engine's process does with a request.
 #[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
 fn answer(job: Job) -> Response {
@@ -2155,6 +2203,10 @@ fn answer(job: Job) -> Response {
             Ok((Answer::Sources(object_sources_of(&repo)?), Vec::new()))
         }
         Job::Locate { folder } => Ok((Answer::Located(Checked::holding(&folder)?), Vec::new())),
+        Job::Roots { repository } => Ok((
+            Answer::Roots(reachable_roots(&repository.open()?)?),
+            Vec::new(),
+        )),
         Job::Blob { repository, id } => {
             let repo = repository.open()?;
             let id =

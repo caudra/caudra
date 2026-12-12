@@ -1,21 +1,25 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
 //! workloads: which management operations it answers, its credentials, and
 //! its settings, its decision and embedding models, its link limits, its
-//! shell environment and secrets, and its skills, profiles and commands.
+//! shell environment and secrets, its skills, profiles and commands, and
+//! the model speeds and task efficiency it measured.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
 //! pausing and the services the link limits leave out keep it open.
 
 pub(crate) mod credentials;
+pub(crate) mod efficiency;
 pub(crate) mod env;
 pub(crate) mod library;
 pub(crate) mod limits;
 pub(crate) mod logins;
 pub(crate) mod mcp;
+pub(crate) mod memory;
 pub(crate) mod models;
 pub(crate) mod providers;
 pub(crate) mod settings;
+pub(crate) mod speed;
 pub(crate) mod usage;
 
 use std::sync::Arc;
@@ -40,7 +44,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 26] = [
+const OPERATIONS: [&str; 31] = [
     credentials::READ_OPERATION,
     credentials::REFRESH_OPERATION,
     credentials::WRITE_OPERATION,
@@ -60,11 +64,16 @@ const OPERATIONS: [&str; 26] = [
     mcp::WRITE_OPERATION,
     mcp::AUTH_OPERATION,
     usage::READ_OPERATION,
+    speed::READ_OPERATION,
+    speed::RESET_OPERATION,
+    efficiency::READ_OPERATION,
     env::READ_OPERATION,
     env::WRITE_OPERATION,
     env::REVEAL_OPERATION,
     library::READ_OPERATION,
     library::WRITE_OPERATION,
+    memory::READ_OPERATION,
+    memory::WRITE_OPERATION,
     providers::READ_OPERATION,
     providers::WRITE_OPERATION,
 ];
@@ -72,11 +81,20 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 47] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 64] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSION_PATH, usage::READ_OPERATION),
+    (Method::GET, speed::SPEED_PATH, speed::READ_OPERATION),
+    (Method::DELETE, speed::SPEED_PATH, speed::RESET_OPERATION),
+    (Method::GET, speed::ENDPOINT_PATH, speed::READ_OPERATION),
+    (Method::DELETE, speed::ENDPOINT_PATH, speed::RESET_OPERATION),
+    (
+        Method::GET,
+        efficiency::EFFICIENCY_PATH,
+        efficiency::READ_OPERATION,
+    ),
     (
         Method::GET,
         credentials::CREDENTIALS_PATH,
@@ -155,6 +173,30 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 47] = [
         library::ENTRY_PATH,
         library::WRITE_OPERATION,
     ),
+    (
+        Method::GET,
+        memory::COLLECTIONS_PATH,
+        memory::READ_OPERATION,
+    ),
+    (Method::GET, memory::COLLECTION_PATH, memory::READ_OPERATION),
+    (Method::GET, memory::PROJECTS_PATH, memory::READ_OPERATION),
+    (Method::GET, memory::ACTIVITY_PATH, memory::READ_OPERATION),
+    (Method::GET, memory::SEARCH_PATH, memory::READ_OPERATION),
+    (Method::GET, memory::PLACEMENT_PATH, memory::READ_OPERATION),
+    (
+        Method::POST,
+        memory::PLACEMENT_PATH,
+        memory::WRITE_OPERATION,
+    ),
+    (
+        Method::PATCH,
+        memory::COLLECTION_PATH,
+        memory::WRITE_OPERATION,
+    ),
+    (Method::GET, memory::NOTE_PATH, memory::READ_OPERATION),
+    (Method::PUT, memory::NOTE_PATH, memory::WRITE_OPERATION),
+    (Method::DELETE, memory::NOTE_PATH, memory::WRITE_OPERATION),
+    (Method::POST, memory::BULK_PATH, memory::WRITE_OPERATION),
     (
         Method::GET,
         providers::PROVIDERS_PATH,
@@ -323,6 +365,8 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .route(CAPABILITIES_PATH, get(capabilities))
         .merge(credentials::routes())
         .merge(usage::routes())
+        .merge(speed::routes())
+        .merge(efficiency::routes())
         .merge(logins::routes())
         .merge(settings::routes())
         .merge(limits::routes())
@@ -330,6 +374,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(mcp::routes())
         .merge(env::routes())
         .merge(library::routes())
+        .merge(memory::routes())
         .merge(providers::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
@@ -440,7 +485,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 26] = [
+    const OPERATIONS: [&str; 31] = [
         "credentials.read",
         "credentials.refresh",
         "credentials.write",
@@ -460,11 +505,16 @@ mod tests {
         "mcp.write",
         "mcp.auth",
         "usage.read",
+        "speed.read",
+        "speed.reset",
+        "efficiency.read",
         "env.read",
         "env.write",
         "env.reveal",
         "library.read",
         "library.write",
+        "memory.read",
+        "memory.write",
         "providers.read",
         "providers.write",
     ];
@@ -520,6 +570,11 @@ mod tests {
     #[test_case(Method::GET, "manage/usage", "usage.read" ; "usage")]
     #[test_case(Method::GET, "manage/usage/sessions", "usage.read" ; "usage_sessions")]
     #[test_case(Method::GET, "manage/usage/sessions/abc", "usage.read" ; "usage_session")]
+    #[test_case(Method::GET, "manage/speed", "speed.read" ; "speed")]
+    #[test_case(Method::DELETE, "manage/speed", "speed.reset" ; "speed_reset_all")]
+    #[test_case(Method::DELETE, "manage/speed/endpoints/7", "speed.reset" ; "speed_reset_endpoint")]
+    #[test_case(Method::GET, "manage/speed/endpoints/7", "speed.read" ; "speed_endpoint_read")]
+    #[test_case(Method::GET, "manage/efficiency", "efficiency.read" ; "efficiency")]
     #[test_case(Method::GET, "/manage/credentials", "credentials.read" ; "credentials")]
     #[test_case(Method::POST, "manage/credentials/refresh", "credentials.refresh" ; "refresh")]
     #[test_case(Method::PATCH, "manage/credentials/anthropic", "credentials.write" ; "credentials_change")]
@@ -556,6 +611,14 @@ mod tests {
     #[test_case(Method::GET, "manage/library/skills/review", "library.read" ; "library_read")]
     #[test_case(Method::PUT, "manage/library/profiles/review", "library.write" ; "library_save")]
     #[test_case(Method::DELETE, "manage/library/commands/review", "library.write" ; "library_delete")]
+    #[test_case(Method::GET, "manage/memory/collections", "memory.read" ; "memory_list")]
+    #[test_case(Method::GET, "manage/memory/collections/team", "memory.read" ; "memory_read")]
+    #[test_case(Method::PATCH, "manage/memory/collections/team", "memory.write" ; "memory_describe")]
+    #[test_case(Method::GET, "manage/memory/collections/team/notes/release.md", "memory.read" ; "memory_note_read")]
+    #[test_case(Method::PUT, "manage/memory/collections/team/notes/release.md", "memory.write" ; "memory_note_write")]
+    #[test_case(Method::DELETE, "manage/memory/collections/team/notes/release.md", "memory.write" ; "memory_note_delete")]
+    #[test_case(Method::POST, "manage/memory/bulk", "memory.write" ; "memory_bulk")]
+    #[test_case(Method::DELETE, "manage/memory/collections/team", UNKNOWN ; "memory_collection_delete_is_the_hubs")]
     #[test_case(Method::GET, "manage/providers", "providers.read" ; "providers_list")]
     #[test_case(Method::GET, "manage/provider-schema", "providers.read" ; "providers_schema")]
     #[test_case(Method::PUT, "manage/providers/schema", "providers.write" ; "a_provider_named_schema")]

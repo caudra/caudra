@@ -436,7 +436,7 @@ See [Across providers](/docs/credentials/#across-providers) for which model the 
 
 ### Editing in the web UI
 
-With the experimental [web server](/docs/serve/), a machine's **Providers** tab edits this file, on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). Its editor has a **Form** tab built from the fields above and an **Edit as TOML** tab that shows the provider's tables as written. [Node providers](/docs/serve/#node-providers) describes the tab and its routes.
+With the [web server](/docs/serve/), a machine's **Providers** tab edits this file, on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). Its editor has a **Form** tab built from the fields above and an **Edit as TOML** tab that shows the provider's tables as written. [Node providers](/docs/serve/#node-providers) describes the tab and its routes.
 
 - A save keeps the file's comments and layout, and puts the provider's tables where they stood.
 - A built-in provider's form shows only the keys a built-in reads. The machine refuses a save that sets a key the built-in ignores, and keeps one the table already sets unless the save changes its value.
@@ -450,7 +450,7 @@ With the experimental [web server](/docs/serve/), a machine's **Providers** tab 
 
 The optional typed decision engine behind [Auto mode](/docs/permissions/#auto-mode) and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.
 
-The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer three presets, **TypeSafe Jev** (`typesafe`), **OpenAI Luna** (`openai`), and **Google Gemini Decision** (`google`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables:
+The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer five presets, **TypeSafe Jev** (`typesafe`), **OpenAI Luna** (`openai`), **Google Gemini Decision** (`google`), **GitHub Copilot Luna Decisions** (`copilot`), and **GitHub Copilot Enterprise** (`copilot-enterprise`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables:
 
 ```toml
 [decisions.typesafe]
@@ -470,10 +470,17 @@ protocol = "google"
 base_url = "https://generativelanguage.googleapis.com/v1beta"
 model = "gemini-decision-1"
 api_key_env = "GEMINI_API_KEY"
+
+[decisions.copilot]
+protocol = "copilot"
+base_url = "https://api.githubcopilot.com"
+model = "gpt-6-luna-decisions"
 ```
 
 {decision_fields}
 `protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. `protocol = "google"` also appends `/decisions`, to a versioned base URL such as `https://generativelanguage.googleapis.com/v1beta` for the Gemini Decisions API, and sends the key in the `x-goog-api-key` header. Leave the appended path out of `base_url`, because a full endpoint is rejected.
+
+`protocol = "copilot"` sends your Copilot sign-in instead of a key, so it takes no `api_key_env`, and login asks for no key. Sign in first with `caudra auth login copilot`, or `caudra auth login copilot-enterprise` for a GitHub Enterprise account. The model picks the API. A `microsoft-decision-*` model, such as `microsoft-decision-1`, goes to `/v1/systemone` and takes text only. Every other model, such as the default `gpt-6-luna-decisions`, goes to `/v1/decisions`. Caudra does not check which models your Copilot plan serves, so a model it lacks fails with Copilot's own error. The base URL must be the HTTPS root of a `githubcopilot.com` host, such as `https://api.githubcopilot.com`, or `https://copilot-api.<host>` for a Copilot Enterprise account at `<host>`. Caudra sends your GitHub token to no other host. A `githubcopilot.com` host uses the `copilot` sign-in, including `GH_COPILOT_TOKEN` or `COPILOT_GITHUB_TOKEN`. A `copilot-api.<host>` address uses the `copilot-enterprise` sign-in, which must be for that same host. The `copilot-enterprise` preset reads the address from that sign-in, so it needs one when you add it. Caudra reads the sign-in when it builds the decision engine, at startup or when you switch endpoints, and when you test the endpoint. A running Caudra keeps the token it read until it builds the engine again, so restart it after you sign in again. A hub never lends a Copilot endpoint to its nodes, because the endpoint sends the hub's own Copilot account. Copilot decision calls have no price, so usage shows no cost for them.
 
 Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server serves. `decision-1` is not a Luna alias:
 

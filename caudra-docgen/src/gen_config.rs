@@ -23,9 +23,10 @@ use caudra_config::{
     AgentConfig, AppsConfig, AutopilotConfig, CodeIntelConfig, ConfigField, ConfigValue,
     ConnectConfig, DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES,
     DecisionsConfig, Feature, FeatureFlags, HooksConfig, LinkConfig, MIN_TOOL_OUTPUT_LINES,
-    MemoryConfig, MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig,
-    PushConfig, RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig, StorageConfig,
-    TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
+    MemoryConfig, MessagingConfig, NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProjectsConfig,
+    ProviderConfig, PushConfig, RetentionConfig, ServeConfig, SnapshotsConfig, SteeringConfig,
+    StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig,
+    WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -172,7 +173,7 @@ fn experiment_scope(feature: Feature) -> &'static str {
              turns Lua off for one run."
         }
         Feature::AgentMessaging => {
-            "[Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in."
+            "[Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. Every participating process must opt in."
         }
         Feature::Hooks => {
             "[Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events \
@@ -180,19 +181,14 @@ fn experiment_scope(feature: Feature) -> &'static str {
              [`code`](/docs/code/) tool's `hooks` module. The messaging events also need \
              `agent_messaging`."
         }
-        Feature::Serve => {
-            "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
-             A TUI shares live controls and session status with linked hubs, and hands sessions over \
-             only while this is on."
-        }
         Feature::Connect => {
             "`caudra connect`: reach the web server from anywhere through a relay, set up in \
-             [`[connect]`](#connect). Needs `serve` too."
+             [`[connect]`](#connect)."
         }
         Feature::Push => {
             "Push notifications from the web server to the mobile apps, set up in \
              [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, \
-             or fails reaches each phone whose app is not connected. Needs `serve` too."
+             or fails reaches each phone whose app is not connected."
         }
         Feature::Graphs => {
             "The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which \
@@ -214,8 +210,8 @@ fn write_experimental_section(out: &mut String) {
          own switch in the `[experimental]` table of the global `caudra.toml`:\n\n\
          ```toml\n\
          [experimental]\n\
-         serve = true\n\
          hooks = true\n\
+         graphs = true\n\
          ```\n\n\
          | Key | Default | Turns on |\n\
          |-----|---------|----------|\n",
@@ -615,8 +611,7 @@ fn write_apps_section(out: &mut String) {
 fn write_serve_section(out: &mut String) {
     write_section(out, "[serve]", ServeConfig::FIELDS);
     out.push_str(
-        "The [web server](/docs/serve/) is experimental and needs `serve = true` under \
-         [`[experimental]`](#experimental-features). `caudra serve` answers to `localhost`, to \
+        "`caudra serve`, the [web server](/docs/serve/), answers to `localhost`, to \
          loopback addresses, and to the addresses it listens on. A browser that reaches it \
          under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` \
          lists that name, so a page on another site cannot point a DNS name at your machine and \
@@ -638,8 +633,7 @@ fn write_link_section(out: &mut String) {
     write_section(out, "[link]", LinkConfig::FIELDS);
     out.push_str(
         "This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) \
-         process links to. Linking is experimental and needs `serve = true` under \
-         [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this \
+         process links to. Only the global `caudra.toml` may hold this \
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
          one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do \
          here, and the hub that manages the machine changes them.\n\n\
@@ -688,24 +682,27 @@ fn write_push_section(out: &mut String) {
 
 fn write_memory_section(out: &mut String) {
     write_section(out, "[memory]", MemoryConfig::FIELDS);
-    write_section(
-        out,
-        "[[memory.collections]]",
-        MemoryConfig::COLLECTION_FIELDS,
-    );
     out.push_str(
-        "[Global memory](/docs/memory/#global-memory) keeps notes that every project a rule \
-         maps to can read. A project sees each collection whose rule matches its root, in file \
-         order, and writes to the first. A project no rule matches sees `default`. Only the \
-         global `caudra.toml` may hold this table. Caudra rejects a project \
-         `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot read \
-         another project's collection or move its notes into one.\n\n\
+        "Only the global `caudra.toml` may hold this table. Caudra rejects a project \
+         `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the \
+         `default` [shared memory collection](/docs/memory/#global-memory).\n\n\
          ```toml\n\
          [memory]\n\
-         global_dir = \"~/Sync/caudra-memory\"\n\n\
-         [[memory.collections]]\n\
-         name = \"work\"\n\
-         projects = [\"~/work/**\"]\n\
+         index = true\n\
+         ```\n\n",
+    );
+}
+
+fn write_projects_section(out: &mut String) {
+    write_section(out, "[projects]", ProjectsConfig::FIELDS);
+    out.push_str(
+        "Caudra ties each folder to a project that holds across checkouts and machines, from \
+         the folder's remotes and root commits. A second clone of a repository joins the \
+         project of the first. Only the global `caudra.toml` may hold this table. Caudra \
+         rejects a project `.caudra/caudra.toml` that contains it, even an empty one.\n\n\
+         ```toml\n\
+         [projects]\n\
+         auto_bind = false\n\
          ```\n\n",
     );
 }
@@ -915,8 +912,8 @@ fn write_decisions_section(out: &mut String) {
          [Decision endpoints](/docs/providers/#decision-endpoints). With no active endpoint, \
          Caudra still validates this table. It starts no engine, sends no decision requests, \
          reads no engine credentials, and leaves decision logs untouched. Once an endpoint is \
-         active, every feature except `memory_nudge` is on by default, as the \
-         [feature table](#decisions-features) lists. Decision logging stays off unless you set \
+         active, every feature except `memory_nudge` and `task_outcome` is on by default, as \
+         the [feature table](#decisions-features) lists. Decision logging stays off unless you set \
          `log = true`. The MCP \
          [`decide()` and `rerank()` helpers](/docs/mcp/#decisions-and-reranking) need an active \
          endpoint but no passive feature.\n\n\
@@ -1191,7 +1188,7 @@ Caudra rebuilds at these moments, where the request changes or the cache is gone
 | Switching the system prompt profile | The system prompt changes with it. |
 | Changing the thinking level | Claude's cache of the conversation does not survive a change to the thinking settings. |
 | Switching mode | The first switch to plan adds the `plan` tool. Later switches rebuild the same definitions, so the cache holds unless an edit is pending. |
-| The cache expires | Claude keeps a cache for five minutes after the last request that used it. Caudra counts from the end of the turn, so it rebuilds a little late rather than too early. Other APIs give no fixed lifetime, so Caudra never rebuilds on a timer for them. |
+| The cache expires | Claude keeps a cache for five minutes after the last request that used it. Caudra counts from the end of the turn, so it rebuilds a little late rather than too early. Other APIs give no fixed lifetime, so Caudra never rebuilds on a timer for them. Nor does it while the conversation holds Claude thinking, which is signed over the system prompt, so a rebuild would make Claude drop it. |
 
 It also rebuilds at moments you choose, where the cached conversation can still be warm:
 
@@ -1555,6 +1552,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_connect_section(&mut out);
     write_push_section(&mut out);
     write_memory_section(&mut out);
+    write_projects_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(

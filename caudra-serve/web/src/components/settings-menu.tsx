@@ -1,5 +1,5 @@
 import { useRef, useState } from "react"
-import { BellIcon, BlocksIcon, ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RadioTowerIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon } from "lucide-react"
+import { BellIcon, BlocksIcon, ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MessagesSquareIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RadioTowerIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
@@ -30,6 +30,7 @@ import { SHELL_KEYS } from "#web/lib/keybindings"
 import { serverVersion } from "#web/lib/server-status"
 import type { PaletteAction } from "#web/palette/palette"
 import { useArtifactsAutoOpen } from "#web/media/auto-open-setting"
+import { MESSAGING } from "#web/messaging/search"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp, webhooksOn } from "@/store"
 
@@ -90,6 +91,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
           { id: "connect", label: `Open ${CONNECT_INTERFACE}`, run: shell.openConnect },
           { id: "push", label: `Open ${NOTIFICATIONS}`, run: shell.openPush },
           { id: "inbox", label: "Open Inbox", run: shell.openInbox },
+          { id: "messaging", label: `Open ${MESSAGING}`, run: () => shell.openMessaging() },
           ...(webhooks ? [{ id: "webhooks", label: "Open Webhooks", run: shell.openWebhooks }] : []),
           { id: "restart-server", label: RESTART_SERVER, run: shell.askRestart },
         ]
@@ -102,7 +104,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openCredentials, openNodes, openSettings, openIntegrations, openApps, openConnect, openPush, openWebhooks, openInbox, askRestart } = useShell()
+  const { openHelp, openDevices, openCredentials, openNodes, openSettings, openIntegrations, openApps, openConnect, openPush, openMessaging, openWebhooks, openInbox, askRestart } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -175,6 +177,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
             <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
               <InboxIcon />
               Inbox…
+            </DropdownMenuItem>
+            <DropdownMenuItem disabled={!online} onSelect={opens(() => openMessaging())} data-testid="open-messaging">
+              <MessagesSquareIcon />
+              {MESSAGING}
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
               <NetworkIcon />

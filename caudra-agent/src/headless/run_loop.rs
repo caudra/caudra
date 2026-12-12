@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -65,6 +65,7 @@ use crate::hooks::frontend::{run_end as run_outcome, wake_origin};
 use crate::hooks::outbox::claim_message;
 use crate::memory::compactor::Ledger;
 use crate::native::TabReportChannels;
+use crate::peers::hub::{ControlSave, ControlSaver, ControlSaving};
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
 use crate::permissions::PermissionManager;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
@@ -756,6 +757,7 @@ pub(super) async fn spawn_prepared_session(
                         let events = events.clone();
                         Arc::new(move |span| events.mark_commission(span))
                     },
+                    control_saver: control_saver(Arc::downgrade(&store)),
                     stop: Arc::new(move |peer: &PeerSession, why: RunStop| {
                         if why == RunStop::Guided {
                             cancel_session_run(&cancels, None, CancelTarget::Current);
@@ -3771,6 +3773,33 @@ impl RunLoop {
     }
 }
 
+/// Saves the session as it stands, as the memberships the hub's owner
+/// changed, which every save reads from the live registration, need. A
+/// session that writes no record keeps them only while it runs.
+fn control_saver(store: Weak<Mutex<Option<SessionStore>>>) -> ControlSaver {
+    Arc::new(move || -> ControlSaving {
+        let store = store.upgrade();
+        Box::pin(async move {
+            let Some(store) = store else {
+                return Ok(ControlSave::Pending);
+            };
+            let mut store = store.lock().await;
+            let Some(store) = store.as_mut() else {
+                return Ok(ControlSave::Ephemeral);
+            };
+            store
+                .record_kept()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(if store.wrote {
+                ControlSave::Saved
+            } else {
+                ControlSave::Ephemeral
+            })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3833,6 +3862,8 @@ mod tests {
     #[cfg(unix)]
     use caudra_storage::id::SessionId;
     use caudra_storage::id::{ControllerId, ItemId, MessageId};
+    use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
+    use caudra_storage::memory_journal::MemoryJournal;
     #[cfg(unix)]
     use caudra_storage::messages::{GroupPolicy, MessageLog};
     use caudra_storage::permission_state::PermissionRuleRecord;
@@ -3969,6 +4000,7 @@ mod tests {
     use crate::tools::native::browser::{BrowserTool, testing::installed};
     use crate::tools::native::code::CODE_FIELD;
     use crate::tools::native::drawing::{self, CHANGED_HEADING as DRAWING_CHANGED};
+    use crate::tools::native::memory::MemoryTool;
     use crate::tools::native::sheet::CHANGED_HEADING;
     use crate::tools::native::skill::{self, SKILL_FILE, SkillTool};
     use crate::tools::registry::{BoxFuture, Tool};
@@ -10483,6 +10515,58 @@ mod tests {
         });
     }
 
+    /// A shared collection this machine stops using leaves the very next
+    /// request of a session already open, with no compaction between.
+    #[test]
+    fn a_collection_no_longer_used_here_leaves_the_next_request() {
+        const TEAM: &str = "team";
+        const TEAM_DESCRIPTION: &str = "Release rules the whole team agreed on";
+        const NOT_IN_VIEW: &str = "the first request must carry the collection in its view";
+        const STILL_SENT: &str = "the next request still carries the hidden collection";
+        smol::block_on(async {
+            let session = TestSession::new(false);
+            session
+                .registry
+                .register(Arc::new(MemoryTool), NamedMock::source())
+                .unwrap();
+            let journal = MemoryJournal::open(&session.state_dir).unwrap();
+            let team = Collection::new(TEAM).unwrap();
+            let draft = CollectionDraft {
+                description: TEAM_DESCRIPTION.to_owned(),
+                everywhere: true,
+                ..CollectionDraft::default()
+            };
+            journal
+                .collections()
+                .create(&team, &draft, CreatedBy::Operator, None)
+                .unwrap();
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+
+            journal
+                .collections()
+                .set_used_here(&team.scope(), false)
+                .unwrap();
+            handle.queue.prompt(prompt(SECOND_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let systems = session.provider.systems.lock().unwrap().clone();
+            assert!(systems[0].contains(TEAM_DESCRIPTION), "{NOT_IN_VIEW}");
+            let tools = session.provider.tools.lock().unwrap().clone();
+            let sent = [
+                systems.last().unwrap().clone(),
+                tools.last().unwrap().to_string(),
+            ]
+            .into_iter()
+            .chain(last_request_texts(&session));
+            for text in sent {
+                assert!(!text.contains(TEAM_DESCRIPTION), "{STILL_SENT}");
+            }
+        });
+    }
+
     #[test]
     fn a_compaction_keeps_the_system_override_and_its_notices() {
         const SYSTEM_OVERRIDE: &str = "You answer in haiku.";
@@ -10531,6 +10615,50 @@ mod tests {
             ] {
                 assert!(texts.iter().any(|text| text == notice), "{NOTICE_MISSING}");
             }
+        });
+    }
+
+    #[test]
+    fn a_compaction_between_runs_repeats_the_last_request() {
+        const CACHE_READ_RATE: f64 = 0.1;
+        const NO_CACHED_COMPACTION: &str =
+            "the compaction must append its instruction to the last request";
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            session.model.pricing = ModelPricing {
+                cache_read: CACHE_READ_RATE,
+                ..ModelPricing::default()
+            };
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.compact(None, None).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let requests = session.provider.requests.lock().unwrap().clone();
+            let systems = session.provider.systems.lock().unwrap().clone();
+            let tools = session.provider.tools.lock().unwrap().clone();
+            let compaction = requests
+                .iter()
+                .position(|messages| {
+                    messages
+                        .last()
+                        .and_then(Message::first_text_content)
+                        .is_some_and(|text| text.contains(crate::agent::CACHED_SUMMARY_TEXT_ONLY))
+                })
+                .expect(NO_CACHED_COMPACTION);
+            let chat = systems[..compaction]
+                .iter()
+                .rposition(|system| system != crate::prompt::TITLE_SYSTEM)
+                .unwrap();
+            assert_eq!(systems[compaction], systems[chat]);
+            assert_eq!(tools[compaction], tools[chat]);
+            let sent = &requests[chat];
+            assert_eq!(
+                serde_json::to_value(&requests[compaction][..sent.len()]).unwrap(),
+                serde_json::to_value(sent).unwrap()
+            );
         });
     }
 

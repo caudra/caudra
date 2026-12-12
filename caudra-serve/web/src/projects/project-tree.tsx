@@ -46,7 +46,7 @@ import { REACH_TEXT } from "#web/nodes/machine"
 import { baseName } from "@/lib/paths"
 import { NO_PROJECTS, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "#web/projects/jump"
-import { FolderPicker } from "#web/projects/folder-picker"
+import { ADD_PROJECT, AddProjectPicker } from "#web/projects/add-project-picker"
 import { RemoveProjectDialog, RemoveWorktreeDialog } from "#web/projects/remove-project"
 import { usePlacesActivity, useProjectActivity } from "#web/projects/use-place-activity"
 import { OriginChip } from "#web/sessions/origin-chip"
@@ -72,13 +72,12 @@ import {
 
 export const PROJECTS_LABEL = "Projects"
 export const ALL_PROJECTS = "All projects"
-export const ADD_PROJECT = "Add project"
+export { ADD_PROJECT }
 export const NEW_WORKTREE = "New worktree"
 export const NEW_CHAT = "New session"
 export const REMOVE = "Remove"
 export const OPEN_BOARD = "Open board"
 const LISTING_PROJECTS = "Listing projects…"
-const ADD = "Add"
 const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
@@ -500,8 +499,6 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const reachable = useApp((state) => machineReachable(state, node))
   const allPicked = useApp((state) => state.group === null)
   const pick = usePick()
-  const addProject = useApp((state) => state.addProject)
-  const store = useContext(StoreContext)!
   const [adding, setAdding] = useState(false)
   const [cloning, setCloning] = useState<string | null>(null)
   const own = node === SELF_NODE
@@ -517,16 +514,9 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
       )}
       <SidebarGroupContent>
         {adding && reachable && (
-          <FolderPicker
+          <AddProjectPicker
             node={node}
-            title={ADD_PROJECT}
-            action={ADD}
-            pick={async (path) => {
-              if (await addProject(path, node)) return null
-              const refused = store.getState().refusals[addingRow] ?? null
-              store.getState().dismissRefusal(addingRow)
-              return refused
-            }}
+            selected={(_, listed) => { if (listed) pick(listed) }}
             close={() => setAdding(false)}
             extra={(shown) => (
               <CloneFromService
@@ -546,7 +536,15 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         ) : projects === null ? (
           reachable && <Note text={LISTING_PROJECTS} />
         ) : projects.length === 0 && (alone || !own) ? (
-          <Note text={NO_PROJECTS} />
+          <div className="flex flex-col gap-2">
+            <Note text={NO_PROJECTS} />
+            {reachable && (
+              <Button type="button" variant="outline" size="sm" className="mx-2 self-start pointer-coarse:min-h-11" onClick={() => setAdding(true)} data-testid="add-project-empty">
+                <PlusIcon />
+                {ADD_PROJECT}
+              </Button>
+            )}
+          </div>
         ) : (
           <SidebarMenu data-testid="projects">
             {own && all && (

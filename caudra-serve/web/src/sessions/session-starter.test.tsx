@@ -23,10 +23,10 @@ afterEach(() => {
   mock.restore()
 })
 
-function mountStarter({ cwd, sends, projectTree = [APP] }: { cwd?: string; sends?: boolean; projectTree?: Project[] } = {}) {
+function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string; sends?: boolean; projectTree?: Project[]; setup?: () => Response } = {}) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
-    fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
+    fetch: (async (path: string) => path === "/api/setup" && setup ? setup() : Response.json([])) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -106,4 +106,23 @@ test("with no place known it asks for one, and cannot start until one is picked"
   expect(container.querySelector('[data-testid="place-chip"]')!.textContent).toBe(CHOOSE_PLACE)
   expect(container.querySelector('[data-testid="place-chip"]')!.getAttribute("aria-expanded")).toBe("true")
   expect(container.querySelector<HTMLButtonElement>('[data-testid="new-session"]')!.disabled).toBe(true)
+})
+
+test("a missing credential blocks submit; a failed check on focus unblocks it", async () => {
+  let fails = false
+  const { container, newSession } = mountStarter({ cwd: APP.root, setup: () => fails ? new Response(null, { status: 503 }) : Response.json({
+    model: { ready: false, provider: "anthropic", model: "claude", reason: "No credential" },
+  }) })
+  await act(async () => {})
+  const button = container.querySelector<HTMLButtonElement>('[data-testid="new-session"]')!
+  const notice = container.querySelector('[data-testid="provider-notice"]')!
+  expect(notice.textContent).toContain("anthropic")
+  expect(notice.querySelector("button")?.textContent).toBe("Connect")
+  expect(button.disabled).toBe(true)
+  await start(container)
+  expect(newSession).not.toHaveBeenCalled()
+  fails = true
+  await act(async () => { window.dispatchEvent(new Event("focus")) })
+  expect(button.disabled).toBe(false)
+  expect(container.querySelector('[data-testid="provider-notice"]')).toBeNull()
 })

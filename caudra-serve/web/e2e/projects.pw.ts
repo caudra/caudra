@@ -1,9 +1,11 @@
 import { expect, test } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { PLACE_SEPARATOR } from "../client/src/projects/api"
+import { ADD, CREATE_AND, INIT_GIT, OPEN, PROJECT_BADGE } from "../src/projects/folder-words"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { startSession } from "./actions"
 
@@ -13,6 +15,10 @@ const BRANCH = "draft"
 const CHANGED = "draft.txt"
 const PICKED = "picked"
 const HIDDEN = ".hidden"
+const NESTED = "nested"
+const INNER = "inner"
+const MADE = "made"
+const onBranch = (project: string) => new RegExp(`^${project}${PLACE_SEPARATOR}`)
 
 test("a refusal and the removal dialog link what they name, and removing a project archives its session and closes its terminal and tabs", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the sidebar's rows and dialog are the same on a phone")
@@ -122,5 +128,61 @@ test("the folder browser adds the folder it shows as a project and picks it, and
   await expect(picker).toHaveCount(0)
   await expect(page.getByTestId("project").filter({ hasText: PICKED })).toHaveAttribute("data-active", "true")
   await expect(page.getByTestId("scope-label").filter({ visible: true })).toHaveText(PICKED)
+  expect(errors).toEqual([])
+})
+
+test("the folder browser creates a typed path or a new folder, makes it a repository when asked, and opens a listed project without adding it", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "the folder browser is the same dialog on a phone")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const parent = join(runtime.project, `created-${info.project.name}`)
+  await mkdir(parent)
+  const shown = await realpath(parent)
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.getByTestId("scope").filter({ visible: true }).click()
+  await page.getByTestId("add-project").first().click()
+  const picker = page.getByTestId("folder-picker")
+  const path = picker.getByTestId("folder-path")
+  const typed = join(parent, NESTED, INNER)
+  await path.fill(typed)
+  await path.press("Enter")
+  await expect(picker.getByTestId("folder-missing")).toContainText(typed)
+  await expect(picker.getByLabel(INIT_GIT)).toBeChecked()
+  await expect(picker.getByTestId("folder-pick")).toHaveText(`${CREATE_AND} ${ADD.toLowerCase()} ${INNER}`)
+  await picker.getByTestId("folder-pick").click()
+
+  await expect(picker).toHaveCount(0)
+  await expect(page.getByTestId("scope-label").filter({ visible: true })).toHaveText(onBranch(INNER))
+  await expect(stat(join(shown, NESTED, INNER, ".git"))).resolves.toBeTruthy()
+
+  await page.getByTestId("add-project").first().click()
+  await path.fill(parent)
+  await path.press("Enter")
+  await expect(picker.getByTestId("folder-row")).toHaveText([NESTED])
+  await picker.getByTestId("folder-new").click()
+  await picker.getByTestId("folder-name").fill(MADE)
+  await picker.getByTestId("folder-name").press("Enter")
+  await expect(path).toHaveValue(join(shown, MADE))
+  await picker.getByLabel(INIT_GIT).uncheck()
+  await picker.getByTestId("folder-pick").click()
+
+  await expect(picker).toHaveCount(0)
+  await expect(page.getByTestId("scope-label").filter({ visible: true })).toHaveText(MADE)
+  await expect(stat(join(shown, MADE, ".git"))).rejects.toThrow()
+
+  await page.getByTestId("add-project").first().click()
+  await path.fill(join(parent, NESTED))
+  await path.press("Enter")
+  await expect(picker.getByTestId("folder-project")).toHaveText([PROJECT_BADGE])
+  const adds: string[] = []
+  page.on("request", (request) => request.method() === "POST" && request.url().endsWith("/projects") && adds.push(request.url()))
+  await picker.getByRole("button", { name: `${OPEN} ${INNER}` }).click()
+
+  await expect(picker).toHaveCount(0)
+  await expect(page.getByTestId("scope-label").filter({ visible: true })).toHaveText(onBranch(INNER))
+  expect(adds).toEqual([])
   expect(errors).toEqual([])
 })

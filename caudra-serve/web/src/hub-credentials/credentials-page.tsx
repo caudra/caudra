@@ -17,7 +17,7 @@ import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/credentials/usag
 import { useFleetHubCredentials, useFleetHubModels, useHubOwnCredentials, useHubOwnModels } from "@/headless/use-hub-credentials"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubCredential, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-credentials/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_CREDENTIAL_WORDS, HUB_CREDENTIALS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnCredentialsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, USED_ON_THIS_HUB } from "@/hub-credentials/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_CREDENTIAL_WORDS, HUB_CREDENTIALS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnCredentialsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-credentials/text"
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -106,14 +106,16 @@ function HubOwnReading({ reading, credential, thresholds }: { reading: HubReadin
         </p>
       )}
       {read && <Windows credential={credential} windows={read.windows} thresholds={thresholds} />}
+      {read?.notes?.map((note) => <p key={note.label} className="text-xs" data-testid="hub-reading-note">{noteText(note)}</p>)}
       {reading.state === "failed" && <p className="text-xs text-destructive">{reading.reason}</p>}
       {!reading.reading && (reading.state === "not_read" || reading.state === "unsupported") && <p className="text-xs text-muted-foreground">{HUB_READING_STATES[reading.state]}</p>}
     </Reading>
   )
 }
 
-function FleetCredentialCard({ credential, label, hubSide, onChanged }: { credential: FleetHubCredential; label: (node: string) => string; hubSide?: HubSide; onChanged: () => void }) {
-  const lent = credential.leasable ? lentTo(credential.nodes.map(label)) : unlendableDetail(credential.unlendable)
+function FleetCredentialCard({ credential, label, hubSide, ownKnown, onChanged }: { credential: FleetHubCredential; label: (node: string) => string; hubSide?: HubSide; ownKnown: boolean; onChanged: () => void }) {
+  const on = ownKnown ? (hubSide?.on ?? credential.lend_only !== true) : null
+  const refusal = credential.leasable ? undefined : unlendableDetail(credential.unlendable)
   const pills = (
     <>
       <StatusPill size="sm" label={KIND_LABELS[credential.kind]} />
@@ -124,7 +126,8 @@ function FleetCredentialCard({ credential, label, hubSide, onChanged }: { creden
   const nodeReadings = credential.readings.length > 0 || credential.nodes.length > 0
   const meta = (
     <>
-      <span>{lent}</span>
+      <span>{usedBy(on, credential.nodes.map(label))}</span>
+      {refusal && <span className="basis-full">{refusal}</span>}
       {credential.base_url && <span className="break-all" data-testid="hub-credential-base-url">· {sendsTo(credential.base_url)}</span>}
       {credential.leasable && isCopilot(credential.provider) && <span className="basis-full" data-testid="hub-credential-revoke-note">{COPILOT_REVOKE_NOTE}</span>}
     </>
@@ -135,7 +138,7 @@ function FleetCredentialCard({ credential, label, hubSide, onChanged }: { creden
       resource={{ kind: "credential", provider: credential.provider, credential: credential.credential, keyless: credential.kind === "keyless" }}
       name={`${providerName(credential.provider)} · ${credential.credential}`}
       lendable={credential.leasable}
-      unlendable={credential.leasable ? undefined : unlendableDetail(credential.unlendable)}
+      unlendable={refusal}
       hub={hubSide && { ...hubSide, ...HUB_CREDENTIAL_WORDS }}
       sharingWarning={credential.sharing_warning}
       onChanged={onChanged}
@@ -159,7 +162,6 @@ function FleetEndpointCard({ endpoint, label, hubSide, onChanged }: { endpoint: 
   const pills = (
     <>
       <StatusPill size="sm" label={ENDPOINT_CLASS_LABELS[endpoint.class]} />
-      {hubSide?.on && <StatusPill size="sm" tone="ok" label={USED_ON_THIS_HUB} data-testid="hub-model-used-here" />}
       {endpoint.lendable && !endpoint.keyed && <StatusPill size="sm" label={KEY_LABELS.none} />}
       {!endpoint.lendable && <StatusPill size="sm" tone="warn" label={NEVER_LENT} />}
     </>
@@ -167,7 +169,8 @@ function FleetEndpointCard({ endpoint, label, hubSide, onChanged }: { endpoint: 
   const meta = (
     <>
       <span className="font-mono break-all">{endpoint.model}</span>
-      <span>· {endpoint.reason ?? lentTo(endpoint.nodes.map(label))}</span>
+      <span data-testid={hubSide?.on ? "hub-model-used-here" : undefined}>{usedBy(hubSide?.on ?? null, endpoint.nodes.map(label))}</span>
+      {endpoint.reason && <span className="basis-full">{endpoint.reason}</span>}
       {endpoint.base_url && <span className="break-all" data-testid="hub-model-base-url">· {sendsTo(endpoint.base_url)}</span>}
     </>
   )
@@ -249,14 +252,14 @@ export function HubCredentialsPage() {
         <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
           <h2 className="font-medium">{providerName(provider)}</h2>
           <ul className="flex flex-col gap-2">
-            {credentials?.filter((credential) => credential.provider === provider).map((credential) => <FleetCredentialCard key={`${credential.kind}:${credential.credential}`} credential={credential} label={label} hubSide={credential.kind === "keyless" ? undefined : own.hubSide(credential.provider, credential.credential)} onChanged={reload} />)}
+            {credentials?.filter((credential) => credential.provider === provider).map((credential) => <FleetCredentialCard key={`${credential.kind}:${credential.credential}`} credential={credential} label={label} ownKnown={own.own !== null} hubSide={credential.kind === "keyless" ? undefined : own.hubSide(credential.provider, credential.credential)} onChanged={reload} />)}
           </ul>
         </section>
       ))}
       <Suspense fallback={null}>
         <ProvidersPage key={added} node={SELF_NODE} hub={{
           added, changed: () => { setAdded(null); reloadBoth() },
-          holders: (slug) => [...new Set(credentials?.filter((c) => c.provider === slug).flatMap((c) => c.nodes))].map(label),
+          credentials, own: own.own,
         }} />
       </Suspense>
       <FleetModels label={label} />

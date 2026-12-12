@@ -2242,7 +2242,6 @@ impl Parser {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn set_program_status_query(&mut self, enabled: bool) {
         self.program_status_query = enabled;
         if !enabled {

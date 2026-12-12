@@ -22,6 +22,7 @@ pub mod auth_events {
 }
 
 pub mod retry;
+pub mod timing;
 pub mod tokens;
 pub(crate) mod types;
 
@@ -45,9 +46,11 @@ pub use providers::anthropic::auth as anthropic_auth;
 pub use providers::catalog::ProviderData;
 pub use providers::catalog::{catalog_provider, catalog_providers, model_ids, model_meta};
 pub use providers::copilot::auth as copilot_auth;
+pub use providers::copilot::decisions as copilot_decisions;
 pub use providers::dynamic;
 pub use providers::openai::auth as openai_auth;
 pub use providers::xai::auth as xai_auth;
+pub use timing::{ResponseTiming, TimedEndpoint, TimingOutcome, install_timing_sink};
 pub use tokens::{
     TokenScale, estimate_tokens, estimate_tokens_cached, format_hit_rate, token_label,
 };

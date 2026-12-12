@@ -228,6 +228,31 @@ pub struct LearningStore {
 }
 
 impl LearningStore {
+    /// Placement runs are listed with ordinary dreams, but may be inspected
+    /// only from their precise checkout and subpath, under unchanged grants.
+    pub fn placement_context(
+        &self,
+        run: i64,
+    ) -> Result<Option<(String, Vec<String>)>, SessionError> {
+        let Some((project, scopes)) = self
+            .connection()
+            .query_row(
+                "SELECT project,scopes FROM memory_placement_guards WHERE run=?1",
+                [run],
+                |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        if !crate::memory_placement::guard_holds(self.connection(), run)? {
+            return Ok(Some((project, Vec::new())));
+        }
+        Ok(Some((
+            project,
+            serde_json::from_str(&scopes).unwrap_or_default(),
+        )))
+    }
     pub fn open(state: &StateDir) -> Result<Self, SessionError> {
         Ok(Self {
             database: SessionDatabase::open_state(&state.for_class(StateClass::Persistent))?,
@@ -251,6 +276,53 @@ impl LearningStore {
         first_from_ms: i64,
         kind: &str,
         cap: Option<&RunCap>,
+    ) -> Result<Option<BegunRun>, SessionError> {
+        self.begin_context(
+            project,
+            owner,
+            now_ms,
+            lease_ms,
+            first_from_ms,
+            kind,
+            cap,
+            None,
+        )
+    }
+
+    /// Marks placement private in the transaction creating the run. Until a
+    /// batch installs its scopes and authorization fingerprint, nobody sees it.
+    pub fn begin_placement(
+        &self,
+        project: &str,
+        owner: &str,
+        now_ms: i64,
+        lease_ms: i64,
+        first_from_ms: i64,
+        context: &str,
+    ) -> Result<Option<BegunRun>, SessionError> {
+        self.begin_context(
+            project,
+            owner,
+            now_ms,
+            lease_ms,
+            first_from_ms,
+            DREAM,
+            None,
+            Some(context),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_context(
+        &self,
+        project: &str,
+        owner: &str,
+        now_ms: i64,
+        lease_ms: i64,
+        first_from_ms: i64,
+        kind: &str,
+        cap: Option<&RunCap>,
+        context: Option<&str>,
     ) -> Result<Option<BegunRun>, SessionError> {
         let transaction = self.begin_write(BEGIN_OPERATION)?;
         if let Some(cap) = cap
@@ -300,6 +372,12 @@ impl LearningStore {
             params![project, now_ms, from_ms, RUNNING, kind],
         )?;
         let id = transaction.last_insert_rowid();
+        if let Some(context) = context {
+            transaction.execute(
+                "INSERT INTO memory_placement_guards (run,project,scopes,authority) VALUES (?1,?2,'[]','')",
+                params![id, context],
+            )?;
+        }
         transaction.commit()?;
         Ok(Some(BegunRun { id, from_ms }))
     }
@@ -365,7 +443,8 @@ impl LearningStore {
             transaction.execute(
                 "INSERT OR REPLACE INTO learning_transcripts (run_id, body) SELECT ?1, ?2 \
                  WHERE NOT EXISTS (SELECT 1 FROM memory_dream_scopes \
-                 WHERE run_id = ?1 AND forgotten = 1)",
+                 WHERE run_id = ?1 AND forgotten = 1) AND NOT EXISTS \
+                 (SELECT 1 FROM memory_placement_guards WHERE run=?1)",
                 params![run_id, compress_payload(transcript)?],
             )?;
         }
@@ -502,13 +581,31 @@ impl LearningStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Pin the SQLite snapshot before authorization (including its initial
+    /// guard lookup) and keep it through the final edit read. A concurrent
+    /// placement commit cannot appear after an authorization for an empty run.
+    pub fn inspect_edits(
+        &self,
+        run: i64,
+        visible: impl FnOnce() -> bool,
+    ) -> Result<Option<Vec<StoredEdit>>, SessionError> {
+        let snapshot = self.connection().unchecked_transaction()?;
+        let edits = if visible() {
+            Some(self.edits(run)?)
+        } else {
+            None
+        };
+        snapshot.commit()?;
+        Ok(edits)
+    }
+
     /// The run's learner conversation as a JSON array of messages, `None`
     /// when it kept none.
     pub fn transcript(&self, run_id: i64) -> Result<Option<String>, SessionError> {
         let stored: Option<Vec<u8>> = self
             .connection()
             .query_row(
-                "SELECT body FROM learning_transcripts WHERE run_id = ?1",
+                "SELECT body FROM learning_transcripts WHERE run_id = ?1 AND NOT EXISTS(SELECT 1 FROM memory_placement_guards WHERE run=?1)",
                 [run_id],
                 |row| row.get(0),
             )
@@ -534,6 +631,9 @@ impl LearningStore {
     /// it was no longer open.
     pub fn reject(&self, run_id: i64, op: i64) -> Result<bool, SessionError> {
         let transaction = self.begin_write(REJECT_OPERATION)?;
+        if !crate::memory_placement::guard_holds(&transaction, run_id)? {
+            return Ok(false);
+        }
         let rejected = transaction.execute(
             "UPDATE learning_edits SET proposal = ?3 WHERE run_id = ?1 AND op = ?2 AND proposal = ?4",
             params![

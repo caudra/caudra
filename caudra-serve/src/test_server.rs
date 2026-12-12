@@ -606,7 +606,7 @@ impl TestServer {
     }
 
     pub(crate) fn login_code(&self) -> String {
-        let url = self.server.login_url().unwrap();
+        let url = self.server.controls().login_url().unwrap();
         let (_, code) = url.split_once(LOGIN_FRAGMENT).unwrap();
         code.to_owned()
     }

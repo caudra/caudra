@@ -26,6 +26,8 @@ export function approvalOp({ op, label, value, clipped }: TabApproval) {
       return `Scroll down${label ? ` in${element}` : ""}`
     case "wait":
       return "Wait for the page"
+    case "reveal":
+      return `Show the agent the unmasked headers, cookies and body of ${label ?? "a request"}`
   }
 }
 

@@ -17,12 +17,13 @@ use caudra_browser::agent::{
     AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentReply, AgentRequest, DownloadedFile,
     MAX_HTML_BYTES, PageHtml,
 };
+use caudra_browser::capture::{CAPTURE_PREFIX, CapturedFile};
 use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::marks::JPEG;
+use caudra_browser::network::Filter;
 use caudra_browser::prerender::NetworkRules;
 use caudra_browser::upload::{MAX_UPLOAD_BYTES, NO_FILES};
 use caudra_browser::wire::UploadFile;
-use caudra_config::Feature;
 use futures_lite::future;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -51,12 +52,14 @@ use crate::types::{AgentEvent, TaskCard, TextOutput, ToolDoneEvent, ToolOutput};
 
 pub const NAME: &str = "browser";
 pub const DESCRIPTION: &str = "Drive the built-in browser of `caudra serve` through the `browser` module in the code tool: `await browser.open(url)`, then `observe`, `perform`, `read`, `screenshot` and the rest, or `run` a goal that the decision engine drives step by step. See `help(\"browser\")` in a snippet.";
-pub const UNAVAILABLE: &str = "browser is unavailable: it needs `[experimental] serve`, and a `caudra serve` running for this state directory";
+pub const UNAVAILABLE: &str =
+    "browser is unavailable: it needs a `caudra serve` running for this state directory";
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
 const PNG_FIELD: &str = "png";
 const BYTES_FIELD: &str = "bytes";
 const TAB_FIELD: &str = "tab";
+const CAPTURE_FIELD: &str = "capture";
 const HOLD_FIELD: &str = "hold";
 const SCREENSHOT_ACTION: &str = "screenshot";
 const SAVE_ACTION: &str = "save";
@@ -64,7 +67,8 @@ const UPLOAD_ACTION: &str = "upload";
 const FILES_FIELD: &str = "files";
 const TOO_LARGE_TO_UPLOAD: &str = "the files are larger than one upload takes, 16 MiB together";
 const PATH_REQUIRED: &str = "screenshot needs `path`, where to save the PNG";
-const SAVE_PATH_REQUIRED: &str = "save needs `path`, where in the project to copy the download";
+const SAVE_PATH_REQUIRED: &str =
+    "save needs `path`, where in the project to copy the download or capture";
 const PATH_ONLY_FOR_FILES: &str = "`path` is for screenshot and save only";
 const NO_IMAGE: &str = "the browser answered a screenshot without an image";
 const NO_LOCAL_SCRATCH: &str = "observe saves marks and crops to this machine's scratch directory, and this session's tools run on another machine";
@@ -83,6 +87,9 @@ const PDF_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_ACTION: &str = "read";
 const RUN_ACTION: &str = "run";
 const STEP_ACTION: &str = "step";
+const NETWORK_ACTION: &str = "network";
+const HAR_ACTION: &str = "har";
+const BODIES_FIELD: &str = "bodies";
 const IMAGES_DIRECTORY: &str = "browser";
 const MARKS_FIELD: &str = "marks";
 const CROPS_FIELD: &str = "crops";
@@ -130,14 +137,30 @@ const ACTIONS: &[&str] = &[
     SAVE_ACTION,
     "evaluate",
     "console",
-    "network",
+    NETWORK_ACTION,
+    "request",
+    HAR_ACTION,
     "wait_for",
     "dialog",
     UPLOAD_ACTION,
     RUN_ACTION,
     STEP_ACTION,
     "handoff",
+    "capture_start",
+    "capture_stop",
+    "capture_status",
+    "capture_cancel",
+    "inspect",
+    "metrics",
+    "measure",
+    "memory",
+    "heap_snapshot",
+    "heap_diff",
+    "emulate",
+    "route",
+    "unroute",
 ];
+const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
     "click",
     "type",
@@ -148,6 +171,7 @@ const OPS: &[&str] = &[
     "wait",
 ];
 const FORMATS: &[&str] = &["markdown", "text"];
+const CACHE_MODES: &[&str] = &["enabled", "disabled"];
 const DRIVERS: &[&str] = &["auto", "decisions", "agent"];
 const IMAGE_MODES: &[&str] = &["auto", "off"];
 
@@ -161,7 +185,7 @@ static TAB_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static URL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "http, https, data: or about:blank URL, for open, navigate and the start of a run; part of the URL to wait for, for wait_for.",
+    description: "http, https, data: or about:blank URL, for open, navigate and the start of a run; part of the URL to wait for, for wait_for; part of the request URLs network and har take; for route, a pattern of the whole request URL, * any run of characters, ? one, \\ escaping the next.",
 };
 static MARKS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
@@ -209,7 +233,106 @@ static FORMAT_PARAM: ParamSchema = ParamSchema::Enum {
 };
 static DOWNLOAD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Guid of a finished download from status: for read in place of a tab, and the one save copies.",
+    description: "Guid of a finished download from status: for read in place of a tab, and the one save copies. Save also takes the id of a ready capture, which starts with cap_.",
+};
+static CAPTURE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Capture id from capture_start, measure or status, such as cap_3f9a0c21b7e4, for capture_stop, capture_status, capture_cancel and inspect.",
+};
+static KIND_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: CAPTURE_KINDS,
+    description: "What capture_start records: cpu, trace, heap_sampling or coverage.",
+};
+static KINDS_PARAM: ParamSchema = ParamSchema::Array {
+    items: &KIND_PARAM,
+    description: "What measure records around its action, [\"cpu\"] when omitted.",
+};
+static INTERVAL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Microseconds between a cpu capture's samples, 100 by default, from 10 to 100000.",
+};
+static SCREENSHOTS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether a trace records screenshots of the page, off by default since they make the file much larger.",
+};
+static CAPTURE_OPTIONS_PROPERTIES: &[Property] = &[
+    ("interval_us", &INTERVAL_PARAM, false, &[]),
+    ("screenshots", &SCREENSHOTS_PARAM, false, &[]),
+];
+static OPTIONS_PARAM: ParamSchema = ParamSchema::Object {
+    properties: CAPTURE_OPTIONS_PROPERTIES,
+    description: "How capture_start and measure record.",
+    reject_unknown: true,
+};
+static QUERY_PARAM: ParamSchema = ParamSchema::Any {
+    description: "What inspect reads. Of a cpu capture, {function?, file?, limit?}: the functions whose name holds function and whose file holds file, with their callers, callees and hottest stacks. Of a trace, {long_task, limit?} or {from_ms, to_ms, limit?}: how the main thread spent that long task or stretch, its hottest functions and forced layouts. Of a heap snapshot, {constructor?, detached?, limit?}: the shortest paths from the GC roots that keep those objects alive. Of a coverage capture, {file, limit?}: the unused lines and functions of the files whose name holds file.",
+};
+static GC_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether memory and heap_snapshot collect the page's garbage first.",
+};
+static SNAPSHOT_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Capture id of a heap snapshot, for heap_diff: a the earlier, b the later.",
+};
+static NETWORK_PARAM: ParamSchema = ParamSchema::Any {
+    description: "The network emulate sets: \"slow-3g\", \"fast-3g\" or \"offline\" as DevTools sets them, {latency_ms, download_kbps, upload_kbps} of your own, or \"none\" to stop throttling.",
+};
+static CPU_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Number,
+    description: "How many times slower emulate makes the CPU, from 1 to 20; 1 stops throttling.",
+};
+static CACHE_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: CACHE_MODES,
+    description: "Whether emulate has the tab use the browser's HTTP cache.",
+};
+static RESET_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether emulate clears every emulation of the tab.",
+};
+static BLOCK_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether the route fails the requests it matches, as an ad blocker would.",
+};
+static FULFILL_PARAM: ParamSchema = ParamSchema::Any {
+    description: "The response the route answers its requests with: {status?, headers?, body?}, status 200 by default, headers an object of names and values, body a string up to 262144 bytes.",
+};
+static DELAY_MS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "How long the route holds its requests back before they go on, from 1 to 60000 ms.",
+};
+static TIMES_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "How many requests the route matches before it goes; every one when left out.",
+};
+static ROUTE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "A route id from route or status, for unroute.",
+};
+static ALL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether unroute removes every route of the tab.",
+};
+static RELOAD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether measure reloads the tab.",
+};
+static NAVIGATE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "URL measure navigates the tab to.",
+};
+static PERFORMED_PROPERTIES: &[Property] = &[
+    ("op", &OP_PARAM, true, &[]),
+    ("element", &ELEMENT_PARAM, false, &[]),
+    ("guard", &GUARD_PARAM, false, &[]),
+    ("value", &VALUE_PARAM, false, &[]),
+    ("label", &LABEL_PARAM, false, &[]),
+    ("role", &ROLE_PARAM, false, &[]),
+];
+static PERFORM_PARAM: ParamSchema = ParamSchema::Object {
+    properties: PERFORMED_PROPERTIES,
+    description: "The op measure performs, as perform takes it.",
+    reject_unknown: true,
 };
 static EXPRESSION_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -290,7 +413,7 @@ static AWAITED_PROPERTIES: &[Property] = &[
 ];
 static WAIT_FOR_PARAM: ParamSchema = ParamSchema::Object {
     properties: AWAITED_PROPERTIES,
-    description: "For open and navigate, what the loaded page shows before the call returns, as wait_for waits for it.",
+    description: "For open, navigate and measure, what the loaded page shows before the call returns, as wait_for waits for it.",
     reject_unknown: true,
 };
 static ACCEPT_PARAM: ParamSchema = ParamSchema::Primitive {
@@ -299,7 +422,7 @@ static ACCEPT_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static PATH_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Where screenshot saves the PNG, or save copies the download, relative to the project unless absolute.",
+    description: "Where screenshot saves the PNG, or save copies the download or capture, relative to the project unless absolute.",
 };
 static FILE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -325,6 +448,49 @@ static REASON_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "What the user should do on the tab, for handoff, such as \"log in\".",
 };
+static TYPE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For network and har, the requests of one Chromium resource type, such as Fetch, XHR, Script or Document.",
+};
+static STATUS_PARAM: ParamSchema = ParamSchema::Any {
+    description: "For network and har, the requests with one status code, such as 404, or class: \"2xx\" to \"5xx\", or \"failed\".",
+};
+static METHOD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For network and har, the requests of one HTTP method, such as POST; for route, the one method it matches.",
+};
+static FAILED_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "For network and har, only the requests that failed, or only those that did not.",
+};
+static SINCE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For network and har, only the requests after this id, such as the next of an earlier network answer.",
+};
+static ALL_PAGES_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "For network and har, also the requests of the pages the tab showed before its current one.",
+};
+static LIMIT_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most requests network lists, 100 by default and 500 at most, or har writes.",
+};
+static REQUEST_ID_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "A request id from network, for request.",
+};
+static BODY_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether request adds the response body.",
+};
+static REVEAL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For request, why you need the request's secrets, which asks the user to approve showing them.",
+};
+static BODIES_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "Whether har adds the response bodies the browser still holds.",
+};
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
     (TAB_FIELD, &TAB_PARAM, false, &[]),
@@ -340,6 +506,7 @@ static PROPERTIES: &[Property] = &[
     ("approve", &APPROVE_PARAM, false, &[]),
     ("format", &FORMAT_PARAM, false, &[]),
     ("download", &DOWNLOAD_PARAM, false, &[]),
+    (CAPTURE_FIELD, &CAPTURE_PARAM, false, &[]),
     ("expression", &EXPRESSION_PARAM, false, &[]),
     ("text", &TEXT_PARAM, false, &[]),
     ("selector", &SELECTOR_PARAM, false, &[]),
@@ -361,6 +528,37 @@ static PROPERTIES: &[Property] = &[
     ("resume", &RESUME_PARAM, false, &[]),
     ("guidance", &GUIDANCE_PARAM, false, &[]),
     (REASON_FIELD, &REASON_PARAM, false, &[]),
+    ("type", &TYPE_PARAM, false, &[]),
+    (STATUS_FIELD, &STATUS_PARAM, false, &[]),
+    ("method", &METHOD_PARAM, false, &[]),
+    ("failed", &FAILED_PARAM, false, &[]),
+    ("since", &SINCE_PARAM, false, &[]),
+    ("all_pages", &ALL_PAGES_PARAM, false, &[]),
+    ("limit", &LIMIT_PARAM, false, &[]),
+    ("id", &REQUEST_ID_PARAM, false, &[]),
+    ("body", &BODY_PARAM, false, &[]),
+    ("reveal", &REVEAL_PARAM, false, &[]),
+    (BODIES_FIELD, &BODIES_PARAM, false, &[]),
+    ("kind", &KIND_PARAM, false, &[]),
+    ("kinds", &KINDS_PARAM, false, &[]),
+    ("options", &OPTIONS_PARAM, false, &[]),
+    ("query", &QUERY_PARAM, false, &[]),
+    ("reload", &RELOAD_PARAM, false, &[]),
+    ("navigate", &NAVIGATE_PARAM, false, &[]),
+    ("perform", &PERFORM_PARAM, false, &[]),
+    ("gc", &GC_PARAM, false, &[]),
+    ("a", &SNAPSHOT_PARAM, false, &[]),
+    ("b", &SNAPSHOT_PARAM, false, &[]),
+    ("network", &NETWORK_PARAM, false, &[]),
+    ("cpu", &CPU_PARAM, false, &[]),
+    ("cache", &CACHE_PARAM, false, &[]),
+    ("reset", &RESET_PARAM, false, &[]),
+    ("block", &BLOCK_PARAM, false, &[]),
+    ("fulfill", &FULFILL_PARAM, false, &[]),
+    ("delay_ms", &DELAY_MS_PARAM, false, &[]),
+    ("times", &TIMES_PARAM, false, &[]),
+    ("route", &ROUTE_PARAM, false, &[]),
+    ("all", &ALL_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -389,11 +587,8 @@ fn reach() -> Option<Arc<dyn BrowserReach>> {
     REACH.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Why the `browser` module cannot answer in `ctx`'s session, `None` when it can.
-pub fn unavailable(ctx: &ToolContext) -> Option<String> {
-    if !ctx.config.features.enabled(Feature::Serve) {
-        return Some(UNAVAILABLE.to_owned());
-    }
+/// Why the `browser` module cannot answer, `None` when it can.
+pub fn unavailable() -> Option<String> {
     match reach() {
         Some(reach) => reach.unavailable(),
         None => Some(UNAVAILABLE.to_owned()),
@@ -461,6 +656,27 @@ impl Tool for BrowserTool {
                 }
                 Request::Upload(upload)
             }
+            Some(action @ (NETWORK_ACTION | HAR_ACTION)) => {
+                fields.remove(ACTION_FIELD);
+                let tab = fields
+                    .remove(TAB_FIELD)
+                    .and_then(|tab| tab.as_str().map(str::to_owned));
+                let bodies = match action {
+                    HAR_ACTION => fields
+                        .remove(BODIES_FIELD)
+                        .and_then(|bodies| bodies.as_bool()),
+                    _ => None,
+                };
+                let filter: Filter = parsed(fields)?;
+                Request::Agent(match action {
+                    HAR_ACTION => AgentRequest::Har {
+                        tab,
+                        filter,
+                        bodies: bodies.unwrap_or_default(),
+                    },
+                    _ => AgentRequest::Network { tab, filter },
+                })
+            }
             Some(action @ (RUN_ACTION | STEP_ACTION)) => {
                 let once = action == STEP_ACTION;
                 fields.remove(ACTION_FIELD);
@@ -487,7 +703,8 @@ enum Request {
         request: AgentRequest,
         path: String,
     },
-    /// Copies finished download `download` to `path`.
+    /// Copies finished download `download`, or ready capture `download` when it names one, to
+    /// `path`.
     Save {
         download: String,
         path: String,
@@ -664,9 +881,12 @@ impl ToolInvocation for BrowserCall {
                     handoff(ctx, request).await
                 }
                 Request::Agent(
-                    request @ AgentRequest::Perform {
+                    request @ (AgentRequest::Perform {
                         approve: Some(_), ..
-                    },
+                    }
+                    | AgentRequest::Request {
+                        reveal: Some(_), ..
+                    }),
                 ) => approve(ctx, request).await,
                 Request::Agent(request) => ask(ctx, request).await,
                 Request::Screenshot { request, .. } => {
@@ -679,7 +899,11 @@ impl ToolInvocation for BrowserCall {
                     }
                 }
                 Request::Save { download, .. } => {
-                    save_download(ctx, download, written.clone().unwrap_or_default()).await
+                    let path = written.clone().unwrap_or_default();
+                    match download.starts_with(CAPTURE_PREFIX) {
+                        true => save_capture(ctx, download, path).await,
+                        false => save_download(ctx, download, path).await,
+                    }
                 }
                 Request::Read(read) => self::read(ctx, read).await,
                 Request::Upload(upload) => attach(ctx, upload).await,
@@ -795,8 +1019,9 @@ async fn handoff(ctx: &ToolContext, request: AgentRequest) -> Result<Value, Agen
     Ok(answer)
 }
 
-/// Asks the user to approve an op. When they have not answered by the time the call ends, the
-/// session waits for their answer, or withdraws the approval when it cannot wait.
+/// Asks the user to approve an op, or showing a request's secrets. When they have not answered by
+/// the time the call ends, the session waits for their answer, or withdraws the approval when it
+/// cannot wait.
 async fn approve(ctx: &ToolContext, request: AgentRequest) -> Result<Value, AgentError> {
     let mut answer = ask(ctx, request).await?;
     if answer[STATUS_FIELD] != WAITING_STATUS {
@@ -1047,7 +1272,7 @@ fn hand_back_text(back: &HandBack) -> Option<String> {
 
 /// The browser `webfetch` renders a low-signal page in when `ctx`'s session can reach one.
 pub fn page_renderer(ctx: &ToolContext) -> Option<Arc<dyn PageRenderer>> {
-    unavailable(ctx).is_none().then(|| {
+    unavailable().is_none().then(|| {
         Arc::new(Prerenderer {
             directory: ctx.permissions.project_cwd(),
         }) as Arc<dyn PageRenderer>
@@ -1161,11 +1386,7 @@ async fn save_download(
 }
 
 fn copy_download(file: DownloadedFile, path: &Path) -> Result<Value, String> {
-    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(failed)?;
-    }
-    let bytes = fs::copy(&file.path, path).map_err(failed)?;
+    let bytes = copy_file(&file.path, path)?;
     Ok(json!({
         "download": file.guid,
         "name": file.name,
@@ -1173,6 +1394,38 @@ fn copy_download(file: DownloadedFile, path: &Path) -> Result<Value, String> {
         PATH_FIELD: path,
         BYTES_FIELD: bytes,
     }))
+}
+
+/// Copies ready capture `capture` to `path`, answering with where it went, never where the
+/// browser keeps it.
+async fn save_capture(
+    ctx: &ToolContext,
+    capture: String,
+    path: PathBuf,
+) -> Result<Value, AgentError> {
+    let file: CapturedFile =
+        serde_json::from_value(ask(ctx, AgentRequest::CaptureFile { capture }).await?)
+            .map_err(|error| error.to_string())?;
+    Ok(smol::unblock(move || copy_capture(file, &path)).await?)
+}
+
+fn copy_capture(file: CapturedFile, path: &Path) -> Result<Value, String> {
+    let bytes = copy_file(&file.path, path)?;
+    Ok(json!({
+        CAPTURE_FIELD: file.capture,
+        "kind": file.kind,
+        PATH_FIELD: path,
+        BYTES_FIELD: bytes,
+    }))
+}
+
+/// Copies the file at `from` to `path`, making its folder first: the bytes it copied.
+fn copy_file(from: &Path, path: &Path) -> Result<u64, String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    fs::copy(from, path).map_err(failed)
 }
 
 /// Tells the agent what it can do with the downloads an answer lists.
@@ -1381,10 +1634,13 @@ fn header(request: &Request) -> String {
         "goal",
         "resume",
         "url",
+        "navigate",
         "element",
         "label",
         "expression",
         "download",
+        "kind",
+        CAPTURE_FIELD,
         TAB_FIELD,
         PATH_FIELD,
     ]
@@ -1497,6 +1753,10 @@ mod tests {
     use caudra_browser::BrowserError;
     use caudra_browser::agent::NO_DOWNLOAD;
     use caudra_browser::approval::APPROVED_NOT_RUN;
+    use caudra_browser::capture::CaptureKind;
+    use caudra_browser::emulation::{BAD_NETWORK, Cache, NetworkSetting, Preset};
+    use caudra_browser::network::{StatusClass, StatusFilter};
+    use caudra_browser::routes::Fulfill;
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
@@ -1523,6 +1783,11 @@ mod tests {
     const URL: &str = "https://example.com/";
     const PROFILE: &str = "work";
     const GUID: &str = "5d1f";
+    const CAPTURE: &str = "cap_3f9a0c21b7e4";
+    const LATER_CAPTURE: &str = "cap_8d2e51a0c93f";
+    const REVEAL_REASON: &str = "check the session cookie the login set";
+    const PROFILE_FILE: &str = "profiles/load.cpuprofile";
+    const PROFILE_JSON: &str = "{\"nodes\":[],\"samples\":[]}";
     const PAGE_TITLE: &str = "Article";
     /// An article as Chromium hands it over once the page's script wrote it.
     const RENDERED_ARTICLE: &str = "<html><head><title>Article</title></head><body><nav><a href=\"/\">Home</a></nav><main><article><h1>Rendered story</h1><p>The script wrote this story once the page loaded, long after the server sent an empty main element.</p><p>Readers who fetch the raw page see nothing, while the browser sees every paragraph the script added to the article.</p><p>That is why read asks the browser for its HTML rather than fetching the address again.</p></article></main></body></html>";
@@ -1568,7 +1833,7 @@ mod tests {
         }
 
         fn ctx(&self, call: &str) -> ToolContext {
-            let mut ctx = served_ctx(true);
+            let mut ctx = served_ctx();
             ctx.background = Some(self.tasks.clone());
             ctx.tool_use_id = Some(call.to_owned());
             ctx.session_id = Some(SessionRef::from_id(self.id));
@@ -1784,7 +2049,7 @@ mod tests {
             BrowserTool
                 .parse(&approval_perform())
                 .unwrap()
-                .execute(&served_ctx(true)),
+                .execute(&served_ctx()),
         );
 
         assert!(result.is_error);
@@ -1979,26 +2244,21 @@ mod tests {
         }
     }
 
-    fn served_ctx(serve: bool) -> ToolContext {
+    fn served_ctx() -> ToolContext {
         let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.config.features = match serve {
-            true => FeatureFlags::all(),
-            false => FeatureFlags::default(),
-        };
+        ctx.config.features = FeatureFlags::all();
         super::super::register(&ctx.registry, ctx.config.features).unwrap();
         ctx
     }
 
-    #[test_case(false, None, Some(UNAVAILABLE) ; "serve_off")]
-    #[test_case(true, Some(NO_SERVER), Some(NO_SERVER) ; "no_server_reachable")]
-    #[test_case(true, None, None ; "server_reachable_with_a_browser")]
-    fn the_module_answers_only_with_serve_on_and_a_server_reachable(
-        serve: bool,
+    #[test_case(Some(NO_SERVER), Some(NO_SERVER) ; "no_server_reachable")]
+    #[test_case(None, None ; "server_reachable_with_a_browser")]
+    fn the_module_answers_only_with_a_server_reachable(
         reach_says: Option<&'static str>,
         unavailable: Option<&str>,
     ) {
         let (_fake, _turn) = installed(reach_says, AgentReply::Ok(json!({})));
-        let ctx = served_ctx(serve);
+        let ctx = served_ctx();
 
         assert_eq!(
             ToolModule::browser(&ctx).unavailable().as_deref(),
@@ -2012,7 +2272,15 @@ mod tests {
     #[test_case(json!({"action": "download", "guid": GUID}) ; "download_path")]
     #[test_case(json!({"action": "read", "op": "click"}) ; "read_with_a_perform_field")]
     #[test_case(json!({"action": "prerender", "url": URL}) ; "prerender")]
+    #[test_case(json!({"action": "capture_file", "capture": CAPTURE}) ; "capture_file")]
     fn the_agent_cannot_ask_for_a_download(input: Value) {
+        assert!(BrowserTool.parse(&input).is_err());
+    }
+
+    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval": 50}}) ; "an_unknown_capture_option")]
+    #[test_case(json!({"action": "capture_start", "kind": "memory"}) ; "an_unknown_kind")]
+    #[test_case(json!({"action": "measure", "perform": {"op": "click", "selector": "button"}}) ; "an_unknown_field_of_the_measured_op")]
+    fn a_capture_call_with_a_field_it_does_not_know_is_refused(input: Value) {
         assert!(BrowserTool.parse(&input).is_err());
     }
 
@@ -2043,10 +2311,32 @@ mod tests {
     #[test_case(json!({"action": "observe", "marks": true}), ToolEffect::ReadOnly ; "observe_reads")]
     #[test_case(json!({"action": "read", "format": "text"}), ToolEffect::ReadOnly ; "read_reads")]
     #[test_case(json!({"action": "console"}), ToolEffect::ReadOnly ; "console_reads")]
+    #[test_case(json!({"action": "network", "status": "4xx"}), ToolEffect::ReadOnly ; "network_reads")]
+    #[test_case(json!({"action": "request", "id": 3, "body": true}), ToolEffect::ReadOnly ; "request_reads")]
+    #[test_case(json!({"action": "request", "id": 3, "reveal": REVEAL_REASON}), ToolEffect::Mutating ; "reveal_asks")]
+    #[test_case(json!({"action": "har", "url": "/api", "bodies": true}), ToolEffect::ReadOnly ; "har_reads")]
     #[test_case(json!({"action": "evaluate", "expression": "1"}), ToolEffect::Mutating ; "evaluate_changes")]
     #[test_case(json!({"action": "perform", "op": "click", "element": "e1", "guard": "g"}), ToolEffect::Mutating ; "perform_changes")]
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), ToolEffect::Mutating ; "screenshot_writes")]
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), ToolEffect::Mutating ; "save_writes")]
+    #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), ToolEffect::Mutating ; "save_of_a_capture_writes")]
+    #[test_case(json!({"action": "capture_status", "capture": CAPTURE}), ToolEffect::ReadOnly ; "capture_status_reads")]
+    #[test_case(json!({"action": "capture_cancel", "capture": CAPTURE}), ToolEffect::Mutating ; "capture_cancel_changes")]
+    #[test_case(json!({"action": "capture_start", "kind": "cpu", "options": {"interval_us": 50}}), ToolEffect::Mutating ; "capture_start_changes")]
+    #[test_case(json!({"action": "capture_start", "kind": "trace", "options": {"screenshots": true}}), ToolEffect::Mutating ; "a_trace_changes")]
+    #[test_case(json!({"action": "capture_stop", "capture": CAPTURE}), ToolEffect::Mutating ; "capture_stop_changes")]
+    #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"function": "render"}}), ToolEffect::ReadOnly ; "inspect_reads")]
+    #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"long_task": 0}}), ToolEffect::ReadOnly ; "inspecting_a_trace_reads")]
+    #[test_case(json!({"action": "metrics"}), ToolEffect::ReadOnly ; "metrics_reads")]
+    #[test_case(json!({"action": "measure", "perform": {"op": "click", "label": "Sort"}, "kinds": ["cpu"], "wait_for": {"text": "Sorted"}}), ToolEffect::Mutating ; "measure_changes")]
+    #[test_case(json!({"action": "memory"}), ToolEffect::ReadOnly ; "memory_reads")]
+    #[test_case(json!({"action": "memory", "gc": true}), ToolEffect::Mutating ; "memory_after_a_gc_changes")]
+    #[test_case(json!({"action": "heap_snapshot"}), ToolEffect::Mutating ; "heap_snapshot_changes")]
+    #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": LATER_CAPTURE}), ToolEffect::ReadOnly ; "heap_diff_reads")]
+    #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"detached": true}}), ToolEffect::ReadOnly ; "inspecting_a_heap_snapshot_reads")]
+    #[test_case(json!({"action": "emulate", "network": "offline"}), ToolEffect::Mutating ; "emulate_changes")]
+    #[test_case(json!({"action": "route", "url": "*.png", "block": true}), ToolEffect::Mutating ; "route_changes")]
+    #[test_case(json!({"action": "unroute", "all": true}), ToolEffect::Mutating ; "unroute_changes")]
     #[test_case(json!({"action": "upload", "files": [SHOT_FILE], "selector": UPLOAD_SELECTOR}), ToolEffect::Mutating ; "upload_sends")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
@@ -2056,9 +2346,10 @@ mod tests {
 
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), Some(SHOT_FILE) ; "screenshot")]
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), Some(SAVED_FILE) ; "save")]
+    #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), Some(PROFILE_FILE) ; "save_of_a_capture")]
     #[test_case(json!({"action": "read", "download": GUID}), None ; "read")]
     fn a_call_asks_for_the_path_it_writes(input: Value, scope: Option<&str>) {
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool.parse(&input).unwrap();
 
         let scopes = smol::block_on(call.permission_scopes(&ctx));
@@ -2093,7 +2384,7 @@ mod tests {
     fn an_upload_asks_to_read_each_file_it_sends_at_the_risk_of_a_write() {
         let directory = TempDir::new().unwrap();
         let (file, input) = upload_input(&directory);
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool.parse(&input).unwrap();
 
         let intent = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
@@ -2119,7 +2410,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let (_, input) = upload_input(&directory);
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB, "files": [] })));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
 
         let result = smol::block_on(BrowserTool.parse(&input).unwrap().execute(&ctx));
 
@@ -2160,7 +2451,7 @@ mod tests {
         let saved = project.path().join("reports").join(SAVED_FILE);
         let file = downloaded(&downloads, SAVED_FILE, CSV_TEXT.as_bytes());
         let (fake, _turn) = installed(None, AgentReply::Ok(json!(file)));
-        let mut ctx = served_ctx(true);
+        let mut ctx = served_ctx();
         let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
         ctx.hosted = Some(hosted.clone());
         let call = BrowserTool
@@ -2191,11 +2482,46 @@ mod tests {
     }
 
     #[test]
+    fn a_save_of_a_capture_copies_its_file_into_the_project_and_keeps_its_place_hidden() {
+        let captures = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let saved = project.path().join(PROFILE_FILE);
+        let file = CapturedFile {
+            capture: CAPTURE.to_owned(),
+            kind: CaptureKind::Cpu,
+            path: captures.path().join(CAPTURE),
+        };
+        fs::write(&file.path, PROFILE_JSON).unwrap();
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!(file)));
+        let mut ctx = served_ctx();
+        let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
+        ctx.hosted = Some(hosted.clone());
+        let call = BrowserTool
+            .parse(&json!({"action": "save", "download": CAPTURE, "path": saved}))
+            .unwrap();
+
+        let result = smol::block_on(call.execute(&ctx));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), PROFILE_JSON);
+        assert_eq!(
+            hosted.take().unwrap(),
+            json!({CAPTURE_FIELD: CAPTURE, "kind": CaptureKind::Cpu, PATH_FIELD: saved, BYTES_FIELD: PROFILE_JSON.len()})
+        );
+        assert_eq!(
+            fake.calls.lock().unwrap()[0].request,
+            AgentRequest::CaptureFile {
+                capture: CAPTURE.to_owned()
+            }
+        );
+    }
+
+    #[test]
     fn a_save_of_an_unfinished_download_fails_in_the_servers_words() {
         let project = TempDir::new().unwrap();
         let saved = project.path().join(SAVED_FILE);
         let (_fake, _turn) = installed(None, AgentReply::Error(NO_DOWNLOAD.to_owned()));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool
             .parse(&json!({"action": "save", "download": GUID, "path": saved}))
             .unwrap();
@@ -2247,6 +2573,53 @@ mod tests {
         assert_eq!(failed, refusal);
     }
 
+    #[test_case(json!({"action": "network", "tab": TAB, "status": "4xx", "limit": 5}), AgentRequest::Network { tab: Some(TAB.to_owned()), filter: Filter { status: Some(StatusFilter::Class(StatusClass::ClientError)), limit: Some(5), ..Filter::default() } } ; "network")]
+    #[test_case(json!({"action": "har", "url": "/api", "bodies": true}), AgentRequest::Har { tab: None, filter: Filter { url: Some("/api".to_owned()), ..Filter::default() }, bodies: true } ; "har")]
+    #[test_case(json!({"action": "request", "id": 3, "body": true}), AgentRequest::Request { tab: None, id: 3, body: true, reveal: None } ; "request")]
+    fn network_calls_reach_the_server_as_the_agent_wrote_them(input: Value, sent: AgentRequest) {
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB })));
+        let call = BrowserTool.parse(&input).unwrap();
+
+        let result = smol::block_on(call.execute(&served_ctx()));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(fake.calls.lock().unwrap()[0].request, sent);
+    }
+
+    #[test_case(json!({"action": "emulate", "tab": TAB, "network": "fast-3g", "cpu": 4, "cache": "disabled"}), AgentRequest::Emulate { tab: Some(TAB.to_owned()), network: Some(NetworkSetting::Preset(Preset::Fast3g)), cpu: Some(4.0), cache: Some(Cache::Disabled), reset: false } ; "settings")]
+    #[test_case(json!({"action": "emulate", "reset": true}), AgentRequest::Emulate { tab: None, network: None, cpu: None, cache: None, reset: true } ; "reset")]
+    #[test_case(json!({"action": "route", "tab": TAB, "url": "*/api/*", "fulfill": {"status": 503, "body": "down"}, "times": 2}), AgentRequest::Route { tab: Some(TAB.to_owned()), url: "*/api/*".to_owned(), method: None, block: false, fulfill: Some(Fulfill { status: Some(503), body: "down".to_owned(), ..Fulfill::default() }), delay_ms: None, times: Some(2) } ; "route_fulfill")]
+    #[test_case(json!({"action": "route", "url": "*/slow", "method": "GET", "delay_ms": 800}), AgentRequest::Route { tab: None, url: "*/slow".to_owned(), method: Some("GET".to_owned()), block: false, fulfill: None, delay_ms: Some(800), times: None } ; "route_delay")]
+    #[test_case(json!({"action": "unroute", "route": "rt_1"}), AgentRequest::Unroute { tab: None, route: Some("rt_1".to_owned()), all: false } ; "unroute_one")]
+    fn emulate_and_route_calls_reach_the_server_as_the_agent_wrote_them(
+        input: Value,
+        sent: AgentRequest,
+    ) {
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB })));
+        let call = BrowserTool.parse(&input).unwrap();
+
+        let result = smol::block_on(call.execute(&served_ctx()));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(fake.calls.lock().unwrap()[0].request, sent);
+    }
+
+    #[test]
+    fn an_emulated_network_it_cannot_read_says_what_it_takes() {
+        let input = json!({"action": "emulate", "network": "4g"});
+
+        let refused = BrowserTool.parse(&input).err().unwrap().to_string();
+
+        assert!(refused.contains(BAD_NETWORK), "{refused}");
+    }
+
+    #[test]
+    fn a_filter_field_network_does_not_take_is_refused() {
+        let input = json!({"action": "network", "bodies": true});
+
+        assert!(BrowserTool.parse(&input).is_err(), "{input} parsed");
+    }
+
     #[test]
     fn a_screenshot_lands_in_a_file_and_the_snippet_gets_its_path() {
         let project = TempDir::new().unwrap();
@@ -2255,7 +2628,7 @@ mod tests {
             None,
             AgentReply::Ok(json!({"tab": TAB, PNG_FIELD: STANDARD.encode(PNG)})),
         );
-        let mut ctx = served_ctx(true);
+        let mut ctx = served_ctx();
         let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
         ctx.hosted = Some(hosted.clone());
         let call = BrowserTool
@@ -2281,7 +2654,7 @@ mod tests {
     #[test]
     fn an_open_names_its_profile_incognito_and_tab() {
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({"tab": TAB})));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool
             .parse(&json!({"action": "open", "url": URL, "profile": PROFILE, "incognito": true, "name": TAB_NAME}))
             .unwrap();
@@ -2314,7 +2687,7 @@ mod tests {
 
     fn read_with(reply: AgentReply, input: Value) -> (Value, Vec<AgentCall>) {
         let (fake, _turn) = installed(None, reply);
-        let mut ctx = served_ctx(true);
+        let mut ctx = served_ctx();
         let hosted = HostedCall::new(NAME, READ_ACTION.to_owned());
         ctx.hosted = Some(hosted.clone());
         let result = smol::block_on(BrowserTool.parse(&input).unwrap().execute(&ctx));
@@ -2449,7 +2822,7 @@ mod tests {
     #[test]
     fn a_refusal_reaches_the_agent_in_the_servers_words() {
         let (_fake, _turn) = installed(None, AgentReply::Error(NO_SERVER.to_owned()));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool.parse(&json!({"action": "status"})).unwrap();
 
         let result = smol::block_on(call.execute(&ctx));
@@ -2458,17 +2831,15 @@ mod tests {
         assert_eq!(result.output.unwrap_err(), NO_SERVER);
     }
 
-    #[test_case(false, None, false ; "serve_off")]
-    #[test_case(true, Some(NO_SERVER), false ; "no_server_reachable")]
-    #[test_case(true, None, true ; "server_reachable_with_a_browser")]
+    #[test_case(Some(NO_SERVER), false ; "no_server_reachable")]
+    #[test_case(None, true ; "server_reachable_with_a_browser")]
     fn webfetch_gets_a_renderer_only_where_a_browser_answers(
-        serve: bool,
         reach_says: Option<&'static str>,
         renders: bool,
     ) {
         let (_fake, _turn) = installed(reach_says, AgentReply::Ok(json!({})));
 
-        assert_eq!(page_renderer(&served_ctx(serve)).is_some(), renders);
+        assert_eq!(page_renderer(&served_ctx()).is_some(), renders);
     }
 
     fn render_request() -> RenderRequest {
@@ -2492,7 +2863,7 @@ mod tests {
             untrusted: true,
         };
         let (fake, _turn) = installed(None, AgentReply::Ok(json!(page)));
-        let renderer = page_renderer(&served_ctx(true)).unwrap();
+        let renderer = page_renderer(&served_ctx()).unwrap();
 
         let rendered = smol::block_on(renderer.render(render_request())).unwrap();
 
@@ -2521,7 +2892,7 @@ mod tests {
     #[test]
     fn a_render_the_server_refuses_fails_in_its_words() {
         let (_fake, _turn) = installed(None, AgentReply::Error(NO_SERVER.to_owned()));
-        let renderer = page_renderer(&served_ctx(true)).unwrap();
+        let renderer = page_renderer(&served_ctx()).unwrap();
 
         let failed = smol::block_on(renderer.render(render_request())).unwrap_err();
 
