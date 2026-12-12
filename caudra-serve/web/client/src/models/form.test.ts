@@ -11,7 +11,10 @@ import {
   freeName,
   KEY_FOR_NEW_ADDRESS,
   keyNeededForTest,
+  LENT_NAME_TAKEN,
   matchingPresets,
+  NAME_EMPTY,
+  NAME_RULES,
   NAME_TAKEN,
   needsConsent,
   passedText,
@@ -19,6 +22,7 @@ import {
   protocolLabel,
   refusalOf,
   refusedPlainHttp,
+  renameProblem,
   sameUrl,
   STALE_MODELS,
   takesKey,
@@ -85,6 +89,20 @@ test("a remote plain HTTP address does not save until the user allows it, and th
 test("a new endpoint may not take a name another endpoint holds", () => {
   const target: FormTarget = { kind: "new", preset: OPENAI }
   expect(problemsOf({ ...fieldsOf(target, [], ["openai"]), name: "openai" }, target, ["openai"]).name).toBe(NAME_TAKEN)
+})
+
+test.each([
+  ["the same name", "openai", null],
+  ["a free name", "work-embed_2", null],
+  ["nothing", "", NAME_EMPTY],
+  ["capitals", "Work", NAME_RULES],
+  ["a leading hyphen", "-work", NAME_RULES],
+  ["a name too long", "a".repeat(65), NAME_RULES],
+  ["the node's other endpoint", "voyage", NAME_TAKEN],
+  ["the hub's endpoint", "hub-embed", LENT_NAME_TAKEN],
+])("a rename to %s has the problem %p", (_, name, problem) => {
+  const endpoints: Endpoint[] = [SAVED, { ...SAVED, name: "voyage" }, { ...SAVED, name: "hub-embed", source: "hub" }]
+  expect(renameProblem(name, SAVED.name, endpoints)).toBe(problem)
 })
 
 test("a draft names its preset only when new, sends the key only when typed, and drops a width Voyage would refuse", () => {

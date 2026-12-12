@@ -7,6 +7,8 @@ const KEY_REQUIRED_KIND = "key_required"
 const PLAIN_HTTP_KIND = "plain_http"
 const NUMERIC_LOOPBACK = /^(127(\.\d{1,3}){3}|\[::1\])$/
 const MAX_DIMENSIONS = 65_536
+const MAX_NAME_LENGTH = 64
+const ENDPOINT_NAME = /^[a-z0-9][a-z0-9_-]*$/
 
 export const CLASS_TITLES: Record<ModelClass, string> = { decisions: "Decision models", embeddings: "Embedding models" }
 export const CLASS_DETAILS: Record<ModelClass, string> = {
@@ -30,6 +32,7 @@ export const SAVED = "Saved."
 export const NOW_IN_USE = "Now in use."
 export const TURNED_OFF = "Turned off."
 export const REMOVED = "Removed."
+export const RENAMED = "Renamed."
 /** When the node picks a change up, said after what changed, or nothing when it does at once. */
 export const WHEN_APPLIED: Record<Applies, string | null> = {
   now: null,
@@ -45,6 +48,11 @@ export const CHOSEN_BUT_OFF = "Chosen, off"
 export const FROM_HUB = "From hub"
 export const NAME_EMPTY = "Enter a name."
 export const NAME_TAKEN = "Another model here has this name."
+export const NAME_RULES = "Start with a lowercase letter or digit, then use lowercase letters, digits, hyphens, or underscores, up to 64 characters."
+export const LENT_NAME_TAKEN = "The hub lends a model by this name. Choose another name."
+export const NEW_NAME = "New name"
+export const renameTitle = (name: string) => `Rename ${name}`
+export const RENAME_DETAIL = "Its saved key moves to the new name. If it is in use, it stays in use."
 export const MODEL_EMPTY = "Enter the model's name."
 export const URL_EMPTY = "Enter the address its API answers at."
 export const URL_INVALID = "Use an http:// or https:// address with no user name, password, query, or fragment."
@@ -170,6 +178,17 @@ export function problemsOf(fields: EndpointFields, target: FormTarget, taken: re
   const dimensions = dimensionsProblem(fields.dimensions)
   if (dimensions !== null) problems.dimensions = dimensions
   return problems
+}
+
+/** Why the node would refuse `name` as the new name of its own endpoint `from` among its class's `endpoints`,
+ * null when it takes it or the name stays the same. */
+export function renameProblem(name: string, from: string, endpoints: readonly Endpoint[]): string | null {
+  if (name === from) return null
+  if (name === "") return NAME_EMPTY
+  if (name.length > MAX_NAME_LENGTH || !ENDPOINT_NAME.test(name)) return NAME_RULES
+  const holder = endpoints.find((endpoint) => endpoint.name === name)
+  if (holder === undefined) return null
+  return holder.source === "hub" ? LENT_NAME_TAKEN : NAME_TAKEN
 }
 
 /** The preset a target starts from, by its name for a saved endpoint. */

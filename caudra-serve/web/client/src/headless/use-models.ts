@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
 import { MODEL_CLASSES, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
-import { changedNotice, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, SAVED, TURNED_OFF, type TestState } from "@/models/form"
+import { changedNotice, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, RENAMED, SAVED, TURNED_OFF, type TestState } from "@/models/form"
 import { useApp } from "@/store"
 
 /** A node's models as the page shows them: not read yet, not served by the node, unreadable, or read, with
@@ -110,6 +110,14 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
     forget(kind, name)
   }
 
+  /** Renames the node's own `from` to `to`, answering why the node refused, or null once it is renamed. */
+  const rename = async (kind: ModelClass, from: string, to: string): Promise<string | null> => {
+    const error = await write(kind, RENAMED, (at) => client.rename(node, at, kind, from, to))
+    if (error !== null) return refusalOf(error)
+    forget(kind, from)
+    return null
+  }
+
   /** Saves `draft` against `opened`, the revision its form opened with, so a retry never overwrites a change
    * the form has not shown. */
   const save = async (kind: ModelClass, name: string, draft: EndpointDraft, opened: string): Promise<SaveOutcome> => {
@@ -139,7 +147,7 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
 
   const canWrite = view.state === "ready" && view.canWrite
   const canTest = view.state === "ready" && view.canTest
-  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, save, test, testSaved, reread, awaitLent }
+  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, rename, save, test, testSaved, reread, awaitLent }
 }
 
 export type NodeModels = ReturnType<typeof useNodeModels>

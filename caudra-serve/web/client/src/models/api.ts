@@ -18,6 +18,7 @@ export const modelsPath = (node: NodeId) => `${nodePrefix(node)}${MODELS_PATH}`
 export const endpointPath = (node: NodeId, kind: ModelClass, name: string) => `${modelsPath(node)}/${kind}/${encodeURIComponent(name)}`
 export const classPath = (node: NodeId, kind: ModelClass) => `${modelsPath(node)}/${kind}`
 export const testPath = (node: NodeId, kind: ModelClass, name: string) => `${endpointPath(node, kind, name)}/test`
+export const renamePath = (node: NodeId, kind: ModelClass, name: string) => `${endpointPath(node, kind, name)}/rename`
 
 /** `hub`: the hub leases the key, which the node holds in memory only. `lease_ended`: the hub lends one, but no lease is held now. */
 export const keyStateSchema = z.enum(["stored", "env", "hub", "lease_ended", "none"])
@@ -106,6 +107,8 @@ export interface ModelsClient {
   /** Adds or replaces `name`, while the node's models are still at `revision`, and answers the revision after. */
   save: (node: NodeId, revision: string, kind: ModelClass, name: string, draft: EndpointDraft) => Promise<string>
   remove: (node: NodeId, revision: string, kind: ModelClass, name: string) => Promise<string>
+  /** Renames the node's own `name` to `to`, with its saved key and the choice of it. */
+  rename: (node: NodeId, revision: string, kind: ModelClass, name: string, to: string) => Promise<string>
   /** Makes `choice` the endpoint in use, or none when null. */
   activate: (node: NodeId, revision: string, kind: ModelClass, choice: Choice | null) => Promise<string>
   /** Tests the saved endpoint `name`, or `draft` under that name before it is saved. */
@@ -124,6 +127,7 @@ export function modelsClient(fetch: Fetch, storage: TokenStorage): ModelsClient 
     read: async (node, signal) => modelsReplySchema.parse(await (await send(modelsPath(node), { signal })).json()),
     save: (node, revision, kind, name, draft) => write(endpointPath(node, kind, name), "PUT", revision, draft),
     remove: (node, revision, kind, name) => write(endpointPath(node, kind, name), "DELETE", revision),
+    rename: (node, revision, kind, name, to) => write(renamePath(node, kind, name), "POST", revision, { to }),
     activate: (node, revision, kind, choice) => write(classPath(node, kind), "PUT", revision, choice === null ? { active: null } : { active: choice.name, source: choice.source }),
     test: async (node, kind, name, draft) => {
       const init: RequestInit = draft === undefined ? { method: "POST" } : { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(draft) }
