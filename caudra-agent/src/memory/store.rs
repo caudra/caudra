@@ -34,8 +34,8 @@ use tracing::{info, warn};
 
 use super::index;
 use super::search::{self, Candidate, Document, Hit};
-use super::sync;
 use super::tree::{self, Block, Leaf, LeafKind, Part, Tree, VIEW};
+use super::{lowercase, sync};
 
 const MEMORIES_DIR: &str = "memories";
 /// The folder under the persistent state root that [`project_subdir`] puts
@@ -124,6 +124,18 @@ impl Source {
         match self {
             Self::Local(dir) => dir.clone(),
             Self::Anchored(dir) => dir.path(),
+        }
+    }
+
+    /// The folder the notes live in, reached through no link below its
+    /// parent for a local one.
+    fn anchored(&self) -> AnchoredDir {
+        match self {
+            Self::Anchored(dir) => dir.clone(),
+            Self::Local(dir) => AnchoredDir::new(
+                dir.parent().unwrap_or(dir).to_owned(),
+                dir.file_name().unwrap_or_default().into(),
+            ),
         }
     }
 
@@ -442,8 +454,23 @@ impl MemoryStore {
             }
             return Ok(Vec::new());
         };
+        // The first scan also recovers hidden, half-finished case renames.
+        // Let interrupted groups restore their files under the original names first.
+        let mixed = listing
+            .iter()
+            .any(|stat| !lowercase::is_lowercase(&stat.name));
+        if (mixed || seen.is_empty())
+            && pending.is_empty()
+            && lowercase::lowercase_tree(&self.source.anchored())? > 0
+        {
+            listing = self
+                .source
+                .list()?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        }
         listing.retain(|stat| !pending.contains(&stat.name));
-        if listing.len() == seen.len()
+        if !seen.is_empty()
+            && listing.len() == seen.len()
             && listing
                 .iter()
                 .all(|stat| seen.get(&stat.name) == Some(&stamp(stat)))
@@ -457,10 +484,9 @@ impl MemoryStore {
             _ => EntryOrigin::External,
         };
         let mut found: Vec<(i64, String, Option<String>)> = Vec::new();
-        for stat in listing
-            .iter()
-            .filter(|stat| seen.get(&stat.name) != Some(&stamp(stat)))
-        {
+        for stat in listing.iter().filter(|stat| {
+            seen.get(&stat.name) != Some(&stamp(stat)) && lowercase::is_lowercase(&stat.name)
+        }) {
             match self.changed_body(stat, &live, &mut observed) {
                 Ok(Some(body)) => found.push((stat.modified_ms, stat.name.clone(), Some(body))),
                 Ok(None) => {}
@@ -673,20 +699,17 @@ impl MemoryStore {
             created_ms: now_ms(),
             provenance,
         };
-        let anchored = |source: &Source| match source {
-            Source::Anchored(dir) => dir.clone(),
-            Source::Local(dir) => AnchoredDir::new(
-                dir.parent().unwrap_or(dir).to_owned(),
-                dir.file_name().unwrap_or_default().into(),
-            ),
-        };
         let result = self.journal().transfer_if(
             [&self.scope, &target.scope],
             Some(entry.meta.seq),
             note,
             origin,
             reviewed,
-            || anchored(&self.source).move_exact(&name, &anchored(&target.source), &content),
+            || {
+                self.source
+                    .anchored()
+                    .move_exact(&name, &target.source.anchored(), &content)
+            },
         );
         // An external writer can still hold the moved inode open or recreate the
         // source. Record what actually survived, even when publication was refused.
@@ -820,7 +843,12 @@ impl MemoryStore {
 
     /// Counts one recall of each live note among `names`.
     pub fn count_recalls(&self, names: &[&str]) -> Result<(), MemoryError> {
-        Ok(self.journal().count_recalls(&self.scope, names)?)
+        let names = names
+            .iter()
+            .map(|name| note_name(name))
+            .collect::<Result<Vec<_>, _>>()?;
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        Ok(self.journal().count_recalls(&self.scope, &names)?)
     }
 
     /// Counts `session` reading the live note `name`, once per session: a
@@ -1211,7 +1239,7 @@ pub fn note_name(path: &str) -> Result<String, MemoryError> {
                 if part.starts_with(HIDDEN_PREFIX) {
                     return invalid(NAME_HIDDEN);
                 }
-                parts.push(part);
+                parts.push(part.to_lowercase());
             }
             Component::CurDir => {}
             Component::ParentDir => return invalid(NAME_TRAVERSAL),
@@ -1477,6 +1505,8 @@ mod tests {
     const SCOPE: &str = "projects/test";
     const SESSION: &str = "session-a";
     const NOTE: &str = "a.md";
+    const RELEASE: &str = "release.md";
+    const LEGACY: &str = "Release.md";
     const OTHER: &str = "b.md";
     const BODY: &str = "# Alpha\nfirst body\n";
     const EDITED: &str = "# Alpha\nedited body\n";
@@ -1550,6 +1580,52 @@ mod tests {
 
     fn session() -> EntryOrigin {
         EntryOrigin::Session(SESSION.to_owned())
+    }
+
+    #[test]
+    fn case_variants_share_one_note_and_forget_leaves_other_files_alone() {
+        let fixture = fixture();
+        let store = &fixture.store;
+        store.write(OTHER, BODY, &session()).unwrap();
+        store.write(LEGACY, BODY, &session()).unwrap();
+        assert_eq!(store.file(RELEASE).unwrap().as_deref(), Some(BODY));
+        store.write(RELEASE, EDITED, &session()).unwrap();
+        assert_eq!(store.file(LEGACY).unwrap().as_deref(), Some(EDITED));
+        assert_eq!(store.live_count().unwrap(), 2);
+        store.forget(RELEASE).unwrap();
+        assert_eq!(store.file(LEGACY).unwrap(), None);
+        assert_eq!(store.file(OTHER).unwrap().as_deref(), Some(BODY));
+        assert!(store.reconcile().unwrap().is_empty());
+        assert_eq!(store.live_count().unwrap(), 1);
+    }
+
+    #[test_case(LEGACY, RELEASE ; "plain")]
+    #[test_case("Ops/Release.md", "ops/release.md" ; "nested")]
+    fn reconcile_retires_the_old_spelling_once(old: &str, new: &str) {
+        let fixture = fixture();
+        fixture.put(old, BODY, 0);
+        let store = &fixture.store;
+        let note = JournalChange::Note {
+            name: old.to_owned(),
+            body: BODY.to_owned(),
+            created_ms: now_ms(),
+            provenance: Provenance::default(),
+        };
+        store
+            .journal()
+            .append(SCOPE, note, &session(), || Ok(()))
+            .unwrap();
+        assert_eq!(store.reconcile().unwrap().len(), 2);
+        assert!(store.reconcile().unwrap().is_empty());
+        assert_eq!(store.live_count().unwrap(), 1);
+        assert!(store.journal().live(SCOPE, old).unwrap().is_none());
+        assert_eq!(
+            store.journal().live(SCOPE, new).unwrap().unwrap().body,
+            BODY
+        );
+        assert_eq!(store.listing().unwrap().unwrap()[0].name, new);
+        store.forget(old).unwrap();
+        assert_eq!(store.file(new).unwrap(), None);
     }
 
     #[test]
@@ -2162,6 +2238,8 @@ mod tests {
         assert_eq!(fs::read_to_string(fixture.dir.join(TARGET)).unwrap(), BODY);
     }
 
+    #[test_case("Ops/Release.MD", Ok("ops/release.md") ; "each_part")]
+    #[test_case("Ä/Änderung.md", Ok("ä/änderung.md") ; "unicode")]
     #[test_case("a.md", Ok("a.md") ; "plain")]
     #[test_case("./dir/./a.md", Ok("dir/a.md") ; "current_dir_parts_dropped")]
     #[test_case("", Err(NAME_REQUIRED) ; "empty")]

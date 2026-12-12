@@ -49,6 +49,7 @@ use crate::types::{MemoryHit, MemoryLine, MemoryNote, MemoryOrigin, MemoryOutput
 
 pub const DESCRIPTION: &str = "Persistent memory across sessions, kept in collections. `local` is this project's own memory and stays on this machine. A shared collection reaches the projects it shows in and every machine that syncs it. The main session's system prompt lists the collections this session sees, then carries their notes as one-line summaries, oldest first. `view` shows that list and one collection's view as it stands now.
 
+- Caudra saves note names and folders in lowercase. `Ops/Release.md` and `ops/release.md` name the same note.
 - Save non-obvious knowledge: gotchas and their fixes, decisions and why, where things live, commands that work.
 - Name the `collection` whose description fits the note. Facts true only on this machine stay in `local`, the default.
 - When a fact changes, rewrite the existing note under its name instead of adding a near-duplicate. That also brings it back to the recent end of the view.
@@ -1552,18 +1553,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_write_and_a_delete_name_the_entries_they_made() {
+    #[test_case(NOTE ; "canonical")]
+    #[test_case("A.MD" ; "uppercase")]
+    fn a_write_and_a_delete_name_the_entries_they_made(path: &str) {
         let notes = fixture();
 
         assert_eq!(
-            notes.text(write_input(NOTE, BODY)).unwrap(),
+            notes.text(write_input(path, BODY)).unwrap(),
             format!("wrote {NOTE} (entry 0)")
         );
         assert_eq!(fs::read_to_string(notes.dir.join(NOTE)).unwrap(), BODY);
         assert_eq!(
             notes
-                .text(json!({ "command": "delete", "path": NOTE }))
+                .text(json!({ "command": "delete", "path": path }))
                 .unwrap(),
             format!("deleted {NOTE} (entry 1; {KEPT_VERSIONS})")
         );
