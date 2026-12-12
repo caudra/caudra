@@ -1139,6 +1139,7 @@ dependencies = [
  "workcell-git",
  "workcell-syntax-runtime",
  "workspace-hack",
+ "zip",
 ]
 
 [[package]]

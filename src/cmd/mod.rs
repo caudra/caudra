@@ -791,6 +791,10 @@ pub fn dispatch(
                 McpAction::Logout { server } => subcmd::mcp_logout(&server, &storage)?,
             }
         }
+        #[cfg(windows)]
+        Some(Command::Update { rollback: true, .. }) => {
+            update::rollback().map_err(|e| color_eyre::eyre::eyre!("{e}"))?;
+        }
         Some(Command::Update {
             channel,
             show_script,

@@ -622,13 +622,17 @@ caudra rollback
 
 `auto` follows stable releases from a stable build and both previews and stable releases from a preview build. After installing a final release, `auto` follows stable releases. Choose `preview` explicitly to keep receiving previews of future versions. `stable` never selects a prerelease. Ordinary updates never downgrade.
 
-On Unix, `update` names the release it moves to and installs it without asking. It downloads the release archive with a progress bar that shows size, speed, and time left. The archive must match the release SHA-256 manifest before the current version is saved. If the download fails, the installer downloads the archive itself. When the installation directory is not writable, the installer runs through `sudo`, which may ask for your password. `--show-script` prints the checksum-verified installer first and asks before running it, and `-y` answers that question with yes. The installer receives the exact selected tag and verifies the archive checksum again before extraction. The previous binary and its license bundle are saved together for `rollback`. Rollback restores files, not migrations to session data or configuration.
+`update` names the release and installs it without asking. A progress bar shows the download size, speed, and time left. Caudra checks the archive against the release SHA-256 manifest before saving the previous binary and its license bundle for `caudra rollback`. Rollback does not undo changes to session data or configuration. If you installed Caudra with Nix, Homebrew, or Cargo, use that package manager to update or roll back.
+
+On Windows, Caudra replaces the running `caudra.exe` in place. You need write access to the installation directory and its license bundle. `caudra update --rollback` also restores the previous version. In the terminal UI, `/update` restarts Caudra on the same tabs unless you started it with `--ephemeral`.
+
+On Unix, the installer receives the exact selected tag and checks the archive again before extraction. It downloads the archive itself if the first download fails. When the installation directory is not writable, the installer runs through `sudo`, which may ask for your password.
+
+`--show-script` prints the checksum-verified installer and asks before updating. `-y` answers yes. On Windows, Caudra shows the PowerShell installer for reference and installs the release without running it.
 
 Patch releases, such as 0.2.1 after 0.2.0, never upgrade session data or configuration. You can update and roll back freely between patches of one minor version, and different patches of it can run at the same time. A minor release, such as 0.3.0, may upgrade them. Its release notes then say so, name the backup it saves, and name the versions that can no longer read the upgraded data. Previews upgrade data whenever they need to, so returning from a preview to a stable release means restoring that backup.
 
-On Windows, `update` saves the verified PowerShell installer without asking and prints an exact command. With `--show-script`, it prints the installer and asks before saving it. Close all Caudra processes before running the command. Preparing that command does not install the update. In-process `rollback` is unsupported on Windows. Close Caudra and run the installer with the previous release tag instead. Recognized Nix, Homebrew, and Cargo installations must be updated or rolled back through their package manager.
-
-Set `CAUDRA_INSTALL_DIR` to override the destination. Release checksums detect corruption relative to the published manifest. They do not protect against a compromised release publisher.
+On Unix, set `CAUDRA_INSTALL_DIR` to override the destination. On Windows, unset it or point it at the directory that contains the running binary. Release checksums detect corruption relative to the published manifest. They do not protect against a compromised release publisher.
 
 ### `caudra acp`
 

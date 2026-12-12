@@ -26,6 +26,8 @@ use std::io::{self, IsTerminal};
 #[cfg(unix)]
 use std::panic;
 use std::process::ExitCode;
+#[cfg(windows)]
+use std::process::exit;
 use std::time::Duration;
 
 use caudra_agent::code::graph::engine as graph_engine;
@@ -45,7 +47,7 @@ use clap::error::ErrorKind;
 use mimalloc::MiMalloc;
 
 use cli::Cli;
-use cmd::HeldToExit;
+use cmd::{Finish, HeldToExit};
 use startup::Startup;
 
 /// How long a final telemetry export may take before caudra stops waiting.
@@ -90,7 +92,13 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     let code = exit::skip_handlers(run_until_stdout_closes());
     #[cfg(not(unix))]
-    let code = run();
+    let code = match run() {
+        Finish::Exit(code) => code,
+        #[cfg(windows)]
+        Finish::Restart(restart) => exit(cmd::restart(restart)),
+        #[cfg(not(windows))]
+        Finish::Restart(restart) => cmd::restart(restart),
+    };
     code
 }
 
@@ -98,7 +106,11 @@ fn main() -> ExitCode {
 /// a closed stdout ends the process like any other exit.
 #[cfg(unix)]
 fn run_until_stdout_closes() -> ExitCode {
-    panic::catch_unwind(run).unwrap_or_else(|payload| {
+    panic::catch_unwind(|| match run() {
+        Finish::Exit(code) => code,
+        Finish::Restart(restart) => cmd::restart(restart),
+    })
+    .unwrap_or_else(|payload| {
         broken_pipe::exit_code(&*payload).unwrap_or_else(|| panic::resume_unwind(payload))
     })
 }
@@ -120,7 +132,9 @@ fn terminal_holder_command() -> Option<ExitCode> {
 
 /// Every exit runs through this return so command guards drop normally; a
 /// `process::exit` deeper in the tree would skip them.
-fn run() -> ExitCode {
+fn run() -> Finish {
+    #[cfg(windows)]
+    update::cleanup_previous();
     color_eyre::install().ok();
     #[cfg(unix)]
     broken_pipe::install_quiet_hook();
@@ -133,7 +147,7 @@ fn run() -> ExitCode {
         .map_or(FeatureFlags::NONE, |startup| startup.features);
     let cli = match Cli::parse_for(features) {
         Ok(cli) => cli,
-        Err(err) => return report_parse_error(&err),
+        Err(err) => return report_parse_error(&err).into(),
     };
     CommandLine {
         no_rtk: cli.no_rtk,
@@ -150,15 +164,12 @@ fn run() -> ExitCode {
     caudra_storage::log::flush_blocking(LOG_FLUSH_TIMEOUT);
     let finish = result.unwrap_or_else(|e| {
         print_error(&e);
-        cmd::Finish::Exit(ExitCode::FAILURE)
+        Finish::Exit(ExitCode::FAILURE)
     });
     // Last, so what a command left running keeps its state until the
     // process has nothing else to do.
     drop(held);
-    match finish {
-        cmd::Finish::Exit(code) => code,
-        cmd::Finish::Restart(restart) => cmd::restart(restart),
-    }
+    finish
 }
 
 fn report_parse_error(err: &clap::Error) -> ExitCode {
