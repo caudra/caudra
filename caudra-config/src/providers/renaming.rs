@@ -28,10 +28,11 @@ pub struct GlobalConfigRenamed {
 
 impl ProvidersFile {
     /// Moves `[from]`, its accounts and switching with it, to `[to]` where it
-    /// stands, and `from` in the provider order to `to`. `key_env` is written
-    /// as the provider's `api_key_env` when it names none, for a key read
-    /// from the variable its old slug implied. False when the file has no
-    /// `[from]`, as after the same rename.
+    /// stands, its own `default_model` from `from/<model>` to `to/<model>`,
+    /// and `from` in the provider order to `to`. `key_env` is written as the
+    /// provider's `api_key_env` when it names none, for a key read from the
+    /// variable its old slug implied. False when the file has no `[from]`,
+    /// as after the same rename.
     pub fn rename_provider(
         &mut self,
         from: &str,
@@ -41,16 +42,32 @@ impl ProvidersFile {
         let Some(mut def) = self.config.providers.remove(from) else {
             return Ok(false);
         };
+        let respec = |model: &str| {
+            model
+                .strip_prefix(&prefix(from))
+                .map(|model| format!("{}{model}", prefix(to)))
+        };
         let table = self.document.as_table_mut();
         if let Some((key, mut item)) = table.remove_entry(from) {
-            if let Some(env) = key_env
-                && def.api_key_env.is_none()
-                && let Some(provider) = item.as_table_like_mut()
-            {
-                set_value(provider, API_KEY_ENV_KEY, Value::from(env));
-                def.api_key_env = Some(env.to_owned());
+            if let Some(provider) = item.as_table_like_mut() {
+                if let Some(env) = key_env
+                    && def.api_key_env.is_none()
+                {
+                    set_value(provider, API_KEY_ENV_KEY, Value::from(env));
+                    def.api_key_env = Some(env.to_owned());
+                }
+                if let Some(model) = provider
+                    .get(DEFAULT_MODEL_KEY)
+                    .and_then(Item::as_str)
+                    .and_then(respec)
+                {
+                    set_value(provider, DEFAULT_MODEL_KEY, Value::from(model));
+                }
             }
             table.insert_formatted(&renamed_key(&key, to), item);
+        }
+        if let Some(model) = def.default_model.as_deref().and_then(respec) {
+            def.default_model = Some(model);
         }
         self.config.providers.insert(to.to_owned(), def);
         let order = self.provider_order();
@@ -174,6 +191,7 @@ base_url = "https://openai.example/v1"
 [ninfer-4090]
 base_url = "http://4090.lan/v1" # lan only
 protocol = "openai"
+default_model = "ninfer-4090/qwen3" # pinned
 
 # fast pace
 [ninfer-4090.switching]
@@ -240,6 +258,8 @@ enabled = false
             .collect();
         assert_eq!(accounts, ["home", "work"]);
         assert!(def.switching.is_some());
+        assert_eq!(def.default_model.as_deref(), Some("ninfer/qwen3"));
+        assert!(rendered.contains("# pinned"), "{rendered}");
         assert_eq!(reparsed.provider_order(), [TO, OTHER]);
         assert!(reparsed.get(FROM).is_none());
         let (zai, renamed) = (
