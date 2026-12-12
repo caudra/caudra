@@ -137,7 +137,6 @@ use crate::{
     event::{filter::EventFilter, internal::InternalEvent},
 };
 use std::fmt::{self, Display};
-#[cfg(unix)]
 use std::io;
 use std::time::Duration;
 
@@ -190,7 +189,6 @@ pub fn poll(timeout: Duration) -> std::io::Result<bool> {
     internal::poll(Some(timeout), &EventFilter)
 }
 
-#[cfg(unix)]
 pub fn query_program_status(timeout: Duration) -> io::Result<bool> {
     internal::query_program_status(timeout)
 }
