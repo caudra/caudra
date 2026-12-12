@@ -480,6 +480,23 @@ jobs:
       - run: cargo clippy --locked --all --tests -- -D warnings
       - run: cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings
       - run: make build ARGS=--locked
+      - name: Run the built caudra.exe
+        timeout-minutes: 1
+        run: |
+          version=$(target/debug/caudra.exe --version)
+          echo "$version"
+          [[ $version == "caudra "* ]]
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Test the crates that run on Windows
+        timeout-minutes: 45
+        run: >-
+          cargo nextest run --locked --no-fail-fast --lib
+          -p caudra-config -p caudra-files -p caudra-storage -p workcell-output-filter
+      - name: Run code through the JavaScript runtime
+        timeout-minutes: 15
+        run: cargo nextest run --locked -p caudra-workcell --test js_runtime
 
   ci-pass:
     name: CI
