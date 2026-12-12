@@ -367,22 +367,6 @@ fn main_only_commands_still_run_from_the_main_composer() {
 
     assert!(actions.iter().any(|a| matches!(a, Action::Compact)));
 }
-#[test_case("/peers", Feature::AgentMessaging; "peers")]
-#[test_case("/messages", Feature::AgentMessaging; "messages")]
-#[test_case("/topics", Feature::AgentMessaging; "topics")]
-#[test_case("/groups", Feature::AgentMessaging; "groups")]
-#[test_case("/hooks", Feature::Hooks; "hooks")]
-fn a_command_whose_experiment_is_off_names_the_switch(command: &str, feature: Feature) {
-    let mut app = test_app();
-    app.features = FeatureFlags::all().without(feature);
-    let expected = FeatureDisabled(feature).to_string();
-
-    assert!(app.execute_command(cmd(command), 0).is_empty());
-    assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
-    assert_eq!(app.run_cmdline(command, 0).err(), Some(expected));
-    assert!(!app.peer_manager.is_open());
-    assert_eq!(app.permissions.mode(), PermissionMode::Ask);
-}
 
 #[test_case("/peers", |actions| matches!(actions, [Action::ListPeers]); "sessions")]
 #[test_case("/messages", |actions| matches!(actions, [Action::PeerMessages(args)] if args.is_empty()); "held")]

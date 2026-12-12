@@ -526,10 +526,6 @@
       "truncated": false
     }
   },
-  "off": {
-    "error": "Graph documents are experimental and off on the running server. Set `graphs = true` under [experimental] in the global caudra.toml, then restart Caudra.",
-    "reason": "graphs_disabled"
-  },
   "queue": {
     "page": {
       "items": [

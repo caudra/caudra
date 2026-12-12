@@ -586,10 +586,10 @@ mod tests {
 
     fn access(host: Option<PeerHost>) -> Access {
         Access {
-            messaging: Some(Messaging {
+            messaging: Messaging {
                 host,
                 config: Default::default(),
-            }),
+            },
             ..Access::default()
         }
     }

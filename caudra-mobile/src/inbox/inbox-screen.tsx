@@ -3,7 +3,7 @@ import { useIsFocused } from "expo-router"
 import { ActivityIndicator, Text, View } from "react-native"
 
 import type { Decision, HeldReview, InboxItem, PausedWork, WorkAction } from "@/inbox/api"
-import { EMPTY_INBOX, HELD_DECIDED, itemKey, MESSAGING_OFF, NO_COMMISSIONS, recipient, sections, senderName, why, WORK_REVIEWED } from "@/inbox/model"
+import { EMPTY_INBOX, HELD_DECIDED, itemKey, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, recipient, sections, senderName, why, WORK_REVIEWED } from "@/inbox/model"
 import type { Said } from "@/headless/use-control"
 import { failureText, useApp } from "@/store"
 import { Buttons } from "~/asks/controls"
@@ -133,7 +133,7 @@ export function Inbox() {
       {error && <Notice tone="danger" text={error} />}
       {said && <Notice testID="inbox-said" tone={said.failed ? "danger" : "success"} text={said.text} />}
       {listing === null && !error && <View className="flex-row items-center gap-2"><ActivityIndicator /><Text className="text-muted-foreground">{READING_INBOX}</Text></View>}
-      {listing?.kind === "off" && <EmptyState testID="inbox-off" icon={icons.inbox} text={MESSAGING_OFF} />}
+      {listing?.kind === "unavailable" && <EmptyState testID="inbox-unavailable" icon={icons.inbox} text={MESSAGING_UNAVAILABLE} />}
       {listing?.kind === "listed" && listing.items.length === 0 && <EmptyState testID="inbox-none" icon={icons.inbox} text={EMPTY_INBOX} />}
       {!groups.length && more}
     </SectionScroll>

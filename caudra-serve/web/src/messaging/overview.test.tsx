@@ -142,7 +142,7 @@ test.each([
 
 test("an inbox with more pages unread counts with a plus", () => {
   expect(inboxCounts({ ...LISTING, next: 5 })).toEqual({ decisions: 2 + MORE_COMMISSIONS, problems: 1, partial: true })
-  expect(inboxCounts({ kind: "off" })).toBeNull()
+  expect(inboxCounts({ kind: "unavailable" })).toBeNull()
 })
 
 test("paused mail says why nothing moves", () => {

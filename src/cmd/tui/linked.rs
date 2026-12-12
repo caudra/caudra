@@ -7,7 +7,7 @@ use caudra_acp::{AcpHost, AcpParams, TabParams};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::worktree::Backend;
-use caudra_config::{Config, Feature};
+use caudra_config::Config;
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
     AcpConnector, AttachError, CloseCode, HostSessions, Instance, LimitDefaults, LinkError,
@@ -297,8 +297,7 @@ fn connect(
         Arc::clone(host) as Arc<dyn HostSessions>,
     )
     .browsing(config.agent.browser.clone(), paths::cache_dir()?)
-    .with_code_intel(config.agent.code_intel.clone())
-    .with_graphs(config.agent.features.enabled(Feature::Graphs));
+    .with_code_intel(config.agent.code_intel.clone());
     Ok(LinkedProcess::tui(
         store,
         NodeParts {

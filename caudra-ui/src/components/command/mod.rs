@@ -1939,7 +1939,6 @@ mod tests {
     use caudra_agent::mcp::completing_stub_session;
     use caudra_agent::mcp::resources::ResourceLists;
     use caudra_agent::{McpPromptArg, McpSnapshot};
-    use caudra_config::Feature;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use test_case::test_case;
 
@@ -1962,30 +1961,11 @@ mod tests {
         p
     }
 
-    #[test_case("/peers", Feature::AgentMessaging; "peers")]
-    #[test_case("/messages", Feature::AgentMessaging; "messages")]
-    #[test_case("/topics", Feature::AgentMessaging; "topics")]
-    #[test_case("/groups", Feature::AgentMessaging; "groups")]
-    #[test_case("/hooks", Feature::Hooks; "hooks")]
-    fn a_command_is_absent_until_its_experiment_is_on(name: &str, feature: Feature) {
-        let mut off = synced_with(name, FeatureFlags::all().without(feature));
-        assert!(off.rows(false).iter().all(|row| row.name != name));
-        assert_eq!(off.resolve(name), None);
-        assert!(off.confirm().is_none_or(|command| command.name != name));
-        assert_eq!(
-            disabled_feature(name, FeatureFlags::all().without(feature)),
-            Some(feature)
-        );
-
-        let mut on = synced_with(name, FeatureFlags::NONE.with(feature));
-        assert!(on.rows(false).iter().any(|row| row.name == name));
-        assert_eq!(on.resolve(name).as_deref(), Some(name));
-        assert_eq!(
-            disabled_feature(name, FeatureFlags::NONE.with(feature)),
-            None
-        );
-    }
-
+    #[test_case("/peers"; "peers")]
+    #[test_case("/messages"; "messages")]
+    #[test_case("/topics"; "topics")]
+    #[test_case("/groups"; "groups")]
+    #[test_case("/hooks"; "hooks")]
     #[test_case("/memory"; "memory")]
     #[test_case("/learn"; "learn")]
     #[test_case("/auto"; "auto")]

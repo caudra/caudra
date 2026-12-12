@@ -26,7 +26,7 @@ use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::session::control::{HookControl, HookFuture, SessionControl};
 use caudra_agent::session::{ObservedSession, RunningHooks};
-use caudra_config::{Feature, ToolKey};
+use caudra_config::ToolKey;
 use caudra_hooks::event::{
     GoalView, HeldWork, InputKind, PausedWork, SessionStatus, SessionView, StartedBy, TurnOutcome,
     WorkView,
@@ -300,8 +300,7 @@ impl App {
         self.hook_link.groups = groups;
     }
 
-    /// Messaging is off: the session takes work from no group and holds or paused none it could
-    /// still report on.
+    /// Without a peer registration the session has no group work to report.
     pub(crate) fn clear_hook_peer_facts(&mut self) {
         self.hook_link.groups.clear();
         self.hook_link.work = WorkView::default();
@@ -563,9 +562,6 @@ impl App {
     /// Opens the modal on the mirror, selecting `focus` when it names a hook. Opening shows the
     /// failures the chip counted.
     pub(super) fn open_hooks_modal(&mut self, focus: Option<&str>) {
-        if self.refuse_disabled(Feature::Hooks) {
-            return;
-        }
         let Some(booted) = self.served_hooks().map(Served::booted) else {
             self.flash(UNAVAILABLE_MSG.into());
             return;

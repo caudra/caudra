@@ -443,10 +443,10 @@ pub(super) fn routing_mail(host: Option<PeerHost>) -> Rig {
 
 pub(super) fn messaging(host: Option<PeerHost>) -> Access {
     Access {
-        messaging: Some(Messaging {
+        messaging: Messaging {
             host,
             config: Default::default(),
-        }),
+        },
         ..Access::default()
     }
 }

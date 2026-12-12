@@ -1,14 +1,12 @@
 //! A spec as the runtime arms it: the registered data, its validated header and its digest,
-//! refused when this frontend cannot observe one of its triggers or a feature it needs is off.
+//! refused when this frontend cannot observe one of its triggers.
 
-use caudra_config::{Feature, FeatureFlags};
-use caudra_hooks::meta::{HookMeta, META_VARIABLE, Trigger, TriggerKind};
+use caudra_hooks::meta::{HookMeta, META_VARIABLE, TriggerKind};
 use caudra_hooks::request::HookError;
 use caudra_hooks::spec::{HookAction, HookKind, HookSpec};
 
 pub const UNAVAILABLE_IN_SDK: &str = "is unavailable in SDK sessions";
 pub const NAME_MISMATCH: &str = "the hook is armed under another name than its meta.name";
-const NEEDS_FEATURE: &str = "needs";
 /// The triggers an SDK session cannot serve: it shows no prompt for `needs_input` to wait on,
 /// and its hooks take no peer messages or group work.
 const SDK_REFUSED_TRIGGERS: [(TriggerKind, &str); 4] = [
@@ -34,13 +32,8 @@ pub struct HookEntry {
 }
 
 impl HookEntry {
-    /// Validates `spec` as hook `name` for a session on `frontend` with `features`.
-    pub fn check(
-        name: &str,
-        spec: HookSpec,
-        features: FeatureFlags,
-        frontend: Frontend,
-    ) -> Result<Self, HookError> {
+    /// Validates `spec` as hook `name` for a session on `frontend`.
+    pub fn check(name: &str, spec: HookSpec, frontend: Frontend) -> Result<Self, HookError> {
         let invalid = |reason: String| HookError::Invalid {
             name: name.to_owned(),
             reason,
@@ -52,7 +45,6 @@ impl HookEntry {
                 meta.name
             )));
         }
-        check_features(&meta, features).map_err(invalid)?;
         check_frontend(&meta, frontend).map_err(invalid)?;
         Ok(Self {
             digest: spec.digest(),
@@ -72,29 +64,6 @@ impl HookEntry {
             HookAction::Prompt(_) => None,
         }
     }
-}
-
-pub fn needed_features(meta: &HookMeta) -> Vec<Feature> {
-    let messaging = meta.triggers.iter().any(|trigger| {
-        matches!(
-            trigger,
-            Trigger::MessageReceived(_)
-                | Trigger::WorkFinished { .. }
-                | Trigger::CommissionFinished { .. }
-        )
-    });
-    messaging
-        .then_some(Feature::AgentMessaging)
-        .into_iter()
-        .collect()
-}
-
-/// Refuses a hook that uses messaging while that feature is turned off.
-fn check_features(meta: &HookMeta, features: FeatureFlags) -> Result<(), String> {
-    needed_features(meta)
-        .into_iter()
-        .find(|&feature| !features.enabled(feature))
-        .map_or(Ok(()), |feature| Err(format!("{NEEDS_FEATURE} {feature}")))
 }
 
 /// Refuses, in an SDK session, a hook that needs what only the TUI serves, naming what.
@@ -140,13 +109,12 @@ mod tests {
     #[test_case(Frontend::Sdk, "needs_input" => false; "sdk_refuses_needs_input")]
     #[test_case(Frontend::Sdk, "idle" => true; "sdk_serves_idle")]
     fn a_frontend_arms_only_what_it_observes(frontend: Frontend, trigger: &str) -> bool {
-        HookEntry::check(NAME, prompt(trigger), FeatureFlags::all(), frontend).is_ok()
+        HookEntry::check(NAME, prompt(trigger), frontend).is_ok()
     }
 
     #[test]
     fn a_hook_arms_only_under_its_own_name() {
-        let error = HookEntry::check("other", prompt("idle"), FeatureFlags::all(), Frontend::Tui)
-            .unwrap_err();
+        let error = HookEntry::check("other", prompt("idle"), Frontend::Tui).unwrap_err();
 
         assert!(error.to_string().contains(NAME_MISMATCH), "{error}");
     }

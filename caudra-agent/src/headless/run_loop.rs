@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
-use caudra_config::{Feature, ModelPolicy, SnapshotsConfig};
+use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_hooks::event::StartedBy;
 use caudra_hooks::request::{OutboxClaim, SessionSignal};
 use caudra_hooks::snapshot::SettleBlocker;
@@ -507,29 +507,18 @@ pub(super) async fn spawn_prepared_session(
     // The mode a goal's check-in starts in once its wait is over, when no
     // prompt set the session's mode since it was resumed.
     let wait_fallback = autopilot_fallback.clone().or_else(|| {
-        params
-            .hooks
-            .as_ref()
-            .filter(|_| params.config.features.enabled(Feature::Hooks))
-            .map(|hooks| {
-                (
-                    routed_mode(&mode_route, Arc::clone(&hooks.mode)),
-                    hooks.fast,
-                )
-            })
+        params.hooks.as_ref().map(|hooks| {
+            (
+                routed_mode(&mode_route, Arc::clone(&hooks.mode)),
+                hooks.fast,
+            )
+        })
     });
     let permissions = session_permissions(&mut params, &mut store, autopilot.as_ref())?;
     let hook_launch = params
         .hooks
         .take()
-        .filter(|_| params.config.features.enabled(Feature::Hooks))
-        .map(|hook| {
-            HookLaunch::new(
-                hook,
-                &params,
-                Arc::clone(&permissions) as Arc<dyn HookRules>,
-            )
-        });
+        .map(|hook| HookLaunch::new(hook, Arc::clone(&permissions) as Arc<dyn HookRules>));
     let pending_hooks = hook_launch.as_ref().map(|launch| {
         PendingHooks::new(
             launch.clone(),
@@ -2352,10 +2341,11 @@ impl RunLoop {
                 (NextInput::Stop, None)
             },
             futures_lite::future::or(async { (plan_settled.await, None) }, async {
-                // What follows a run reaches the runtime after the run's end does.
+                // What follows a run reaches the runtime after the run's end does. A run the
+                // client announced before this loop claimed its prompt is not one to wait out.
                 if let Some(hooks) = &hooks {
                     until_due(
-                        || !hooks.shared.running(),
+                        || !hooks.shared.running() || Some(hooks.shared.last_run()) != *last_run,
                         goal_deferral,
                         goal,
                         background.as_ref(),
@@ -3832,8 +3822,7 @@ mod tests {
     #[cfg(unix)]
     use caudra_config::MessagingConfig;
     use caudra_config::{
-        CODE_TOOL_NAME, Effect, FeatureFlags, HooksConfig, PermissionRule, ResumeInterrupted,
-        ToolKey,
+        CODE_TOOL_NAME, Effect, HooksConfig, PermissionRule, ResumeInterrupted, ToolKey,
     };
     use caudra_hooks::event::EventDetail;
     use caudra_hooks::limits::ROLLING_WINDOW_MS;
@@ -8387,27 +8376,6 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
-    const UNMESSAGED_PEER: &str = "a session that cannot message must register no peer";
-
-    #[cfg(unix)]
-    #[test]
-    fn a_session_without_messaging_registers_no_peer() {
-        smol::block_on(async {
-            let (_directory, host, _cwd) = messaging_host();
-            let mut session = TestSession {
-                peer_host: Some(Arc::clone(&host)),
-                ..TestSession::new(false)
-            };
-            session.features = session.features.without(Feature::AgentMessaging);
-            let handle = session.spawn().await;
-            let registered = handle.peer().current().is_some();
-            shutdown_interactive(handle).await;
-
-            assert!(!registered, "{UNMESSAGED_PEER}");
-        });
-    }
-
     /// The servers a session moved to: the ones its host starts for the new directory.
     #[test]
     fn a_local_cd_starts_the_mcp_servers_of_the_new_directory() {
@@ -9624,7 +9592,7 @@ mod tests {
             install(Arc::new(HookListRunner(replies)));
             let automated = AutomatedSession::new();
             let session = &automated.session;
-            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&session.registry).unwrap();
             let handle = automated.spawn(HooksConfig::default()).await;
             assert!(handle.tool_names.iter().any(|name| name == CODE_TOOL_NAME));
             let (responses, rx) = flume::unbounded();
@@ -9720,7 +9688,7 @@ mod tests {
             permission_rules: rules,
             ..TestSession::new(false)
         };
-        crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&session.registry).unwrap();
         (session, raises)
     }
 
@@ -10123,7 +10091,7 @@ mod tests {
                 seed_store: Some(seed),
                 ..TestSession::new(false)
             };
-            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&session.registry).unwrap();
             let (responses, rx) = flume::unbounded();
             *session.provider.responses.lock().unwrap() = Some(rx);
             responses
@@ -15423,11 +15391,7 @@ mod tests {
             let cwd = directory.path().canonicalize().unwrap();
             let host = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
             let registry = ToolRegistry::default();
-            crate::tools::native::register(
-                &registry,
-                FeatureFlags::NONE.with(Feature::AgentMessaging),
-            )
-            .unwrap();
+            crate::tools::native::register(&registry).unwrap();
             let session = TestSession {
                 registry: Arc::new(registry),
                 peer_host: Some(Arc::clone(&host)),

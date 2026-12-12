@@ -22,7 +22,7 @@ use caudra_agent::session::peer_steward::PeerNotice;
 use caudra_agent::session::persist::SaveAcknowledgment;
 use caudra_agent::session::scheduler::AutomaticInput;
 use caudra_agent::worktree::counterpart;
-use caudra_config::{Feature, InboundPolicy};
+use caudra_config::InboundPolicy;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionLease};
@@ -274,10 +274,9 @@ impl PeerRegistration {
                 mode: config.features.content_screening.clone(),
             }
         });
-        let messaging = app.features.enabled(Feature::AgentMessaging);
         self.setup = Some(Load::start(generation, async move {
             let facts = SetupFacts {
-                messaging,
+                messaging: true,
                 mail_service: None,
                 hub: reaching.await,
                 screening,
@@ -484,7 +483,7 @@ impl SessionRuntime {
             .is_some_and(|peer| peer.session.has_pending())
     }
 
-    /// The session's `@name`, absent while messaging is off.
+    /// The session's `@name`, if registered.
     pub(super) fn messaging_name(&self) -> Option<String> {
         self.peer
             .as_ref()
@@ -493,7 +492,7 @@ impl SessionRuntime {
     }
 
     /// Hands the hooks the consumer groups the registration has now and the paused work once
-    /// the history changed; neither while messaging is off. Version polls go out every
+    /// the history changed. Version polls go out every
     /// `HISTORY_POLL`, off the loop.
     pub(super) fn sync_peer_facts(&mut self) {
         let Some(peer) = &mut self.peer else {
@@ -870,12 +869,6 @@ impl EventLoop<'_> {
     }
 
     fn peer_command_ready(&mut self, index: usize) -> bool {
-        if self.sessions[index]
-            .app
-            .refuse_disabled(Feature::AgentMessaging)
-        {
-            return false;
-        }
         let _ = self.sync_peers();
         if self.sessions[index].peer.is_none() {
             self.sessions[index].app.flash(UNAVAILABLE.into());
@@ -985,10 +978,7 @@ impl EventLoop<'_> {
 
     pub(super) fn peer_messages(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
-            let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
-                runtime.peer_notice(MESSAGES_HELP.into());
-            }
+            self.sessions[index].peer_notice(MESSAGES_HELP.into());
             return;
         }
         if !self.peer_command_ready(index) {
@@ -1032,10 +1022,7 @@ impl EventLoop<'_> {
 
     pub(super) fn peer_topics(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
-            let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
-                runtime.peer_notice(TOPICS_HELP.into());
-            }
+            self.sessions[index].peer_notice(TOPICS_HELP.into());
             return;
         }
         let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
@@ -1087,10 +1074,7 @@ impl EventLoop<'_> {
 
     pub(super) fn peer_groups(&mut self, index: usize, args: &str) {
         if args.trim() == HELP_ARG {
-            let runtime = &mut self.sessions[index];
-            if !runtime.app.refuse_disabled(Feature::AgentMessaging) {
-                runtime.peer_notice(GROUPS_HELP.into());
-            }
+            self.sessions[index].peer_notice(GROUPS_HELP.into());
             return;
         }
         if !self.peer_command_ready(index) {
@@ -4382,7 +4366,6 @@ mod tests {
         use std::sync::Arc;
 
         use caudra_agent::peers::PeerHost;
-        use caudra_config::{Feature, FeatureFlags};
 
         use super::super::super::tests::idle_runtime_configured;
 
@@ -4399,7 +4382,6 @@ mod tests {
                 Arc::new(PeerHost::start_in(directory.path().into(), Arc::default()).unwrap());
 
             let (runtime, _ctx) = idle_runtime_configured(|ctx| {
-                ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
                 ctx.peer_host = Some(Arc::clone(&host));
             });
 

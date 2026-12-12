@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test"
 import { z } from "zod"
 import { testNodeId } from "@/test/ids"
-import { WorkbenchError, workbenchClient } from "@/workbench/client"
-import { graphClient, graphsOff } from "./client"
+import { workbenchClient } from "@/workbench/client"
+import { graphClient } from "./client"
 import {
-  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, GRAPHS_OFF_REASON, hitsSchema, outlineSchema, queueSchema, recordsSchema,
+  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, hitsSchema, outlineSchema, queueSchema, recordsSchema,
   reviewedSchema, revisionsSchema, routesSchema, rowsSchema,
 } from "./schema"
 
@@ -14,17 +14,16 @@ const NODE = testNodeId("node")
 const PATH = "people.cgraph"
 const REVISION = "2222222222222222222222222222222222222222"
 const TARGET = { path: PATH, revision: REVISION }
-const OFF_STATUS = 409
 const SHA256 = "4".repeat(64)
 
 type Call = { path: string; init?: RequestInit }
 
-/** A graph client whose every request answers `reply` with `status`, and the requests it sent. */
-function recording(reply: unknown, status = 200) {
+/** A graph client whose every request answers `reply`, and the requests it sent. */
+function recording(reply: unknown) {
   const calls: Call[] = []
   const client = graphClient(workbenchClient("tree", {
     node: NODE, token: () => "device",
-    fetch: async (path, init) => { calls.push({ path, init }); return Response.json(reply, { status }) },
+    fetch: async (path, init) => { calls.push({ path, init }); return Response.json(reply) },
   }))
   return { client, calls }
 }
@@ -94,15 +93,6 @@ test("revisions read a page of the file's history", async () => {
   const url = new URL(calls[0].path, "https://hub.example")
   expect(url.pathname).toEndWith("/worktrees/tree/graph/revisions")
   expect(Object.fromEntries(url.searchParams)).toEqual({ path: PATH, offset: "50", limit: "25" })
-})
-
-test("a server with graphs off refuses with a reason the tab can act on", async () => {
-  const { client } = recording(golden.off, OFF_STATUS)
-  const refused = await client.outline({ path: PATH }).catch((error: unknown) => error)
-  expect(refused).toBeInstanceOf(WorkbenchError)
-  expect((refused as WorkbenchError).reason).toBe(GRAPHS_OFF_REASON)
-  expect(graphsOff(refused)).toBe(true)
-  expect(graphsOff(new WorkbenchError(OFF_STATUS, "busy"))).toBe(false)
 })
 
 test("a cancelled read passes its signal through", async () => {

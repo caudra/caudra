@@ -68,8 +68,8 @@ test("the directory includes every page even when discovery would stop", async (
   expect(hub.getState().messaging.data?.participants).toHaveLength(2)
 })
 
-test("the hub with messaging disabled does not look like an empty fleet", async () => {
+test("a hub without messaging does not look like an empty fleet", async () => {
   const hub = store(async () => Response.json({ reason: "mail_unavailable" }, { status: 503 }))
   await hub.getState().refreshMessaging()
-  expect(hub.getState().messaging.off).toBe(true)
+  expect(hub.getState().messaging.unavailable).toBe(true)
 })

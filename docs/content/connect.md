@@ -1,6 +1,6 @@
 ---
 title: "Connect"
-description: "Reach your Caudra web server and link nodes to it from anywhere through a relay that sees only encrypted traffic (experimental)."
+description: "Reach your Caudra web server and link nodes to it from anywhere through a relay that sees only encrypted traffic."
 ---
 
 `caudra connect` gives a running [`caudra serve`](/docs/serve/) an HTTPS address of its own, such as `https://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net`, that works from anywhere. Browsers sign in there, and [linked nodes and TUIs](/docs/serve/#linked-processes-experimental) reach the server there when they are away from its network. The server opens one connection out to a relay, and the relay sends each client down it. So it works behind NAT and firewalls, with no VPN and no inbound port.
@@ -13,19 +13,6 @@ flowchart LR
   N[Node or TUI] -->|link| R
   R -->|tunnel| S[caudra serve]
 ```
-
-Connect is experimental and off by default.
-
-## Turn it on
-
-Set `connect` under `[experimental]` in the global `caudra.toml`:
-
-```toml
-[experimental]
-connect = true
-```
-
-`caudra connect` refuses to run until it is on. Restart `caudra serve` after you turn on `connect`, because a running server keeps the switches it started with and answers that connect is off. See [Experimental features](/docs/configuration/#experimental-features).
 
 ## Set up
 

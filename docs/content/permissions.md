@@ -44,7 +44,7 @@ A user-created fork starts with no conversation grants and no inherited explicit
 
 ## Agent messages {#cross-session-messages}
 
-[Agent messaging](/docs/messaging/) needs the global experimental opt-in in every participating process. Tool permission rules cannot enable it. `messaging.send` and `messaging.publish` in the [`code`](/docs/code/#modules) tool are side effects subject to outgoing authorization. They ask, and rules match them, as the `send_message` and `publish_message` tools that run them. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
+The [agent messaging](/docs/messaging/) calls `messaging.send` and `messaging.publish` in the [`code`](/docs/code/#modules) tool are side effects subject to outgoing authorization. They ask, and rules match them, as the `send_message` and `publish_message` tools that run them. Rules can treat them differently, because one publication can reach many sessions and wake each of them. ReadOnly sessions cannot send or publish. Plan sessions ask before either unless [YOLO mode](#yolo-mode) is on.
 
 Receiving has a separate policy under `[agent.messaging]`:
 

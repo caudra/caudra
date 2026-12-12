@@ -7,7 +7,6 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::Feature;
 use caudra_files::fs::confined;
 use caudra_hooks::host::DeliveryMode;
 use caudra_hooks::meta::MAX_SOURCE_BYTES;
@@ -35,8 +34,6 @@ use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
 use crate::tools::native::typst::{WhenUnsettled, ask, filesystem_intent};
 use crate::tools::{ToolAudience, ToolContext, ToolFailure};
 
-pub const EXPERIMENT_OFF: &str =
-    "hooks are off: set `[experimental] hooks = true` in the global caudra.toml to use them";
 pub const NO_RUNTIME: &str = "hooks are unavailable: this session has no hook runtime, which only a saved session's main agent has";
 const ARM: &str = "arm";
 const LIST: &str = "list";
@@ -354,9 +351,6 @@ pub static DOC: ModuleDoc = ModuleDoc {
 
 /// This session's hooks when its runtime runs, or why a call cannot reach them.
 pub fn module(ctx: &ToolContext) -> Arc<dyn HostModule> {
-    if !ctx.config.features.enabled(Feature::Hooks) {
-        return Arc::new(AbsentModule::new(&DOC, EXPERIMENT_OFF));
-    }
     let handle = ctx
         .session_id
         .as_ref()
@@ -827,8 +821,8 @@ mod tests {
     #[cfg(unix)]
     use caudra_config::ToolKey;
     use caudra_config::{
-        DEFAULT_HOOK_MAX_PER_HOUR, DEFAULT_HOOK_TURNS_PER_HOUR, Effect, FeatureFlags,
-        PermissionRule, PermissionsConfig,
+        DEFAULT_HOOK_MAX_PER_HOUR, DEFAULT_HOOK_TURNS_PER_HOUR, Effect, PermissionRule,
+        PermissionsConfig,
     };
     use caudra_hooks::HOOKS_SKILL;
     use caudra_hooks::host::DeliveryMode;
@@ -843,9 +837,9 @@ mod tests {
     use super::project_hooks::{documented_spec, project_hook};
     use super::{
         ACTION_SHAPE, ARG_BOOL, ARG_FLOAT, ARG_INT, ARG_LIST, ARG_SHAPE, ARG_STRING, ARGS_FIELD,
-        ARM, Action, DELIVERY_KEY, DISARM, EXPERIMENT_OFF, FILE_KEY, HISTORY, ID, KIND,
-        LIMITS_FIELD, LIST, NAME_FIELD, PROMPT_KEY, SOURCE_KEY, TRIGGERS_FIELD, TYPE_FIELD,
-        declared, module, parse_action,
+        ARM, Action, DELIVERY_KEY, DISARM, FILE_KEY, HISTORY, ID, KIND, LIMITS_FIELD, LIST,
+        NAME_FIELD, PROMPT_KEY, SOURCE_KEY, TRIGGERS_FIELD, TYPE_FIELD, declared, module,
+        parse_action,
     };
     #[cfg(unix)]
     use super::{
@@ -975,7 +969,6 @@ mod tests {
             permissions.set_session_mode(Some(mode));
             let (tx, events) = flume::unbounded();
             let mut ctx = stub_ctx_with_permissions(&agent, Arc::clone(&permissions));
-            ctx.config.features = FeatureFlags::all();
             ctx.session_id = Some(fixture.session_id().into());
             ctx.event_tx = EventSender::new(tx, 0);
             ctx.answers = Some(Arc::default());
@@ -1428,12 +1421,6 @@ mod tests {
             .iter()
             .filter(|firing| firing.status == FiringStatus::Completed)
             .count()
-    }
-
-    #[test]
-    fn hooks_are_absent_while_the_experiment_is_off() {
-        let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
-        assert_eq!(module(&ctx).unavailable().as_deref(), Some(EXPERIMENT_OFF));
     }
 
     #[test_case(json!("text"), ARG_STRING ; "a_string")]

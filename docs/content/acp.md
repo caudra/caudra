@@ -191,9 +191,9 @@ When `mayMissEdits` is true, new servers always include `unreportedBy`. An empty
 
 A client that shows files in editors sets `clientCapabilities._meta["caudra/editorSaves"]: true` in `initialize`. Before a `drawing` or `sheet` call reads or writes a file, Caudra sends `_caudra/editor/save` with `{sessionId, paths, named, file}` to every connection that set the flag, whether or not it follows the calling session. A hub's connection is asked only while remote control is on and not paused, and only when its roots hold every path. `named` is the path the call names, with no link resolved, and `file` is where it leads. `paths` holds both, and the copy a `sheet` call writes when it writes one. Answer with `{}` once each editor of one of those paths has saved its edits, whether the save succeeded or not. The call waits up to 2 seconds for every connection asked, then goes on. A write still refuses to replace a version of the file that the call did not read.
 
-### App tabs (experimental)
+### App tabs {#app-tabs-experimental}
 
-A client that can show an [app's UI](/docs/apps/#app-uis) sets `clientCapabilities._meta["caudra/appsOpen"]: true` in `initialize`. When a `code` snippet calls `apps.open(name)`, Caudra sends the notification `_caudra/apps/open` with `{name}` to each connection attached to the calling session that set the flag. `apps.open` answers how many connections it reached. Caudra sends it only while `experimental.apps` is on, and only for an installed app that has a UI.
+A client that can show an [app's UI](/docs/apps/#app-uis) sets `clientCapabilities._meta["caudra/appsOpen"]: true` in `initialize`. When a `code` snippet calls `apps.open(name)`, Caudra sends the notification `_caudra/apps/open` with `{name}` to each connection attached to the calling session that set the flag. `apps.open` answers how many connections it reached. Caudra sends it only for an installed app that has a UI.
 
 ### MCP resources (experimental)
 
@@ -235,7 +235,7 @@ An ACP host can expose an existing native session through its own controller. Cl
 
 Read `_meta.caudra.features` on the session's new, load, resume, or fork response before offering a control. It lists the controls that session supports, rather than everything the ACP server knows. An unsupported control fails with `invalid_request` rather than succeeding without doing anything. A control can also be refused because the session is busy, its target ended, or its runtime is unavailable.
 
-Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `session/revert`, and `session/unrevert`. With `experimental.hooks` on, they offer `hooks` and run [hooks](/docs/hooks/) as [SDK sessions](/docs/headless/#hooks) do. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
+Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `hooks`, `session/revert`, and `session/unrevert`, and run [hooks](/docs/hooks/) as [SDK sessions](/docs/headless/#hooks) do. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
 
 Every request below takes `sessionId`. A `?` marks an optional field. Hook, goal, and autopilot actions go inside a `request` object.
 

@@ -53,7 +53,7 @@ test("changes heard while the list is unknown list it once, after the listing in
   listings[1]!([summary(APP, REVISION), summary(OTHER_APP, REVISION)])
   await settle()
   expect(listings).toHaveLength(2)
-  expect(app.getState().appsListing).toEqual({ kind: "listed", apps: [summary(APP, REVISION), summary(OTHER_APP, REVISION)] })
+  expect(app.getState().appsListing).toEqual([summary(APP, REVISION), summary(OTHER_APP, REVISION)])
 })
 
 test("a removed app leaves the list without listing it again", async () => {
@@ -66,7 +66,7 @@ test("a removed app leaves the list without listing it again", async () => {
   app.getState().hearAppChange({ app: APP, revision: null, state_clock: null })
   await settle()
   expect(listings).toHaveLength(1)
-  expect(app.getState().appsListing).toEqual({ kind: "listed", apps: [summary(OTHER_APP, REVISION)] })
+  expect(app.getState().appsListing).toEqual([summary(OTHER_APP, REVISION)])
   expect(app.getState().appChanges).toEqual({})
 })
 
@@ -79,7 +79,7 @@ test("a stream's snapshot drops the apps it lacks and lists once when one moved"
   const moved = { app: APP, revision: NEXT_REVISION, state_clock: 3 }
   app.getState().hearApps([moved])
   await settle()
-  expect(app.getState().appsListing).toEqual({ kind: "listed", apps: [summary(APP, REVISION)] })
+  expect(app.getState().appsListing).toEqual([summary(APP, REVISION)])
   expect(app.getState().appChanges).toEqual({ [APP]: moved })
   expect(listings).toHaveLength(2)
 })

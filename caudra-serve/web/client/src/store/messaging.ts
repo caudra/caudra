@@ -95,7 +95,7 @@ export type Snapshot = {
 }
 
 export type Request = <T>(path: string, body?: unknown, method?: string) => Promise<T>
-type Read = { data: Snapshot | null; error: string | null; updated: number; off: boolean }
+type Read = { data: Snapshot | null; error: string | null; updated: number; unavailable: boolean }
 type RosterPage = { participants: Participant[]; next: string | null }
 type Setup = { facts: { hub: { status?: { agents: { agent: string; wakeable: boolean; reason?: string }[] } } } }
 export type MessagingState = {
@@ -105,7 +105,7 @@ export type MessagingState = {
   watchMessaging: (signal: AbortSignal) => Promise<void>
 }
 
-const initial: Read = { data: null, error: null, updated: 0, off: false }
+const initial: Read = { data: null, error: null, updated: 0, unavailable: false }
 
 export function createMessagingSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], MessagingState> {
   return (set, get) => {
@@ -146,11 +146,11 @@ export function createMessagingSlice(fetch: Fetch, storage: TokenStorage): State
           }
         }
         const data = { ...snapshot, agents, topics: [...topics.values()] }
-        set({ messaging: { data, updated: Date.now(), off: false, error: null } })
+        set({ messaging: { data, updated: Date.now(), unavailable: false, error: null } })
       } catch (error) {
         if (ticket !== generation) return
-        const off = error instanceof Refused && error.status === UNAVAILABLE && error.message.includes("mail_unavailable")
-        set({ messaging: off ? { ...initial, off } : { ...get().messaging, error: String(error) } })
+        const unavailable = error instanceof Refused && error.status === UNAVAILABLE && error.message.includes("mail_unavailable")
+        set({ messaging: unavailable ? { ...initial, unavailable } : { ...get().messaging, error: String(error) } })
       }
     }
 

@@ -180,7 +180,6 @@ fn cell_hit(inner: Rect, index: usize, rows: usize, cell_w: usize, width: usize)
 mod tests {
     use super::*;
     use crate::components::keybindings::{KeybindContext, leader_chords};
-    use caudra_config::FeatureFlags;
     use crossterm::event::{KeyModifiers, MouseButton};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -205,7 +204,7 @@ mod tests {
     const OUTSIDE_KEPT: &str = "a press off the panel cancels the chord, and one on it does not";
 
     fn chords() -> Vec<LeaderChord> {
-        leader_chords(&[KeybindContext::General], FeatureFlags::all())
+        leader_chords(&[KeybindContext::General])
     }
 
     fn armed(delay: Duration) -> WhichKey {

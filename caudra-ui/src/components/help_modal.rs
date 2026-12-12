@@ -13,7 +13,6 @@ use crate::theme::{self, Theme};
 use std::borrow::Cow;
 use std::ops::Range;
 
-use caudra_config::FeatureFlags;
 use caudra_grab::grab_scope;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
@@ -128,13 +127,12 @@ pub struct HelpModal {
     query_focused: bool,
 }
 
-/// Every section the reference lists while `features` are on, in the order
-/// the contexts are declared, each parent followed by its children.
-fn sections(features: FeatureFlags) -> Vec<Section> {
+/// Sections in declaration order, each parent followed by its children.
+fn sections() -> Vec<Section> {
     let rows = |context: KeybindContext| -> Vec<(KeyLabel, &'static str)> {
         KEYBINDS
             .iter()
-            .filter(|kb| kb.context == context && kb.is_visible(features))
+            .filter(|kb| kb.context == context)
             .map(|kb| (kb.label, kb.description))
             .collect()
     };
@@ -143,9 +141,7 @@ fn sections(features: FeatureFlags) -> Vec<Section> {
         rows: rows(context),
     };
     let mut sections = Vec::new();
-    for context in all_contexts().filter(|context| {
-        context.parent().is_none() && context.feature().is_none_or(|f| features.enabled(f))
-    }) {
+    for context in all_contexts().filter(|context| context.parent().is_none()) {
         sections.push(section(context));
         sections.extend(
             all_contexts()
@@ -570,14 +566,14 @@ impl HelpModal {
         footer
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect, features: FeatureFlags) -> Rect {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         if !self.open {
             return Rect::default();
         }
         grab_scope!("help_modal", area);
         let theme = theme::current();
 
-        let lines = reference(&sections(features), &terms(&self.query.text()), &theme);
+        let lines = reference(&sections(), &terms(&self.query.text()), &theme);
 
         let modal = Modal {
             title: TITLE,
@@ -918,7 +914,7 @@ mod tests {
 
     fn reference_text(terms: &[String]) -> Vec<String> {
         let theme = theme::current();
-        reference(&sections(FeatureFlags::all()), terms, &theme)
+        reference(&sections(), terms, &theme)
             .iter()
             .map(|line| {
                 line.spans
@@ -942,7 +938,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, TERMINAL_HEIGHT)).unwrap();
         terminal
             .draw(|f| {
-                modal.view(f, f.area(), FeatureFlags::all());
+                modal.view(f, f.area());
             })
             .unwrap();
         terminal.backend().buffer().clone()

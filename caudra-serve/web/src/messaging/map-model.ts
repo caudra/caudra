@@ -284,7 +284,7 @@ function shape(data: Snapshot, view: RoutingView, all: Map<string, MapNode>, edg
     const id = machineId(machine.node)
     const inside = byMachine.get(machine.node) ?? []
     const open = expanded(machine.node) && inside.length > 0
-    const state = [!machine.online && "offline", !machine.mail && "mail off", !open && counted(inside.length, "session", "sessions")].filter(Boolean).join(" · ")
+    const state = [!machine.online && "offline", !machine.mail && "mail unavailable", !open && counted(inside.length, "session", "sessions")].filter(Boolean).join(" · ")
     result.push({
       id, kind: "machine", label: machine.machine, status: state, tone: machine.online ? "default" : "warn", ref: machine.node, collapsed: inside.length ? !open : undefined,
       details: [

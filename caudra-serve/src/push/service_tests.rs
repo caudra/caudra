@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, to_bytes};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use caudra_config::PushConfig;
 use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_storage::id::SessionId;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState};
@@ -40,10 +39,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::TEST_PUSH_PATH;
 use super::api::{
-    FOLLOW_PATH, FOLLOWS_PATH, MISSED_PATH, NEWER_FOLLOW, NOT_A_DEVICE, PUSH_DISABLED,
-    PUSH_UNAVAILABLE, PushOff, PushStatus, SELF_PUSH_PATH, TEST_BODY, TEST_URL, TOO_MANY_FOLLOWS,
-    TestOutcome, TestReceipt, UNKNOWN_SESSION, UNREADABLE_PROBE, UNREADABLE_SUBSCRIPTION,
-    VAPID_PATH,
+    FOLLOW_PATH, FOLLOWS_PATH, MISSED_PATH, NEWER_FOLLOW, NOT_A_DEVICE, PUSH_UNAVAILABLE,
+    PushStatus, SELF_PUSH_PATH, TEST_BODY, TEST_URL, TOO_MANY_FOLLOWS, TestOutcome, TestReceipt,
+    UNKNOWN_SESSION, UNREADABLE_PROBE, UNREADABLE_SUBSCRIPTION, VAPID_PATH,
 };
 use super::encryption::tests::{UNCOMPRESSED_POINT, open};
 use super::encryption::{AUTH_BYTES, PUBLIC_KEY_BYTES};
@@ -110,7 +108,6 @@ const NEVER_FORGOTTEN: &str = "the gone subscription was kept";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const REASON_FIELD: &str = "reason";
 const MESSAGE_FIELD: &str = "message";
-const DISABLED_REASON: &str = "disabled";
 const UNAVAILABLE_REASON: &str = "unavailable";
 const LIVE_FIELD: &str = "live";
 const LIVE_SCHEMA: u32 = 1;
@@ -276,7 +273,6 @@ impl PushService {
 
     fn access(&self) -> Access {
         Access {
-            push: Some(PushConfig::default()),
             push_roots: Some(self.roots.clone()),
             ..Access::default()
         }
@@ -674,19 +670,15 @@ fn push_vapid_key_is_an_uncompressed_point() {
     assert_eq!(key[0], UNCOMPRESSED_POINT);
 }
 
-#[test_case(Method::GET, VAPID_PATH, PushOff::Disabled ; "vapid_disabled")]
-#[test_case(Method::PUT, SELF_PUSH_PATH, PushOff::Disabled ; "subscribe_disabled")]
-#[test_case(Method::POST, TEST_PUSH_PATH, PushOff::Disabled ; "test_push_disabled")]
-#[test_case(Method::DELETE, SELF_PUSH_PATH, PushOff::Disabled ; "unsubscribe_disabled")]
-#[test_case(Method::GET, FOLLOWS_PATH, PushOff::Disabled ; "follows_disabled")]
-#[test_case(Method::PUT, FOLLOW_PATH, PushOff::Disabled ; "follow_disabled")]
-#[test_case(Method::DELETE, FOLLOW_PATH, PushOff::Disabled ; "unfollow_disabled")]
-#[test_case(Method::GET, MISSED_PATH, PushOff::Disabled ; "missed_disabled")]
-#[test_case(Method::GET, MISSED_PATH, PushOff::Unavailable ; "missed_unavailable")]
-#[test_case(Method::GET, VAPID_PATH, PushOff::Unavailable ; "vapid_unavailable")]
-#[test_case(Method::PUT, SELF_PUSH_PATH, PushOff::Unavailable ; "subscribe_unavailable")]
-#[test_case(Method::DELETE, SELF_PUSH_PATH, PushOff::Unavailable ; "unsubscribe_unavailable")]
-fn push_routes_answer_off(method: Method, path: &str, off: PushOff) {
+#[test_case(Method::GET, VAPID_PATH ; "vapid")]
+#[test_case(Method::PUT, SELF_PUSH_PATH ; "subscribe")]
+#[test_case(Method::POST, TEST_PUSH_PATH ; "test_push")]
+#[test_case(Method::DELETE, SELF_PUSH_PATH ; "unsubscribe")]
+#[test_case(Method::GET, FOLLOWS_PATH ; "follows")]
+#[test_case(Method::PUT, FOLLOW_PATH ; "follow")]
+#[test_case(Method::DELETE, FOLLOW_PATH ; "unfollow")]
+#[test_case(Method::GET, MISSED_PATH ; "missed")]
+fn push_routes_answer_unavailable(method: Method, path: &str) {
     let server = TestServer::start();
     let token = server.device_token();
     let keys = server
@@ -694,20 +686,9 @@ fn push_routes_answer_off(method: Method, path: &str, off: PushOff) {
         .persistent_path()
         .join(SERVE_DIRECTORY)
         .join(KEY_DIRECTORY);
-    let (server, reason, message) = match off {
-        PushOff::Disabled => (server, DISABLED_REASON, PUSH_DISABLED),
-        PushOff::Unavailable => {
-            fs::write(&keys, GARBLED).unwrap();
-            (
-                server.restart_with_access(Access {
-                    push: Some(PushConfig::default()),
-                    ..Access::default()
-                }),
-                UNAVAILABLE_REASON,
-                PUSH_UNAVAILABLE,
-            )
-        }
-    };
+    fs::remove_dir_all(&keys).unwrap();
+    fs::write(&keys, GARBLED).unwrap();
+    let server = server.restart();
 
     let reply = server.send(method, path, |request| {
         request
@@ -720,13 +701,10 @@ fn push_routes_answer_off(method: Method, path: &str, off: PushOff) {
     assert_eq!(
         serde_json::from_str::<Value>(&reply.body).unwrap(),
         json!({
-            REASON_FIELD: reason,
-            MESSAGE_FIELD: message,
+            REASON_FIELD: UNAVAILABLE_REASON,
+            MESSAGE_FIELD: PUSH_UNAVAILABLE,
         })
     );
-    if matches!(off, PushOff::Disabled) {
-        assert!(!keys.exists());
-    }
 }
 
 fn fixed_clock() -> Timestamp {

@@ -2437,7 +2437,6 @@ mod tests {
         DoneReason, EventSender, History, HistorySnapshot, OpenTurn, StoredSession, SubagentEnd,
         SubagentHistoryStore, SubagentInfo, ToolAccounting, record_tool_call,
     };
-    use caudra_config::FeatureFlags;
     use caudra_hooks::meta::TriggerKind;
     use caudra_hooks::snapshot::{FiringStatus, FiringSummary};
     use caudra_link::todos::TodoSummary;
@@ -5031,7 +5030,7 @@ mod tests {
         smol::block_on(async {
             let mut test = TestServer::with_session();
             let other = test.add_session();
-            native::register(&test.session().runtime.registry, FeatureFlags::all()).unwrap();
+            native::register(&test.session().runtime.registry).unwrap();
             // Each pump stays fed, so none ends and settles its call mid-test.
             let mut feeds = Vec::new();
             // `other` is the schema default, so the wire omits it.

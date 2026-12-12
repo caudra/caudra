@@ -623,7 +623,6 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use caudra_browser::agent::AgentReply;
-    use caudra_config::FeatureFlags;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -670,9 +669,8 @@ mod tests {
             let dir = TempDir::new().unwrap();
             let root = dir.path().canonicalize().unwrap();
             fs::write(root.join(DECK), DECK_FILE).unwrap();
-            let mut ctx = stub_ctx_in(&root, Vec::new());
-            ctx.config.features = FeatureFlags::all();
-            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            let ctx = stub_ctx_in(&root, Vec::new());
+            crate::tools::native::register(&ctx.registry).unwrap();
             Self {
                 _dir: dir,
                 root,

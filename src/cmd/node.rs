@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_agent::worktree::Backend;
-use caudra_config::Feature;
 #[cfg(unix)]
 use caudra_serve::TerminalHolders;
 use caudra_serve::{
@@ -95,7 +94,6 @@ pub fn run(
     }
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
     let served = acp::prepare(None, cli, storage, setup::MODE_NODE, started)?;
-    let graphs = cli.startup.features.enabled(Feature::Graphs);
     let (
         parts,
         ServedGuards {
@@ -103,7 +101,7 @@ pub fn run(
             logging,
             library: _library,
         },
-    ) = match node_parts(&store, served, roots, hubs, name, graphs)? {
+    ) = match node_parts(&store, served, roots, hubs, name)? {
         Ok(prepared) => prepared,
         Err(error) => return Ok(failed(&error).into()),
     };
@@ -244,7 +242,6 @@ fn node_parts(
     roots: Vec<PathBuf>,
     hubs: Vec<String>,
     name: Option<NodeLabel>,
-    graphs: bool,
 ) -> Result<Result<(NodeParts, ServedGuards), NodeError>> {
     let Served {
         params,
@@ -286,8 +283,7 @@ fn node_parts(
         browser,
         paths::cache_dir().context("resolve the cache directory")?,
     )
-    .with_code_intel(code_intel)
-    .with_graphs(graphs);
+    .with_code_intel(code_intel);
     #[cfg(unix)]
     let projects = projects.holding_terminals(TerminalHolders::of_node(&storage));
     let parts = NodeParts {

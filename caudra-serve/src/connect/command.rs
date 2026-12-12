@@ -16,7 +16,6 @@ use super::transparency::{MAX_ENTRIES, TransparencyStatus};
 use super::{
     Connect, ConnectLink, ConnectRefusal, ConnectState, ConnectStatus, ENABLE_ANSWER_WITHIN,
     HTTPS_SCHEME, ROTATE_ANSWER_WITHIN, ROTATION_OFF, ROTATION_WITHOUT_ADDRESS, RelayNetwork,
-    UNAVAILABLE,
 };
 use crate::client::Client;
 use crate::instance::{REQUEST_TIMEOUT, Running};
@@ -139,7 +138,7 @@ pub fn connect_location_change(
         Some(running) => {
             Client::new()?.connect(&running.record, Method::GET, CONNECT_PATH, REQUEST_TIMEOUT)?
         }
-        None => Connect::new(Some(config), RelayNetwork::from_env(), state, None).status(),
+        None => Connect::new(config, RelayNetwork::from_env(), state, None).status(),
     };
     if !status.hosted && location.is_some_and(|location| *location != LocationChoice::Auto) {
         return Err(ServeError::ConnectRefused {
@@ -259,7 +258,6 @@ pub fn connect_rotation_preview(running: &Running) -> Result<String, ServeError>
         .map_err(refused)?;
     let reason = match (&status.suspended, status.state, &status.host) {
         (Some(_), _, _) => status_lines(&status),
-        (None, ConnectState::Unavailable, _) => UNAVAILABLE.trim_end().to_owned(),
         (None, ConnectState::Off, _) => ROTATION_OFF.to_owned(),
         (None, _, None) => ROTATION_WITHOUT_ADDRESS.to_owned(),
         (None, _, Some(host)) => {
@@ -320,7 +318,7 @@ pub fn connect_forget(
             })
             .map_err(refused);
     }
-    let connect = Connect::new(Some(config), RelayNetwork::from_env(), state, None);
+    let connect = Connect::new(config, RelayNetwork::from_env(), state, None);
     Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -426,7 +424,6 @@ fn status_lines(status: &ConnectStatus) -> String {
         })
         .unwrap_or_default();
     let mut lines = match status.state {
-        ConnectState::Unavailable => UNAVAILABLE.trim_end().to_owned(),
         ConnectState::Off => "caudra connect is off.".to_owned(),
         ConnectState::Registering => format!("caudra connect is registering with {relay}."),
         ConnectState::Connecting if status.host.is_none() => {
@@ -1293,7 +1290,7 @@ mod tests {
         let saved = load();
         assert!(!saved.enabled);
         let restarted = Arc::new(Connect::new(
-            Some(saved),
+            saved,
             RelayNetwork::default(),
             state.path(),
             None,

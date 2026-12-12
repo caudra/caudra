@@ -7,8 +7,8 @@ export const INBOX_PATH = "/api/inbox"
 export const INBOX_EVENTS_PATH = "/api/inbox/events"
 export const INBOX_EVENT = "inbox"
 export const COMMISSIONS_PATH = "/api/commissions"
-/** What a hub with messaging off answers, and what a hub without an inbox does. */
-const MESSAGING_OFF_STATUSES = [404, 503]
+/** A hub may lack an inbox or fail to start its mail router. */
+const MESSAGING_UNAVAILABLE_STATUSES = [404, 503]
 const MAIL_UNAVAILABLE = "mail_unavailable"
 export const ITEM_NOT_FOUND = "inbox_item_not_found"
 export const STALE_REVIEW = "stale_review"
@@ -31,7 +31,7 @@ const REASONS: Record<string, string> = {
   [STALE_REVIEW]: STALE_TEXT,
   [HOLDER_UNREACHABLE]: UNREACHABLE_TEXT,
   [DECISION_REFUSED]: "The recipient's inbound policy refused the decision.",
-  [MAIL_UNAVAILABLE]: "Messaging is off on the hub, or the hub could not read its queue.",
+  [MAIL_UNAVAILABLE]: "The hub could not read its message queue.",
   [COMMISSION_NOT_FOUND]: "The hub no longer has this commission.",
   [REVISION_CONFLICT]: CHANGED_TEXT,
   [WRONG_STATE]: "The commission moved on, so this no longer applies to it.",
@@ -213,8 +213,7 @@ export type PausedWork = z.infer<typeof pausedWorkSchema>
 /** What the owner does with paused work: hand it to the group again, or give up on it. */
 export type WorkAction = "retry" | "cancel"
 
-/** The hub routes no mail, so it has no inbox. */
-export class MessagingOff extends Error {}
+export class MessagingUnavailable extends Error {}
 
 /** A refusal the hub explained, keeping its reason. */
 export class InboxRefused extends Error {
@@ -269,8 +268,8 @@ function explained(refused: Refused, reasons: Record<string, string>): Error {
   return Object.hasOwn(reasons, said.reason) ? new InboxRefused(said.reason, reasons[said.reason]) : refused
 }
 
-/** The hub's inbox, as the signed-in browser. Listing throws `MessagingOff`
- * when the hub has none. */
+/** The hub's inbox, as the signed-in browser. Listing throws `MessagingUnavailable`
+ * when the hub cannot serve the inbox. */
 export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
   const signed = signedIn(fetch, storage)
   async function send(path: string, init?: RequestInit, listing = false, reasons = REASONS): Promise<Response> {
@@ -278,7 +277,7 @@ export function inboxApi(fetch: Fetch, storage: TokenStorage): InboxApi {
       return await signed(path, init)
     } catch (error) {
       if (!(error instanceof Refused)) throw error
-      if (listing && MESSAGING_OFF_STATUSES.includes(error.status)) throw new MessagingOff(error.message)
+      if (listing && MESSAGING_UNAVAILABLE_STATUSES.includes(error.status)) throw new MessagingUnavailable(error.message)
       throw explained(error, reasons)
     }
   }

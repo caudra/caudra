@@ -3,7 +3,6 @@ mod hook_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use caudra_config::{Feature, FeatureFlags};
     use caudra_hooks::host::{ActionKind, DeliveryMode};
     use caudra_hooks::request::{HookRequest, HookResponse};
     use caudra_hooks::snapshot::{ActionStatus, ArmOrigin};
@@ -69,7 +68,7 @@ mod hook_tests {
         )
     }
 
-    /// An agent of the fixture's session with hooks on, run as `audience` under the tool
+    /// An agent of the fixture's session, run as `audience` under the tool
     /// call `root`, which a subagent or a task has.
     fn session_agent<'h>(
         provider: impl Provider + 'static,
@@ -80,7 +79,6 @@ mod hook_tests {
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         make_agent_configured(provider, history, |params| {
             params.session_id = Some(fixture.session_id().into());
-            params.config.features = FeatureFlags::NONE.with(Feature::Hooks);
             params.config.generate_titles = false;
             params.audience = audience;
             params.root_tool_use_id = root.map(str::to_owned);
@@ -164,9 +162,8 @@ mod hook_tests {
         }
     }
 
-    #[test_case(true; "enabled")]
-    #[test_case(false; "feature_off")]
-    fn hook_reminder_reaches_the_next_model_request(enabled: bool) {
+    #[test]
+    fn hook_reminder_reaches_the_next_model_request() {
         smol::block_on(async {
             let fixture = HookFixture::default();
             fixture.script(GUIDE, IDLE, "");
@@ -185,11 +182,6 @@ mod hook_tests {
                 let (mut agent, _events) =
                     make_agent_configured(provider, &mut history, |params| {
                         params.session_id = Some(fixture.session_id().into());
-                        params.config.features = if enabled {
-                            FeatureFlags::NONE.with(Feature::Hooks)
-                        } else {
-                            FeatureFlags::NONE
-                        };
                         params.config.generate_titles = false;
                     });
                 agent.run(default_input()).await.unwrap();
@@ -199,12 +191,10 @@ mod hook_tests {
                     .iter()
                     .rev()
                     .filter_map(Message::user_text)
-                    .find(|text| text.contains(HOOKS_MARKER));
-                assert_eq!(reminder.is_some(), enabled);
-                if let Some(reminder) = reminder {
-                    assert_eq!(reminder.contains(NO_ARMED), disarmed);
-                    assert!(reminder.contains(GUIDE));
-                }
+                    .find(|text| text.contains(HOOKS_MARKER))
+                    .unwrap();
+                assert_eq!(reminder.contains(NO_ARMED), disarmed);
+                assert!(reminder.contains(GUIDE));
             }
             runtime.shutdown().await;
         });

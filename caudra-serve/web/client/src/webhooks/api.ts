@@ -4,8 +4,8 @@ import { Refused, signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const TOKENS_PATH = "/api/mail/tokens"
-/** What a hub with messaging off answers, and what a hub without webhooks does. */
-const MESSAGING_OFF_STATUSES = [404, 503]
+/** A hub may lack webhooks or fail to start its mail router. */
+const MESSAGING_UNAVAILABLE_STATUSES = [404, 503]
 
 export const INVALID_TOKEN = "invalid_token"
 const TOKEN_NOT_FOUND = "token_not_found"
@@ -14,7 +14,7 @@ export const REFUSED_SETTINGS = "The hub refused these settings. Check the label
 const REASONS: Record<string, string> = {
   [INVALID_TOKEN]: REFUSED_SETTINGS,
   [TOKEN_NOT_FOUND]: "The hub has no such token, or it was revoked.",
-  [MAIL_UNAVAILABLE]: "Messaging is off on the hub, or the hub could not save the token.",
+  [MAIL_UNAVAILABLE]: "The hub could not save the webhook token.",
 }
 
 const millis = z.number().int().nonnegative()
@@ -53,8 +53,7 @@ export type TokenSettings = Pick<MailToken, "label" | "scopes" | "policy" | "rat
 export type NewMailToken = TokenSettings & { signed: boolean }
 export type TokenChange = Partial<TokenSettings>
 
-/** The hub routes no mail, so it has no webhooks to manage. */
-export class MessagingOff extends Error {}
+export class MessagingUnavailable extends Error {}
 
 export interface MailTokensApi {
   list: () => Promise<MailToken[]>
@@ -81,7 +80,7 @@ function explained(refused: Refused): Error {
 }
 
 /** The hub's webhook tokens, as the signed-in browser. Listing throws
- * `MessagingOff` when the hub has none to manage. */
+ * `MessagingUnavailable` when the hub cannot accept webhooks. */
 export function mailTokensApi(fetch: Fetch, storage: TokenStorage): MailTokensApi {
   const signed = signedIn(fetch, storage)
   async function send(path: string, init?: RequestInit): Promise<Response> {
@@ -89,7 +88,7 @@ export function mailTokensApi(fetch: Fetch, storage: TokenStorage): MailTokensAp
       return await signed(path, init)
     } catch (error) {
       if (!(error instanceof Refused)) throw error
-      if (init === undefined && MESSAGING_OFF_STATUSES.includes(error.status)) throw new MessagingOff(error.message)
+      if (init === undefined && MESSAGING_UNAVAILABLE_STATUSES.includes(error.status)) throw new MessagingUnavailable(error.message)
       throw explained(error)
     }
   }

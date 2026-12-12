@@ -2558,8 +2558,7 @@ mod tests {
 
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
     use caudra_config::{
-        DefaultEffect, Effect, Feature, FeatureFlags, PermissionRule, PermissionsConfig,
-        SHELL_SYNC_REQUIRED, ToolKey,
+        DefaultEffect, Effect, PermissionRule, PermissionsConfig, SHELL_SYNC_REQUIRED, ToolKey,
     };
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
@@ -3555,7 +3554,7 @@ mod tests {
 
     /// `task_control` returns task cards, so its commission text is screened
     /// by what the call names: a commission's `com_` id, or a list's
-    /// commissions section, and only with messaging on.
+    /// commissions section, and only when the commission tool is available.
     #[test_case(json!({"action":"status","task_id":PEER_COMMISSION}), true, Screened::Withheld; "a_commission_status")]
     #[test_case(json!({"action":"guide","task_id":PEER_COMMISSION,"message":PEER_KEY}), true, Screened::Withheld; "commission_guidance")]
     #[test_case(json!({"action":"list"}), true, Screened::Withheld; "a_list_with_commissions")]
@@ -3565,10 +3564,9 @@ mod tests {
     #[test_case(json!({"action":"list"}), false, Screened::Quiet; "a_list_without_messaging")]
     fn task_control_commission_text_is_screened(input: Value, messaging: bool, screened: Screened) {
         smol::block_on(async {
-            let (mut fixture, decisions) =
+            let (fixture, decisions) =
                 screening_fixture(TASK_CONTROL_TOOL_NAME, FeatureMode::Enforce, Some(1.0)).await;
             if messaging {
-                fixture.ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
                 fixture
                     .ctx
                     .registry
@@ -7353,7 +7351,7 @@ mod tests {
             let changes = Arc::new(FakeChanges::default());
             let mcp = crate::mcp::stub_session(&[(RECORDED_MCP, "")]);
             let mut ctx = recorded_ctx(&changes);
-            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             ctx.mcp = Some(mcp.clone());
 
             let done = run(

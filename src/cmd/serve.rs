@@ -17,7 +17,6 @@ use caudra_acp::{
 };
 use caudra_agent::mcp::McpServerSet;
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
-use caudra_config::Feature;
 #[cfg(unix)]
 use caudra_serve::TerminalHolders;
 use caudra_serve::{
@@ -509,8 +508,7 @@ pub fn run(
         browser,
         paths::cache_dir().context("resolve the cache directory")?,
     )
-    .with_code_intel(code_intel)
-    .with_graphs(cli.startup.features.enabled(Feature::Graphs));
+    .with_code_intel(code_intel);
     #[cfg(unix)]
     let projects = projects.holding_terminals(terminal_holders.clone());
     let added = env::current_dir()
@@ -523,18 +521,13 @@ pub fn run(
         allowed_origins: serve.allowed_origins,
         connect,
         connect_network: None,
-        messaging: cli
-            .startup
-            .features
-            .enabled(Feature::AgentMessaging)
-            .then(|| Messaging {
-                host: peer_host.as_deref().cloned(),
-                config: messaging,
-            }),
+        messaging: Messaging {
+            host: peer_host.as_deref().cloned(),
+            config: messaging,
+        },
         push,
         memory: true,
         restarts: relaunch.as_ref().map(Relaunch::restarts),
-        apps: cli.startup.features.enabled(Feature::Apps),
     };
     let server = instance.serve(
         SocketAddr::new(bind, port),

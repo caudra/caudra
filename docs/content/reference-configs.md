@@ -7,7 +7,7 @@ description: "Every TOML config file in full, with each key commented out and de
 
 ## caudra.toml
 
-[`caudra.toml`](/docs/configuration/) holds settings, and in the global file the [experimental] switches. Download this reference as [caudra.example.toml](/docs/caudra.example.toml).
+[`caudra.toml`](/docs/configuration/) holds settings, and in the global file the switch for Lua plugins. Download this reference as [caudra.example.toml](/docs/caudra.example.toml).
 
 ```toml
 # Every caudra.toml setting. Each one is commented out, so this file changes
@@ -32,7 +32,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 13
+version = 14
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -56,37 +56,12 @@ version = 13
 # always_thinking = <bool | string>
 
 [experimental]
-# Experimental features stay off until you turn them on, and each switch is
-# independent. Only the global caudra.toml may hold this table. Caudra reads it
-# once at startup, so a change needs a restart.
+# Lua plugins are off by default. Only the global caudra.toml may hold this
+# table. Caudra reads it once at startup, so a change needs a restart.
 
 # Turn on Lua plugins and init.lua.
 # Type: bool.
 # lua_plugins = false
-
-# Turn on agent messages.
-# Type: bool.
-# agent_messaging = false
-
-# Turn on hooks.
-# Type: bool.
-# hooks = false
-
-# Turn on `caudra connect` and its relay tunnel.
-# Type: bool.
-# connect = false
-
-# Turn on push notifications from `caudra serve` to the mobile apps.
-# Type: bool.
-# push = false
-
-# Turn on graph documents and the `graph` tool.
-# Type: bool.
-# graphs = false
-
-# Turn on apps and the `apps` module of the `code` tool.
-# Type: bool.
-# apps = false
 
 [ui]
 
@@ -511,8 +486,8 @@ version = 13
 # Inbound agent messages: `auto` accepts every agent session linked to your hub
 # and holds scripts and webhooks, `accept` also delivers scripts, `hold`
 # requires approval, `refuse` rejects messages. Project settings may only
-# tighten policy: accept < auto < hold < refuse. Needs
-# `experimental.agent_messaging`. Accepting messages can start billable turns.
+# tighten policy: accept < auto < hold < refuse. Accepting messages can start
+# billable turns.
 # Type: string.
 # inbound = "auto"
 
@@ -1423,8 +1398,7 @@ version = 13
 # index_confidence = 0.5
 
 [hooks]
-# Limits for hooks, which need `hooks = true` under [experimental]. Only the
-# global caudra.toml may hold this table.
+# Limits for hooks. Only the global caudra.toml may hold this table.
 
 # Most turns hooks may start in one session per rolling hour, shared by all of
 # its hooks.
@@ -1443,8 +1417,8 @@ version = 13
 # max_per_hour = 12
 
 [apps]
-# Limits on one call of an app's tool, which need `apps = true` under
-# [experimental]. Only the global caudra.toml may hold this table.
+# Limits on one call of an app's tool. Only the global caudra.toml may hold
+# this table.
 
 # Longest one tool call may run, in seconds, its HTTP requests included.
 # Type: u32, 1 to 600.
@@ -1565,18 +1539,17 @@ version = 13
 # Type: bool.
 # auto_local = true
 
-# The paired hub that holds this machine's experimental agent messaging mail,
-# by id or label. With several paired hubs selected and no local server
-# running, set this to choose one.
+# The paired hub that holds this machine's agent messages, by id or label. With
+# several paired hubs selected and no local server running, set this to choose
+# one.
 # Type: string. Default: the local server while `auto_local` is on and it runs,
 # otherwise the only selected paired hub.
 # mail_hub = <string>
 
 [connect]
 # Whether `caudra serve` keeps a tunnel to a relay open, so browsers and linked
-# nodes reach it from anywhere. It needs `connect = true` under [experimental].
-# Only the global caudra.toml may hold this table, and `caudra connect` writes
-# `enabled` there.
+# nodes reach it from anywhere. Only the global caudra.toml may hold this
+# table, and `caudra connect` writes `enabled` there.
 
 # Keeps a tunnel from `caudra serve` to the relay open, so browsers and linked
 # nodes reach the server from anywhere. `caudra connect` turns it on and
@@ -1614,9 +1587,9 @@ version = 13
 # relay = <string>
 
 [push]
-# Where `caudra serve` may send push notifications to the mobile apps. It needs
-# `push = true` under [experimental]. Only the global caudra.toml may hold this
-# table, and a change applies when the server starts.
+# Where `caudra serve` may send push notifications to the mobile apps. Only the
+# global caudra.toml may hold this table, and a change applies when the server
+# starts.
 
 # Lets the server push to endpoints on LAN and tailnet addresses, such as a
 # self-hosted ntfy. Loopback and link-local addresses stay refused.
@@ -1795,8 +1768,7 @@ version = 13
 # Type: boolean.
 # plugin_dev = false
 
-# Offer the builtin caudra-hooks skill for writing hooks. Needs
-# `experimental.hooks`.
+# Offer the builtin caudra-hooks skill for writing hooks.
 # Type: boolean.
 # hooks = true
 

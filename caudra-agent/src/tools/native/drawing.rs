@@ -786,7 +786,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), DrawingError> {
 
 #[cfg(test)]
 mod tests {
-    use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
+    use caudra_config::{Effect, PermissionRule, ToolKey};
     use std::future;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
@@ -840,7 +840,7 @@ mod tests {
             let root = dir.path().canonicalize().unwrap();
             let state = StateDir::from_path(root.join(STATE));
             let ctx = stub_ctx_in(&root, rules);
-            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             let session = Session {
                 store: MediaStore::new(&state),
                 versions: ctx.code.drawings().clone(),

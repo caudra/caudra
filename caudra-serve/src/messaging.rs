@@ -285,25 +285,12 @@ mod tests {
     use test_case::test_case;
 
     use super::{ACTIVITY, EVENTS, MESSAGING, PREVIEW, REVISION_CONFLICT, SEND, TOPICS};
-    use crate::{
-        Access, Messaging,
-        test_server::{Reply, TestServer},
-    };
+    use crate::test_server::{Reply, TestServer};
 
     const TOPIC: &str = "ci.failures";
     const DESCRIPTION: &str = "Failed builds";
     const TEXT: &str = "Check the latest build";
     const KEY: &str = "release-1";
-
-    fn enabled() -> TestServer {
-        TestServer::start_with_access(Access {
-            messaging: Some(Messaging {
-                host: None,
-                config: Default::default(),
-            }),
-            ..Access::default()
-        })
-    }
 
     fn post(server: &TestServer, path: &str, body: &Value) -> Reply {
         server.send(Method::POST, path, |request| {
@@ -319,19 +306,15 @@ mod tests {
     #[test_case(MESSAGING; "overview")]
     #[test_case(ACTIVITY; "history")]
     #[test_case(EVENTS; "events")]
-    fn owner_reads_require_credentials_and_enabled_messaging(path: &str) {
+    fn owner_reads_require_credentials(path: &str) {
         let server = TestServer::start();
         let unsigned = server.send(Method::GET, path, |request| request);
         assert_eq!(unsigned.status, StatusCode::UNAUTHORIZED);
-        let signed = server.send(Method::GET, path, |request| {
-            request.bearer_auth(server.device_token())
-        });
-        assert_eq!(signed.status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
     fn creating_an_empty_topic_then_archiving_it_fences_stale_edits() {
-        let server = enabled();
+        let server = TestServer::start();
         let mut edit =
             json!({"name":TOPIC, "description":DESCRIPTION, "revision":0, "archived":false});
         let saved = ok(post(&server, TOPICS, &edit));
@@ -352,7 +335,7 @@ mod tests {
 
     #[test]
     fn preview_writes_nothing_and_a_repeated_send_records_one_owner_post() {
-        let server = enabled();
+        let server = TestServer::start();
         let mut post_body = json!({"kind":"topic", "target":TOPIC, "key":KEY, "text":TEXT});
         let messages = || {
             ok(server.send(Method::GET, ACTIVITY, |request| {

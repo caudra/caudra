@@ -373,7 +373,7 @@ pub fn generate() -> String {
     .unwrap();
     writeln!(
         out,
-        "- **`/reload`**: read every config file again, run `init.lua` again, and rebuild plugins without leaving the app. It also rebuilds the tool definitions and system prompt the model sees from the current configuration. When they changed, the next request reads the whole conversation at full price, see [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Most edits apply without it, see [Hot reload](/docs/configuration/#hot-reload). The `[experimental]` switches apply from startup, so changing them needs `/restart`."
+        "- **`/reload`**: read every config file again, run `init.lua` again, and rebuild plugins without leaving the app. It also rebuilds the tool definitions and system prompt the model sees from the current configuration. When they changed, the next request reads the whole conversation at full price, see [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Most edits apply without it, see [Hot reload](/docs/configuration/#hot-reload). Changing `experimental.lua_plugins` requires `/restart`."
     )
     .unwrap();
     writeln!(

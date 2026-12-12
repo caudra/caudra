@@ -229,7 +229,7 @@ test.each([PROVIDER_ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which retu
 
 test.each([
   ["routes mail", true, NO_TOKENS],
-  ["routes no mail", false, { kind: "off" } as const],
+  ["routes no mail", false, { kind: "unavailable" } as const],
   ["has not answered", false, null],
 ])("a hub that %s offers Webhooks: %p", async (_, offered, listing) => {
   await mount("online", null, listing)

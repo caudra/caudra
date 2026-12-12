@@ -270,8 +270,7 @@ pub const MIN_STREAM_TIMEOUT_SECS: u64 = 10;
 /// Off by default: writing Caudra plugins is a niche task, and the skill's
 /// entry costs description tokens in every session that never writes one.
 pub const DEFAULT_SKILL_PLUGIN_DEV: bool = false;
-/// On by default: the skill is how the model learns to write a hook, and it
-/// stays out of the catalog until `experimental.hooks` is on.
+/// On by default: the skill is how the model learns to write a hook.
 pub const DEFAULT_SKILL_HOOKS: bool = true;
 /// On by default: questions about Caudra itself are common, the catalog entry
 /// is one line, and the pages load a section at a time only when asked for.
@@ -413,7 +412,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         max: None,
         env: None,
         choices: &[],
-        description: "Offer the builtin caudra-hooks skill for writing hooks. Needs `experimental.hooks`.",
+        description: "Offer the builtin caudra-hooks skill for writing hooks.",
         ..ConfigField::SHARED
     },
     ConfigField {
@@ -3304,7 +3303,7 @@ pub struct MessagingConfig {
         default = InboundPolicy::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Inbound agent messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.agent_messaging`. Accepting messages can start billable turns",
+        desc = "Inbound agent messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Accepting messages can start billable turns",
         choices = ["accept", "auto", "hold", "refuse"],
     )]
     pub inbound: InboundPolicy,

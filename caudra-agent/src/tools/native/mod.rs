@@ -38,7 +38,6 @@ pub mod view_image;
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::{Feature, FeatureFlags};
 use serde_json::json;
 
 use super::registry::{RegistryError, Tool, ToolEffect, ToolRegistry, ToolSource};
@@ -71,27 +70,18 @@ pub fn review_contracts() -> Vec<(String, String)> {
     .collect()
 }
 
-/// A tool whose experiment is off is never registered, so no catalog, allowlist,
-/// or batch can reach it. Project skills are read from `project`, the
-/// session's directory.
-pub fn register_in(
-    registry: &ToolRegistry,
-    features: FeatureFlags,
-    project: &Path,
-) -> Result<(), RegistryError> {
-    registry.register_many_audited(entries(skill::SkillTool::in_project(project), features))
+/// Registers the native tools with project skills from the session directory.
+pub fn register_in(registry: &ToolRegistry, project: &Path) -> Result<(), RegistryError> {
+    registry.register_many_audited(entries(skill::SkillTool::in_project(project)))
 }
 
 /// [`register_in`] with no project, for a registry that only names the tools.
-pub fn register(registry: &ToolRegistry, features: FeatureFlags) -> Result<(), RegistryError> {
-    registry.register_many_audited(entries(skill::SkillTool::global(), features))
+pub fn register(registry: &ToolRegistry) -> Result<(), RegistryError> {
+    registry.register_many_audited(entries(skill::SkillTool::global()))
 }
 
-fn entries(
-    skill: skill::SkillTool,
-    features: FeatureFlags,
-) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-    let mut entries = vec![
+fn entries(skill: skill::SkillTool) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
+    vec![
         entry(
             tool_output::ToolOutputTool,
             ToolEffect::ReadOnly,
@@ -160,49 +150,38 @@ fn entries(
             ToolEffect::Mutating,
             browser::DESCRIPTION,
         ),
-    ];
-    if features.enabled(Feature::Graphs) {
-        entries.push(entry(
-            graph::GraphTool,
+        entry(graph::GraphTool, ToolEffect::Mutating, graph::DESCRIPTION),
+        entry(
+            peers::ListSessions,
+            ToolEffect::ReadOnly,
+            peers::LIST_DESCRIPTION,
+        ),
+        entry(
+            peers::SendMessage,
             ToolEffect::Mutating,
-            graph::DESCRIPTION,
-        ));
-    }
-    if features.enabled(Feature::AgentMessaging) {
-        entries.extend([
-            entry(
-                peers::ListSessions,
-                ToolEffect::ReadOnly,
-                peers::LIST_DESCRIPTION,
-            ),
-            entry(
-                peers::SendMessage,
-                ToolEffect::Mutating,
-                peers::SEND_DESCRIPTION,
-            ),
-            entry(
-                peers::PublishMessage,
-                ToolEffect::Mutating,
-                peers::PUBLISH_DESCRIPTION,
-            ),
-            entry(
-                peers::ReadTopic,
-                ToolEffect::ReadOnly,
-                peers::READ_DESCRIPTION,
-            ),
-            entry(
-                peers::WorkAssignment,
-                ToolEffect::Mutating,
-                peers::WORK_DESCRIPTION,
-            ),
-            entry(
-                peers::CommissionTool,
-                peers::COMMISSION_EFFECT,
-                peers::COMMISSION_DESCRIPTION,
-            ),
-        ]);
-    }
-    entries
+            peers::SEND_DESCRIPTION,
+        ),
+        entry(
+            peers::PublishMessage,
+            ToolEffect::Mutating,
+            peers::PUBLISH_DESCRIPTION,
+        ),
+        entry(
+            peers::ReadTopic,
+            ToolEffect::ReadOnly,
+            peers::READ_DESCRIPTION,
+        ),
+        entry(
+            peers::WorkAssignment,
+            ToolEffect::Mutating,
+            peers::WORK_DESCRIPTION,
+        ),
+        entry(
+            peers::CommissionTool,
+            peers::COMMISSION_EFFECT,
+            peers::COMMISSION_DESCRIPTION,
+        ),
+    ]
 }
 
 /// `description` is passed separately because a tool may augment its live
@@ -252,12 +231,11 @@ pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
-    use caudra_config::{Feature, FeatureFlags, ProfileToolDefault, ProfileToolPolicy};
+    use caudra_config::{ProfileToolDefault, ProfileToolPolicy};
     use serde_json::json;
     use tempfile::{Builder, TempDir};
-    use test_case::test_case;
 
-    use super::{entries, peers, register, skill, static_description};
+    use super::{entries, register, skill, static_description};
     use crate::AgentMode;
     use crate::agent::tool_dispatch::{Emit, run};
     use crate::template::Vars;
@@ -292,7 +270,7 @@ pub(crate) mod tests {
     fn removed_document_tools_are_absent_and_refused() {
         smol::block_on(async {
             let ctx = stub_ctx(&AgentMode::Build);
-            register(&ctx.registry, FeatureFlags::all()).unwrap();
+            register(&ctx.registry).unwrap();
             for default in [ProfileToolDefault::Eager, ProfileToolDefault::Disabled] {
                 let definitions = ctx.registry.definitions_split_with_policy(
                     &Vars::new(),
@@ -356,7 +334,7 @@ pub(crate) mod tests {
     }
 
     fn every_entry() -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-        entries(skill::SkillTool::global(), FeatureFlags::all())
+        entries(skill::SkillTool::global())
     }
 
     #[test]
@@ -397,30 +375,6 @@ pub(crate) mod tests {
                 !static_description(tool.as_ref()).trim().is_empty(),
                 "{} has no description",
                 tool.name()
-            );
-        }
-    }
-
-    #[test_case(Feature::Graphs, crate::tools::native::graph::NAME; "graph")]
-    fn experimental_tool_registers_only_when_its_experiment_is_on(feature: Feature, name: &str) {
-        let registers = |features| {
-            entries(skill::SkillTool::global(), features)
-                .iter()
-                .any(|(tool, ..)| tool.name() == name)
-        };
-        assert!(!registers(FeatureFlags::all().without(feature)));
-        assert!(registers(FeatureFlags::NONE.with(feature)));
-    }
-
-    #[test_case(FeatureFlags::NONE, false; "disabled")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Hooks), false; "independent_of_hooks")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), true; "enabled")]
-    fn messaging_registers_only_when_its_experiment_is_on(features: FeatureFlags, enabled: bool) {
-        let entries = entries(skill::SkillTool::global(), features);
-        for name in peers::TOOL_NAMES {
-            assert_eq!(
-                entries.iter().any(|(tool, ..)| tool.name() == *name),
-                enabled
             );
         }
     }

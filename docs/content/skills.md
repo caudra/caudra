@@ -101,7 +101,7 @@ To edit a machine's own skills, profiles, and commands from the browser, use its
 
 ## The builtins
 
-Each builtin skill has an entry in the `skill` tool's list, and a `SKILL.md` of the same name in any of your directories replaces it. `caudra-hooks` and `caudra-plugin-dev` also need their [experimental feature](/docs/configuration/#experimental-features). Your own Markdown skills need no experimental switch.
+Each builtin skill has an entry in the `skill` tool's list, and a `SKILL.md` of the same name in any of your directories replaces it. `caudra-plugin-dev` also needs its [experimental feature](/docs/configuration/#experimental-features). Your own Markdown skills need no experimental switch.
 
 ### caudra-docs
 
@@ -149,7 +149,7 @@ Caudra's test suite runs every complete example in the skill through the `drawin
 
 ### caudra-hooks
 
-It needs `experimental.hooks`. With hooks on, it is on by default. It is the authoring guide for hooks: prompts or short TypeScript handlers that a session runs on a schedule or when it goes idle, needs input, finishes a goal, or receives a message. It covers the spec that `hooks.arm()` takes, every event, the functions a handler calls, the limits, and how arming follows your permissions. Its page `caudra-hooks/hooks.d.ts` holds the declarations a handler compiles against. Caudra's test suite arms the guide's handler example, so the example cannot drift from the handler functions.
+It is on by default. It is the authoring guide for hooks: prompts or short TypeScript handlers that a session runs on a schedule or when it goes idle, needs input, finishes a goal, or receives a message. It covers the spec that `hooks.arm()` takes, every event, the functions a handler calls, the limits, and how arming follows your permissions. Its page `caudra-hooks/hooks.d.ts` holds the declarations a handler compiles against. Caudra's test suite arms the guide's handler example, so the example cannot drift from the handler functions.
 
 A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
 
@@ -293,7 +293,7 @@ Caudra translates the skills and adapts them to how it works:
 - A skill names a kind of tool, such as the CRM, the calendar or the data warehouse, rather than a product. It uses the [MCP server](/docs/mcp/) of that kind you connected, works from files you give it when none is connected, and says which kinds of tool it used.
 - Your [permission rules](/docs/permissions/) decide which calls run. When one is refused, the skill turns the change into a checklist or text you can apply yourself, and never retries it through another tool.
 - Briefs, dashboards and other pages a skill shows beside the chat go to the web UI's Artifacts panel through `render.html`, or into an `.html` file without it. Workbooks are `.xlsx` files built with `sheet`, with live formulas.
-- A skill that offers to run on a schedule, such as a Monday brief, arms a [hook](/docs/hooks/) that sends its command. That needs `experimental.hooks`, and the hook runs only while Caudra has the session open.
+- A skill that offers to run on a schedule, such as a Monday brief, arms a [hook](/docs/hooks/) that sends its command. The hook runs only while Caudra has the session open.
 - A skill's Python scripts, such as those of `bio-research/scvi-tools`, are written to the scratch directory and run there. A missing package is installed only after you agree, into a virtual environment in the scratch directory.
 
 Each builtin has a switch under `plugins.skill`:
@@ -312,4 +312,4 @@ slide_decks = true
 typst = false
 ```
 
-`hooks` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `slide_decks = false` removes the `slide-decks` skill, and the `drawing` calls keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `docs`, `hooks`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.
+`plugin_dev` has no effect while Lua plugins are off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `slide_decks = false` removes the `slide-decks` skill, and the `drawing` calls keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `docs`, `hooks`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.

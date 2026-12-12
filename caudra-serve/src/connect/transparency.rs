@@ -1016,7 +1016,12 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let state = private_state();
-            let connect = Connect::new(None, RelayNetwork::default(), state.path(), None);
+            let connect = Connect::new(
+                ConnectConfig::default(),
+                RelayNetwork::default(),
+                state.path(),
+                None,
+            );
             let fixture = Self {
                 state,
                 connect,
@@ -1102,14 +1107,9 @@ mod tests {
                 http3: true,
                 direct: false,
             };
-            Connect::new(
-                Some(config),
-                RelayNetwork::default(),
-                self.state.path(),
-                None,
-            )
-            .status()
-            .transparency
+            Connect::new(config, RelayNetwork::default(), self.state.path(), None)
+                .status()
+                .transparency
         }
     }
 

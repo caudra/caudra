@@ -8,7 +8,7 @@ Settings go in `caudra.toml`. It has two places, and both are optional:
 - **Global**: `~/.config/caudra/caudra.toml`
 - **Project**: `.caudra/caudra.toml` (relative to your working directory)
 
-When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental switches](#experimental-features), which apply from startup.
+When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental Lua setting](#experimental-features), which applies at startup.
 
 In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
 
@@ -27,7 +27,7 @@ Settings apply in this order, and each layer overrides the ones before it:
 
 | File | Scope | Holds | Kept separate because | Reference |
 |------|-------|-------|-----------------------|-----------|
-| [`caudra.toml`](/docs/configuration/) | global, project | settings, and in the global file the [experimental] switches | It is the main file, and only you write it | [`caudra config example caudra`](/docs/reference-configs/#caudra-toml) |
+| [`caudra.toml`](/docs/configuration/) | global, project | settings, and in the global file the switch for Lua plugins | It is the main file, and only you write it | [`caudra config example caudra`](/docs/reference-configs/#caudra-toml) |
 | [`permissions.toml`](/docs/permissions/#toml-policy) | global, project | permission rules for tools and MCP servers | It has its own error rule: a file that fails to load denies every tool call | [`caudra config example permissions`](/docs/reference-configs/#permissions-toml) |
 | [`mcp.toml`](/docs/mcp/) | global, project | MCP servers | Caudra writes it when `/mcp` turns a server on or off, and it starts processes | [`caudra config example mcp`](/docs/reference-configs/#mcp-toml) |
 | [`providers.toml`](/docs/providers/#providers-toml) | global | model providers, their models, and their accounts | `caudra auth login` and `caudra auth logout` write it, and it can hold API keys | [`caudra config example providers`](/docs/reference-configs/#providers-toml) |
@@ -67,7 +67,7 @@ timeout_secs = 180
 max_file_size_mb = 4
 ```
 
-All fields are optional. A file starts with `version = 13`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
+All fields are optional. A file starts with `version = 14`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
 For every setting in one file, with its type, default, and description, see [Reference configs](/docs/reference-configs/#caudra-toml) or run [`caudra config example`](/docs/cli/#caudra-config).
 
@@ -262,31 +262,20 @@ You save a change and put the file back before your next message. The model hear
 
 ## Experimental features
 
-Some features are experimental and stay off until you turn them on. Each one has its own switch in the `[experimental]` table of the global `caudra.toml`:
+Lua plugins are experimental and off by default. To turn them on, add this to the global `caudra.toml` and restart Caudra:
 
 ```toml
 [experimental]
-hooks = true
-graphs = true
+lua_plugins = true
 ```
 
 | Key | Default | Turns on |
 |-----|---------|----------|
 | `lua_plugins` | `false` | Every use of Lua: [plugins](/docs/plugins/), the [Lua API](/docs/lua-api/), global and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still turns Lua off for one run. |
-| `agent_messaging` | `false` | [Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. Every participating process must opt in. |
-| `hooks` | `false` | [Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events and schedules, within the limits in [`[hooks]`](#hooks), and the [`code`](/docs/code/) tool's `hooks` module. The messaging events also need `agent_messaging`. |
-| `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). |
-| `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. |
-| `graphs` | `false` | The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which create, query and patch `.cgraph` files of objects, links and sourced claims. |
-| `apps` | `false` | [Apps](/docs/apps/): tools the agent writes in TypeScript, publishes, and calls in later sessions, with state that lasts, within the limits in [`[apps]`](#apps). Turns on the [`code`](/docs/code/) tool's `apps` module and the `caudra-app-dev` skill. |
 
-Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error.
+Caudra rejects a project `.caudra/caudra.toml` that contains `[experimental]`, even an empty table, so a repository cannot turn on Lua.
 
-Only the global file may hold `[experimental]`. Caudra rejects a project `.caudra/caudra.toml` that contains the table, even an empty one, so a repository cannot opt you in. Lua, tool allowlists, and saved sessions cannot turn a feature on either.
-
-Caudra reads the switches once at startup and keeps them until it exits. `/reload`, session switches, and ACP sessions all use the startup values. When the table changes on disk, Caudra shows a notice asking for a restart.
-
-A feature that is off is hidden and does no work. Its tools, commands, shortcuts, help entries, and status chips are gone, and startup skips it. Asking for it directly, such as typing its command or passing its flag, fails with a message that names the switch. Turning a feature off keeps its data and leaves external resources alone.
+Caudra reads `lua_plugins` once at startup. `/reload` and session changes keep the startup value. While Lua is off, Caudra hides `/init-lua`. Typing it shows which setting turns Lua on.
 
 ## Migrating from Lua settings
 
@@ -475,7 +464,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
-| `inbound` | string | `auto` | - | Inbound agent messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Needs `experimental.agent_messaging`. Accepting messages can start billable turns |
+| `inbound` | string | `auto` | - | Inbound agent messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Accepting messages can start billable turns |
 | `inbound_per_minute` | usize | `64` | 1 | Most peer messages a session admits per minute from all senders together. Project settings may only lower it |
 | `sender_per_minute` | usize | `16` | 1 | Most peer messages a session admits per minute from one sending session. Project settings may only lower it |
 | `publish_per_minute` | usize | `16` | 1 | Most topic and broadcast publications a session sends per minute. Project settings may only lower it |
@@ -893,7 +882,7 @@ Only the permission question set currently supports a user-global file override:
 | `max_unattended_turns` | u32 | `3` | 1 | 10000 | Most turns hook messages may start in a row. Your input resets the count, and so does a goal a hook set when it ends met. Goals hooks set and their continuations do not count |
 | `max_per_hour` | u32 | `12` | 1 | 600 | Most firings of one hook per rolling hour: the default for a hook that sets no `max_per_hour`, and the most one may set |
 
-[Hooks](/docs/hooks/) are experimental and need `hooks = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits.
+Set limits for [hooks](/docs/hooks/) in the global `caudra.toml`. Caudra rejects a project `.caudra/caudra.toml` that contains `[hooks]`, even an empty table, so a repository cannot raise these limits.
 
 ### `[apps]`
 
@@ -907,7 +896,7 @@ Only the permission question set currently supports a user-global file override:
 | `trigger_catch_up` | u32 | `1` | 1 | 24 | How many of a schedule's occurrences missed while `caudra serve` was stopped run when it starts, the latest ones. The older ones are logged as skipped |
 | `trigger_runs_per_hour` | u32 | `60` | 1 | 3600 | Most runs of one app trigger in a rolling hour. Further schedule occurrences are logged as limited, and further webhook deliveries get HTTP 429 |
 
-[Apps](/docs/apps/) are experimental and need `apps = true` under [`[experimental]`](#experimental-features). The limits apply to each call of an app's tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let apps reach a private network.
+These limits apply to each call to an [app](/docs/apps/) tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let apps reach a private network.
 
 ### `[autopilot]`
 
@@ -976,7 +965,7 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 |-------|------|---------|-------------|
 | `hubs` | string[] | `[]` | The hubs paired with `caudra link` that `caudra node` links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked. A process that only sends mail, such as `caudra --print`, chooses among the same hubs, and a TUI reaches them through its node |
 | `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
-| `mail_hub` | string | the local server while `auto_local` is on and it runs, otherwise the only selected paired hub | The paired hub that holds this machine's experimental agent messaging mail, by id or label. With several paired hubs selected and no local server running, set this to choose one |
+| `mail_hub` | string | the local server while `auto_local` is on and it runs, otherwise the only selected paired hub | The paired hub that holds this machine's agent messages, by id or label. With several paired hubs selected and no local server running, set this to choose one |
 
 This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) process links to. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do here, and the hub that manages the machine changes them.
 
@@ -997,7 +986,7 @@ auto_local = false
 | `location` | string | `auto` | The hosted relay location. Auto measures latency from this server at registration and keeps the fastest location. Changing location gives the device a new address |
 | `relay` | string | unset | A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content |
 
-`caudra connect` makes a running `caudra serve` reachable from anywhere through a relay that sees only encrypted traffic. It is experimental and needs `connect = true` under [`[experimental]`](#experimental-features). `caudra connect` sets `enabled` and `caudra connect disable` clears it. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot put your server on the internet. The server reads it when it starts.
+`caudra connect` makes a running `caudra serve` reachable from anywhere through a relay that sees only encrypted traffic. `caudra connect` sets `enabled` and `caudra connect disable` clears it. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot put your server on the internet. The server reads it when it starts.
 
 ```toml
 [connect]
@@ -1011,7 +1000,7 @@ relay = "https://relay.example.net"
 |-------|------|---------|-------------|
 | `allow_private_endpoints` | bool | `false` | Lets the server push to endpoints on LAN and tailnet addresses, such as a self-hosted ntfy. Loopback and link-local addresses stay refused |
 
-`caudra serve` sends push notifications to the mobile apps through the push service each phone registered, such as ntfy or Firebase Cloud Messaging. It is experimental and needs `push = true` under [`[experimental]`](#experimental-features). By default the server pushes only to public addresses. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point pushes at your network. The server reads it when it starts.
+`caudra serve` sends push notifications to the mobile apps through the push service each phone registered, such as ntfy or Firebase Cloud Messaging. By default the server pushes only to public addresses. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point pushes at your network. The server reads it when it starts.
 
 ```toml
 [push]
@@ -1077,7 +1066,7 @@ enabled = false
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `plugin_dev` | boolean | `false` | Offer the builtin caudra-plugin-dev skill for writing caudra plugins. Needs `experimental.lua_plugins`. |
-| `hooks` | boolean | `true` | Offer the builtin caudra-hooks skill for writing hooks. Needs `experimental.hooks`. |
+| `hooks` | boolean | `true` | Offer the builtin caudra-hooks skill for writing hooks. |
 | `docs` | boolean | `true` | Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time. |
 | `typst` | boolean | `true` | Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math. |
 | `slide_decks` | boolean | `true` | Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with layouts, speaker notes, steps, checks and exports. |
@@ -1129,7 +1118,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
-| `caudra.toml` | 13 | Read as version 1 | Caudra stops with an error |
+| `caudra.toml` | 14 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 4 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
 | `providers.toml` | 5 | Read as version 1 | Caudra stops with an error |
@@ -1168,7 +1157,7 @@ reads like this after the upgrade:
 # My settings
 
 # Added by Caudra 0.2.0-preview.12 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 13
+version = 14
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 0.2.0-preview.12 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.

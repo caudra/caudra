@@ -57,7 +57,7 @@ export type LocationChoice = z.infer<typeof locationChoiceSchema>
 export const connectChangeSchema = z.object({ location: locationChoiceSchema.optional(), expected_device_id: z.string().nullable().optional() })
 
 export const connectStatusSchema = z.object({
-  state: z.enum(["unavailable", "off", "registering", "connecting", "online"]),
+  state: z.enum(["off", "registering", "connecting", "online"]),
   hosted: z.boolean(),
   device_id: z.string().nullable(),
   device_location: z.string().nullable(),

@@ -210,7 +210,7 @@ fn take_over(
     when: ReleaseWhen,
     within: Duration,
 ) -> JoinHandle<Result<Option<i64>, ReleaseFailure>> {
-    let hub = Arc::clone(hub);
+    let hub = Arc::downgrade(hub);
     tokio::spawn(async move { hub.release(session, when, within).await })
 }
 

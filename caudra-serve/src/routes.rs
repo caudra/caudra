@@ -272,10 +272,8 @@ pub(crate) struct AppState {
     pub device_sessions: Arc<DeviceSessions>,
     /// What the hub read itself of the subscriptions it stores.
     pub vault_quota: Arc<VaultQuota>,
-    /// `None` while `[experimental] apps` is off.
-    pub apps: Option<Arc<AppFrames>>,
-    /// `None` while `[experimental] apps` is off.
-    pub triggers: Option<Arc<Triggers>>,
+    pub apps: Arc<AppFrames>,
+    pub triggers: Arc<Triggers>,
 }
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {

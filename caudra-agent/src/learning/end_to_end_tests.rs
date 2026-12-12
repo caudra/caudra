@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use caudra_config::{CODE_TOOL_NAME, FeatureFlags, LearningTarget, PermissionsConfig};
+use caudra_config::{CODE_TOOL_NAME, LearningTarget, PermissionsConfig};
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
     AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
@@ -369,7 +369,7 @@ impl Fixture {
             requests: Arc::clone(&requests),
         });
         ctx.session_id = Some(SessionRef::from_id(sessions[0]));
-        native::register(&ctx.registry, FeatureFlags::default()).unwrap();
+        native::register(&ctx.registry).unwrap();
         let model: ModelResolver = Arc::new({
             let (provider, model) = (Arc::clone(&ctx.provider), Arc::clone(&ctx.model));
             move || (Arc::clone(&provider), Arc::clone(&model))

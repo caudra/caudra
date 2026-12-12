@@ -10,12 +10,12 @@ use std::process::ExitCode;
 
 use caudra_agent::decisions::resolve_active_decisions;
 use caudra_agent::peers::mail::{CommandAnswer, LogChannel, MailCommand};
-use caudra_agent::peers::setup::{HubReach, Screening, SetupFacts, SetupLine, check, passed};
+use caudra_agent::peers::setup::{Screening, SetupFacts, SetupLine, check, passed};
 use caudra_agent::peers::{
     MAX_BODY_BYTES, PublishReceipt, RecipientReceipt, handle_address, literal,
 };
 use caudra_config::providers::ProvidersConfig;
-use caudra_config::{Config, Feature, FeatureFlags, LinkConfig, LinkService};
+use caudra_config::{Config, LinkConfig, LinkService};
 use caudra_lua::PluginHost;
 use caudra_providers::{PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerAudience};
 use caudra_serve::{hub_reach, mail_command, pause_mail, services_in_force};
@@ -79,7 +79,7 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
     let config = load_config(&PluginHost::disabled(), cli, &cwd)?;
     let state = StateDir::resolve().context("resolve data directory")?;
     if let MessageAction::Check = action {
-        let facts = setup_facts(&state, &config, cli.startup.features)?;
+        let facts = setup_facts(&state, &config)?;
         return write_check(&check(&facts), &mut io::stdout().lock());
     }
     on_machine(
@@ -91,24 +91,24 @@ pub fn run(action: MessageAction, cli: &Cli) -> Result<ExitCode> {
     )
 }
 
-/// What the setup check reads of this machine: its switches and link, the
-/// hub that holds its mail, and the decision engine its sessions screen with.
-fn setup_facts(state: &StateDir, config: &Config, features: FeatureFlags) -> Result<SetupFacts> {
+/// What the setup check reads of this machine: its link, the hub that holds
+/// its mail, and the decision engine its sessions screen with. Messaging
+/// works wherever the state directory resolves, which `state` shows it did;
+/// only the server knows whether its push sender started.
+fn setup_facts(state: &StateDir, config: &Config) -> Result<SetupFacts> {
     let decisions = resolve_active_decisions(&config.decisions, state, ProvidersConfig::load)
         .context("resolve the active decision endpoint")?;
-    let hub = hub_reach(state, &config.link);
-    let local = matches!(hub, HubReach::Local { .. });
     Ok(SetupFacts {
-        messaging: features.enabled(Feature::AgentMessaging),
+        messaging: true,
         mail_service: services_in_force(state.persistent_path())
             .ok()
             .map(|services| services.contains(&LinkService::Mail)),
-        hub,
+        hub: hub_reach(state, &config.link),
         screening: Some(Screening {
             engine: decisions.endpoint.map(|endpoint| endpoint.name),
             mode: decisions.features.content_screening,
         }),
-        push: local.then(|| features.enabled(Feature::Push)),
+        push: None,
     })
 }
 

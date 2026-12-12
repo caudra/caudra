@@ -116,7 +116,7 @@ use crate::{
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
 use caudra_config::decisions::{DecisionThresholds, FeatureMode};
-use caudra_config::{Feature, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
+use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
 use caudra_hooks::request::HookError;
 use caudra_storage::autopilot::AutopilotEnd;
@@ -609,9 +609,7 @@ impl AgentParams {
     /// Only a local main run reaches the session's peers, and only while the
     /// session is open to messaging.
     fn peer_session(&self) -> Option<PeerSession> {
-        let local_main = self.config.features.enabled(Feature::AgentMessaging)
-            && self.audience == ToolAudience::MAIN
-            && self.root_tool_use_id.is_none();
+        let local_main = self.audience == ToolAudience::MAIN && self.root_tool_use_id.is_none();
         local_main
             .then(|| PeerSession::lookup(self.session_id.as_ref()?.id()))
             .flatten()
@@ -6316,10 +6314,7 @@ impl AnnouncedMode {
 /// The session's hook runtime, for its main run alone: a subagent or a task never takes
 /// a hook's deliveries.
 fn main_run_hook(params: &AgentParams) -> Option<HookHandle> {
-    if !params.config.features.enabled(Feature::Hooks)
-        || params.audience != ToolAudience::MAIN
-        || params.root_tool_use_id.is_some()
-    {
+    if params.audience != ToolAudience::MAIN || params.root_tool_use_id.is_some() {
         return None;
     }
     HookHandle::lookup(params.session_id.as_ref()?.id())
@@ -13052,7 +13047,7 @@ mod tests {
             let captured = Arc::clone(&provider.captured_tools);
             let mut history = History::new(Vec::new());
             let (agent, _event_rx) = make_agent(provider, &mut history);
-            crate::tools::native::register(&agent.registry, agent.config.features).unwrap();
+            crate::tools::native::register(&agent.registry).unwrap();
             let mut agent = agent.with_mcp(Some(crate::mcp::stub_session(&[(
                 MCP_FETCH_ISSUE,
                 MCP_FETCH_ISSUE_DESCRIPTION,
@@ -13090,7 +13085,7 @@ mod tests {
                 let mut history = History::new(Vec::new());
                 let (mut agent, _event_rx) = make_agent(provider, &mut history);
                 agent.tools = serde_json::json!([{ "name": CODE_TOOL_NAME }]);
-                crate::tools::native::register(&agent.registry, agent.config.features).unwrap();
+                crate::tools::native::register(&agent.registry).unwrap();
                 let mut agent = agent.with_mcp(Some(crate::mcp::stub_session(tools)));
                 agent.run(default_input()).await.unwrap();
                 drop(agent);

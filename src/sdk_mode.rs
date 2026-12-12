@@ -50,7 +50,7 @@ use caudra_agent::{
     goal_kickoff_message,
 };
 use caudra_config::decisions::DecisionsConfig;
-use caudra_config::{AutopilotConfig, Feature, HooksConfig, ModelPolicy, SnapshotsConfig};
+use caudra_config::{AutopilotConfig, HooksConfig, ModelPolicy, SnapshotsConfig};
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_hooks::snapshot::{ArmOrigin, FiringSummary, HookEvent, PauseSource};
 use caudra_hooks::spec::HookSpec;
@@ -1668,7 +1668,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         // The SDK protocol carries no question events, so a server's
         // questions are declined rather than left waiting on nobody.
         mcp_elicitors: None,
-        hooks: config.features.enabled(Feature::Hooks).then(|| HookParams {
+        hooks: Some(HookParams {
             mode: client_mode.clone(),
             fast,
             config: hooks,

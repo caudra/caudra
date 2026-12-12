@@ -37,7 +37,6 @@ use caudra_agent::code::sheet::engine as sheet_engine;
 use caudra_agent::code::typst::engine as typst_engine;
 #[cfg(debug_assertions)]
 use caudra_agent::engine::session::testing as session_test_engine;
-use caudra_config::FeatureFlags;
 use caudra_config::settings::CommandLine;
 use caudra_files::scm::engine as git_engine;
 #[cfg(unix)]
@@ -138,14 +137,8 @@ fn run() -> Finish {
     color_eyre::install().ok();
     #[cfg(unix)]
     broken_pipe::install_quiet_hook();
-    // Read before parsing, so help lists only the experiments this process
-    // turned on. A file that cannot be read shows none of them; dispatch then
-    // reports why.
     let startup = Startup::load();
-    let features = startup
-        .as_ref()
-        .map_or(FeatureFlags::NONE, |startup| startup.features);
-    let cli = match Cli::parse_for(features) {
+    let cli = match Cli::parse_validated() {
         Ok(cli) => cli,
         Err(err) => return report_parse_error(&err).into(),
     };

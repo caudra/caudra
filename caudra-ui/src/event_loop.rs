@@ -120,8 +120,8 @@ use caudra_config::decision_features_file::set_decision_feature_mode;
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutopilotConfig, Feature, FeatureMode, HooksConfig, ModelPolicy, PermissionsConfig,
-    SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
+    AutopilotConfig, FeatureMode, HooksConfig, ModelPolicy, PermissionsConfig, SnapshotsConfig,
+    UiConfig, fail_closed_permissions, try_load_permissions,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_hooks::snapshot::{HookEvent, SettleBlocker};
@@ -2624,9 +2624,7 @@ impl<'t> EventLoop<'t> {
             attachments: Attachments::new(attacher, lister, mover).with_desk(commission_desk),
             web: Web::new(web),
             status_host: peer_host.clone(),
-            peer_host: peer_host.filter(|host| {
-                host.messaging() && config.features.enabled(Feature::AgentMessaging)
-            }),
+            peer_host: peer_host.filter(|host| host.messaging()),
             storage,
             background_enabled: !exit_on_done,
             config,

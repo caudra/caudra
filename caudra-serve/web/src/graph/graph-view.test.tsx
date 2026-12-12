@@ -11,7 +11,7 @@ import { workbenchClient } from "@/workbench/client"
 import { ADD_TO_TARGET, listTarget, targetFile } from "#web/test/send-target"
 import GraphView from "./graph-view"
 import {
-  ADD_SELECTION, AGAINST_LINK, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, OPEN_AS_TEXT, PANE_NAMES, REVIEW_WORKING_TREE, ROWS_LABEL, SEARCH_LABEL,
+  ADD_SELECTION, AGAINST_LINK, GRAPH_PANES_LABEL, PANE_NAMES, REVIEW_WORKING_TREE, ROWS_LABEL, SEARCH_LABEL,
   VERDICT_NAMES, viewSummary,
 } from "./graph-words"
 
@@ -21,7 +21,6 @@ const TAB = "file:tree:people.cgraph"
 const PATH = "people.cgraph"
 const NODE = testNodeId("node")
 const VIEWPORT_PX = 600
-const OFF_STATUS = 409
 const ADA = "o_ada"
 const ACME = "o_acme"
 const DEE = "o_dee"
@@ -66,9 +65,8 @@ function reply(route: string, body: Record<string, unknown>, replies: Replies): 
   return golden[route]
 }
 
-/** The graph view of `PATH` on a server that answers `replies`, or refuses every read with
- * `refusal`, and the reads it sent. */
-async function shown({ replies = {}, refusal, search = "", openSource = () => undefined }: { replies?: Replies; refusal?: unknown; search?: string; openSource?: () => void } = {}) {
+/** The graph view of `PATH` on a server that answers `replies`, and the reads it sent. */
+async function shown({ replies = {}, search = "" }: { replies?: Replies; search?: string } = {}) {
   listTarget(store, SESSION)
   router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}${search}`] }))
   await router.load()
@@ -79,7 +77,6 @@ async function shown({ replies = {}, refusal, search = "", openSource = () => un
       const route = new URL(path, "https://hub.example").pathname.split("/graph/")[1] ?? ""
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {}
       sent.push({ route, body })
-      if (refusal) return Response.json(refusal, { status: OFF_STATUS })
       return Response.json(reply(route, body, replies))
     },
   })
@@ -89,7 +86,7 @@ async function shown({ replies = {}, refusal, search = "", openSource = () => un
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
-      <StoreContext.Provider value={store}><GraphView tab={TAB} path={PATH} client={client} version="v1" focused openSource={openSource} source={targetFile(PATH)} /></StoreContext.Provider>
+      <StoreContext.Provider value={store}><GraphView tab={TAB} path={PATH} client={client} version="v1" focused source={targetFile(PATH)} /></StoreContext.Provider>
     </RouterContextProvider>,
   ))
   await settle()
@@ -128,15 +125,6 @@ async function press(target: Element, key: string, shiftKey = false) {
 
 const searchBox = (host: HTMLElement) => host.querySelector<HTMLInputElement>(`input[aria-label="${SEARCH_LABEL}"]`)!
 const linkState = () => parseGraphLink((router.latestLocation.search as { graph?: unknown }).graph)
-
-test("a server with graphs off says how to turn them on and opens the file as text", async () => {
-  let opened = 0
-  const { host } = await shown({ refusal: golden.off, openSource: () => { opened++ } })
-  expect(host.textContent).toContain(GRAPHS_OFF_TITLE)
-  expect(host.textContent).toContain(GRAPHS_OFF_STEPS)
-  await act(async () => button(host, OPEN_AS_TEXT).click())
-  expect(opened).toBe(1)
-})
 
 test("Enter on a hit selects it, focuses it and shows its evidence", async () => {
   const { host, sent } = await shown()

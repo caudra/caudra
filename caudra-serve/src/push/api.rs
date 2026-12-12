@@ -32,8 +32,8 @@
 //!   the cursor, so an app starts from now.
 //!
 //! Only a device may call all but the first, as the subscription and the
-//! follows go with its sign-in. While `[experimental] push` is off, every
-//! route answers 409.
+//! follows go with its sign-in. While push notifications could not start,
+//! every route answers 409.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -79,7 +79,6 @@ const MAX_PROBE_LEN: usize = 64;
 pub(super) const UNREADABLE_PROBE: &str = "Send no body, or a JSON object with a probe of 1 to 64 letters, digits, dashes or underscores\n";
 pub(crate) const FOLLOWS_PATH: &str = "/api/devices/self/follows";
 pub(crate) const FOLLOW_PATH: &str = "/api/devices/self/follows/{node}/{session}";
-pub(crate) const PUSH_DISABLED: &str = "Push notifications are experimental and off on the running server. Set `push = true` under [experimental] in the global caudra.toml, then restart caudra serve.";
 pub(crate) const PUSH_UNAVAILABLE: &str = "Push notifications could not start on the running server, whose output says why. Fix that, then restart caudra serve.";
 pub(crate) const NOT_A_DEVICE: &str =
     "Only a signed-in device holds a push subscription; sign in from the app first\n";
@@ -95,8 +94,6 @@ pub(crate) const TOO_MANY_FOLLOWS: &str = "too_many_follows";
 #[derive(Clone, Copy, Debug, Error, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PushOff {
-    #[error("{PUSH_DISABLED}")]
-    Disabled,
     #[error("{PUSH_UNAVAILABLE}")]
     Unavailable,
 }
@@ -537,7 +534,7 @@ impl IntoResponse for NoFollower {
     }
 }
 
-/// The calling device, while push is on.
+/// The calling device, while push runs.
 fn follower(state: &AppState, principal: Principal) -> Result<DeviceId, NoFollower> {
     sender(state).map_err(NoFollower::Off)?;
     device(principal).map_err(NoFollower::Refused)

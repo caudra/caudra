@@ -64,7 +64,7 @@ const MAIL_DEFAULTS: LimitDefaults = LimitDefaults {
     replace_roots: false,
 };
 pub const NOT_THE_HUB: &str = "Ingress tokens live on the hub that takes the webhooks, and no Caudra server runs on this machine. Start caudra serve here, or run the command on the hub's machine";
-pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail. Set `agent_messaging = true` under [experimental], then restart it with caudra serve --replace";
+pub const MAIL_OFF: &str = "The Caudra server of this machine routes no mail because its mail router did not start. Its output says why. Fix that, then restart it with caudra serve --replace";
 pub const NO_SUCH_TOKEN: &str =
     "The hub has no ingress token with that id. caudra message tokens list shows its tokens";
 pub const NOT_A_SUBSCRIBE_TOKEN: &str = "Only a subscribe token holds subscriptions. Create one with caudra message tokens create --subscribe";

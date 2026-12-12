@@ -13,8 +13,7 @@ use async_lock::Mutex;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutopilotConfig, Feature, FeatureFlags, HooksConfig, ModelPolicy, ResumeInterrupted,
-    SnapshotsConfig,
+    AutopilotConfig, HooksConfig, ModelPolicy, ResumeInterrupted, SnapshotsConfig,
 };
 use caudra_hooks::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
 use caudra_hooks::request::OutboxClaim;
@@ -2061,12 +2060,12 @@ pub struct InteractiveParams {
     /// How the front end asks the user what an MCP server wants to know.
     /// `None` declines every such request, for a front end that cannot ask.
     pub mcp_elicitors: Option<Arc<dyn ElicitorFactory>>,
-    /// `Some` serves the session's hooks while `experimental.hooks` is on.
+    /// `Some` serves the session's hooks.
     pub hooks: Option<HookParams>,
     /// `Some` gives the session an autopilot.
     pub autopilot: Option<AutopilotParams>,
     /// The process's agent messaging, which a local session registers with for the
-    /// peer tools and peer wakes while `experimental.agent_messaging` is on.
+    /// peer tools and peer wakes.
     pub peer_host: Option<Arc<PeerHost>>,
     /// The persistent agent the session runs as, whose hub mail it takes.
     pub peer_agent: Option<PeerAgent>,
@@ -4133,15 +4132,13 @@ async fn serve_host_events(
 #[derive(Clone)]
 struct HookLaunch {
     params: HookParams,
-    features: FeatureFlags,
     rules: Arc<dyn HookRules>,
 }
 
 impl HookLaunch {
-    fn new(hook: HookParams, params: &InteractiveParams, rules: Arc<dyn HookRules>) -> Self {
+    fn new(hook: HookParams, rules: Arc<dyn HookRules>) -> Self {
         Self {
             params: hook,
-            features: params.config.features,
             rules,
         }
     }
@@ -4167,7 +4164,6 @@ impl PendingHooks {
     ) -> Self {
         let HookLaunch {
             params: hook,
-            features,
             rules,
         } = launch;
         let session_id = store.session.id;
@@ -4186,7 +4182,6 @@ impl PendingHooks {
             state_dir: store.dir.clone(),
             session_id,
             cwd,
-            features,
             frontend: hook.frontend,
             config: hook.config,
             controls: store.session.meta.hooks.clone(),
@@ -4774,24 +4769,19 @@ impl PreparedInteractive {
     }
 }
 
-/// The process's agent messaging for the sessions it runs here: `None` while the
-/// experiment is off, or where messaging cannot start, which the log says.
-pub fn messaging_host(features: FeatureFlags) -> Option<Arc<PeerHost>> {
-    PeerHost::start(features)
+/// The process's messaging host, or `None` if it failed to start.
+pub fn messaging_host() -> Option<Arc<PeerHost>> {
+    PeerHost::start()
         .inspect_err(|error| warn!(%error, "agent messaging unavailable"))
         .ok()
-        .flatten()
         .map(Arc::new)
 }
 
-/// Whether the session takes part in agent messaging: the experiment is on and the
-/// process messages.
 fn messaging_eligible(params: &InteractiveParams) -> bool {
-    params.config.features.enabled(Feature::AgentMessaging)
-        && params
-            .peer_host
-            .as_ref()
-            .is_some_and(|host| host.messaging())
+    params
+        .peer_host
+        .as_ref()
+        .is_some_and(|host| host.messaging())
 }
 
 pub async fn prepare_interactive(

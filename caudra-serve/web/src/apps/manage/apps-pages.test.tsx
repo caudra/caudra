@@ -18,14 +18,12 @@ import { OPEN_CHAT } from "#web/sessions/use-send-to"
 import { appRouter } from "#web/router"
 import { AppDetailPage } from "./app-detail"
 import { DISMISS } from "./parts"
-import { AppsPage, APPS_OFF, NO_APPS } from "./apps-page"
+import { AppsPage, NO_APPS } from "./apps-page"
 import { triggerSwitchLabel } from "./triggers"
 import { EFFECTS_UNRECORDED, RunTrace, UNKNOWN_OUTCOME } from "./runs"
 import { CHANGE_KINDS, changesSummary, NO_TEXT_DIFF } from "./revision-diff"
 import { noFile, noRevision, NOT_TEXT, SHOW_ACTIVE, showFile } from "./source"
 
-const APPS_OFF_TEXT = "Apps are experimental and off on the running server."
-const NOT_FOUND = 404
 const CONFLICT = 409
 const CONTEXT = "+ http https://wider.example.com"
 const APPROVAL = "approval-1"
@@ -133,11 +131,6 @@ async function openTab(name: string) {
   })
   await settled()
 }
-
-test("says apps are off while the server runs none", async () => {
-  await mount(<AppsPage />, "/hub/apps", (path) => (path === APPS_PATH ? new Response(APPS_OFF_TEXT, { status: NOT_FOUND }) : undefined))
-  expect(testId("apps-off")?.textContent).toBe(APPS_OFF)
-})
 
 test("with no apps, says how to get one", async () => {
   await mount(<AppsPage />, "/hub/apps", listing([]))

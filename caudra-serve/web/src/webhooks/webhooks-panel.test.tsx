@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore } from "@/store"
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
 import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
-import { CreateWebhook, MESSAGING_OFF, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList } from "#web/webhooks/webhooks-panel"
+import { CreateWebhook, MESSAGING_UNAVAILABLE, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList } from "#web/webhooks/webhooks-panel"
 
 const SECRET = "secret-0123456789abcdef"
 const SIGNING_KEY = "signing-key-fedcba9876543210"
@@ -151,15 +151,15 @@ async function openDetails(card: Element): Promise<HTMLElement> {
 test.each([
   ["routes no mail", UNAVAILABLE],
   ["predates webhooks", NOT_FOUND],
-])("a hub that %s lists webhooks off, and the page offers none", async (_, status) => {
+])("a hub that %s shows webhooks as unavailable and offers none", async (_, status) => {
   const store = hubStore(fakeHub([], { status, reason: "mail_unavailable" }).fetch)
   mount(store, <WebhookList />)
 
   await act(() => store.getState().refreshWebhooks())
 
-  expect(store.getState().webhookListing).toEqual({ kind: "off" })
+  expect(store.getState().webhookListing).toEqual({ kind: "unavailable" })
   expect(webhooksOn(store.getState())).toBe(false)
-  expect(document.body.textContent).toContain(MESSAGING_OFF)
+  expect(document.body.textContent).toContain(MESSAGING_UNAVAILABLE)
   expect(byTestId("webhooks-error")).toBeNull()
 })
 

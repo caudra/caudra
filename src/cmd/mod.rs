@@ -58,7 +58,7 @@ use caudra_config::config_file::{
     self, ConfigFileError, global_init_lua_path, project_init_lua_path,
 };
 use caudra_config::providers::slugify;
-use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
+use caudra_config::{Config, Feature, FeatureFlags, RawConfig};
 use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
 use caudra_providers::provider_accounts::{
     parse_provider_account_overrides, set_process_selection,
@@ -71,8 +71,8 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, NodeAction,
-    ServeAction, normalize_tool_name,
+    AuthAction, Cli, Command, McpAction, MobileAction, ModelsAction, NodeAction, ServeAction,
+    normalize_tool_name,
 };
 use crate::docs;
 use crate::startup::Startup;
@@ -512,13 +512,10 @@ fn configure_native_tools(config: &Config) {
         install_builtin_skill(caudra_lua::docs_render::plugin_dev_skill());
     }
     switch_builtin_skill(
-        agent.builtin_skills.hooks && agent.features.enabled(Feature::Hooks),
+        agent.builtin_skills.hooks,
         caudra_agent::hooks::skill::hooks_skill(),
     );
-    switch_builtin_skill(
-        agent.features.enabled(Feature::Apps),
-        caudra_agent::apps::skill::app_dev_skill(),
-    );
+    install_builtin_skill(caudra_agent::apps::skill::app_dev_skill());
     caudra_agent::apps::configure(
         config.apps,
         agent.shell_env.clone(),
@@ -601,26 +598,6 @@ fn redirect_temp_dir() {
     }
 }
 
-/// Refuses an experiment the invocation names before anything reads its
-/// configuration, credentials, stores, or network. Help hides these; this is
-/// what stops them running.
-fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
-    let features = cli.startup.features;
-    if cli.requests_messaging() {
-        features.require(Feature::AgentMessaging)?;
-    }
-    match &cli.command {
-        Some(Command::Message {
-            action: MessageAction::Check,
-        }) => Ok(()),
-        Some(Command::Message { .. } | Command::Agents { .. } | Command::Commissions { .. }) => {
-            features.require(Feature::AgentMessaging)
-        }
-        Some(Command::Connect { .. }) => features.require(Feature::Connect),
-        _ => Ok(()),
-    }
-}
-
 /// Settings notices for subcommands. A session reports its own once its
 /// config is loaded, in the TUI or on stderr.
 fn report_settings_notices(cli: &Cli) {
@@ -662,7 +639,6 @@ pub fn dispatch(
         }
         Err(error) => return Err(error.into()),
     };
-    require_requested_features(&cli)?;
     report_settings_notices(&cli);
     // Before anything opens a private file through one of these directories,
     // and before the scratch redirect creates any more of them.
@@ -943,7 +919,7 @@ mod tests {
     use caudra_agent::hooks::skill::hooks_skill;
     use caudra_agent::tools::native::skill::{self, BuiltinSkill};
     use caudra_agent::tools::{ToolFilter, ToolRegistry};
-    use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
+    use caudra_config::{Config, Feature, FeatureFlags, RawConfig};
     use caudra_lua::ProjectInit;
     use caudra_storage::sessions::PermissionMode;
     use caudra_storage::{StateDir, init_lua_trust};
@@ -953,15 +929,11 @@ mod tests {
 
     use super::{
         INIT_LUA_SKIPPED, INIT_LUA_UNTRUSTED, Result, cli_plugin_host, configure_native_tools,
-        load_config, load_recorded_settings, load_settings, permission_mode_seed,
-        require_requested_features, settings_notices,
+        load_config, load_recorded_settings, load_settings, permission_mode_seed, settings_notices,
     };
     use crate::cli::Cli;
     use crate::startup::Startup;
 
-    const MESSAGING_NAME: &str = "peer_ci-watcher";
-    const MESSAGING_TOPIC: &str = "ci.**";
-    const MESSAGING_GROUP: &str = "reviewers";
     const GLOBAL_TOML: &str = "config/caudra.toml";
     const GLOBAL_LUA: &str = "config/init.lua";
     const PROJECT_TOML: &str = "project/.caudra/caudra.toml";
@@ -1148,7 +1120,7 @@ mod tests {
         assert!(notices[0].contains(PROJECT_LUA), "{notices:?}");
     }
 
-    #[test_case("[experimental]\nhooks = true\n"; "experimental_table")]
+    #[test_case("[experimental]\nlua_plugins = true\n"; "experimental_table")]
     #[test_case("[experimental]\n"; "empty_experimental_table")]
     fn a_project_cannot_opt_in(project: &str) {
         let fixture = Fixture::new(FeatureFlags::NONE, &[(PROJECT_TOML, project)]);
@@ -1214,32 +1186,6 @@ mod tests {
         assert!(error.contains(CAPITALIZED_PLUGIN_TOOL), "{error}");
     }
 
-    #[test_case(FeatureFlags::NONE, &["--name", MESSAGING_NAME], false; "name_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--name", MESSAGING_NAME], true; "name_experiment_on")]
-    #[test_case(FeatureFlags::NONE, &["--topic", MESSAGING_TOPIC], false; "topic_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--topic", MESSAGING_TOPIC], true; "topic_experiment_on")]
-    #[test_case(FeatureFlags::NONE, &["--receive-broadcasts"], false; "broadcasts_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--receive-broadcasts"], true; "broadcasts_experiment_on")]
-    #[test_case(FeatureFlags::NONE, &["--group", MESSAGING_GROUP], false; "group_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["--group", MESSAGING_GROUP], true; "group_experiment_on")]
-    #[test_case(FeatureFlags::NONE, &["message", "log"], false; "message_command_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), &["message", "log"], true; "message_command_experiment_on")]
-    #[test_case(FeatureFlags::NONE, &["message", "check"], true; "setup_check_experiment_off")]
-    fn messaging_flags_require_the_experiment(
-        features: FeatureFlags,
-        flags: &[&str],
-        allowed: bool,
-    ) {
-        let mut cli = Cli::parse_from(["caudra"].iter().chain(flags));
-        cli.startup.features = features;
-        assert_eq!(
-            require_requested_features(&cli)
-                .err()
-                .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::AgentMessaging)
-        );
-    }
-
     #[test_case(false, false, PermissionMode::Ask; "default_ask")]
     #[test_case(true, false, PermissionMode::Auto; "global_auto")]
     #[test_case(false, true, PermissionMode::Yolo; "global_yolo")]
@@ -1260,7 +1206,6 @@ mod tests {
     }
 
     fn switch_hooks(config: &mut Config, on: bool) {
-        config.agent.features = FeatureFlags::NONE.with(Feature::Hooks);
         config.agent.builtin_skills.hooks = on;
     }
 
@@ -1273,7 +1218,7 @@ mod tests {
         builtin: fn() -> BuiltinSkill,
     ) {
         let registry = ToolRegistry::new();
-        caudra_agent::tools::native::register(&registry, FeatureFlags::all()).unwrap();
+        caudra_agent::tools::native::register(&registry).unwrap();
         let name = builtin().name;
         let listed = || {
             skill::refresh(&registry);

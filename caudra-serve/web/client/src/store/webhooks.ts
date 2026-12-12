@@ -2,10 +2,10 @@ import type { StateCreator } from "zustand/vanilla"
 
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
-import { mailTokensApi, MessagingOff, type CreatedMailToken, type MailToken, type NewMailToken, type TokenChange } from "@/webhooks/api"
+import { mailTokensApi, MessagingUnavailable, type CreatedMailToken, type MailToken, type NewMailToken, type TokenChange } from "@/webhooks/api"
 
-/** The hub's webhook tokens, or `off` while it routes no mail. */
-export type WebhookListing = { kind: "listed"; tokens: MailToken[] } | { kind: "off" }
+/** The hub's webhook tokens, or `unavailable` while it routes no mail. */
+export type WebhookListing = { kind: "listed"; tokens: MailToken[] } | { kind: "unavailable" }
 
 /** Whether the hub has webhooks to manage: it routes mail, and listed its tokens. */
 export function webhooksOn(state: Pick<WebhooksState, "webhookListing">): boolean {
@@ -39,7 +39,7 @@ export function createWebhooksSlice(fetch: Fetch, storage: TokenStorage): StateC
         if (attempt === listing) set({ webhookListing: { kind: "listed", tokens }, webhooksError: null })
       } catch (error) {
         if (attempt !== listing) return
-        if (error instanceof MessagingOff) set({ webhookListing: { kind: "off" }, webhooksError: null })
+        if (error instanceof MessagingUnavailable) set({ webhookListing: { kind: "unavailable" }, webhooksError: null })
         else set({ webhooksError: failureText(error, get().refresh) })
       }
     }

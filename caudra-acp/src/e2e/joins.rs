@@ -39,7 +39,6 @@ use futures::io::AsyncReadExt;
 use smol::{Task, Timer, future};
 use test_case::test_case;
 
-use super::hooks::{automate, automating_host};
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, said, texts_until_reply};
 use super::{Host, Reply, Script, params};
 use crate::AcpParams;
@@ -412,7 +411,7 @@ fn a_join_never_claims_the_session_with_what_it_hands_in() {
 #[test]
 fn a_link_sends_the_hosts_hooks_and_each_event_its_runtime_announces() {
     super::isolated(|| {
-        let host = automating_host();
+        let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let opener = open(&host, Open::New { cwd });
@@ -461,7 +460,7 @@ fn a_link_sends_the_hosts_hooks_and_each_event_its_runtime_announces() {
 #[test]
 fn a_link_sends_the_mirror_a_runtime_booting_at_the_join_published() {
     super::isolated(|| {
-        let host = host(Serving::PublishedTab, automate);
+        let host = host(Serving::PublishedTab, |_| {});
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
@@ -510,7 +509,7 @@ fn a_link_sends_the_mirror_a_runtime_booting_at_the_join_published() {
 #[test]
 fn a_link_sends_the_mirror_a_runtime_restarted_by_a_move_published() {
     super::isolated(|| {
-        let host = automating_host();
+        let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let (moved_to, _moved) = client.project(MOVED_TO);

@@ -1147,9 +1147,6 @@ pub struct Projects {
     #[cfg(unix)]
     terminal_holders: Option<TerminalHolders>,
     caudra_dirs: CaudraDirs,
-    /// Whether `[experimental] graphs` was on when the server started, so the graph routes
-    /// answer.
-    graphs: bool,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
     pause: Option<(Step, Pause)>,
@@ -1315,7 +1312,6 @@ impl Projects {
             #[cfg(unix)]
             terminal_holders: None,
             caudra_dirs: CaudraDirs::resolve(),
-            graphs: false,
             #[cfg(test)]
             pause: None,
             #[cfg(test)]
@@ -1366,16 +1362,6 @@ impl Projects {
     pub fn with_code_intel(mut self, config: CodeIntelConfig) -> Self {
         self.intel.config = config;
         self
-    }
-
-    /// Serves graph documents to the web while `graphs` says the experiment is on.
-    pub fn with_graphs(mut self, graphs: bool) -> Self {
-        self.graphs = graphs;
-        self
-    }
-
-    pub(crate) fn graphs(&self) -> bool {
-        self.graphs
     }
 
     /// Runs each project's browser as `[browser]` says: its executable in place of the one

@@ -830,9 +830,7 @@ mod tests {
         DescriptionContext, ParseError, PlanModeAccess, Tool, ToolAudience, ToolEffect, ToolFilter,
         ToolInvocation, ToolRegistry, ToolSource,
     };
-    use caudra_config::{
-        DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
-    };
+    use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::permission_patterns::{ArgumentRole, PatternToken};
     use caudra_storage::permission_state::PermissionState;
@@ -919,7 +917,7 @@ mod tests {
 
         fn plan() -> Self {
             let fixture = Self::new();
-            native::register(&fixture.registry, FeatureFlags::default()).unwrap();
+            native::register(&fixture.registry).unwrap();
             let mut runtime = fixture.runtime();
             let path = fixture.project().join(PLAN_DOCUMENT);
             PlanFile::new(path.clone())

@@ -51,7 +51,8 @@ export function googleRefused(code: string): string {
   return `Google Play services refused to register this phone (${code}).`
 }
 
-export type PushStatus = "off" | "starting" | "on" | "server-off" | "unavailable" | "permission" | "error"
+const pushStatus = z.enum(["off", "starting", "on", "unavailable", "permission", "error"])
+export type PushStatus = z.infer<typeof pushStatus>
 /** What kind of thing failed, from a fixed list, so a report can name it without quoting the message. */
 export type PushFailureKind = "server-refused" | "connection" | "no-push-key" | "push-service" | "push-service-silent" | "no-distributor" | "unexpected"
 export interface PushFailure {
@@ -94,18 +95,6 @@ export interface AlertRecord {
   seen(generation: number, cursor: number): boolean
 }
 
-/** What a server that refuses push answers with its 409. */
-const conflictSchema = z.object({ reason: z.enum(["disabled", "unavailable"]) })
-
-/** Whether the server's 409, whose body the refusal's message holds, says push is off there. */
-function pushDisabled(error: Error): boolean {
-  try {
-    return conflictSchema.safeParse(JSON.parse(error.message)).data?.reason === "disabled"
-  } catch {
-    return false
-  }
-}
-
 /** A failure whose kind the registration knows where it happens. */
 class KnownFailure extends Error {
   readonly kind: PushFailureKind
@@ -129,9 +118,7 @@ function failureKind(error: unknown): PushFailureKind {
 
 export function pushFailure(error: unknown): Pick<RegistrationState, "status" | "detail" | "failure"> {
   const httpStatus = error instanceof Error && "status" in error && typeof error.status === "number" ? error.status : null
-  if (error instanceof Error && httpStatus === CONFLICT) {
-    return { status: pushDisabled(error) ? "server-off" : "unavailable", detail: null, failure: null }
-  }
+  if (httpStatus === CONFLICT) return { status: "unavailable", detail: null, failure: null }
   return { status: "error", detail: errorMessage(error), failure: httpStatus === null ? known(failureKind(error)) : { kind: "server-refused", httpStatus } }
 }
 
@@ -144,10 +131,10 @@ function failureText(reason: string, google: boolean): string {
 
 export function createRegistration(deps: RegistrationDeps) {
   const preference = deps.storage.getItem(PREFERENCE_KEY)
-  const remembered = deps.storage.getItem(STATUS_KEY)
+  const remembered = pushStatus.catch("unavailable").parse(deps.storage.getItem(STATUS_KEY) ?? "off")
   const state = createStore<RegistrationState>(() => ({
     enabled: preference === null ? null : preference === "true",
-    status: remembered === "server-off" || remembered === "unavailable" ? remembered : "off",
+    status: remembered === "unavailable" ? remembered : "off",
     detail: null,
     failure: null,
   }))

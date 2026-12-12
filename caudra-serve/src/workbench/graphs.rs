@@ -2,8 +2,7 @@
 //! agent shares, never the file parsed in the browser (`adr/graph-documents.md` §9). A read opens
 //! the worktree's `.cgraph` file, or the version a commit holds, which it keeps under the state
 //! directory by its SHA-256 so the engine loads it as it loads any file. A review writes the
-//! worktree's file through the same engine. Each answers only while `[experimental] graphs` was
-//! on when the server started.
+//! worktree's file through the same engine.
 
 use std::cmp::Reverse;
 use std::fmt::Display;
@@ -35,8 +34,6 @@ use super::{Access, ApiError, run};
 use crate::node::NodeState;
 use crate::projects::Projects;
 
-pub(super) const GRAPHS_OFF: &str = "Graph documents are experimental and off on the running server. Set `graphs = true` under [experimental] in the global caudra.toml, then restart Caudra.";
-pub(super) const GRAPHS_OFF_REASON: &str = "graphs_disabled";
 pub(super) const NOT_A_GRAPH: &str =
     "Only .cgraph graph documents open here. Pick a file that ends in .cgraph";
 pub(super) const NOT_AT_REVISION: &str =
@@ -314,7 +311,6 @@ pub(super) async fn revisions(
     Path(id): Path<String>,
     Query(query): Query<RevisionsQuery>,
 ) -> Result<Json<RevisionsReply>, ApiError> {
-    enabled(&state.projects)?;
     let path = query.path.clone();
     let (_gone, stop) = stop_when_gone();
     let (working, log) = run(state, id, Access::Read, move |root, _| {
@@ -374,23 +370,12 @@ async fn open(
     target: Target,
     access: Access,
 ) -> Result<Graph, ApiError> {
-    enabled(&state.projects)?;
     let (_gone, stop) = stop_when_gone();
     let path = run(state, id, access, move |root, projects| {
         located(root, projects, &target, &*stop)
     })
     .await?;
     Graphs::shared().open(path).await.map_err(refused)
-}
-
-fn enabled(projects: &Projects) -> Result<(), ApiError> {
-    match projects.graphs() {
-        true => Ok(()),
-        false => Err(ApiError {
-            reason: Some(GRAPHS_OFF_REASON),
-            ..ApiError::new(StatusCode::CONFLICT, GRAPHS_OFF)
-        }),
-    }
 }
 
 fn require_graph(path: &str) -> Result<(), ApiError> {

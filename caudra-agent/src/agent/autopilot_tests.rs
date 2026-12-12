@@ -5,8 +5,6 @@ mod autopilot_tests {
 
     use caudra_config::AutopilotConfig;
     #[cfg(unix)]
-    use caudra_config::{Feature, FeatureFlags};
-    #[cfg(unix)]
     use caudra_providers::tag_safe_literal;
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
     use caudra_storage::id::SessionId;
@@ -1476,7 +1474,7 @@ mod autopilot_tests {
         });
     }
 
-    /// A main agent of `worker`'s session, with messaging on, the tool that
+    /// A main agent of `worker`'s session, with the tool that
     /// reports its work, and, when `code`, the `code` tool that reaches it.
     #[cfg(unix)]
     fn working_agent<'h>(
@@ -1487,7 +1485,6 @@ mod autopilot_tests {
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         let (agent, events) = make_agent_configured(provider, history, |params| {
             params.session_id = Some(worker.session_id().into());
-            params.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             params.config.generate_titles = false;
         });
         let native = |contract: &str| ToolSource::Native {
@@ -1521,7 +1518,6 @@ mod autopilot_tests {
     #[test_case(|agent| agent.mode = AgentMode::ReadOnly, true, false ; "read_only")]
     #[test_case(|agent| agent.tool_filter = ToolFilter::All.excluding(&[WORK_NAME]), true, false ; "filtered_out")]
     #[test_case(|_| {}, false, false ; "without_the_code_tool")]
-    #[test_case(|agent| agent.config.features = FeatureFlags::NONE, true, false ; "messaging_off")]
     #[test_case(|agent| agent.autopilot = None, true, false ; "no_autopilot")]
     fn held_work_is_reminded_once_while_it_can_be_reported(
         adjust: fn(&mut Agent<'_>),

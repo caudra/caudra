@@ -92,7 +92,7 @@ pub(crate) const NODES_EVENT: &str = "nodes";
 pub(crate) const DEVICES_EVENT: &str = "devices";
 /// A repository's board changed: its clock moved.
 pub(crate) const BOARD_EVENT: &str = "board";
-/// Where each installed app stands, which a stream opens with while apps are on.
+/// Where each installed app stands, which a stream opens with.
 pub(crate) const APPS_SNAPSHOT_EVENT: &str = "apps";
 /// An app was published, rolled back or removed, or its state changed: its revision or state
 /// clock moved. A removed app names no revision.
@@ -426,8 +426,7 @@ struct Told {
     linked: BTreeMap<String, Lists>,
     boards: Arc<BTreeMap<String, u64>>,
     devices: u64,
-    /// `None` while `[experimental] apps` is off.
-    apps: Option<Arc<BTreeMap<String, AppStand>>>,
+    apps: Arc<BTreeMap<String, AppStand>>,
 }
 
 /// An `apps_changed` event, and one app of an `apps` event. A removed app has neither revision
@@ -726,8 +725,7 @@ struct Sources {
     projects: Arc<Projects>,
     clock: Arc<Mutex<SessionsClock>>,
     devices: watch::Receiver<u64>,
-    /// `None` while `[experimental] apps` is off.
-    apps: Option<Arc<AppFrames>>,
+    apps: Arc<AppFrames>,
 }
 
 /// The sessions open anywhere as last asked.
@@ -742,7 +740,7 @@ struct Seen {
     /// The session list clock.
     clock: u64,
     boards: Arc<BTreeMap<String, u64>>,
-    apps: Option<Arc<BTreeMap<String, AppStand>>>,
+    apps: Arc<BTreeMap<String, AppStand>>,
 }
 
 impl EventHub {
@@ -762,7 +760,7 @@ impl EventHub {
         info: watch::Receiver<ServerInfo>,
         projects: Arc<Projects>,
         devices: watch::Receiver<u64>,
-        apps: Option<Arc<AppFrames>>,
+        apps: Arc<AppFrames>,
         stop: CancellationToken,
     ) -> Self {
         let (joins, joined) = mpsc::unbounded_channel();
@@ -902,7 +900,7 @@ impl Sources {
                     .unwrap_or_default(),
                 boards: Arc::clone(&seen.boards),
                 devices: *devices.borrow_and_update(),
-                apps: seen.apps.clone(),
+                apps: Arc::clone(&seen.apps),
             };
             let counts = changes.borrow_and_update().clone();
             let asking = !streams.is_empty() || !waiting.is_empty();
@@ -986,7 +984,7 @@ impl Sources {
             .map(|links| links.sharing_state())
             .unwrap_or_default();
         let asked_at = Instant::now();
-        let apps = self.apps.clone();
+        let apps = Arc::clone(&self.apps);
         polls.spawn_blocking(move || {
             let (clock, boards) = {
                 let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1016,7 +1014,7 @@ impl Sources {
                 saved: HashSet::new(),
                 clock,
                 boards,
-                apps: apps.map(|apps| apps.clocks()),
+                apps: apps.clocks(),
             };
             let open = seen
                 .own
@@ -1236,11 +1234,7 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
             (BOARD_EVENT, json(&told))
         });
     let devices = (current.devices != sent.devices).then(|| told_devices(current.devices));
-    let unheard = BTreeMap::new();
-    let (sent_apps, current_apps) = (
-        sent.apps.as_deref().unwrap_or(&unheard),
-        current.apps.as_deref().unwrap_or(&unheard),
-    );
+    let (sent_apps, current_apps) = (&sent.apps, &current.apps);
     let apps = current_apps
         .iter()
         .filter(|(name, stand)| sent_apps.get(*name) != Some(*stand))
@@ -1319,7 +1313,7 @@ fn list_changes<'a>(
 /// every node presence in it, when it has any, then the lists of the
 /// server's own node and of each linked node: its projects, its terminals,
 /// its session list clock, then each of its browsers, the clock of the
-/// signed-in devices, and last, while apps are on, where each app stands.
+/// signed-in devices, and last where each app stands.
 /// However many there are, a stream opens with them all, ahead of its
 /// buffer.
 fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
@@ -1340,7 +1334,7 @@ fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
         .chain(nodes)
         .chain(lists)
         .chain([told_devices(current.devices)])
-        .chain(current.apps.as_deref().map(told_apps))
+        .chain([told_apps(&current.apps)])
         .collect()
 }
 
@@ -1476,7 +1470,7 @@ mod tests {
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
     use crate::sessions::tests::{LeaseHolder, Message};
     use crate::test_server::{Echo, Hang, TestServer, no_status, projects_of, self_path};
-    use crate::{Access, DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError};
+    use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError};
 
     /// Far past the 1 s poll, so a change that never comes fails the test,
     /// and inside the 3 s a holder that exits has to drop out within.
@@ -1502,12 +1496,13 @@ mod tests {
     const HUB_LABEL: &str = "Studio";
     const HUB_LABEL_FIELD: &str = "label";
     const HUB_NAME_FIELD: &str = "name";
-    /// The server's info, a snapshot of the sessions, one list of the nodes
-    /// and the devices clock.
-    const OPENING_EVENTS: usize = 4;
+    /// The server's info, a snapshot of the sessions, one list of the nodes,
+    /// the devices clock and where each app stands.
+    const OPENING_EVENTS: usize = 5;
     /// The server's info, a snapshot of the sessions, the projects, the
-    /// terminals, the session list clock and the devices clock.
-    const LISTED_OPENING_EVENTS: usize = 6;
+    /// terminals, the session list clock, the devices clock and where each
+    /// app stands.
+    const LISTED_OPENING_EVENTS: usize = 7;
     /// A node's projects, terminals, session list clock and one browser.
     const NODE_LIST_EVENTS: usize = 4;
     const LINKED_NODES: usize = 30;
@@ -1647,9 +1642,9 @@ mod tests {
             info: watch::Sender::new(ServerInfo::default()).subscribe(),
             projects: Arc::new(projects_of(&state_dir)),
             clock: Arc::default(),
+            apps: Arc::new(AppFrames::new(state_dir.clone(), None)),
             state_dir,
             devices: watch::Sender::new(0).subscribe(),
-            apps: None,
         }
     }
 
@@ -2596,7 +2591,8 @@ mod tests {
                 TERMINALS_EVENT,
                 SESSIONS_EVENT,
                 BROWSER_EVENT,
-                DEVICES_EVENT
+                DEVICES_EVENT,
+                APPS_SNAPSHOT_EVENT
             ]
         );
         assert_eq!(opened[0].1, SERVER_INFO);
@@ -2708,11 +2704,11 @@ mod tests {
         );
     }
 
-    fn app_clocks(state_clock: u64) -> Option<Arc<BTreeMap<String, AppStand>>> {
+    fn app_clocks(state_clock: u64) -> Arc<BTreeMap<String, AppStand>> {
         app_stands(state_clock, 0)
     }
 
-    fn app_stands(state_clock: u64, health_clock: u64) -> Option<Arc<BTreeMap<String, AppStand>>> {
+    fn app_stands(state_clock: u64, health_clock: u64) -> Arc<BTreeMap<String, AppStand>> {
         let clock = AppClock {
             name: APP_NAME.to_owned(),
             revision: APP_REVISION.to_owned(),
@@ -2723,7 +2719,7 @@ mod tests {
             clock,
             health_clock,
         };
-        Some(Arc::new(BTreeMap::from([(APP_NAME.to_owned(), stand)])))
+        Arc::new(BTreeMap::from([(APP_NAME.to_owned(), stand)]))
     }
 
     #[test]
@@ -2760,10 +2756,7 @@ mod tests {
             apps: app_clocks(1),
             ..Told::default()
         };
-        let current = Told {
-            apps: Some(Arc::default()),
-            ..Told::default()
-        };
+        let current = Told::default();
 
         let told = changes(&sent, &current);
 
@@ -2775,11 +2768,11 @@ mod tests {
         );
     }
 
-    #[test_case(None, None ; "apps_off")]
-    #[test_case(app_clocks(1), Some(json!([{ "app": APP_NAME, "revision": APP_REVISION, "state_clock": 1, "activity_clock": 1, "health_clock": 0 }])) ; "apps_on")]
-    fn a_stream_opens_with_where_each_app_stands_while_apps_are_on(
-        apps: Option<Arc<BTreeMap<String, AppStand>>>,
-        snapshot: Option<Value>,
+    #[test_case(Arc::default(), json!([]) ; "no_app")]
+    #[test_case(app_clocks(1), json!([{ "app": APP_NAME, "revision": APP_REVISION, "state_clock": 1, "activity_clock": 1, "health_clock": 0 }]) ; "an_app")]
+    fn a_stream_opens_with_where_each_app_stands(
+        apps: Arc<BTreeMap<String, AppStand>>,
+        snapshot: Value,
     ) {
         let opened = opening(
             SERVER_INFO,
@@ -2793,15 +2786,12 @@ mod tests {
             .iter()
             .find(|(name, _)| *name == APPS_SNAPSHOT_EVENT)
             .map(|(_, data)| serde_json::from_str::<Value>(data).unwrap());
-        assert_eq!(told, snapshot);
+        assert_eq!(told, Some(snapshot));
     }
 
     #[test]
     fn an_app_published_then_changed_elsewhere_is_told_to_an_open_stream() {
-        let server = TestServer::start_with_access(Access {
-            apps: true,
-            ..Access::default()
-        });
+        let server = TestServer::start();
         let mut events = Events::open(&server);
         events.next_named(&server, SESSIONS_EVENT);
         let apps = caudra_agent::apps::shared(&server.state_dir).unwrap();
@@ -2917,7 +2907,8 @@ mod tests {
                 PROJECTS_EVENT,
                 TERMINALS_EVENT,
                 SESSIONS_EVENT,
-                DEVICES_EVENT
+                DEVICES_EVENT,
+                APPS_SNAPSHOT_EVENT
             ]
         );
         assert_eq!(opened[0].1["pid"], process::id());

@@ -17,8 +17,8 @@ Caudra releases ownership on normal exit, process termination, or a crash. A
 running process that has stopped responding still owns its session. You can
 still fork an active session, because the child gets a new ID.
 
-On Linux and macOS, with the experimental
-[web server](/docs/serve/#take-over-a-session) on, a browser signed in to it
+On Linux and macOS, while the
+[web server](/docs/serve/#take-over-a-session) runs, a browser signed in to it
 can move a session that a TUI holds to the server. The TUI saves the session,
 closes its tab with a notice, and stops the session there. The server then opens
 it at once, so `caudra --session <id>`
@@ -34,7 +34,7 @@ behind, so the picker and `caudra --continue` skip it.
 
 ## Agent messaging {#cross-session-messaging}
 
-While the experimental `agent_messaging` switch is on, sessions and persistent agents on your linked machines can message each other and commission work. Scripts and webhooks can message them too. See [Agent messaging](/docs/messaging/).
+Sessions and persistent agents on your linked machines can message each other and commission work. Scripts and webhooks can message them too. See [Agent messaging](/docs/messaging/).
 
 ## Background tasks
 

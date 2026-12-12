@@ -1299,7 +1299,6 @@ mod tests {
     use std::fs;
     use std::sync::atomic::Ordering;
 
-    use caudra_config::FeatureFlags;
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::decision_log::DecisionEffect;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
@@ -2722,7 +2721,7 @@ mod tests {
     #[test]
     fn permission_contract_is_the_registered_native_identity() {
         let registry = ToolRegistry::new();
-        crate::tools::native::register(&registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&registry).unwrap();
         let registered = registry.get(MEMORY_TOOL_NAME).unwrap();
         assert_eq!(
             registered.source.permission_identity(MEMORY_TOOL_NAME),

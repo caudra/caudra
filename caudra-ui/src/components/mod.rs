@@ -1813,11 +1813,7 @@ pub(crate) fn test_pricing() -> ModelPricing {
 pub(crate) fn register_native_tools() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| {
-        caudra_agent::tools::native::register(
-            caudra_agent::tools::ToolRegistry::global(),
-            caudra_config::FeatureFlags::all(),
-        )
-        .unwrap();
+        caudra_agent::tools::native::register(caudra_agent::tools::ToolRegistry::global()).unwrap();
     });
 }
 

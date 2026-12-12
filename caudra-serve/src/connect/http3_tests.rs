@@ -425,7 +425,7 @@ fn no_http3_is_advertised_while_it_is_off(relay_without_udp: bool) {
 /// address the relay saw, and that address.
 fn direct_hub(relay: &LocalRelay) -> (TestServer, ConnectStatus, SocketAddr) {
     let mut access = relay.access();
-    access.connect.as_mut().unwrap().direct = true;
+    access.connect.direct = true;
     let hub = TestServer::start_with_access(access);
     let status = relay.until(&hub, NEVER_DIRECT, |status| {
         status.state == ConnectState::Online
@@ -939,7 +939,7 @@ fn a_browser_is_refused_at_once_while_http3_is_off() {
 fn a_change_over_http3_that_stops_connect_is_saved(method: Method, path: &str, forgets: bool) {
     let relay = LocalRelay::start();
     let access = relay.access();
-    let config = access.connect.clone().unwrap();
+    let config = access.connect.clone();
     let hub = TestServer::start_with_access(access);
     let config_path = hub.state_dir.persistent_path().join(CONFIG_FILE);
     fs::write(
@@ -975,7 +975,7 @@ fn a_change_over_http3_that_stops_connect_is_saved(method: Method, path: &str, f
     });
     if forgets {
         let mut access = relay.access();
-        access.connect = Some(saved());
+        access.connect = saved();
         let restarted = hub.restart_with_access(access);
         assert_eq!(relay.status(&restarted).host, None);
     } else {

@@ -591,7 +591,7 @@ pub struct NodeParts {
     /// else this machine's host name.
     pub label: Option<NodeLabel>,
     /// The process's messaging sessions, which send and take mail through
-    /// the hub that holds it while messaging is on.
+    /// the hub that holds it while the host takes messages.
     pub peer_host: Option<PeerHost>,
     /// The hub that holds this machine's mail, by id or label.
     pub mail_hub: Option<String>,
