@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::future::Future;
@@ -23,6 +24,10 @@ use caudra_browser::agent::{
     SCHEME_REFUSED, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
+use caudra_browser::capture::{
+    CaptureError, CaptureInfo, CaptureKind, CaptureSession, CaptureState, CapturedFile, NO_CAPTURE,
+    ONE_TRACE, OVER_QUOTA, STOP_IT_FIRST, TAKEN_OVER,
+};
 use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::deck_export::{
     self, Asset, ENTRY, ExportFormat, ExportOptions, Exported, MISSING_ASSET, PAGE_FAILED,
@@ -30,18 +35,26 @@ use caudra_browser::deck_export::{
 };
 use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
+use caudra_browser::emulation::{Cache, Emulation, NetworkSetting, PROCESS_WIDE, Preset};
 use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::filters::{FilterEngine, FilterLists};
 use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
 use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
+use caudra_browser::network::{Filter, NO_REQUEST, StatusClass, StatusFilter};
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{
     AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
 };
+use caudra_browser::performance::{
+    ALREADY_TRACING, CaptureOptions, FREEZES, NO_HEAP_QUERY, NOT_A_SNAPSHOT,
+};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
+use caudra_browser::routes::{
+    Fulfill, MAX_DELAY_MS, ROUTE_BLOCKED, ROUTE_FULFILLED, RouteAction, RouteSummary,
+};
 use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming};
 use caudra_browser::upload::{
@@ -49,10 +62,10 @@ use caudra_browser::upload::{
 };
 use caudra_browser::viewer::{self, Outgoing, PAGE_CHANGED, ProjectView};
 use caudra_browser::wire::{
-    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
-    DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
-    ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, UploadFile, ViewerKind,
-    decode_frame,
+    ApprovalOp, BrowserOp, ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint,
+    DomainCookies, DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner,
+    RegionHeader, ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, UploadFile,
+    ViewerKind, decode_frame,
 };
 use caudra_browser::{
     Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
@@ -170,6 +183,8 @@ const FILES: &str = "files";
 const LOCKS: &str = "locks";
 const DOWNLOADS: &str = "downloads";
 const INCOGNITO: &str = "incognito";
+const CAPTURES: &str = "captures";
+const MISSING_CAPTURE: &str = "cap_000000000000";
 const SHOWN: &str = "project-downloads";
 const FILTERS: &str = "filters";
 const STALE_CONTEXT: &str = "stale";
@@ -473,6 +488,48 @@ const FETCHED: &str = "loaded";
 /// Posts random bytes, which are not UTF-8, as a form's file the way an upload does.
 const UPLOAD_BINARY: &str = "(() => { const body = new Uint8Array(125049); for (let at = 0; at < body.length; at += 65536) crypto.getRandomValues(body.subarray(at, at + 65536)); const form = new FormData(); form.append('file', new Blob([body]), 'random.bin'); return fetch('/upload', { method: 'POST', body: form }).then(response => response.ok ? 'loaded' : 'failed', () => 'blocked'); })()";
 const CONTENT_LENGTH: &str = "content-length";
+const OK: &str = "200 OK";
+const FOUND: &str = "302 Found";
+const MISSING_STATUS: &str = "404 Not Found";
+/// A page whose script makes the requests the network tests read: one with a token in its URL,
+/// one the server does not have, a redirect, and a sign-in that sets a session cookie.
+const NET: &str = "/net";
+const NET_API: &str = "/net/api";
+const NET_MISSING: &str = "/net/missing";
+const NET_REDIRECT: &str = "/net/redirect";
+const NET_LOGIN: &str = "/net/login";
+const NET_STYLES: &str = "/net/styles.css";
+const NET_SECOND: &str = "/net/second";
+const NET_CANARY: &str = "c4n4ry-n3t-s3cret";
+const NET_DONE: &str = "Net done";
+const NET_TITLE: &str = "document.title";
+const NET_LOGIN_BODY: &str = r#"{"ok":true}"#;
+const REVEAL_REASON: &str = "Check the session cookie the login set";
+/// The page spells the canary backwards, so its own source, which a HAR keeps unmasked, never
+/// holds it.
+static NET_PAGE: LazyLock<String> = LazyLock::new(|| {
+    let reversed: String = NET_CANARY.chars().rev().collect();
+    format!(
+        r#"<!doctype html><title>Net</title><link rel="stylesheet" href="{NET_STYLES}">
+<script>
+(async () => {{
+  const secret = [...'{reversed}'].reverse().join('');
+  const read = async (...asked) => (await fetch(...asked)).text();
+  await read(`{NET_API}?token=${{secret}}`);
+  await read('{NET_MISSING}');
+  await read('{NET_REDIRECT}');
+  await read('{NET_LOGIN}', {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/x-www-form-urlencoded', 'X-Csrf-Token': secret }},
+    body: `user=ada&password=${{secret}}`,
+  }});
+  document.title = '{NET_DONE}';
+}})();
+</script>"#
+    )
+});
+static NET_API_BODY: LazyLock<String> =
+    LazyLock::new(|| format!(r#"{{"access_token":"{NET_CANARY}","user":"ada"}}"#));
 const FETCH_BLOCKED: &str = "blocked";
 const CONTEXT_POLICY: &str = "the context's own policy";
 const HEAVY: &str = "/heavy";
@@ -523,6 +580,186 @@ const MARKED: &str = "loaded";
 const UNMARKED: &str = "none";
 const LOADED: &str = "document.readyState";
 const COMPLETE: &str = "complete";
+const HOT: &str = "/hot";
+const HOT_SCRIPT_PATH: &str = "/hot.js";
+const HOT_SCRIPT_MAP_PATH: &str = "/hot.js.map";
+const HOT_PAGE: &str =
+    r#"<!doctype html><title>Hot</title><h1>Hot page</h1><script src="/hot.js"></script>"#;
+/// Burns the CPU in `burnFor` for `ms` milliseconds, 150 of them as it loads.
+const HOT_SCRIPT: &str = "function burnFor(ms) {
+  const end = Date.now() + ms;
+  let x = 0;
+  while (Date.now() < end) {
+    for (let i = 0; i < 100000; i++) x = (x * 31 + i) % 1000003;
+  }
+  return x;
+}
+window.burn = (ms) => burnFor(ms);
+burnFor(150);
+//# sourceMappingURL=hot.js.map
+";
+const HOT_FUNCTION: &str = "burnFor";
+const HOT_SOURCE: &str = "src/hot.ts";
+/// Where `burnFor` starts in [`HOT_SOURCE`], from 1: [`HOT_SCRIPT_MAP`] moves each line down 10.
+const HOT_LINE: u64 = 11;
+const BURN: &str = "burn(400)";
+const DEVTOOLS_INTERVAL_US: u32 = 1000;
+/// Pages whose paths only the trace's other tabs load, so the trace file or summary naming them
+/// shows those tabs leaked into it.
+const NEIGHBOUR_PAGE: &str = "/neighbour-tab";
+const OTHER_PROFILE_PAGE: &str = "/other-profile-tab";
+const LCP_ELEMENT: &str = "h1";
+static HOT_SCRIPT_MAP: LazyLock<String> = LazyLock::new(|| shifted_map(HOT_SCRIPT, HOT_SOURCE));
+const LEAKY: &str = "/leaky";
+const LEAKY_SCRIPT_PATH: &str = "/leaky.js";
+const LEAKY_SCRIPT_MAP_PATH: &str = "/leaky.js.map";
+const LEAKY_PAGE: &str =
+    r#"<!doctype html><title>Leaky</title><h1>Leaky page</h1><script src="/leaky.js"></script>"#;
+/// Keeps what `allocate` makes, and the DOM nodes `leak` detaches, each carrying
+/// [`HEAP_CANARY`] in an attribute, its text, and a string a `LeakyThing` holds.
+const LEAKY_SCRIPT: &str = "function makeThings(count) {
+  const made = [];
+  for (let i = 0; i < count; i++) made.push(new Array(64).fill(i));
+  return made;
+}
+class LeakyThing { constructor(note) { this.note = note; } }
+const secret = ['HEAP', 'CANARY', '7f3d'].join('');
+window.kept = [];
+window.leaked = [];
+window.leakedThings = [];
+window.allocate = (count) => window.kept.push(makeThings(count));
+window.leak = (count) => {
+  for (let i = 0; i < count; i++) {
+    const div = document.createElement('div');
+    div.className = secret;
+    div.id = secret + i;
+    div.textContent = secret;
+    document.body.append(div);
+    div.remove();
+    window.leaked.push(div);
+    window.leakedThings.push(new LeakyThing(secret + i));
+  }
+  return window.leaked.length;
+};
+//# sourceMappingURL=leaky.js.map
+";
+static LEAKY_SCRIPT_MAP: LazyLock<String> =
+    LazyLock::new(|| shifted_map(LEAKY_SCRIPT, LEAKY_SOURCE));
+const LEAKY_SOURCE: &str = "src/leaky.ts";
+const LEAKY_FUNCTION: &str = "makeThings";
+/// Where `makeThings` starts in [`LEAKY_SOURCE`], from 1.
+const LEAKY_LINE: u64 = 11;
+const LEAKY_CLASS: &str = "LeakyThing";
+const DETACHED_DIV: &str = "<div>";
+const HEAP_CANARY: &str = "HEAPCANARY7f3d";
+const LEAKED_DIVS: u64 = 50;
+const ALLOCATE: &str = "allocate(20000)";
+const KEEP_JUNK: &str = "window.junk = makeThings(50000); 1";
+const DROP_JUNK: &str = "window.junk = null; 1";
+const COVERED: &str = "/covered";
+const COVERED_SCRIPT_PATH: &str = "/covered.js";
+const COVERED_SCRIPT_MAP_PATH: &str = "/covered.js.map";
+const COVERED_STYLES_PATH: &str = "/covered.css";
+const COVERED_PAGE: &str = r#"<!doctype html><title>Covered</title><link rel="stylesheet" href="/covered.css"><style>p { margin: 0 } .never-DEADCODECANARY91 { margin: 1px }</style><h1 class="shown">Covered</h1><p>covered</p><script src="/covered.js"></script><script>window.inlineRan = true;</script>"#;
+/// Calls `showCovered` as it loads, never `neverCalled`, which holds [`COVERAGE_CANARY`].
+const COVERED_SCRIPT: &str = "function showCovered() {
+  document.title = 'Covered ready';
+  return 1;
+}
+function neverCalled() {
+  const canary = 'DEADCODECANARY91';
+  return canary.length;
+}
+showCovered();
+//# sourceMappingURL=covered.js.map
+";
+static COVERED_SCRIPT_MAP: LazyLock<String> =
+    LazyLock::new(|| shifted_map(COVERED_SCRIPT, COVERED_SOURCE));
+const COVERED_STYLES: &str = ".shown { color: teal }\n.never-DEADCODECANARY91 { color: red }\n";
+const COVERED_SOURCE: &str = "src/covered.ts";
+const COVERED_STYLES_FILE: &str = "covered.css";
+const COVERED_INLINE: &str = "covered#inline";
+const COVERED_TITLE: &str = "Covered ready";
+const DEAD_FUNCTION: &str = "neverCalled";
+/// Where `neverCalled` starts in [`COVERED_SOURCE`], from 1.
+const DEAD_LINE: u64 = 15;
+const COVERAGE_CANARY: &str = "DEADCODECANARY91";
+const COVERAGE_EXTENSION: &str = ".coverage.json";
+const SMALL_QUOTA: u64 = 64 * 1024;
+/// [`FETCH_SECOND`] past the HTTP cache, so only the network answers it.
+const FETCH_SECOND_UNCACHED: &str = "fetch('/second', { cache: 'no-store' }).then(response => response.ok ? 'loaded' : 'failed', () => 'blocked')";
+const FETCH_REFUSED: &str = "blocked";
+const THROTTLED_CPU: f64 = 4.0;
+const VIEWER_VIEWPORT: (u32, u32) = (700, 500);
+const VIEWPORT_WIDTH: &str = "innerWidth";
+const ROUTED: &str = "/routed";
+const ROUTED_PATTERN: &str = "*/routed";
+const SECOND_PATTERN: &str = "*/second";
+const MOCK_STATUS: u16 = 503;
+const MOCK_HEADER: &str = "X-Mock";
+const MOCK_HEADER_VALUE: &str = "yes";
+const MOCK_BODY: &str = "mocked";
+/// Fetches [`ROUTED`] past the HTTP cache, answered as `status|x-mock|body`.
+const FETCH_ROUTED: &str = "fetch('/routed', { cache: 'no-store' }).then(response => response.text().then(text => [response.status, response.headers.get('x-mock'), text].join('|')), () => 'blocked')";
+const MOCKED: &str = "503|yes|mocked";
+const UNMOCKED_PREFIX: &str = "200||";
+const ROUTE_DELAY_MS: u64 = 800;
+/// The least a fetch [`ROUTE_DELAY_MS`] delays takes as the page measures it, below the delay for
+/// the page's coarse clock.
+const DELAYED_AT_LEAST_MS: f64 = 700.0;
+const TIME_ROUTED: &str = "(async () => { const start = performance.now(); await fetch('/routed', { cache: 'no-store' }); return performance.now() - start; })()";
+const START_ROUTED: &str = "window.routed = fetch('/routed', { cache: 'no-store' }).then(response => response.status, () => 'failed'); 1";
+const ROUTED_ANSWER: &str = "window.routed";
+const BLOCKED_FIELD: &str = "blocked";
+const ROUTED_FIELD: &str = "routed";
+const STATUS_FIELD: &str = "status";
+const INTERCEPTED_FIELD: &str = "intercepted";
+const WORKERS: &str = "/workers";
+const WORKER_SCRIPT: &str = "/workers/worker.js";
+/// The frame [`WORKERS_PAGE`] loads from `localhost`, another site than the lab's `127.0.0.1`.
+const WORKERS_FRAME: &str = "/workers/frame";
+const WORKER_DATA: &str = "/workers/data";
+const FRAME_DATA: &str = "/workers/frame-data";
+const WORKERS_DATA_BODY: &str = r#"{"from":"a worker or frame"}"#;
+/// What fetching [`WORKER_DATA`] or [`FRAME_DATA`] answers, as `status|x-mock|body`.
+const WORKERS_DATA_FETCHED: &str = r#"200||{"from":"a worker or frame"}"#;
+const WORKER_HOT_FUNCTION: &str = "burnInWorker";
+/// Fetches what it is told, past the HTTP cache, as [`FETCH_ROUTED`] answers, or burns 400 ms
+/// in [`WORKER_HOT_FUNCTION`] when told `burn`.
+const WORKER_SCRIPT_BODY: &str = "const fetched = url => fetch(url, { cache: 'no-store' }).then(response => response.text().then(text => [response.status, response.headers.get('x-mock'), text].join('|')), () => 'blocked');
+function burnInWorker(ms) { const end = performance.now() + ms; let spun = 0; while (performance.now() < end) spun += Math.sqrt(spun + 1); return spun; }
+onmessage = async ({ data }) => postMessage(data === 'burn' ? String(burnInWorker(400) > 0) : await fetched(data));";
+/// Starts a worker and a frame of another site, which has a worker of its own and says it is
+/// ready once that answered. `inWorker` and `inFrame` hand a message to either.
+const WORKERS_PAGE: &str = r#"<!doctype html><title>Workers</title><script>
+const worker = new Worker('/workers/worker.js');
+window.inWorker = message => new Promise(resolve => { worker.onmessage = ({ data }) => resolve(data); worker.postMessage(message); });
+const frame = document.createElement('iframe');
+frame.src = location.origin.replace('127.0.0.1', 'localhost') + '/workers/frame';
+const fromFrame = () => new Promise(resolve => addEventListener('message', function heard({ data, source }) { if (source === frame.contentWindow) { removeEventListener('message', heard); resolve(data); } }));
+window.frameReady = fromFrame();
+window.inFrame = message => { const answer = fromFrame(); frame.contentWindow.postMessage(message, '*'); return answer; };
+document.documentElement.append(frame);
+</script>"#;
+const WORKERS_FRAME_PAGE: &str = r#"<!doctype html><title>Frame</title><script>
+const fetched = url => fetch(url, { cache: 'no-store' }).then(response => response.text().then(text => [response.status, response.headers.get('x-mock'), text].join('|')), () => 'blocked');
+addEventListener('message', async ({ data, source }) => source.postMessage(await fetched(data), '*'));
+const worker = new Worker('/workers/worker.js');
+worker.onmessage = ({ data }) => parent.postMessage(data, '*');
+worker.postMessage('/workers/data');
+</script>"#;
+const FRAME_READY: &str = "window.frameReady";
+/// At the site's root, so its scope covers [`WORKERS`].
+const SERVICE_WORKER: &str = "/workers-sw.js";
+const SERVICE_WORKER_BODY: &str = "addEventListener('fetch', () => {});";
+const SERVICE_WORKER_ACTIVE: &str = "active";
+const REGISTER_SERVICE_WORKER: &str = "navigator.serviceWorker.register('/workers-sw.js').then(() => navigator.serviceWorker.ready).then(registration => registration.active.state === 'activated' || registration.active.state === 'activating' ? 'active' : registration.active.state)";
+const IN_WORKER: &str = "inWorker";
+const IN_FRAME: &str = "inFrame";
+const BURN_MESSAGE: &str = "burn";
+const IFRAME_TARGET: &str = "iframe";
+const TARGET_FIELD: &str = "target";
+const MS_FIELD: &str = "ms";
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -604,6 +841,7 @@ fn supervisor_loading(
             uploads: files.join("uploads"),
             incognito: files.join(INCOGNITO),
             shown: state.join(SHOWN),
+            captures: files.join(CAPTURES),
         },
         log: state.join(format!("{name}.log")),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
@@ -655,9 +893,10 @@ fn serve_site() -> String {
                 let body_length = content_length(&mut reader);
                 let _ = io::copy(&mut reader.take(body_length), &mut io::sink());
                 let (content_type, body) = page(&request);
+                let (status, headers) = exchange(&request);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
@@ -681,9 +920,27 @@ fn content_length(reader: &mut impl BufRead) -> u64 {
     length
 }
 
+/// The status and headers beyond the type the site answers a request line with.
+fn exchange(request: &str) -> (&'static str, String) {
+    match request.split_whitespace().nth(1).unwrap_or_default() {
+        NET_MISSING => (MISSING_STATUS, String::new()),
+        NET_REDIRECT => (FOUND, format!("Location: {NET_API}?page=2\r\n")),
+        NET_LOGIN => (
+            OK,
+            format!("Set-Cookie: sid={NET_CANARY}; HttpOnly; Path=/\r\n"),
+        ),
+        _ => (OK, String::new()),
+    }
+}
+
 /// The type and body the site answers a request line with.
 fn page(request: &str) -> (&'static str, &'static str) {
     match request.split_whitespace().nth(1).unwrap_or_default() {
+        NET => (HTML, NET_PAGE.as_str()),
+        NET_STYLES => (CSS, DOM_STYLES),
+        NET_LOGIN => (JSON, NET_LOGIN_BODY),
+        NET_SECOND => (HTML, SECOND_PAGE),
+        api if api.starts_with(NET_API) => (JSON, NET_API_BODY.as_str()),
         SECOND => (HTML, SECOND_PAGE),
         DOWNLOAD => (OCTET_STREAM, DOWNLOAD_BODY),
         DOM => (HTML, DOM_PAGE),
@@ -720,6 +977,21 @@ fn page(request: &str) -> (&'static str, &'static str) {
         ORIGIN_SCRIPT_MAP_PATH => (JSON, ORIGIN_SCRIPT_MAP),
         ORIGIN_STYLES_PATH => (CSS, ORIGIN_STYLES),
         ORIGIN_STYLES_MAP_PATH => (JSON, ORIGIN_STYLES_MAP),
+        HOT => (HTML, HOT_PAGE),
+        HOT_SCRIPT_PATH => (JAVASCRIPT, HOT_SCRIPT),
+        HOT_SCRIPT_MAP_PATH => (JSON, HOT_SCRIPT_MAP.as_str()),
+        LEAKY => (HTML, LEAKY_PAGE),
+        LEAKY_SCRIPT_PATH => (JAVASCRIPT, LEAKY_SCRIPT),
+        LEAKY_SCRIPT_MAP_PATH => (JSON, LEAKY_SCRIPT_MAP.as_str()),
+        COVERED => (HTML, COVERED_PAGE),
+        COVERED_SCRIPT_PATH => (JAVASCRIPT, COVERED_SCRIPT),
+        COVERED_SCRIPT_MAP_PATH => (JSON, COVERED_SCRIPT_MAP.as_str()),
+        COVERED_STYLES_PATH => (CSS, COVERED_STYLES),
+        WORKERS => (HTML, WORKERS_PAGE),
+        WORKER_SCRIPT => (JAVASCRIPT, WORKER_SCRIPT_BODY),
+        SERVICE_WORKER => (JAVASCRIPT, SERVICE_WORKER_BODY),
+        WORKERS_FRAME => (HTML, WORKERS_FRAME_PAGE),
+        WORKER_DATA | FRAME_DATA => (JSON, WORKERS_DATA_BODY),
         _ => (HTML, LAB_PAGE),
     }
 }
@@ -905,9 +1177,15 @@ async fn the_agent_reads_and_drives_a_page() {
     })
     .await;
     assert_eq!(console["untrusted"], true);
-    let network = run(&lab, AgentRequest::Network { tab: None })
-        .await
-        .unwrap();
+    let network = run(
+        &lab,
+        AgentRequest::Network {
+            tab: None,
+            filter: Filter::default(),
+        },
+    )
+    .await
+    .unwrap();
     let document = &network["requests"][0];
     assert_eq!(
         (document["url"].as_str(), document["status"].as_u64()),
@@ -2004,6 +2282,114 @@ async fn a_download_the_user_started_stays_from_the_agent() {
         Err(BrowserError::Refused(format!(
             "{NO_DOWNLOAD}: {}",
             download.guid
+        )))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_session_of_its_own_spools_a_stream_into_a_capture_the_project_lists() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let mut spool = browser
+        .begin_capture(&tab, Some(SESSION), CaptureKind::Body)
+        .unwrap();
+    let capture = spool.id().to_owned();
+    let session = CaptureSession::attach(&browser, &tab).await.unwrap();
+
+    let evaluated = session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "6 * 7", "returnByValue": true }),
+        )
+        .await
+        .unwrap();
+    let tree = session.call("Page.getFrameTree", json!({})).await.unwrap();
+    let loaded = session
+        .call(
+            "Network.loadNetworkResource",
+            json!({ "frameId": tree["frameTree"]["frame"]["id"], "url": format!("{}{SECOND}", lab.site),
+                "options": { "disableCache": true, "includeCredentials": false } }),
+        )
+        .await
+        .unwrap();
+    let stream = loaded["resource"]["stream"].as_str().unwrap();
+    session.stream_to(stream, &mut spool).await.unwrap();
+    spool.publish(None).unwrap();
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let saved = run(
+        &lab,
+        AgentRequest::CaptureFile {
+            capture: capture.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(evaluated["result"]["value"], json!(42));
+    let listed: Vec<CaptureInfo> = serde_json::from_value(status["captures"].clone()).unwrap();
+    let listed: Vec<_> = listed
+        .into_iter()
+        .map(|info| (info.capture, info.tab, info.state, info.bytes))
+        .collect();
+    assert_eq!(
+        listed,
+        [(
+            capture,
+            tab.clone(),
+            CaptureState::Ready,
+            SECOND_PAGE.len() as u64
+        )]
+    );
+    let file: CapturedFile = serde_json::from_value(saved).unwrap();
+    assert_eq!(fs::read_to_string(&file.path).unwrap(), SECOND_PAGE);
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_takeover_cancels_the_agents_capture_of_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let spool = browser
+        .begin_capture(&tab, Some(SESSION), CaptureKind::Cpu)
+        .unwrap();
+    let capture = spool.id().to_owned();
+
+    let held = take_over(&browser, &tab).await;
+    let status = run(
+        &lab,
+        AgentRequest::CaptureStatus {
+            capture: capture.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let info: CaptureInfo = serde_json::from_value(status).unwrap();
+    assert_eq!(
+        info.state,
+        CaptureState::Cancelled {
+            reason: TAKEN_OVER.to_owned()
+        }
+    );
+    assert!(spool.ended().is_cancelled());
+    assert_eq!(
+        browser
+            .begin_capture(&tab, Some(SESSION), CaptureKind::Cpu)
+            .map(drop),
+        Err(BrowserError::UserHolds(held))
+    );
+    assert_eq!(
+        run(
+            &lab,
+            AgentRequest::CaptureStatus {
+                capture: MISSING_CAPTURE.to_owned()
+            }
+        )
+        .await,
+        Err(BrowserError::Refused(format!(
+            "{NO_CAPTURE}: {MISSING_CAPTURE}"
         )))
     );
 }
@@ -5473,5 +5859,1836 @@ async fn a_print_page_that_fails_ends_the_export_with_why(drawing: &str, why: &s
     assert!(
         matches!(&refused, Err(BrowserError::Refused(reason)) if reason == why),
         "{refused:?}"
+    );
+}
+
+/// The network answer of `tab`, as `filter` takes it.
+async fn network(lab: &Lab, tab: &str, filter: Filter) -> Value {
+    run(
+        lab,
+        AgentRequest::Network {
+            tab: Some(tab.to_owned()),
+            filter,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The row of `network` whose URL ends in `path`.
+fn row<'a>(network: &'a Value, path: &str) -> &'a Value {
+    network["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["url"].as_str().is_some_and(|url| url.ends_with(path)))
+        .unwrap_or_else(|| panic!("no request to {path} in {network}"))
+}
+
+/// What `request` answers of `id` in `tab`, with its body.
+async fn request_with_body(lab: &Lab, tab: &str, id: &Value) -> Value {
+    run(
+        lab,
+        AgentRequest::Request {
+            tab: Some(tab.to_owned()),
+            id: id.as_u64().unwrap(),
+            body: true,
+            reveal: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// What the agent sees in place of `secret`.
+fn masked(secret: &str) -> String {
+    format!("<redacted, {} chars>", secret.chars().count())
+}
+
+/// A tab on the network page once its script made every request.
+async fn net_tab(lab: &Lab) -> String {
+    let tab = open(lab, NET).await;
+    evaluates_to(lab, &tab, NET_TITLE, NET_DONE).await;
+    eventually(|| async {
+        let log = network(lab, &tab, Filter::default()).await;
+        log["requests"]
+            .as_array()?
+            .iter()
+            .all(|row| row.get("ms").is_some() || row.get("failed").is_some())
+            .then_some(())
+    })
+    .await;
+    tab
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_log_keeps_each_hop_with_its_secrets_masked() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+
+    let all = network(&lab, &tab, Filter::default()).await;
+    let missing = network(
+        &lab,
+        &tab,
+        Filter {
+            status: Some(StatusFilter::Class(StatusClass::ClientError)),
+            ..Filter::default()
+        },
+    )
+    .await;
+
+    assert!(!all.to_string().contains(NET_CANARY), "{all}");
+    let document = row(&all, NET);
+    assert_eq!(
+        (&document["type"], &document["status"]),
+        (&json!("Document"), &json!(200))
+    );
+    let redirect = row(&all, NET_REDIRECT);
+    let followed = row(&all, "?page=2");
+    assert_eq!(redirect["status"], 302);
+    assert_eq!(followed["redirect_of"], redirect["id"]);
+    assert_eq!(row(&all, NET_LOGIN)["method"], "POST");
+    assert_eq!(missing["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(row(&missing, NET_MISSING)["status"], 404);
+    assert_eq!(all["summary"]["status"]["4xx"], 1);
+    assert_eq!(all["summary"]["failures"][0]["reason"], "HTTP 404");
+    assert_eq!(
+        all["summary"]["render_blocking"][0]["url"],
+        format!("{}{NET_STYLES}", lab.site)
+    );
+    assert_eq!(
+        (&all["hidden"], &all["dropped"], &all["untrusted"]),
+        (&json!(0), &json!(0), &json!(true))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_shows_its_headers_cookies_and_body_masked() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let all = network(&lab, &tab, Filter::default()).await;
+
+    let login = request_with_body(&lab, &tab, &row(&all, NET_LOGIN)["id"]).await;
+    let api = request_with_body(&lab, &tab, &row(&all, &masked(NET_CANARY))["id"]).await;
+
+    for answer in [&login, &api] {
+        assert!(!answer.to_string().contains(NET_CANARY), "{answer}");
+        assert_eq!(answer["redacted"], true);
+    }
+    let request = &login["request"];
+    assert_eq!(
+        request["response_headers"]["Set-Cookie"],
+        masked(&format!("sid={NET_CANARY}; HttpOnly; Path=/"))
+    );
+    assert_eq!(
+        request["request_headers"]["X-Csrf-Token"],
+        masked(NET_CANARY)
+    );
+    assert_eq!(
+        request["post_data"],
+        masked(&format!("user=ada&password={NET_CANARY}"))
+    );
+    assert_eq!(request["initiator"]["type"], "script");
+    assert_eq!(
+        request["initiator"]["frames"][0]["url"],
+        format!("{}{NET}", lab.site)
+    );
+    assert_eq!(login["body"]["text"], NET_LOGIN_BODY);
+    assert_eq!(
+        api["body"]["text"],
+        format!(
+            r#"{{"access_token":"{}","user":"ada"}}"#,
+            masked(NET_CANARY)
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_of_a_page_the_tab_left_is_evicted() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let api = row(&network(&lab, &tab, Filter::default()).await, NET_LOGIN)["id"].clone();
+    let browser = lab.supervisor.current().unwrap();
+
+    browser
+        .navigate(&tab, &format!("{}{NET_SECOND}", lab.site))
+        .await
+        .unwrap();
+    let earlier = network(
+        &lab,
+        &tab,
+        Filter {
+            all_pages: true,
+            ..Filter::default()
+        },
+    )
+    .await;
+    let current = eventually(|| async {
+        let current = network(&lab, &tab, Filter::default()).await;
+        current["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|request| request["url"].as_str().unwrap().ends_with(NET_SECOND))
+            .then_some(current)
+    })
+    .await;
+    let left = request_with_body(&lab, &tab, &api).await;
+
+    assert_eq!(current["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(row(&earlier, NET_LOGIN)["page"], 1);
+    assert_eq!(left["body_state"], "evicted", "{left}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revealing_a_request_waits_for_the_user_and_shows_its_secrets() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let login = row(&network(&lab, &tab, Filter::default()).await, NET_LOGIN)["id"]
+        .as_u64()
+        .unwrap();
+    let browser = lab.supervisor.current().unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let request = AgentRequest::Request {
+        tab: Some(tab.clone()),
+        id: login,
+        body: false,
+        reveal: Some(REVEAL_REASON.to_owned()),
+    };
+    let call =
+        tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
+
+    let approval = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .and_then(|summary| summary.approval)
+    })
+    .await;
+    browser.approve(&tab, &approval.id).unwrap();
+    let revealed = answer(call).await.unwrap();
+
+    assert_eq!(approval.op, ApprovalOp::Browser(BrowserOp::Reveal));
+    assert_eq!(
+        approval.label,
+        Some(format!("POST {}{NET_LOGIN}", lab.site))
+    );
+    assert_eq!(
+        (&revealed["approved"], &revealed["revealed"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(
+        revealed["request"]["post_data"],
+        format!("user=ada&password={NET_CANARY}")
+    );
+    assert!(
+        revealed["request"]["response_headers"]["Set-Cookie"]
+            .as_str()
+            .is_some_and(|cookie| cookie.contains(NET_CANARY)),
+        "{revealed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_har_capture_holds_every_hop_with_its_secrets_masked() {
+    let Some(lab) = lab() else { return };
+    let tab = net_tab(&lab).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let written = run(
+        &lab,
+        AgentRequest::Har {
+            tab: Some(tab.clone()),
+            filter: Filter::default(),
+            bodies: true,
+        },
+    )
+    .await
+    .unwrap();
+    let file = browser
+        .captures()
+        .file(written["capture"].as_str().unwrap(), PROJECT)
+        .unwrap();
+    let text = fs::read_to_string(&file.path).unwrap();
+    let har: Value = serde_json::from_str(&text).unwrap();
+
+    assert!(!text.contains(NET_CANARY), "{text}");
+    assert_eq!(file.kind, CaptureKind::Har);
+    let entries = har["log"]["entries"].as_array().unwrap();
+    assert_eq!(json!(entries.len()), written["entries"]);
+    let login = entries
+        .iter()
+        .find(|entry| entry["request"]["url"] == format!("{}{NET_LOGIN}", lab.site))
+        .unwrap();
+    assert_eq!(login["response"]["content"]["text"], NET_LOGIN_BODY);
+    assert_eq!(login["request"]["method"], "POST");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_made_while_the_user_held_the_tab_stay_hidden() {
+    let Some(lab) = lab() else { return };
+    let (browser, tab, _held) = taken_over(&lab).await;
+
+    browser
+        .navigate(&tab, &format!("{}{NET}", lab.site))
+        .await
+        .unwrap();
+    finishes_while_held(&browser, &tab).await;
+    browser.hand_back(&tab, None).unwrap();
+    let seen = network(&lab, &tab, Filter::default()).await;
+    let before = network(
+        &lab,
+        &tab,
+        Filter {
+            all_pages: true,
+            ..Filter::default()
+        },
+    )
+    .await;
+    let last_seen = before["requests"].as_array().unwrap().last().unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let asked = run(
+        &lab,
+        AgentRequest::Request {
+            tab: Some(tab.clone()),
+            id: last_seen + 1,
+            body: false,
+            reveal: None,
+        },
+    )
+    .await;
+
+    assert_eq!(seen["requests"], json!([]));
+    assert!(seen["hidden"].as_u64().unwrap() >= 5, "{seen}");
+    assert_eq!(asked, Err(BrowserError::Refused(NO_REQUEST.to_owned())));
+}
+
+/// Waits for the network page in `tab`, which the user holds, to finish its requests.
+async fn finishes_while_held(browser: &Browser, tab: &str) {
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .any(|summary| summary.id == tab && summary.title == NET_DONE)
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_the_filters_block_shows_why_in_the_network_log() {
+    let Some(lab) = lab() else { return };
+    lab.supervisor.set_filters(Some(lab_filters(&lab).await));
+    let tab = open(&lab, ADS).await;
+    blocked_reaches(&lab, &tab, BLOCKED_ADS).await;
+
+    let blocked = network(
+        &lab,
+        &tab,
+        Filter {
+            failed: Some(true),
+            ..Filter::default()
+        },
+    )
+    .await;
+
+    let list = format!("{}{FILTER_LIST_PATH}", lab.site);
+    assert_eq!(
+        row(&blocked, BANNER_PATH)["blocked"],
+        format!("{list}: {BANNER_PATH}")
+    );
+    assert_eq!(blocked["summary"]["blocked"], BLOCKED_ADS);
+}
+
+async fn start_cpu(lab: &Lab, tab: &str) -> Result<String, BrowserError> {
+    start_capture(lab, tab, CaptureKind::Cpu).await
+}
+
+async fn start_capture(lab: &Lab, tab: &str, kind: CaptureKind) -> Result<String, BrowserError> {
+    let started = run(
+        lab,
+        AgentRequest::CaptureStart {
+            tab: Some(tab.to_owned()),
+            kind,
+            options: CaptureOptions::default(),
+        },
+    )
+    .await?;
+    Ok(started["capture"].as_str().unwrap().to_owned())
+}
+
+async fn captured_file(lab: &Lab, capture: &str) -> CapturedFile {
+    let file = run(
+        lab,
+        AgentRequest::CaptureFile {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(file).unwrap()
+}
+
+async fn cancel(lab: &Lab, capture: &str) {
+    run(
+        lab,
+        AgentRequest::CaptureCancel {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn stop(lab: &Lab, capture: &str) -> CaptureInfo {
+    let stopped = run(
+        lab,
+        AgentRequest::CaptureStop {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(stopped).unwrap()
+}
+
+async fn capture_state(lab: &Lab, capture: &str) -> CaptureState {
+    let status = run(
+        lab,
+        AgentRequest::CaptureStatus {
+            capture: capture.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value::<CaptureInfo>(status).unwrap().state
+}
+
+/// The function of a cpu summary's `self` list with the most time in its own code, as `(name,
+/// file, line, mapped)`.
+fn hottest(summary: Option<&Value>) -> (Value, Value, Value, Value) {
+    let hottest = &summary.expect("a ready capture has a summary")["self"][0];
+    (
+        hottest["function"].clone(),
+        hottest["file"].clone(),
+        hottest["line"].clone(),
+        hottest["mapped"].clone(),
+    )
+}
+
+fn hot_in_its_source() -> (Value, Value, Value, Value) {
+    (
+        json!(HOT_FUNCTION),
+        json!(HOT_SOURCE),
+        json!(HOT_LINE),
+        json!(true),
+    )
+}
+
+/// Whether profile `profile` sampled a frame of function `function`.
+fn sampled(profile: &Value, function: &str) -> bool {
+    let nodes = profile["nodes"].as_array().cloned().unwrap_or_default();
+    let ids: Vec<&Value> = nodes
+        .iter()
+        .filter(|node| node["callFrame"]["functionName"] == function)
+        .map(|node| &node["id"])
+        .collect();
+    profile["samples"]
+        .as_array()
+        .is_some_and(|samples| samples.iter().any(|sample| ids.contains(&sample)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_names_the_hot_function_in_its_original_file_and_saves_a_devtools_profile() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let capture = start_cpu(&lab, &tab).await.unwrap();
+
+    let second = start_cpu(&lab, &tab).await;
+    evaluate(&lab, &tab, BURN).await;
+    let stopped = stop(&lab, &capture).await;
+    let file: CapturedFile = serde_json::from_value(
+        run(
+            &lab,
+            AgentRequest::CaptureFile {
+                capture: capture.clone(),
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let inspected = run(
+        &lab,
+        AgentRequest::Inspect {
+            capture: capture.clone(),
+            query: json!({ "function": HOT_FUNCTION }),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        matches!(&second, Err(BrowserError::Refused(refusal)) if refusal.contains(&capture) && refusal.contains(STOP_IT_FIRST)),
+        "{second:?}"
+    );
+    assert_eq!(stopped.state, CaptureState::Ready);
+    assert_eq!(
+        hottest(stopped.summary.as_ref()),
+        hot_in_its_source(),
+        "{:#?}",
+        stopped.summary
+    );
+    let summary = stopped.summary.unwrap();
+    assert!(summary["mapped_pct"].as_f64().unwrap() > 0.0, "{summary}");
+    let profile: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(sampled(&profile, HOT_FUNCTION));
+    assert_eq!(
+        inspected["matched"][0]["file"],
+        json!(HOT_SOURCE),
+        "{inspected}"
+    );
+    assert!(
+        inspected["callers"]
+            .as_array()
+            .is_some_and(|callers| !callers.is_empty()),
+        "{inspected}"
+    );
+    assert!(start_cpu(&lab, &tab).await.is_ok());
+}
+
+/// A DevTools session profiling the same page, as the user's open DevTools would, records a
+/// profile of its own beside the capture's, and neither stops the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_and_devtools_profile_the_same_page_side_by_side() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let browser = lab.supervisor.current().unwrap();
+    let capture = start_cpu(&lab, &tab).await.unwrap();
+    let devtools = CaptureSession::attach(&browser, &tab).await.unwrap();
+    devtools.call("Profiler.enable", json!({})).await.unwrap();
+    let interval = devtools
+        .call(
+            "Profiler.setSamplingInterval",
+            json!({ "interval": DEVTOOLS_INTERVAL_US }),
+        )
+        .await;
+    devtools.call("Profiler.start", json!({})).await.unwrap();
+
+    evaluate(&lab, &tab, BURN).await;
+    let theirs = devtools.call("Profiler.stop", json!({})).await.unwrap();
+    evaluate(&lab, &tab, BURN).await;
+    let ours = stop(&lab, &capture).await;
+
+    assert!(interval.is_ok(), "{interval:?}");
+    assert!(sampled(&theirs["profile"], HOT_FUNCTION));
+    assert_eq!(ours.state, CaptureState::Ready);
+    assert_eq!(hottest(ours.summary.as_ref()), hot_in_its_source());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measuring_a_reload_answers_its_profile_metrics_and_requests() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+
+    let measured = run(
+        &lab,
+        AgentRequest::Measure {
+            tab: Some(tab.clone()),
+            kinds: Vec::new(),
+            options: CaptureOptions::default(),
+            reload: true,
+            navigate: None,
+            perform: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(measured["action"]["loaded"], json!(true), "{measured}");
+    let [captured]: [CaptureInfo; 1] =
+        serde_json::from_value(measured["captures"].clone()).unwrap();
+    assert_eq!(captured.state, CaptureState::Ready);
+    assert_eq!(hottest(captured.summary.as_ref()), hot_in_its_source());
+    assert!(
+        measured["metrics"]["first_contentful_paint_ms"].is_number(),
+        "{}",
+        measured["metrics"]
+    );
+    assert_eq!(measured["metrics"]["navigation"]["type"], json!("reload"));
+    assert!(
+        measured["activity"]["script_ms"].as_f64().unwrap() > 0.0,
+        "{}",
+        measured["activity"]
+    );
+    assert!(
+        measured["network"]["summary"]["requests"].as_u64().unwrap() >= 2,
+        "{}",
+        measured["network"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_read_the_pages_counters_and_leave_what_it_never_reached_null() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+
+    let metrics = run(
+        &lab,
+        AgentRequest::Metrics {
+            tab: Some(tab.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        metrics["counters"]["nodes"].as_u64().unwrap() > 0,
+        "{metrics}"
+    );
+    assert_eq!(
+        metrics["navigation"]["type"],
+        json!("navigate"),
+        "{metrics}"
+    );
+    for vital in ["lcp_ms", "cls", "inp_ms", "first_contentful_paint_ms"] {
+        assert!(
+            metrics[vital].is_null() || metrics[vital].is_number(),
+            "{vital}: {metrics}"
+        );
+    }
+    assert_eq!(metrics["inp_ms"], Value::Null, "{metrics}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_cancelled_or_taken_over_while_it_records_leaves_no_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let browser = lab.supervisor.current().unwrap();
+    let captures = lab.state.path().join(FILES).join(PROFILE).join(CAPTURES);
+    let cancelled = start_cpu(&lab, &tab).await.unwrap();
+
+    run(
+        &lab,
+        AgentRequest::CaptureCancel {
+            capture: cancelled.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let taken = start_cpu(&lab, &tab).await.unwrap();
+    take_over(&browser, &tab).await;
+    let stopped = stop(&lab, &taken).await;
+
+    assert!(matches!(
+        capture_state(&lab, &cancelled).await,
+        CaptureState::Cancelled { .. }
+    ));
+    assert_eq!(
+        stopped.state,
+        CaptureState::Cancelled {
+            reason: TAKEN_OVER.to_owned()
+        }
+    );
+    eventually(|| async { files_under(&captures).is_empty().then_some(()) }).await;
+}
+
+fn is_hot(function: &Value) -> bool {
+    function["file"] == HOT_SOURCE && function["mapped"] == true
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_names_its_long_tasks_function_in_its_original_file_and_reads_this_tab_only() {
+    let Some(lab) = lab() else { return };
+    let other = lab.other_profile();
+    let tab = open(&lab, HOT).await;
+    let neighbour = open(&lab, NEIGHBOUR_PAGE).await;
+    agent::run(
+        &other,
+        PROJECT,
+        Some(SESSION),
+        AgentRequest::Open {
+            url: format!("{}{OTHER_PROFILE_PAGE}", lab.site),
+            profile: None,
+            incognito: false,
+            name: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+    let capture = start_capture(&lab, &tab, CaptureKind::Trace).await.unwrap();
+
+    let second = start_capture(&lab, &neighbour, CaptureKind::Trace).await;
+    evaluate(&lab, &tab, BURN).await;
+    evaluate(&lab, &neighbour, LOADED).await;
+    let stopped = stop(&lab, &capture).await;
+    let file = captured_file(&lab, &capture).await;
+    let summary = stopped.summary.clone().unwrap();
+    let hot = summary["long_tasks"]["top"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| is_hot(&task["function"]))
+        .cloned()
+        .unwrap_or_else(|| panic!("{summary:#}"));
+    let inspected = run(
+        &lab,
+        AgentRequest::Inspect {
+            capture: capture.clone(),
+            query: json!({ "long_task": hot["index"] }),
+        },
+    )
+    .await
+    .unwrap();
+    let again = start_capture(&lab, &tab, CaptureKind::Trace).await;
+
+    assert!(
+        matches!(&second, Err(BrowserError::Refused(refusal)) if refusal.contains(&capture) && refusal.contains(ONE_TRACE)),
+        "{second:?}"
+    );
+    assert_eq!(stopped.state, CaptureState::Ready);
+    assert_eq!(summary["data_loss"], json!(false), "{summary:#}");
+    assert!(!summary.to_string().contains(NEIGHBOUR_PAGE), "{summary:#}");
+    let trace = fs::read_to_string(&file.path).unwrap();
+    assert!(!trace.contains(OTHER_PROFILE_PAGE));
+    assert_eq!(inspected["long_task"], hot, "{inspected:#}");
+    assert!(
+        inspected["main_thread_ms"]["scripting"].as_f64().unwrap() > 0.0,
+        "{inspected:#}"
+    );
+    cancel(&lab, &again.unwrap()).await;
+    other.stop().await;
+}
+
+/// A trace the user's DevTools records holds the browser's tracing, so a capture waits for it,
+/// and a cancelled capture hands tracing back at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_waits_for_the_devtools_one_and_a_cancelled_trace_frees_the_browser() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let browser = lab.supervisor.current().unwrap();
+    let devtools = CaptureSession::attach(&browser, &tab).await.unwrap();
+    devtools.call("Tracing.start", json!({})).await.unwrap();
+
+    let refused = start_capture(&lab, &tab, CaptureKind::Trace).await;
+    devtools.call("Tracing.end", json!({})).await.unwrap();
+    drop(devtools);
+    let cancelled =
+        eventually(|| async { start_capture(&lab, &tab, CaptureKind::Trace).await.ok() }).await;
+    cancel(&lab, &cancelled).await;
+    let after_cancel = start_capture(&lab, &tab, CaptureKind::Trace).await;
+
+    assert_eq!(
+        refused,
+        Err(BrowserError::Refused(ALREADY_TRACING.to_owned()))
+    );
+    assert!(matches!(
+        capture_state(&lab, &cancelled).await,
+        CaptureState::Cancelled { .. }
+    ));
+    cancel(&lab, &after_cancel.unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measuring_a_reload_with_a_trace_answers_its_vitals() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+
+    let measured = run(
+        &lab,
+        AgentRequest::Measure {
+            tab: Some(tab.clone()),
+            kinds: vec![CaptureKind::Trace],
+            options: CaptureOptions::default(),
+            reload: true,
+            navigate: None,
+            perform: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let [captured]: [CaptureInfo; 1] =
+        serde_json::from_value(measured["captures"].clone()).unwrap();
+    assert_eq!(captured.state, CaptureState::Ready);
+    let vitals = &captured.summary.as_ref().unwrap()["vitals"];
+    assert!(vitals["fcp_ms"].as_f64().is_some(), "{vitals:#}");
+    assert_eq!(vitals["lcp"]["element"], json!(LCP_ELEMENT), "{vitals:#}");
+}
+
+/// A source map moving each line `n` of `script` to line `n + 10` of `source`, both from 0.
+fn shifted_map(script: &str, source: &str) -> String {
+    let lines = script.lines().count();
+    let mappings = format!("AAUA{}", ";AACA".repeat(lines - 1));
+    json!({ "version": 3, "sources": [source], "mappings": mappings }).to_string()
+}
+
+async fn memory(lab: &Lab, tab: &str, gc: bool) -> Value {
+    run(
+        lab,
+        AgentRequest::Memory {
+            tab: Some(tab.to_owned()),
+            gc,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn used_bytes(memory: &Value) -> u64 {
+    memory["js_heap"]["used_bytes"].as_u64().unwrap()
+}
+
+async fn heap_snapshot(lab: &Lab, tab: &str) -> Value {
+    run(
+        lab,
+        AgentRequest::HeapSnapshot {
+            tab: Some(tab.to_owned()),
+            gc: true,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn heap_diff(lab: &Lab, a: &str, b: &str) -> Result<Value, BrowserError> {
+    run(
+        lab,
+        AgentRequest::HeapDiff {
+            a: a.to_owned(),
+            b: b.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn inspect(lab: &Lab, capture: &str, query: Value) -> Value {
+    run(
+        lab,
+        AgentRequest::Inspect {
+            capture: capture.to_owned(),
+            query,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Whether the `paths` of retainers answer `retainers` name one through `edge` to `class`.
+fn retained_through(retainers: &Value, edge: &str, class: &str) -> bool {
+    retainers["paths"].as_array().unwrap().iter().any(|path| {
+        let path = path["path"].as_str().unwrap();
+        path.contains(edge) && path.ends_with(class)
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_counts_the_heap_and_dom_and_collects_the_garbage_first_when_asked() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+
+    evaluate(&lab, &tab, KEEP_JUNK).await;
+    let holding = memory(&lab, &tab, false).await;
+    evaluate(&lab, &tab, DROP_JUNK).await;
+    let collected = memory(&lab, &tab, true).await;
+
+    assert_eq!(holding["gc"], json!(false));
+    assert!(holding["dom"]["nodes"].as_u64().unwrap() > 0, "{holding}");
+    assert!(
+        holding["dom"]["documents"].as_u64().unwrap() > 0,
+        "{holding}"
+    );
+    assert!(holding["js_heap"]["total_bytes"].as_u64().unwrap() >= used_bytes(&holding));
+    assert_eq!(collected["gc"], json!(true));
+    assert!(
+        used_bytes(&collected) < used_bytes(&holding) / 2,
+        "{holding} {collected}"
+    );
+    assert_eq!(collected["untrusted"], json!(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heap_diff_finds_the_dom_nodes_a_page_leaked_without_quoting_the_page() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+
+    let before = heap_snapshot(&lab, &tab).await;
+    evaluate(&lab, &tab, &format!("leak({LEAKED_DIVS})")).await;
+    let after = heap_snapshot(&lab, &tab).await;
+    let (a, b) = (
+        before["capture"].as_str().unwrap(),
+        after["capture"].as_str().unwrap(),
+    );
+    let diff = heap_diff(&lab, a, b).await.unwrap();
+    let detached = inspect(&lab, b, json!({ "detached": true })).await;
+    let things = inspect(&lab, b, json!({ "constructor": LEAKY_CLASS })).await;
+    let refused = run(
+        &lab,
+        AgentRequest::Inspect {
+            capture: b.to_owned(),
+            query: json!({}),
+        },
+    )
+    .await;
+    let file = captured_file(&lab, b).await;
+
+    assert_eq!(after["state"], json!("ready"), "{after:#}");
+    assert_eq!(after["warning"], json!(FREEZES));
+    assert!(
+        after["summary"]["detached"]["nodes"].as_u64().unwrap() >= LEAKED_DIVS,
+        "{after:#}"
+    );
+    assert!(
+        diff["new_detached"]["top"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["constructor"] == DETACHED_DIV
+                && entry["count"].as_u64().unwrap() >= LEAKED_DIVS),
+        "{diff:#}"
+    );
+    assert!(
+        diff["grew"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["constructor"] == LEAKY_CLASS
+                && change["count_delta"] == LEAKED_DIVS),
+        "{diff:#}"
+    );
+    assert!(
+        retained_through(&detached, ".leaked", DETACHED_DIV),
+        "{detached:#}"
+    );
+    assert!(
+        retained_through(&things, ".leakedThings", LEAKY_CLASS),
+        "{things:#}"
+    );
+    assert_eq!(things["matched"], json!(LEAKED_DIVS), "{things:#}");
+    assert_eq!(
+        refused,
+        Err(BrowserError::Refused(NO_HEAP_QUERY.to_owned()))
+    );
+    assert_eq!(file.kind, CaptureKind::HeapSnapshot);
+    assert!(
+        fs::read_to_string(&file.path)
+            .unwrap()
+            .contains(HEAP_CANARY)
+    );
+    for answer in [&before, &after, &diff, &detached, &things] {
+        assert!(!answer.to_string().contains(HEAP_CANARY), "{answer:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heap_snapshot_past_the_quota_fails_and_leaves_no_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+    let captures = lab.state.path().join(FILES).join(PROFILE).join(CAPTURES);
+    lab.supervisor
+        .current()
+        .unwrap()
+        .captures()
+        .set_quota(SMALL_QUOTA);
+
+    let answer = heap_snapshot(&lab, &tab).await;
+
+    let captured: CaptureInfo = serde_json::from_value(answer.clone()).unwrap();
+    assert!(
+        matches!(&captured.state, CaptureState::Failed { reason } if reason.contains(OVER_QUOTA)),
+        "{answer:#}"
+    );
+    eventually(|| async { files_under(&captures).is_empty().then_some(()) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heap_sampling_capture_names_the_allocating_function_in_its_original_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAKY).await;
+    let capture = start_capture(&lab, &tab, CaptureKind::HeapSampling)
+        .await
+        .unwrap();
+
+    evaluate(&lab, &tab, ALLOCATE).await;
+    let stopped = stop(&lab, &capture).await;
+    let file = captured_file(&lab, &capture).await;
+    let not_snapshots = heap_diff(&lab, &capture, &capture).await;
+    let foreign = agent::run(
+        &lab.supervisor,
+        OTHER_PROJECT,
+        Some(SESSION),
+        AgentRequest::HeapDiff {
+            a: capture.clone(),
+            b: capture.clone(),
+        },
+    )
+    .await;
+
+    assert_eq!(stopped.state, CaptureState::Ready);
+    let summary = stopped.summary.unwrap();
+    let allocator = summary["self"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|function| function["function"] == LEAKY_FUNCTION)
+        .cloned()
+        .unwrap_or_else(|| panic!("{summary:#}"));
+    assert_eq!(
+        (&allocator["file"], &allocator["line"], &allocator["mapped"]),
+        (&json!(LEAKY_SOURCE), &json!(LEAKY_LINE), &json!(true)),
+        "{summary:#}"
+    );
+    assert!(summary["mapped_pct"].as_f64().unwrap() > 0.0, "{summary}");
+    let profile: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(profile["head"].is_object());
+    assert_eq!(
+        not_snapshots,
+        Err(BrowserError::Refused(format!(
+            "{NOT_A_SNAPSHOT}: {capture}"
+        )))
+    );
+    assert_eq!(foreign, Err(CaptureError::Missing(capture).into()));
+}
+
+/// Capture `capture` once it is ready.
+async fn ready(lab: &Lab, capture: &str) -> CaptureInfo {
+    eventually(|| async {
+        let status = run(
+            lab,
+            AgentRequest::CaptureStatus {
+                capture: capture.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let info: CaptureInfo = serde_json::from_value(status).unwrap();
+        (info.state == CaptureState::Ready).then_some(info)
+    })
+    .await
+}
+
+async fn inspect_coverage(lab: &Lab, capture: &str, file: &str) -> Value {
+    run(
+        lab,
+        AgentRequest::Inspect {
+            capture: capture.to_owned(),
+            query: json!({ "file": file }),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The entry of coverage summary `summary`'s `top_unused` for file `file`.
+fn unused_entry<'a>(summary: &'a Value, file: &str) -> &'a Value {
+    summary["top_unused"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["file"] == file))
+        .unwrap_or_else(|| panic!("{file} is not in {summary:#}"))
+}
+
+/// Whether coverage entry `entry` counts some of its bytes used and some unused.
+fn partly_used(entry: &Value) -> bool {
+    entry["used_bytes"].as_u64() > Some(0) && entry["unused_bytes"].as_u64() > Some(0)
+}
+
+/// The files `inspected` lists of type `language`.
+fn of_type<'a>(inspected: &'a Value, language: &str) -> Vec<&'a Value> {
+    inspected["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| file["type"] == language)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coverage_capture_of_a_reload_names_dead_code_in_its_original_file() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COVERED).await;
+
+    let measured = run(
+        &lab,
+        AgentRequest::Measure {
+            tab: Some(tab.clone()),
+            kinds: vec![CaptureKind::Coverage],
+            options: CaptureOptions::default(),
+            reload: true,
+            navigate: None,
+            perform: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+    let capture = measured["captures"][0]["capture"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{measured:#}"))
+        .to_owned();
+    let captured = ready(&lab, &capture).await;
+    let file = captured_file(&lab, &capture).await;
+    let script = inspect_coverage(&lab, &capture, COVERED_SOURCE).await;
+    let inline = inspect_coverage(&lab, &capture, COVERED_INLINE).await;
+
+    let summary = captured.summary.unwrap();
+    let entry = unused_entry(&summary, COVERED_SOURCE);
+    assert!(partly_used(entry) && entry["mapped"] == true, "{summary:#}");
+    assert!(
+        summary["js"]["mapped_pct"].as_f64() > Some(0.0),
+        "{summary:#}"
+    );
+    assert!(
+        partly_used(unused_entry(&summary, COVERED_STYLES_FILE)),
+        "{summary:#}"
+    );
+    assert!(
+        partly_used(unused_entry(&summary, COVERED_INLINE)),
+        "{summary:#}"
+    );
+    assert!(
+        of_type(&inline, "js")
+            .iter()
+            .any(|file| file["used_bytes"].as_u64() > Some(0)),
+        "{inline:#}"
+    );
+    assert_eq!(script["files"][0]["file"], COVERED_SOURCE, "{script:#}");
+    assert!(
+        script["files"][0]["unused_functions"]
+            .as_array()
+            .is_some_and(|functions| functions
+                .contains(&json!({ "function": DEAD_FUNCTION, "line": DEAD_LINE }))),
+        "{script:#}"
+    );
+    for answer in [&summary, &script, &inline] {
+        assert!(!answer.to_string().contains(COVERAGE_CANARY), "{answer:#}");
+    }
+    assert!(
+        file.path.to_string_lossy().ends_with(COVERAGE_EXTENSION),
+        "{file:?}"
+    );
+    let recorded: Value = serde_json::from_slice(&fs::read(&file.path).unwrap()).unwrap();
+    assert!(
+        recorded["scripts"].as_array().is_some_and(|scripts| scripts
+            .iter()
+            .any(|script| script["url"] == format!("{}{COVERED_SCRIPT_PATH}", lab.site))),
+        "{recorded:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coverage_capture_reads_the_stylesheets_the_page_had_before_it_started() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COVERED).await;
+    eventually(|| async {
+        (evaluate(&lab, &tab, "document.title").await == COVERED_TITLE).then_some(())
+    })
+    .await;
+    let capture = start_capture(&lab, &tab, CaptureKind::Coverage)
+        .await
+        .unwrap();
+
+    evaluate(&lab, &tab, "showCovered()").await;
+    let stopped = stop(&lab, &capture).await;
+    let styles = inspect_coverage(&lab, &capture, COVERED_STYLES_FILE).await;
+
+    assert_eq!(stopped.state, CaptureState::Ready);
+    let summary = stopped.summary.unwrap();
+    assert!(
+        of_type(&styles, "css").iter().any(|file| partly_used(file)),
+        "{styles:#}"
+    );
+    assert!(
+        partly_used(unused_entry(&summary, COVERED_SOURCE)),
+        "{summary:#}"
+    );
+}
+
+async fn emulate(lab: &Lab, tab: &str, network: Option<NetworkSetting>, cpu: Option<f64>) -> Value {
+    run(
+        lab,
+        AgentRequest::Emulate {
+            tab: Some(tab.to_owned()),
+            network,
+            cpu,
+            cache: None,
+            reset: false,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn reset_emulation(lab: &Lab, tab: &str) -> Value {
+    run(
+        lab,
+        AgentRequest::Emulate {
+            tab: Some(tab.to_owned()),
+            network: None,
+            cpu: None,
+            cache: None,
+            reset: true,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn emulating(browser: &Browser, tab: &str) -> Option<Emulation> {
+    browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap()
+        .emulating
+}
+
+/// What `fetch` of a page of the site answers in `tab`, read through a session of its own, so it
+/// reads a tab the user holds too.
+async fn fetches(browser: &Browser, tab: &str) -> Value {
+    let session = CaptureSession::attach(browser, tab).await.unwrap();
+    let reply = session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": FETCH_SECOND_UNCACHED, "awaitPromise": true, "returnByValue": true }),
+        )
+        .await
+        .unwrap();
+    reply["result"]["value"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offline_tab_fails_its_pages_fetches_until_the_emulation_is_reset() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let offline = emulate(
+        &lab,
+        &tab,
+        Some(NetworkSetting::Preset(Preset::Offline)),
+        None,
+    )
+    .await;
+    let failed = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+    let listed = emulating(&browser, &tab);
+    let reset = reset_emulation(&lab, &tab).await;
+    let fetched = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+
+    assert_eq!(
+        offline["network"]["preset"],
+        json!("offline"),
+        "{offline:#}"
+    );
+    assert_eq!(offline["network"]["offline"], json!(true), "{offline:#}");
+    assert_eq!(offline["cpu"], Value::Null);
+    assert!(offline.get("note").is_none(), "{offline:#}");
+    assert_eq!(failed, json!(FETCH_REFUSED));
+    assert!(listed.unwrap().network.unwrap().offline);
+    assert_eq!(
+        (&reset["network"], &reset["cpu"], &reset["cache"]),
+        (&Value::Null, &Value::Null, &json!("enabled"))
+    );
+    assert_eq!(fetched, json!(FETCHED));
+    assert_eq!(emulating(&browser, &tab), None);
+}
+
+/// How the agent's tab passes to the user.
+enum Leaving {
+    TakeOver,
+    Handoff,
+}
+
+#[test_case(Leaving::TakeOver ; "taken_over")]
+#[test_case(Leaving::Handoff ; "handed_off")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_the_user_gets_loses_the_agents_emulation(leaving: Leaving) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    emulate(
+        &lab,
+        &tab,
+        Some(NetworkSetting::Preset(Preset::Offline)),
+        Some(THROTTLED_CPU),
+    )
+    .await;
+    assert_eq!(fetches(&browser, &tab).await, json!(FETCH_REFUSED));
+
+    match leaving {
+        Leaving::TakeOver => {
+            take_over(&browser, &tab).await;
+        }
+        Leaving::Handoff => {
+            run(
+                &lab,
+                AgentRequest::Handoff {
+                    tab: Some(tab.clone()),
+                    reason: HANDOFF_REASON.to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let held = emulating(&browser, &tab);
+    eventually(|| async { (fetches(&browser, &tab).await == FETCHED).then_some(()) }).await;
+    browser.hand_back(&tab, None).unwrap();
+
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_eq!(held, None);
+    assert_eq!(emulating(&browser, &tab), None);
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cpu_throttling_shows_in_the_answer_and_status_and_keeps_the_viewers_viewport() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, mut output) = mpsc::unbounded_channel();
+    tokio::spawn(viewer::run(
+        Arc::clone(&lab.supervisor),
+        lab.view(),
+        incoming,
+        out,
+    ));
+    let (width, height) = VIEWER_VIEWPORT;
+    for message in [
+        ClientMessage::Attach {
+            id: Some(tab.clone()),
+        },
+        ClientMessage::Resize {
+            width,
+            height,
+            dpr: 1.0,
+            mobile: false,
+        },
+    ] {
+        input.send(message).await.unwrap();
+    }
+    time::timeout(DEADLINE, async {
+        while let Some(sent) = output.recv().await {
+            if let Outgoing::Text(text) = sent
+                && let Ok(ServerMessage::Viewport { width: shown, .. }) =
+                    serde_json::from_str(&text)
+                && shown == width
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect(SCREENCAST_SENT_NOTHING);
+    let shown = evaluate(&lab, &tab, VIEWPORT_WIDTH).await;
+
+    let throttled = run(
+        &lab,
+        AgentRequest::Emulate {
+            tab: Some(tab.clone()),
+            network: None,
+            cpu: Some(THROTTLED_CPU),
+            cache: Some(Cache::Disabled),
+            reset: false,
+        },
+    )
+    .await
+    .unwrap();
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let while_throttled = evaluate(&lab, &tab, VIEWPORT_WIDTH).await;
+    let unthrottled = emulate(&lab, &tab, None, Some(1.0)).await;
+    let reset = reset_emulation(&lab, &tab).await;
+    let after = evaluate(&lab, &tab, VIEWPORT_WIDTH).await;
+
+    assert_eq!(shown, json!(width));
+    assert_eq!(throttled["cpu"], json!(THROTTLED_CPU), "{throttled:#}");
+    assert_eq!(throttled["cache"], json!("disabled"), "{throttled:#}");
+    assert_eq!(throttled["note"], json!(PROCESS_WIDE), "{throttled:#}");
+    let listed = status["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|listed| listed["id"] == json!(tab))
+        .unwrap();
+    assert_eq!(
+        listed["emulating"]["cpu"],
+        json!(THROTTLED_CPU),
+        "{listed:#}"
+    );
+    assert_eq!(
+        listed["emulating"]["cache"],
+        json!("disabled"),
+        "{listed:#}"
+    );
+    assert_eq!(while_throttled, json!(width));
+    assert_eq!(
+        (&unthrottled["cpu"], &unthrottled["cache"]),
+        (&Value::Null, &json!("disabled"))
+    );
+    assert!(unthrottled.get("note").is_none(), "{unthrottled:#}");
+    assert_eq!(reset["cache"], json!("enabled"));
+    assert_eq!(after, json!(width));
+    assert_eq!(emulating(&browser, &tab), None);
+}
+
+/// What a route the tests add does.
+enum Doing {
+    Block,
+    Fulfill,
+    Delay(u64),
+}
+
+fn routing(tab: &str, url: &str, doing: Doing, times: Option<u32>) -> AgentRequest {
+    let (block, fulfill, delay_ms) = match doing {
+        Doing::Block => (true, None, None),
+        Doing::Fulfill => {
+            let fulfill = Fulfill {
+                status: Some(MOCK_STATUS),
+                headers: BTreeMap::from([(MOCK_HEADER.to_owned(), MOCK_HEADER_VALUE.to_owned())]),
+                body: MOCK_BODY.to_owned(),
+            };
+            (false, Some(fulfill), None)
+        }
+        Doing::Delay(delay_ms) => (false, None, Some(delay_ms)),
+    };
+    AgentRequest::Route {
+        tab: Some(tab.to_owned()),
+        url: url.to_owned(),
+        method: None,
+        block,
+        fulfill,
+        delay_ms,
+        times,
+    }
+}
+
+async fn add_route(lab: &Lab, tab: &str, url: &str, doing: Doing, times: Option<u32>) -> String {
+    let added = run(lab, routing(tab, url, doing, times)).await.unwrap();
+    added["route"].as_str().unwrap().to_owned()
+}
+
+async fn unroute(lab: &Lab, tab: &str, route: Option<&str>) -> Value {
+    run(
+        lab,
+        AgentRequest::Unroute {
+            tab: Some(tab.to_owned()),
+            route: route.map(str::to_owned),
+            all: route.is_none(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn routes_of(browser: &Browser, tab: &str) -> Vec<RouteSummary> {
+    browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap()
+        .routes
+}
+
+/// The `network` row of the first request to `path` once the log holds every one of `fields`.
+async fn logged(lab: &Lab, tab: &str, path: &str, fields: &[&str]) -> Value {
+    eventually(|| async {
+        let log = network(lab, tab, Filter::default()).await;
+        log["requests"]
+            .as_array()?
+            .iter()
+            .find(|row| row["url"].as_str().is_some_and(|url| url.ends_with(path)))
+            .filter(|row| fields.iter().all(|field| !row[*field].is_null()))
+            .cloned()
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_route_fails_only_the_requests_it_matches_and_the_log_names_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let route = add_route(&lab, &tab, ROUTED_PATTERN, Doing::Block, None).await;
+    let routed = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let second = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+    let listed = routes_of(&browser, &tab);
+    let blocked = logged(&lab, &tab, ROUTED, &[BLOCKED_FIELD]).await;
+    let passed = logged(&lab, &tab, SECOND, &[STATUS_FIELD]).await;
+
+    assert_eq!(routed, json!(FETCH_REFUSED));
+    assert_eq!(second, json!(FETCHED));
+    assert_eq!(
+        listed,
+        [RouteSummary {
+            id: route.clone(),
+            url: ROUTED_PATTERN.to_owned(),
+            method: None,
+            action: RouteAction::Block,
+            remaining: None,
+        }]
+    );
+    assert_eq!(
+        blocked[BLOCKED_FIELD],
+        json!(format!("{ROUTE_BLOCKED} {route}")),
+        "{blocked:#}"
+    );
+    assert_eq!(blocked[INTERCEPTED_FIELD], json!(true), "{blocked:#}");
+    assert!(passed.get(INTERCEPTED_FIELD).is_none(), "{passed:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fulfill_route_answers_its_times_and_then_goes() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let route = add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, Some(1)).await;
+    let listed = routes_of(&browser, &tab);
+    let mocked = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let after = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let row = logged(&lab, &tab, ROUTED, &[ROUTED_FIELD, STATUS_FIELD]).await;
+
+    assert_eq!(listed[0].remaining, Some(1));
+    assert_eq!(mocked, json!(MOCKED));
+    assert!(
+        after.as_str().unwrap().starts_with(UNMOCKED_PREFIX),
+        "{after}"
+    );
+    assert_eq!(routes_of(&browser, &tab), []);
+    assert_eq!(row[STATUS_FIELD], json!(MOCK_STATUS), "{row:#}");
+    assert_eq!(row[INTERCEPTED_FIELD], json!(true), "{row:#}");
+    assert_eq!(
+        row[ROUTED_FIELD],
+        json!(format!("{ROUTE_FULFILLED} {route} with {MOCK_STATUS}")),
+        "{row:#}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delay_route_holds_the_request_back_then_lets_it_go_on() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let route = add_route(
+        &lab,
+        &tab,
+        ROUTED_PATTERN,
+        Doing::Delay(ROUTE_DELAY_MS),
+        None,
+    )
+    .await;
+    let took = evaluate(&lab, &tab, TIME_ROUTED).await;
+    let held = browser.held_back(&tab);
+    let row = logged(&lab, &tab, ROUTED, &[ROUTED_FIELD, STATUS_FIELD]).await;
+    let left = unroute(&lab, &tab, Some(&route)).await;
+
+    assert!(took.as_f64().unwrap() >= DELAYED_AT_LEAST_MS, "{took}");
+    assert_eq!(held, 0);
+    assert_eq!(row[STATUS_FIELD], json!(200), "{row:#}");
+    assert!(
+        row[ROUTED_FIELD]
+            .as_str()
+            .unwrap()
+            .ends_with(route.as_str()),
+        "{row:#}"
+    );
+    assert_eq!(left["routes"], json!([]));
+    assert_eq!(routes_of(&browser, &tab), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_a_policy_blocks_stays_blocked_whatever_a_route_says() {
+    let Some(lab) = lab() else { return };
+    let tab = open_incognito(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&tab).unwrap();
+    let policy: Arc<dyn RequestPolicy> =
+        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
+            true => Verdict::Block(CONTEXT_POLICY.into()),
+            false => Verdict::Allow,
+        });
+    browser.set_context_policy(&context, Some(policy)).await;
+
+    add_route(&lab, &tab, SECOND_PATTERN, Doing::Fulfill, None).await;
+    add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, None).await;
+    let second = evaluate(&lab, &tab, FETCH_SECOND).await;
+    let routed = evaluate(&lab, &tab, FETCH_ROUTED).await;
+    let row = logged(&lab, &tab, SECOND, &[BLOCKED_FIELD]).await;
+
+    assert_eq!(second, json!(FETCH_BLOCKED));
+    assert_eq!(routed, json!(MOCKED));
+    assert_eq!(row[BLOCKED_FIELD], json!(CONTEXT_POLICY), "{row:#}");
+    assert!(row.get(ROUTED_FIELD).is_none(), "{row:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_delay_route_lets_the_request_it_holds_go_on_at_once() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let route = add_route(&lab, &tab, ROUTED_PATTERN, Doing::Delay(MAX_DELAY_MS), None).await;
+
+    evaluate(&lab, &tab, START_ROUTED).await;
+    eventually(|| async { (browser.held_back(&tab) == 1).then_some(()) }).await;
+    let started = Instant::now();
+    let left = unroute(&lab, &tab, Some(&route)).await;
+    let answered = evaluate(&lab, &tab, ROUTED_ANSWER).await;
+
+    assert!(started.elapsed() < DEADLINE);
+    assert_eq!(left["routes"], json!([]));
+    assert_eq!(answered, json!(200));
+    assert_eq!(browser.held_back(&tab), 0);
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_tab_while_a_delay_route_holds_a_request_answers_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    add_route(&lab, &tab, ROUTED_PATTERN, Doing::Delay(MAX_DELAY_MS), None).await;
+    evaluate(&lab, &tab, START_ROUTED).await;
+    eventually(|| async { (browser.held_back(&tab) == 1).then_some(()) }).await;
+
+    let closed = browser.close_tab(&tab).await;
+    eventually(|| async {
+        (!browser
+            .summaries(PROJECT)
+            .iter()
+            .any(|summary| summary.id == tab))
+        .then_some(())
+    })
+    .await;
+    let other = open(&lab, LAB).await;
+
+    assert_eq!(closed, Ok(()));
+    assert_eq!(browser.held_back(&tab), 0);
+    assert_eq!(
+        evaluate(&lab, &other, FETCH_ROUTED)
+            .await
+            .as_str()
+            .map(|text| text.starts_with(UNMOCKED_PREFIX)),
+        Some(true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn routes_stay_through_the_users_takeover_until_the_agent_removes_them() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let route = add_route(&lab, &tab, SECOND_PATTERN, Doing::Block, None).await;
+
+    take_over(&browser, &tab).await;
+    let held = routes_of(&browser, &tab);
+    let fetched_while_held = fetches(&browser, &tab).await;
+    browser.hand_back(&tab, None).unwrap();
+    let left = unroute(&lab, &tab, None).await;
+
+    assert_eq!(
+        held.iter()
+            .map(|listed| listed.id.as_str())
+            .collect::<Vec<_>>(),
+        [route.as_str()]
+    );
+    assert_eq!(fetched_while_held, json!(FETCH_REFUSED));
+    assert_eq!(left["routes"], json!([]));
+    assert_eq!(routes_of(&browser, &tab), []);
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_clears_the_agents_emulation_and_routes_and_leaves_it_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    emulate(
+        &lab,
+        &tab,
+        Some(NetworkSetting::Preset(Preset::Offline)),
+        Some(THROTTLED_CPU),
+    )
+    .await;
+    add_route(&lab, &tab, SECOND_PATTERN, Doing::Block, None).await;
+    let refused = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+
+    let cleared = (
+        browser.clear_emulation(&tab).await,
+        browser.clear_routes(&tab).await,
+    );
+
+    assert_eq!(refused, json!(FETCH_REFUSED));
+    assert_eq!(cleared, (Ok(()), Ok(())));
+    assert_eq!(emulating(&browser, &tab), None);
+    assert_eq!(routes_of(&browser, &tab), []);
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
+    assert_eq!(
+        browser.clear_routes(UNKNOWN_TAB).await,
+        Err(BrowserError::NoTab(UNKNOWN_TAB.to_owned()))
+    );
+}
+
+/// What `inWorker` or `inFrame` of [`WORKERS_PAGE`] answers to `message`.
+fn handing(asked: &str, message: &str) -> String {
+    format!("{asked}('{message}')")
+}
+
+/// A tab on [`WORKERS_PAGE`] once its frame's worker answered.
+async fn workers_tab(lab: &Lab, incognito: bool) -> String {
+    let tab = match incognito {
+        true => open_incognito(lab, WORKERS).await,
+        false => open(lab, WORKERS).await,
+    };
+    evaluates_to(lab, &tab, FRAME_READY, WORKERS_DATA_FETCHED).await;
+    tab
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_requests_of_a_tabs_workers_and_frames_of_other_sites_reach_its_log_with_bodies() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, false).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let from_worker = evaluate(&lab, &tab, &handing(IN_WORKER, WORKER_DATA)).await;
+    let from_frame = evaluate(&lab, &tab, &handing(IN_FRAME, FRAME_DATA)).await;
+    let targets = browser
+        .attach(&tab)
+        .await
+        .unwrap()
+        .call("Target.getTargets", json!({}))
+        .await
+        .unwrap();
+    let worker_row = logged(&lab, &tab, WORKER_DATA, &[STATUS_FIELD, MS_FIELD]).await;
+    let frame_row = logged(&lab, &tab, FRAME_DATA, &[STATUS_FIELD, MS_FIELD]).await;
+    let worker_body = request_with_body(&lab, &tab, &worker_row["id"]).await;
+    let frame_body = request_with_body(&lab, &tab, &frame_row["id"]).await;
+    let log = network(&lab, &tab, Filter::default()).await;
+
+    assert_eq!(
+        (from_worker, from_frame),
+        (json!(WORKERS_DATA_FETCHED), json!(WORKERS_DATA_FETCHED))
+    );
+    assert!(
+        targets["targetInfos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|info| info["type"] == IFRAME_TARGET
+                && info["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with(WORKERS_FRAME))),
+        "{targets:#}"
+    );
+    assert_eq!(
+        (&worker_row[TARGET_FIELD], &frame_row[TARGET_FIELD]),
+        (&json!("worker"), &json!("frame"))
+    );
+    assert_eq!(
+        (&worker_body["body"]["text"], &frame_body["body"]["text"]),
+        (&json!(WORKERS_DATA_BODY), &json!(WORKERS_DATA_BODY)),
+        "{worker_body:#} {frame_body:#}"
+    );
+    assert_eq!(worker_body["request"][TARGET_FIELD], json!("worker"));
+    assert!(row(&log, WORKERS).get(TARGET_FIELD).is_none(), "{log:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policies_and_routes_hold_the_requests_of_a_tabs_workers_and_frames_of_other_sites() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, true).await;
+    let browser = lab.supervisor.current().unwrap();
+    let context = browser.context_of_tab(&tab).unwrap();
+    let policy: Arc<dyn RequestPolicy> =
+        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
+            true => Verdict::Block(CONTEXT_POLICY.into()),
+            false => Verdict::Allow,
+        });
+    let asked = [
+        handing(IN_WORKER, SECOND),
+        handing(IN_FRAME, SECOND),
+        handing(IN_WORKER, ROUTED),
+        handing(IN_FRAME, ROUTED),
+    ];
+    let held = json!([FETCH_BLOCKED, FETCH_BLOCKED, MOCKED, MOCKED]);
+
+    browser.set_context_policy(&context, Some(policy)).await;
+    add_route(&lab, &tab, ROUTED_PATTERN, Doing::Fulfill, None).await;
+    let mut running = Vec::new();
+    for expression in &asked {
+        running.push(evaluate(&lab, &tab, expression).await);
+    }
+    let loaded = evaluate(&lab, &tab, "performance.timeOrigin").await;
+    browser
+        .navigate(&tab, &format!("{}{WORKERS}", lab.site))
+        .await
+        .unwrap();
+    let reloaded = format!("performance.timeOrigin > {loaded} ? {FRAME_READY} : false");
+    evaluates_to(&lab, &tab, &reloaded, WORKERS_DATA_FETCHED).await;
+    let mut started = Vec::new();
+    for expression in &asked {
+        started.push(evaluate(&lab, &tab, expression).await);
+    }
+    let blocked = logged(&lab, &tab, SECOND, &[BLOCKED_FIELD]).await;
+
+    assert_eq!(json!(running), held);
+    assert_eq!(json!(started), held);
+    assert_eq!(blocked[BLOCKED_FIELD], json!(CONTEXT_POLICY), "{blocked:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_capture_names_the_hot_function_of_a_worker_beside_the_pages_profile() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, false).await;
+
+    let capture = start_cpu(&lab, &tab).await.unwrap();
+    let burnt = evaluate(&lab, &tab, &handing(IN_WORKER, BURN_MESSAGE)).await;
+    let stopped = stop(&lab, &capture).await;
+
+    assert_eq!(burnt, json!("true"));
+    let summary = stopped.summary.expect("a ready capture has a summary");
+    let threads = summary["threads"].as_array().unwrap();
+    assert!(
+        threads.iter().any(|thread| thread[TARGET_FIELD] == "worker"
+            && thread["self"][0]["function"] == WORKER_HOT_FUNCTION),
+        "{summary:#}"
+    );
+    assert!(
+        threads.iter().any(|thread| thread[TARGET_FIELD] == "frame"
+            && thread["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with(WORKERS_FRAME))),
+        "{summary:#}"
+    );
+    assert_eq!(summary["threads_left_out"], json!(0), "{summary:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_worker_a_tabs_page_registers_runs_without_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = workers_tab(&lab, false).await;
+
+    assert_eq!(
+        evaluate(&lab, &tab, REGISTER_SERVICE_WORKER).await,
+        json!(SERVICE_WORKER_ACTIVE)
     );
 }

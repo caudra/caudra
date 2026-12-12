@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { toast } from "sonner"
 
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
+import { MESSAGING } from "#web/messaging/search"
 import { APPEARANCE, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SERVER_SETTINGS, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
 import type { Shell } from "#web/components/shell"
 import { Shortcuts } from "#web/components/shortcuts"
@@ -197,6 +198,7 @@ test.each([
   [NODES, "/nodes"],
   [INTEGRATIONS, "/hub/integrations"],
   [APPS, "/hub/apps"],
+  [MESSAGING, "/hub/messaging"],
 ])("%s opens its page at %s", async (title, path) => {
   const router = await mount("online", null, NO_TOKENS)
   await openMenu()
@@ -241,7 +243,7 @@ test("the menu leads with where to go, then Appearance, which names the current 
   await openMenu()
 
   const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 11)).toEqual([DEVICES, `${INBOX}…`, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, `${PROVIDER_ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
+  expect(items.slice(0, 12)).toEqual([DEVICES, `${INBOX}…`, MESSAGING, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, `${PROVIDER_ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
   expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
 })
 
@@ -249,18 +251,18 @@ test("a server out of reach greys out Devices, Nodes and Restart server, in the 
   await mount("unreachable")
   await openMenu()
 
-  expect([DEVICES, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, INBOX, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true, true, true, true, true])
+  expect([DEVICES, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, INBOX, MESSAGING, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true, true, true, true, true, true])
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
 })
 
 test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openProviderAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openApps: mock(), openConnect: mock(), openPush: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openProviderAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openApps: mock(), openConnect: mock(), openPush: mock(), openMessaging: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
   const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", RESTART_SERVER, ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", "Open Webhooks", RESTART_SERVER, ...page])
+  expect(labels(true)).toEqual(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, RESTART_SERVER, ...page])
+  expect(labels(true, true)).toEqual(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, "Open Webhooks", RESTART_SERVER, ...page])
   expect(labels(false, true)).toEqual(page)
   settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
   settingsActions(shell, true, false).find((action) => action.label === `Open ${SERVER_SETTINGS}`)!.run()

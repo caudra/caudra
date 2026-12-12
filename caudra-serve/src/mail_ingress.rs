@@ -253,6 +253,9 @@ fn hub_refusal(reason: &str) -> MailError {
     match reason {
         REQUEST_CONFLICT => MailError::new(StatusCode::CONFLICT, MISMATCH),
         REQUEST_IN_FLIGHT => MailError::new(StatusCode::CONFLICT, IN_FLIGHT),
+        crate::messaging::TOPIC_ARCHIVED => {
+            MailError::new(StatusCode::CONFLICT, crate::messaging::TOPIC_ARCHIVED)
+        }
         _ => MailError::unavailable(),
     }
 }

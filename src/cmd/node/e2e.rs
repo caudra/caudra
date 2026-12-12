@@ -458,7 +458,7 @@ impl Hub {
                 docs::library,
             )
             .unwrap();
-        let login = server.login_url().unwrap();
+        let login = server.controls().login_url().unwrap();
         Self::signed_in(&login, Some(server))
     }
 

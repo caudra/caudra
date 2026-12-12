@@ -89,6 +89,7 @@ test.each([
   ["/hub/apps/standup", true],
   ["/hub/connect", true],
   ["/hub/push", true],
+  ["/hub/messaging", true],
   ["/", false],
   [`/sessions/${SESSION}`, false],
 ] as const)("%s is a fleet page: %p", (path, fleet) => {

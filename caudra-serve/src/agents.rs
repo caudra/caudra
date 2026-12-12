@@ -150,7 +150,6 @@ async fn messaging_status(
     };
     Ok(Json(SetupReport::of(SetupFacts {
         messaging: state.mail.is_some(),
-        serve: true,
         mail_service: None,
         hub,
         screening: None,

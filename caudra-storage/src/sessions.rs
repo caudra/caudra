@@ -59,7 +59,9 @@ pub(crate) use database::{
     merge_tool_bucket, payload_decoder, to_i64,
 };
 #[cfg(test)]
-pub(crate) use database::{APPS_DOWNGRADE, USAGE_PLACE_DOWNGRADE, WORKFLOWS_DOWNGRADE};
+pub(crate) use database::{
+    APPS_DOWNGRADE, COLLECTION_GENERATIONS_DOWNGRADE, USAGE_PLACE_DOWNGRADE, WORKFLOWS_DOWNGRADE,
+};
 pub use database::{
     CheckpointResult, CheckpointStall, HistoryReadLimits, HistoryReadReport, HistoryRecord,
     HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,

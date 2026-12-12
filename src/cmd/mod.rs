@@ -1,5 +1,6 @@
 mod acp;
 mod agents;
+mod browser_open;
 mod browser_profiles;
 mod commissions;
 mod config;
@@ -19,10 +20,13 @@ mod node;
 mod open;
 mod permissions;
 mod project;
+#[cfg(unix)]
 mod prompt;
 mod provider_accounts;
 mod restart;
 mod serve;
+#[cfg(unix)]
+mod serve_keys;
 mod service;
 mod speed;
 mod storage;
@@ -537,9 +541,7 @@ fn configure_native_tools(config: &Config) {
     }
     caudra_agent::tools::native::task::set_max_concurrent(agent.task_max_concurrent);
     caudra_workcell::configure_web(&config.web);
-    if agent.features.enabled(Feature::Serve)
-        && let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir())
-    {
+    if let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir()) {
         browser::install(caudra_serve::browser_reach(
             storage,
             agent.browser.executable.clone(),
@@ -611,20 +613,7 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
         Some(Command::Message { .. } | Command::Agents { .. } | Command::Commissions { .. }) => {
             features.require(Feature::AgentMessaging)
         }
-        Some(Command::Serve {
-            action: Some(ServeAction::Uninstall),
-            ..
-        }) => Ok(()),
-        Some(
-            Command::Serve { .. }
-            | Command::Node { .. }
-            | Command::Link { .. }
-            | Command::Memory { .. }
-            | Command::Browser { .. },
-        ) => features.require(Feature::Serve),
-        Some(Command::Connect { .. }) => features
-            .require(Feature::Serve)
-            .and_then(|()| features.require(Feature::Connect)),
+        Some(Command::Connect { .. }) => features.require(Feature::Connect),
         _ => Ok(()),
     }
 }
@@ -854,7 +843,8 @@ pub fn dispatch(
             bind,
             replace,
             no_startup_link,
-        }) => return serve::run(port, bind, replace, no_startup_link, &cli, held),
+            no_open,
+        }) => return serve::run(port, bind, replace, no_startup_link, no_open, &cli, held),
         Some(Command::Node {
             roots,
             hubs,
@@ -1221,21 +1211,6 @@ mod tests {
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
             (!allowed).then_some(Feature::AgentMessaging)
-        );
-    }
-
-    #[test_case(FeatureFlags::NONE, &["serve"], false; "serve_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve"], true; "serve_experiment_on")]
-    #[test_case(FeatureFlags::NONE, &["serve", "pair"], false; "pair_experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve", "pair"], true; "pair_experiment_on")]
-    fn serve_requires_the_experiment(features: FeatureFlags, args: &[&str], allowed: bool) {
-        let mut cli = Cli::parse_from(["caudra"].iter().chain(args));
-        cli.startup.features = features;
-        assert_eq!(
-            require_requested_features(&cli)
-                .err()
-                .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::Serve)
         );
     }
 

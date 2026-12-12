@@ -274,14 +274,10 @@ impl PeerRegistration {
                 mode: config.features.content_screening.clone(),
             }
         });
-        let (messaging, serve) = (
-            app.features.enabled(Feature::AgentMessaging),
-            app.features.enabled(Feature::Serve),
-        );
+        let messaging = app.features.enabled(Feature::AgentMessaging);
         self.setup = Some(Load::start(generation, async move {
             let facts = SetupFacts {
                 messaging,
-                serve,
                 mail_service: None,
                 hub: reaching.await,
                 screening,

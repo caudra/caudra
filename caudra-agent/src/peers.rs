@@ -8,7 +8,9 @@ use std::convert::Infallible;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
 use std::mem;
-use std::path::{Path, PathBuf};
+#[cfg(debug_assertions)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,8 +36,8 @@ pub use caudra_storage::messages::{
     WorkState,
 };
 use caudra_storage::messages::{
-    MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, REQUEST_RETENTION_MS,
-    StoredMessage, check_request_key,
+    MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, OWNER_SESSION,
+    REQUEST_RETENTION_MS, StoredMessage, check_request_key,
 };
 use caudra_storage::projects::project_label;
 use caudra_storage::sessions::{
@@ -142,6 +144,9 @@ const MAX_TARGET_BYTES: usize = 128;
 const MAX_GROUP_BYTES: usize = 32;
 const HANDLE_PREFIX: char = '@';
 const ROUTE_SCHEME: &str = "p1";
+/// Not a host token: no endpoint can register this host in Hello. Each
+/// post has a fresh generation so its return route addresses only that post.
+const OWNER_HOST: &str = "owner";
 /// Sets a retry key's entry in the retry tables apart from a call's.
 const KEY_ENTRY_PREFIX: &str = "key:";
 /// Sets a hook's retry keys apart from its session's.
@@ -181,8 +186,6 @@ pub const HELD_INGRESS: &str =
 pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
 pub const NO_HUB_STATUS: &str =
     "The hub did not send its status. Update Caudra on the hub's machine";
-pub const NEEDS_SERVE: &str =
-    "Messaging needs the experimental serve switch too: set `serve = true` under [experimental]";
 const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 const DUPLICATE: &str = "The same text from this sender arrived within the last minute";
 pub const SUPERSEDED: &str = "A newer progress report on the same commission replaced it";
@@ -825,6 +828,9 @@ struct SessionState {
     screener: Option<ScreenerSource>,
     /// Where the commission markers this registration writes are published.
     span_sink: Option<SpanSink>,
+    /// Saves the memberships the hub's owner changes through the session's
+    /// own persistence; none keeps them only while the registration lives.
+    control_saver: Option<hub::ControlSaver>,
 }
 
 struct Arrival {
@@ -1372,7 +1378,7 @@ impl Route {
         let parts: Vec<_> = target.split(':').collect();
         if parts.len() != 4
             || parts[0] != ROUTE_SCHEME
-            || !valid_token(parts[1])
+            || !(valid_token(parts[1]) || parts[1] == OWNER_HOST)
             || !valid_token(parts[3])
         {
             return Err(INVALID_TARGET.into());
@@ -1562,10 +1568,18 @@ impl ThreadStamp {
 }
 
 impl Sender {
+    fn is_owner(&self) -> bool {
+        self.external && self.route.host == OWNER_HOST
+    }
+
     fn history_entry(&self) -> MessageSender {
         MessageSender {
             route: self.route.target(),
-            session: self.route.session.to_string(),
+            session: if self.is_owner() {
+                OWNER_SESSION.to_owned()
+            } else {
+                self.route.session.to_string()
+            },
             name: self.name.clone(),
             handle: self.handle.clone(),
             cwd: self
@@ -1673,7 +1687,8 @@ impl Delivery {
     /// Whether nothing can reply to the sender: a script outside every
     /// session, or the hub relaying commission mail.
     fn unanswerable(&self) -> bool {
-        self.sender.external || self.commission.as_ref().is_some_and(CommissionTag::relayed)
+        (self.sender.external && !self.sender.is_owner())
+            || self.commission.as_ref().is_some_and(CommissionTag::relayed)
     }
 
     /// A stored topic message as `target` would have received it live.
@@ -1701,7 +1716,7 @@ impl Delivery {
 
     fn has_valid_metadata(&self) -> bool {
         (message_id(&self.message_id).is_some() || valid_token(&self.message_id))
-            && valid_token(&self.sender.route.host)
+            && (valid_token(&self.sender.route.host) || self.sender.is_owner())
             && valid_token(&self.sender.route.generation)
             && !self.text.is_empty()
             && self.text.len() <= MAX_BODY_BYTES
@@ -2263,26 +2278,21 @@ fn inbound_policy(policy: &StoredInboundPolicy) -> InboundPolicy {
 
 impl PeerHost {
     /// Starts messaging when the experiment is on. Fails when the state
-    /// directory cannot resolve, or when the web server experiment, which
-    /// runs the hub, is off.
+    /// directory cannot resolve.
     pub fn start(features: FeatureFlags) -> Result<Option<Self>, String> {
         if !features.enabled(Feature::AgentMessaging) {
             return Ok(None);
         }
-        Self::start_messaging(features).map(Some)
+        Self::start_messaging().map(Some)
     }
 
-    /// Starts messaging when that experiment is on, and otherwise, with the
-    /// web server experiment on, a host that takes no message and only knows
-    /// which sessions this process holds, so a take-over can reach them.
-    /// `None` with both off, or where that host cannot start; that failure
-    /// is only logged, since nothing the user asked for depends on it.
+    /// Starts messaging when that experiment is on, and otherwise a host that
+    /// takes no message and only knows which sessions this process holds, so a
+    /// take-over can reach them. `None` where that host cannot start; that
+    /// failure is only logged, since nothing the user asked for depends on it.
     pub fn start_listed(features: FeatureFlags) -> Result<Option<Self>, String> {
         if features.enabled(Feature::AgentMessaging) {
-            return Self::start_messaging(features).map(Some);
-        }
-        if !features.enabled(Feature::Serve) {
-            return Ok(None);
+            return Self::start_messaging().map(Some);
         }
         let listed = Self::new(process_bytes(), None);
         Ok(listed
@@ -2290,10 +2300,7 @@ impl PeerHost {
             .ok())
     }
 
-    fn start_messaging(features: FeatureFlags) -> Result<Self, String> {
-        if !features.enabled(Feature::Serve) {
-            return Err(NEEDS_SERVE.into());
-        }
+    fn start_messaging() -> Result<Self, String> {
         let state = StateDir::resolve().map_err(|error| error.to_string())?;
         Self::new(process_bytes(), Some(state))
     }
@@ -2559,6 +2566,7 @@ impl PeerHost {
                 node: Arc::clone(&self.0.node),
                 screener,
                 span_sink: None,
+                control_saver: None,
             }),
             route,
         });
@@ -3393,7 +3401,12 @@ impl PeerSession {
     ) -> Result<SendReceipt, SendFailure> {
         let target = destination.address.as_str();
         if let Some(route) = &destination.route {
-            Route::parse(route).map_err(SendFailure::invalid)?;
+            let parsed = Route::parse(route).map_err(SendFailure::invalid)?;
+            if parsed.host == OWNER_HOST
+                && (reply_sender != Some(route.as_str()) || reply_to.is_none())
+            {
+                return Err(SendFailure::invalid(UNKNOWN_REPLY));
+            }
         }
         check_text(text).map_err(SendFailure::invalid)?;
         let entry = request.entry(origin)?;
@@ -5768,8 +5781,8 @@ mod tests {
     use caudra_apps::meta::is_messaging_name;
     use caudra_apps::sessions::MAX_MESSAGE_BYTES;
     use caudra_config::{
-        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, Feature, FeatureFlags,
-        InboundPolicy, MessagingConfig,
+        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, FeatureFlags, InboundPolicy,
+        MessagingConfig,
     };
     use caudra_hooks::meta::INVALID_NAME;
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
@@ -5806,7 +5819,7 @@ mod tests {
         INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
         MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
         MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
-        MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
+        MessageKey, MessageObserver, NAME_COLLISION, NO_HUB, NOT_HELD, NOT_RECORDED,
         NOT_SUBSCRIBED, NameSource, NameTable, ObservedMessage, ObservedSender, ObservedThread,
         Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
         PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession,
@@ -6447,22 +6460,10 @@ mod tests {
         assert!(PeerHost::start(FeatureFlags::NONE).unwrap().is_none());
     }
 
-    #[test_case(PeerHost::start; "start")]
-    #[test_case(PeerHost::start_listed; "listed")]
-    fn messaging_needs_the_serve_experiment(
-        start: fn(FeatureFlags) -> Result<Option<PeerHost>, String>,
-    ) {
-        let features = FeatureFlags::NONE.with(Feature::AgentMessaging);
-        assert_eq!(start(features).err().as_deref(), Some(NEEDS_SERVE));
-    }
-
     #[test]
-    fn listing_needs_the_serve_or_messaging_experiment() {
-        assert!(
-            PeerHost::start_listed(FeatureFlags::NONE)
-                .unwrap()
-                .is_none()
-        );
+    fn listing_without_messaging_takes_no_message() {
+        let listed = PeerHost::start_listed(FeatureFlags::NONE).unwrap().unwrap();
+        assert!(!listed.messaging());
     }
 
     #[test]

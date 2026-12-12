@@ -19,7 +19,7 @@ const AT_FIELD: &str = "provider_account_switches.at";
 const HISTORY_LEN_FIELD: &str = "provider_account_switches.history_len";
 const LIMIT_FIELD: &str = "provider_account_switches.limit";
 
-/// What schema 67 created. Schema 84 renames the table and its two
+/// What schema 67 created. Schema 85 renames the table and its two
 /// `credential` columns in place.
 pub(crate) const TABLE_V67: &str = r#"
 CREATE TABLE credential_switches (

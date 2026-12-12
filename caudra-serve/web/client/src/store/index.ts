@@ -19,6 +19,7 @@ import { usageClient, type UsageClient } from "@/usage/api"
 import { speedClient } from "@/speed/api"
 import { efficiencyClient, type EfficiencyClient } from "@/efficiency/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
+import { createSetupSlice, type SetupState } from "@/store/setup"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
 import { createActivitySlice, type ActivitySourcesState } from "@/store/activity"
@@ -37,6 +38,7 @@ import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
 import { createHubProjectsSlice, type HubProjectsState } from "@/store/hub-projects"
 import { createInboxSlice, type InboxState } from "@/store/inbox"
+import { createMessagingSlice, type MessagingState } from "@/store/messaging"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
@@ -92,6 +94,7 @@ export * from "@/store/webhooks"
  * browsers signed in, the nodes linked, the hub's webhook tokens, and the
  * mail waiting on its owner. */
 export type AppState = ShellState &
+  SetupState &
   ActivitySourcesState &
   AppsState &
   BoardState &
@@ -122,6 +125,7 @@ export type AppState = ShellState &
   OfflineState &
   WebhooksState &
   WatchState &
+  MessagingState &
   InboxState & {
     providerAccountsClient: ProviderAccountsClient
     providerAccountsWriter: ProviderAccountsWriter
@@ -183,6 +187,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     speedClient: speedClient(deps.fetch, deps.storage),
     efficiencyClient: efficiencyClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
+    ...createSetupSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
     ...createAppsSlice(deps.fetch, deps.storage)(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),
@@ -213,6 +218,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createOfflineSlice(deps.snapshotCache)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
     ...createInboxSlice(deps.fetch, deps.storage)(...slice),
+    ...createMessagingSlice(deps.fetch, deps.storage)(...slice),
     ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {

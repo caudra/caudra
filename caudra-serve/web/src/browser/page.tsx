@@ -47,6 +47,8 @@ import type { BrowserStatus, ClientMessage, Flavor, InstallProgress, ListeningPo
 import { ownerControl, reachingForPage } from "@/browser/take-over"
 import { ApprovalBar, ApprovalTarget } from "./approval"
 import { BlockedRequests } from "./blocked"
+import { EmulationBadge, RoutesBadge } from "./badges"
+import { CapturesButton, captureActions, useCaptures } from "./captures"
 import { DownloadNotice, DownloadsButton, useDownloadActions } from "./downloads"
 import { HoldBar } from "./hold"
 import { RunBar, RunStepOverlay } from "./run"
@@ -264,6 +266,14 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       : NO_SESSION,
     target ? addToLabel(target) : ADD_TO_SESSION
   )
+  const { captures, refresh: refreshCaptures } = useCaptures(client, live)
+  const traceActions = captureActions(
+    client,
+    (url) => {
+      if (current) setDevtools({ tab: current.id, url })
+    },
+    status?.devtools ? tabBlocked : NO_DEVTOOLS
+  )
   const cite = (context: Context) => {
     sendTo.send(() => ({ context }))
   }
@@ -364,8 +374,13 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           {current?.incognito && (
             <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
           )}
+          {current?.emulating && (
+            <EmulationBadge tab={current.id} emulating={current.emulating} send={send} unavailable={offline} />
+          )}
+          {!!current?.routes.length && <RoutesBadge tab={current.id} routes={current.routes} send={send} unavailable={offline} />}
           {!!current?.blocked && <BlockedRequests count={current.blocked} requests={blockedRequests} ask={askBlocked} />}
           {!!downloads.length && <DownloadsButton downloads={downloads} actions={downloadActions} />}
+          {!!captures.length && <CapturesButton captures={captures} actions={traceActions} refresh={refreshCaptures} />}
           <ProfilePicker
             profile={status?.profile ?? null}
             filterLists={status?.filterLists ?? []}

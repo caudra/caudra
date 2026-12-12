@@ -231,7 +231,7 @@ mermaid = "off"
 
 ## Task lists
 
-The experimental [web UI](/docs/serve/#web-ui) draws a checkbox for each task
+The [web UI](/docs/serve/#web-ui) draws a checkbox for each task
 list item. Besides `[ ]` for open and `[x]` for done, it reads two more states:
 
 | Marker | State | Drawn as |

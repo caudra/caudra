@@ -42,6 +42,7 @@ pub mod mail_tokens;
 mod manage;
 mod media;
 mod memory_admin;
+mod messaging;
 mod node;
 mod node_instance;
 mod notification_policy;
@@ -62,6 +63,7 @@ mod roots;
 mod route;
 mod routes;
 mod sessions;
+mod setup;
 #[cfg(test)]
 mod slow_link;
 pub mod stamp;
@@ -146,7 +148,6 @@ use apps::AppFrames;
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
 use connect::Connect;
-use console::print_warning;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
 use device_sessions::DeviceSessions;
 use devices::Devices;
@@ -189,7 +190,10 @@ pub use connect::{
     connect_enable, connect_forget, connect_location_change, connect_rotate,
     connect_rotation_preview, connect_status,
 };
-pub use console::{PLAIN_HTTP, ReadyScreen, erase, print_line};
+pub use console::{
+    Look, PLAIN_HTTP, ReadyScreen, colour, erase, pair_block, print_line, print_warning,
+    show_starting,
+};
 pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
@@ -215,7 +219,7 @@ pub use pairing::settled_pairing;
 pub use projects::Projects;
 pub use push::MobileSession;
 pub use removals::{Holders, HostClaim, IdleClose};
-pub use restart::{BinaryCheck, RestartQuestion, Restarts};
+pub use restart::{BinaryCheck, Restarts};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::{HostSessions, SessionVisibility};
@@ -261,6 +265,8 @@ const PID_LINE_PREFIX: &str = "PID ";
 const WARNING: &str = "Warning: ";
 const NEW_PAIRING_KEY: &str = "This server made a new pairing key. Phones that learned its previous key take it for another server until they pair again.";
 const THREAD_NAME: &str = "caudra-serve";
+/// Where a stop or restart that the server's own terminal asked for came from.
+const TERMINAL_SOURCE: &str = "terminal";
 const STOP_THREAD_NAME: &str = "caudra-serve-stop";
 const STOP_PANICKED: &str = "the sessions' stop panicked";
 const WORKER_THREADS: usize = 2;
@@ -297,8 +303,6 @@ const CHANGES_NOTICED_AFTER: Duration = Duration::from_secs(1);
 /// How long the git of the worktree changes a stop cut short has to end once
 /// killed, so none runs on once the lock is let go.
 const GIT_KILLED_WITHIN: Duration = Duration::from_secs(2);
-const KEEPS_SERVING: &str =
-    "The server keeps running. To stop it without a restart, press Ctrl+C and answer n.";
 const FINISHING_CHANGES_LINE: &str = "Finishing a worktree change before the server stops; this can take a few minutes. Press Ctrl-C again to stop now and leave it unfinished";
 /// Every request a client of this server makes takes milliseconds, so a
 /// connection that is still open after this long is winding down: one that
@@ -569,9 +573,11 @@ pub fn no_pair_line(listens_beyond_loopback: bool) -> String {
 pub struct Server {
     url: ServerUrl,
     pair_interfaces: Vec<PairInterface>,
+    listens_beyond_loopback: bool,
     auth: Arc<Auth>,
     stop: CancellationToken,
     cause: StopCause,
+    restarts: Option<Restarts>,
     runtime: Handle,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
     #[cfg(test)]
@@ -591,6 +597,8 @@ pub struct Server {
 /// it routes mail between linked processes too.
 #[derive(Default)]
 pub struct Access {
+    /// Resolves the model a new ACP session would use, including startup overrides.
+    pub default_model: Option<setup::DefaultModel>,
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
     pub connect: Option<ConnectConfig>,
@@ -877,7 +885,6 @@ impl Server {
             stop.clone(),
             Arc::clone(&changing),
             cause.clone(),
-            access.restarts.clone(),
         ));
         let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::new(NodeState {
             auth: Arc::clone(&auth),
@@ -952,6 +959,7 @@ impl Server {
         #[cfg(test)]
         let triggers_held = triggers.clone();
         let state = Arc::new(AppState {
+            default_model: access.default_model,
             host: Arc::clone(&acp),
             mail,
             auth: Arc::clone(&auth),
@@ -960,7 +968,7 @@ impl Server {
             integrations: Arc::new(Hub::open(state_dir.clone(), Http::standard(integrations))),
             stop: stop.clone(),
             cause: cause.clone(),
-            restarts: access.restarts,
+            restarts: access.restarts.clone(),
             sockets,
             nodes: Nodes::new(own_node, links),
             events,
@@ -1019,9 +1027,11 @@ impl Server {
         Ok(Self {
             url,
             pair_interfaces,
+            listens_beyond_loopback,
             auth,
             stop,
             cause,
+            restarts: access.restarts,
             runtime: handle,
             thread: Some(thread),
             #[cfg(test)]
@@ -1061,37 +1071,34 @@ impl Server {
         self.auth.secret()
     }
 
-    /// A fresh link that signs one browser in.
-    pub fn login_url(&self) -> Result<String, ServeError> {
-        Ok(self
-            .auth
-            .mint_login_code(Instant::now())?
-            .code
-            .login_url(&self.url))
+    /// What the server's own terminal drives it with while it runs.
+    pub fn controls(&self) -> Controls {
+        Controls {
+            url: self.url.clone(),
+            pair_interfaces: self.pair_interfaces.clone(),
+            listens_beyond_loopback: self.listens_beyond_loopback,
+            auth: Arc::clone(&self.auth),
+            stop: self.stop.clone(),
+            cause: self.cause.clone(),
+            restarts: self.restarts.clone(),
+        }
     }
 
     /// What a started server prints, as [`ReadyScreen`] says, with fresh
-    /// codes. On an address beyond loopback, the links for every other
-    /// interface follow this machine's.
-    pub fn ready_screen(&self, qr_codes: bool) -> Result<ReadyScreen, ServeError> {
+    /// codes, in `look`. On an address beyond loopback, the links for every
+    /// other interface follow this machine's.
+    pub fn ready_screen(&self, look: Look) -> Result<ReadyScreen, ServeError> {
         let local = self.auth.mint_login_code(Instant::now())?;
-        let screen = ReadyScreen::new(local.code.login_url(&self.url), local.pairing, qr_codes);
-        let others: Vec<PairInterface> = self
-            .pair_interfaces
-            .iter()
-            .filter(|interface| !interface.address.ip().is_loopback())
-            .cloned()
-            .collect();
-        let Some(likeliest) = others.first() else {
+        let screen = ReadyScreen::new(
+            local.code.login_url(&self.url),
+            self.url.to_string(),
+            local.pairing,
+            look,
+        );
+        let Some((links, pairing)) = self.controls().minted_pair_links()? else {
             return Ok(screen);
         };
-        let likeliest = format!("{} ({})", likeliest.interface, likeliest.address.ip());
-        let pair = self.auth.mint_login_code(Instant::now())?;
-        Ok(screen.with_pair_links(
-            pair.code.pair_choices(&others, None),
-            likeliest,
-            pair.pairing,
-        ))
+        Ok(screen.with_pair_links(links, pairing))
     }
 
     /// Prints `screen`, and on a terminal redraws it as each of its links
@@ -1167,6 +1174,76 @@ impl Drop for Server {
     }
 }
 
+/// What a running server's own terminal drives it with: fresh sign-in
+/// links, a restart in place, and a stop.
+#[derive(Clone)]
+pub struct Controls {
+    url: ServerUrl,
+    pair_interfaces: Vec<PairInterface>,
+    listens_beyond_loopback: bool,
+    auth: Arc<Auth>,
+    stop: CancellationToken,
+    cause: StopCause,
+    restarts: Option<Restarts>,
+}
+
+impl Controls {
+    /// A fresh link that signs one browser in.
+    pub fn login_url(&self) -> Result<String, ServeError> {
+        Ok(self
+            .auth
+            .mint_login_code(Instant::now())?
+            .code
+            .login_url(&self.url))
+    }
+
+    /// Links for other devices, all with one fresh code, at every interface
+    /// but loopback, or why no other device reaches this server and how to
+    /// restart it on an address one does.
+    pub fn pair_links(&self) -> Result<Result<Vec<PairChoice>, String>, ServeError> {
+        Ok(self
+            .minted_pair_links()?
+            .map(|(links, _)| links)
+            .ok_or_else(|| no_pair_line(self.listens_beyond_loopback)))
+    }
+
+    fn minted_pair_links(&self) -> Result<Option<(Vec<PairChoice>, PairingId)>, ServeError> {
+        let others: Vec<PairInterface> = self
+            .pair_interfaces
+            .iter()
+            .filter(|interface| !interface.address.ip().is_loopback())
+            .cloned()
+            .collect();
+        if others.is_empty() {
+            return Ok(None);
+        }
+        let pair = self.auth.mint_login_code(Instant::now())?;
+        Ok(Some((pair.code.pair_choices(&others, None), pair.pairing)))
+    }
+
+    /// Checks the binary, then stops the server for a restart in place, or
+    /// says why it keeps serving instead. Blocks while the check runs.
+    pub fn restart(&self) -> Result<(), String> {
+        restart::restart_in_place(
+            self.restarts.as_ref(),
+            &self.stop,
+            &self.cause,
+            TERMINAL_SOURCE,
+        )
+    }
+
+    /// Stops the server as `signal` would.
+    pub fn stop(&self, signal: StopSignal) {
+        self.cause.stopped_by(signal);
+        tracing::info!(%signal, source = TERMINAL_SOURCE, "stop requested");
+        self.stop.cancel();
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stop.is_cancelled()
+    }
+}
+
 /// Refuses new worktree changes, then waits for those already let in, up
 /// to the [`WORKTREE_LIFETIME`] each may take, so none is cut off with its
 /// sessions leased and unmoved, and says so past a moment. A second stop
@@ -1196,15 +1273,12 @@ fn finish_worktree_changes(changing: &Changing) -> Result<(), ServeError> {
 
 /// Stops the server at the first stop request, which `cause` keeps unless
 /// the server was already stopping, and ends its wait for the worktree
-/// changes at any after it. With a question in `restarts`, Ctrl+C first
-/// asks whether the server restarts, and a second stop request answers no.
-/// A restart whose binary does not run keeps the server serving.
+/// changes at any after it.
 async fn hear_stop_requests(
     mut requests: impl StopRequests,
     stop: CancellationToken,
     changing: Arc<Changing>,
     cause: StopCause,
-    restarts: Option<Restarts>,
 ) {
     loop {
         let request = requests.recv().await;
@@ -1216,40 +1290,8 @@ async fn hear_stop_requests(
             changing.cut_short();
             return;
         }
-        let question = restarts
-            .as_ref()
-            .and_then(|restarts| restarts.ask.as_ref())
-            .filter(|_| request.asks_first());
-        let restart = match question {
-            None => false,
-            Some(ask) => {
-                tracing::info!(%request, "stop requested; asking whether to restart");
-                console::unpin();
-                tokio::select! {
-                    biased;
-                    restart = ask() => restart,
-                    again = requests.recv() => {
-                        print_warning("");
-                        tracing::info!(request = %again, "stop requested again while asking; not restarting");
-                        false
-                    }
-                    () = stop.cancelled() => continue,
-                }
-            }
-        };
-        if restart
-            && let Some(restarts) = &restarts
-            && let Err(reason) = restarts.checked().await
-        {
-            tracing::warn!(%reason, "not restarting, as the binary does not run");
-            print_warning(format_args!("{reason} {KEEPS_SERVING}"));
-            continue;
-        }
-        tracing::info!(%request, restart, "stop requested");
-        cause.0.get_or_init(|| Stopped {
-            signal: Some(request),
-            restart,
-        });
+        tracing::info!(%request, "stop requested");
+        cause.stopped_by(request);
         stop.cancel();
     }
 }
@@ -1292,20 +1334,6 @@ impl Display for StopSignal {
     }
 }
 
-impl StopSignal {
-    /// Ctrl+C, the one stop someone at the server's terminal asks for, who
-    /// can answer whether it restarts.
-    fn asks_first(self) -> bool {
-        match self {
-            #[cfg(unix)]
-            Self::Interrupt => true,
-            #[cfg(windows)]
-            Self::CtrlC => true,
-            _ => false,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Stopped {
     signal: Option<StopSignal>,
@@ -1327,6 +1355,14 @@ impl StopCause {
     /// Whether the process starts its binary again once the server stopped.
     pub fn restarts(&self) -> bool {
         self.0.get().is_some_and(|stopped| stopped.restart)
+    }
+
+    /// Records a stop `signal` asked for, unless another stop came first.
+    fn stopped_by(&self, signal: StopSignal) {
+        self.0.get_or_init(|| Stopped {
+            signal: Some(signal),
+            restart: false,
+        });
     }
 
     /// Records a restart asked for without a signal, `false` when another
@@ -1961,8 +1997,7 @@ mod tests {
     use std::future;
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
 
     use axum::Extension;
     use axum::body::{Body, to_bytes};
@@ -2030,11 +2065,6 @@ mod tests {
     const HEARD_WITHIN: Duration = Duration::from_secs(30);
     #[cfg(unix)]
     const STOP_REQUEST: StopSignal = StopSignal::Interrupt;
-    #[cfg(unix)]
-    const UNASKED_STOP: StopSignal = StopSignal::Terminate;
-    #[cfg(windows)]
-    const UNASKED_STOP: StopSignal = StopSignal::ConsoleClosed;
-    const BINARY_FAILS: &str = "Not restarting: the binary failed.";
     #[cfg(windows)]
     const STOP_REQUEST: StopSignal = StopSignal::CtrlC;
     const ANSWERED_EARLY: &str = "answered while every slot was held";
@@ -2484,7 +2514,6 @@ mod tests {
             stop,
             Arc::default(),
             cause.clone(),
-            None,
         ));
 
         request.send(STOP_REQUEST).unwrap();
@@ -2509,7 +2538,6 @@ mod tests {
             stop.clone(),
             Arc::clone(&changing),
             StopCause::default(),
-            None,
         ));
         let (finished, finishing) = mpsc::channel();
 
@@ -2531,93 +2559,6 @@ mod tests {
             matches!(ended, Ok(Err(ServeError::ChangesUnfinished))),
             "{ended:?}"
         );
-    }
-
-    /// What a stop request leads to once `answer`, `None` for a question
-    /// still open, answers Ctrl+C's question, and how often it was asked.
-    fn stopped_by(
-        requests: &[StopSignal],
-        answer: Option<bool>,
-        checks: Vec<Result<(), String>>,
-    ) -> (StopCause, usize) {
-        let runtime = Builder::new_current_thread().build().unwrap();
-        let stop = CancellationToken::new();
-        let cause = StopCause::default();
-        let asked = Arc::new(AtomicUsize::new(0));
-        let ask: RestartQuestion = {
-            let asked = Arc::clone(&asked);
-            Arc::new(move || {
-                asked.fetch_add(1, Ordering::Relaxed);
-                match answer {
-                    Some(restart) => Box::pin(future::ready(restart)),
-                    None => Box::pin(future::pending()),
-                }
-            })
-        };
-        let checks = Arc::new(Mutex::new(checks.into_iter()));
-        let restarts = Restarts {
-            check: Arc::new(move || checks.lock().unwrap().next().unwrap_or(Ok(()))),
-            ask: Some(ask),
-        };
-        let (request, received) = unbounded_channel();
-        let _hearing = runtime.spawn(hear_stop_requests(
-            received,
-            stop.clone(),
-            Arc::default(),
-            cause.clone(),
-            Some(restarts),
-        ));
-
-        for sent in requests {
-            request.send(*sent).unwrap();
-        }
-        runtime.block_on(stop.cancelled());
-
-        (cause, asked.load(Ordering::Relaxed))
-    }
-
-    #[test_case(Some(true), true ; "yes_restarts")]
-    #[test_case(Some(false), false ; "no_only_stops")]
-    fn ctrl_c_asks_whether_the_server_restarts(answer: Option<bool>, restarts: bool) {
-        let (cause, asked) = stopped_by(&[STOP_REQUEST], answer, Vec::new());
-
-        assert_eq!(
-            (cause.signal(), cause.restarts(), asked),
-            (Some(STOP_REQUEST), restarts, 1)
-        );
-    }
-
-    #[test]
-    fn a_second_ctrl_c_while_asking_stops_without_a_restart() {
-        let (cause, asked) = stopped_by(&[STOP_REQUEST, STOP_REQUEST], None, Vec::new());
-
-        assert_eq!(
-            (cause.signal(), cause.restarts(), asked),
-            (Some(STOP_REQUEST), false, 1)
-        );
-    }
-
-    #[test]
-    fn a_stop_signal_other_than_ctrl_c_stops_without_asking() {
-        let (cause, asked) = stopped_by(&[UNASKED_STOP], Some(true), Vec::new());
-
-        assert_eq!(
-            (cause.signal(), cause.restarts(), asked),
-            (Some(UNASKED_STOP), false, 0)
-        );
-    }
-
-    /// The first Ctrl+C asks for a restart on a binary that fails, so the
-    /// server keeps serving, and the next asks again.
-    #[test]
-    fn a_restart_whose_binary_fails_keeps_the_server_serving() {
-        let (cause, asked) = stopped_by(
-            &[STOP_REQUEST, STOP_REQUEST],
-            Some(true),
-            vec![Err(BINARY_FAILS.to_owned())],
-        );
-
-        assert_eq!((cause.restarts(), asked), (true, 2));
     }
 
     #[test]
@@ -2720,7 +2661,7 @@ mod tests {
         let server = TestServer::start_bound(ip);
         let url = server.server.url();
 
-        let ready = server.server.ready_screen(false).unwrap().render();
+        let ready = server.server.ready_screen(Look::Plain).unwrap().render();
 
         let mut lines = ready.lines();
         assert_eq!(lines.next(), Some(READY_LINE));

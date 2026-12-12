@@ -431,17 +431,12 @@ pub(crate) const ASIDE_COMMANDS: &[BuiltinCommand] = &[
 ];
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
-    BuiltinCommand::new("/link", "Control this TUI's links, or pair with an invitation", Node::with(LINK_SUBS, &[Arg::text("invitation", "The hub's one-time pairing invitation", None)]))
-        .requires(&[Feature::Serve]),
-    BuiltinCommand::new("/links", "List this machine's paired hubs", LEAF).requires(&[Feature::Serve]),
-    BuiltinCommand::new("/attach", "Open a session another node runs in a tab", Node::args(&[Arg::text("address", "<node>/<session>", Some(Source::AttachAddresses))]))
-        .requires(&[Feature::Serve]),
-    BuiltinCommand::new("/detach", "Close this remote tab, leaving its session running", LEAF)
-        .requires(&[Feature::Serve]),
-    BuiltinCommand::new("/watch", "Watch a commission's assignee read-only, or steer the commission this tab watches", Node::with(WATCH_SUBS, &[Arg::text("commission", "A commission id, com_…", None)]))
-        .requires(&[Feature::Serve]),
-    BuiltinCommand::new("/move-to-server", "Hand this session to caudra serve and keep it open here as a remote tab", Node::args(&[Arg::words("when", "", MOVE_NOW)]))
-        .requires(&[Feature::Serve]),
+    BuiltinCommand::new("/link", "Control this TUI's links, or pair with an invitation", Node::with(LINK_SUBS, &[Arg::text("invitation", "The hub's one-time pairing invitation", None)])),
+    BuiltinCommand::new("/links", "List this machine's paired hubs", LEAF),
+    BuiltinCommand::new("/attach", "Open a session another node runs in a tab", Node::args(&[Arg::text("address", "<node>/<session>", Some(Source::AttachAddresses))])),
+    BuiltinCommand::new("/detach", "Close this remote tab, leaving its session running", LEAF),
+    BuiltinCommand::new("/watch", "Watch a commission's assignee read-only, or steer the commission this tab watches", Node::with(WATCH_SUBS, &[Arg::text("commission", "A commission id, com_…", None)])),
+    BuiltinCommand::new("/move-to-server", "Hand this session to caudra serve and keep it open here as a remote tab", Node::args(&[Arg::words("when", "", MOVE_NOW)])),
     BuiltinCommand::new("/compact", COMPACT_DESCRIPTION, LEAF).main_only(),
     BuiltinCommand::new(
         "/continue",
@@ -681,4 +676,5 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         LEAF,
     ),
     BuiltinCommand::new("/pair-phone", "Show a QR code to sign the mobile app in", LEAF),
+    BuiltinCommand::new("/web", "Open the web UI in your browser", LEAF),
 ];

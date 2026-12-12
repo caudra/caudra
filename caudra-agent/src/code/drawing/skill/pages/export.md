@@ -1,6 +1,6 @@
 # Looking at slides and exporting them
 
-`drawing.render` saves PNGs of slides for you to look at, and `drawing.export` writes a PDF or PNGs into the project for the user. Both draw the slides in a throwaway tab of the browser that a running `caudra serve` holds. When one fails because no `caudra serve` runs, tell the user to start it, which needs `[experimental] serve`, and check the deck with `drawing.slides` until then.
+`drawing.render` saves PNGs of slides for you to look at, and `drawing.export` writes a PDF or PNGs into the project for the user. Both draw the slides in a throwaway tab of the browser that a running `caudra serve` holds. When one fails because no `caudra serve` runs, tell the user to start it, and check the deck with `drawing.slides` until then.
 
 ## Look at every slide
 

@@ -1,7 +1,7 @@
 import type { Send } from "@/lib/api"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import {
-  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, cookieReportSchema, devtoolsTicketReplySchema, domFrameTicketReplySchema,
+  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, capturesSchema, captureTicketSchema, cookieReportSchema, devtoolsTicketReplySchema, domFrameTicketReplySchema,
   downloadTicketSchema, frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, serverMessageSchema,
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
@@ -13,6 +13,9 @@ export const VIEWER_PROTOCOL = "caudra.browser"
 const HEADER_LENGTH_BYTES = 4
 const BAD_MESSAGE = "The server sent an invalid browser message"
 const NEWER_SERVER = "The server speaks a newer browser protocol; reload the page"
+/** Chromium's own trace viewer among the DevTools files, and the query that names the trace it loads. */
+const TRACE_VIEWER = "devtools-ui/trace_app.html?traceURL="
+const CAPTURES_SEGMENT = "captures/"
 
 export type Frame = { header: FrameHeader; jpeg: Uint8Array }
 export type Region = { header: RegionHeader; jpeg: Uint8Array }
@@ -77,6 +80,9 @@ export function browserClient(
   })
   const post = json("POST")
   const profiles = `${browser}/profiles`
+  /** A link that saves ready capture `capture`, which the page's own download opens. */
+  const captureLink = async (capture: string) =>
+    captureTicketSchema.parse(await (await send(`${prefix}${CAPTURES_SEGMENT}${encodeURIComponent(capture)}/ticket`, { method: "POST" })).json()).url
 
   return {
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
@@ -109,6 +115,15 @@ export function browserClient(
     /** A link that saves finished download `guid`, which the page's own download opens. */
     downloadLink: async (guid: string) =>
       downloadTicketSchema.parse(await (await send(`${prefix}downloads/${encodeURIComponent(guid)}/ticket`, { method: "POST" })).json()).url,
+    /** The project's captures in every running browser, oldest first. */
+    captures: async () => capturesSchema.parse(await (await send(`${prefix}captures`)).json()),
+    captureLink,
+    /** Chromium's trace viewer on ready trace capture `capture`, from the project's DevTools files.
+     * It fetches the trace through the capture's ticketed link. */
+    async traceViewer(capture: string) {
+      const link = await captureLink(capture)
+      return `${link.slice(0, link.lastIndexOf(CAPTURES_SEGMENT))}${TRACE_VIEWER}${encodeURIComponent(link)}`
+    },
     /** Downloads Chrome for Testing. Call it only from the user's own action in the browser panel. */
     install: async (flavor: Flavor) =>
       installProgressSchema.parse(await (await post(`${browser}/install`, { flavor, consent: true })).json()),

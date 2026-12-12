@@ -1372,9 +1372,10 @@ impl LinkHub {
     /// Names node `id` `label` and grants it `scopes`, each when given, and
     /// answers it as listed, or `None` when no node has that id. Scopes
     /// granted hold for every request from then on, and a grant that takes
-    /// any scope away closes the node's links, and with them every channel
-    /// and socket opened under the old scopes, so the node links again under
-    /// the new ones. It runs to its end even when its caller is dropped.
+    /// any scope away, or adds `mail:control`, closes the node's links, and
+    /// with them every channel and socket opened under the old scopes, so the
+    /// node links again under the new ones. It runs to its end even when its
+    /// caller is dropped.
     pub(crate) async fn change(
         self: &Arc<Self>,
         id: &str,
@@ -1399,8 +1400,10 @@ impl LinkHub {
         self.grants.fetch_add(1, Ordering::Relaxed);
         if let Some(node) = linked.get_mut(id) {
             let narrowed = !node.scopes.is_subset(&record.scopes);
+            let controlled = !node.scopes.contains(&Scope::MailControl)
+                && record.scopes.contains(&Scope::MailControl);
             node.scopes.clone_from(&record.scopes);
-            if narrowed {
+            if narrowed || controlled {
                 for attached in &node.instances {
                     attached.link.close(CloseCode::LinkLost);
                 }

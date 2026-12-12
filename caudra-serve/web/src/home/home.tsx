@@ -1,6 +1,6 @@
 import { ChevronDownIcon, FilePlusIcon, GitBranchIcon, GitGraphIcon, KanbanIcon, MessageSquarePlusIcon, SearchIcon, SquareTerminalIcon } from "lucide-react"
 import { cn } from "cn"
-import { useContext, useEffect, useMemo, type ReactNode } from "react"
+import { useContext, useEffect, useMemo, useRef, type ReactNode } from "react"
 import { useNavigate } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
@@ -34,6 +34,7 @@ import type { ListedSession } from "@/sessions/api"
 import { activity, age } from "@/sessions/organization"
 import { useSessionLabel } from "#web/sessions/session-row"
 import SessionStarter from "#web/sessions/session-starter"
+import { SetupChecklist } from "#web/home/setup-checklist"
 import { machineReachable, projectsOf, remoteMachines, useApp } from "@/store"
 import { useWorkbenchClient } from "#web/workbench/use-worktree"
 
@@ -286,6 +287,7 @@ function Folded({ id, title, summary, testId, rows }: { id: string; title: strin
 /** The overview of what goes on in the picked row's scope: where new sessions start and what
  * opens there, what needs the user, what to pick up again, and the rest folded away. */
 export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
+  const starter = useRef<HTMLTextAreaElement>(null)
   const phone = usePhoneLayout()
   const now = useNow()
   const group = useApp((state) => groupOf(state.center, id))
@@ -332,7 +334,8 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
     <div className="min-h-0 flex-1 overflow-auto" data-testid="home-page">
       <div className="mx-auto grid w-full max-w-6xl gap-6 p-4 md:p-6">
         <Header heading={scopeName(inputs) ?? ALL_PROJECTS} node={scopeNode} branch={checkout?.worktree.branch ?? null} actions={actions} />
-        <SessionStarter placement="tab" />
+        <SetupChecklist focusStarter={() => starter.current?.focus()} />
+        <SessionStarter placement="tab" promptRef={starter} />
         {group !== undefined && <CreateStrip group={group} worktree={checkout?.ref} phone={phone} />}
         {error !== null && <Notice tone="danger" role="alert">{error}</Notice>}
         {(needs.length > 0 || sessions.working.length > 0) && (

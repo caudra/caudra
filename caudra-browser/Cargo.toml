@@ -18,6 +18,7 @@ cbc = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 image = { workspace = true, features = ["jpeg"] }
+jiff = { workspace = true }
 reqwest = { workspace = true }
 lru = { workspace = true }
 ring = { workspace = true }

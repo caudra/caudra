@@ -46,8 +46,7 @@ import { REACH_TEXT } from "#web/nodes/machine"
 import { baseName } from "@/lib/paths"
 import { NO_PROJECTS, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { JumpLink, PickedContext, useFollowLayout, type Jump } from "#web/projects/jump"
-import { FolderPicker } from "#web/projects/folder-picker"
-import { ADD } from "#web/projects/folder-words"
+import { ADD_PROJECT, AddProjectPicker } from "#web/projects/add-project-picker"
 import { RemoveProjectDialog, RemoveWorktreeDialog } from "#web/projects/remove-project"
 import { usePlacesActivity, useProjectActivity } from "#web/projects/use-place-activity"
 import { OriginChip } from "#web/sessions/origin-chip"
@@ -73,7 +72,7 @@ import {
 
 export const PROJECTS_LABEL = "Projects"
 export const ALL_PROJECTS = "All projects"
-export const ADD_PROJECT = "Add project"
+export { ADD_PROJECT }
 export const NEW_WORKTREE = "New worktree"
 export const NEW_CHAT = "New session"
 export const REMOVE = "Remove"
@@ -500,18 +499,10 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const reachable = useApp((state) => machineReachable(state, node))
   const allPicked = useApp((state) => state.group === null)
   const pick = usePick()
-  const addProject = useApp((state) => state.addProject)
-  const store = useContext(StoreContext)!
   const [adding, setAdding] = useState(false)
   const [cloning, setCloning] = useState<string | null>(null)
   const own = node === SELF_NODE
   const addingRow = refusalRow(ADDING, node)
-  const listedRows = new Map(
-    (projects ?? []).flatMap((project) => [
-      ...(project.worktrees ?? []).map((tree) => [tree.root, worktreeGroup(tree)] as const),
-      [project.root, projectGroup(project)] as const,
-    ])
-  )
   return (
     <SidebarGroup data-testid="machine-projects" data-node={node}>
       <SidebarGroupLabel>{heading}</SidebarGroupLabel>
@@ -523,23 +514,9 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
       )}
       <SidebarGroupContent>
         {adding && reachable && (
-          <FolderPicker
+          <AddProjectPicker
             node={node}
-            title={ADD_PROJECT}
-            action={ADD}
-            offerGit
-            isListed={(path) => listedRows.has(path)}
-            pick={async (path, git) => {
-              const listed = listedRows.get(path)
-              if (listed !== undefined) {
-                pick(listed)
-                return null
-              }
-              if (await addProject(path, node, { git })) return null
-              const refused = store.getState().refusals[addingRow] ?? null
-              store.getState().dismissRefusal(addingRow)
-              return refused
-            }}
+            selected={(_, listed) => { if (listed) pick(listed) }}
             close={() => setAdding(false)}
             extra={(shown) => (
               <CloneFromService

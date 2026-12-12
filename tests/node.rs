@@ -14,7 +14,6 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use caudra_config::Feature;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_serve::{NO_PAIRED_HUB_LINE, NODE_READY_LINE};
 use tempfile::TempDir;
@@ -50,8 +49,7 @@ const NO_LOCAL_SERVER: &str = "[link]\nauto_local = false\n";
 struct Home(TempDir);
 
 impl Home {
-    /// Owner-only itself, with the web server turned on and `link` in the
-    /// global config.
+    /// Owner-only itself, with `link` in the global config.
     fn new(link: &str) -> Self {
         let home = TempDir::new().expect("tempdir");
         fs::set_permissions(home.path(), fs::Permissions::from_mode(OWNER_ONLY))
@@ -60,10 +58,7 @@ impl Home {
         fs::create_dir_all(&config).expect("config directory");
         fs::write(
             config.join(CONFIG_FILE),
-            format!(
-                "version = {CONFIG_VERSION}\n\n[experimental]\n{} = true\n\n{link}",
-                Feature::Serve.key()
-            ),
+            format!("version = {CONFIG_VERSION}\n\n{link}"),
         )
         .expect("global config");
         Self(home)

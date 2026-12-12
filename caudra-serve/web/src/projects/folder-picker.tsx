@@ -7,6 +7,7 @@ import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
 import type { NodeId } from "@/lib/node"
 import { baseName, childPath, completePath, folderCrumbs, parentPath, splitTyped, throughDotFolder } from "@/lib/paths"
 import { toggleSetting } from "#web/lib/toggle-setting"
@@ -91,6 +92,7 @@ export function FolderPicker({
   isListed?: (path: string) => boolean
 }) {
   const listFolders = useApp((state) => state.listFolders)
+  const returnFocus = useFocusReturn(true)
   const createFolder = useApp((state) => state.createFolder)
   const projectParents = useProjectParents(node)
   const [remembered, remember] = useShowHidden()
@@ -248,6 +250,7 @@ export function FolderPicker({
       <DialogContent
         className="flex max-h-[85dvh] flex-col sm:max-w-lg"
         data-testid="folder-picker"
+        onCloseAutoFocus={returnFocus}
         onEscapeKeyDown={(event) => naming !== null && event.preventDefault()}
       >
         <DialogHeader>

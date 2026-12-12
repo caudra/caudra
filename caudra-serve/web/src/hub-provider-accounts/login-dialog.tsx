@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type FormEvent } from "react"
+import { useEffect, useId, useState, type FormEvent, type ReactElement } from "react"
 import { ExternalLinkIcon, KeyRoundIcon, LoaderCircleIcon, LogInIcon, SearchIcon } from "lucide-react"
 
 import { CopyValue } from "#web/components/surfaces/copy-value"
@@ -8,6 +8,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { useHubLogin, useLoginChoices } from "@/headless/use-hub-provider-accounts"
+import { useApp } from "@/store"
 import type { Login, LoginChoice, LoginMethod } from "@/hub-provider-accounts/api"
 import { enterpriseHostProblem, KEY_OPTIONAL, LOGIN_ENDED, matchingChoices, METHOD_LABELS, SOURCE_LABELS } from "@/hub-provider-accounts/text"
 
@@ -175,7 +176,7 @@ function HostForm({ begin }: { begin: (host: string) => void }) {
 }
 
 /** Signs the hub in to a provider account from the browser. Closing it cancels a login still waiting. */
-export function HubLoginDialog({ onSigned }: { onSigned: () => void }) {
+export function HubLoginDialog({ onSigned, trigger }: { onSigned?: () => void; trigger?: ReactElement }) {
   const [open, setOpen] = useState(false)
   const { shown, answering, begin, askHost, answer, restart } = useHubLogin()
   const [chosen, setChosen] = useState<LoginChoice | null>(null)
@@ -185,9 +186,13 @@ export function HubLoginDialog({ onSigned }: { onSigned: () => void }) {
     else void begin(choice.provider, method)
   }
   const done = shown.step === "login" && shown.login.state === "done"
+  const refreshSetup = useApp(state => state.refreshSetup)
   useEffect(() => {
-    if (done) onSigned()
-  }, [done, onSigned])
+    if (done) {
+      void refreshSetup()
+      onSigned?.()
+    }
+  }, [done, onSigned, refreshSetup])
   const openChange = (next: boolean) => {
     setOpen(next)
     if (!next) restart()
@@ -195,10 +200,10 @@ export function HubLoginDialog({ onSigned }: { onSigned: () => void }) {
   return (
     <Dialog open={open} onOpenChange={openChange}>
       <DialogTrigger asChild>
-        <Button data-testid="hub-sign-in">
+        {trigger ?? <Button data-testid="hub-sign-in">
           <LogInIcon />
           {SIGN_IN}
-        </Button>
+        </Button>}
       </DialogTrigger>
       <DialogContent className="sm:max-w-md" data-testid="hub-login">
         <DialogHeader>

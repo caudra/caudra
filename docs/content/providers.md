@@ -679,7 +679,7 @@ See [Across providers](/docs/accounts/#across-providers) for which model the con
 
 ### Editing in the web UI
 
-With the experimental [web server](/docs/serve/), a machine's **Providers** tab edits this file, on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). Its editor has a **Form** tab built from the fields above and an **Edit as TOML** tab that shows the provider's tables as written. [Node providers](/docs/serve/#node-providers) describes the tab and its routes.
+With the [web server](/docs/serve/), a machine's **Providers** tab edits this file, on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). Its editor has a **Form** tab built from the fields above and an **Edit as TOML** tab that shows the provider's tables as written. [Node providers](/docs/serve/#node-providers) describes the tab and its routes.
 
 - A save keeps the file's comments and layout, and puts the provider's tables where they stood.
 - A built-in provider's form shows only the keys a built-in reads. The machine refuses a save that sets a key the built-in ignores, and keeps one the table already sets unless the save changes its value.

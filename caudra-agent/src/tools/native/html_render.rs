@@ -7,7 +7,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::AgentRequest;
 use caudra_browser::render::{Frame, SIZE_REFUSED, Theme};
-use caudra_config::Feature;
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use caudra_storage::{StateDir, atomic_write_permissions};
 use serde_json::{Value, json};
@@ -25,7 +24,8 @@ use crate::types::ToolOutput;
 
 pub const NAME: &str = "html_render";
 pub const DESCRIPTION: &str = "Publish an HTML page in the session through `await render.html(html, { title })` in the code tool, and check how one looks with `await render.screenshot({ media })`. The page is sandboxed, cannot access the app's origin, and cannot make fetch or WebSocket requests. HTTPS scripts, styles and images are allowed. HTML is limited to 2 MiB.";
-pub const UNAVAILABLE: &str = "render is unavailable. Enable experimental.serve and use the TUI or an ACP client with caudra/structuredOutput enabled.";
+pub const UNAVAILABLE: &str =
+    "render is unavailable. Use the TUI or an ACP client with caudra/structuredOutput enabled.";
 pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_TITLE: &str = "HTML preview";
 pub const SELF_MEDIA_PREFIX: &str = "/api/n/self/media/";
@@ -119,8 +119,7 @@ struct RenderCall {
 }
 
 pub fn available(ctx: &ToolContext) -> bool {
-    ctx.config.features.enabled(Feature::Serve)
-        && ctx.tool_available(NAME)
+    ctx.tool_available(NAME)
         && ctx.tool_output_store.is_some()
         && ctx
             .session_id
@@ -447,28 +446,19 @@ mod tests {
         );
     }
 
-    #[test_case(false, false; "experiment_off")]
-    #[test_case(true, false; "no_capable_client")]
-    #[test_case(true, true; "capable_client")]
-    fn module_requires_experiment_and_host(enabled: bool, host: bool) {
+    #[test_case(false; "no_capable_client")]
+    #[test_case(true; "capable_client")]
+    fn module_requires_a_host(host: bool) {
         let temp = TempDir::new().unwrap();
         let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.config.features = if enabled {
-            FeatureFlags::all()
-        } else {
-            FeatureFlags::default()
-        };
-        super::super::register(&ctx.registry, ctx.config.features).unwrap();
+        super::super::register(&ctx.registry, FeatureFlags::default()).unwrap();
         let session = SessionId::generate();
         ctx.session_id = Some(SessionRef::from(session));
         ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
             temp.path().to_owned(),
         ))));
         let guard = host.then(|| RenderHost::new(session, || true));
-        assert_eq!(
-            ToolModule::render(&ctx).unavailable().is_none(),
-            enabled && host
-        );
+        assert_eq!(ToolModule::render(&ctx).unavailable().is_none(), host);
         drop(guard);
         assert!(ToolModule::render(&ctx).unavailable().is_some());
     }

@@ -1155,6 +1155,8 @@ pub enum Action {
     /// Hands the tab's session to the server of this state directory, then shows it again in a
     /// remote tab.
     MoveToServer(ReleaseWhen),
+    /// Opens the web UI of this state directory's server, starting one where none runs.
+    OpenWeb,
     SendMessage(Box<AgentInput>),
     ClearAndImplement(Box<PlanHandoff>),
     ManualExit,

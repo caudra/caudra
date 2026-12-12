@@ -18,6 +18,12 @@ const HELP_SEGMENTS: &[(&str, bool)] = &[
     ("/docs", true),
     (" in chat", false),
 ];
+const WEB_SEGMENTS: &[(&str, bool)] = &[
+    ("/web", true),
+    (" or ", false),
+    ("caudra serve", true),
+    (" to work in your browser", false),
+];
 
 const TIPS: &[(&str, &str)] = &[
     (
@@ -230,13 +236,15 @@ impl Splash {
         let top_y = area.y + area.height.saturating_sub(TEXT_BLOCK_HEIGHT) / 2;
         let tag_y = top_y + 1;
         let help_y = tag_y + 2;
-        let tip_y = help_y + 2;
+        let web_y = help_y + 1;
+        let tip_y = web_y + 2;
         let logo_x = area.x + area.width.saturating_sub(LOGO.len() as u16) / 2;
 
         self.render_mark(area, buf, t, fade, accent);
         self.render_logo(area, buf, t, fade, (logo_x, top_y), accent);
         render_centered_faded(area, buf, fade, 0.75, tag_y, TAGLINE);
-        self.render_help(area, buf, fade, help_y, accent);
+        render_highlighted(area, buf, fade, help_y, accent, HELP_SEGMENTS);
+        render_highlighted(area, buf, fade, web_y, accent, WEB_SEGMENTS);
         self.render_tip(area, buf, fade, tip_y, accent);
         render_version(area, buf, fade, area.y);
     }
@@ -298,33 +306,6 @@ impl Splash {
                 cell.set_char(ch).set_style(style);
             }
         }
-    }
-
-    fn render_help(&self, area: Rect, buf: &mut Buffer, fade: f32, help_y: u16, accent: Color) {
-        if help_y >= area.y + area.height {
-            return;
-        }
-
-        let theme = theme::current();
-        let ac = extract_rgb(accent, ACCENT_FALLBACK);
-        let fg = extract_rgb(theme.foreground, FG_FALLBACK);
-        let bg = extract_rgb(theme.background, BG_FALLBACK);
-
-        let total_width: u16 = HELP_SEGMENTS
-            .iter()
-            .map(|(s, _)| s.chars().count() as u16)
-            .sum();
-        let x_start = area.x + area.width.saturating_sub(total_width) / 2;
-
-        let segments: Vec<_> = HELP_SEGMENTS
-            .iter()
-            .map(|&(text, highlighted)| {
-                let (target, alpha) = if highlighted { (ac, 0.75) } else { (fg, 0.5) };
-                (text, faded_style(bg, target, alpha * fade))
-            })
-            .collect();
-
-        render_segments(area, buf, help_y, x_start, &segments);
     }
 
     fn render_tip(&self, area: Rect, buf: &mut Buffer, fade: f32, tip_y: u16, accent: Color) {
@@ -556,6 +537,38 @@ fn render_version(area: Rect, buf: &mut Buffer, fade: f32, y: u16) {
     render_segments(area, buf, y, x_start, &[(&text, style)]);
 }
 
+/// `segments` centred on row `y`, the highlighted ones in the accent.
+fn render_highlighted(
+    area: Rect,
+    buf: &mut Buffer,
+    fade: f32,
+    y: u16,
+    accent: Color,
+    segments: &[(&str, bool)],
+) {
+    if y >= area.y + area.height {
+        return;
+    }
+
+    let theme = theme::current();
+    let ac = extract_rgb(accent, ACCENT_FALLBACK);
+    let fg = extract_rgb(theme.foreground, FG_FALLBACK);
+    let bg = extract_rgb(theme.background, BG_FALLBACK);
+
+    let total_width: u16 = segments.iter().map(|(s, _)| s.chars().count() as u16).sum();
+    let x_start = area.x + area.width.saturating_sub(total_width) / 2;
+
+    let styled: Vec<_> = segments
+        .iter()
+        .map(|&(text, highlighted)| {
+            let (target, alpha) = if highlighted { (ac, 0.75) } else { (fg, 0.5) };
+            (text, faded_style(bg, target, alpha * fade))
+        })
+        .collect();
+
+    render_segments(area, buf, y, x_start, &styled);
+}
+
 fn render_centered_faded(
     area: Rect,
     buf: &mut Buffer,
@@ -712,14 +725,16 @@ mod tests {
     }
 
     const DOCS_COMMAND: &str = "/docs";
-    const DOCS_UNNAMED: &str = "the start screen must name /docs beside /help";
-    const OFF_CENTRE: &str = "the help line must sit as far from one edge as the other";
+    const SERVE_COMMAND: &str = "caudra serve";
+    const UNNAMED: &str = "the start screen must name /docs beside /help, and caudra serve";
+    const OFF_CENTRE: &str = "a line must sit as far from one edge as the other";
 
     /// `·` is two bytes and one cell, so a width counted in bytes pushes the
     /// line a column to the left of the tagline above it. The blanks and half
     /// blocks either side belong to the mark behind it.
-    #[test]
-    fn the_help_line_names_the_docs_and_sits_centred() {
+    #[test_case(DOCS_COMMAND ; "the_help_line")]
+    #[test_case(SERVE_COMMAND ; "the_web_line")]
+    fn a_line_names_its_command_and_sits_centred(command: &str) {
         let buf = painted(&Splash::new(false), SETTLED_SECS);
         let row = (AREA.y..AREA.bottom())
             .map(|y| {
@@ -727,8 +742,8 @@ mod tests {
                     .map(|x| buf[(x, y)].symbol())
                     .collect::<String>()
             })
-            .find(|row| row.contains(DOCS_COMMAND))
-            .expect(DOCS_UNNAMED);
+            .find(|row| row.contains(command))
+            .expect(UNNAMED);
         let behind = |ch: &char| *ch == ' ' || *ch == UPPER_HALF;
         let left = row.chars().take_while(behind).count();
         let right = row.chars().rev().take_while(behind).count();
