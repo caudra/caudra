@@ -15,8 +15,8 @@ use tracing::{info, warn};
 
 use super::store::{
     EDITS_LOCK_WAIT, LOCK_EXTENSION, RECORD_EXTENSION, lock_provider_account,
-    provider_account_exists, provider_account_file, provider_accounts_root, record_exists,
-    write_provider_account_locked,
+    provider_account_exists, provider_account_file, provider_accounts_root, read_provider_account,
+    record_exists, write_provider_account_locked,
 };
 use super::{
     AccountIdentity, DEFAULT_PROVIDER_ACCOUNT, ProviderAccountId, ProviderAccountName,
@@ -46,8 +46,11 @@ static MIGRATED_ROOTS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 enum CredentialsMove {
     Absent,
     Moved,
-    /// Records left in `auth/credentials/` because no account may take their
-    /// name.
+    /// Both names reach one directory, or one holds the other, so there is
+    /// nothing to move and nothing may be removed.
+    Overlapping,
+    /// Entries left in `auth/credentials/`: records no account may take, and
+    /// anything that is not a provider account record.
     Kept(Vec<PathBuf>),
 }
 
@@ -56,8 +59,9 @@ enum CredentialsMove {
 /// another migrates waits for it, so nobody reads provider accounts from a
 /// half-moved layout. A failure is logged, the old files stay where they
 /// were, and the next process tries again. When `auth/credentials/` could not
-/// move, the one-per-provider files wait too, and the line returned tells the
-/// user.
+/// move, the line returned tells the user; the one-per-provider files still
+/// move, since a later merge puts the newer `auth/credentials/` record over
+/// any `default` account they became.
 pub fn ensure_legacy_auth_migrated(dir: &StateDir) -> Option<String> {
     let mut migrated_roots = MIGRATED_ROOTS
         .lock()
@@ -67,16 +71,31 @@ pub fn ensure_legacy_auth_migrated(dir: &StateDir) -> Option<String> {
     }
     let root = dir.persistent_path().display();
     let (old, new) = (credentials_root(dir), provider_accounts_root(dir));
-    match migrate_credentials_dir(dir) {
-        Ok(CredentialsMove::Absent) => {}
-        Ok(CredentialsMove::Moved) => info!(%root, "moved auth/credentials to auth/accounts"),
-        Ok(CredentialsMove::Kept(records)) => warn!(
-            old = %old.display(),
-            new = %new.display(),
-            ?records,
-            "left the old records whose names no account may take; Caudra reads only the new \
-             directory"
-        ),
+    let failure = match migrate_credentials_dir(dir) {
+        Ok(CredentialsMove::Absent) => None,
+        Ok(CredentialsMove::Moved) => {
+            info!(%root, "moved auth/credentials to auth/accounts");
+            None
+        }
+        Ok(CredentialsMove::Overlapping) => {
+            warn!(
+                old = %old.display(),
+                new = %new.display(),
+                "auth/credentials and auth/accounts are one directory or one holds the other; \
+                 left both as they are"
+            );
+            None
+        }
+        Ok(CredentialsMove::Kept(entries)) => {
+            warn!(
+                old = %old.display(),
+                new = %new.display(),
+                ?entries,
+                "left the old entries that are not provider accounts Caudra can move; Caudra \
+                 reads only the new directory"
+            );
+            None
+        }
         Err(error) => {
             warn!(
                 %error,
@@ -84,13 +103,13 @@ pub fn ensure_legacy_auth_migrated(dir: &StateDir) -> Option<String> {
                 new = %new.display(),
                 "could not move auth/credentials to auth/accounts"
             );
-            return Some(format!(
+            Some(format!(
                 "could not move {} to {} ({error}); Caudra tries again on its next start",
                 old.display(),
                 new.display()
-            ));
+            ))
         }
-    }
+    };
     match migrate_legacy_auth(dir) {
         Ok(providers) if providers.is_empty() => {}
         Ok(providers) => {
@@ -106,7 +125,7 @@ pub fn ensure_legacy_auth_migrated(dir: &StateDir) -> Option<String> {
              provider reports no credential"
         ),
     }
-    None
+    failure
 }
 
 fn credentials_root(dir: &StateDir) -> PathBuf {
@@ -137,50 +156,122 @@ fn migrate_credentials_dir(dir: &StateDir) -> Result<CredentialsMove, StorageErr
         sync_parent_dir(&new);
         return Ok(CredentialsMove::Moved);
     }
+    if overlapping(&old, &new)? {
+        return Ok(CredentialsMove::Overlapping);
+    }
     let kept = merge_records(dir, &old)?;
     if !kept.is_empty() {
         return Ok(CredentialsMove::Kept(kept));
     }
-    fs::remove_dir_all(&old)?;
+    if fs::symlink_metadata(&old)?.file_type().is_symlink() {
+        fs::remove_file(&old)?;
+    } else {
+        fs::remove_dir(&old)?;
+    }
     sync_parent_dir(&old);
     Ok(CredentialsMove::Moved)
 }
 
+/// Whether both paths reach one directory, or one holds the other, through
+/// symlinks or a bind mount: a merge would then move records onto
+/// themselves before removing the store they live in.
+fn overlapping(old: &Path, new: &Path) -> Result<bool, StorageError> {
+    let (old, new) = (fs::canonicalize(old)?, fs::canonicalize(new)?);
+    Ok(old.starts_with(&new) || new.starts_with(&old) || same_directory(&old, &new)?)
+}
+
+#[cfg(unix)]
+fn same_directory(left: &Path, right: &Path) -> Result<bool, StorageError> {
+    use std::os::unix::fs::MetadataExt;
+    let (left, right) = (fs::metadata(left)?, fs::metadata(right)?);
+    Ok(left.dev() == right.dev() && left.ino() == right.ino())
+}
+
+#[cfg(not(unix))]
+fn same_directory(_left: &Path, _right: &Path) -> Result<bool, StorageError> {
+    Ok(false)
+}
+
 /// Moves each `<provider>/<name>.json` under `old` into the store, under that
-/// account's lock and over any record of the same name, and removes the old
-/// locks beside it. Returns the records whose names no account may take.
+/// account's lock and over any record of the same name, removes the old
+/// locks beside it, and removes each provider directory it emptied. Returns
+/// every entry it left: records no account may take or no copy could read,
+/// and anything that is not a record, a lock, or a provider directory.
 fn merge_records(dir: &StateDir, old: &Path) -> Result<Vec<PathBuf>, StorageError> {
     let mut kept = Vec::new();
     for provider in fs::read_dir(old)? {
         let provider = provider?;
-        let Some(slug) = provider.file_name().to_str().map(str::to_owned) else {
+        let slug = provider.file_name().into_string().ok();
+        let Some(slug) = slug.filter(|slug| {
+            validate_provider_slug(slug).is_ok()
+                && provider.file_type().is_ok_and(|kind| kind.is_dir())
+        }) else {
+            kept.push(provider.path());
             continue;
         };
-        if !provider.file_type()?.is_dir() || validate_provider_slug(&slug).is_err() {
-            continue;
-        }
+        let kept_before = kept.len();
         for file in fs::read_dir(provider.path())? {
             let path = file?.path();
             let extension = path.extension().and_then(OsStr::to_str);
-            let name = path.file_stem().and_then(OsStr::to_str);
+            let name = path
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .and_then(|name| ProviderAccountName::new(name).ok());
             match (extension, name) {
                 (Some(RECORD_EXTENSION), Some(name)) => {
-                    let Ok(name) = ProviderAccountName::new(name) else {
-                        kept.push(path);
-                        continue;
-                    };
                     let id = ProviderAccountId::new(&slug, name);
-                    let _provider_account_lock = lock_provider_account(dir, &id)?;
-                    let moved = provider_account_file(dir, &id, RECORD_EXTENSION)?;
-                    fs::rename(&path, &moved)?;
-                    sync_parent_dir(&moved);
+                    if !move_record(dir, &id, &path)? {
+                        kept.push(path);
+                    }
                 }
-                (Some(LOCK_EXTENSION), _) => fs::remove_file(&path)?,
-                _ => {}
+                (Some(LOCK_EXTENSION), _) if path.is_file() => fs::remove_file(&path)?,
+                _ => kept.push(path),
             }
+        }
+        if kept.len() == kept_before {
+            fs::remove_dir(provider.path())?;
         }
     }
     Ok(kept)
+}
+
+/// Renames one old record over the store's, or, when the old directory
+/// lives on another filesystem, rewrites it into the store and removes the
+/// original. Returns false for a record left in place because it does not
+/// read as one.
+fn move_record(dir: &StateDir, id: &ProviderAccountId, path: &Path) -> Result<bool, StorageError> {
+    let _provider_account_lock = lock_provider_account(dir, id)?;
+    let moved = provider_account_file(dir, id, RECORD_EXTENSION)?;
+    match fs::rename(path, &moved) {
+        Ok(()) => {
+            sync_parent_dir(&moved);
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
+            copy_record_locked(dir, id, path)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// For a caller holding the account's lock.
+fn copy_record_locked(
+    dir: &StateDir,
+    id: &ProviderAccountId,
+    path: &Path,
+) -> Result<bool, StorageError> {
+    let record = match read_provider_account(path) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Ok(true),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "leaving an old record that does not read");
+            return Ok(false);
+        }
+    };
+    write_provider_account_locked(dir, id, &record)?;
+    fs::remove_file(path)?;
+    sync_parent_dir(path);
+    Ok(true)
 }
 
 /// Moves every provider credential file to `auth/accounts/<provider>/default.json`
@@ -314,7 +405,15 @@ mod tests {
     const UNNAMEABLE_KEPT: &str = "a record no account may take must stay with the old directory";
     #[cfg(unix)]
     const LINK_MOVED: &str = "a symlinked auth/credentials must move as the link, not its target";
-    const FAILED_KEPT: &str = "a failed move must leave the old store and skip the legacy files";
+    const FAILED_KEPT: &str = "a failed move must leave the old store and report it";
+    #[cfg(unix)]
+    const OVERLAP_KEPT: &str =
+        "directories that reach one another must both stay with every record";
+    const UNKNOWN_KEPT: &str = "every entry that is not a record must stay with the old directory";
+    const COPIED: &str = "a copied record must land in the store and leave the old directory";
+    const UNREADABLE_KEPT: &str = "a record that does not read must stay where it is";
+    const NOTES_FILE: &str = "notes.txt";
+    const RECORD_COPY: &str = "copied.json";
     const ACCOUNTS_UNTOUCHED: &str = "auth/accounts alone must stay as it is";
     #[cfg(unix)]
     const LINK_TARGET: &str = "elsewhere";
@@ -612,16 +711,134 @@ mod tests {
         assert_eq!(migrate_credentials_dir(&dir).unwrap(), kept, "{IDEMPOTENT}");
     }
 
+    #[cfg(unix)]
+    #[test_case(true ; "accounts_links_to_credentials")]
+    #[test_case(false ; "credentials_links_to_accounts")]
+    fn overlapping_directories_move_nothing(accounts_is_link: bool) {
+        let (_temp, dir) = state();
+        let provider_account = write_credentials_dir(&dir, &[ANTHROPIC]);
+        let (link, target) = if accounts_is_link {
+            (provider_accounts_root(&dir), credentials_root(&dir))
+        } else {
+            fs::rename(credentials_root(&dir), provider_accounts_root(&dir)).unwrap();
+            (credentials_root(&dir), provider_accounts_root(&dir))
+        };
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert_eq!(
+            migrate_credentials_dir(&dir).unwrap(),
+            CredentialsMove::Overlapping,
+            "{OVERLAP_KEPT}"
+        );
+
+        assert!(target.is_dir(), "{OVERLAP_KEPT}");
+        assert_eq!(
+            load_provider_account(&dir, &default_id(ANTHROPIC)).unwrap(),
+            Some(provider_account),
+            "{OVERLAP_KEPT}"
+        );
+    }
+
     #[test]
-    fn a_failed_move_leaves_the_old_store_and_the_legacy_files() {
+    fn entries_that_are_not_records_stay_with_the_old_directory() {
+        let (temp, dir) = state();
+        let moved = write_credentials_dir(&dir, &[ANTHROPIC]);
+        let old = credentials_root(&dir);
+        let mut unknown = vec![
+            old.join(NOTES_FILE),
+            old.join(ANTHROPIC).join(NOTES_FILE),
+            old.join(UNNAMEABLE),
+        ];
+        fs::write(&unknown[0], NOT_A_PROVIDER_ACCOUNT).unwrap();
+        fs::write(&unknown[1], NOT_A_PROVIDER_ACCOUNT).unwrap();
+        fs::create_dir(&unknown[2]).unwrap();
+        fs::write(unknown[2].join(NOTES_FILE), NOT_A_PROVIDER_ACCOUNT).unwrap();
+        #[cfg(unix)]
+        {
+            let target = temp.path().join(LINK_TARGET);
+            fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, old.join(OPENAI)).unwrap();
+            unknown.push(old.join(OPENAI));
+        }
+        #[cfg(not(unix))]
+        let _ = temp;
+        save_provider_account(
+            &dir,
+            &default_id(OPENAI),
+            &api_key_account(NEWER_KEY, MODIFIED_MS),
+        )
+        .unwrap();
+
+        let CredentialsMove::Kept(mut kept) = migrate_credentials_dir(&dir).unwrap() else {
+            panic!("{UNKNOWN_KEPT}");
+        };
+
+        kept.sort();
+        unknown.sort();
+        assert_eq!(kept, unknown, "{UNKNOWN_KEPT}");
+        for entry in &unknown {
+            assert!(fs::symlink_metadata(entry).is_ok(), "{UNKNOWN_KEPT}");
+        }
+        assert_eq!(
+            load_provider_account(&dir, &default_id(ANTHROPIC)).unwrap(),
+            Some(moved),
+            "{MERGED}"
+        );
+    }
+
+    #[test]
+    fn a_copied_record_lands_in_the_store_and_leaves_the_old_one() {
+        let (temp, dir) = state();
+        let provider_account = api_key_account(API_KEY, MODIFIED_MS);
+        let id = default_id(ANTHROPIC);
+        save_provider_account(&dir, &id, &provider_account).unwrap();
+        let old = temp.path().join(RECORD_COPY);
+        fs::rename(
+            provider_account_file(&dir, &id, RECORD_EXTENSION).unwrap(),
+            &old,
+        )
+        .unwrap();
+
+        let _lock = lock_provider_account(&dir, &id).unwrap();
+        assert!(copy_record_locked(&dir, &id, &old).unwrap(), "{COPIED}");
+
+        assert!(!old.exists(), "{COPIED}");
+        assert_eq!(
+            load_provider_account(&dir, &id).unwrap(),
+            Some(provider_account),
+            "{COPIED}"
+        );
+    }
+
+    #[test]
+    fn a_record_that_does_not_read_is_not_copied() {
+        let (temp, dir) = state();
+        let id = default_id(ANTHROPIC);
+        let old = temp.path().join(RECORD_COPY);
+        save_auth(&old, &json!({"remember": true})).unwrap();
+
+        let _lock = lock_provider_account(&dir, &id).unwrap();
+        assert!(
+            !copy_record_locked(&dir, &id, &old).unwrap(),
+            "{UNREADABLE_KEPT}"
+        );
+
+        assert!(old.is_file(), "{UNREADABLE_KEPT}");
+        assert_eq!(
+            load_provider_account(&dir, &id).unwrap(),
+            None,
+            "{UNREADABLE_KEPT}"
+        );
+    }
+
+    #[test]
+    fn a_failed_move_leaves_the_old_store_and_reports_it() {
         let (_temp, dir) = state();
         let provider_account = write_credentials_dir(&dir, &[ANTHROPIC]);
         fs::write(provider_accounts_root(&dir), NOT_A_PROVIDER_ACCOUNT).unwrap();
-        let legacy = write_legacy(&dir, OPENAI, &json!(credentials(API_KEY)));
 
         assert!(ensure_legacy_auth_migrated(&dir).is_some(), "{FAILED_KEPT}");
 
-        assert!(legacy.is_file(), "{FAILED_KEPT}");
         fs::remove_file(provider_accounts_root(&dir)).unwrap();
         fs::rename(credentials_root(&dir), provider_accounts_root(&dir)).unwrap();
         assert_eq!(

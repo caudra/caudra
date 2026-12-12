@@ -95,7 +95,9 @@ pub(super) fn record_exists(path: &Path) -> Result<bool, StorageError> {
     }
 }
 
-fn read_provider_account(path: &Path) -> Result<Option<StoredProviderAccount>, StorageError> {
+pub(super) fn read_provider_account(
+    path: &Path,
+) -> Result<Option<StoredProviderAccount>, StorageError> {
     let Some(data) = read_private_credential(
         path,
         MAX_RECORD_BYTES,
