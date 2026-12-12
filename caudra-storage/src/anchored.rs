@@ -1,9 +1,21 @@
 //! A folder of notes below a trusted directory, reached without following a
-//! symbolic link anywhere below it. On Unix every operation opens the trusted
-//! directory, walks each folder below it with `O_NOFOLLOW | O_DIRECTORY`, and
-//! acts on the last name relative to its parent's descriptor, so a link put
-//! in place between a check and the write is never followed. Elsewhere each
-//! part of the path is checked for a link before the operation.
+//! symbolic link anywhere below it. Every operation opens the trusted
+//! directory, walks each folder below it relative to its parent's handle
+//! without following a link, and acts on the last name relative to its
+//! parent's handle, so a link put in place between a check and the write is
+//! never followed. On Unix the walk uses `O_NOFOLLOW | O_DIRECTORY`.
+//!
+//! On Windows it uses `NtCreateFile` with `FILE_OPEN_REPARSE_POINT`, and a
+//! symbolic link, junction or mount point counts as a link. A file that is
+//! any other reparse point, such as a cloud placeholder, is not a regular
+//! file. Names that Win32 reads as something else, such as `CON`, a stream
+//! after `:`, or a trailing dot or space, are refused. Unlike Unix, a file
+//! cannot replace a link to a folder. A staged file is kept from a sweep by
+//! its writer's handle, which shares no delete, rather than by a lock,
+//! which on Windows would keep readers out of the published file; until
+//! that handle closes, right after the rename, another writer's rename over
+//! the file retries. Windows cannot flush a directory, so a replace flushes
+//! the file again after the rename instead.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -517,77 +529,280 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod imp {
-    use std::fs::{self, File};
-    use std::io;
-    use std::path::{Path, PathBuf};
+    use std::ffi::{OsStr, OsString};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Write};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::OwnedHandle;
+    use std::path::Component;
+
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
+        FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS, FileRenameInformation,
+        FileRenameInformationEx,
+    };
+    use windows_sys::Win32::Foundation::{
+        RtlNtStatusToDosError, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
+        STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_DATA, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_DATA,
+    };
+    use windows_sys::core::NTSTATUS;
 
     use super::{AnchoredDir, MemoryFileStat, hidden, not_a_file, read_text, through_link};
-    use crate::atomic_write;
+    use crate::id::OwnerId;
+    use crate::nt::{
+        Facts, INSPECT, NO_FOLLOW, Request, SHARE_ALL, dispose, entries, open_handle, plain_name,
+        rename_information, retry_denied, set_information_or,
+    };
 
-    fn modified_ms(metadata: &fs::Metadata) -> i64 {
-        metadata
-            .modified()
-            .ok()
-            .and_then(|modified| jiff::Timestamp::try_from(modified).ok())
-            .map_or(0, |modified| modified.as_millisecond())
+    /// Every handle shares delete, as a Unix descriptor stops no rename:
+    /// a folder renamed while held is still the one written to, and the
+    /// name it left is never looked up again.
+    const DIRECTORY: Request = Request {
+        access: FILE_LIST_DIRECTORY | FILE_TRAVERSE | INSPECT,
+        share: SHARE_ALL,
+        options: FILE_DIRECTORY_FILE | NO_FOLLOW,
+    };
+    const READ: Request = Request {
+        access: FILE_READ_DATA | INSPECT,
+        share: SHARE_ALL,
+        options: NO_FOLLOW,
+    };
+    /// Sharing no delete is what keeps a stage from being swept while its
+    /// writer still holds it: a Windows byte-range lock would also keep
+    /// readers out of the published file until the handle closes.
+    const STAGE: Request = Request {
+        access: FILE_WRITE_DATA | DELETE | INSPECT,
+        share: FILE_SHARE_READ | FILE_SHARE_WRITE,
+        options: FILE_NON_DIRECTORY_FILE | NO_FOLLOW,
+    };
+    const SWEEP: Request = Request {
+        access: FILE_READ_DATA | DELETE | INSPECT,
+        share: SHARE_ALL,
+        options: FILE_NON_DIRECTORY_FILE | NO_FOLLOW,
+    };
+    const REMOVE: Request = Request {
+        access: DELETE | INSPECT,
+        share: SHARE_ALL,
+        options: NO_FOLLOW,
+    };
+    const REMOVE_DIRECTORY: Request = Request {
+        access: DELETE | INSPECT,
+        share: SHARE_ALL,
+        options: FILE_DIRECTORY_FILE | NO_FOLLOW,
+    };
+    const PEEK: Request = Request {
+        access: INSPECT,
+        share: SHARE_ALL,
+        options: NO_FOLLOW,
+    };
+    const NOT_PLAIN: &str = "Windows reads this name as a device, a stream, or a trimmed name";
+    pub(super) const STAGE_PREFIX: &str = ".caudra-sync-";
+    /// How long after its last write a staged file counts as left behind:
+    /// far longer than a replace takes.
+    const STALE_STAGE_MS: i64 = 60_000;
+
+    fn os_error(status: NTSTATUS) -> io::Error {
+        // SAFETY: a pure lookup with no pointers.
+        io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
     }
 
-    /// `path`, refused when a link stands at it or at any part below the
-    /// trusted directory.
-    fn checked(dir: &AnchoredDir, below: &Path) -> io::Result<PathBuf> {
-        let mut path = dir.root.clone();
-        for part in below.components() {
-            path.push(part);
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => return Err(through_link()),
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
+    /// What `FILE_OPEN_REPARSE_POINT` answers for a link on the way, or a
+    /// file where a folder should be.
+    fn opened(status: NTSTATUS) -> io::Error {
+        match status {
+            STATUS_NOT_A_DIRECTORY
+            | STATUS_STOPPED_ON_SYMLINK
+            | STATUS_REPARSE_POINT_ENCOUNTERED => through_link(),
+            status => os_error(status),
         }
-        Ok(path)
     }
 
-    fn note(dir: &AnchoredDir, parts: &[&str]) -> io::Result<PathBuf> {
-        checked(
-            dir,
-            &parts
-                .iter()
-                .fold(dir.below.clone(), |path, part| path.join(part)),
-        )
-    }
-
-    pub(super) fn open_dir(dir: &AnchoredDir, _create: bool) -> io::Result<PathBuf> {
-        let path = checked(dir, &dir.below)?;
-        match fs::metadata(&path)?.is_dir() {
-            true => Ok(path),
-            false => Err(io::Error::from(io::ErrorKind::NotFound)),
+    fn plain(name: &OsStr) -> io::Result<&OsStr> {
+        match plain_name(name) {
+            true => Ok(name),
+            false => Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_PLAIN)),
         }
+    }
+
+    fn open(
+        parent: &OwnedHandle,
+        name: &OsStr,
+        request: &Request,
+        disposition: u32,
+    ) -> io::Result<File> {
+        open_handle(Some(parent), plain(name)?, request, disposition, None)
+            .map(File::from)
+            .map_err(opened)
+    }
+
+    /// File `name` in `parent`, refused when it is a link or anything but
+    /// a regular file.
+    fn open_file(parent: &OwnedHandle, name: &OsStr, request: &Request) -> io::Result<File> {
+        let file = open(parent, name, request, FILE_OPEN)?;
+        let facts = Facts::of(&file)?;
+        if facts.redirects() {
+            return Err(through_link());
+        }
+        if facts.reparse_point() || facts.directory() {
+            return Err(not_a_file());
+        }
+        Ok(file)
+    }
+
+    fn child(parent: &OwnedHandle, name: &OsStr, create: bool) -> io::Result<OwnedHandle> {
+        let disposition = if create { FILE_OPEN_IF } else { FILE_OPEN };
+        let folder = OwnedHandle::from(open(parent, name, &DIRECTORY, disposition)?);
+        match Facts::of(&folder)?.redirects() {
+            true => Err(through_link()),
+            false => Ok(folder),
+        }
+    }
+
+    pub(super) fn open_dir(dir: &AnchoredDir, create: bool) -> io::Result<OwnedHandle> {
+        let root = OpenOptions::new()
+            .access_mode(DIRECTORY.access)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir.root)?;
+        if !Facts::of(&root)?.directory() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        let mut current = OwnedHandle::from(root);
+        for component in dir.below.components() {
+            let Component::Normal(name) = component else {
+                return Err(through_link());
+            };
+            current = child(&current, name, create)?;
+        }
+        Ok(current)
+    }
+
+    /// The folder holding the last of `parts`, and that last name.
+    fn parent<'a>(
+        dir: &AnchoredDir,
+        parts: &[&'a str],
+        create: bool,
+    ) -> io::Result<(OwnedHandle, &'a OsStr)> {
+        let (last, folders) = parts.split_last().ok_or_else(not_a_file)?;
+        let mut current = open_dir(dir, create)?;
+        for folder in folders {
+            current = child(&current, OsStr::new(folder), create)?;
+        }
+        Ok((current, plain(OsStr::new(*last))?))
+    }
+
+    /// A new file in `parent` holding `contents`, flushed, under a name no
+    /// listing shows.
+    fn stage(parent: &OwnedHandle, contents: &[u8]) -> io::Result<File> {
+        let name = format!("{STAGE_PREFIX}{}", OwnerId::generate());
+        let mut file = open(parent, OsStr::new(&name), &STAGE, FILE_CREATE)?;
+        let written = file.write_all(contents).and_then(|()| file.sync_all());
+        if let Err(error) = written {
+            let _ = dispose(&file);
+            return Err(error);
+        }
+        Ok(file)
+    }
+
+    /// Renames `file` to `name` in `parent` by its handle, with POSIX
+    /// semantics where the filesystem has them, and removes it when the
+    /// rename fails. Windows cannot flush a directory, so the file is
+    /// flushed again after the rename instead.
+    fn rename(file: &File, parent: &OwnedHandle, name: &OsStr, replace: bool) -> io::Result<()> {
+        let name: Vec<u16> = plain(name)?.encode_wide().collect();
+        let replacing = if replace {
+            FILE_RENAME_REPLACE_IF_EXISTS
+        } else {
+            0
+        };
+        let posix = rename_information(parent, &name, replacing | FILE_RENAME_POSIX_SEMANTICS);
+        let legacy = rename_information(parent, &name, replacing);
+        retry_denied(|| {
+            set_information_or(
+                file,
+                (posix.as_slice(), FileRenameInformationEx),
+                (legacy.as_slice(), FileRenameInformation),
+            )
+        })
+        .map_err(os_error)
+    }
+
+    fn publish(file: &File, parent: &OwnedHandle, name: &OsStr, replace: bool) -> io::Result<()> {
+        if let Err(error) = rename(file, parent, name, replace) {
+            let _ = dispose(file);
+            return Err(error);
+        }
+        file.sync_all()
+    }
+
+    /// Removes `name` from `parent`: a file, or a link in its place, never
+    /// a folder.
+    fn remove(parent: &OwnedHandle, name: &OsStr) -> io::Result<()> {
+        let file = open(parent, name, &REMOVE, FILE_OPEN)?;
+        let facts = Facts::of(&file)?;
+        if facts.directory() && !facts.redirects() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        dispose(&file).map_err(os_error)
+    }
+
+    pub(super) fn subdirs(dir: &AnchoredDir) -> io::Result<Vec<OsString>> {
+        entries(&open_dir(dir, false)?)?
+            .into_iter()
+            .map(|entry| match entry.plain_directory() {
+                true => Ok(entry.name),
+                false => Err(io::ErrorKind::DirectoryNotEmpty.into()),
+            })
+            .collect()
+    }
+
+    pub(super) fn rmdir(dir: &AnchoredDir) -> io::Result<()> {
+        let name = dir.below.file_name().ok_or_else(through_link)?;
+        let parent = AnchoredDir::new(
+            dir.root.clone(),
+            dir.below.parent().ok_or_else(through_link)?.to_owned(),
+        );
+        let folder = open(
+            &open_dir(&parent, false)?,
+            name,
+            &REMOVE_DIRECTORY,
+            FILE_OPEN,
+        )?;
+        if Facts::of(&folder)?.redirects() {
+            return Err(through_link());
+        }
+        dispose(&folder).map_err(os_error)
     }
 
     pub(super) fn read(dir: &AnchoredDir, parts: &[&str], limit: u64) -> io::Result<String> {
-        let path = note(dir, parts)?;
-        let metadata = fs::metadata(&path)?;
-        if !metadata.is_file() {
-            return Err(not_a_file());
-        }
-        read_text(File::open(path)?, metadata.len(), limit)
+        let (parent, name) = parent(dir, parts, false)?;
+        let file = open_file(&parent, name, &READ)?;
+        let length = file.metadata()?.len();
+        read_text(file, length, limit)
     }
 
     pub(super) fn replace(dir: &AnchoredDir, parts: &[&str], contents: &[u8]) -> io::Result<()> {
-        let path = note(dir, parts)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let (parent, name) = parent(dir, parts, true)?;
+        if let Ok(existing) = open(&parent, name, &PEEK, FILE_OPEN)
+            && Facts::of(&existing)?.directory()
+        {
+            return Err(io::ErrorKind::IsADirectory.into());
         }
-        atomic_write(&note(dir, parts)?, contents).map_err(io::Error::other)
+        publish(&stage(&parent, contents)?, &parent, name, true)
     }
 
     pub(super) fn unlink(dir: &AnchoredDir, parts: &[&str]) -> io::Result<()> {
-        fs::remove_file(note(dir, parts)?)
+        let (parent, name) = parent(dir, parts, false)?;
+        remove(&parent, name)
     }
 
-    #[cfg(windows)]
     pub(super) fn move_exact(
         dir: &AnchoredDir,
         parts: &[&str],
@@ -595,78 +810,36 @@ mod imp {
         image: &str,
     ) -> io::Result<()> {
         use crate::fault::{self, Fault};
-        use crate::{id::OwnerId, move_file_write_through};
-        use std::io::Write;
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
 
-        // Pin every parent against rename/delete and refuse junctions as well as symlinks.
-        let mut pinned = Vec::new();
-        for (root, create) in [(dir, false), (dest, true)] {
-            let mut parent = root.root.clone();
-            for component in root
-                .below
-                .iter()
-                .chain(parts[..parts.len() - 1].iter().map(std::ffi::OsStr::new))
-            {
-                parent.push(component);
-                if create
-                    && let Err(e) = fs::create_dir(&parent)
-                    && e.kind() != io::ErrorKind::AlreadyExists
-                {
-                    return Err(e);
-                }
-                let f = fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&parent)?;
-                let meta = f.metadata()?;
-                if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Err(through_link());
-                }
-                pinned.push(f);
-            }
-        }
-        let src = note(dir, parts)?;
-        let dst = note(dest, parts)?;
-        let recovered = src.with_file_name(format!("recovered-move-{}.md", OwnerId::generate()));
-        move_file_write_through(&src, &recovered, false)?;
-        let unchanged = || {
-            let f = fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&recovered)?;
-            let meta = f.metadata()?;
-            if !meta.is_file()
-                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                || meta.len() != image.len() as u64
-                || read_text(f, meta.len(), meta.len())? != image
-            {
+        let (source, name) = parent(dir, parts, false)?;
+        let (target, _) = parent(dest, parts, true)?;
+        let recovered = format!("recovered-move-{}.md", OwnerId::generate());
+        let recovered = OsStr::new(&recovered);
+        let captured = open_file(&source, name, &REMOVE)?;
+        rename(&captured, &source, recovered, false)?;
+        let unchanged = || -> io::Result<()> {
+            let file = open_file(&source, recovered, &READ)?;
+            let length = file.metadata()?.len();
+            if length != image.len() as u64 || read_text(file, length, length)? != image {
                 return Err(io::Error::other("the source changed before the move"));
             }
             Ok(())
         };
-        let publish = || {
+        let publish_image = || -> io::Result<()> {
             fault::reached(Fault::MoveCaptured)?;
             unchanged()?;
-            if src.try_exists()? {
-                return Err(io::Error::other("the source was recreated during the move"));
+            match open_handle(Some(&source), name, &PEEK, FILE_OPEN, None) {
+                Err(STATUS_OBJECT_NAME_NOT_FOUND) => (),
+                Err(status) => return Err(opened(status)),
+                Ok(_) => return Err(io::Error::other("the source was recreated during the move")),
             }
-            let mut staged =
-                tempfile::NamedTempFile::new_in(dst.parent().ok_or_else(through_link)?)?;
-            staged.write_all(image.as_bytes())?;
-            staged.as_file().sync_all()?;
-            staged.persist_noclobber(&dst).map_err(|e| e.error)?;
+            publish(&stage(&target, image.as_bytes())?, &target, name, false)?;
             fault::reached(Fault::MovePublished)?;
             unchanged()?;
-            fs::remove_file(&recovered)
+            remove(&source, recovered)
         };
-        if let Err(error) = publish() {
-            if let Err(restore) = move_file_write_through(&recovered, &src, false) {
+        if let Err(error) = publish_image() {
+            if let Err(restore) = rename(&captured, &source, name, false) {
                 return Err(io::Error::other(format!(
                     "{error}; restore refused ({restore}); retained {}",
                     recovered.display()
@@ -677,56 +850,88 @@ mod imp {
         Ok(())
     }
 
-    pub(super) fn subdirs(dir: &AnchoredDir) -> io::Result<Vec<std::ffi::OsString>> {
-        fs::read_dir(open_dir(dir, false)?)?
-            .map(|entry| {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    return Err(io::ErrorKind::DirectoryNotEmpty.into());
-                }
-                Ok(entry.file_name())
-            })
-            .collect()
+    /// Folder `path` below the notes folder, `""` for the notes folder.
+    fn folder(dir: &AnchoredDir, path: &str) -> io::Result<OwnedHandle> {
+        let mut current = open_dir(dir, false)?;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            current = child(&current, OsStr::new(name), false)?;
+        }
+        Ok(current)
     }
 
-    pub(super) fn rmdir(dir: &AnchoredDir) -> io::Result<()> {
-        fs::remove_dir(checked(dir, &dir.below)?)
+    /// Whether `name` is one a replace stages under: the prefix, then an id
+    /// exactly as [`OwnerId`] writes it.
+    fn staged_name(name: &str) -> bool {
+        name.strip_prefix(STAGE_PREFIX).is_some_and(|id| {
+            id.parse::<OwnerId>()
+                .is_ok_and(|parsed| parsed.to_string() == id)
+        })
+    }
+
+    /// Removes stage `name` from `folder` when a replace left it behind as
+    /// its process died: untouched for a while, no longer held by the
+    /// replace that wrote it, and locked by nothing.
+    fn sweep_stage(folder: &OwnedHandle, name: &str) {
+        let Ok(file) = open_file(folder, OsStr::new(name), &SWEEP) else {
+            return;
+        };
+        let Ok(modified) = file.metadata().and_then(|metadata| metadata.modified()) else {
+            return;
+        };
+        let stale = jiff::Timestamp::try_from(modified).is_ok_and(|modified| {
+            modified.as_millisecond().saturating_add(STALE_STAGE_MS)
+                < jiff::Timestamp::now().as_millisecond()
+        });
+        if !stale || file.try_lock().is_err() {
+            return;
+        }
+        if let Err(status) = dispose(&file) {
+            tracing::warn!(file = %name, error = %os_error(status), "a staged memory note left behind stays");
+        }
     }
 
     pub(super) fn list(
         dir: &AnchoredDir,
         mut visit: impl FnMut() -> bool,
     ) -> io::Result<Vec<MemoryFileStat>> {
-        let root = open_dir(dir, false)?;
         let mut files = Vec::new();
-        let mut pending = vec![(root, String::new())];
-        while let Some((folder, prefix)) = pending.pop() {
+        let mut pending = vec![String::new()];
+        while let Some(prefix) = pending.pop() {
             if !visit() {
                 break;
             }
-            for entry in fs::read_dir(&folder)? {
+            let folder = match folder(dir, &prefix) {
+                Ok(folder) => folder,
+                Err(error) if prefix.is_empty() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(directory = %prefix, %error, "memory notes directory skipped");
+                    continue;
+                }
+            };
+            for entry in entries(&folder)? {
                 if !visit() {
                     return Ok(files);
                 }
-                let entry = entry?;
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                let Some(name) = entry.name.to_str() else {
                     continue;
                 };
-                if hidden(&name) {
+                if hidden(name) {
+                    if staged_name(name) {
+                        sweep_stage(&folder, name);
+                    }
                     continue;
                 }
                 let path = match prefix.is_empty() {
-                    true => name.clone(),
+                    true => name.to_owned(),
                     false => format!("{prefix}/{name}"),
                 };
-                let metadata = entry.metadata()?;
-                if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                    pending.push((entry.path(), path));
-                } else if metadata.is_file() {
+                if entry.plain_directory() {
+                    pending.push(path);
+                } else if entry.plain_file() {
                     files.push(MemoryFileStat {
                         name: path,
-                        size: metadata.len(),
-                        modified_ms: modified_ms(&metadata),
+                        size: entry.size,
+                        modified_ms: entry.modified_ms(),
                     });
                 }
             }
@@ -735,10 +940,11 @@ mod imp {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::fs::{self, File};
     use std::io::ErrorKind;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::time::{Duration, SystemTime};
 
@@ -748,6 +954,8 @@ mod tests {
     use super::AnchoredDir;
     use super::imp::STAGE_PREFIX;
     use crate::id::OwnerId;
+    #[cfg(windows)]
+    use crate::nt::{junction, under_wine};
 
     const BELOW: &str = "global/team/memories";
     const NAME: &str = "deploy.md";
@@ -800,6 +1008,7 @@ mod tests {
         assert!(!dir.exists().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_is_never_read_listed_or_written_through() {
         let (root, dir) = anchored();
@@ -817,6 +1026,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside).expect("outside"), SECRET);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_in_place_of_a_folder_is_refused() {
         let (root, dir) = anchored();
@@ -834,6 +1044,7 @@ mod tests {
         assert!(dir.list().expect("list").expect("folder").is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_in_place_of_the_collection_is_refused() {
         let (root, dir) = anchored();
@@ -846,6 +1057,66 @@ mod tests {
             ErrorKind::InvalidInput
         );
         assert!(dir.replace(NAME, BODY.as_bytes()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_place_of_a_folder_is_refused() {
+        if under_wine() {
+            return;
+        }
+        let (root, dir) = anchored();
+        let outside = root.path().join(SECRET);
+        fs::create_dir_all(&outside).expect("outside");
+        fs::create_dir_all(dir.path()).expect("folder");
+        junction(&dir.path().join("ops"), &outside);
+        assert_eq!(
+            dir.replace(NESTED, BODY.as_bytes())
+                .expect_err("refused")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(fs::read_dir(&outside).expect("outside").next().is_none());
+        assert!(dir.list().expect("list").expect("folder").is_empty());
+        assert_eq!(
+            dir.remove_empty_tree().expect_err("kept").kind(),
+            ErrorKind::DirectoryNotEmpty
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_place_of_the_collection_is_refused() {
+        if under_wine() {
+            return;
+        }
+        let (root, dir) = anchored();
+        let outside = root.path().join(SECRET);
+        fs::create_dir_all(&outside).expect("outside");
+        fs::create_dir_all(root.path().join("global")).expect("global");
+        junction(&root.path().join("global/team"), &outside);
+        assert_eq!(
+            dir.exists().expect_err("refused").kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(dir.replace(NAME, BODY.as_bytes()).is_err());
+        assert!(fs::read_dir(&outside).expect("outside").next().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test_case("CON.md" ; "a_device")]
+    #[test_case("deploy.md:hidden" ; "a_stream")]
+    #[test_case("deploy.md." ; "a_trimmed_name")]
+    #[test_case("ops./deploy.md" ; "a_trimmed_folder")]
+    fn a_name_windows_reads_otherwise_is_refused(name: &str) {
+        let (_root, dir) = anchored();
+        assert_eq!(
+            dir.replace(name, BODY.as_bytes())
+                .expect_err("refused")
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(dir.list().expect("list").expect("folder").is_empty());
     }
 
     #[test]

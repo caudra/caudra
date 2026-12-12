@@ -1648,9 +1648,6 @@ impl MemoryJournal {
             removed_at: Option<i64>,
             expires_at: Option<i64>,
         }
-        if !cfg!(unix) {
-            return Ok(false);
-        }
         let pins = PrivateFile::new(self.state_root.join(HUB_PINS_FILE), HUB_PINS_LIMIT)
             .and_then(|file| file.load())
             .map_err(io::Error::other)?;

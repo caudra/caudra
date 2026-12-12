@@ -2781,9 +2781,7 @@ mod mail;
 #[cfg(unix)]
 mod mail_link;
 mod manage;
-#[cfg(unix)]
 mod memory;
-#[cfg(unix)]
 mod memory_api;
 #[cfg(unix)]
 mod moves;
