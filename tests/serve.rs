@@ -79,6 +79,9 @@ const SHORT_PARENT: &str = "/tmp";
 const SERVE_REPLACING: [&str; 4] = ["serve", "--port", "0", "--replace"];
 const HOLDERS_DIRECTORY: [&str; 2] = ["serve", "terminals"];
 const TERMINALS_PATH: &str = "/api/n/self/terminals";
+const PROJECTS_PATH: &str = "/api/n/self/projects";
+const ROOT_FIELD: &str = "root";
+const STARTED_IN: &str = "app";
 const BEARER: &str = "Bearer ";
 const JSON_TYPE: &str = "application/json";
 const TOKEN_FIELD: &str = "token";
@@ -160,6 +163,29 @@ fn plain_connect_requires_confirmation_before_moving_a_legacy_device(running: bo
     assert!(error.contains("legacy-device.d.caudra.net"), "{error}");
     assert_eq!(fs::read_to_string(config_path).unwrap(), config);
     assert_eq!(fs::read_to_string(device).unwrap(), LEGACY_CONNECT_DEVICE);
+}
+
+#[test]
+fn a_first_server_lists_the_folder_it_starts_in_as_a_project() {
+    let home = Home::new();
+    let folder = home.0.path().join(STARTED_IN);
+    fs::create_dir(&folder).unwrap();
+    let mut command = home.serve();
+    command.current_dir(&folder);
+    let (mut server, browser) = home.started(command, None);
+
+    let projects = browser.json(Method::GET, PROJECTS_PATH, None);
+
+    let roots: Vec<&str> = projects
+        .as_array()
+        .expect("a list of projects")
+        .iter()
+        .filter_map(|project| project[ROOT_FIELD].as_str())
+        .collect();
+    let folder = folder.canonicalize().unwrap();
+    assert_eq!(roots, [folder.to_str().unwrap()]);
+    let (status, _) = server.stop(libc::SIGTERM);
+    assert!(status.success(), "{status}");
 }
 
 struct Home(TempDir);

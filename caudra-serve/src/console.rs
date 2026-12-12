@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::{self, IsTerminal, Stdout, Write};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crossterm::QueueableCommand;
@@ -32,6 +33,8 @@ const COLUMN_GAP: &str = "  ";
 const LOCAL_LABEL: &str = "Local";
 const OPEN_LABEL: &str = "Open";
 const BOOKMARK_LABEL: &str = "Bookmark";
+const PROJECT_LABEL: &str = "Project";
+const PROJECT_ADDED: &str = "Added as your first project";
 const VERSION_SEPARATOR: &str = " · ";
 const OPENED: &str = "Opened in your browser";
 const ONE_BROWSER: &str = "The link signs in one browser, once, within 5 minutes.";
@@ -111,6 +114,8 @@ pub struct ReadyScreen {
     bookmark: String,
     /// Whether a browser was sent the local link.
     opened: bool,
+    /// The project the server added from the folder it started in.
+    added: Option<PathBuf>,
     pair: Option<PairLinks>,
     look: Look,
 }
@@ -137,6 +142,7 @@ impl ReadyScreen {
             },
             bookmark,
             opened: false,
+            added: None,
             pair: None,
             look,
         }
@@ -164,6 +170,11 @@ impl ReadyScreen {
             opened: true,
             ..self
         }
+    }
+
+    /// Notes the root of the project the server added, if it added one.
+    pub fn added_project(self, added: Option<PathBuf>) -> Self {
+        Self { added, ..self }
     }
 
     /// The pairings of the codes it shows.
@@ -205,10 +216,20 @@ impl ReadyScreen {
             settled => vec![local_line(settled)],
         };
         let mut lines = vec![paint.bold(&format!("{READY_LINE}{VERSION_SEPARATOR}{VERSION}"))];
-        lines.extend(aligned(&[
+        let added = self.added.as_ref().map(|root| {
+            (
+                PROJECT_LABEL,
+                vec![root.display().to_string(), paint.dim(PROJECT_ADDED)],
+            )
+        });
+        let rows: Vec<_> = [
             (OPEN_LABEL, open),
             (BOOKMARK_LABEL, vec![paint.dim(&self.bookmark)]),
-        ]));
+        ]
+        .into_iter()
+        .chain(added)
+        .collect();
+        lines.extend(aligned(&rows));
         if local.state == PairingState::Pending {
             lines.push(format!("{INDENT}{}", paint.dim(ONE_BROWSER)));
         }
@@ -612,6 +633,26 @@ mod tests {
             ]
             .join("\n")
         );
+    }
+
+    #[test]
+    fn an_added_project_shows_on_a_terminal_alone() {
+        const ROOT: &str = "/home/me/app";
+
+        let styled = screen(false, UNCOLOURED)
+            .added_project(Some(PathBuf::from(ROOT)))
+            .render();
+        let plain = screen(false, Look::Plain)
+            .added_project(Some(PathBuf::from(ROOT)))
+            .render();
+
+        assert!(
+            styled.contains(&format!(
+                "  Bookmark  {BOOKMARK}\n  Project   {ROOT}\n            {PROJECT_ADDED}\n"
+            )),
+            "{styled}"
+        );
+        assert_eq!(plain, screen(false, Look::Plain).render());
     }
 
     #[test]

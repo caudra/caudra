@@ -514,6 +514,9 @@ pub fn run(
     .with_graphs(cli.startup.features.enabled(Feature::Graphs));
     #[cfg(unix)]
     let projects = projects.holding_terminals(terminal_holders.clone());
+    let added = env::current_dir()
+        .ok()
+        .and_then(|folder| projects.adopt_first(&folder));
 
     let access = Access {
         default_model: Some(Arc::new(move || credentials.default_model())),
@@ -565,7 +568,7 @@ pub fn run(
     } else {
         server
             .ready_screen(look)
-            .map(|ready| Some(opened_if(ready, opens)))
+            .map(|ready| Some(opened_if(ready.added_project(added), opens)))
     };
     let cause = server.stop_cause();
     let served = served(server, ready, ephemeral_root, (logging, hold), held);

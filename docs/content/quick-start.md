@@ -125,11 +125,12 @@ Type what you want done and press Enter. These are worth knowing on day one:
 Caudra also runs as a web server on your machine, with the same sessions in a browser:
 
 ```bash
+cd ~/code/my-app
 caudra serve
 ```
 
 1. The terminal shows a sign-in link and opens it in your browser, which signs in. Over SSH, forward the port with `ssh -L 22837:127.0.0.1:22837 <host>` and open the link on your own computer.
-2. On Home, select **Add a project folder** under **Getting started** and pick a folder.
+2. The first time, the server adds the folder you started it in as a project. To add another, select **Add a project folder** under **Getting started** on Home and pick a folder.
 3. When the default model has no credential, select **Connect a model provider** and sign in or paste a key.
 4. Type a prompt in the box under the heading and press Enter.
 

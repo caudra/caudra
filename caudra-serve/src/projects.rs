@@ -1789,6 +1789,54 @@ impl Projects {
         self.project(&id)
     }
 
+    /// Adds the project `folder` is in while no project is listed and none
+    /// was ever removed, so the folder a first `caudra serve` starts in is
+    /// listed without a step. Never the home folder or the file system root,
+    /// where a service starts. The root it added, if any.
+    pub fn adopt_first(&self, folder: &Path) -> Option<PathBuf> {
+        self.adopt_first_within(folder, home())
+            .inspect_err(|error| {
+                tracing::warn!(
+                    folder = %folder.display(),
+                    %error,
+                    "could not add the folder the server started in as a project"
+                );
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn adopt_first_within(
+        &self,
+        folder: &Path,
+        home: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, ProjectError> {
+        let directory = absolute_directory(folder)?;
+        let root = locate(&directory).map_or(directory, |(root, _)| root);
+        let home = home.and_then(|home| home.canonicalize().ok());
+        if root.parent().is_none()
+            || home.as_ref() == Some(&root)
+            || !self.within_roots(&root)
+            || !self.untouched()?
+        {
+            return Ok(None);
+        }
+        self.add(&root).map(|project| Some(project.root))
+    }
+
+    /// Whether no project is listed and none was ever removed.
+    fn untouched(&self) -> Result<bool, ProjectError> {
+        let removed: Vec<RemovedProject> = self.read(
+            &self.storage.for_class(StateClass::Persistent),
+            |database| {
+                Ok(database
+                    .state_get(SCOPE_GLOBAL, REMOVED_PROJECTS.name)?
+                    .unwrap_or_default())
+            },
+        )?;
+        Ok(removed.is_empty() && self.list()?.is_empty())
+    }
+
     /// The subfolders of `path`, a leading `~` read as the home folder, its
     /// dot folders only when `hidden`. With no `path`, those of the home
     /// folder, or of the first root when the roots leave home out.
@@ -5404,6 +5452,98 @@ mod tests {
         assert!(main.join(TRACKED).is_file());
         fixture.projects.add(&main).unwrap();
         assert_eq!(fixture.only_project().root, main);
+    }
+
+    #[test_case(None, true ; "a_repository")]
+    #[test_case(Some(NESTED), true ; "a_folder_inside_a_repository")]
+    #[test_case(None, false ; "a_plain_folder")]
+    fn a_first_server_adds_the_project_it_starts_in(inside: Option<&str>, repository: bool) {
+        let fixture = Fixture::new();
+        let root = if repository {
+            fixture.repository(MAIN)
+        } else {
+            let plain = fixture.path(PLAIN);
+            fs::create_dir(&plain).unwrap();
+            plain
+        };
+        let folder = inside.map_or_else(|| root.clone(), |inside| root.join(inside));
+        fs::create_dir_all(&folder).unwrap();
+
+        let adopted = fixture.projects.adopt_first_within(&folder, None).unwrap();
+
+        assert_eq!(adopted, Some(root.clone()));
+        assert_eq!(fixture.only_project().root, root);
+    }
+
+    #[test_case(false ; "another_project_listed")]
+    #[test_case(true ; "a_project_removed")]
+    fn a_server_that_had_a_project_adds_none(removed: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let added = fixture.projects.add(&main).unwrap();
+        if removed {
+            fixture.projects.remove_project(&added.id).unwrap();
+        }
+        let plain = fixture.path(PLAIN);
+        fs::create_dir(&plain).unwrap();
+
+        let adopted = fixture.projects.adopt_first_within(&plain, None).unwrap();
+
+        assert_eq!(adopted, None);
+        let roots: Vec<PathBuf> = fixture
+            .projects
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|project| project.root)
+            .collect();
+        assert_eq!(roots, if removed { Vec::new() } else { vec![main] });
+    }
+
+    #[test_case(None ; "the_home_folder")]
+    #[test_case(Some(NESTED) ; "a_folder_of_a_repository_at_home")]
+    fn a_server_started_at_home_adds_none(inside: Option<&str>) {
+        let fixture = Fixture::new();
+        let home = fixture.repository(MAIN);
+        let folder = inside.map_or_else(|| home.clone(), |inside| home.join(inside));
+        fs::create_dir_all(&folder).unwrap();
+
+        let adopted = fixture
+            .projects
+            .adopt_first_within(&folder, Some(home))
+            .unwrap();
+
+        assert_eq!(adopted, None);
+        assert!(
+            fixture.projects.list().unwrap().is_empty(),
+            "{STILL_LISTED}"
+        );
+    }
+
+    #[test]
+    fn a_server_started_at_the_file_system_root_adds_none() {
+        let fixture = Fixture::new();
+        let temp = fixture.path(PLAIN);
+        let root = temp.ancestors().last().unwrap();
+
+        let adopted = fixture.projects.adopt_first_within(root, None).unwrap();
+
+        assert_eq!(adopted, None);
+    }
+
+    #[test]
+    fn a_server_started_outside_the_roots_adds_none() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path(ALLOWED)).unwrap();
+        fs::create_dir(fixture.path(OUTSIDE)).unwrap();
+        let projects = within(&fixture, &[ALLOWED]);
+
+        let adopted = projects
+            .adopt_first_within(&fixture.path(OUTSIDE), None)
+            .unwrap();
+
+        assert_eq!(adopted, None);
+        assert!(projects.list().unwrap().is_empty(), "{STILL_LISTED}");
     }
 
     fn saved_again(fixture: &Fixture, id: SessionId, _: &Path) {

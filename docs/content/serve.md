@@ -51,9 +51,11 @@ A browser that is not signed in shows **Sign in to Caudra**, with two commands t
 
 ### First run
 
+When no project is listed yet and none was ever removed, the server adds the folder you start it in as your first project, or the repository that holds that folder. The terminal shows it under **Project**, below **Bookmark**. Your home folder and `/` never become projects, so a server started at login adds nothing.
+
 Once the browser signs in, [Home](#home) shows **Getting started** with three steps:
 
-1. **Add a project folder** opens a folder picker on the server's machine.
+1. **Add a project folder** opens a folder picker on the server's machine. It starts out done when the server added a project.
 2. **Connect a model provider** signs in to a provider or saves a key. When the default model already has a credential, or needs none, this step starts out done.
 3. **Start your first session** moves to the prompt box. Type what you want done and press Enter, as [Chat](#chat) describes.
 
