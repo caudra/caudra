@@ -1,7 +1,7 @@
 import type { BreakdownKey, ChartSplit, Measure, Payer, Range, Scale } from "@/usage/query"
 
 export const USAGE = "Usage"
-export const USAGE_DETAIL = "Spend and model speed on this server and the nodes it manages."
+export const USAGE_DETAIL = "Spend, model speed, and task efficiency on this server and the nodes it manages."
 export const RANGE = "Range"
 export const MEASURE = "Measure"
 export const PAYER = "Paid by"

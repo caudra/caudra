@@ -14,17 +14,18 @@ const NOW = Date.UTC(2026, 2, 25, 15, 30) / 1000
 
 test.each<[string, UsageSearch]>([
   ["the defaults", {}],
-  ["every field", { range: "7d", measure: "tokens", payer: "covered", split: "node", scale: "share", provider: "anthropic", provider_account: "anthropic/work", model: "anthropic/opus", project: "/home/me/repo", purpose: "chat", node: [GPU], session: "ses_1", sessionNode: GPU }],
+  ["the speed view", { view: "speed" }],
+  ["every field", { view: "efficiency", range: "7d", measure: "tokens", payer: "covered", split: "node", scale: "share", provider: "anthropic", provider_account: "anthropic/work", model: "anthropic/opus", project: "/home/me/repo", purpose: "chat", node: [GPU], session: "ses_1", sessionNode: GPU }],
 ])("a search with %s reads back as written", (_, search) => {
   expect(validateUsageSearch(JSON.parse(JSON.stringify(search)))).toEqual(search)
 })
 
 test("an unreadable field reads as left out, and the rest stays", () => {
-  expect(validateUsageSearch({ range: "1y", measure: "cost", node: ["not-a-node"], project: "" })).toEqual({ measure: "cost" })
+  expect(validateUsageSearch({ view: "quality", range: "1y", measure: "cost", node: ["not-a-node"], project: "" })).toEqual({ measure: "cost" })
 })
 
 test("what the page only shows differently does not read again", () => {
-  expect(loadKey({ measure: "tokens", payer: "covered", scale: "share", session: "ses_1" })).toBe(loadKey({}))
+  expect(loadKey({ view: "efficiency", measure: "tokens", payer: "covered", scale: "share", session: "ses_1" })).toBe(loadKey({}))
   expect(loadKey({ split: "node" })).not.toBe(loadKey({ split: "provider" }))
   expect(loadKey({ project: "/a" })).not.toBe(loadKey({}))
   expect(loadKey({ project: REPO, worktree: LINKED })).not.toBe(loadKey({ project: REPO }))

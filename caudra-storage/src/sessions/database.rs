@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::thread::{self, available_parallelism};
 use std::time::{Duration, Instant};
 
+use crate::auth::now_millis;
 use crate::cache_warming::WarmingSummary;
 use crate::permission_state::{
     PermissionHistoryScan, RawPermissionSession, RawPermissionSnapshot,
@@ -182,7 +183,7 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 83.
+/// Undoes schema 84.
 #[cfg(test)]
 macro_rules! provider_account_tables_downgrade {
     () => {
@@ -229,6 +230,15 @@ macro_rules! peer_names_downgrade {
     };
 }
 
+/// Undoes schema 83.
+#[cfg(test)]
+macro_rules! efficiency_downgrade {
+    () => {
+        "DROP TABLE efficiency_labels; DROP TABLE efficiency_turn_models; \
+         DROP TABLE efficiency_turns; DROP TABLE efficiency_tasks;\n"
+    };
+}
+
 /// Undoes schema 81.
 #[cfg(test)]
 macro_rules! memory_used_here_downgrade {
@@ -246,13 +256,13 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 83 to 78 in a migration fixture.
+/// Undoes schemas 84 to 78 in a migration fixture.
 #[cfg(test)]
 macro_rules! memory_placement_downgrade {
-    () => { concat!(provider_account_tables_downgrade!(), peer_names_downgrade!(), memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
+    () => { concat!(provider_account_tables_downgrade!(), efficiency_downgrade!(), peer_names_downgrade!(), memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
 }
 
-/// Undoes schemas 83 to 77.
+/// Undoes schemas 84 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -709,7 +719,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     project, worktree";
 
 const SCHEMA_VERSION: i64 = PROVIDER_ACCOUNTS_VERSION;
-const PROVIDER_ACCOUNTS_VERSION: i64 = 83;
+const PROVIDER_ACCOUNTS_VERSION: i64 = 84;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -907,7 +917,7 @@ pub fn eager_load_limit() -> usize {
 /// the API list price for its tokens, which is a real number about a bill that
 /// never arrives, so summing the two together would overstate spend.
 ///
-/// `credential`, which schema 83 renames to `provider_account`, names which of
+/// `credential`, which schema 84 renames to `provider_account`, names which of
 /// the provider's accounts answered, so spend can be split per account. Empty
 /// means unknown: every row recorded before accounts existed, and any turn that
 /// reached no named account.
@@ -1744,12 +1754,17 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: peer_names::VERSION,
+        to: 83,
+        sql: crate::efficiency::TABLES,
+    },
+    Migration {
+        from: 83,
         to: PROVIDER_ACCOUNTS_VERSION,
         sql: PROVIDER_ACCOUNT_RENAMES,
     },
 ];
 
-/// Schema 83: credentials are provider accounts again. Only names change, so
+/// Schema 84: credentials are provider accounts again. Only names change, so
 /// each table and column is renamed in place.
 const PROVIDER_ACCOUNT_RENAMES: &str = "
 ALTER TABLE credential_health RENAME TO provider_account_health;
@@ -2220,13 +2235,14 @@ fn full_schema() -> String {
             crate::memory_collections::GENERATIONS,
             crate::speed_samples::RESPONSES_COLUMNS,
             crate::memory_collections::USED_HERE,
+            crate::efficiency::TABLES,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
     )
 }
 
-/// `sql` as schema 83's renames leave it, written as SQLite writes a rename: a
+/// `sql` as schema 84's renames leave it, written as SQLite writes a rename: a
 /// renamed table's name quoted, a renamed column's bare. A fresh database
 /// creates the tables that way, since each rename parses the whole schema.
 fn provider_account_names(sql: &str) -> String {
@@ -5691,6 +5707,12 @@ impl SessionDatabase {
             &transaction,
             session.id,
             digests.dropped_turns(&cursor.digests),
+        )?;
+        crate::efficiency::mark_rewound(
+            &transaction,
+            session.id,
+            digests.dropped_turns(&cursor.digests),
+            now_millis(),
         )?;
         upsert_turn_totals(
             &transaction,
@@ -9549,6 +9571,7 @@ mod tests {
     const MEMORY_COLLECTIONS_DOWNGRADE: &str = memory_collections_downgrade!();
     const MEMORY_COLLECTIONS_PREVIOUS_SCHEMA: i64 = 76;
     const USED_HERE_PREVIOUS_SCHEMA: i64 = 80;
+    const EFFICIENCY_PREVIOUS_SCHEMA: i64 = peer_names::VERSION;
     const PROJECT_SCOPE: &str = "projects/abc";
     const WRITTEN_COLLECTION: &str = "work";
     const SHARED_COLLECTION: &str = "team";
@@ -9674,7 +9697,7 @@ mod tests {
     const USAGE_PLACE_NESTED: &str = "src";
     const OLD_ROWS_PLACED: &str =
         "a row recorded before schema 69 must be placed in its project and worktree";
-    const PROVIDER_ACCOUNT_TABLES_PREVIOUS_SCHEMA: i64 = 82;
+    const PROVIDER_ACCOUNT_TABLES_PREVIOUS_SCHEMA: i64 = 83;
     const PROVIDER_ACCOUNT_TABLES: [&str; 4] = [
         "provider_account_health",
         "provider_account_switches",
@@ -17418,6 +17441,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         db.connection
             .execute_batch(concat!(
                 provider_account_tables_downgrade!(),
+                efficiency_downgrade!(),
                 peer_names_downgrade!(),
                 memory_used_here_downgrade!()
             ))
@@ -17446,6 +17470,27 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             )
             .unwrap();
         assert!(used);
+    }
+
+    #[test]
+    fn efficiency_migration_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(concat!(
+                provider_account_tables_downgrade!(),
+                efficiency_downgrade!()
+            ))
+            .unwrap();
+        db.connection
+            .pragma_update(None, "user_version", EFFICIENCY_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(schema_objects(&migrated), fresh);
     }
 
     #[test]
@@ -19440,6 +19485,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::efficiency::TABLES, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")
@@ -19599,6 +19645,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::efficiency::TABLES, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")

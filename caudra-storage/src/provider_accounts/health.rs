@@ -13,7 +13,7 @@ const WINDOWS_FIELD: &str = "provider_account_health.windows";
 const BLOCKED_UNTIL_FIELD: &str = "provider_account_health.blocked_until";
 const OBSERVED_AT_FIELD: &str = "provider_account_health.observed_at";
 
-/// What schema 67 created. Schema 83 renames the table and its `credential`
+/// What schema 67 created. Schema 84 renames the table and its `credential`
 /// column in place.
 pub(crate) const TABLE_V67: &str = r#"
 CREATE TABLE credential_health (

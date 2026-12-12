@@ -11,7 +11,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 use serde::Serialize;
 
-use super::speed_settings;
+use super::measurement_settings;
 use crate::cli::SpeedAction;
 use crate::startup::Startup;
 
@@ -204,7 +204,7 @@ pub(super) fn run(startup: &Startup, json: bool, action: Option<SpeedAction>) ->
         let removed = reset(&state, endpoint_id, all, now_millis())?;
         println!("Endpoints removed: {removed}");
     } else {
-        let (_, half_life) = speed_settings(startup)?;
+        let (_, half_life, _) = measurement_settings(startup)?;
         println!("{}", list(&state, now_millis(), half_life, json)?);
     }
     Ok(())

@@ -146,11 +146,12 @@ pub enum DecisionFeature {
     MemoryIndex,
     SkillCandidate,
     Browser,
+    TaskOutcome,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -176,6 +177,7 @@ impl DecisionFeature {
         Self::MemoryIndex,
         Self::SkillCandidate,
         Self::Browser,
+        Self::TaskOutcome,
         Self::Code,
     ];
 
@@ -209,6 +211,7 @@ impl DecisionFeature {
             Self::MemoryIndex => "memory_index",
             Self::SkillCandidate => "skill_candidate",
             Self::Browser => "browser",
+            Self::TaskOutcome => "task_outcome",
         }
     }
 
@@ -243,6 +246,7 @@ impl DecisionFeature {
             Self::MemoryIndex => Some("memory_index"),
             Self::SkillCandidate => Some("skill_candidate"),
             Self::Browser => Some("browser"),
+            Self::TaskOutcome => Some("task_outcome"),
         }
     }
 
@@ -293,6 +297,7 @@ impl DecisionFeature {
             Self::MemoryIndex => &features.memory_index,
             Self::SkillCandidate => &features.skill_candidate,
             Self::Browser => &features.browser,
+            Self::TaskOutcome => &features.task_outcome,
         }
     }
 
@@ -325,6 +330,7 @@ impl DecisionFeature {
             | Self::MemoryStillTrue
             | Self::MemoryPlacement
             | Self::SkillCandidate
+            | Self::TaskOutcome
             | Self::TodoNudge => config.timeout_ms,
             Self::Browser => config.browser_timeout_ms,
         }
@@ -375,6 +381,7 @@ impl DecisionFeature {
             | Self::MemoryPlacement
             | Self::SkillCandidate
             | Self::TodoNudge
+            | Self::TaskOutcome
             | Self::Browser => None,
         }
     }
