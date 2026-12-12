@@ -15127,6 +15127,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         drop((existing, fresh, live));
     }
 
+    /// Windows cannot unlink a sidecar SQLite holds open, so it never goes missing there.
+    #[cfg(unix)]
     #[test_case("-wal", false; "blocking_missing_wal")]
     #[test_case("-shm", false; "blocking_missing_shm")]
     #[test_case("-wal", true; "nonblocking_missing_wal")]
