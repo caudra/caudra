@@ -1328,6 +1328,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "windows-sys 0.101.0",
  "workcell-net",
  "workcell-web",
  "workspace-hack",
