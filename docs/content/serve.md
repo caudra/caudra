@@ -443,7 +443,7 @@ The language button in the tab bar of a file or untitled tab shows the editor's 
 
 **Save…** or `Mod+S` in an untitled tab asks where to save it. Pick a worktree on any machine, then the worktree itself or that project's **Plans**, **Memories**, or **Scratch** folder. **Config** is listed too on a machine that serves terminals. Type a folder, completed from the folders already there. Caudra creates the folders that are missing. The name starts as `untitled-1` with the extension of the shown language, or `.txt`, and the dialog shows the full path. When a file with that name exists, the dialog asks before replacing it. A replace fails if the file changes while it saves, and Caudra never replaces a binary file with text. The saved file takes the untitled tab's place, and the browser drops its copy.
 
-## Media and HTML previews (experimental)
+## Media and HTML previews {#media-and-html-previews-experimental}
 
 Click an image thumbnail to open a lightbox. This works in the main chat, a subagent's conversation, and a side question. Zoom with the controls, the mouse wheel, or a pinch, and drag a zoomed image to pan. The arrow keys and image buttons move between images in the session. On a touch screen, drag an unzoomed image sideways to move between them. The image follows your finger, and the one beside it slides in. **Download** saves the image. **Copy image** appears when the browser supports image clipboard writes. Escape closes the viewer and returns focus to its thumbnail.
 
@@ -743,7 +743,7 @@ The picker lists sessions in groups. **Suggested** holds up to five sessions tha
 
 Caudra remembers the session you pick for each source, such as each file, browser tab, app, or pull request, in this browser. Caudra never swaps that session for another. When it is archived, deleted, or on a machine that is offline, the button opens the picker, which says the session is no longer available. After an add, a toast names the session, and Caudra opens that session's chat and switches to it. A browser tab and an app's **Source** tab stay in front instead, and the toast offers **Open chat**. A file from **Files** or a tab's menu goes in as a link, so only a session on the same machine whose directory holds the file can take it. Another session refuses it, and the toast says why.
 
-### Session controls (experimental)
+### Session controls {#session-controls-experimental}
 
 Each session lists the [native controls](/docs/acp/#native-session-controls-experimental) it supports, and the page offers only those. Of these controls, a session the server starts lists only Stop and `/compact`. A native session that another Caudra process shares with the server can list more:
 
@@ -753,7 +753,7 @@ Each session lists the [native controls](/docs/acp/#native-session-controls-expe
 - **Forks.** **Fork from here** opens the new session with the draft the owner hands over in its composer. When the owner warned about the fork, the warning shows above the composer until you dismiss it.
 - **Tasks.** In [Tasks](#background-work-experimental) and in a subagent's conversation, **Model and effort** and **Retry now** in the subagent's menu (⋯) switch its model and effort and end its retry wait.
 
-### Background work (experimental)
+### Background work {#background-work-experimental}
 
 Open **Tasks** in the right panel, or in the bottom bar below 1024 pixels wide, to see the session's subagents and background commands. A child task appears under the task that started it. Rows show status, elapsed time, and the latest activity and model when the server supplies them. A stack of layers marks a task that runs in the background, and an hourglass one the turn waits for. With no session open, the panel lists the sidebar's first eight sessions, and the one you choose opens on **Tasks**.
 
@@ -812,7 +812,7 @@ The main checkout cannot be removed.
 
 Removing a project takes it and its worktrees off the list. Its files and branches stay on disk. The server archives the project's sessions, closes its own idle sessions there and the terminals that started there, and stops the project's [browser](#built-in-browser-experimental). Other listed projects inside the removed one, such as the repositories in a home folder you added, keep their sessions and terminals. Every open page closes its tabs for the project: files, diffs, graphs, commits, merges, browser tabs, and the chats of its sessions. A page that shows one of its sessions goes back to the session list. The server refuses, and changes nothing, while a session there is busy, open in another Caudra, or does not close in time, as for a worktree. It also refuses while a terminal there is still starting. The project comes back when you add it again, when a session opens in it, or when one of its sessions is unarchived or saved after the removal.
 
-### Files and Changes (experimental)
+### Files and Changes {#files-and-changes-experimental}
 
 The **Files** panel browses the open session's Git worktree, including a repository's main checkout, or its project when that project is outside Git. With no session open, or when the open session runs outside every listed project, it browses the picked project or worktree. When there is nothing to browse, **Files** and **Changes** say why and list every machine's projects and worktrees. For a project outside Git, **Changes** says it is not a Git repository. Picking one there leaves the open session, as the sidebar does. Folders load when expanded, single-folder chains share a row, and Git status letters mark changed files and their parent folders. Files and folders show Material Icon Theme icons, which the Changes panel and file tabs also use. The tree lists files and folders that Git ignores, such as `node_modules`, greyed out, and they open like any other file. Dotfiles that Git does not ignore, such as `.github`, are ordinary rows. The tree never lists `.git`. Caudra does not watch an ignored folder, so a change inside one shows after **Refresh** or after you open the folder again. The row menu opens with the action button that appears when you point at a row, with a right click, or when you touch and hold the row. It can create a file or folder, add a file to a session as a link with [**Add to session**](#add-to-a-session), rename an entry, copy its relative path, download it, or delete a file or empty folder. **Download** saves a file as it is. **Download as .zip** saves a folder as a `.zip` archive. The archive leaves out ignored files unless the folder itself is ignored, and never has `.git`. It keeps symlinks as links and leaves out other special files. Rename offers **Undo**. Delete asks first and cannot be undone. `Ctrl`+click (`Cmd`+click on macOS) adds a row to the selection or takes it out, `Shift`+click selects the rows between, and `Shift` with the arrow keys extends the selection. `Mod+A` selects every row shown, and `Escape` keeps only the focused row. The menu of a selected row then acts on every selected row. It can add the selected files to a session, copy their paths, or delete them. `Delete`, or `Cmd+Backspace` on macOS, also deletes the selected rows after asking. A folder's menu can also upload files, or a whole folder with its subfolders, into that folder. A right click or a long press on the empty space below the rows opens the tree's own menu, which the **+** button also opens. It creates, uploads to the top of the worktree, downloads the whole worktree as a `.zip`, copies the worktree's full path, refreshes the tree, and collapses every folder. You can also drop files and folders from your desktop onto the tree. A drop on a folder uploads into it, a drop on a file uploads beside it, and a drop on the empty space uploads to the top. Holding a drag over a closed folder opens it. When some of the files already exist, Caudra asks once whether to replace them or skip them. A file can be up to 1 GiB. A card shows each upload's progress: the share done, the files and bytes sent, the speed, the time left, and the files on their way. It can pause, resume, or cancel the upload, and retry the files that failed. **Show in Files** selects what the upload wrote. The card of an upload with no failures closes a few seconds after it finishes, unless the pointer or focus is on it.
 
@@ -975,7 +975,7 @@ The tab opens on search, the schema, and a table of records. Search matches labe
 
 **Add to session…** opens a dialog that shows the text the model reads, which names the file, its version, the view, and the selected records, and marks the file's text as data. Its **Add to** button adds the selection to a [session](#add-to-a-session).
 
-### Workbench API (experimental)
+### Workbench API {#workbench-api-experimental}
 
 Authenticated clients can browse and edit a checkout through `/api/n/self/worktrees/<id>/`. The main checkout uses its listed worktree ID too, and a project outside Git uses its project ID, where the `git/` routes answer `422 Unprocessable Entity`. The browser's Files and Changes panels use these endpoints.
 
@@ -1108,7 +1108,7 @@ Hold `Ctrl`, or `Cmd` on macOS, and a path in a terminal's output is underlined 
 
 A file inside a listed [project or worktree](#projects-and-worktrees) opens in that worktree. A file outside every one opens only while the machine serves terminals, which a [`caudra node`](#linked-processes-experimental) does while its [link limits](#link-limits) serve `terminal`. Its tab then says **Outside your projects. Opened from a terminal, which can read any file you can.** **Add as project** adds the file's git repository, or its directory outside one, as a project. The server keeps the last 64 such folders until it restarts. After a restart, or once the machine stops serving terminals, the tab asks you to open the file again from a terminal. When a file does not open, such as one that was deleted, the page shows why.
 
-## Built-in browser (experimental)
+## Built-in browser {#built-in-browser-experimental}
 
 The server runs Chromium for its projects, shared by you and the agent. One browser runs per [profile](#browser-profiles), and each project uses one profile. The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, saves screenshots, and can hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, even when the TUI is linked to a hub, and otherwise the module says to start `caudra serve`.
 
@@ -1319,7 +1319,7 @@ Imported cookies are live sessions. Every project that uses the profile, and the
 - Chromium does not slow the timers of hidden tabs, so a page in a tab nobody watches uses as much CPU as a shown one.
 - Waiting runs, the reason a tab waits, and the session that waits for a tab live in memory and do not survive a restart.
 
-### DOM view (experimental)
+### DOM view {#dom-view-experimental}
 
 The DOM view shows a tab as a copy of its page rather than as video. A recorder in the server's Chromium sends the page's DOM. The server removes scripts, event handlers, and `javascript:` URLs from it, and the web UI rebuilds it in a sandboxed frame where no page script runs. The frame loads images, fonts, and stylesheets through the server, which fetches them the way the tab does, with the tab's cookies. Clicks, typing, scrolling, and touch go to the element in the page that they aim at. Browser tabs open in the DOM view, and the screencast is always available.
 

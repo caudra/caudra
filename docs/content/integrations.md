@@ -1,6 +1,6 @@
 ---
 title: "Integrations"
-description: "Review pull requests on GitHub, GitLab, Gitea, Forgejo, and Codeberg, and find their issues and Jira issues in the Caudra web UI (experimental)."
+description: "Review pull requests on GitHub, GitLab, Gitea, Forgejo, and Codeberg, and find their issues and Jira issues in the Caudra web UI."
 ---
 
 Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub, GitLab, Gitea, Forgejo, and Codeberg you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With every service you find issues and hand them to a session.

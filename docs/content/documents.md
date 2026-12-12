@@ -161,7 +161,7 @@ Neighbouring changes of one kind by the same person on the same day show as one.
 
 Caudra reads Office files in a separate process that gets 60 seconds and 2 GiB of memory, as it does PDFs. It refuses a file that needs a password. The agent cannot create or change Office files.
 
-## In the web UI (experimental)
+## In the web UI {#in-the-web-ui-experimental}
 
 The [web UI](/docs/serve/) of `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/#files-and-changes-experimental) page by page.
 
