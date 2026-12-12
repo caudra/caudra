@@ -695,6 +695,44 @@ impl HubProviderAccountsStore {
         Ok(moved)
     }
 
+    /// Takes the hub's `provider` account `name` off every node given it,
+    /// whatever its tenure, with what each read of its quota and its
+    /// leases, answering those nodes. No account goes by `name` now, so a
+    /// rename may give the name to another account, which none of them was
+    /// given.
+    pub(crate) fn release_provider_account(
+        &self,
+        provider: &str,
+        name: &ProviderAccountName,
+    ) -> Result<Vec<String>, StoreError> {
+        let named = |held: &Assignment| held.provider == provider && held.provider_account == *name;
+        let mut released = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            released.clear();
+            for (node, given) in &mut stored.nodes {
+                if given.assigned.iter().any(named) {
+                    given.assigned.retain(|held| !named(held));
+                    released.push(node.clone());
+                }
+            }
+            stored.nodes.retain(|_, given| !given.is_empty());
+            (!released.is_empty()).then_some(())
+        })?;
+        self.readings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, assignment), _| !named(assignment));
+        self.grants().retain(|(_, granted), _| {
+            !matches!(granted, Granted::ProviderAccount(assignment) if named(assignment))
+        });
+        for node in &released {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(released)
+    }
+
     /// The ids of the hub library's entries any node holds, whatever its
     /// tenure, or the hub itself.
     pub(crate) fn library_held(&self) -> Result<BTreeSet<String>, StoreError> {
@@ -1253,7 +1291,7 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
 
 /// Moves the file a development build kept at `retired` to `current`, once,
 /// while nothing is at `current` yet.
-fn adopt_retired(retired: &Path, current: &Path) {
+pub(super) fn adopt_retired(retired: &Path, current: &Path) {
     if current.symlink_metadata().is_ok() || retired.symlink_metadata().is_err() {
         return;
     }
@@ -1787,7 +1825,49 @@ fn served(serve_directory: &Path) -> Option<Arc<HubProviderAccountsStore>> {
 /// file, which the hub serving it reads again before it next tells a node.
 struct LendingFollower;
 
+/// The store that keeps what a hub on the state `dir` lends: the one this
+/// process serves it with, or else the file, under its name or the one a
+/// development build gave it, `None` while neither holds any.
+fn lending_store(dir: &StateDir) -> Result<Option<Arc<HubProviderAccountsStore>>, LinkError> {
+    let Ok(root) = dir.for_class(StateClass::Persistent).path().canonicalize() else {
+        return Ok(None);
+    };
+    let serve_directory = root.join(SERVE_DIRECTORY);
+    if let Some(store) = served(&serve_directory) {
+        return Ok(Some(store));
+    }
+    let kept = [
+        HUB_PROVIDER_ACCOUNTS_FILE,
+        RETIRED_HUB_PROVIDER_ACCOUNTS_FILE,
+    ]
+    .iter()
+    .any(|file| serve_directory.join(file).symlink_metadata().is_ok());
+    kept.then(|| HubProviderAccountsStore::open(&serve_directory).map(Arc::new))
+        .transpose()
+}
+
 impl RenameFollower for LendingFollower {
+    fn release(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        name: &ProviderAccountName,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(store) = lending_store(dir)? else {
+            return Ok(());
+        };
+        let nodes = store.release_provider_account(provider, name)?;
+        if !nodes.is_empty() {
+            tracing::warn!(
+                %provider,
+                provider_account = %name,
+                nodes = nodes.len(),
+                "took a provider account name no account goes by off the nodes given it, before a rename gives it to another"
+            );
+        }
+        Ok(())
+    }
+
     fn follow(
         &self,
         dir: &StateDir,
@@ -1795,20 +1875,8 @@ impl RenameFollower for LendingFollower {
         from: &ProviderAccountName,
         to: &ProviderAccountName,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let Ok(root) = dir.for_class(StateClass::Persistent).path().canonicalize() else {
+        let Some(store) = lending_store(dir)? else {
             return Ok(());
-        };
-        let serve_directory = root.join(SERVE_DIRECTORY);
-        let store = match served(&serve_directory) {
-            Some(store) => store,
-            None if serve_directory
-                .join(HUB_PROVIDER_ACCOUNTS_FILE)
-                .symlink_metadata()
-                .is_ok() =>
-            {
-                Arc::new(HubProviderAccountsStore::open(&serve_directory)?)
-            }
-            None => return Ok(()),
         };
         let nodes = store.move_provider_account(provider, from, to)?;
         if !nodes.is_empty() {
@@ -2409,18 +2477,23 @@ fn base_url(exports: &Exports, provider: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
 
     use caudra_link::control::HUB_PROVIDER_VERSION;
+    use caudra_providers::provider_accounts::RenameFollower;
     use caudra_storage::provider_accounts::ProviderAccountName;
+    use caudra_storage::{StateClass, StateDir};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        Assignment, Given, Granted, HUB_PROVIDER_ACCOUNTS_VERSION, HubProvider, HubProviderAccount,
-        HubProviderAccountsStore, Lending, MAX_CONTROL_MESSAGE, MEASURED_TENURE, NodeReading,
+        Assignment, Given, Granted, HUB_PROVIDER_ACCOUNTS_FILE, HUB_PROVIDER_ACCOUNTS_VERSION,
+        HubProvider, HubProviderAccount, HubProviderAccountsStore, Lending, LendingFollower,
+        MAX_CONTROL_MESSAGE, MEASURED_TENURE, NodeReading,
         PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION,
-        PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION, Stored, WireKind, decode, encode,
+        PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION, RETIRED_HUB_PROVIDER_ACCOUNTS_FILE,
+        SERVE_DIRECTORY, Stored, WireKind, decode, encode,
     };
 
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
@@ -2538,6 +2611,95 @@ mod tests {
             [assignment(SMALL, RENAMED)]
         );
         assert!(store.grants().is_empty());
+    }
+
+    fn give(store: &HubProviderAccountsStore, node: &str, assigned: Vec<Assignment>) {
+        let revision = store.revision().unwrap();
+        store
+            .replace(node, revision, Some(&MEASURED_TENURE), assigned)
+            .unwrap()
+            .unwrap();
+    }
+
+    fn lend(store: &HubProviderAccountsStore, node: &str, assignment: Assignment) {
+        store.note_reading(node, assignment.clone(), reading());
+        assert!(store.note_grant(
+            node,
+            store.generation(node),
+            Granted::ProviderAccount(assignment),
+            MEASURED_TENURE,
+            u64::MAX
+        ));
+    }
+
+    /// A node still given a name no account goes by loses it, with its
+    /// reading and its lease, before a rename gives the name to another
+    /// node's account, so it never gets the renamed secret.
+    #[test]
+    fn a_rename_onto_a_stale_assignment_takes_it_off_its_node_first() {
+        let dir = TempDir::new().unwrap();
+        let store = HubProviderAccountsStore::open(dir.path()).unwrap();
+        give(&store, NODE, vec![assignment(SMALL, PROVIDER_ACCOUNT)]);
+        give(
+            &store,
+            OTHER_NODE,
+            vec![assignment(SMALL, RENAMED), assignment(SMALL, SPARE)],
+        );
+        lend(&store, OTHER_NODE, assignment(SMALL, RENAMED));
+        let generation = store.generation(OTHER_NODE);
+        let from = ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap();
+        let to = ProviderAccountName::new(RENAMED).unwrap();
+
+        let released = store.release_provider_account(SMALL, &to).unwrap();
+        let moved = store.move_provider_account(SMALL, &from, &to).unwrap();
+
+        let held = |node: &str| store.assigned(node, Some(&MEASURED_TENURE)).unwrap().1;
+        assert_eq!(released, [OTHER_NODE]);
+        assert_eq!(moved, [NODE]);
+        assert_eq!(held(NODE), [assignment(SMALL, RENAMED)]);
+        assert_eq!(held(OTHER_NODE), [assignment(SMALL, SPARE)]);
+        assert!(store.readings().is_empty());
+        assert!(store.grants().is_empty());
+        assert_ne!(store.generation(OTHER_NODE), generation);
+    }
+
+    /// A rename made with no server running, after a development build
+    /// kept the hub's lending under its old file name, moves what that
+    /// file gave.
+    #[test]
+    fn a_rename_without_a_server_moves_the_lending_of_the_retired_file() {
+        let state = TempDir::new().unwrap();
+        let dir = StateDir::from_path(state.path().to_path_buf());
+        let serve_directory = dir
+            .for_class(StateClass::Persistent)
+            .path()
+            .join(SERVE_DIRECTORY);
+        fs::create_dir_all(&serve_directory).unwrap();
+        {
+            let store = HubProviderAccountsStore::open(&serve_directory).unwrap();
+            give(&store, NODE, vec![assignment(SMALL, PROVIDER_ACCOUNT)]);
+        }
+        fs::rename(
+            serve_directory.join(HUB_PROVIDER_ACCOUNTS_FILE),
+            serve_directory.join(RETIRED_HUB_PROVIDER_ACCOUNTS_FILE),
+        )
+        .unwrap();
+        let from = ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap();
+        let to = ProviderAccountName::new(RENAMED).unwrap();
+
+        LendingFollower.release(&dir, SMALL, &to).unwrap();
+        LendingFollower.follow(&dir, SMALL, &from, &to).unwrap();
+
+        let store = HubProviderAccountsStore::open(&serve_directory).unwrap();
+        assert_eq!(
+            store.assigned(NODE, Some(&MEASURED_TENURE)).unwrap().1,
+            [assignment(SMALL, RENAMED)]
+        );
+        assert!(
+            !serve_directory
+                .join(RETIRED_HUB_PROVIDER_ACCOUNTS_FILE)
+                .exists()
+        );
     }
 
     /// A definition edited on disk past one control message is withheld

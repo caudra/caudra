@@ -874,6 +874,14 @@ fn refusal(target: &str, error: PoolChangeError) -> Response {
                 LENDING_KEPT_KIND,
             )
         }
+        PoolChangeError::LendingUnreleased { .. } => {
+            tracing::error!(%target, %error, "{NOT_SAVED}");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                WRITE_FAILED,
+                WRITE_FAILED_KIND,
+            )
+        }
         PoolChangeError::PartlyRenamed { source, .. } => {
             match source.as_ref() {
                 PoolChangeError::File(file) => {

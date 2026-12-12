@@ -76,6 +76,8 @@ const PROVIDER_ACCOUNTS_FIELD: &str = "provider_accounts";
 const WARNING_FIELD: &str = "warning";
 const REVISION_FIELD: &str = "revision";
 const NODE_FILE: &str = "link/hub-provider-accounts.json";
+const RETIRED_NODE_FILE: &str = "link/hub-credentials.json";
+const OLDEST_NODE_FILE: &str = "link/hub-accounts.json";
 pub(super) const HUB_FILE: &str = "hub-provider-accounts.json";
 const RETIRED_HUB_FILE: &str = "hub-credentials.json";
 const RETIRED_CONTENT: &str = "{\"version\":1,\"nodes\":{\"retired\":{}}}";
@@ -649,6 +651,23 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_provider_accounts_unlease
             .lease(&hub, SUBSCRIPTION_PROVIDER, &work_name(), None)
             .is_err()
     );
+}
+
+/// A node upgraded from a build that kept its list under an earlier name
+/// still lists what its hub gave it.
+#[test_case(RETIRED_NODE_FILE ; "credentials")]
+#[test_case(OLDEST_NODE_FILE ; "accounts")]
+fn a_node_upgraded_from_an_earlier_file_name_keeps_its_hub_provider_accounts(retired: &str) {
+    let linked = leased();
+    let root = linked.node.root().canonicalize().unwrap();
+    fs::rename(root.join(NODE_FILE), root.join(retired)).unwrap();
+
+    let restarted = HubLeases::open(&root, managers_of(&linked)).unwrap();
+
+    let assigned = restarted.assigned();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].provider_account, work_name());
+    assert!(!root.join(retired).exists());
 }
 
 /// A hub upgraded from a development build that named provider accounts

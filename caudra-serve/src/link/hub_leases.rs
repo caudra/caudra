@@ -45,7 +45,7 @@ use tokio::sync::watch;
 
 use self::mcp::{McpFrom, McpScreen};
 use self::variables::VariablesFrom;
-use super::hub_provider_accounts::{LEASE_BUSY, LEASE_NOT_LEASABLE};
+use super::hub_provider_accounts::{LEASE_BUSY, LEASE_NOT_LEASABLE, adopt_retired};
 use super::hub_providers::{received, references};
 use crate::manage::Managers;
 
@@ -56,6 +56,9 @@ mod variables;
 pub(crate) const HUB_LEASES_VERSION: u32 = 2;
 const PRE_NODE_ID_HUB_LEASES_VERSION: u32 = 1;
 const HUB_LEASES_FILE: &str = "link/hub-provider-accounts.json";
+/// What earlier builds called [`HUB_LEASES_FILE`], newest first: while
+/// provider accounts were named credentials, and before that.
+const RETIRED_HUB_LEASES_FILES: [&str; 2] = ["link/hub-credentials.json", "link/hub-accounts.json"];
 const HUB_LEASES_LIMIT: usize = 256 * 1024;
 /// How long a request for a lease waits for the hub's answer.
 const LEASE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -402,6 +405,9 @@ impl HubLeases {
     /// manages the node now told in its current tenure. A list a newer build
     /// wrote is refused.
     pub(crate) fn open(root: &Path, managers: Managers) -> Result<Self, LinkError> {
+        for retired in RETIRED_HUB_LEASES_FILES {
+            adopt_retired(&root.join(retired), &root.join(HUB_LEASES_FILE));
+        }
         let file = PrivateFile::new(root.join(HUB_LEASES_FILE), HUB_LEASES_LIMIT)?;
         let mut assigned = match file.load() {
             Ok(snapshot) => match snapshot.data.as_deref() {

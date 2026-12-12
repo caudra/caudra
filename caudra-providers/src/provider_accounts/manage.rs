@@ -235,6 +235,15 @@ pub enum PoolChangeError {
         to: String,
         reason: String,
     },
+    /// Nodes a hub once gave `name` still hold it, so nothing was renamed.
+    #[error(
+        "{provider} account `{name}` cannot be taken off the nodes this hub gave it ({reason}), so nothing was renamed"
+    )]
+    LendingUnreleased {
+        provider: String,
+        name: String,
+        reason: String,
+    },
     /// A rename stopped after its first change. The next rename finishes it.
     #[error(
         "{provider} account `{from}` was not fully renamed to `{to}` ({source}). Rename it again to finish"
@@ -527,6 +536,16 @@ pub struct SignedOut {
 /// lending a hub keeps, which `caudra-serve` owns. Told of each rename once
 /// everything else moved.
 pub trait RenameFollower: Send + Sync {
+    /// Drops whatever still names `name`, which no provider account goes
+    /// by, before a rename gives the name to another one, so nothing kept
+    /// for an account of that name before reaches the renamed one.
+    fn release(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        name: &ProviderAccountName,
+    ) -> Result<(), Box<dyn StdError + Send + Sync>>;
+
     fn follow(
         &self,
         dir: &StateDir,
@@ -559,7 +578,8 @@ fn rename_follower() -> Option<Arc<dyn RenameFollower>> {
 /// `providers.toml` lists signed out, which a stored provider account with
 /// no entry of its own fills. Answers the revision after.
 ///
-/// A [`PendingRename`] on disk comes first, then the stored record, the
+/// What a hub still keeps under `to` for an account gone by that name is
+/// dropped first. A [`PendingRename`] on disk comes next, then the stored record, the
 /// `providers.toml` entry, the history the state database keeps, the pin,
 /// this process's conversations and `--account`, what a hub lends, and the
 /// history once more for turns that finished under the old name meanwhile;
@@ -631,6 +651,15 @@ fn rename_provider_account_with(
             provider: provider.to_owned(),
             name: to.to_string(),
         });
+    }
+    if let Some(follower) = rename_follower() {
+        follower.release(dir, provider, to).map_err(|reason| {
+            PoolChangeError::LendingUnreleased {
+                provider: provider.to_owned(),
+                name: to.to_string(),
+                reason: reason.to_string(),
+            }
+        })?;
     }
     begin_provider_account_rename(dir, &requested)?;
     finish_rename(dir, &mut file, locking, &requested, move_history)?;
@@ -1518,9 +1547,22 @@ mod tests {
 
         /// What a hub's lending would hear of each rename.
         #[derive(Default)]
-        struct Following(Mutex<Vec<(String, String, String)>>);
+        struct Following {
+            released: Mutex<Vec<String>>,
+            followed: Mutex<Vec<(String, String, String)>>,
+        }
 
         impl RenameFollower for Following {
+            fn release(
+                &self,
+                _: &StateDir,
+                _: &str,
+                name: &ProviderAccountName,
+            ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+                self.released.lock().unwrap().push(name.to_string());
+                Ok(())
+            }
+
             fn follow(
                 &self,
                 _: &StateDir,
@@ -1528,7 +1570,7 @@ mod tests {
                 from: &ProviderAccountName,
                 to: &ProviderAccountName,
             ) -> Result<(), Box<dyn StdError + Send + Sync>> {
-                self.0.lock().unwrap().push((
+                self.followed.lock().unwrap().push((
                     provider.to_owned(),
                     from.to_string(),
                     to.to_string(),
@@ -1632,8 +1674,9 @@ mod tests {
                         .map(|health| health.provider_account)
                         .collect();
                     assert_eq!(health, [RENAMED]);
+                    assert_eq!(*following.released.lock().unwrap(), [RENAMED]);
                     assert_eq!(
-                        *following.0.lock().unwrap(),
+                        *following.followed.lock().unwrap(),
                         [(PROVIDER.to_owned(), WORK.to_owned(), RENAMED.to_owned())]
                     );
                 },
