@@ -181,8 +181,6 @@ pub const HELD_INGRESS: &str =
 pub const NO_HUB: &str = "Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.";
 pub const NO_HUB_STATUS: &str =
     "The hub did not send its status. Update Caudra on the hub's machine";
-pub const NEEDS_SERVE: &str =
-    "Messaging needs the experimental serve switch too: set `serve = true` under [experimental]";
 const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 const DUPLICATE: &str = "The same text from this sender arrived within the last minute";
 pub const SUPERSEDED: &str = "A newer progress report on the same commission replaced it";
@@ -2263,26 +2261,21 @@ fn inbound_policy(policy: &StoredInboundPolicy) -> InboundPolicy {
 
 impl PeerHost {
     /// Starts messaging when the experiment is on. Fails when the state
-    /// directory cannot resolve, or when the web server experiment, which
-    /// runs the hub, is off.
+    /// directory cannot resolve.
     pub fn start(features: FeatureFlags) -> Result<Option<Self>, String> {
         if !features.enabled(Feature::AgentMessaging) {
             return Ok(None);
         }
-        Self::start_messaging(features).map(Some)
+        Self::start_messaging().map(Some)
     }
 
-    /// Starts messaging when that experiment is on, and otherwise, with the
-    /// web server experiment on, a host that takes no message and only knows
-    /// which sessions this process holds, so a take-over can reach them.
-    /// `None` with both off, or where that host cannot start; that failure
-    /// is only logged, since nothing the user asked for depends on it.
+    /// Starts messaging when that experiment is on, and otherwise a host that
+    /// takes no message and only knows which sessions this process holds, so a
+    /// take-over can reach them. `None` where that host cannot start; that
+    /// failure is only logged, since nothing the user asked for depends on it.
     pub fn start_listed(features: FeatureFlags) -> Result<Option<Self>, String> {
         if features.enabled(Feature::AgentMessaging) {
-            return Self::start_messaging(features).map(Some);
-        }
-        if !features.enabled(Feature::Serve) {
-            return Ok(None);
+            return Self::start_messaging().map(Some);
         }
         let listed = Self::new(process_bytes(), None);
         Ok(listed
@@ -2290,10 +2283,7 @@ impl PeerHost {
             .ok())
     }
 
-    fn start_messaging(features: FeatureFlags) -> Result<Self, String> {
-        if !features.enabled(Feature::Serve) {
-            return Err(NEEDS_SERVE.into());
-        }
+    fn start_messaging() -> Result<Self, String> {
         let state = StateDir::resolve().map_err(|error| error.to_string())?;
         Self::new(process_bytes(), Some(state))
     }
@@ -5768,8 +5758,8 @@ mod tests {
     use caudra_apps::meta::is_messaging_name;
     use caudra_apps::sessions::MAX_MESSAGE_BYTES;
     use caudra_config::{
-        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, Feature, FeatureFlags,
-        InboundPolicy, MessagingConfig,
+        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, FeatureFlags, InboundPolicy,
+        MessagingConfig,
     };
     use caudra_hooks::meta::INVALID_NAME;
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
@@ -5806,7 +5796,7 @@ mod tests {
         INVALID_HANDLE, INVALID_TARGET, INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD,
         MAX_HISTORY_PAGE, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
         MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
-        MessageKey, MessageObserver, NAME_COLLISION, NEEDS_SERVE, NO_HUB, NOT_HELD, NOT_RECORDED,
+        MessageKey, MessageObserver, NAME_COLLISION, NO_HUB, NOT_HELD, NOT_RECORDED,
         NOT_SUBSCRIBED, NameSource, NameTable, ObservedMessage, ObservedSender, ObservedThread,
         Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerCommand, PeerDecision,
         PeerDecisionResult, PeerDescriptor, PeerHistoryPage, PeerHost, PeerInfo, PeerSession,
@@ -6447,22 +6437,10 @@ mod tests {
         assert!(PeerHost::start(FeatureFlags::NONE).unwrap().is_none());
     }
 
-    #[test_case(PeerHost::start; "start")]
-    #[test_case(PeerHost::start_listed; "listed")]
-    fn messaging_needs_the_serve_experiment(
-        start: fn(FeatureFlags) -> Result<Option<PeerHost>, String>,
-    ) {
-        let features = FeatureFlags::NONE.with(Feature::AgentMessaging);
-        assert_eq!(start(features).err().as_deref(), Some(NEEDS_SERVE));
-    }
-
     #[test]
-    fn listing_needs_the_serve_or_messaging_experiment() {
-        assert!(
-            PeerHost::start_listed(FeatureFlags::NONE)
-                .unwrap()
-                .is_none()
-        );
+    fn listing_without_messaging_takes_no_message() {
+        let listed = PeerHost::start_listed(FeatureFlags::NONE).unwrap().unwrap();
+        assert!(!listed.messaging());
     }
 
     #[test]

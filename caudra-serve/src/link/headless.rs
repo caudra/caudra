@@ -144,7 +144,7 @@ pub enum NodeError {
     )]
     RemovedHub(String),
     #[error(
-        "a Caudra process on this machine uses its link key: caudra serve, caudra node, or a TUI with [experimental] serve on. Stop it, then run caudra link reset-key again"
+        "a Caudra process on this machine uses its link key: caudra serve, caudra node, or a TUI. Stop it, then run caudra link reset-key again"
     )]
     KeyInUse,
     #[error(
@@ -678,7 +678,6 @@ impl LinkedProcess {
                 stop.clone(),
                 Arc::clone(&changing),
                 cause.clone(),
-                None,
             ));
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));

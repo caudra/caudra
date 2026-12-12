@@ -295,7 +295,12 @@ test("a refused refresh as the vault opens keeps its reason after the list is re
 
 test("an API key login sends the key once, keeps it out of storage, and lists the saved credential", async () => {
   let listed = 0
+  let setupReads = 0
   const { sent, stored } = await mount(<HubCredentialsPage />, ({ path, method }) => {
+    if (path === "/api/setup") {
+      setupReads++
+      return Response.json({ model: { ready: true, model: "claude", provider: "anthropic", reason: null } })
+    }
     if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json(fleetReply(listed++ === 0 ? [] : FLEET))
     if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
     if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { credential: "work" }))
@@ -316,6 +321,7 @@ test("an API key login sends the key once, keeps it out of storage, and lists th
   expect(stored.some((entry) => entry.includes(API_KEY))).toBe(false)
   expect(document.body.innerHTML.includes(API_KEY)).toBe(false)
   expect(listed).toBe(2)
+  expect(setupReads).toBe(1)
 })
 
 test("a login and Refresh read again which credentials this hub uses, and a failed read says why", async () => {

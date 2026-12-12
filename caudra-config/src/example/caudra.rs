@@ -76,8 +76,7 @@ const WEB_ABOUT: &str = "How `webfetch` and `websearch` reach the web: the \
      to a listed target only from another one. Only the global caudra.toml may hold this table, \
      and a change applies at once.";
 const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, besides \
-     localhost and the addresses it listens on. The web server needs `serve = true` under \
-     [experimental]. Only the global caudra.toml may hold this table, \
+     localhost and the addresses it listens on. Only the global caudra.toml may hold this table, \
      and a change applies when the server starts.";
 const LINK_ABOUT: &str = "Which hubs a process links to from here: `caudra node` on a \
      machine of its own, or the TUI. What those hubs may do here is the machine's link limits, \

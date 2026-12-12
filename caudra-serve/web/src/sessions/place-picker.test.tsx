@@ -8,7 +8,7 @@ import type { LinkedNode } from "@/nodes/api"
 import type { Project, Worktree } from "@/projects/api"
 import PlacePicker from "#web/sessions/place-picker"
 import type { SessionPlace } from "@/sessions/place"
-import { createAppStore, NO_NEW_SESSIONS, StoreContext } from "@/store"
+import { createAppStore, NO_NEW_SESSIONS, StoreContext, type AppState } from "@/store"
 
 const NODE = testNodeId("node")
 const CLOSED = testNodeId("closed")
@@ -146,6 +146,17 @@ test.each([
 test("without a linked machine the picker asks for no machine", () => {
   const { container } = mountPicker([])
   expect(container.querySelector('select[aria-label="Machine"]')).toBeNull()
+})
+
+test("browsing a folder adds it on the chosen machine without changing layouts", async () => {
+  const { container, store, pick } = mountPicker()
+  const addProject = mock<AppState["addProject"]>(async () => true)
+  store.setState({ addProject, listFolders: async () => ({ path: ROOT, home: ROOT, roots: null, truncated: false, parent: null, folders: [], repository: false }) })
+  choose(container, "Machine", NODE)
+  await act(async () => [...container.querySelectorAll("button")].find(button => button.textContent === "Browse folders…")!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="folder-pick"]')!.click())
+  expect(addProject.mock.calls).toEqual([[ROOT, NODE, { git: false, keepLayout: true }]])
+  expect(pick.mock.calls).toEqual([[{ node: NODE, cwd: ROOT }]])
 })
 
 test("a machine of several processes offers the roots of each that starts sessions, and asks for no process", async () => {

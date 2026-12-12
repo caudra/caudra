@@ -246,6 +246,7 @@ pub(crate) struct LoginCodeReply {
 }
 
 pub(crate) struct AppState {
+    pub default_model: Option<crate::setup::DefaultModel>,
     pub host: Arc<dyn crate::AcpConnector>,
     pub mail: Option<Arc<MailIngress>>,
     pub auth: Arc<Auth>,
@@ -284,6 +285,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route_layer(middleware::from_fn(require_cli));
     let api = Router::new()
         .route(INFO_PATH, get(info))
+        .route(crate::setup::PATH, get(crate::setup::read))
         .route(
             crate::remote_images::PATH,
             post(crate::remote_images::fetch),

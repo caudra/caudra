@@ -1,22 +1,9 @@
 ---
 title: "Web server"
-description: "Start one Caudra web server per user with caudra serve (experimental)."
+description: "Start one Caudra web server per user with caudra serve."
 ---
 
-`caudra serve` starts your Caudra web server. It serves a small API and the [web UI](#web-ui).
-
-The web server is experimental and off by default.
-
-## Turn it on
-
-Set `serve = true` under `[experimental]` in the global `caudra.toml`:
-
-```toml
-[experimental]
-serve = true
-```
-
-Until then, `caudra serve` and `caudra serve pair` refuse to start and name the switch. Restart open TUIs after you turn it on, so that the server can show their [session status](#session-status) and [control their shared tabs](#link-a-tui). See [Experimental features](/docs/configuration/#experimental-features).
+`caudra serve` starts your Caudra web server. It serves the [web UI](#web-ui) and a small [API](#api).
 
 ## Start the server
 
@@ -24,20 +11,65 @@ Until then, `caudra serve` and `caudra serve pair` refuse to start and name the 
 caudra serve
 ```
 
+In a terminal, the server shows its address and the keys it takes:
+
+```text
+Caudra server ready · 0.3.0
+  Open      http://127.0.0.1:22837/#code=Hk3…
+            Opened in your browser
+  Bookmark  http://127.0.0.1:22837
+  The link signs in one browser, once, within 5 minutes.
+
+  o open in browser · p sign in another device · r restart · q quit
+```
+
+On a desktop, the server opens the **Open** link in your browser, and the browser signs in. Over SSH, or on Linux without an X or Wayland display, it opens nothing, so open the link yourself. From another computer, forward the port first with `ssh -L 22837:127.0.0.1:22837 <host>`, then open the link there. `--no-open` keeps the browser closed. **Bookmark** is the address without the sign-in code, for a browser that already signed in.
+
+On Linux and macOS, the server reads these keys from its terminal:
+
+| Key | Action |
+|---|---|
+| `o` | Open a fresh sign-in link in your browser, or print it when this machine has no desktop |
+| `p` | Print links and a QR code that sign in [another device](#another-device), as `caudra serve pair` does |
+| `r` | [Restart](#restarting) the server |
+| `q` | [Stop](#stopping) the server |
+
+`Ctrl+C` stops the server too, and so does closing its terminal. To keep it running without a terminal, [start it at login](#start-at-login).
+
+The block uses colour unless `NO_COLOR` is set. Output to a pipe or a file gets plain lines, and the server then opens no browser and reads no keys:
+
 ```text
 Caudra server ready
   Local  http://127.0.0.1:22837/#code=Hk3…
 ```
 
-Open the link within five minutes to sign in. The server runs until you press `Ctrl+C`, close its terminal, send it `SIGTERM` on Linux or macOS, or call [`POST /api/shutdown`](#api). `Ctrl+C` first asks whether to restart it, as [Restarting](#restarting) describes.
+When a server already runs, `caudra serve` prints a fresh sign-in link for it and opens the link on a desktop, as [One server per user](#one-server-per-user) describes.
+
+### The sign-in page
+
+A browser that is not signed in shows **Sign in to Caudra**, with two commands to copy. `caudra serve` on the server's machine gives that machine's browser a fresh link. `caudra serve pair`, run on the same machine, signs in [another device](#another-device), such as a phone. When a link was already used or has expired, the page says so. When the server does not answer, the page says that too, and **Try again** checks again once you start the server. [Signing in](#signing-in) describes how links and sign-ins work.
+
+### First run
+
+Once the browser signs in, [Home](#home) shows **Getting started** with three steps:
+
+1. **Add a project folder** opens a folder picker on the server's machine.
+2. **Connect a model provider** signs in to a provider or saves a key. When the default model already has a credential, or needs none, this step starts out done.
+3. **Start your first session** moves to the prompt box. Type what you want done and press Enter, as [Chat](#chat) describes.
+
+The list goes away once all three steps are done. **Hide** dismisses it in this browser.
+
+In the TUI, [`/web`](/docs/commands/) opens the web UI in your browser, and starts `caudra serve` in the background when no server runs. On a machine without a desktop, it shows the link and an `ssh -L` command that forwards the port.
 
 ### Start at login
 
-`caudra serve install` replaces a running server and installs a service that runs as your user at login. Linux uses `~/.config/systemd/user/caudra-serve.service`. To keep serving after logout, run `loginctl enable-linger "$USER"`. On macOS, launchd loads `~/Library/LaunchAgents/ai.caudra.serve.plist`. Both services restart after a failure. Run `caudra serve uninstall` to stop and remove the service. Service installation is unavailable on Windows.
+`caudra serve install` replaces a running server and installs a service that runs as your user at login. Linux uses `~/.config/systemd/user/caudra-serve.service`. To keep serving after logout, run `loginctl enable-linger "$USER"`. On macOS, launchd loads `~/Library/LaunchAgents/ai.caudra.serve.plist`. Both services restart after a failure.
+
+The service prints no sign-in link. Once the service is installed, `caudra serve install` tells you to run `caudra serve` to sign in, which finds the running server, prints a link, and opens it in your browser. It also prints how to check the service, such as `systemctl --user status caudra-serve.service` and `journalctl --user -u caudra-serve.service` on Linux, or `launchctl print gui/$(id -u)/ai.caudra.serve` on macOS. Run `caudra serve uninstall` to stop and remove the service. Service installation is unavailable on Windows.
 
 ## One server per user
 
-Each [state directory](/docs/configuration/#directory-layout) has at most one server. A lock file in it decides which process serves, and `serve.json` beside it tells clients where that server listens. On Linux and macOS the server also listens on a Unix socket, `serve/socket` in the same directory. Only your user may enter the `serve` directory, so no other user can connect to the socket. Run `caudra serve` again while a server runs and it prints a fresh sign-in link for that server and its process ID, then exits:
+Each [state directory](/docs/configuration/#directory-layout) has at most one server. A lock file in it decides which process serves, and `serve.json` beside it tells clients where that server listens. On Linux and macOS the server also listens on a Unix socket, `serve/socket` in the same directory. Only your user may enter the `serve` directory, so no other user can connect to the socket. Run `caudra serve` again while a server runs and it prints a fresh sign-in link for that server and its process ID, opens the link in your browser on a desktop unless you pass `--no-open`, then exits:
 
 ```text
 Caudra server already running
@@ -131,7 +163,7 @@ The first interface is the one a phone most likely reaches. Tailscale comes firs
 
 It asks the running server for a sign-in code, as a second `caudra serve` does, and every link carries that code. The code works once, so only the first device that opens one of the links signs in. Run `caudra serve pair` again for the next device. When no server runs, it says so and exits with code 1. When the server listens on loopback only, or has no address another device can reach, it prints the loopback link and, on standard error, why no other device reaches the server and how to restart it on another address.
 
-A server started on an address beyond loopback prints a line for each interface but loopback when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them. In a terminal, the first interface's QR code follows. A line then names `caudra serve pair` for another interface's code, and the plain HTTP warning ends the block. A server on loopback only prints its own link's QR code instead:
+A server started on an address beyond loopback prints a line for each interface but loopback when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them. In a terminal, the first interface's QR code follows. A line then names `caudra serve pair` for another interface's code, and the plain HTTP warning ends the block. On loopback only, the server shows no QR code, because no other device reaches it. Output to a pipe or a file gets the block without a QR code:
 
 ```text
 Caudra server ready
@@ -169,7 +201,7 @@ The browser's service worker shows alerts when a session needs input, finishes, 
 
 ## Web UI
 
-The experimental web UI has a sidebar for projects and sessions, [center tabs](#center-tabs) that hold the [chats](#chat) of your sessions, and a collapsible right panel. Drag the dividers to resize the sidebar and right panel. The page remembers the widths and selected panel for each session in this browser.
+The web UI has a sidebar for projects and sessions, [center tabs](#center-tabs) that hold the [chats](#chat) of your sessions, and a collapsible right panel. Drag the dividers to resize the sidebar and right panel. The page remembers the widths and selected panel for each session in this browser.
 
 Open **Credentials** from **Settings** or the command palette to see credential states, quota windows, and reset times. Once a node is paired, the dialog groups the credentials by machine: this server first, then each paired node it [manages](#manage-a-node). It asks at most four machines at a time. Each machine's quotas stay separate, and the dialog never adds subscriptions of two machines together. A node that is offline, that another server manages, or whose Caudra cannot link with this server's says so under its name, and the others still show. When a read fails, the dialog keeps the credentials it listed last for that machine and shows how long ago that was. The refresh button beside the title asks each managed node that is linked now, and this server, for new readings. Select a machine's name to open its **Credentials** page, or **Open Nodes** for the [Nodes](#linked-processes-experimental) page.
 
@@ -225,7 +257,7 @@ Search shortcuts work while typing, and `Mod+Shift+L` works in the file editor. 
 
 The **Search everything** button opens the same palette as `Mod+K`. Its session results favor recent and frequent visits, recorded as layout data in this browser. **In messages** searches saved conversations across projects. While the server is still indexing them, it shows **Indexing messages…** and searches again until indexing finishes. **Docs** shows the five best sections of the [built-in docs](#built-in-docs). **Files** searches names in the current worktree. Without one, **Projects** lists the Git checkouts whose names match the query, and choosing one picks it as the sidebar does. Start a query with `>` to find an action, such as **Open Devices**, **Theme: Dark**, or **Effects: Reduced**. Arrow keys select a result and Enter opens it. On a phone, the palette fills the screen.
 
-The page follows the server through its [event stream](#events). When the server stops, a banner says that it is unreachable, and it clears once the server answers again. Open tabs stay as they were behind the banner. A chat keeps its place, and terminals, editors, and panels stay open and reconnect once the server is back. A restarted server keeps the browser signed in. When the browser was signed out, the tabs give way to a request to open a fresh sign-in link.
+The page follows the server through its [event stream](#events). When the server stops, a banner says that it is unreachable, and it clears once the server answers again. Open tabs stay as they were behind the banner. A chat keeps its place, and terminals, editors, and panels stay open and reconnect once the server is back. A restarted server keeps the browser signed in. When the browser was signed out, the tabs give way to [the sign-in page](#the-sign-in-page).
 
 Every path outside `/api` and `/auth` loads the app, so a link such as `/sessions/<id>` opens it directly. The script and stylesheet files under `/assets/` carry a hash of their contents in their names, so browsers keep them for a year without asking again. The browser checks the page itself with the server on every load, so an upgraded server takes effect on the next reload. A missing file under `/assets/` gets `404 Not Found`, as does an unknown route under `/api` or `/auth`.
 
@@ -379,6 +411,8 @@ Home is the first tab of its pane in every layout, and each layout has exactly o
 
 The heading names the picked row, or **All projects**. When the row holds a single checkout, the branch follows the heading, with **Open board** for the [board](/docs/board/), **Open graph** for the commit graph, and **Open terminal**. Any other picked row gets **Open terminal** alone. **Search** opens the `Mod+K` palette.
 
+On a new server, **Getting started** lets you add a project folder, connect a model provider, and start your first session. If the default model already has a credential or needs none, its name appears beside the completed provider step. The checklist disappears when all three steps are done. **Hide** dismisses it in this browser.
+
 Below the heading, Home [starts a session](#chat) in a new tab and stays open. A row of buttons opens a **Terminal** or a **Browser tab** and makes a **Markdown** file, a **Spreadsheet**, a **Drawing**, or a **Text draft**, as **New tab** does. In a single checkout they open there, and elsewhere a button asks where first. Below 1024 pixels wide, the kinds of file share one **New file…** menu.
 
 These lists follow, each hidden while empty:
@@ -525,7 +559,7 @@ The app sends this message when the frame loads and when the theme changes. It c
 
 To fit its content, a render can call `parent.postMessage({type: "caudra:height", version: 1, height: 420}, "*")` on load and after content changes, for example from a `ResizeObserver` on its content wrapper. Send the content height in CSS pixels, without a minimum height based on the viewport. The app accepts only this exact shape, and only from that frame's window and opaque origin. It clamps finite positive heights to between 200 and 1200 pixels, and limits the displayed frame to 80% of the viewport height. A render that sends nothing stays at 360 pixels. Dragging the resize handle overrides automatic sizing until the frame reloads. The server injects no theme or resize script into a render.
 
-The `render` module of the `code` tool publishes HTML for charts, diagrams, mockups, and wide tables. It requires `[experimental] serve = true` and a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`. The module becomes unavailable when no capable client remains. The TUI card shows the title, byte count, and a link to a local sandboxed preview.
+The `render` module of the `code` tool publishes HTML for charts, diagrams, mockups, and wide tables. It requires a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`. The module becomes unavailable when no capable client remains. The TUI card shows the title, byte count, and a link to a local sandboxed preview.
 
 The agent calls `await render.html(html, { title })`. HTML is limited to 2 MiB. The result contains `media`, `url`, and `title`. `media.sha256` identifies the stored page, and `url` is `/api/n/self/media/<sha256>`. Pages allow scripts inside a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs. Fetch, WebSocket, and form submissions are blocked. Do not include secrets in a page.
 
@@ -563,7 +597,7 @@ Structured `Image` outputs use `source.sha256`. New generated `SavedImage` outpu
 
 ## Chat
 
-[Home](#home) and every **New session** tab start a session the same way. The button after **Start in** names the place, which is the tab's own place, else the picked sidebar row, else the focused chat's directory, else the checkout you worked in last. Click it to choose another: the machine, the project, then for a Git project an existing worktree or **Create a new worktree**. A new worktree can use a named branch and a base branch. Leaving those choices empty generates a branch from the current `HEAD`. **Advanced directory** accepts an absolute directory on the server. **Use this place** keeps the choice. Write the first prompt in the box below and press Enter or **New session**. The session starts and gets the prompt as its first message, on the server's default model. With the box empty, the chat opens without a prompt, so you can choose the model and modes in the composer first. Shift+Enter adds a line. The **New session** button in the sidebar, or in **Menu** at the end of the tab bar below 1024 pixels wide, opens a **New session** tab. A worktree created successfully stays available if starting its session fails.
+[Home](#home) and every **New session** tab start a session the same way. The button after **Start in** names the place, which is the tab's own place, else the picked sidebar row, else the focused chat's directory, else the checkout you worked in last. Click it to choose another: the machine, the project, then for a Git project an existing worktree or **Create a new worktree**. A new worktree can use a named branch and a base branch. Leaving those choices empty generates a branch from the current `HEAD`. **Use this place** keeps the choice. To use another folder, choose **Browse folders…**. Select a folder or type its path to add it as a project and start there. If the server needs a model credential, choose **Connect** before starting the session. Write the first prompt in the box below and press Enter or **New session**. The session starts and gets the prompt as its first message, on the server's default model. With the box empty, the chat opens without a prompt, so you can choose the model and modes in the composer first. Shift+Enter adds a line. The **New session** button in the sidebar, or in **Menu** at the end of the tab bar below 1024 pixels wide, opens a **New session** tab. A worktree created successfully stays available if starting its session fails.
 
 The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session. The page asks the server where it runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
 
@@ -597,7 +631,7 @@ Each open session shows what it does beside its name, as [Session status](#sessi
 
 The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access and `--auto` in Auto, over the mode a session saved. Global `always_yolo` and `always_auto` set the default, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
 
-The experimental timeline follows new output until you scroll away. **Jump to latest** shows how many new rows arrived while you were reading. Switching sessions restores their scroll positions within the tab. Long conversations render only nearby rows. On desktop, the turn numbers along the right edge jump to earlier prompts. `Mod+F` searches the loaded messages and tool titles. Enter moves to the next match, Shift+Enter moves back, and Escape closes search.
+The timeline follows new output until you scroll away. **Jump to latest** shows how many new rows arrived while you were reading. Switching sessions restores their scroll positions within the tab. Long conversations render only nearby rows. On desktop, the turn numbers along the right edge jump to earlier prompts. `Mod+F` searches the loaded messages and tool titles. Enter moves to the next match, Shift+Enter moves back, and Escape closes search.
 
 Prompts and replies render Markdown. Code blocks show syntax colors, the language in a corner, and buttons that wrap long lines and copy the code. With a mouse, the buttons appear when you point at the block or focus it. A shell call numbers the lines of its command and output when there is more than one. Selecting and copying leave the numbers out. Math between `$…$`, `$$…$$`, or `\(…\)`, or in a `\[…\]` that starts a line, renders locally with KaTeX. A price such as `$5` stays text. [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source. No renderer loads scripts or fonts from another server. Reasoning shows as a quiet line with its title and how long it took. Click or tap the line to read the text. While the model is still reasoning, the line says **Thinking** with a running clock, and the text shows its newest lines in a window that follows them. A running command's output shows in the same kind of window. Click or tap inside a window to scroll it. Scrolling up pauses it on what it showed. Scrolling back to its end, or **Resume**, follows the newest lines again.
 
@@ -633,7 +667,7 @@ The server opens a socket only for a page it served, as [API](#api) describes fo
 
 Open `/new?prompt=Review%20the%20tests` on the server to start a session with that text in its composer. You can edit the draft before sending it. If you send while offline, the message waits above the composer. Choose **Edit** to return it to the composer or **Cancel** to discard it. When the chat reconnects, it sends waiting messages in order with the [same message IDs](/docs/acp/#prompts-cancellation-and-steering) so a retry cannot run a prompt twice.
 
-The composer is part of the experimental web UI. It grows with the text and stays above the phone keyboard. Enter sends, Shift+Enter adds a line, and Escape closes a suggestion list. In an empty composer, ArrowUp recalls a prompt sent from this browser. ArrowUp and ArrowDown then move through that session's recent prompts. Editing the recalled text returns the arrow keys to normal.
+The composer grows with the text and stays above the phone keyboard. Enter sends, Shift+Enter adds a line, and Escape closes a suggestion list. In an empty composer, ArrowUp recalls a prompt sent from this browser. ArrowUp and ArrowDown then move through that session's recent prompts. Editing the recalled text returns the arrow keys to normal.
 
 Start with `/` to choose a command advertised by the session, including skills and MCP prompts. The list shows argument hints when the command supplies them. Type `@` to choose a listed session or a file inside the session's directory. A selected file becomes a chip and is sent as a resource link. The server reads the file as context when it accepts the prompt, and attaches a PDF to the prompt instead. Session mentions insert `@session:<id>` as a reference, not the session's transcript. File suggestions require a listed project and the server's quick-open endpoint.
 
@@ -1006,7 +1040,7 @@ Only a session in **Needs you** names its status at the end of its row. **Stoppi
 
 A session a TUI has open shows a terminal icon on its row, and its card reads **in terminal**. When that TUI runs on a linked node, the row reads **terminal on** and the node's label instead. A row shows an icon and a number for the subagents its session runs, and another for its running shell commands. The open session's row shows the same counts, so rows do not grow or shrink as subagents and commands start and end. Rest the pointer on a row for its card, which names the first three subagents, counts the rest, and counts the shell commands. Click a subagent's name in the card to open the session, scroll its chat to the call that started that subagent, and open the subagent's conversation. Click the count of shell commands to scroll to the newest one still running and open its card. On a wide screen, when that command runs in the background, the **Tasks** panel also opens at its task. The row's actions menu, which a touch screen opens with the button or by touching and holding the row, names up to eight subagents and counts the shell commands, and its items do the same. A subagent leaves the card and the menu when it finishes.
 
-The server learns what its own sessions do as they change. A TUI or `caudra node` [linked](#linked-processes-experimental) to it tells it what that process's sessions do as they change. A TUI that quits or is killed drops its **in terminal** mark, usually within about a second, since the server checks once a second which sessions a process holds while a page is open. A TUI tells the server of its own state directory only while `serve` is on under `[experimental]`. When `[link] auto_local` is off, or `/link off` turned linking off, a TUI or `caudra node` on Linux or macOS still opens a local-control link to that server over its socket. That link carries only which sessions the process holds, what they do, and requests to [move a session to the server](#take-over-a-session). The server takes a local-control link only from a process that uses its state directory. A TUI on Windows does not link to a local server, so its sessions show only **in terminal**.
+The server learns what its own sessions do as they change. A TUI or `caudra node` [linked](#linked-processes-experimental) to it tells it what that process's sessions do as they change. A TUI that quits or is killed drops its **in terminal** mark, usually within about a second, since the server checks once a second which sessions a process holds while a page is open. When `[link] auto_local` is off, or `/link off` turned linking off, a TUI or `caudra node` on Linux or macOS still opens a local-control link to that server over its socket. That link carries only which sessions the process holds, what they do, and requests to [move a session to the server](#take-over-a-session). The server takes a local-control link only from a process that uses its state directory. A TUI on Windows does not link to a local server, so its sessions show only **in terminal**.
 
 After the `snapshot`, the [event stream](#events) sends a `status` event for each session that changed. Each one is `{"session": "…", "state": …, "subagents": […], "more": 0, "holder": "server"}`. `state` is `"working"`, `"idle"`, `"done"`, `"error"`, `{"blocked": "permission"}`, `{"blocked": "question"}`, `{"blocked": "auth"}`, `{"blocked": "plan"}`, or `null` where the holder does not say. A session reads `"working"` while a turn runs. After the turn ends, it reads `"working"` while its subagents or shell commands run, background ones included. `holder` is `"server"` or `"terminal"`, and `null` once the session is open nowhere. A session the server closed that has not stopped yet also has `"stopping": true`. Each event also names its `node`, `"self"` for the server's own sessions. `shells` counts the shell commands the session runs, background ones included. `running_shells` lists the newest 8 of them, oldest first, each as `{"call_id": "…", "started_at_ms": …}` with the tool call that started it and when it started in Unix milliseconds, plus `"subagent"` when the call is in a subagent's conversation and `"task"` when the command runs as a background task. `started_at_ms` is 0 or absent where the holder does not say. Each of `subagents` is `{"id": "…", "name": "…", "started_at_ms": …}`, plus `"background"` with whether it runs in the background, where the holder says. An event has no `shells` where the holder does not say, such as a linked process too old to tell, and no `running_shells` where the holder lists none. A session of a [linked process](#linked-processes-experimental) has `held_by` as `{"node": "…", "instance": "…", "kind": "tui", "pid": …, "tenure": …}`, where `kind` is `"tui"`, `"headless"`, or `"server"`, and its `holder` is `"terminal"` for a TUI and `"server"` otherwise. `tenure` rises each time another process behind the same instance takes the session over, as another TUI of a `caudra node` does. Once that process's link ends, its sessions stay listed with `"offline": true`, since they may still run there.
 
@@ -1044,7 +1078,7 @@ Closing a terminal hangs up on its shell and everything the shell started, and k
 
 On Linux and macOS, each terminal runs in a small holder process and keeps running when the server stops. The next server on the same [state directory](/docs/configuration/#directory-layout) takes it back under the same id, shows its screen again from the last 2 MiB of output, and sends it your input again. That output starts outside any escape sequence, and the terminal first gets back the modes set before it, such as the alternate screen of a full-screen program, mouse reporting, and bracketed paste. A new terminal never reuses an id. Terminals keep running through a [restart](#restarting), `caudra serve --replace`, a stop by `SIGTERM`, `SIGHUP`, or [`POST /api/shutdown`](#api), a crash, and `kill -9`. Under systemd, a [login service](#start-at-login) starts the holders in a scope of their own, so they keep running when the service restarts or stops. When `systemd-run` is missing or fails, the server logs a warning, and those terminals end with the service. `caudra node` keeps its terminals the same way.
 
-`Ctrl+C` on `caudra serve` or `caudra node`, and `caudra serve uninstall`, stop on purpose. When they run in the foreground of a terminal, they ask `Keep 2 terminals running? [Y/n]`, counting the terminals whose shells still run, and Enter keeps them. Without a terminal to ask in, such as in a script or a background job, they close those terminals. A server that starts while the question waits takes the terminals over, and the answer then closes none of them. On `caudra serve`, `Ctrl+C` asks this only after you answer `n` to the [restart question](#restarting). A restart keeps every terminal without asking.
+`Ctrl+C` or `q` on `caudra serve`, `Ctrl+C` on `caudra node`, and `caudra serve uninstall` stop on purpose. When they run in the foreground of a terminal, they ask `Keep 2 terminals running? [Y/n]`, counting the terminals whose shells still run, and Enter keeps them. Without a terminal to ask in, such as in a script or a background job, they close those terminals. A server that starts while the question waits takes the terminals over, and the answer then closes none of them. A [restart](#restarting) keeps every terminal without asking.
 
 A shell that exits while no server runs keeps its exit status for up to 24 hours, so the next server shows its tab as **Exited**. A file that a program asked to [open](#open-files-from-a-terminal) while no server ran does not open after the restart. The holders keep their sockets and logs in `serve/terminals/` in the state directory, or `serve/node-terminals/` for `caudra node`. A holder deletes its log when it ends normally and keeps it after an error, and the next server deletes kept logs after 7 days. When a holder cannot start, the terminal runs inside the server and ends with it. When a holder starts but the server cannot connect to it, the server closes the holder and the terminal does not open. One server or `caudra node` at a time uses the holders of a state directory. Another `caudra node` on the same state directory logs a warning and runs its terminals inside itself, so they end when it stops. On Windows, stopping the server closes every terminal.
 
@@ -1076,7 +1110,7 @@ A file inside a listed [project or worktree](#projects-and-worktrees) opens in t
 
 ## Built-in browser (experimental)
 
-The server runs Chromium for its projects, shared by you and the agent. One browser runs per [profile](#browser-profiles), and each project uses one profile. The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, saves screenshots, and can hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, even when the TUI is linked to a hub, and otherwise the module says to start `caudra serve`.
+The server runs Chromium for its projects, shared by you and the agent. One browser runs per [profile](#browser-profiles), and each project uses one profile. The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, saves screenshots, and can hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, even when the TUI is linked to a hub, and otherwise the module says to start `caudra serve`.
 
 Each page of the project's browser has a [center tab](#center-tabs). A page that no layout shows gets a tab while the project, one of its worktrees, or **All projects** is picked. **New browser tab** in the **New tab** menu opens a page in the browser of the session's project, and first adds the session's directory as a project when it is not one. With no session open and no project picked, **New browser tab in…** lists every machine's projects to open it in.
 
@@ -1304,7 +1338,7 @@ Scrolling the copy moves it at once, and the viewer then sends the new position 
 
 The frame and its resources are under `/f/<node>/` and need no device token. The frame URL holds a ticket that works once, within 30 seconds. Each resource URL holds the viewer's capability and the number of a URL that the copy uses. The capability is a random 128-bit ID that stops working when the viewer closes.
 
-## Linked processes (experimental)
+## Linked processes {#linked-processes-experimental}
 
 Another Caudra process can link to the server, which then shows that process's sessions, projects, files, and terminals in the web UI as it shows its own. A TUI serves only its sessions. On the server's machine the server itself serves the terminals, browser, workbench, and settings, and on another machine `caudra node` does. Processes using the same state directory share one node identity and one node id, such as `node_38phrs88j1p40fz73ewyzqpehv`. Caudra makes the id from the node's link key, so a new key means a new id. The server and the commands still accept the 43-character ids of earlier versions and read them as the new id. Each process has a separate instance. The API reaches the node under `/api/n/<id>/` and `/api/acp?node=<id>`. A machine pairs once. A process on this machine that uses the server's state directory links without pairing, and **Nodes** counts it on the server's own card.
 
@@ -1389,8 +1423,6 @@ Caudra node ready
 Linked to hub box
 ```
 
-Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
-
 The node serves each hub its sessions, projects, files, search, terminals, and browser. A hub starts sessions, adds projects, opens terminals, and opens `file:` URLs only under the node's roots. These are the roots of its [link limits](#link-limits). Each `--root` replaces the machine's own roots for that process, and when no roots are set, the directory `caudra node` starts in is the root. The node resolves each path, symlinks included, before it checks it, so neither `..` nor a symlink leads out. DevTools does not open for a hub, since it can read any file. A session that a hub starts or changes runs in at most the limits' `max_permission_mode`, which is `auto` by default. A hub that asks for more gets an error with the reason, and `caudra serve --yolo` on the hub never raises it. With `allow_new_sessions` off, a hub reaches only the sessions the node already runs. A service that the limits leave out answers `403` with `{"error": "This machine does not serve it to hubs: its link limits leave out terminal"}`, naming the service.
 
 When a link drops, the node dials again. It waits up to half a second before the first try, and up to twice as long after each try that fails, at most 30 seconds. Each wait falls at random in the upper half of that limit, so that many nodes do not dial at once. The link sends nothing again, so a prompt or terminal input in flight when it dropped is lost. A hub that answers with an HTTP error, such as `503` while it cannot link, gets the same retries, and the node prints what the hub said. A hub that revoked or removed the node finishes the handshake, which proves the node's keys, and then tells the node. The node notes that hub as revoked or removed and stops dialing it. A new invitation from a hub that removed the node pairs them again. A hub that does not know the node's keys drops the handshake without a reply, so nobody can learn which nodes it knows. A dropped handshake gets the same retries as a lost link, so a network fault never unpairs a node. `caudra node` exits once every hub it paired with has revoked it or was removed. With `[link] auto_local`, which is on by default, it also links to a `caudra serve` of its own state on this machine through that server's socket, and waits for one while none runs.
@@ -1404,7 +1436,7 @@ caudra link reset-key [--yes]
 
 `caudra node --invitation-file <file>` pairs and serves in one command. It reads the pairing URL from the file, which keeps the URL out of the process list that other users of the machine can read. When this machine already paired with that hub, and the hub has neither revoked nor removed it, the node skips pairing, so the same command works after a restart. Otherwise it pairs as `caudra link <url>` does and then serves. When pairing fails, it exits with code 1 and says so. An invitation that another node used or that expired fails this way, so ask the hub for a new one.
 
-`caudra node` runs without a terminal, such as under systemd. Set `serve = true` under `[experimental]` in `caudra.toml`. Set `auto_local = false` under `[link]` unless this machine also runs `caudra serve`, or the node dials that server too and waits for one. Keep the state directory private, as described below. The node prints `Caudra node ready` once it starts, and stops on `SIGINT` or `SIGTERM`.
+`caudra node` runs without a terminal, such as under systemd. Set `auto_local = false` under `[link]` unless this machine also runs `caudra serve`, or the node dials that server too and waits for one. Keep the state directory private, as described below. The node prints `Caudra node ready` once it starts, and stops on `SIGINT` or `SIGTERM`.
 
 `caudra link whoami` prints this machine's node id, which `GET /api/nodes` on a hub lists as `id`. `--json` prints `{"node_id": "…"}`. A machine without a link key fails with code 1, and the command makes no key.
 
@@ -1717,7 +1749,7 @@ The browser runs the change, and the server keeps no record of it. The browser t
 
 ### Link a TUI
 
-With the serve experiment enabled, a TUI on Linux or macOS links at startup to the [`caudra node`](#run-a-node) of its state directory, and to the server of that state directory on this machine when `[link] auto_local` is on. A TUI never dials a paired hub itself. The node shows its paired hubs the TUI's sessions beside its own, sends each request for one to the TUI, and reaches the TUI's folders while the TUI runs. While no node runs, the TUI reaches no paired hub. It checks for a node every 2 seconds without printing anything, and links once one starts. `[link] hubs` chooses the hubs of `caudra node`. A TUI on Windows links to no hub, and sends [agent messaging](/docs/messaging/) mail to its hub directly. A storage refusal leaves the TUI usable without linking and shows one warning with the same reason and remedy as `caudra node`.
+A TUI on Linux or macOS links at startup to the [`caudra node`](#run-a-node) of its state directory, and to the server of that state directory on this machine when `[link] auto_local` is on. A TUI never dials a paired hub itself. The node shows its paired hubs the TUI's sessions beside its own, sends each request for one to the TUI, and reaches the TUI's folders while the TUI runs. While no node runs, the TUI reaches no paired hub. It checks for a node every 2 seconds without printing anything, and links once one starts. `[link] hubs` chooses the hubs of `caudra node`. A TUI on Windows links to no hub, and sends [agent messaging](/docs/messaging/) mail to its hub directly. A storage refusal leaves the TUI usable without linking and shows one warning with the same reason and remedy as `caudra node`.
 
 The node takes a TUI's link over its socket when the process on the other end runs as your user and proves the key in the state directory. Any process of your user that can read the state directory can therefore link to the node as a TUI, and through it announce sessions to paired hubs, lease what the managing hub lends, and send mail. The same process could link to those hubs directly with that key, so the state directory is the trust boundary for both. Keep it private, as [Run a node](#run-a-node) describes.
 
@@ -1761,7 +1793,7 @@ caudra --attach <node>/<session>
 | `/move-to-server` | Move this tab's session to the server once its turn ends, then open it again in a remote tab. See [Move a session to the server](#take-over-a-session) |
 | `/move-to-server now` | The same, but stop the turn at once |
 
-`<node>` is the id of the node that runs the session, as `caudra serve nodes list` prints it. For the server's own sessions, and for a TUI that shares the server's state directory, it is the server's id, the first field that `caudra link list` prints. `<session>` is the session's id. `caudra --attach` opens a remote tab for each address and can be repeated. Attaching needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features) and the server running on this machine with this state directory. A private tab cannot be attached.
+`<node>` is the id of the node that runs the session, as `caudra serve nodes list` prints it. For the server's own sessions, and for a TUI that shares the server's state directory, it is the server's id, the first field that `caudra link list` prints. `<session>` is the session's id. `caudra --attach` opens a remote tab for each address and can be repeated. Attaching needs the server running on this machine with this state directory. A private tab cannot be attached.
 
 `/attach` without an address asks the server which sessions this TUI may attach to, and opens **Attach a session** with the answer. The picker groups the sessions under the label of the machine that runs them, and shows each session's title and state, such as `Working` or `Waiting for permission`. Type to filter by label, title, or address, then press Enter to open the selected session. The list leaves out private sessions, the sessions this TUI runs itself, sessions whose process paused remote control with `/link pause`, and the sessions of a node the server does not grant the [`sessions` scope](#node-scopes). When the server does not answer, the tab flashes `Could not list sessions to attach to` with the reason. While you type `/attach <prefix>`, the command palette completes `<node>/<session>` from the same list.
 
@@ -1793,7 +1825,7 @@ A session of a linked node shows the node's label in its sidebar row, in its tab
 
 Once a node is paired, the list of projects groups them by machine: **This machine** first, then each node under its label, with each repository's worktrees under its project. The page lists a node's projects while the node is linked, and lists them again when it links. The button beside a node's label opens the folder browser on that node, which lists only folders inside the node's roots. The node refuses any other path, and the browser says why. While a node is offline or has paused control, its label says so, and its projects stay listed with their buttons greyed out. A revoked node leaves the list.
 
-**New session** asks for the machine. A machine whose processes have all paused control or allow no new sessions is greyed out with the reason. The node picks which of its processes starts the session. The **Project** list holds that machine's projects and shared roots. **Advanced directory** takes an absolute directory inside its roots. A TUI can create a native tab only in its current directory. It refuses another directory rather than starting a headless session.
+**New session** asks for the machine. A machine whose processes have all paused control or allow no new sessions is greyed out with the reason. The node picks which of its processes starts the session. The **Project** list holds that machine's projects and shared roots. **Browse folders…** opens the folder picker on that machine. A TUI can create a native tab only in its current directory. It refuses another directory rather than starting a headless session.
 
 A new TUI tab uses the process's current model. Selecting that model explicitly works too. A different model is refused before the tab opens, with `kind: "tui_model"` and the current model in the error data. Open the tab first, then switch models. Per-tab model selection at creation and independent tab directories are not available yet. A fork opens a native tab and keeps its draft. Closing a linked view leaves the TUI session running.
 
@@ -1988,7 +2020,7 @@ A rename needs the session closed. While a process has it open, the server inclu
 
 ## Stopping
 
-`Ctrl+C`, `SIGTERM`, `SIGHUP` (which closing the terminal sends), and `POST /api/shutdown` run the same stop. In a terminal, `Ctrl+C` first asks whether to [restart](#restarting). Windows has no `SIGTERM` or `SIGHUP`, so there the server stops on `Ctrl+C`, when you close its console window, or on the API call. The server stops accepting connections, removes `serve.json` while it still names this process, removes its socket, closes its port, gives open connections up to one second to finish, closes every chat and terminal socket, stops the sessions, lets go of the lock, and prints `Caudra server stopped` when its terminal is still open. While the sessions stop, the server closes the terminals that end with it, as [Terminals](#terminals) describes, and then finishes a worktree still being created or removed, which can take up to 12 minutes, and past a second it prints that it is finishing it. It starts no other creation or removal meanwhile. The `Ctrl+C` that stops the server, or on Linux and macOS a closed terminal, does not reach the git that does the work, or the hooks it runs. Press `Ctrl+C`, or send another stop signal, to stop without waiting. The server then kills that git and its hooks, and leaves the worktree as they left it. A hook that detaches into a session or process group of its own keeps running. What else the server is still doing, such as asking the TUIs what they do, then gets 3 seconds to finish, and the sessions get 10 seconds more to stop. In these cases the server prints which one happened, keeps the lock, and exits with an error:
+`Ctrl+C`, `q` in the server's terminal, `SIGTERM`, `SIGHUP` (which closing the terminal sends), and `POST /api/shutdown` run the same stop. Windows has no `SIGTERM` or `SIGHUP`, so there the server stops on `Ctrl+C`, when you close its console window, or on the API call. The server stops accepting connections, removes `serve.json` while it still names this process, removes its socket, closes its port, gives open connections up to one second to finish, closes every chat and terminal socket, stops the sessions, lets go of the lock, and prints `Caudra server stopped` when its terminal is still open. While the sessions stop, the server closes the terminals that end with it, as [Terminals](#terminals) describes, and then finishes a worktree still being created or removed, which can take up to 12 minutes, and past a second it prints that it is finishing it. It starts no other creation or removal meanwhile. The `Ctrl+C` that stops the server, or on Linux and macOS a closed terminal, does not reach the git that does the work, or the hooks it runs. Press `Ctrl+C`, or send another stop signal, to stop without waiting. The server then kills that git and its hooks, and leaves the worktree as they left it. A hook that detaches into a session or process group of its own keeps running. What else the server is still doing, such as asking the TUIs what they do, then gets 3 seconds to finish, and the sessions get 10 seconds more to stop. In these cases the server prints which one happened, keeps the lock, and exits with an error:
 
 - A worktree change, or a git it ran that outlived its time limit, is still running.
 - The server's other work is still running after its 3 seconds.
@@ -2005,11 +2037,11 @@ A restart stops the server as [Stopping](#stopping) describes, prints `Caudra se
 
 Three things restart the server:
 
-- `Ctrl+C` in its terminal asks `Restart the server once it stops? [Y/n]`. Enter restarts, and `n` only stops. A second `Ctrl+C` while the question waits stops without a restart. Without a terminal to ask in, `Ctrl+C` only stops.
+- `r` in its terminal, on Linux and macOS.
 - `caudra serve restart` asks the running server to restart, waits up to 60 seconds for the new server to answer, and prints its process ID and version. The server restarts itself, so the command may end with the terminal it ran in, which suits agents and scripts. It exits with an error when no server runs, the server refuses, or no new server answers in time.
 - **Restart server…** in the web UI's Settings menu or command palette asks first, then calls [`POST /api/restart`](#api).
 
-`SIGTERM`, `SIGHUP`, and `POST /api/shutdown` never restart. Before it stops for a restart, the server runs its binary with `--version`. When that fails or takes more than 5 seconds, the server refuses the restart and keeps serving. After `Ctrl+C` it prints why, the API answers `409 Conflict`, and `caudra serve restart` prints why and exits with an error. A stop that ends with an error still restarts, after printing the error. On Linux, when the binary cannot start after the stop, the process starts the binary it ran from instead, so the server comes back on the old version.
+`Ctrl+C`, `q`, `SIGTERM`, `SIGHUP`, and `POST /api/shutdown` never restart. Before it stops for a restart, the server runs its binary with `--version`. When that fails or takes more than 5 seconds, the server refuses the restart and keeps serving. After `r` it prints why, the API answers `409 Conflict`, and `caudra serve restart` prints why and exits with an error. A stop that ends with an error still restarts, after printing the error. On Linux, when the binary cannot start after the stop, the process starts the binary it ran from instead, so the server comes back on the old version.
 
 ## While the server runs
 

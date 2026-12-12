@@ -9,26 +9,24 @@ Messaging works in the TUI, the sessions that `caudra serve` and `caudra node` r
 
 A [hook](/docs/hooks/#events) can react to messages too. Its `message_received` event fires when a message reaches its session, and the model still receives the message. A hook sends nothing itself. It asks its session for a turn, and the model sends.
 
-Messaging is off by default. It needs the `serve` switch too. Enable both in the **global** `caudra.toml` of each machine and restart each participating Caudra process:
+Messaging is off by default. Enable it in the **global** `caudra.toml` of each machine and restart each participating Caudra process:
 
 ```toml
 [experimental]
 agent_messaging = true
-serve = true
 
 [agent.messaging]
 inbound = "auto"
 ```
 
-With `agent_messaging` on and `serve` off, a TUI starts without messaging and warns that it needs `serve = true`. A TUI started with `--name`, `--topic`, `--receive-broadcasts`, or `--group` does not start. A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
+A TUI started with `--name`, `--topic`, `--receive-broadcasts`, or `--group` does not start. A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
 
 ## Check your setup
 
-Run `caudra message check` on each machine to see what messaging needs there. It runs with the switches off too, so it can tell you to turn them on. Each line starts with `ok`, `note`, `warning`, or `error`, and a line that fails says how to fix it. The command exits with a nonzero code when any line is an error.
+Run `caudra message check` on each machine to see what messaging needs there. It runs with the switch off too, so it can tell you to turn it on. Each line starts with `ok`, `note`, `warning`, or `error`, and a line that fails says how to fix it. The command exits with a nonzero code when any line is an error.
 
 ```text
 ok: Agent messaging is on
-ok: The serve switch is on
 ok: This machine's link carries mail
 ok: Hub: paired hub studio
 ok: Agent @release: wakes on mail
@@ -37,7 +35,7 @@ warning: No decision engine is configured, so messages are delivered unscreened.
 
 It checks these, in order:
 
-- The `agent_messaging` and `serve` switches.
+- The `agent_messaging` switch.
 - Whether the [link limits](/docs/serve/#link-limits) serve `mail`.
 - The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
 - Whether the hub's owner paused mail.
@@ -388,7 +386,7 @@ In the [web UI](/docs/serve/#commissions-experimental), **Watch** on a commissio
 
 #### Watch from the TUI
 
-In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs `[experimental] serve` and this TUI on the hub's machine, sharing the server's state directory. From another machine, watch the commission in the web UI.
+In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs this TUI on the hub's machine, sharing the server's state directory. From another machine, watch the commission in the web UI.
 
 A fixed header above the transcript names the assignee, its machine, and the commission, and marks what follows as untrusted agent output. The TUI shows the assignee's whole session, so the header says so, and dividers mark where work on the commission starts and stops. When the view cannot open, the tab that asked says why: no attempt claimed the commission yet, the assignee's machine is offline, the session is private, paused, or closed, or the assignee's machine runs a Caudra that cannot open a session read-only. Closing the view leaves the work running.
 
@@ -641,7 +639,6 @@ Start with `caudra message check` on the machine that has the problem, then look
 | What you see | What to do |
 |---|---|
 | `Messaging needs a running hub` | Start `caudra serve` on this machine, or pair it with a hub using `caudra link` |
-| `Messaging needs the experimental serve switch too` | Set `serve = true` under `[experimental]` in the global `caudra.toml`, and restart |
 | `This machine links to several hubs` | Name the hub that holds this machine's mail with `[link] mail_hub` |
 | Mail to a persistent agent stays `queued` | Its machine is not linked or paused, more than one process there could open the conversation, the agent is paused or disabled, or it spent a budget. The inbox and `/peers` say which |
 | `The hub's owner paused mail` | Run `caudra message resume` on the hub's machine |

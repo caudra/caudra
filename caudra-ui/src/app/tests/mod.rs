@@ -1344,7 +1344,6 @@ fn linked_app() -> App {
     use crate::components::link_modal::tests::status;
 
     let mut app = test_app();
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
     app.set_link_status(Some(status()));
     app
 }

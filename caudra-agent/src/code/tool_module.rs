@@ -291,7 +291,7 @@ pub static RENDER_DOC: ModuleDoc = ModuleDoc {
     ],
     namespace: RENDER_MODULE,
     summary: "`render`: HTML pages shown to the user in this chat; charts, plots, diagrams, dashboards, mockups, wide tables",
-    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires experimental.serve and the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.\n\
+    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.\n\
 Before you reply with a chart or mockup, check it with `render.screenshot`, which saves a PNG of the page for `view_image` to show you.",
     members: &[
         MemberDoc {
@@ -2491,7 +2491,7 @@ impl ToolModule {
     }
 
     pub fn browser(ctx: &ToolContext) -> Self {
-        match browser::unavailable(ctx) {
+        match browser::unavailable() {
             None => Self::of(ctx, &BROWSER, browser::UNAVAILABLE, true),
             Some(reason) => Self {
                 backing: &BROWSER,

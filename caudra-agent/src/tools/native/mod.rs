@@ -150,21 +150,17 @@ fn entries(
             ToolEffect::ReadOnly,
             view_image::DESCRIPTION,
         ),
+        entry(
+            html_render::HtmlRender,
+            ToolEffect::Isolated,
+            html_render::DESCRIPTION,
+        ),
+        entry(
+            browser::BrowserTool,
+            ToolEffect::Mutating,
+            browser::DESCRIPTION,
+        ),
     ];
-    if features.enabled(Feature::Serve) {
-        entries.extend([
-            entry(
-                html_render::HtmlRender,
-                ToolEffect::Isolated,
-                html_render::DESCRIPTION,
-            ),
-            entry(
-                browser::BrowserTool,
-                ToolEffect::Mutating,
-                browser::DESCRIPTION,
-            ),
-        ]);
-    }
     if features.enabled(Feature::Graphs) {
         entries.push(entry(
             graph::GraphTool,

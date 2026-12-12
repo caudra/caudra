@@ -32,7 +32,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 12
+version = 13
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -71,10 +71,6 @@ version = 12
 # Turn on hooks.
 # Type: bool.
 # hooks = false
-
-# Turn on `caudra serve` and its web UI.
-# Type: bool.
-# serve = false
 
 # Turn on `caudra connect` and its relay tunnel.
 # Type: bool.
@@ -1536,9 +1532,8 @@ version = 12
 
 [serve]
 # More names and page origins `caudra serve` answers, besides localhost and the
-# addresses it listens on. The web server needs `serve = true` under
-# [experimental]. Only the global caudra.toml may hold this table, and a change
-# applies when the server starts.
+# addresses it listens on. Only the global caudra.toml may hold this table, and
+# a change applies when the server starts.
 
 # More host names the web server answers to on any port, besides localhost and
 # the addresses it listens on, such as a Tailscale MagicDNS name

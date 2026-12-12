@@ -36,6 +36,9 @@ const SHOW_ENV: &str = "show-environment";
 const ID: &str = "id";
 const UID: &str = "-u";
 const RELOAD: &str = "daemon-reload";
+const INSTALLED: &str = "The Caudra server now starts when you log in.";
+const SIGN_IN: &str = "Run `caudra serve` to sign in. It finds the running server, prints a sign-in link, and opens it in your browser.";
+const UNINSTALL: &str = "Remove the service with `caudra serve uninstall`.";
 const LINGER: &str = "To keep serving after logout, run loginctl enable-linger \"$USER\".";
 
 enum Manager {
@@ -181,6 +184,15 @@ impl Service {
                 format!("Check the service with `launchctl print gui/$(id -u)/{name}`.")
             }
         }
+    }
+
+    /// What to do once the service is installed: sign in, check on it, or
+    /// remove it.
+    pub(super) fn installed_help(&self) -> String {
+        format!(
+            "{INSTALLED}\n{SIGN_IN}\n{}\n{UNINSTALL}",
+            self.startup_help()
+        )
     }
 
     fn unload_agent(&self, domain: &str) -> Result<()> {
