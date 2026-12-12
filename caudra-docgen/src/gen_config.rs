@@ -413,14 +413,14 @@ fn write_update_check_section(out: &mut String) {
     writeln!(
         out,
         "Click the banner's text or run `/update` to install the release. \
-         Caudra asks first, then stops every session, runs the installer in \
-         the terminal, and restarts on the same tabs with the flags it was \
-         started with. Work that was running is interrupted, and \
+         After you confirm, Caudra stops every session, installs the release, \
+         and restarts with the same tabs and flags. The update interrupts \
+         running work, and \
          `agent.resume_interrupted` decides whether it resumes. If nothing is \
-         installed, the sessions reopen with a warning. An `--ephemeral` run, \
-         and Windows, where the install finishes after Caudra exits, exit \
-         instead of restarting. A Homebrew, Nix, or Cargo installation is \
-         updated through its package manager instead.\n"
+         installed, the sessions reopen with a warning. With `--ephemeral`, \
+         Caudra exits instead of restarting. Run `caudra rollback` to restore \
+         the previous binary and licenses. If you installed Caudra with \
+         Homebrew, Nix, or Cargo, use that package manager instead.\n"
     )
     .unwrap();
     writeln!(
