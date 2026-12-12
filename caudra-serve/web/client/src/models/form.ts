@@ -53,6 +53,10 @@ export const LENT_NAME_TAKEN = "The hub lends a model by this name. Choose anoth
 export const NEW_NAME = "New name"
 export const renameTitle = (name: string) => `Rename ${name}`
 export const RENAME_DETAIL = "Its saved key moves to the new name. If it is in use, it stays in use."
+export const nodesFollow = (nodes: number) =>
+  nodes === 1
+    ? "1 node borrows this model from this hub. It keeps the model under the new name, in use if it was."
+    : `${nodes} nodes borrow this model from this hub. They keep the model under the new name, in use where it was.`
 export const MODEL_EMPTY = "Enter the model's name."
 export const URL_EMPTY = "Enter the address its API answers at."
 export const URL_INVALID = "Use an http:// or https:// address with no user name, password, query, or fragment."

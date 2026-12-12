@@ -47,6 +47,8 @@ export const endpointSchema = z.object({
   source: endpointSourceSchema,
   /** Why the endpoint does not resolve, so nothing can use it. */
   problem: z.string().nullable(),
+  /** On a hub, the nodes that borrow this endpoint of its own, absent while none do. */
+  lent_to: z.array(z.string()).optional(),
 })
 export type Endpoint = z.infer<typeof endpointSchema>
 

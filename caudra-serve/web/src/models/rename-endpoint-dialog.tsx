@@ -9,7 +9,7 @@ import { DialogHelpTitle } from "#web/docs/help-button"
 import { CLASS_HELP } from "#web/models/endpoint-dialog"
 import type { NodeModels } from "@/headless/use-models"
 import type { ClassReply, ModelClass } from "@/models/api"
-import { NEW_NAME, RENAME_DETAIL, renameProblem, renameTitle } from "@/models/form"
+import { NEW_NAME, nodesFollow, RENAME_DETAIL, renameProblem, renameTitle } from "@/models/form"
 
 export const RENAME = "Rename"
 export const CANCEL = "Cancel"
@@ -22,6 +22,7 @@ export function RenameEndpointDialog({ kind, reply, from, models, close }: { kin
   const typed = name.trim()
   const problem = renameProblem(typed, from, reply.endpoints)
   const ready = !models.busy && problem === null && typed !== from
+  const lent = reply.endpoints.find((endpoint) => endpoint.source === "own" && endpoint.name === from)?.lent_to?.length ?? 0
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
@@ -43,6 +44,7 @@ export function RenameEndpointDialog({ kind, reply, from, models, close }: { kin
               id={id} autoFocus value={name} disabled={models.busy} aria-invalid={problem !== null} autoComplete="off" autoCapitalize="none" spellCheck={false}
               onChange={(event) => { setName(event.target.value); setFailure(null) }} data-testid="model-rename-name"
             />
+            {lent > 0 && <p className="text-sm text-muted-foreground" data-testid="model-rename-nodes">{nodesFollow(lent)}</p>}
             {problem && <p role="alert" className="text-xs text-destructive" data-testid="model-rename-problem">{problem}</p>}
             {failure && <Notice tone="danger" role="alert" data-testid="model-rename-failed">{failure}</Notice>}
           </DialogBody>

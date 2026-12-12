@@ -8,7 +8,7 @@ import { SIGN_IN_HINT } from "#web/models/endpoint-dialog"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { testNodeId } from "@/test/ids"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
-import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, OFF, RENAMED, STALE_FORM, TURNED_OFF } from "@/models/form"
+import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, nodesFollow, OFF, RENAMED, STALE_FORM, TURNED_OFF } from "@/models/form"
 import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-provider-accounts"
 import { KEY_ON_SAVE, LEND_THE_KEY, LENT_WITHOUT_KEY } from "#web/hub-provider-accounts/node-models"
 import { hubModelsPath, type HubModelsReply, type ListedHubEndpoint } from "@/hub-provider-accounts/api"
@@ -41,7 +41,7 @@ const REPLY: ModelsReply = {
 
 const RENAMED_TO = "laptop"
 const CONFLICT_STATUS = 409
-const LENDING = "This hub lends this endpoint to nodes. Uncheck it under Hub models on each of them, then rename it"
+const NAME_IN_USE = "This node has an endpoint of this kind by that name. Choose another name"
 const LENT = "hub-judge"
 const LEASE_ENDED = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key"
 const KEY_UNSET_REASON = "Its key comes from a variable that is not set where the hub runs. Set it there, or save the key on the hub's Models page, to lend it"
@@ -408,14 +408,27 @@ test("Rename sends the new name against the revision, says so, and closes", asyn
 })
 
 test("a rename the node refuses keeps the dialog open on why", async () => {
-  await mount(({ path }) => (path === renamePath(GPU, "embeddings", "local") ? Response.json({ error: LENDING, kind: "lent_to_nodes" }, { status: CONFLICT_STATUS }) : undefined))
+  await mount(({ path }) => (path === renamePath(GPU, "embeddings", "local") ? Response.json({ error: NAME_IN_USE, kind: "name_in_use" }, { status: CONFLICT_STATUS }) : undefined))
 
   await menuAction(card("local"), "model-rename")
   await type("model-rename-name", RENAMED_TO)
   await click(testId("model-rename-submit"))
 
-  expect(testId("model-rename-failed")?.textContent).toBe(LENDING)
+  expect(testId("model-rename-failed")?.textContent).toBe(NAME_IN_USE)
   expect(testId("model-rename-dialog")).not.toBeNull()
+})
+
+test.each([
+  [[], null],
+  [[testNodeId("laptop")], nodesFollow(1)],
+  [[testNodeId("laptop"), testNodeId("desk")], nodesFollow(2)],
+])("on a hub, the rename dialog says how many nodes borrowing the model follow it", async (lentTo, said) => {
+  const reply: ModelsReply = { ...REPLY, embeddings: { ...REPLY.embeddings, endpoints: [{ ...LOCAL, lent_to: lentTo }] } }
+  await mount(undefined, OPERATIONS, () => reply)
+
+  await menuAction(card("local"), "model-rename")
+
+  expect(testId("model-rename-nodes")?.textContent ?? null).toBe(said)
 })
 
 test("a model the hub lends offers no rename, and a model of the node's own cannot take its name", async () => {
