@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, Outlet, useNavigate, useParams } from "@tanstack/react-router"
-import { NetworkIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
+import { MessagesSquareIcon, NetworkIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
 import { cn } from "cn"
 
 import { MachineCredentials } from "#web/credentials/panel"
@@ -16,6 +16,7 @@ import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import type { HelpTopic } from "#web/docs/help-button"
 import { PageHeader } from "#web/fleet/layout"
+import { MESSAGING_PATH } from "#web/messaging/search"
 import { NodeHubCredentials } from "#web/hub-credentials/node-assignment"
 import type { Credentials } from "@/credentials/api"
 import { APPLY_SETTING, APPLY_STRATEGY } from "@/bulk/words"
@@ -37,6 +38,7 @@ export const CREDENTIALS_NOT_READ_AGAIN = "Caudra could not read the credentials
 export const SEARCH_MACHINES = "Search nodes"
 export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
+export const MESSAGING_ON_NODE = "Show in Messaging"
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
@@ -217,11 +219,23 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   )
 }
 
+/** The Messaging page's participants on node `node`. */
+function MessagingLink({ node }: { node: NodeId }) {
+  return (
+    <Button asChild variant="outline" size="sm" className="self-start pointer-coarse:min-h-11">
+      <Link to={MESSAGING_PATH} search={{ view: "participants", node }} data-testid="node-messaging">
+        <MessagesSquareIcon />
+        {MESSAGING_ON_NODE}
+      </Link>
+    </Button>
+  )
+}
+
 export function NodeOverviewPage() {
   const { id, node } = useRoutedNode()
   const navigate = useNavigate()
-  if (id === SELF_NODE) return <HubOverview />
-  return node ? <NodeOverview key={node.id} node={node} onRemoved={() => void navigate({ to: "/nodes" })} /> : null
+  if (id === SELF_NODE) return <><HubOverview /><MessagingLink node={id} /></>
+  return node ? <><NodeOverview key={node.id} node={node} onRemoved={() => void navigate({ to: "/nodes" })} /><MessagingLink node={node.id} /></> : null
 }
 
 export function NodeCredentialsPage() {

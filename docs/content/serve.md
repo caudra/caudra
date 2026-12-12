@@ -235,7 +235,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 
 ### Server pages
 
-**Devices**, **Nodes**, **Server settings**, **Integrations**, **Apps**, **caudra connect**, and **Notifications** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone. **All apps** on [Home](#home) opens **Apps** too. **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Opening a page moves keyboard focus to its title, and the browser tab names the page and, on a node's pages, the machine. Each page has its own address, so Back, a reload, and a link reopen it:
+**Devices**, **Nodes**, **Server settings**, **Integrations**, **Apps**, **Messaging**, **caudra connect**, and **Notifications** in the **Settings** menu, or in the command palette, open the server's pages in place of the workspace. The workspace keeps its tabs, terminals, and drafts behind them. A list of the pages runs down the left side, or across the top on a phone. **All apps** on [Home](#home) opens **Apps** too. **Workspace** at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace. Opening a page moves keyboard focus to its title, and the browser tab names the page and, on a node's pages, the machine. Each page has its own address, so Back, a reload, and a link reopen it:
 
 | Address | Page |
 |---|---|
@@ -257,6 +257,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/hub/devices` | The signed-in [devices](#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
 | `/hub/apps` | The server's [apps](/docs/apps/#the-apps-page) (experimental), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
+| `/hub/messaging` | The [Messaging page](/docs/messaging/#the-messaging-page) (experimental): the inbox, participants, topics, work, activity, and map of agent messaging across every machine |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
 | `/hub/push` | Whether this browser shows the server's [notifications](#browser-notifications-experimental), and the button that turns them on or off |
 
@@ -1319,7 +1320,7 @@ When a node's link ends, its sessions stay in the sidebar as offline, since they
 
 ### Node scopes
 
-Before the server forwards a request, a socket, or a channel to a node, it checks who asks and the scopes it grants that node. Pairing grants all seven scopes, or the ones the invitation names when [`POST /api/nodes/invitations`](#api) minted it with `scopes`. The server upgrades a `serve/nodes.json` that an earlier version wrote. A node listed in a version 1 file keeps its scopes and gains `mail` and `mail:wake`, which it used without a scope then. A node listed in a version 1 or 2 file gains `memory` only when it holds every other scope, so a node whose grants you narrowed stays narrowed. The server's own sessions and the processes that share its state directory always have all of them.
+Before the server forwards a request, a socket, or a channel to a node, it checks who asks and the scopes it grants that node. Pairing grants every scope but `mail:control`, or the ones the invitation names when [`POST /api/nodes/invitations`](#api) minted it with `scopes`. The server upgrades a `serve/nodes.json` that an earlier version wrote. A node listed in a version 1 file keeps its scopes and gains `mail` and `mail:wake`, which it used without a scope then. A node listed in a version 1 or 2 file gains `memory` only when it holds every other scope, so a node whose grants you narrowed stays narrowed. No upgrade grants `mail:control`. The server's own sessions and the processes that share its state directory always have all of them.
 
 | Scope | What the server may do on the node |
 |---|---|
@@ -1329,11 +1330,12 @@ Before the server forwards a request, a socket, or a channel to a node, it check
 | `browser` | View and drive its built-in browser |
 | `mail` | Carry [mail](/docs/messaging/) between the node's sessions and this server |
 | `mail:wake` | Start the node's [persistent agents](/docs/messaging/#persistent-agents) when mail waits for them |
+| `mail:control` | Change the topic subscriptions, consumer groups, and broadcast setting of the node's live sessions from the [Messaging page](/docs/messaging/#change-memberships) |
 | `memory` | Sync the [shared memory collections](/docs/memory/#sync-through-a-hub-experimental) the server shares with the node, which is experimental |
 
 `caudra serve nodes grant <id> <scope>...` grants the node exactly the scopes named, such as `caudra serve nodes grant <id> sessions workbench mail`, which leaves out terminals, the browser, and agent wakes. `caudra serve nodes grant <id> --none` takes every scope away, and the node stays paired. **Grants** in the node's **Details…** changes them one at a time. The server saves the change in `serve/nodes.json` and applies it to the next request, socket, or channel. A change that only adds scopes leaves open sockets and channels alone. A change that takes any scope away closes the node's links, and every socket and channel open through them, such as a terminal or a chat. The node then links again under the new scopes, as after a lost connection. The node's [link limits](#link-limits) still apply, so a scope never opens a service they leave out or a directory outside their roots.
 
-A request that needs a scope the node lacks gets `403 Forbidden` with `{"kind": "not_granted", "scope": "terminal", "error": "This hub does not grant the node the terminal scope"}`. Without `mail`, the server refuses the node's mail channel. Without `memory`, it refuses the node's memory channel. Without `mail:wake`, mail for the node's persistent agents stays queued and the agents do not wake.
+A request that needs a scope the node lacks gets `403 Forbidden` with `{"kind": "not_granted", "scope": "terminal", "error": "This hub does not grant the node the terminal scope"}`. Without `mail`, the server refuses the node's mail channel. Without `memory`, it refuses the node's memory channel. Without `mail:wake`, mail for the node's persistent agents stays queued and the agents do not wake. Without `mail:control`, both the server and the node refuse to change the memberships of the node's sessions, which `mail` and `mail:wake` never allow.
 
 Each kind of caller may ask for a fixed set of things. A browser and the command line reach a node's routes and chat sockets. A process on this machine attaches to a node's sessions and opens its own mail channel. A paired node opens only its own mail and memory channels. The server's own work only reads the lists it keeps and wakes agents. Anything else gets `403 Forbidden` with `kind: "not_permitted"`.
 

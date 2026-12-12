@@ -1700,7 +1700,7 @@ pub enum NodesAction {
     /// List every paired node and each process of this machine linked now
     List,
     /// Grant a node exactly the scopes named, among sessions, workbench, terminal, browser,
-    /// mail, mail:wake, and memory
+    /// mail, mail:wake, memory, and mail:control
     Grant {
         /// The node's id, as caudra serve nodes list prints it
         id: String,

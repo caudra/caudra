@@ -8,9 +8,9 @@ use caudra_storage::chains::ChainStamp;
 use caudra_storage::mail_ingress::token_principal;
 pub(super) use caudra_storage::messages::SESSION_PRINCIPAL;
 use caudra_storage::messages::{
-    Attempt, Freeze, MessageLog, MessageLogError, NewMessage, PENDING, PRINCIPAL_NODE_SEPARATOR,
-    QueuedWork, RequestEnvelope, RequestError, RequestKey, RequestNamespace, Reserved,
-    SCRIPT_PRINCIPAL, STALE_ATTEMPT_MS, check_request_key,
+    Attempt, Freeze, MessageLog, MessageLogError, NewMessage, OWNER_SESSION, PENDING,
+    PRINCIPAL_NODE_SEPARATOR, QueuedWork, RequestEnvelope, RequestError, RequestKey,
+    RequestNamespace, Reserved, SCRIPT_PRINCIPAL, STALE_ATTEMPT_MS, check_request_key,
 };
 pub use caudra_storage::messages::{INVALID_REQUEST_KEY, MAX_REQUEST_KEY_BYTES};
 use serde::{Deserialize, Serialize};
@@ -287,7 +287,10 @@ pub(super) fn reserve(
             settled
         }
     };
-    let resend = settled.run.as_deref() == Some(run)
+    // A replay of an owner confirmation reads its receipt only. Never use
+    // an old approval to trigger new delivery after the audience changed.
+    let resend = request.key.principal != OWNER_SESSION
+        && settled.run.as_deref() == Some(run)
         && now_ms < plan.issued_ms.saturating_add(RETRY_WINDOW_MS)
         && settled
             .outcomes

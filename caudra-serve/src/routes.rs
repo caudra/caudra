@@ -308,6 +308,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(mail_tokens::routes())
         .merge(mail_stream::owner_routes())
         .merge(agents::routes())
+        .merge(crate::messaging::routes())
         .merge(inbox::routes())
         .merge(commissions::routes())
         .merge(push::routes())

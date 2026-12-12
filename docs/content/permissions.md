@@ -71,6 +71,10 @@ Messaging assumes you trust other programs running as the same operating-system 
 
 Delivery exposes the message to the recipient's model provider as conversation context. The recipient can have a different provider, permission mode, or saved grants. Even two Ask-mode sessions need not have equivalent authority. Do not use another session to route around a denied action. `auto` trusts every session you linked, because you own them all. Use `hold` or `refuse` when you need manual control or isolation.
 
+The [Messaging page](/docs/messaging/#message-agents-as-you) sends your messages as **You**. Only the hub marks a message as yours, for a device you signed in, so a linked machine, an ingress token, an app, or a `--from` label cannot claim to be you. Your message reaches the recipient as received mail, through its inbound policy and screening. It never counts as a prompt typed in that session, so it approves no action and changes no permission. An agent's private reply to you is untrusted text from that agent.
+
+Only you change a session's subscriptions, consumer groups, and broadcast setting, in the session or on the [Messaging page](/docs/messaging/#change-memberships). A session on another machine also needs the node's `mail:control` [scope](/docs/serve/#node-scopes), which pairing does not grant. The `mail` and `mail:wake` scopes, apps, and agent tools cannot change membership. A membership change leaves the session's inbound policy and its project's restrictions as they are.
+
 ### Screening received messages
 
 With a [decision endpoint](/docs/providers/#decision-endpoints) active and `content_screening` on, the receiving machine screens every message before its session sees it. That covers direct, topic, and caught-up messages, commission requests and outcomes, and messages from scripts and webhooks. While screening runs, the message starts no turn and no hook sees it. Its sender's receipt reads `queued`, with the reason `Content screening checks the message before the recipient sees it`.

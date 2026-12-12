@@ -7,6 +7,7 @@ import { SidebarTrigger, useSidebar } from "#web/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { toggleFullscreen, useFullscreen } from "#web/hooks/use-fullscreen"
 import { APP_MENU } from "#web/lib/menu-labels"
+import type { MessagingView } from "#web/messaging/search"
 import { ActivityMark, activityLabel } from "#web/sessions/activity-mark"
 import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
 import { useActivityBesidesOpen } from "@/sessions/use-organized"
@@ -31,6 +32,8 @@ export interface Shell {
   openApps: () => void
   openConnect: () => void
   openPush: () => void
+  /** The Messaging page, on its overview or `view`. */
+  openMessaging: (view?: MessagingView) => void
   openWebhooks: () => void
   openInbox: () => void
   openIssues: () => void

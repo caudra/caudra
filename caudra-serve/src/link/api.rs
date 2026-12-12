@@ -82,8 +82,9 @@ pub(crate) struct NodeInvitation {
 }
 
 /// What `POST /api/nodes/invitations` may ask of the invitation, each part
-/// optional: the scopes the node gets instead of all of them, what the hub
-/// lists it as, and how many seconds it stays valid, at most five minutes.
+/// optional: the scopes the node gets instead of every one but
+/// `mail:control`, what the hub lists it as, and how many seconds it stays
+/// valid, at most five minutes.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InvitationTerms {
@@ -110,7 +111,7 @@ impl InvitationTerms {
     fn grant(self) -> Grant {
         Grant {
             invitation_id: None,
-            scopes: self.scopes.unwrap_or_else(Scope::all),
+            scopes: self.scopes.unwrap_or_else(Scope::paired),
             label: self.label.map(String::from),
         }
     }

@@ -6,7 +6,6 @@
 //! transition but the lease holder's checks the revision the caller saw.
 
 use std::fmt;
-use std::slice;
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -790,10 +789,11 @@ impl Commissions<'_> {
         check_open(&transaction, &new.assignee)?;
         let (seq, ..) = insert_message(&transaction, &new.request, None, 0)?;
         if new.held_mail.is_none() {
+            let node = assignee_node(&transaction, &new.assignee)?;
             insert_deliveries(
                 &transaction,
                 seq,
-                slice::from_ref(&new.recipient),
+                [(&new.recipient, node.as_deref())],
                 sql_ms(new.request.created_ms)?,
             )?;
         }
@@ -895,7 +895,8 @@ impl Commissions<'_> {
                 let mail =
                     mail.ok_or_else(|| CommissionError::HeldMail(NO_HELD_MAIL.to_owned()))?;
                 let (recipient, read) = release(&mail).map_err(CommissionError::HeldMail)?;
-                insert_deliveries(transaction, seq, slice::from_ref(&recipient), now)?;
+                let node = assignee_node(transaction, &commission.assignee)?;
+                insert_deliveries(transaction, seq, [(&recipient, node.as_deref())], now)?;
                 released = Some(read);
                 commission.approval = Approval::Approved;
                 Ok(())
@@ -1562,6 +1563,16 @@ fn same_request(stored: &[u8], digest: &[u8]) -> Result<(), CommissionError> {
         true => Ok(()),
         false => Err(CommissionError::IdempotencyMismatch),
     }
+}
+
+fn assignee_node(connection: &Connection, assignee: &AgentId) -> rusqlite::Result<Option<String>> {
+    connection
+        .query_row(
+            "SELECT node FROM agents WHERE agent_id = ?1",
+            [assignee.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
 }
 
 fn check_open(connection: &Connection, assignee: &AgentId) -> Result<(), CommissionError> {

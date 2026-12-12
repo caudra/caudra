@@ -36,6 +36,7 @@ import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createDocsSlice, type DocsState } from "@/store/docs"
 import { createHubProjectsSlice, type HubProjectsState } from "@/store/hub-projects"
 import { createInboxSlice, type InboxState } from "@/store/inbox"
+import { createMessagingSlice, type MessagingState } from "@/store/messaging"
 import { createIntegrationsSlice, type IntegrationsState } from "@/store/integrations"
 import { createIntelSlice, type IntelState } from "@/store/intel"
 import { createNodesSlice, type NodesState } from "@/store/nodes"
@@ -121,6 +122,7 @@ export type AppState = ShellState &
   OfflineState &
   WebhooksState &
   WatchState &
+  MessagingState &
   InboxState & {
     credentialsClient: CredentialsClient
     credentialsWriter: CredentialsWriter
@@ -210,6 +212,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createOfflineSlice(deps.snapshotCache)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
     ...createInboxSlice(deps.fetch, deps.storage)(...slice),
+    ...createMessagingSlice(deps.fetch, deps.storage)(...slice),
     ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
   store.subscribe((state, previous) => {
