@@ -183,6 +183,18 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 84.
+#[cfg(test)]
+macro_rules! message_control_downgrade {
+    () => {
+        "DROP INDEX deliveries_node; ALTER TABLE deliveries DROP COLUMN recipient_node;\n\
+         DROP TABLE owner_message_reads; DROP TABLE message_topics;\n\
+         DROP INDEX messages_sender; DROP INDEX messages_node;\n\
+         DROP INDEX deliveries_recipient; DROP INDEX deliveries_status;\n\
+         DROP INDEX group_work_state; DROP INDEX work_attempts_owner;\n"
+    };
+}
+
 /// Undoes schema 82, stripping the prefix from every messaging name it gave one.
 #[cfg(test)]
 macro_rules! peer_names_downgrade {
@@ -216,12 +228,15 @@ macro_rules! peer_names_downgrade {
     };
 }
 
-/// Undoes schema 83.
+/// Undoes schemas 84 and 83.
 #[cfg(test)]
 macro_rules! efficiency_downgrade {
     () => {
-        "DROP TABLE efficiency_labels; DROP TABLE efficiency_turn_models; \
-         DROP TABLE efficiency_turns; DROP TABLE efficiency_tasks;\n"
+        concat!(
+            message_control_downgrade!(),
+            "DROP TABLE efficiency_labels; DROP TABLE efficiency_turn_models; \
+             DROP TABLE efficiency_turns; DROP TABLE efficiency_tasks;\n"
+        )
     };
 }
 
@@ -242,13 +257,38 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 83 to 78 in a migration fixture.
+/// Undoes schemas 84 to 79, including the collection generation triggers.
 #[cfg(test)]
-macro_rules! memory_placement_downgrade {
-    () => { concat!(efficiency_downgrade!(), peer_names_downgrade!(), memory_used_here_downgrade!(), speed_responses_downgrade!(), "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; DROP TABLE memory_collection_generations; DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; DROP TABLE memory_placement_original;\n") };
+macro_rules! collection_generations_downgrade {
+    () => {
+        concat!(
+            efficiency_downgrade!(),
+            peer_names_downgrade!(),
+            memory_used_here_downgrade!(),
+            speed_responses_downgrade!(),
+            "DROP TRIGGER memory_collection_born; DROP TRIGGER memory_collection_gone; \
+             DROP TABLE memory_collection_generations;\n"
+        )
+    };
 }
 
-/// Undoes schemas 83 to 77.
+#[cfg(test)]
+pub(crate) const COLLECTION_GENERATIONS_DOWNGRADE: &str = collection_generations_downgrade!();
+
+/// Undoes schemas 84 to 78 in a migration fixture.
+#[cfg(test)]
+macro_rules! memory_placement_downgrade {
+    () => {
+        concat!(
+            collection_generations_downgrade!(),
+            "DROP TABLE memory_placement_moves; DROP TABLE memory_placement_guards; \
+             DROP TABLE memory_placement_items; DROP TABLE memory_placement_jobs; \
+             DROP TABLE memory_placement_original;\n"
+        )
+    };
+}
+
+/// Undoes schemas 84 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -703,7 +743,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, pu
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 83;
+const SCHEMA_VERSION: i64 = 84;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1740,6 +1780,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 83,
         sql: crate::efficiency::TABLES,
     },
+    Migration {
+        from: 83,
+        to: 84,
+        sql: crate::messages::CONTROL_SCHEMA,
+    },
 ];
 
 /// Schema 67: provider accounts are now credentials. Every table that named one
@@ -2202,6 +2247,7 @@ fn full_schema() -> String {
             crate::speed_samples::RESPONSES_COLUMNS,
             crate::memory_collections::USED_HERE,
             crate::efficiency::TABLES,
+            crate::messages::CONTROL_SCHEMA,
         ]
         .concat()
     )
@@ -17372,6 +17418,34 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn message_control_migration_keeps_history_and_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(message_control_downgrade!())
+            .unwrap();
+        db.connection.execute_batch(
+            "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
+                 sender_name, sender_mode, sender_permission, external, text, created_ms)
+             VALUES ('route', 'id', 'topic', 'ci.failures', 'sender', 'CI', 'build', 'ask', 0, 'old', 1);"
+        ).unwrap();
+        db.connection
+            .pragma_update(None, "user_version", 83)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(schema_objects(&migrated), fresh);
+        let counts: (i64, i64, i64) = migrated.connection.query_row(
+            "SELECT (SELECT COUNT(*) FROM messages WHERE text = 'old'),
+                    (SELECT COUNT(*) FROM message_topics), (SELECT COUNT(*) FROM owner_message_reads)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(counts, (1, 0, 0));
+    }
+
+    #[test]
     fn used_here_migration_keeps_every_collection_used_and_matches_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let db = SessionDatabase::open_state(&state).unwrap();
@@ -19421,6 +19495,7 @@ CREATE TABLE subagent_history_items (
             .execute_batch(
                 &full_schema()
                     .replace(crate::efficiency::TABLES, "")
+                    .replace(crate::messages::CONTROL_SCHEMA, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")
@@ -19572,6 +19647,7 @@ CREATE TABLE subagents (
             .execute_batch(
                 &full_schema()
                     .replace(crate::efficiency::TABLES, "")
+                    .replace(crate::messages::CONTROL_SCHEMA, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
                     .replace(crate::memory_placement::TABLES, "")
                     .replace(crate::memory_collections::USED_HERE, "")

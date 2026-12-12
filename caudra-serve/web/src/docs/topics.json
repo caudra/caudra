@@ -9,6 +9,7 @@
   "devices": "serve#devices",
   "notifications": "serve#browser-notifications-experimental",
   "webhooks": "messaging#webhooks-and-machine-senders",
+  "messaging": "messaging#the-messaging-page",
   "node": "serve#manage-a-node",
   "node-scopes": "serve#node-scopes",
   "link-limits": "serve#link-limits",

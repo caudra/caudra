@@ -1,4 +1,4 @@
-import { BanIcon, ClockIcon, HandIcon, HandshakeIcon, InboxIcon, MailWarningIcon, MailXIcon, NavigationIcon, ShieldAlertIcon, UsersIcon, XIcon, type LucideIcon } from "lucide-react"
+import { BanIcon, ClockIcon, HandIcon, HandshakeIcon, InboxIcon, MailWarningIcon, MailXIcon, MessagesSquareIcon, NavigationIcon, ShieldAlertIcon, UsersIcon, XIcon, type LucideIcon } from "lucide-react"
 import { useEffect, useState, type ComponentProps } from "react"
 
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
@@ -23,6 +23,7 @@ import { relativeTime } from "#web/workbench/source-control/graph/format"
 
 export const INBOX_DETAIL = "What's waiting for you."
 export const NEEDS_APPROVAL = "Needs approval"
+export const OPEN_IN_MESSAGING = "Open in Messaging"
 const REVIEW_COMMISSION_DETAIL = "Approve to let the assignee take it on, or reject it with a reason."
 const ASKING: Record<Exclude<CommissionAction, "approve">, { title: string; detail: string; confirm: string }> = {
   reject: { title: "Reject commission", detail: "The request is declined, and its requester reads your reason.", confirm: "Reject" },
@@ -342,6 +343,16 @@ function ItemCard({ item, now, busy, onReview, onWork }: { item: InboxItem; now:
 }
 
 export function InboxList() {
+  return (
+    <SheetBody className="flex flex-col gap-4">
+      <InboxReview />
+    </SheetBody>
+  )
+}
+
+/** What waits on the owner's decision, with its filters, pages and the dialogs that decide it, for the Inbox sheet and
+ * the Messaging page alike. */
+export function InboxReview() {
   const listing = useApp((state) => state.inboxListing)
   const commissions = useApp((state) => state.commissionListing)
   const error = useApp((state) => state.inboxError)
@@ -400,7 +411,7 @@ export function InboxList() {
   )
   const shown = listing?.kind === "listed" ? sections(listing.items, listing.more).filter((section) => filter === "everything" || section.kind === "work_review") : []
   return (
-    <SheetBody className="flex flex-col gap-4">
+    <>
       {listing?.kind === "listed" && (
         <ToggleGroup type="single" aria-label="Show" variant="outline" spacing={0} value={filter} onValueChange={choose} className="self-start">
           {Object.entries(FILTERS).map(([value, label]) => (
@@ -454,12 +465,12 @@ export function InboxList() {
       <ReviewHeld item={reviewing} onClose={() => setReviewing(null)} />
       <ReviewCommission commission={reviewingCommission} busy={busy} onAct={act} onClose={() => setReviewingCommission(null)} />
       <AskReason asked={asked} busy={busy} onDecide={(reason) => asked && void decide(asked.commission, asked.action, reason)} onClose={() => setAsked(null)} />
-    </SheetBody>
+    </>
   )
 }
 
-/** The mail waiting on the hub's owner, read fresh as it opens and again as the hub says it changed. */
-export function InboxPanel({ open, onOpenChange, onCloseAutoFocus }: PanelSheet) {
+/** Reads the inbox while `open`, as it opens, as the hub says it changed, and as a session starts or stops waiting. */
+export function useFollowedInbox(open: boolean) {
   const refresh = useApp((state) => state.refreshInbox)
   const follow = useApp((state) => state.followInbox)
   const blocked = useApp(blockedSessions)
@@ -469,10 +480,23 @@ export function InboxPanel({ open, onOpenChange, onCloseAutoFocus }: PanelSheet)
   useEffect(() => {
     if (open) void refresh()
   }, [open, refresh, blocked])
+}
+
+/** The mail waiting on the hub's owner, read fresh as it opens and again as the hub says it changed. The Messaging page
+ * shows the same beside the owner's conversations, which `openMessaging` goes to. */
+export function InboxPanel({ open, onOpenChange, onCloseAutoFocus, openMessaging }: PanelSheet & { openMessaging: () => void }) {
+  useFollowedInbox(open)
+  const listed = useApp((state) => state.inboxListing?.kind === "listed")
+  const action = listed && (
+    <Button variant="ghost" size="sm" className="pointer-coarse:min-h-11" onClick={openMessaging} data-testid="inbox-open-messaging">
+      <MessagesSquareIcon />
+      {OPEN_IN_MESSAGING}
+    </Button>
+  )
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
-        <PanelHeader title="Inbox" description={INBOX_DETAIL} />
+        <PanelHeader title="Inbox" description={INBOX_DETAIL} actions={action} />
         <InboxList />
       </SheetContent>
     </Sheet>
