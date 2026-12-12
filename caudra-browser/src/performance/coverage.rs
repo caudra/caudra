@@ -320,6 +320,33 @@ fn line_starts(text: &str) -> (Vec<u32>, u32) {
     (starts, at)
 }
 
+/// Where each line of `text` runs without the whitespace around it, in UTF-16 units; a blank
+/// line is empty.
+fn line_content(text: &str) -> Vec<Span> {
+    let mut at: u32 = 0;
+    text.split('\n')
+        .map(|line| {
+            let leading: u32 = line
+                .chars()
+                .take_while(|character| character.is_whitespace())
+                .map(|character| character.len_utf16() as u32)
+                .sum();
+            let trimmed: u32 = line
+                .trim()
+                .chars()
+                .map(|character| character.len_utf16() as u32)
+                .sum();
+            let whole: u32 = line
+                .chars()
+                .map(|character| character.len_utf16() as u32)
+                .sum();
+            let from = at.saturating_add(leading);
+            at = at.saturating_add(whole).saturating_add(1);
+            (from, from.saturating_add(trimmed))
+        })
+        .collect()
+}
+
 /// The line, from 0, that `offset` falls on.
 fn line_of(starts: &[u32], offset: u32) -> u32 {
     starts
@@ -344,6 +371,8 @@ struct Unit {
     ids: Vec<String>,
     /// Where each line of its text starts, once read.
     lines: Option<Vec<u32>>,
+    /// Where each line's text runs without the whitespace around it, once read.
+    content: Vec<Span>,
     /// The line of its resource it starts on, from 0: an inline script's or style's place in its
     /// document.
     first_line: u32,
@@ -358,13 +387,19 @@ impl Unit {
         self.first_line.saturating_add(line).saturating_add(1)
     }
 
-    /// The lines of its resource, from 1, that `start` to `end` cover, when its lines are known.
+    /// The lines of its resource, from 1, whose text `start` to `end` covers, when its lines
+    /// are known: whitespace between rules or statements leaves a line out.
     fn generated_lines(&self, start: u32, end: u32) -> Option<(u32, u32)> {
         let starts = self.lines.as_deref()?;
-        Some((
-            self.resource_line(line_of(starts, start)),
-            self.resource_line(line_of(starts, end.saturating_sub(1).max(start))),
-        ))
+        let covers = |line: &u32| {
+            self.content
+                .get(*line as usize)
+                .is_none_or(|(from, to)| from < to && start < *to && *from < end)
+        };
+        let lines = line_of(starts, start)..=line_of(starts, end.saturating_sub(1).max(start));
+        let first = lines.clone().find(covers)?;
+        let last = lines.rev().find(covers)?;
+        Some((self.resource_line(first), self.resource_line(last)))
     }
 
     /// Takes in its text's lines. Text past the ranges Chromium reported did not run.
@@ -375,6 +410,7 @@ impl Unit {
             self.length = length;
         }
         self.lines = Some(starts);
+        self.content = line_content(text);
     }
 }
 
@@ -897,6 +933,7 @@ async fn script_units(
                     usage,
                     ids: vec![script.script_id.clone()],
                     lines: None,
+                    content: Vec::new(),
                     first_line: inline_at.map_or(0, |(line, _)| line),
                     map: None,
                     dead: dead.collect(),
@@ -1003,6 +1040,7 @@ async fn sheet_units(
                     usage,
                     ids: vec![sheet.style_sheet_id.clone()],
                     lines: None,
+                    content: Vec::new(),
                     first_line: if sheet.is_inline { line } else { 0 },
                     map: None,
                     dead: Vec::new(),
@@ -1179,6 +1217,31 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_between_rules_leaves_their_lines_out() {
+        const SHEET: &str = ".gone { }\n.used { }\n  .kept { }\n.gone2 { }\n";
+        let used = [(10, 19), (22, 31)];
+        let mut unit = Unit {
+            map: None,
+            length: SHEET.len() as u32,
+            usage: Usage::of_text(
+                SHEET.len() as u32,
+                used.map(|(start, end)| (start, end, true)),
+            ),
+            ..mapped_unit()
+        };
+
+        unit.adopt_text(SHEET);
+
+        let lines: Vec<_> = unit
+            .usage
+            .unused
+            .iter()
+            .filter_map(|(start, end)| unit.generated_lines(*start, *end))
+            .collect();
+        assert_eq!(lines, [(1, 1), (4, 4)]);
+    }
+
+    #[test]
     fn lines_count_utf16_units() {
         assert_eq!(line_starts("é\n😀x\nend"), (vec![0, 2, 6], 9));
     }
@@ -1193,6 +1256,7 @@ mod tests {
             usage: Usage::of_text(40, [(0, 40, true), (10, 30, false)]),
             ids: Vec::new(),
             lines: Some(LINE_STARTS.to_vec()),
+            content: Vec::new(),
             first_line: 0,
             map: SourceMap::parse(map.to_string().as_bytes(), None).map(Arc::new),
             dead: vec![(DEAD.to_owned(), 10, 20), ("ran".to_owned(), 0, 10)],
