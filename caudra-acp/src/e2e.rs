@@ -6291,10 +6291,15 @@ mod tests {
                 .unwrap()
                 .path()
                 .join(SESSIONS_DB_LOCK_FILE);
-            let storage = File::open(lock).unwrap();
-            storage
-                .try_lock()
-                .expect("nothing has storage open but the test");
+            let (locked, on_locked) = mpsc::channel();
+            thread::spawn(move || {
+                let storage = File::open(lock).unwrap();
+                storage.lock().unwrap();
+                let _ = locked.send(storage);
+            });
+            let storage = on_locked
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect("storage is free once the host's own reads at its start end");
 
             let id = reopened.opening.request(method, reopened.params_of(method));
             drop(reopened.held.next());

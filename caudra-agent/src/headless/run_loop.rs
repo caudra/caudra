@@ -3858,6 +3858,7 @@ mod tests {
     use caudra_storage::permission_state::PermissionRuleRecord;
     #[cfg(unix)]
     use caudra_storage::plans::PlanFile;
+    use caudra_storage::projects::project_subdir;
     use caudra_storage::sessions::{
         MAX_TITLE_BYTES, PermissionMode, RuntimeRetry, SessionDatabase, StoredMode, StoredOpenRun,
         StoredPasteRange, StoredPlanTarget, StoredPromptAdmission, StoredQueuedDraft,
@@ -6751,6 +6752,9 @@ mod tests {
 
     const UNSELECTED_RUN: &str = "a session whose front end selects its own mode must hold every run nobody prompted until that front end's first selection lands or fails";
 
+    #[cfg(unix)]
+    const SHARED_DIRECTORY_MODE: u32 = 0o775;
+
     const MAILED_REPORT_UNHELD: &str = "a move into plan must wait for a mailed report while wakes deliver, until the wake run takes it in build, and not while wakes are held";
 
     const CODE_RUN_UNENDED: &str = "an interrupt must cancel a resumed code run that holds a move into plan, which is then adopted";
@@ -7092,11 +7096,24 @@ mod tests {
         cut_off_turn(store);
     }
 
+    /// A cut-off turn in a project whose state directory others may write to, where no plan
+    /// can be created whatever the umask.
+    fn cut_off_turn_in_a_shared_project(store: &mut SessionStore) {
+        cut_off_turn(store);
+        let project = store
+            .dir
+            .persistent_path()
+            .join(project_subdir(Path::new(&store.session.cwd)));
+        fs::create_dir_all(&project).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&project, Permissions::from_mode(SHARED_DIRECTORY_MODE)).unwrap();
+    }
+
     /// The cut-off turn resumes on its own, so only the front end's selection holds it: it
     /// resumes in build once `--yolo` selects build over plan, and in build, the mode in force,
     /// once a move into plan fails because the session cannot create its plan.
     #[test_case(plan_in_force_with_a_cut_off_turn, StoredMode::Build, true; "a_selection")]
-    #[test_case(cut_off_turn, StoredMode::Plan, false; "a_failed_selection")]
+    #[test_case(cut_off_turn_in_a_shared_project, StoredMode::Plan, false; "a_failed_selection")]
     fn no_automatic_run_starts_before_its_front_end_selects(
         seed: fn(&mut SessionStore),
         mode: StoredMode,
