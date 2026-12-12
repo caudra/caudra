@@ -489,9 +489,22 @@ pub enum Command {
     },
     /// Update caudra to the latest version
     Update {
+        /// Restore the previous binary and licenses
+        #[cfg(windows)]
+        #[arg(long, conflicts_with_all = ["channel", "show_script", "yes"])]
+        rollback: bool,
         #[arg(long, help = "Release channel: auto, stable, or preview")]
         channel: Option<UpdateChannel>,
-        /// Print the checksum-verified installer and ask before running it
+        #[cfg_attr(
+            not(windows),
+            arg(help = "Print the checksum-verified installer and ask before running it")
+        )]
+        #[cfg_attr(
+            windows,
+            arg(
+                help = "Print the verified PowerShell installer for reference and ask before updating in place"
+            )
+        )]
         #[arg(long)]
         show_script: bool,
         /// Skip the --show-script confirmation
@@ -2822,6 +2835,20 @@ mod tests {
             panic!("{UPDATE_NOT_PARSED}");
         };
         assert_eq!(channel, Some(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_rollback_is_exclusive_with_release_selection() {
+        let cli = Cli::try_parse_from(["caudra", "update", "--rollback"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Update { rollback: true, .. })
+        ));
+        assert!(
+            Cli::try_parse_from(["caudra", "update", "--rollback", "--channel", "preview"])
+                .is_err()
+        );
     }
 
     #[test_case("nightly"; "unsupported_channel")]

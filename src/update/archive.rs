@@ -2,6 +2,7 @@
 //! the download shows its progress and a corrupt archive stops the update
 //! before the current version is backed up.
 
+#[cfg(not(windows))]
 use std::env::consts::{ARCH, OS};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -16,6 +17,7 @@ use tempfile::{Builder, TempDir};
 use super::{HASH_BUFFER_BYTES, UpdateError, asset_url, expected_digest, open_asset};
 use crate::progress::{BAR_CHARS, BAR_REFRESH};
 
+#[cfg(not(windows))]
 pub(super) const ARCHIVE_ENV: &str = "CAUDRA_INSTALL_ARCHIVE";
 const ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const ARCHIVE_DIR_PREFIX: &str = "caudra-update-";
@@ -35,9 +37,21 @@ impl Archive {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn download(
+    release: &Release,
+    checksums: &[u8],
+    target: &str,
+) -> Result<Archive, UpdateError> {
+    let name = format!("caudra-{}-{target}.zip", release.tag);
+    let expected = expected_digest(checksums, &name)?;
+    fetch(&asset_url(release, &name), &name, &expected)
+}
+
 /// `Ok(None)` leaves the download to the installer: this platform publishes
 /// no archive the installer would pick, or the transfer failed and the
 /// installer gets its own attempt.
+#[cfg(not(windows))]
 pub(super) fn download(
     release: &Release,
     checksums: &[u8],
@@ -57,6 +71,7 @@ pub(super) fn download(
 }
 
 /// Mirrors the target `install.sh` derives from `uname`.
+#[cfg(any(not(windows), test))]
 fn archive_name(os: &str, arch: &str, tag: &str) -> Option<String> {
     let target = match os {
         "linux" => format!("{arch}-unknown-linux-musl"),
