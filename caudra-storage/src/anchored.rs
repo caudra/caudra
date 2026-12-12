@@ -17,7 +17,7 @@
 //! the file retries. Windows cannot flush a directory, so a replace flushes
 //! the file again after the rename instead.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::local_documents::MemoryFileStat;
@@ -183,8 +183,7 @@ fn hidden(name: &str) -> bool {
     name.starts_with(HIDDEN_PREFIX)
 }
 
-fn read_text(mut file: std::fs::File, length: u64, limit: u64) -> io::Result<String> {
-    use std::io::Read;
+fn read_text(mut file: impl Read, length: u64, limit: u64) -> io::Result<String> {
     if length > limit {
         return Err(io::Error::from(io::ErrorKind::FileTooLarge));
     }
@@ -533,7 +532,8 @@ mod imp {
 mod imp {
     use std::ffi::{OsStr, OsString};
     use std::fs::{File, OpenOptions};
-    use std::io::{self, Write};
+    use std::io::{self, Seek, SeekFrom, Write};
+    use std::ops::ControlFlow;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::OwnedHandle;
@@ -561,9 +561,9 @@ mod imp {
         rename_information, retry_denied, set_information_or,
     };
 
-    /// Every handle shares delete, as a Unix descriptor stops no rename:
-    /// a folder renamed while held is still the one written to, and the
-    /// name it left is never looked up again.
+    /// A folder handle shares delete, as a Unix descriptor stops no
+    /// rename: a folder renamed while held is still the one written to, and
+    /// the name it left is never looked up again.
     const DIRECTORY: Request = Request {
         access: FILE_LIST_DIRECTORY | FILE_TRAVERSE | INSPECT,
         share: SHARE_ALL,
@@ -576,9 +576,18 @@ mod imp {
     };
     /// Sharing no delete is what keeps a stage from being swept while its
     /// writer still holds it: a Windows byte-range lock would also keep
-    /// readers out of the published file until the handle closes.
+    /// readers out of the published file until the handle closes. Sharing
+    /// no write keeps anyone else from changing the bytes before they are
+    /// published.
     const STAGE: Request = Request {
         access: FILE_WRITE_DATA | DELETE | INSPECT,
+        share: FILE_SHARE_READ,
+        options: FILE_NON_DIRECTORY_FILE | NO_FOLLOW,
+    };
+    /// Sharing no delete keeps the captured source of a move under its
+    /// recovery name until the move removes it through this same handle.
+    const CAPTURE: Request = Request {
+        access: FILE_READ_DATA | DELETE | INSPECT,
         share: FILE_SHARE_READ | FILE_SHARE_WRITE,
         options: FILE_NON_DIRECTORY_FILE | NO_FOLLOW,
     };
@@ -712,9 +721,7 @@ mod imp {
     }
 
     /// Renames `file` to `name` in `parent` by its handle, with POSIX
-    /// semantics where the filesystem has them, and removes it when the
-    /// rename fails. Windows cannot flush a directory, so the file is
-    /// flushed again after the rename instead.
+    /// semantics where the filesystem has them.
     fn rename(file: &File, parent: &OwnedHandle, name: &OsStr, replace: bool) -> io::Result<()> {
         let name: Vec<u16> = plain(name)?.encode_wide().collect();
         let replacing = if replace {
@@ -734,6 +741,9 @@ mod imp {
         .map_err(os_error)
     }
 
+    /// Renames staged `file` to `name` in `parent`, and removes it when the
+    /// rename fails. Windows cannot flush a directory, so the file is
+    /// flushed again after the rename instead.
     fn publish(file: &File, parent: &OwnedHandle, name: &OsStr, replace: bool) -> io::Result<()> {
         if let Err(error) = rename(file, parent, name, replace) {
             let _ = dispose(file);
@@ -754,13 +764,18 @@ mod imp {
     }
 
     pub(super) fn subdirs(dir: &AnchoredDir) -> io::Result<Vec<OsString>> {
-        entries(&open_dir(dir, false)?)?
-            .into_iter()
-            .map(|entry| match entry.plain_directory() {
-                true => Ok(entry.name),
-                false => Err(io::ErrorKind::DirectoryNotEmpty.into()),
-            })
-            .collect()
+        let mut names = Vec::new();
+        let listed = entries(&open_dir(dir, false)?, |entry| {
+            if !entry.plain_directory() {
+                return ControlFlow::Break(());
+            }
+            names.push(entry.name);
+            ControlFlow::Continue(())
+        })?;
+        match listed {
+            ControlFlow::Continue(()) => Ok(names),
+            ControlFlow::Break(()) => Err(io::ErrorKind::DirectoryNotEmpty.into()),
+        }
     }
 
     pub(super) fn rmdir(dir: &AnchoredDir) -> io::Result<()> {
@@ -815,12 +830,12 @@ mod imp {
         let (target, _) = parent(dest, parts, true)?;
         let recovered = format!("recovered-move-{}.md", OwnerId::generate());
         let recovered = OsStr::new(&recovered);
-        let captured = open_file(&source, name, &REMOVE)?;
+        let captured = open_file(&source, name, &CAPTURE)?;
         rename(&captured, &source, recovered, false)?;
         let unchanged = || -> io::Result<()> {
-            let file = open_file(&source, recovered, &READ)?;
-            let length = file.metadata()?.len();
-            if length != image.len() as u64 || read_text(file, length, length)? != image {
+            let length = captured.metadata()?.len();
+            (&captured).seek(SeekFrom::Start(0))?;
+            if length != image.len() as u64 || read_text(&captured, length, length)? != image {
                 return Err(io::Error::other("the source changed before the move"));
             }
             Ok(())
@@ -836,7 +851,7 @@ mod imp {
             publish(&stage(&target, image.as_bytes())?, &target, name, false)?;
             fault::reached(Fault::MovePublished)?;
             unchanged()?;
-            remove(&source, recovered)
+            dispose(&captured).map_err(os_error)
         };
         if let Err(error) = publish_image() {
             if let Err(restore) = rename(&captured, &source, name, false) {
@@ -908,18 +923,18 @@ mod imp {
                     continue;
                 }
             };
-            for entry in entries(&folder)? {
+            let listed = entries(&folder, |entry| {
                 if !visit() {
-                    return Ok(files);
+                    return ControlFlow::Break(());
                 }
                 let Some(name) = entry.name.to_str() else {
-                    continue;
+                    return ControlFlow::Continue(());
                 };
                 if hidden(name) {
                     if staged_name(name) {
                         sweep_stage(&folder, name);
                     }
-                    continue;
+                    return ControlFlow::Continue(());
                 }
                 let path = match prefix.is_empty() {
                     true => name.to_owned(),
@@ -934,6 +949,10 @@ mod imp {
                         modified_ms: entry.modified_ms(),
                     });
                 }
+                ControlFlow::Continue(())
+            })?;
+            if listed.is_break() {
+                break;
             }
         }
         Ok(files)
