@@ -25,7 +25,7 @@ use super::tensorx::TensorX;
 use super::zai::Zai;
 use super::{ResolvedAuth, Timeouts};
 
-const HOST_ENV: &str = "APERTURE_HOST";
+pub(crate) const HOST_ENV: &str = "APERTURE_HOST";
 const PER_MILLION: f64 = 1_000_000.0;
 const ALL_MODELS: &str = "*";
 const DEFAULT_PATH_PREFIX: &str = "/v1";

@@ -297,6 +297,20 @@ const FIRST_LINE: &str = "alpha bravo charlie delta";
 const SELECT_VIEWPORT: (u32, u32) = (800, 600);
 const SHIFT: u32 = 8;
 const LEFT_HELD: u32 = 1;
+const CURSORS: &str = "/cursors";
+const CURSORS_PAGE: &str = r#"<!doctype html><title>Cursors</title>
+<style>body { margin: 0; font: 20px/30px sans-serif } .spot { position: absolute; left: 0; width: 300px; height: 30px; margin: 0; padding: 0; border: 0 }</style>
+<a class="spot" href="/second" style="top: 0">a link</a><input class="spot" style="top: 50px">
+<div class="spot" style="top: 100px; cursor: url(cursor.png), move"></div>
+<p class="spot" style="top: 150px">words to read</p>"#;
+/// Points of `/cursors` in page CSS pixels and the cursor each shows, no two in a row the same.
+const CURSOR_SPOTS: [(f64, f64, &str); 5] = [
+    (10.0, 15.0, "pointer"),
+    (10.0, 65.0, "text"),
+    (10.0, 115.0, "move"),
+    (10.0, 300.0, "default"),
+    (10.0, 165.0, "text"),
+];
 const SCREENCAST_SENT_NOTHING: &str = "the screencast viewer sent no such message in time";
 const SCREENCAST_ENDED: &str = "the screencast viewer ended";
 const JSON: &str = "application/json";
@@ -941,6 +955,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         CROWDED => (HTML, CROWDED_PAGE),
         STACKED => (HTML, STACKED_PAGE),
         SELECT => (HTML, SELECT_PAGE),
+        CURSORS => (HTML, CURSORS_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
         FORM => (HTML, FORM_PAGE),
         UPLOAD => (HTML, UPLOAD_PAGE),
@@ -3022,6 +3037,15 @@ fn drag(from: Spot, to: Spot) -> Vec<Step> {
     ]
 }
 
+/// Releases tab `tab`, so the first press of a viewer claims it.
+fn hand_back(lab: &Lab, tab: &str) {
+    lab.supervisor
+        .current()
+        .unwrap()
+        .hand_back(tab, None)
+        .unwrap();
+}
+
 enum Received {
     Message(ServerMessage),
     Frame(FrameHeader),
@@ -3039,6 +3063,14 @@ impl Screencast {
     /// Shows a new `/select` tab at [`SELECT_VIEWPORT`], released so the first press claims it.
     async fn select(lab: &Lab) -> Self {
         let tab = open(lab, SELECT).await;
+        let mut viewer = Self::showing(lab, &tab).await;
+        viewer.spots = serde_json::from_value(evaluate(lab, &tab, CHARACTER_SPOTS).await).unwrap();
+        hand_back(lab, &tab);
+        viewer
+    }
+
+    /// Shows tab `tab` at [`SELECT_VIEWPORT`].
+    async fn showing(lab: &Lab, tab: &str) -> Self {
         let (input, incoming) = mpsc::channel(INPUT_QUEUE);
         let (out, output) = mpsc::unbounded_channel();
         tokio::spawn(viewer::run(
@@ -3055,7 +3087,7 @@ impl Screencast {
         let (width, height) = SELECT_VIEWPORT;
         viewer
             .send(ClientMessage::Attach {
-                id: Some(tab.clone()),
+                id: Some(tab.to_owned()),
             })
             .await;
         viewer
@@ -3074,12 +3106,6 @@ impl Screencast {
                 _ => None,
             })
             .await;
-        viewer.spots = serde_json::from_value(evaluate(lab, &tab, CHARACTER_SPOTS).await).unwrap();
-        lab.supervisor
-            .current()
-            .unwrap()
-            .hand_back(&tab, None)
-            .unwrap();
         viewer
     }
 
@@ -3151,6 +3177,35 @@ async fn a_screencast_viewer_selects_text_with_the_mouse(gesture: Vec<Step>, sel
             _ => None,
         })
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screencast_viewer_hears_the_page_cursor_under_its_pointer() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, CURSORS).await;
+    let mut viewer = Screencast::showing(&lab, &tab).await;
+    hand_back(&lab, &tab);
+    for (x, y, expected) in CURSOR_SPOTS {
+        viewer
+            .send(ClientMessage::Mouse {
+                event: MouseEvent::Moved,
+                x,
+                y,
+                button: MouseButton::None,
+                buttons: 0,
+                click_count: 0,
+                modifiers: 0,
+            })
+            .await;
+        viewer
+            .until(|received| match received {
+                Received::Message(ServerMessage::Cursor { cursor, .. }) => {
+                    (cursor == expected).then_some(())
+                }
+                _ => None,
+            })
+            .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

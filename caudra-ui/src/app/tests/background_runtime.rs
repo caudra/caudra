@@ -744,6 +744,7 @@ const SUBAGENT_USAGE: TokenUsage = TokenUsage {
     output: 3_000,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 const COUNTED_ONCE: &str = "a subagent turn adds its spend once";
 
@@ -832,6 +833,7 @@ const SIDE_USAGE: TokenUsage = TokenUsage {
     output: 2_000,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 const LEDGERED_ONCE: &str = "a side question's spend reaches the usage ledger once";
 const SIDE_COUNTED_ONCE: &str = "a side question adds its spend to the goal and autopilot once";
@@ -948,6 +950,7 @@ const PARENT_USAGE: TokenUsage = TokenUsage {
     output: 1_000,
     cache_creation: 0,
     cache_read: 4_000,
+    reasoning: 0,
 };
 const PARENT_REPLY: &str = "The change is in and the audit passed.";
 const FOLDED_AS_THE_TAB_FOLDS: &str =
@@ -1155,6 +1158,7 @@ mod ledgered_once {
         output: 300,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
     const LEDGER_GOAL: &str = "Keep the ledger honest.";
     const DECISION_SEQ: u32 = 41;

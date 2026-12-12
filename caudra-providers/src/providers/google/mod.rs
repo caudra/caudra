@@ -206,6 +206,7 @@ impl Google {
         let status = response.status().as_u16();
 
         if status == 200 {
+            event_tx.send_async(ProviderEvent::ResponseHead).await?;
             parse_sse(response, event_tx, self.stream_timeout).await
         } else {
             let error = AgentError::from_response(response).await;
@@ -640,6 +641,7 @@ async fn parse_sse(
             usage.output = meta
                 .candidates_token_count
                 .saturating_add(meta.thoughts_token_count);
+            usage.reasoning = meta.thoughts_token_count;
         }
 
         let Some(candidates) = chunk.candidates else {
@@ -1511,6 +1513,7 @@ mod tests {
         let (tx, _rx) = flume::unbounded();
         let result = smol::block_on(parse_sse(response, &tx, Duration::from_secs(30))).unwrap();
         assert_eq!(result.usage.output, 40, "{THINKING_IS_OUTPUT}");
+        assert_eq!(result.usage.reasoning, 30);
         assert_eq!(result.usage.input, 100);
     }
 

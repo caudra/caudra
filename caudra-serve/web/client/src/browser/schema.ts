@@ -2,7 +2,7 @@ import { z } from "zod"
 import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 13
+export const STREAM_PROTOCOL_VERSION = 14
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -17,6 +17,14 @@ const optionalNatural = natural.optional()
 export const viewerKindSchema = z.enum(["screencast", "dom"])
 export const ownerSchema = z.enum(["unclaimed", "user", "agent"])
 export const flavorSchema = z.enum(["headlessShell", "full"])
+/** The page's mouse cursor, a CSS keyword and never a page's image: `CURSOR_KEYWORDS` in `caudra-browser/src/wire.rs`. */
+export const cursorSchema = z.enum([
+  "auto", "default", "none", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text",
+  "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "all-scroll", "col-resize",
+  "row-resize", "n-resize", "e-resize", "s-resize", "w-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize",
+  "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "zoom-in", "zoom-out",
+])
+export type PageCursor = z.infer<typeof cursorSchema>
 /** What the agent does on a page: `Op` in `caudra-browser/src/observe.rs`. */
 export const opSchema = z.enum(["click", "type", "select", "press", "scroll_up", "scroll_down", "wait"])
 /** What an approval does: an op on the page, or `reveal`, which shows the agent one request's
@@ -200,6 +208,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("selection"), tab: z.string(), text: z.string() }),
   z.strictObject({ type: z.literal("download"), download: downloadSchema, path: z.string().optional() }),
   z.strictObject({ type: z.literal("agentCursor"), tab: z.string(), x: z.number(), y: z.number(), action: z.string() }),
+  z.strictObject({ type: z.literal("cursor"), tab: z.string(), cursor: cursorSchema }),
   z.strictObject({
     type: z.literal("runStep"), tab: z.string(), run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),
     top: z.array(z.strictObject({ label: z.string(), probability: z.number() })), status: runStepStatusSchema,

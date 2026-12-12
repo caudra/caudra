@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::sync::Arc;
 
-use caudra_config::decisions::{DecisionEndpointDef, DecisionProtocol};
+use caudra_config::decisions::{COPILOT_BASE_URL, DecisionEndpointDef, DecisionProtocol};
 use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::Management;
@@ -26,7 +26,7 @@ use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
 use crate::link::hub_credentials::{
     LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending, lend, lent_to,
 };
-use crate::link::hub_endpoints::KEY_UNSET_KIND;
+use crate::link::hub_endpoints::{KEY_UNSET_KIND, SIGNS_IN_KIND};
 use crate::link::hub_leases::own_endpoint_names;
 use crate::link::hub_providers::REFERENCE_KIND;
 use crate::link::lending_changes;
@@ -49,16 +49,24 @@ const CANARY: &str = "sk-canary-endpoint-path";
 const QUERY_CANARY: &str = "sk-canary-endpoint-query";
 const KEY_ENV: &str = "CAUDRA_TEST_ENDPOINT_KEY";
 const ENV_CANARY: &str = "sk-canary-endpoint-env";
-const UNLENDABLE: [(&str, &str, &str); 2] = [
+const UNLENDABLE: [(&str, DecisionProtocol, &str, &str); 3] = [
     (
         "refgw",
+        DecisionProtocol::TypeSafe,
         "https://gw.example.com/{env:CAUDRA_TEST_ENDPOINT_CANARY}/v1",
         REFERENCE_KIND,
     ),
     (
         "querygw",
+        DecisionProtocol::TypeSafe,
         "https://gw.example.com/v1?key=sk-canary-endpoint-query",
         REFUSED_BASE_URL,
+    ),
+    (
+        "copilot",
+        DecisionProtocol::Copilot,
+        COPILOT_BASE_URL,
+        SIGNS_IN_KIND,
     ),
 ];
 const ENV_KEYED: &str = "envkey";
@@ -176,8 +184,9 @@ fn write_endpoints(rig: &Rig) {
     save_decision_credentials(&rig.hub.state_dir, KEYED, KEY).unwrap();
     let path = config_dir_path().unwrap().join(PROVIDERS_FILE);
     let mut written = fs::read_to_string(&path).unwrap();
-    for (name, base_url, _) in UNLENDABLE {
+    for (name, protocol, base_url, _) in UNLENDABLE {
         let def = DecisionEndpointDef {
+            protocol,
             base_url: base_url.to_owned(),
             ..keyed.clone()
         };
@@ -252,7 +261,7 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
         None,
     );
 
-    for (name, _, kind) in UNLENDABLE {
+    for (name, _, _, kind) in UNLENDABLE {
         let row = listed(&fleet, name);
         assert_eq!(row["lendable"], false, "{row}");
         assert_eq!(row["unlendable"], kind, "{row}");

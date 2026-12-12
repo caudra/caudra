@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::Principal;
 
 /// What the hub lets a paired node serve, or do with it. A node pairs with
-/// every scope, and the hub's owner narrows them.
+/// every scope but [`Scope::MailControl`], which only the hub's owner grants,
+/// and the owner narrows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum Scope {
     /// Its sessions and projects, over ACP, native attach and HTTP.
@@ -44,6 +45,10 @@ pub(crate) enum Scope {
     /// Global memory collections the hub shares with the node.
     #[serde(rename = "memory")]
     Memory,
+    /// The hub's owner changes the topic subscriptions, consumer groups and
+    /// broadcast opt-in of the node's sessions. The node checks it too.
+    #[serde(rename = "mail:control")]
+    MailControl,
     /// Its settings and credentials. No owner grants it: a node holds it while
     /// it names this hub its managing hub, and the hub's own node always.
     #[serde(rename = "manage", skip_deserializing)]
@@ -52,7 +57,7 @@ pub(crate) enum Scope {
 
 impl Scope {
     /// Every scope the hub's owner grants.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Sessions,
         Self::Workbench,
         Self::Terminal,
@@ -60,12 +65,22 @@ impl Scope {
         Self::Mail,
         Self::MailWake,
         Self::Memory,
+        Self::MailControl,
     ];
 
     /// Every scope, as the hub grants its own node and the processes that
     /// share its state.
     pub(crate) fn all() -> BTreeSet<Self> {
         Self::ALL.into()
+    }
+
+    /// What pairing grants a node unless its invitation names scopes: every
+    /// scope but [`Scope::MailControl`], which the owner grants explicitly.
+    pub(crate) fn paired() -> BTreeSet<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|scope| *scope != Self::MailControl)
+            .collect()
     }
 
     /// `granted`, with [`Scope::Manage`] when the node lets this hub manage
@@ -89,6 +104,7 @@ impl Scope {
             Self::Browser => "browser",
             Self::Mail => "mail",
             Self::MailWake => "mail:wake",
+            Self::MailControl => "mail:control",
             Self::Memory => "memory",
             Self::Manage => "manage",
         }
@@ -156,6 +172,8 @@ pub(crate) enum Resource {
     Wake,
     /// The node's memory channel to the hub.
     Memory,
+    /// Its projects channel, by which the hub's operator binds its folders.
+    Projects,
     /// Its management routes: its settings and credentials.
     Manage,
 }
@@ -170,7 +188,7 @@ impl Resource {
             Self::Routes(Some(LinkService::Mail)) | Self::Mail => Scope::Mail,
             Self::Routes(Some(LinkService::Memory)) | Self::Memory => Scope::Memory,
             Self::Wake => Scope::MailWake,
-            Self::Manage => Scope::Manage,
+            Self::Projects | Self::Manage => Scope::Manage,
         }
     }
 
@@ -182,6 +200,7 @@ impl Resource {
             Self::Mail => "the node's mail channel",
             Self::Wake => "the node's agents to wake them",
             Self::Memory => "the node's memory channel",
+            Self::Projects => "the node's project folders",
             Self::Manage => "the node's settings and credentials",
         }
     }
@@ -251,7 +270,7 @@ pub(crate) fn authorize(
     let permitted = match (requester, resource) {
         (
             Requester::Cli | Requester::Device,
-            Resource::Routes(_) | Resource::Acp | Resource::Manage,
+            Resource::Routes(_) | Resource::Acp | Resource::Projects | Resource::Manage,
         ) => true,
         (Requester::Local, Resource::Native | Resource::Mail) => true,
         (Requester::Node(id), Resource::Mail | Resource::Memory) => id == node.id,
@@ -353,6 +372,9 @@ mod tests {
     #[test_case(Requester::Local, MANAGED, Resource::Manage, Action::Read, Decision::NotPermitted ; "local_process_reads_management")]
     #[test_case(Requester::Node(NODE), MANAGED, Resource::Manage, Action::Change, Decision::NotPermitted ; "node_manages_itself")]
     #[test_case(Requester::Node(OTHER_NODE), MANAGED, Resource::Manage, Action::Change, Decision::NotPermitted ; "sibling_node_manages")]
+    #[test_case(Requester::Device, MANAGED, Resource::Projects, Action::Change, Decision::Admitted ; "device_binds_a_managed_nodes_folder")]
+    #[test_case(Requester::Device, ALL, Resource::Projects, Action::Change, Decision::NotManaging ; "device_binds_a_folder_of_a_node_this_hub_does_not_manage")]
+    #[test_case(Requester::Hub, MANAGED, Resource::Projects, Action::Change, Decision::NotPermitted ; "hub_binds_folders_for_no_one")]
     fn the_hub_decides_who_reaches_what_of_a_node(
         requester: Requester,
         scopes: &[Scope],
@@ -369,9 +391,16 @@ mod tests {
     #[test_case(Scope::Browser, "browser" ; "browser")]
     #[test_case(Scope::Mail, "mail" ; "mail")]
     #[test_case(Scope::MailWake, "mail:wake" ; "mail_wake")]
+    #[test_case(Scope::MailControl, "mail:control" ; "mail_control")]
     fn a_scope_keeps_its_name_on_the_wire_and_the_command_line(scope: Scope, name: &str) {
         assert_eq!(serde_json::to_value(scope).unwrap(), name);
         assert_eq!(Scope::named(name), Some(scope));
+    }
+
+    #[test]
+    fn pairing_never_grants_mail_control() {
+        assert!(!Scope::paired().contains(&Scope::MailControl));
+        assert_eq!(Scope::paired().len(), Scope::ALL.len() - 1);
     }
 
     #[test]

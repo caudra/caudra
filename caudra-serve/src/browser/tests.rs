@@ -43,8 +43,9 @@ use caudra_browser::routes::{RouteAction, RouteSummary};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
-    ApprovalOp, AssignProfile, BlockedRequest, BrowserOp, BrowserStatus, ClientMessage,
-    ConsoleEntry, CookieFormat, CookieImport, CookieReport, CreateProfile, DevtoolsTicketReply,
+    ApprovalOp, AssignProfile, BlockedRequest, BrowserOp, BrowserStatus, CURSOR_KEYWORDS,
+    ClientMessage, ConsoleEntry, CookieFormat, CookieImport, CookieReport, CreateProfile,
+    DevtoolsTicketReply,
     DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest,
     DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState,
     FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
@@ -3106,6 +3107,10 @@ fn server_messages() -> Vec<ServerMessage> {
             y: 64.0,
             action: "click".to_owned(),
         },
+        ServerMessage::Cursor {
+            tab: tab(),
+            cursor: "pointer".to_owned(),
+        },
         ServerMessage::RunStep {
             tab: tab(),
             run: "brn_sign-up".to_owned(),
@@ -3582,6 +3587,7 @@ fn golden_wire_fixtures_match() {
             DomInputError::Blocked,
             DomInputError::Failed,
         ],
+        "cursors": CURSOR_KEYWORDS,
         "blankSteers": BLANK_STEERS.map(|text| ClientMessage::Steer { text: text.to_owned() }),
         "runStepStatuses": [
             StepStatus::Acting,

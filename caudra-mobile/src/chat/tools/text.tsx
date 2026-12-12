@@ -4,7 +4,7 @@ import { Text, View } from "react-native"
 import { answerSheet } from "@/chat/answered"
 import { NO_ANSWER } from "@/chat/ask-words"
 import { Streaming } from "@/chat/streaming"
-import { AUTOPILOT, commandLine, memorySearch, NOT_PICKED, NOTE, noteTitle, PICKED } from "@/chat/tools/bodies"
+import { AUTOPILOT, commandLine, hitCollection, memorySearch, NOT_PICKED, NOTE, noteTitle, PICKED } from "@/chat/tools/bodies"
 import type { OutputOf } from "@/chat/tools/output"
 import { TodoRow } from "~/chat/todo-sheet"
 import { BoundedText, Details, Entries, FileLink, MUTED, TextBlock, WORD_SEPARATOR, type BodyProps } from "~/chat/tools/kit"
@@ -176,7 +176,7 @@ export function MemoryBody({ value }: BodyProps<OutputOf<"Memory">>) {
               <View key={hit.seq} testID="memory-hit">
                 <Text className="text-sm text-foreground">
                   {hit.path ? <FileLink path={hit.path}>{hit.name}</FileLink> : hit.name}
-                  {`${WORD_SEPARATOR}${hit.heading}`}
+                  {`${WORD_SEPARATOR}${hit.heading}${hitCollection(hit.collection)}`}
                 </Text>
                 {hit.line ? <Text selectable className={MUTED}>{hit.line}</Text> : null}
               </View>

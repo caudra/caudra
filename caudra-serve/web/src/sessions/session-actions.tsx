@@ -11,18 +11,21 @@ import {
   LinkIcon,
   LoaderCircleIcon,
   MessageSquarePlusIcon,
+  MessagesSquareIcon,
   PencilIcon,
   PinIcon,
   PinOffIcon,
   SquareTerminalIcon,
   Trash2Icon,
 } from "lucide-react"
+import { useRouter } from "@tanstack/react-router"
 import { DropdownMenu } from "radix-ui"
 import { lazy, Suspense, useContext, useState } from "react"
 
 import { useSessionWorktree } from "#web/board/use-board"
 import { newestShell, type ChatTarget } from "@/chat/reveal"
 import { useSidebar } from "#web/components/ui/sidebar"
+import { MESSAGING_PATH } from "#web/messaging/search"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
 import { deleteItemLabel, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
@@ -36,13 +39,14 @@ import {
 import { moreSubagents, shellsLabel, useSessionStatus } from "#web/status/session-status"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
-import { machineReachable, useApp, withheld } from "@/store"
+import { machineReachable, useApp, webhooksOn, withheld } from "@/store"
 import { copy } from "#web/lib/clipboard"
 
 const SessionCardPicker = lazy(() => import("#web/board/session-card-picker"))
 
 export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
 export const OPEN_BESIDE = "Open to the side"
+export const SHOW_IN_MESSAGING = "Show in Messaging"
 const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 const MENU_ITEM =
   "flex min-h-11 items-center gap-2 rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 [&_svg]:size-4 [&_svg]:shrink-0"
@@ -64,6 +68,8 @@ export default function SessionMenu({
   const busy = useApp((state) => state.sessionActionBusy)
   const reachable = useApp((state) => machineReachable(state, nodeOf(session), session.id))
   const forkWithheld = useApp((state) => withheld(state, session.id, FORK_FEATURE))
+  const routesMail = useApp(webhooksOn)
+  const router = useRouter({ warn: false })
   const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
   const { move, first, last } = usePinMove(session)
@@ -192,6 +198,19 @@ export default function SessionMenu({
             <DropdownMenu.Item className={MENU_ITEM} disabled={!reachable} onSelect={() => setLinking(true)}>
               <LinkIcon aria-hidden />
               Link to card…
+            </DropdownMenu.Item>
+          )}
+          {routesMail && router && (
+            <DropdownMenu.Item
+              className={MENU_ITEM}
+              onSelect={() => {
+                void router.navigate({ to: MESSAGING_PATH, search: { view: "participants", session: session.id } })
+                if (isMobile) setOpenMobile(false)
+              }}
+              data-testid="session-messaging"
+            >
+              <MessagesSquareIcon aria-hidden />
+              {SHOW_IN_MESSAGING}
             </DropdownMenu.Item>
           )}
           {!forkWithheld && (

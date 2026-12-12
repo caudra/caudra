@@ -636,6 +636,7 @@ impl Provider for Bedrock {
             if status != 200 {
                 return Err(AgentError::from_response(response).await);
             }
+            event_tx.send_async(ProviderEvent::ResponseHead).await?;
 
             let mut parser = shared::EventParser::new();
             let mut frame_buf = Vec::new();

@@ -48,23 +48,30 @@ use super::mail::{
 mod budget;
 mod command;
 mod commission;
+mod control;
 mod directory;
 mod inbox;
 mod ledger;
 mod memory;
+mod owner;
 mod requests;
 mod wake;
 use super::{
     CLOSED, Delivery, HANDLE_PREFIX, INVALID_HANDLE, INVALID_TARGET, MAX_SESSIONS, MessageKey,
     PeerHost, PeerInfo, Route, STALE_TARGET, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
     STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, STATUS_UNKNOWN, SendReceipt,
-    UNKNOWN_HANDLE, generated_handles, lock, parse_handle, token, valid_handle, valid_token,
-    wall_ms,
+    UNKNOWN_HANDLE, lock, parse_handle, token, valid_handle, valid_token, wall_ms,
 };
 pub use budget::{Budgets, usd_micros};
 pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, NO_AGENT, OwnerRefusal};
+pub use control::{
+    CONTROL_NOT_GRANTED, CONTROL_UNANSWERED, CONTROL_UNREACHABLE, ControlApplied, ControlGate,
+    ControlOp, ControlSave, ControlSaver, ControlSaving, INVALID_MEMBERSHIP, MembershipChange,
+    MembershipResult, Participant, STALE_REVISION, UNKNOWN_INSTANCE,
+};
 pub use directory::{AGENT_DISABLED, AGENT_PAUSED, HUB_PAUSED, NO_WAKER, NODE_UNLINKED};
 pub use inbox::{HubReview, InboxRefusal, WorkReview};
+pub use owner::{OwnerPost, OwnerPreview};
 pub use requests::{
     INVALID_REQUEST_KEY, MAX_REQUEST_KEY_BYTES, REQUEST_CONFLICT, REQUEST_IN_FLIGHT,
     REQUEST_UNREADABLE, REQUESTS_FULL,
@@ -131,6 +138,10 @@ pub const CHAIN_STOPPED: &str = "This message belongs to a chain of agent turns 
 /// A root chain's id: this prefix, then the start of its first message's digest.
 const CHAIN_PREFIX: &str = "chn_";
 const CHAIN_DIGEST_BYTES: usize = 16;
+/// A live registration's opaque id: this prefix, then the start of its
+/// route's digest.
+const INSTANCE_PREFIX: &str = "ins_";
+const INSTANCE_DIGEST_BYTES: usize = 16;
 pub const TOO_MANY_CLAIMS: &str =
     "This instance claimed as many messaging names as it may before its sessions list them";
 const HELLO_FIRST: &str = "A node says hello before anything else";
@@ -861,9 +872,13 @@ struct Endpoint {
     /// Handles in the roster the hub granted to another session, as last told.
     conflicts: HashSet<String>,
     source: Option<RosterSource>,
+    /// Whether the hub lets its owner change the memberships of this
+    /// instance's sessions, asked each time it would.
+    control: Option<ControlGate>,
     outbound: flume::Sender<MailFrame>,
     forwards: HashMap<u64, PendingForward>,
-    /// The owner's reviews and decisions asked of the node, by frame id.
+    /// The owner's reviews, decisions and membership changes asked of the
+    /// node, by frame id.
     asks: HashMap<u64, flume::Sender<MailFrame>>,
     next_forward: u64,
     sends: VecDeque<u64>,
@@ -940,6 +955,17 @@ fn root(delivery: &Delivery) -> ChainStamp {
         ),
         hop: 0,
     }
+}
+
+/// The opaque id of the live registration `route` names, which its host
+/// incarnation, session and generation all set, so a restart or a new
+/// registration of the session gets another. It never tells the route.
+pub(super) fn instance_id(route: &Route) -> String {
+    let digest = Sha256::digest(route.target().as_bytes());
+    format!(
+        "{INSTANCE_PREFIX}{}",
+        hex_encode(&digest[..INSTANCE_DIGEST_BYTES])
+    )
 }
 
 enum Admission {
@@ -1098,13 +1124,24 @@ impl<S: MailStore> MailRouter<S> {
     /// Links an instance on the machine `node`, which says hello first. The
     /// hub's frames for it arrive on the receiver.
     pub fn connect(&self, node: SenderNode) -> (MailConnection<S>, flume::Receiver<MailFrame>) {
-        self.connect_with(node, None)
+        self.connect_with(node, None, None)
+    }
+
+    /// [`Self::connect`] for an instance whose sessions' memberships the
+    /// hub's owner may change while `control` says the hub grants it.
+    pub fn connect_controlled(
+        &self,
+        node: SenderNode,
+        control: ControlGate,
+    ) -> (MailConnection<S>, flume::Receiver<MailFrame>) {
+        self.connect_with(node, None, Some(control))
     }
 
     fn connect_with(
         &self,
         node: SenderNode,
         source: Option<RosterSource>,
+        control: Option<ControlGate>,
     ) -> (MailConnection<S>, flume::Receiver<MailFrame>) {
         let (outbound, frames) = flume::bounded(MAIL_BACKLOG);
         let mut state = lock(&self.0.state);
@@ -1118,6 +1155,7 @@ impl<S: MailStore> MailRouter<S> {
                 roster: Vec::new(),
                 conflicts: HashSet::new(),
                 source,
+                control,
                 outbound,
                 forwards: HashMap::new(),
                 asks: HashMap::new(),
@@ -1292,12 +1330,15 @@ impl<S: MailStore> MailConnection<S> {
                 let tasks = self.router.refresh();
                 let mut state = lock(&router.state);
                 state.helloed(self.endpoint)?;
-                let refusal = parse_handle(&handle).err().or_else(|| {
-                    let now = (router.options.clock)();
-                    state
-                        .claim(self.endpoint, session, &handle, now, &router.hub)
-                        .err()
-                });
+                let refusal = match parse_handle(&handle) {
+                    Ok(handle) => {
+                        let now = (router.options.clock)();
+                        state
+                            .claim(self.endpoint, (session, &handle), false, now, &router.hub)
+                            .err()
+                    }
+                    Err(refusal) => Some(refusal),
+                };
                 state.endpoints[&self.endpoint]
                     .outbound
                     .try_send(MailFrame::Claimed { id, refusal })
@@ -1336,7 +1377,9 @@ impl<S: MailStore> MailConnection<S> {
             }
             MailFrame::Publish { id, delivery, key } => self.publish(id, *delivery, key),
             MailFrame::Commission { id, route, op } => self.commission(id, &route, *op),
-            answer @ (MailFrame::Reviewed { id, .. } | MailFrame::Decided { id, .. }) => {
+            answer @ (MailFrame::Reviewed { id, .. }
+            | MailFrame::Decided { id, .. }
+            | MailFrame::Controlled { id, .. }) => {
                 let mut state = lock(&router.state);
                 state.helloed(self.endpoint)?;
                 if let Some(asked) = state
@@ -1357,6 +1400,7 @@ impl<S: MailStore> MailConnection<S> {
             | MailFrame::Answer { .. }
             | MailFrame::Review { .. }
             | MailFrame::Decide { .. }
+            | MailFrame::Control { .. }
             | MailFrame::Settled { .. }
             | MailFrame::Charged { .. }
             | MailFrame::Worked { .. }
@@ -1435,7 +1479,15 @@ impl<S: MailStore> Router<S> {
 }
 
 impl<S: MailStore> Router<S> {
+    /// Welcomes `endpoint`'s instance as `host`, telling it whether the hub
+    /// lets its owner change its sessions' memberships, which the instance
+    /// then holds the hub to. The grant is read outside the router's lock.
     fn hello(&self, endpoint: u64, host: String) -> Result<(), MailError> {
+        let gate = lock(&self.state)
+            .endpoints
+            .get(&endpoint)
+            .and_then(|linked| linked.control.clone());
+        let control = gate.is_some_and(|granted| granted());
         let mut state = lock(&self.state);
         if state.endpoints[&endpoint].host.is_some() {
             return Err(MailError::Protocol(HELLO_TWICE));
@@ -1461,6 +1513,7 @@ impl<S: MailStore> Router<S> {
             .try_send(MailFrame::Welcome {
                 node: linked.node.id.clone(),
                 label: linked.node.label.clone(),
+                control,
             })
             .map_err(|_| MailError::Protocol(NODE_BACKLOG))
     }
@@ -1767,13 +1820,14 @@ impl<S: MailStore> RouterState<S> {
     }
 
     /// Grants `alias` to `session` of `endpoint`, pinning it to the
-    /// endpoint's machine when no machine holds it yet. `listed` says the
+    /// endpoint's machine when no machine holds it yet. `derived` says
+    /// Caudra named the session rather than its user, and `listed` that the
     /// endpoint's roster shows it.
     fn grant(
         &mut self,
         endpoint: u64,
         identity: (SessionId, Option<AgentId>),
-        alias: &str,
+        (alias, derived): (&str, bool),
         listed: bool,
         now: u64,
         hub: &SenderNode,
@@ -1795,7 +1849,7 @@ impl<S: MailStore> RouterState<S> {
                     alias: alias.to_owned(),
                     node,
                     origin_hub: hub.id.clone(),
-                    generated: generated_handles(session).any(|name| name == alias),
+                    generated: derived,
                     created_ms: now,
                     seen_ms: now,
                 };
@@ -1850,12 +1904,12 @@ impl<S: MailStore> RouterState<S> {
     }
 
     /// Reserves `alias` for `session` of `endpoint` before its roster shows
-    /// it, answering why not.
+    /// it, answering why not. `derived` says Caudra named the session.
     fn claim(
         &mut self,
         endpoint: u64,
-        session: SessionId,
-        alias: &str,
+        (session, alias): (SessionId, &str),
+        derived: bool,
         now: u64,
         hub: &SenderNode,
     ) -> Result<(), String> {
@@ -1869,7 +1923,7 @@ impl<S: MailStore> RouterState<S> {
         if reserved >= MAX_SESSIONS {
             return Err(TOO_MANY_CLAIMS.into());
         }
-        self.grant(endpoint, (session, None), alias, false, now, hub)
+        self.grant(endpoint, (session, None), (alias, derived), false, now, hub)
             .map(drop)
             .map_err(Refusal::reason)
     }
@@ -1970,7 +2024,7 @@ impl<S: MailStore> RouterState<S> {
             match self.grant(
                 endpoint,
                 (peer.session_id, peer.agent),
-                alias,
+                (alias, peer.derived),
                 true,
                 now,
                 hub,
@@ -2525,11 +2579,11 @@ impl<S: MailStore> RouterState<S> {
             },
             None => (alias, None),
         };
-        if parse_handle(alias).is_err() {
+        let Ok(alias) = parse_handle(alias) else {
             return answer(STATUS_REFUSED, INVALID_HANDLE);
-        }
+        };
         self.expire(now);
-        match self.queue(alias, agent.as_ref(), delivery, &stamp, now, options) {
+        match self.queue(&alias, agent.as_ref(), delivery, &stamp, now, options) {
             Ok(Some(_)) if self.paused => answer(STATUS_QUEUED, MAIL_PAUSED),
             Ok(Some((pin, row))) => {
                 let (waiting, waiter) = flume::bounded(1);
@@ -2544,7 +2598,7 @@ impl<S: MailStore> RouterState<S> {
                 }
             }
             Ok(None) => answer(STATUS_REFUSED, UNKNOWN_HANDLE),
-            Err(refusal) => refusal.answer(&message_id, alias),
+            Err(refusal) => refusal.answer(&message_id, &alias),
         }
     }
 
@@ -2650,7 +2704,8 @@ fn agent_pin(agent: Agent, binding: AliasBinding) -> AgentPin {
 pub fn attach_local<S: MailStore>(router: &MailRouter<S>, host: &PeerHost) -> Result<(), String> {
     let weak = host.downgrade();
     let source: RosterSource = Arc::new(move || weak.upgrade().map(|host| host.mail_roster()));
-    attach(router, host, router.hub().clone(), Some(source))
+    let own: ControlGate = Arc::new(|| true);
+    attach(router, host, router.hub().clone(), Some(source), Some(own))
 }
 
 /// Links `host` to `router` in this process as the machine `node` would
@@ -2661,7 +2716,7 @@ pub(crate) fn attach_remote<S: MailStore>(
     host: &PeerHost,
     node: SenderNode,
 ) -> Result<(), String> {
-    attach(router, host, node, None)
+    attach(router, host, node, None, None)
 }
 
 fn attach<S: MailStore>(
@@ -2669,13 +2724,19 @@ fn attach<S: MailStore>(
     host: &PeerHost,
     node: SenderNode,
     source: Option<RosterSource>,
+    control: Option<ControlGate>,
 ) -> Result<(), String> {
     let reads_roster = source.is_some();
-    let (connection, inbound) = router.connect_with(node, source);
+    let (connection, inbound) = router.connect_with(node, source, control);
     connection
         .receive(host.mail_hello())
         .map_err(|error| error.to_string())?;
-    let Ok(MailFrame::Welcome { node, label }) = inbound.try_recv() else {
+    let Ok(MailFrame::Welcome {
+        node,
+        label,
+        control,
+    }) = inbound.try_recv()
+    else {
         return Err("The messaging hub did not welcome this instance".into());
     };
     let (outbound, frames) = flume::bounded(MAIL_BACKLOG);
@@ -2694,6 +2755,7 @@ fn attach<S: MailStore>(
     MailClient::link(
         host,
         SenderNode { id: node, label },
+        control,
         (outbound, inbound),
         Some(pump),
         reads_roster,
@@ -2813,7 +2875,9 @@ mod tests {
         wall_ms,
     };
     #[cfg(unix)]
-    use crate::peers::{PeerHost, PeerSession};
+    use crate::peers::{PeerDescriptor, PeerHost, PeerSession};
+    #[cfg(unix)]
+    use caudra_storage::sessions::StoredPeerControls;
 
     const HUB: &str = "hub";
     const NODE: &str = "laptop";
@@ -2826,11 +2890,11 @@ mod tests {
     const OTHER_TOPIC: &str = "ci.deploys";
     const NO_GROUP_WORK: &str = "a thread reply queues no consumer-group work";
     const CALL: u64 = 1;
-    const ALIAS: &str = "ci-watcher";
-    const WAKEABLE_ALIAS: &str = "night-owl";
-    const PAUSED_ALIAS: &str = "paused-owl";
-    const UNLINKED_ALIAS: &str = "far-owl";
-    const MISSING_ALIAS: &str = "nobody-here";
+    const ALIAS: &str = "peer_ci-watcher";
+    const WAKEABLE_ALIAS: &str = "peer_night-owl";
+    const PAUSED_ALIAS: &str = "peer_paused-owl";
+    const UNLINKED_ALIAS: &str = "peer_far-owl";
+    const MISSING_ALIAS: &str = "peer_nobody-here";
     const TEXT: &str = "The nightly build failed";
     const OTHER_TEXT: &str = "The nightly build passed";
     const RETRY_KEY: &str = "nightly-build-42";
@@ -2839,6 +2903,12 @@ mod tests {
     const DEAD_RUN: &str = "run-that-died";
     const OTHER_RUN: &str = "run-after-restart";
     const NAME: &str = "peer";
+    #[cfg(unix)]
+    const TITLE: &str = "Fix login bug";
+    #[cfg(unix)]
+    const TITLED_ALIAS: &str = "peer_fix-login-bug";
+    #[cfg(unix)]
+    const SECOND_TITLED_ALIAS: &str = "peer_fix-login-bug-2";
     const FORGED_NODE: &str = "forged";
     const ROUNDS: usize = 3;
     const DISK_FULL: &str = "database or disk is full";
@@ -3161,6 +3231,7 @@ mod tests {
             session_id: route.session,
             name: NAME.into(),
             handle: handle.map(str::to_owned),
+            derived: false,
             cwd: PathBuf::from("/"),
             busy: false,
             blocked: false,
@@ -3937,6 +4008,21 @@ mod tests {
         );
     }
 
+    #[test_case(true; "derived")]
+    #[test_case(false; "chosen")]
+    fn derived_roster_names_pin_as_generated(derived: bool) {
+        let hub = Hub::default();
+        let node = Node::link(&hub, NODE, None);
+        node.receive(MailFrame::Roster {
+            peers: vec![PeerInfo {
+                derived,
+                ..peer(&node.route, Some(ALIAS))
+            }],
+        });
+        let pin = lock(&hub.router.0.state).store.pin(ALIAS).unwrap().unwrap();
+        assert_eq!(pin.generated, derived);
+    }
+
     #[test_case(NODE, true; "same_machine_takes_it_over")]
     #[test_case(OTHER_NODE, false; "another_machine_leaves_it_pinned")]
     fn a_released_alias_passes_to_a_claimant_on_its_machine(claimant: &str, passes: bool) {
@@ -4695,7 +4781,7 @@ mod tests {
         };
         let (to_hub, at_hub) = flume::unbounded();
         let (to_node, at_node) = flume::unbounded();
-        let _cut = MailClient::attach(&host, node(OTHER_NODE), to_hub, at_node, None);
+        let _cut = MailClient::attach(&host, node(OTHER_NODE), false, to_hub, at_node, None);
 
         let sending = send();
         let first = smol::block_on(async {
@@ -4718,6 +4804,70 @@ mod tests {
         assert_eq!(reason(&retried), (STATUS_QUEUED, None));
         assert_eq!(delivered.message_id, first);
         assert!(recipient.frames.is_empty());
+    }
+
+    /// A session titled [`TITLE`] with `controls`, after its hub said a
+    /// session on another machine holds the name it answered to.
+    #[cfg(unix)]
+    fn after_conflict(controls: Option<StoredPeerControls>) -> (TempDir, PeerHost, PeerSession) {
+        let directory = directory();
+        let host = PeerHost::unlinked_in(directory.path().to_owned(), Arc::default()).unwrap();
+        let session = host
+            .register_with_controls(
+                PeerDescriptor {
+                    name: TITLE.into(),
+                    ..descriptor(directory.path(), InboundPolicy::Auto)
+                },
+                &MessagingConfig::default(),
+                controls,
+            )
+            .unwrap();
+        session.claim_handle().unwrap();
+        assert_eq!(session.handle().as_deref(), Some(TITLED_ALIAS));
+        let (to_hub, _at_hub) = flume::unbounded();
+        let (to_node, at_node) = flume::unbounded();
+        let _client = MailClient::attach(&host, node(OTHER_NODE), false, to_hub, at_node, None);
+        to_node
+            .send(MailFrame::Conflict {
+                session: session.session_id(),
+                handle: TITLED_ALIAS.into(),
+                holder: node(NODE).label,
+            })
+            .unwrap();
+        drop(to_node);
+        smol::block_on(async {
+            loop {
+                let changed = host.notified();
+                if host.0.mail().is_none() {
+                    break;
+                }
+                changed.await;
+            }
+        });
+        (directory, host, session)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflicting_derived_name_moves_to_next_candidate() {
+        let (_directory, _host, session) = after_conflict(None);
+        assert_eq!(session.handle().as_deref(), Some(SECOND_TITLED_ALIAS));
+        assert_eq!(
+            session.controls().derived_handle.as_deref(),
+            Some(SECOND_TITLED_ALIAS)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conflicting_chosen_name_stays() {
+        let (_directory, _host, session) = after_conflict(Some(StoredPeerControls {
+            handle: Some(TITLED_ALIAS.into()),
+            ..StoredPeerControls::default()
+        }));
+        assert_eq!(session.handle().as_deref(), Some(TITLED_ALIAS));
+        assert_eq!(session.controls().handle.as_deref(), Some(TITLED_ALIAS));
+        assert_eq!(session.controls().derived_handle, None);
     }
 
     /// Who names which cause for the message it sends.

@@ -124,7 +124,7 @@ export function browserClient(
       const link = await captureLink(capture)
       return `${link.slice(0, link.lastIndexOf(CAPTURES_SEGMENT))}${TRACE_VIEWER}${encodeURIComponent(link)}`
     },
-    /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
+    /** Downloads Chrome for Testing. Call it only from the user's own action in the browser panel. */
     install: async (flavor: Flavor) =>
       installProgressSchema.parse(await (await post(`${browser}/install`, { flavor, consent: true })).json()),
     /** The DevTools frontend for `tab`, to load in an iframe sandboxed without `allow-same-origin`. */

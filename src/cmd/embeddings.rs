@@ -18,10 +18,7 @@ use super::endpoints::{
     self, EndpointKey, INVALID_HOST, StatusLine, active_column, endpoint_choice, render_table,
 };
 use super::images::menu_index;
-use super::subcmd::{
-    AUTH_STATUS_EMPTY, AUTH_STATUS_ENV, AUTH_STATUS_KEY, PROVIDER_SLUG_WIDTH, confirmed,
-    prompt_line,
-};
+use super::subcmd::{AUTH_STATUS_EMPTY, PROVIDER_SLUG_WIDTH, confirmed, prompt_line};
 use crate::cli::{Cli, EmbeddingAction};
 
 const LOGIN_HINT: &str = "run: caudra auth login --embedding";
@@ -131,11 +128,7 @@ pub(super) fn login(target: Option<&str>, storage: &StateDir) -> Result<()> {
         summary(&endpoint.model, endpoint.dimensions)
     );
     println!("  Base URL: {}", endpoint.base_url);
-    match key(storage, endpoint)? {
-        EndpointKey::Saved(masked) => println!("  Key: saved ({masked})"),
-        EndpointKey::Env(variable) => println!("  Key: via {variable}"),
-        EndpointKey::Missing => println!("  Key: none"),
-    }
+    println!("  {}", key(storage, endpoint)?.summary());
     if endpoint.allow_http {
         println!("  \x1b[33m!\x1b[0m {PLAIN_HTTP_WARNING}");
     }
@@ -270,11 +263,7 @@ fn pick(entries: &[Entry], storage: &StateDir) -> Result<usize> {
     println!("  {MENU_HEADING}");
     println!();
     for (number, entry) in (1..).zip(entries) {
-        let badge = match stored_key(storage, &entry.name, entry.def.api_key_env.as_deref())? {
-            EndpointKey::Saved(_) => AUTH_STATUS_KEY,
-            EndpointKey::Env(_) => AUTH_STATUS_ENV,
-            EndpointKey::Missing => AUTH_STATUS_EMPTY,
-        };
+        let badge = stored_key(storage, &entry.name, entry.def.api_key_env.as_deref())?.badge();
         let marker = if active.as_deref() == Some(entry.name.as_str()) {
             endpoints::ACTIVE_MARKER
         } else {

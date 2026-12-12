@@ -4497,6 +4497,7 @@ mod tests {
             output: input + 1,
             cache_creation: input + 2,
             cache_read: input + 3,
+            reasoning: 0,
         }
     }
 

@@ -41,15 +41,14 @@ use crate::repaint::Dirty;
 
 const ADDRESS_SEPARATOR: char = '/';
 pub(crate) const ATTACH_USAGE: &str = "Usage: /attach <node>/<session>";
-pub(super) const NO_ATTACHER: &str = "Attaching needs [experimental] serve and this TUI on the hub's machine. From another machine, open the session in the web UI";
+pub(super) const NO_ATTACHER: &str = "Attaching needs this TUI on the hub's machine. From another machine, open the session in the web UI";
 const ATTACH_FAILED: &str = "Could not attach";
 const NO_LEASES: &str = "Remote tabs are unavailable";
 pub(super) const NOT_REMOTE: &str =
     "This tab's session runs in this TUI, so there is nothing to detach from";
 pub(super) const ONLY_TAB: &str = "Open another tab before detaching the only one";
 pub(super) const DETACHED: &str = "Detached from";
-pub(super) const NO_MOVER: &str =
-    "Moving to the server needs [experimental] serve and this TUI linked to it";
+pub(super) const NO_MOVER: &str = "Moving to the server needs this TUI linked to it";
 const MOVING: &str = "Moving this session to the server";
 const MOVE_FAILED: &str = "The session stays here";
 const FORK_FAILED: &str = "The host did not fork this session";
@@ -368,7 +367,6 @@ impl SpawnCtx {
             self.config.features,
         );
         app.summarize_memory = self.config.summarize_memory;
-        app.memory_config = self.config.memory.clone();
         app.skill_packs = self.config.builtin_skills.packs();
         app.settings.task_model_choice = self.config.task_model_choice;
         app.no_commands = self.no_commands;
@@ -928,7 +926,6 @@ mod tests {
     use caudra_agent::{AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, SubagentInfo};
     #[cfg(unix)]
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-    use caudra_config::{Feature, FeatureFlags};
     use caudra_lua::LuaCommandReader;
     #[cfg(unix)]
     use caudra_providers::provider::Provider;
@@ -1760,7 +1757,6 @@ mod tests {
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
         let app = &mut event_loop.sessions[0].app;
-        app.features = FeatureFlags::NONE.with(Feature::Serve);
         app.command_palette = CommandPalette::new(
             Arc::from([]),
             McpSnapshotReader::empty(),

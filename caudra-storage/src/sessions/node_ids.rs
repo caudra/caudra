@@ -221,7 +221,12 @@ mod tests {
         let database = SessionDatabase::open_state(state).unwrap();
         database
             .connection
-            .execute_batch(app_session_uses_downgrade!())
+            .execute_batch(concat!(
+                memory_collections_downgrade!(),
+                speed_samples_downgrade!(),
+                project_registry_downgrade!(),
+                app_session_uses_downgrade!()
+            ))
             .unwrap();
         database
             .connection

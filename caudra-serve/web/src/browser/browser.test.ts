@@ -3,7 +3,8 @@ import { z } from "zod"
 import { browserClient, decodeFrame, parseMessage } from "./client"
 import {
   FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, assignProfileSchema, capturesSchema, clientMessageSchema,
-  captureTicketSchema, cookieImportSchema, cookieReportSchema, createProfileSchema, devtoolsTicketReplySchema, profilesSchema,
+  captureTicketSchema, cookieImportSchema, cookieReportSchema, createProfileSchema, cursorSchema, devtoolsTicketReplySchema,
+  profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
   regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
@@ -23,6 +24,7 @@ const fixtureSchema = z.strictObject({
   frameFormat: z.literal(FRAME_FORMAT_VERSION),
   server: z.array(serverMessageSchema),
   client: z.array(clientMessageSchema),
+  cursors: z.array(cursorSchema),
   blankSteers: z.array(z.unknown()),
   frameHeader: frameHeaderSchema,
   frame: z.array(z.number().int().min(0).max(255)),
@@ -76,6 +78,13 @@ describe("browser wire contracts", () => {
     expect(domTargetSchema.safeParse({ ...target, url: "javascript:alert(1)" }).success).toBe(false)
     expect(clientMessageSchema.safeParse({ type: "domInput", seq: 1, input: { kind: "navigate", target } }).success).toBe(false)
     expect(clientMessageSchema.safeParse({ type: "domRegions", nodes }).success).toBe(false)
+  })
+
+  test("takes the cursor keywords the server sends and no CSS beyond them", () => {
+    expect(golden.cursors).toEqual(cursorSchema.options)
+    const cursor = (value: string) => serverMessageSchema.safeParse({ type: "cursor", tab: TAB, cursor: value }).success
+    expect(cursor("pointer")).toBe(true)
+    expect(cursor("url(https://example.com/x.png), pointer")).toBe(false)
   })
 
   test("rejects the steer texts the server refuses", () => {

@@ -1,5 +1,5 @@
 //! The mail channel between a node and its hub: `u32be length || JSON`
-//! frames tagged `{"v":5,"type":...}`, the node's client that sends through
+//! frames tagged `{"v":7,"type":...}`, the node's client that sends through
 //! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
@@ -28,6 +28,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use super::commission::{CommissionAnswer, CommissionOp};
+use super::hub::{CONTROL_NOT_GRANTED, ControlApplied, ControlOp, UNKNOWN_INSTANCE};
 use super::ledger::{
     HistoryAnswer, HistoryNote, HistoryRead, LedgerFailure, Publication, PublishRefusal,
     PublishRefusalKind, WorkAnswer, WorkOp,
@@ -39,7 +40,7 @@ use super::{
 };
 use crate::native::{FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 
-pub const MAIL_VERSION: u64 = 5;
+pub const MAIL_VERSION: u64 = 7;
 /// A 32 KiB body with its metadata, JSON escaping included.
 pub const MAX_MAIL_FRAME: usize = 128 * 1024;
 /// Frames either side queues for the other before it waits.
@@ -78,10 +79,15 @@ pub enum MailFrame {
     Hello {
         host: String,
     },
+    /// `control` says whether the hub lets its owner change the
+    /// memberships of this instance's sessions, which the instance refuses
+    /// otherwise for as long as the channel lasts.
     Welcome {
         #[serde(deserialize_with = "deserialize_canonical::<Node, _>")]
         node: String,
         label: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        control: bool,
     },
     /// The instance's messaging registrations, replacing the last roster.
     Roster {
@@ -275,6 +281,19 @@ pub enum MailFrame {
         route: String,
         commission: CommissionId,
         reason: String,
+    },
+    /// The hub's owner changes one membership of the registration `route`
+    /// names, while its memberships are still at `revision`.
+    Control {
+        id: u64,
+        route: String,
+        revision: String,
+        op: ControlOp,
+    },
+    /// What the node made of the change `id`.
+    Controlled {
+        id: u64,
+        result: Result<ControlApplied, String>,
     },
 }
 
@@ -887,21 +906,24 @@ pub struct MailClient {
 
 impl MailClient {
     /// Attaches a channel whose `hello` the hub answered with a welcome from
-    /// `node`. `companion` lives as long as the client, such as the task that
-    /// pumps its frames.
+    /// `node`, which said whether the hub grants its owner `control` of the
+    /// sessions' memberships. `companion` lives as long as the client, such
+    /// as the task that pumps its frames.
     pub fn attach(
         host: &PeerHost,
         node: SenderNode,
+        control: bool,
         outbound: flume::Sender<MailFrame>,
         inbound: flume::Receiver<MailFrame>,
         companion: Option<Task<()>>,
     ) -> Arc<Self> {
-        Self::link(host, node, (outbound, inbound), companion, false)
+        Self::link(host, node, control, (outbound, inbound), companion, false)
     }
 
     pub(super) fn link(
         host: &PeerHost,
         node: SenderNode,
+        control: bool,
         (outbound, inbound): (flume::Sender<MailFrame>, flume::Receiver<MailFrame>),
         companion: Option<Task<()>>,
         reads_roster: bool,
@@ -916,8 +938,8 @@ impl MailClient {
                     host_ref,
                     client.clone(),
                     Arc::clone(&calls),
-                    outbound,
-                    inbound,
+                    control,
+                    (outbound, inbound),
                 )),
                 calls,
                 reads_roster,
@@ -929,12 +951,15 @@ impl MailClient {
     }
 }
 
+/// Hands the hub's frames to `calls` and `host` until the hub hangs up.
+/// Membership changes run beside the loop, refused unless the hub's welcome
+/// granted `control`.
 async fn read(
     host: WeakPeerHost,
     client: Weak<MailClient>,
     calls: Arc<Calls>,
-    outbound: flume::Sender<MailFrame>,
-    inbound: flume::Receiver<MailFrame>,
+    control: bool,
+    (outbound, inbound): (flume::Sender<MailFrame>, flume::Receiver<MailFrame>),
 ) {
     while let Ok(frame) = inbound.recv_async().await {
         match frame {
@@ -1028,11 +1053,51 @@ async fn read(
                     break;
                 }
             }
+            MailFrame::Control {
+                id,
+                route,
+                revision,
+                op,
+            } => {
+                let (host, outbound) = (host.upgrade(), outbound.clone());
+                smol::spawn(async move {
+                    let result = match host {
+                        Some(host) if control => host.control(&route, &revision, op).await,
+                        Some(_) => Err(CONTROL_NOT_GRANTED.to_owned()),
+                        None => Err(UNKNOWN_INSTANCE.to_owned()),
+                    };
+                    let _ = outbound
+                        .send_async(MailFrame::Controlled { id, result })
+                        .await;
+                })
+                .detach();
+            }
             MailFrame::Conflict {
                 session,
                 handle,
                 holder,
-            } => warn!(%session, handle, holder, "messaging name is pinned to another machine"),
+            } => match host
+                .upgrade()
+                .map(|host| host.yield_handle(session, &handle))
+            {
+                Some(Ok(Some(renamed))) => warn!(
+                    %session,
+                    handle,
+                    holder,
+                    renamed,
+                    "messaging name is pinned to another machine; the session answers to another"
+                ),
+                Some(Err(error)) => warn!(
+                    %session,
+                    handle,
+                    holder,
+                    %error,
+                    "messaging name is pinned to another machine and the session kept it"
+                ),
+                Some(Ok(None)) | None => {
+                    warn!(%session, handle, holder, "messaging name is pinned to another machine")
+                }
+            },
             MailFrame::Hello { .. }
             | MailFrame::Welcome { .. }
             | MailFrame::Roster { .. }
@@ -1050,7 +1115,8 @@ async fn read(
             | MailFrame::Note { .. }
             | MailFrame::Admitted { .. }
             | MailFrame::Publish { .. }
-            | MailFrame::Commission { .. } => {
+            | MailFrame::Commission { .. }
+            | MailFrame::Controlled { .. } => {
                 warn!("the messaging hub sent a frame only a node sends");
                 break;
             }
@@ -1376,6 +1442,7 @@ mod tests {
     use crate::peers::commission::{
         CommissionAnswer, CommissionFinish, CommissionOp, CommissionTag, GuidanceFrom, GuidanceTag,
     };
+    use crate::peers::hub::{ControlApplied, ControlOp, ControlSave, STALE_REVISION};
     use crate::peers::ledger::{
         ChannelRead, HistoryNote, HistoryRead, LedgerFailure, PublishRefusal, PublishRefusalKind,
         WorkAdmission, WorkAnswer, WorkOp,
@@ -1401,6 +1468,7 @@ mod tests {
     const WORK: &str = "wrk_nightly";
     const GROUP: &str = "ci-triage";
     const REQUEST_KEY: &str = "deploy-42";
+    const REVISION: &str = "rev_0123456789abcdef";
 
     /// A delivery that answers another, as the hub placed it in its chain.
     fn chained() -> Delivery {
@@ -1592,6 +1660,14 @@ mod tests {
     #[test_case(MailFrame::Commissioned { id: 12, result: Err(LedgerFailure::failed(STALE_REVIEW)) }; "commissioned_failed")]
     #[test_case(MailFrame::Revoke { route: HOST.into(), commission: CommissionId::generate(), reason: TEXT.into() }; "revoke")]
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
+    #[test_case(MailFrame::Welcome { node: NODE.into(), label: SENDER_NAME.into(), control: true }; "welcome_granting_control")]
+    #[test_case(MailFrame::Control { id: 13, route: HOST.into(), revision: REVISION.into(), op: ControlOp::Subscribe { pattern: GROUP.into() } }; "control_subscribe")]
+    #[test_case(MailFrame::Control { id: 13, route: HOST.into(), revision: REVISION.into(), op: ControlOp::Unsubscribe { pattern: GROUP.into() } }; "control_unsubscribe")]
+    #[test_case(MailFrame::Control { id: 13, route: HOST.into(), revision: REVISION.into(), op: ControlOp::Join { group: GROUP.into() } }; "control_join")]
+    #[test_case(MailFrame::Control { id: 13, route: HOST.into(), revision: REVISION.into(), op: ControlOp::Leave { group: GROUP.into() } }; "control_leave")]
+    #[test_case(MailFrame::Control { id: 13, route: HOST.into(), revision: REVISION.into(), op: ControlOp::Broadcasts { enabled: false } }; "control_broadcasts")]
+    #[test_case(MailFrame::Controlled { id: 13, result: Ok(ControlApplied { revision: REVISION.into(), changed: true, saved: ControlSave::Failed, save_error: Some(TEXT.into()) }) }; "controlled")]
+    #[test_case(MailFrame::Controlled { id: 13, result: Err(STALE_REVISION.into()) }; "controlled_refused")]
     #[test_case(MailFrame::List { id: 3 }; "list")]
     #[test_case(sent(None); "sent")]
     #[test_case(sent(Some(HOST)); "sent_replay")]
@@ -1737,15 +1813,18 @@ mod tests {
     #[test_case(r#"{"v":1,"type":"list","id":3}"#; "older_version")]
     #[test_case(r#"{"v":2,"type":"list","id":3}"#; "second_version")]
     #[test_case(r#"{"v":3,"type":"list","id":3}"#; "third_version")]
-    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "previous_version")]
-    #[test_case(r#"{"v":6,"type":"list","id":3}"#; "future_version")]
+    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "fourth_version")]
+    #[test_case(r#"{"v":5,"type":"list","id":3}"#; "fifth_version")]
+    #[test_case(r#"{"v":6,"type":"list","id":3}"#; "previous_version")]
+    #[test_case(r#"{"v":8,"type":"list","id":3}"#; "future_version")]
     fn other_versions_are_refused(body: &str) {
         assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
     }
 
-    #[test_case(r#"{"v":5,"type":"gossip","id":3}"#; "unknown_type")]
-    #[test_case(r#"{"v":5,"type":"list","id":3,"extra":true}"#; "unknown_field")]
-    #[test_case(r#"{"v":5,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
+    #[test_case(r#"{"v":7,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":7,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":7,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
+    #[test_case(r#"{"v":7,"type":"control","id":3,"route":"r","revision":"rev_0","op":{"action":"rename","name":"x"}}"#; "unknown_control")]
     #[test_case(r#"[1]"#; "not_an_object")]
     fn malformed_frames_are_refused(body: &str) {
         assert!(matches!(

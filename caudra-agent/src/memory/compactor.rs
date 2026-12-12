@@ -741,7 +741,7 @@ impl Shared {
             SYSTEM,
             &tools,
             &events,
-            RequestOptions::default().clamped(model),
+            RequestOptions::for_purpose(LedgerPurpose::Memory.storage_name()).clamped(model),
             Some(&self.key),
         );
         let timeout = self.timer.after(CALL_TIMEOUT);
@@ -1028,6 +1028,7 @@ mod tests {
         output: 30,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
     const RATE_LIMITED: u16 = 429;
     const SLOW_DOWN: &str = "slow down";

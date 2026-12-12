@@ -368,7 +368,7 @@ mod tests {
     const WATCHER: &str = "watcher";
     const PUBLISHER: &str = "publisher";
     const WORKER: &str = "worker";
-    const WORKER_HANDLE: &str = "fixer";
+    const WORKER_HANDLE: &str = "peer_fixer";
     const GROUP: &str = "ci-triage";
     const PATTERN: &str = "ci.*";
     const TOPIC: &str = "ci.failures";

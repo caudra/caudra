@@ -19,7 +19,7 @@ description: "Every TOML config file in full, with each key commented out and de
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
 # [experimental], [hooks], [agent.shell_env], [images], [web], [websearch],
-# [browser], [link], [memory], and the ones marked global-only.
+# [browser], [link], [memory], [projects], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -32,7 +32,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 12
+version = 13
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -71,10 +71,6 @@ version = 12
 # Turn on hooks.
 # Type: bool.
 # hooks = false
-
-# Turn on `caudra serve` and its web UI.
-# Type: bool.
-# serve = false
 
 # Turn on `caudra connect` and its relay tunnel.
 # Type: bool.
@@ -834,6 +830,26 @@ version = 12
 # Type: String. Default: unset.
 # url = <String>
 
+# Time every model response to learn how fast each model answers on each
+# server. Caudra keeps the timings and token counts, never the text, in the
+# state database. When off, nothing is timed or recorded. Takes effect after a
+# restart.
+# Type: bool.
+# measure_speed = true
+
+# Record what each turn spent and how it ended, for the Efficiency view of the
+# Usage page. Caudra keeps token counts, costs, step and tool counts, never the
+# text, in the state database. When off, nothing is recorded. Takes effect
+# after a restart.
+# Type: bool.
+# measure_efficiency = true
+
+# Days until a timed response counts half as much toward a model's measured
+# speed. A shorter half-life follows a server that got faster or slower sooner.
+# Takes effect after a restart.
+# Type: u32, at least 1.
+# speed_half_life_days = 3
+
 [storage]
 
 # Max total log size (MB).
@@ -1230,14 +1246,19 @@ version = 12
 # Type: string.
 # memory_nudge = "off"
 
-# When you move a note in `/memory`, suggest where it belongs: the project,
-# this machine only (`AGENTS.local.md`), or one of the global collections the
-# project sees. The note never moves without you. Sends the project's directory
-# name, the names of those collections, and the note's name and a redacted
-# excerpt. Leaves a global note out unless `[memory] global_decisions` is on.
-# Modes: off, shadow, advise.
+# On every memory tool write, judge which collection the note belongs in:
+# `local` or a shared collection the session sees, by each one's description,
+# what belongs in it and what it excludes. `advise` names a better fit, picked
+# at `routing_confidence` or above, in the write's receipt. `enforce` also
+# refuses a write to a collection whose excludes rule covers the note, and
+# names where it belongs instead; a collection with no excludes rule never
+# refuses one. When you move a note in `/memory`, the suggestion shows beside
+# the move, with this machine only (`AGENTS.local.md`) as one more choice, and
+# the note never moves without you. Sends the project's directory name, each
+# collection's name, description, belongs and excludes, and the note's name and
+# a redacted excerpt. Modes: off, shadow, advise, enforce.
 # Type: string.
-# memory_scope = "advise"
+# memory_placement = "advise"
 
 # Judge whether a new user message asks for work of several distinct steps.
 # Shadow only records the score. In `advise`, a score at or above
@@ -1320,6 +1341,16 @@ version = 12
 # enforce.
 # Type: string.
 # browser = "enforce"
+
+# Label finished turns for the Efficiency view of the Usage page: what the next
+# prompt was (a new request, a correction, a continuation or an acceptance),
+# how the turn ended, what kind of work it was, and how big. Labels go out in
+# the background once a turn's task can close, never while a turn runs.
+# `shadow` only logs them. Needs `[models] measure_efficiency`. Sends redacted
+# excerpts of the prompt, the final reply and the next prompt, and the names of
+# the tools the turn called. Modes: off, shadow, enforce.
+# Type: string.
+# task_outcome = "off"
 
 [decisions.thresholds]
 # Probabilities between 0 and 1. Flags trigger at or above their threshold,
@@ -1501,9 +1532,8 @@ version = 12
 
 [serve]
 # More names and page origins `caudra serve` answers, besides localhost and the
-# addresses it listens on. The web server needs `serve = true` under
-# [experimental]. Only the global caudra.toml may hold this table, and a change
-# applies when the server starts.
+# addresses it listens on. Only the global caudra.toml may hold this table, and
+# a change applies when the server starts.
 
 # More host names the web server answers to on any port, besides localhost and
 # the addresses it listens on, such as a Tailscale MagicDNS name
@@ -1594,23 +1624,8 @@ version = 12
 # allow_private_endpoints = false
 
 [memory]
-# Global memory: where its collections live, and whether the decision engine
-# may read them. Only the global caudra.toml may hold this table.
-
-# A folder that holds the global memory collections instead, such as one a file
-# sync tool keeps in step between machines. Each collection is a
-# `<collection>/memories/` folder in it. While the folder is missing, global
-# notes stay out of the view and recall, and nothing is deleted. Dreams never
-# change the collections in this folder.
-# Type: string. Default: `global/` in the state directory.
-# global_dir = <string>
-
-# Lets the decision engine read global notes: recall, search ranking and
-# duplicate advice then cover the collections a project sees, and
-# `memory_scope` and a dream's decision features may judge them. When off, the
-# engine reads only project notes.
-# Type: bool.
-# global_decisions = false
+# The topic index at the head of a project's memory view. Only the global
+# caudra.toml may hold this table.
 
 # Keeps a topic index at the head of the memory view once a project's notes no
 # longer fit a line each. Dreams write its rows, each naming a kind of task and
@@ -1620,19 +1635,15 @@ version = 12
 # Type: bool.
 # index = false
 
-# [[memory.collections]]
-# One rule per element. A project sees every collection whose rule matches its
-# root, in file order, and writes to the first; a project no rule matches sees
-# `default`.
+[projects]
+# How this machine ties its folders to projects that hold across checkouts and
+# machines. Only the global caudra.toml may hold this table.
 
-# The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes.
-# Type: string. Required.
-# name = "work"
-
-# Globs over project roots that see this collection, such as `~/work/**`. A
-# linked worktree matches as its main checkout. `**` matches every project.
-# Type: string[]. Required.
-# projects = ["~/work/**"]
+# Binds a folder to a project on its own when its remotes and root commits
+# match exactly one project you know. When off, such a match is only suggested,
+# and you bind the folder yourself.
+# Type: bool.
+# auto_bind = true
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml
@@ -2389,8 +2400,10 @@ version = 4
 # to send decision context to it, and `/decisions model` or
 # `caudra decisions use` makes it the active one.
 
-# Decision wire protocol: `typesafe`, `openai`, or `google`. Never inferred
-# from the URL or model.
+# Decision wire protocol: `typesafe`, `openai`, `google`, or `copilot`. Never
+# inferred from the URL. `copilot` signs in with your Copilot account and picks
+# the wire by model: System One for `microsoft-decision` models, OpenAI
+# Decisions for the rest.
 # Type: string. Required.
 # protocol = "typesafe"
 
@@ -2398,22 +2411,24 @@ version = 4
 # `https://api.typesafe.ai` and appends `/v1/systemone`. OpenAI and Google take
 # a versioned base, such as `https://api.openai.com/v1` or
 # `https://generativelanguage.googleapis.com/v1beta`, and append `/decisions`.
-# A path prefix stays, and a full endpoint is rejected. `{env:NAME}` reads the
-# base from the environment. HTTPS is required, except for numeric loopback
-# HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or
-# control characters.
+# A path prefix stays, and a full endpoint is rejected. Copilot takes only an
+# HTTPS root: `https://api.githubcopilot.com`, another `githubcopilot.com`
+# host, or `https://copilot-api.<enterprise host>`, and appends `/v1/decisions`
+# or `/v1/systemone`. `{env:NAME}` reads the base from the environment. HTTPS
+# is required, except for numeric loopback HTTP or with `allow_http`. No
+# credentials, query, fragment, whitespace, or control characters.
 # Type: string. Required.
 # base_url = "https://api.typesafe.ai"
 
 # Decision model identifier, nonblank and without control characters.
 # Type: string. Default: `jev-latest` for typesafe, `gpt-6-luna` for openai,
-# `gemini-decision-1` for google.
+# `gemini-decision-1` for google, `gpt-6-luna-decisions` for copilot.
 # model = <string>
 
 # Environment variable holding the credential when no key is saved for this
 # endpoint, never the credential itself. Project environment values are
 # excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and
-# `GEMINI_API_KEY`.
+# `GEMINI_API_KEY`. Copilot takes none.
 # Type: string. Default: unset.
 # api_key_env = <string>
 
@@ -2423,8 +2438,10 @@ version = 4
 # allow_http = false
 
 # Whether features such as `browser` may send screenshots to this endpoint.
-# `false` keeps it to text. TypeSafe takes text only and refuses `true`.
-# Type: boolean. Default: `true` for openai and google, `false` for typesafe.
+# `false` keeps it to text. TypeSafe and Copilot's `microsoft-decision` models
+# take text only and refuse `true`.
+# Type: boolean. Default: `true` for openai, google, and copilot, `false` for
+# typesafe and copilot's `microsoft-decision` models.
 # images = <boolean>
 
 # [embeddings.my-embeddings]

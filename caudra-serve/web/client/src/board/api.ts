@@ -40,6 +40,8 @@ export type Place = { before?: string; after?: string }
 export type NewCard = { title: string; description?: string; labels?: string[]; lane?: string }
 /** The fields an edit replaces. `lane` moves the card to the end of that lane in the same change. */
 export type CardEdit = { title?: string; description?: string; labels?: string[]; archived?: boolean; lane?: string }
+/** One change to several cards. `move` puts the cards at the end of `lane` in the order given. */
+export type BulkAction = { action: "move"; lane: string } | { action: "addLabel" | "removeLabel"; label: string } | { action: "archive" | "unarchive" | "delete" }
 export type BoardApi = ReturnType<typeof boardApi>
 
 /** The board of the worktree `client` serves. Every change answers the whole board. */
@@ -60,6 +62,8 @@ export function boardApi(client: Pick<ReturnType<typeof workbenchClient>, "send"
     updateCard: (card: string, revision: number, edit: CardEdit) => change("card/update", { card, revision, ...edit }),
     moveCard: (card: string, lane: string, place: Place) => change("card/move", { card, lane, ...place }),
     deleteCard: (card: string) => change("card/delete", { card }),
+    /** Makes `action` to every card in `cards`, or to none of them. */
+    bulk: (cards: string[], action: BulkAction) => change("card/bulk", { cards, ...action }),
     /** Links a session the node shows; `launched` says the card started it. */
     linkSession: (card: string, session: string, launched = false) => change("card/link", { card, session, launched }),
     unlinkSession: (card: string, session: string) => change("card/unlink", { card, session }),

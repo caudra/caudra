@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { shared } from "@/lib/share"
-import { blockersOf, covers, goneTabs, groupHolds, groupProject, ownedBy, placed, projectGroup, projectsApi, worktreeGroup, type Blocker, type CloneRequest, type Folders, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { blockersOf, covers, goneTabs, groupHolds, groupProject, ownedBy, placed, projectGroup, projectsApi, worktreeGroup, type AddOptions, type Blocker, type CloneRequest, type Folders, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -65,11 +65,13 @@ export interface ProjectsState {
    * or when they were never listed. The event stream keeps the server's
    * own node's projects current. */
   refreshProjectsFor: (cwd: string, node?: NodeId) => Promise<void>
-  /** Lists the project `path` is in on `node` from now on and picks it.
+  /** Lists the project `path` is in on `node` and picks it unless `keepLayout`.
    * False when the node refused, which `refusals` then names. */
-  addProject: (path: string, node?: NodeId) => Promise<boolean>
+  addProject: (path: string, node?: NodeId, options?: AddOptions & { keepLayout?: boolean }) => Promise<boolean>
   /** The subfolders of `path` on `node`, or of where its folders start when absent. */
   listFolders: (path: string | undefined, hidden: boolean, node?: NodeId) => Promise<Folders>
+  /** Creates `path` on `node` with the folders missing above it, and lists it. */
+  createFolder: (path: string, node?: NodeId) => Promise<Folders>
   /** Creates a worktree of the project on `branch`, named for it when
    * empty, picks it, and opens a chat there. */
   createWorktree: (projectId: string, branch: string, node?: NodeId, options?: { base?: string; upstream?: string }) => Promise<boolean>
@@ -214,12 +216,12 @@ export function createProjectsSlice(
       },
       dismissRefusal,
       chatIn,
-      addProject: async (path, node = SELF_NODE) => {
+      addProject: async (path, node = SELF_NODE, options) => {
         const row = refusalRow(ADDING, node)
         dismissRefusal(row)
         try {
-          const added = await projectsApi(fetch, storage, node).add(path)
-          get().pickProject(projectGroup(added))
+          const added = await projectsApi(fetch, storage, node).add(path, options)
+          if (!options?.keepLayout) get().pickProject(projectGroup(added))
         } catch (error) {
           return refuse(row, error)
         }
@@ -227,6 +229,7 @@ export function createProjectsSlice(
         return true
       },
       listFolders: async (path, hidden, node = SELF_NODE) => projectsApi(fetch, storage, node).folders(path, hidden),
+      createFolder: async (path, node = SELF_NODE) => projectsApi(fetch, storage, node).createFolder(path),
       createWorktree: async (projectId, branch, node = SELF_NODE, options) => {
         const row = refusalRow(projectId, node)
         dismissRefusal(row)

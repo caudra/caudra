@@ -24,7 +24,6 @@ use caudra_browser::network::Filter;
 use caudra_browser::prerender::NetworkRules;
 use caudra_browser::upload::{MAX_UPLOAD_BYTES, NO_FILES};
 use caudra_browser::wire::UploadFile;
-use caudra_config::Feature;
 use futures_lite::future;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -53,7 +52,8 @@ use crate::types::{AgentEvent, TaskCard, TextOutput, ToolDoneEvent, ToolOutput};
 
 pub const NAME: &str = "browser";
 pub const DESCRIPTION: &str = "Drive the built-in browser of `caudra serve` through the `browser` module in the code tool: `await browser.open(url)`, then `observe`, `perform`, `read`, `screenshot` and the rest, or `run` a goal that the decision engine drives step by step. See `help(\"browser\")` in a snippet.";
-pub const UNAVAILABLE: &str = "browser is unavailable: it needs `[experimental] serve`, and a `caudra serve` running for this state directory";
+pub const UNAVAILABLE: &str =
+    "browser is unavailable: it needs a `caudra serve` running for this state directory";
 const ACTION_FIELD: &str = "action";
 const PATH_FIELD: &str = "path";
 const PNG_FIELD: &str = "png";
@@ -587,11 +587,8 @@ fn reach() -> Option<Arc<dyn BrowserReach>> {
     REACH.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Why the `browser` module cannot answer in `ctx`'s session, `None` when it can.
-pub fn unavailable(ctx: &ToolContext) -> Option<String> {
-    if !ctx.config.features.enabled(Feature::Serve) {
-        return Some(UNAVAILABLE.to_owned());
-    }
+/// Why the `browser` module cannot answer, `None` when it can.
+pub fn unavailable() -> Option<String> {
     match reach() {
         Some(reach) => reach.unavailable(),
         None => Some(UNAVAILABLE.to_owned()),
@@ -1275,7 +1272,7 @@ fn hand_back_text(back: &HandBack) -> Option<String> {
 
 /// The browser `webfetch` renders a low-signal page in when `ctx`'s session can reach one.
 pub fn page_renderer(ctx: &ToolContext) -> Option<Arc<dyn PageRenderer>> {
-    unavailable(ctx).is_none().then(|| {
+    unavailable().is_none().then(|| {
         Arc::new(Prerenderer {
             directory: ctx.permissions.project_cwd(),
         }) as Arc<dyn PageRenderer>
@@ -1836,7 +1833,7 @@ mod tests {
         }
 
         fn ctx(&self, call: &str) -> ToolContext {
-            let mut ctx = served_ctx(true);
+            let mut ctx = served_ctx();
             ctx.background = Some(self.tasks.clone());
             ctx.tool_use_id = Some(call.to_owned());
             ctx.session_id = Some(SessionRef::from_id(self.id));
@@ -2052,7 +2049,7 @@ mod tests {
             BrowserTool
                 .parse(&approval_perform())
                 .unwrap()
-                .execute(&served_ctx(true)),
+                .execute(&served_ctx()),
         );
 
         assert!(result.is_error);
@@ -2247,26 +2244,21 @@ mod tests {
         }
     }
 
-    fn served_ctx(serve: bool) -> ToolContext {
+    fn served_ctx() -> ToolContext {
         let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.config.features = match serve {
-            true => FeatureFlags::all(),
-            false => FeatureFlags::default(),
-        };
+        ctx.config.features = FeatureFlags::all();
         super::super::register(&ctx.registry, ctx.config.features).unwrap();
         ctx
     }
 
-    #[test_case(false, None, Some(UNAVAILABLE) ; "serve_off")]
-    #[test_case(true, Some(NO_SERVER), Some(NO_SERVER) ; "no_server_reachable")]
-    #[test_case(true, None, None ; "server_reachable_with_a_browser")]
-    fn the_module_answers_only_with_serve_on_and_a_server_reachable(
-        serve: bool,
+    #[test_case(Some(NO_SERVER), Some(NO_SERVER) ; "no_server_reachable")]
+    #[test_case(None, None ; "server_reachable_with_a_browser")]
+    fn the_module_answers_only_with_a_server_reachable(
         reach_says: Option<&'static str>,
         unavailable: Option<&str>,
     ) {
         let (_fake, _turn) = installed(reach_says, AgentReply::Ok(json!({})));
-        let ctx = served_ctx(serve);
+        let ctx = served_ctx();
 
         assert_eq!(
             ToolModule::browser(&ctx).unavailable().as_deref(),
@@ -2357,7 +2349,7 @@ mod tests {
     #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), Some(PROFILE_FILE) ; "save_of_a_capture")]
     #[test_case(json!({"action": "read", "download": GUID}), None ; "read")]
     fn a_call_asks_for_the_path_it_writes(input: Value, scope: Option<&str>) {
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool.parse(&input).unwrap();
 
         let scopes = smol::block_on(call.permission_scopes(&ctx));
@@ -2392,7 +2384,7 @@ mod tests {
     fn an_upload_asks_to_read_each_file_it_sends_at_the_risk_of_a_write() {
         let directory = TempDir::new().unwrap();
         let (file, input) = upload_input(&directory);
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool.parse(&input).unwrap();
 
         let intent = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
@@ -2418,7 +2410,7 @@ mod tests {
         let directory = TempDir::new().unwrap();
         let (_, input) = upload_input(&directory);
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB, "files": [] })));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
 
         let result = smol::block_on(BrowserTool.parse(&input).unwrap().execute(&ctx));
 
@@ -2459,7 +2451,7 @@ mod tests {
         let saved = project.path().join("reports").join(SAVED_FILE);
         let file = downloaded(&downloads, SAVED_FILE, CSV_TEXT.as_bytes());
         let (fake, _turn) = installed(None, AgentReply::Ok(json!(file)));
-        let mut ctx = served_ctx(true);
+        let mut ctx = served_ctx();
         let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
         ctx.hosted = Some(hosted.clone());
         let call = BrowserTool
@@ -2501,7 +2493,7 @@ mod tests {
         };
         fs::write(&file.path, PROFILE_JSON).unwrap();
         let (fake, _turn) = installed(None, AgentReply::Ok(json!(file)));
-        let mut ctx = served_ctx(true);
+        let mut ctx = served_ctx();
         let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
         ctx.hosted = Some(hosted.clone());
         let call = BrowserTool
@@ -2529,7 +2521,7 @@ mod tests {
         let project = TempDir::new().unwrap();
         let saved = project.path().join(SAVED_FILE);
         let (_fake, _turn) = installed(None, AgentReply::Error(NO_DOWNLOAD.to_owned()));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool
             .parse(&json!({"action": "save", "download": GUID, "path": saved}))
             .unwrap();
@@ -2588,7 +2580,7 @@ mod tests {
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB })));
         let call = BrowserTool.parse(&input).unwrap();
 
-        let result = smol::block_on(call.execute(&served_ctx(true)));
+        let result = smol::block_on(call.execute(&served_ctx()));
 
         assert!(!result.is_error, "{:?}", result.output);
         assert_eq!(fake.calls.lock().unwrap()[0].request, sent);
@@ -2606,7 +2598,7 @@ mod tests {
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({ "tab": TAB })));
         let call = BrowserTool.parse(&input).unwrap();
 
-        let result = smol::block_on(call.execute(&served_ctx(true)));
+        let result = smol::block_on(call.execute(&served_ctx()));
 
         assert!(!result.is_error, "{:?}", result.output);
         assert_eq!(fake.calls.lock().unwrap()[0].request, sent);
@@ -2636,7 +2628,7 @@ mod tests {
             None,
             AgentReply::Ok(json!({"tab": TAB, PNG_FIELD: STANDARD.encode(PNG)})),
         );
-        let mut ctx = served_ctx(true);
+        let mut ctx = served_ctx();
         let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
         ctx.hosted = Some(hosted.clone());
         let call = BrowserTool
@@ -2662,7 +2654,7 @@ mod tests {
     #[test]
     fn an_open_names_its_profile_incognito_and_tab() {
         let (fake, _turn) = installed(None, AgentReply::Ok(json!({"tab": TAB})));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool
             .parse(&json!({"action": "open", "url": URL, "profile": PROFILE, "incognito": true, "name": TAB_NAME}))
             .unwrap();
@@ -2695,7 +2687,7 @@ mod tests {
 
     fn read_with(reply: AgentReply, input: Value) -> (Value, Vec<AgentCall>) {
         let (fake, _turn) = installed(None, reply);
-        let mut ctx = served_ctx(true);
+        let mut ctx = served_ctx();
         let hosted = HostedCall::new(NAME, READ_ACTION.to_owned());
         ctx.hosted = Some(hosted.clone());
         let result = smol::block_on(BrowserTool.parse(&input).unwrap().execute(&ctx));
@@ -2830,7 +2822,7 @@ mod tests {
     #[test]
     fn a_refusal_reaches_the_agent_in_the_servers_words() {
         let (_fake, _turn) = installed(None, AgentReply::Error(NO_SERVER.to_owned()));
-        let ctx = served_ctx(true);
+        let ctx = served_ctx();
         let call = BrowserTool.parse(&json!({"action": "status"})).unwrap();
 
         let result = smol::block_on(call.execute(&ctx));
@@ -2839,17 +2831,15 @@ mod tests {
         assert_eq!(result.output.unwrap_err(), NO_SERVER);
     }
 
-    #[test_case(false, None, false ; "serve_off")]
-    #[test_case(true, Some(NO_SERVER), false ; "no_server_reachable")]
-    #[test_case(true, None, true ; "server_reachable_with_a_browser")]
+    #[test_case(Some(NO_SERVER), false ; "no_server_reachable")]
+    #[test_case(None, true ; "server_reachable_with_a_browser")]
     fn webfetch_gets_a_renderer_only_where_a_browser_answers(
-        serve: bool,
         reach_says: Option<&'static str>,
         renders: bool,
     ) {
         let (_fake, _turn) = installed(reach_says, AgentReply::Ok(json!({})));
 
-        assert_eq!(page_renderer(&served_ctx(serve)).is_some(), renders);
+        assert_eq!(page_renderer(&served_ctx()).is_some(), renders);
     }
 
     fn render_request() -> RenderRequest {
@@ -2873,7 +2863,7 @@ mod tests {
             untrusted: true,
         };
         let (fake, _turn) = installed(None, AgentReply::Ok(json!(page)));
-        let renderer = page_renderer(&served_ctx(true)).unwrap();
+        let renderer = page_renderer(&served_ctx()).unwrap();
 
         let rendered = smol::block_on(renderer.render(render_request())).unwrap();
 
@@ -2902,7 +2892,7 @@ mod tests {
     #[test]
     fn a_render_the_server_refuses_fails_in_its_words() {
         let (_fake, _turn) = installed(None, AgentReply::Error(NO_SERVER.to_owned()));
-        let renderer = page_renderer(&served_ctx(true)).unwrap();
+        let renderer = page_renderer(&served_ctx()).unwrap();
 
         let failed = smol::block_on(renderer.render(render_request())).unwrap_err();
 

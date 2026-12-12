@@ -71,6 +71,10 @@ Messaging assumes you trust other programs running as the same operating-system 
 
 Delivery exposes the message to the recipient's model provider as conversation context. The recipient can have a different provider, permission mode, or saved grants. Even two Ask-mode sessions need not have equivalent authority. Do not use another session to route around a denied action. `auto` trusts every session you linked, because you own them all. Use `hold` or `refuse` when you need manual control or isolation.
 
+The [Messaging page](/docs/messaging/#message-agents-as-you) sends your messages as **You**. Only the hub marks a message as yours, for a device you signed in, so a linked machine, an ingress token, an app, or a `--from` label cannot claim to be you. Your message reaches the recipient as received mail, through its inbound policy and screening. It never counts as a prompt typed in that session, so it approves no action and changes no permission. An agent's private reply to you is untrusted text from that agent.
+
+Only you change a session's subscriptions, consumer groups, and broadcast setting, in the session or on the [Messaging page](/docs/messaging/#change-memberships). A session on another machine also needs the node's `mail:control` [scope](/docs/serve/#node-scopes), which pairing does not grant. The `mail` and `mail:wake` scopes, apps, and agent tools cannot change membership. A membership change leaves the session's inbound policy and its project's restrictions as they are.
+
 ### Screening received messages
 
 With a [decision endpoint](/docs/providers/#decision-endpoints) active and `content_screening` on, the receiving machine screens every message before its session sees it. That covers direct, topic, and caught-up messages, commission requests and outcomes, and messages from scripts and webhooks. While screening runs, the message starts no turn and no hook sees it. Its sender's receipt reads `queued`, with the reason `Content screening checks the message before the recipient sees it`.
@@ -936,17 +940,17 @@ Auto is not a security boundary. An engine miss can let an eligible call run. En
 
 ### Decision engine advice
 
-The decision engine sends its requests to the active decision endpoint, a `[decisions.<name>]` table in the global `providers.toml`. Add one with `/login` or `caudra auth login --decision`, which offer TypeSafe Jev, OpenAI Luna, Google Gemini Decision, and a custom endpoint. Switch with `/decisions model`, `/decisions next`, or `caudra decisions use <name|off>`. With no active endpoint, `[decisions]` settings have no effect, and existing decision logs stay untouched. Once an endpoint is active, the features run in their default modes, and Auto still has to be selected. See [Decision endpoints](/docs/providers/#decision-endpoints) for the fields, the presets, and how keys are found.
+The decision engine sends its requests to the active decision endpoint, a `[decisions.<name>]` table in the global `providers.toml`. Add one with `/login` or `caudra auth login --decision`, which offer TypeSafe Jev, OpenAI Luna, Google Gemini Decision, GitHub Copilot Luna Decisions, GitHub Copilot Enterprise, and a custom endpoint. The Copilot presets send your Copilot sign-in instead of a key. Switch with `/decisions model`, `/decisions next`, or `caudra decisions use <name|off>`. With no active endpoint, `[decisions]` settings have no effect, and existing decision logs stay untouched. Once an endpoint is active, the features run in their default modes, and Auto still has to be selected. See [Decision endpoints](/docs/providers/#decision-endpoints) for the fields, the presets, and how keys are found.
 
 Decision features need an active endpoint. Configure them in the `[decisions]` table of the global `caudra.toml`. A project may disable a feature or logging and shorten retention, but cannot change thresholds or enable a feature. Projects cannot add or select an endpoint, because endpoints live only in the global `providers.toml`. See the [configuration reference](/docs/configuration/#decisions) for fields, defaults, and supported modes.
 
 Configuring an endpoint, by hand or through login, is the consent to send decision context to it. HTTPS needs no other opt-in, and neither does plain HTTP to numeric loopback. Plain HTTP to any other host needs `allow_http = true` on the endpoint. Use it only when you control the transport protection, such as an encrypted tunnel. Private and CGNAT addresses do not prove that a tunnel exists.
 
-A TypeSafe endpoint receives text only. An OpenAI or Google endpoint also receives the screenshots that the `browser` feature takes. Caudra sends them unchanged, since it cannot redact what an image shows. To send no screenshots, set `browser = "off"` under `[decisions.features]` in `caudra.toml`, or set `images = false` on the endpoint in `providers.toml`.
+A TypeSafe endpoint, or a Copilot endpoint with a `microsoft-decision-*` model, receives text only. An OpenAI, Google, or other Copilot endpoint also receives the screenshots that the `browser` feature takes. Caudra sends them unchanged, since it cannot redact what an image shows. To send no screenshots, set `browser = "off"` under `[decisions.features]` in `caudra.toml`, or set `images = false` on the endpoint in `providers.toml`.
 
 Decision requests do not follow HTTP redirects. A request to a numeric loopback endpoint always connects directly. Other endpoints use the [network proxy](/docs/cli/#network-proxies), which a project `.env` cannot set.
 
-With an endpoint active, every feature except `memory_nudge` is on by default. To evaluate permission advice and Auto screening without changing any prompt, set both to `shadow`:
+With an endpoint active, every feature except `memory_nudge` and `task_outcome` is on by default. To evaluate permission advice and Auto screening without changing any prompt, set both to `shadow`:
 
 ```toml
 [decisions]

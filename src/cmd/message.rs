@@ -100,7 +100,6 @@ fn setup_facts(state: &StateDir, config: &Config, features: FeatureFlags) -> Res
     let local = matches!(hub, HubReach::Local { .. });
     Ok(SetupFacts {
         messaging: features.enabled(Feature::AgentMessaging),
-        serve: features.enabled(Feature::Serve),
         mail_service: services_in_force(state.persistent_path())
             .ok()
             .map(|services| services.contains(&LinkService::Mail)),
@@ -1045,7 +1044,7 @@ mod tests {
     const HOSTILE_LINES: &str = "first\nsecond\u{1b}[31m";
     const MESSAGE_NAME: &str = "brisk-calm-otter";
     const TOPIC: &str = "ci.failures";
-    const HANDLE: &str = "ci-watcher";
+    const HANDLE: &str = "peer_ci-watcher";
     const LABEL: &str = "nightly-ci";
     const TITLE: &str = "Parser review";
     const SESSION: &str = "0193a5f6-0000-7000-8000-000000000001";
@@ -1782,7 +1781,6 @@ mod tests {
         let state = StateDir::from_path(root.path().to_path_buf());
         let facts = SetupFacts {
             messaging: true,
-            serve: true,
             mail_service: Some(true),
             hub: hub_reach(&state, &LinkConfig::default()),
             screening: None,

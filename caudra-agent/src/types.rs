@@ -118,6 +118,7 @@ const MEMORY_PENDING_LABEL: &str = "pending";
 const MEMORY_HITS_HEADING: &str = "Notes matching";
 const MEMORY_HIT_BULLET: &str = "- ";
 const MEMORY_HIT_INDENT: &str = "  ";
+const MEMORY_HIT_COLLECTION: &str = " in collection ";
 pub(crate) const LINE_NOUN: &str = "line";
 const NONE_LEAD: &str = "no ";
 const EMPTY_LABEL: &str = "empty";
@@ -1187,6 +1188,9 @@ pub struct MemoryHit {
     /// note held by reference. The model never reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The shared collection holding the note; `None` for the project's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
 }
 
 impl MemoryHit {
@@ -1195,9 +1199,14 @@ impl MemoryHit {
         format!("{}+1", self.seq)
     }
 
-    /// `- 547+1 flaky-tests.md: Flaky tests`, with the matching line under it.
+    /// `- 547+1 flaky-tests.md: Flaky tests`, with the matching line under
+    /// it, and `- 3+1 ssh.md in collection "work": SSH hosts` for a shared
+    /// collection's note.
     fn as_text(&self) -> String {
         let mut text = format!("{MEMORY_HIT_BULLET}{} {}", self.address(), self.name);
+        if let Some(collection) = &self.collection {
+            let _ = write!(text, "{MEMORY_HIT_COLLECTION}\"{collection}\"");
+        }
         if !self.heading.is_empty() {
             let _ = write!(text, ": {}", self.heading);
         }
@@ -5238,6 +5247,7 @@ mod tests {
                     heading: "Flaky tests".into(),
                     line: Some("Retry the flaky suite once.".into()),
                     path: Some("/notes/flaky-tests.md".into()),
+                    collection: None,
                 },
                 MemoryHit {
                     seq: 3,
@@ -5245,6 +5255,7 @@ mod tests {
                     heading: String::new(),
                     line: None,
                     path: None,
+                    collection: Some("work".into()),
                 },
             ]),
             notices: Vec::new(),
@@ -5256,7 +5267,7 @@ mod tests {
                 "{MEMORY_HITS_HEADING} \"{QUERY}\", best first:\n\
                  {MEMORY_HIT_BULLET}7+1 flaky-tests.md: Flaky tests\n\
                  {MEMORY_HIT_INDENT}Retry the flaky suite once.\n\
-                 {MEMORY_HIT_BULLET}3+1 ci.md"
+                 {MEMORY_HIT_BULLET}3+1 ci.md{MEMORY_HIT_COLLECTION}\"work\""
             )
         );
         assert_eq!(

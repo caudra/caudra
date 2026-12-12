@@ -53,8 +53,6 @@ fn configure(config: &Path) {
         directory.join("caudra.toml"),
         format!(
             r#"version = {CONFIG_VERSION}
-[experimental]
-serve = true
 [models]
 refresh = false
 [ui]

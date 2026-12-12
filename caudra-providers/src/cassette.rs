@@ -18,7 +18,7 @@ use tracing::warn;
 use crate::model::{Model, ModelInfo, TokenUsage};
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::{
-    AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport,
+    AgentError, CacheKey, ContentBlock, Message, ProviderEvent, ProviderUsage, ReasoningTransport,
     RequestOptions, StopReason, StreamResponse,
 };
 
@@ -260,11 +260,18 @@ impl Provider for Replay {
         _messages: &'a [Message],
         _system: &'a str,
         tools: &'a Value,
-        _event_tx: &'a Sender<ProviderEvent>,
+        event_tx: &'a Sender<ProviderEvent>,
         _opts: RequestOptions,
         _cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         let answer = self.0.next(&lane(model, tools));
+        if let Ok(answer) = &answer {
+            for block in &answer.message.content {
+                if let ContentBlock::Text { text } = block {
+                    let _ = event_tx.send(ProviderEvent::TextDelta { text: text.clone() });
+                }
+            }
+        }
         Box::pin(async move { answer.map(Answer::response) })
     }
 
@@ -276,7 +283,7 @@ impl Provider for Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ContentBlock, Role};
+    use crate::Role;
     use serde_json::json;
     use test_case::test_case;
 

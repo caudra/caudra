@@ -13,7 +13,7 @@ import { openServerPage } from "./settings"
 const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
-const NODE_CONFIG = `version = 7\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
+const NODE_CONFIG = `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
 const NODE_LOG = "node.log"
 const LINK_TIMEOUT = 30_000
 const LEASE_TIMEOUT = 30_000

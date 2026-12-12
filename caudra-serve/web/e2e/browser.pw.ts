@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type CDPSession, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -55,6 +55,18 @@ const NOTE_FIELD = "Tell the agent what you did, optional"
 const NOTE = "Logged in, carry on"
 const HANDOFF_TITLE = "Handoff fixture"
 const HANDOFF_REASON = "log in to the shop"
+const PEN_PATH = "/pen"
+const PEN_TITLE = "Pen fixture"
+const PEN_CLICK = "Click the page"
+const HOVER_LABEL = "Hover here"
+const PEN_BOX_WIDTH = 250
+const PEN_BUTTON_HEIGHT = 44
+const HOVER_TOP = 60
+const HOVER_HEIGHT = 80
+const HOVER_STEPS = 5
+/** The pressure a mouse reported as a pen presses with. */
+const PEN_PRESSURE = 0.5
+const SCREENCAST_SOCKET = "/viewer/screencast/connect"
 
 interface Runtime {
   binary: string
@@ -100,7 +112,7 @@ async function showChat(page: Page) {
 }
 
 async function fixture() {
-  const state = { text: "", clicks: 0, scroll: 0, focused: false, choice: "one", nestedScroll: 0, selected: "" }
+  const state = { text: "", clicks: 0, scroll: 0, focused: false, choice: "one", nestedScroll: 0, selected: "", hovers: 0 }
   const server = createServer(async (request, response) => {
     if (request.url === "/event") {
       const chunks: Buffer[] = []
@@ -116,6 +128,12 @@ async function fixture() {
         <style>body{margin:0}p{margin:0 0 0 ${SELECT_LINE_INDENT}px;width:${SELECT_LINE_WIDTH}px;font:20px/${SELECT_LINE_HEIGHT}px monospace;white-space:nowrap}</style>
         <p>${SELECT_LINE}</p>
         <script>let pending=Promise.resolve();document.addEventListener('selectionchange',()=>{const selected=String(getSelection());pending=pending.then(()=>fetch('/event',{method:'POST',body:JSON.stringify({selected})}))})</script>`)
+    } else if (request.url === PEN_PATH) {
+      response.writeHead(200, { "Content-Type": "text/html" })
+      response.end(`<!doctype html><title>${PEN_TITLE}</title>
+        <style>body{margin:0;font:16px system-ui}button,div{box-sizing:border-box;display:block;margin:0 0 0 ${SELECT_LINE_INDENT}px;width:${PEN_BOX_WIDTH}px}button{height:${PEN_BUTTON_HEIGHT}px}#hover{margin-top:${HOVER_TOP - PEN_BUTTON_HEIGHT}px;height:${HOVER_HEIGHT}px;background:#afc9f0;cursor:pointer}</style>
+        <button onclick="report({clicks:++clicks})">${PEN_CLICK}</button><div id="hover" onmouseenter="report({hovers:++hovers})">${HOVER_LABEL}</div>
+        <script>let clicks=0,hovers=0,pending=Promise.resolve();function report(value){pending=pending.then(()=>fetch('/event',{method:'POST',body:JSON.stringify(value)}))}</script>`)
     } else if (request.url === COOKIE_SET_PATH) {
       response.writeHead(200, { "Content-Type": "text/html", "Set-Cookie": `${COOKIE}; Max-Age=3600` })
       response.end(`<!doctype html><title>${COOKIE_SET}</title>`)
@@ -173,6 +191,36 @@ async function canvasClick(page: Page, x: number, y: number, phone: boolean) {
   const position = await canvasPosition(page, x, y)
   if (phone) await canvas.tap({ position })
   else await canvas.click({ position })
+}
+
+type Point = { x: number; y: number }
+
+/** Sends mouse event `type` at `at` in page client pixels as Brave on Linux reports its mouse: as a pen. */
+async function pen(cdp: CDPSession, type: "mouseMoved" | "mousePressed" | "mouseReleased", at: Point) {
+  const move = type === "mouseMoved"
+  const pressed = type === "mousePressed"
+  await cdp.send("Input.dispatchMouseEvent", {
+    type,
+    ...at,
+    button: move ? "none" : "left",
+    buttons: pressed ? 1 : 0,
+    clickCount: move ? 0 : 1,
+    force: pressed ? PEN_PRESSURE : 0,
+    pointerType: "pen"
+  })
+}
+
+/** Hovers the pen from `from` to `to` in steps, with no button held. */
+async function penHover(cdp: CDPSession, from: Point, to: Point) {
+  for (let step = 0; step <= HOVER_STEPS; step++)
+    await pen(cdp, "mouseMoved", {
+      x: from.x + ((to.x - from.x) * step) / HOVER_STEPS,
+      y: from.y + ((to.y - from.y) * step) / HOVER_STEPS
+    })
+}
+
+function centerOf(box: { x: number; y: number; width: number; height: number }) {
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
 }
 
 /** The server's reply to the agent's call `request`, as the agent of `session` when one is given. */
@@ -536,6 +584,61 @@ test("the screencast selects page text with the mouse and copies it", async ({ p
   }
 })
 
+test("a mouse the browser reports as a pen hovers and clicks in the screencast and the DOM view", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "only a desktop browser reports its mouse as a pen")
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const app = await fixture()
+  const moves: { button: string; buttons: number }[] = []
+  page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith(SCREENCAST_SOCKET)) return
+    socket.on("framesent", (frame) => {
+      if (typeof frame.payload !== "string") return
+      const message = JSON.parse(frame.payload)
+      if (message.type === "mouse" && message.event === "mouseMoved") moves.push(message)
+    })
+  })
+  const cdp = await page.context().newCDPSession(page)
+  try {
+    await signIn(page, runtime)
+    await newBrowserTab(page, false)
+    const address = page.getByRole("textbox", { name: "Browser address" })
+    await expect(address).toBeEnabled()
+    await address.fill(`${app.url}${PEN_PATH}`)
+    await address.press("Enter")
+    await expect(page.getByRole("tab", { name: new RegExp(PEN_TITLE), selected: true })).toBeVisible()
+
+    await showScreencast(page)
+    const box = (await page.getByTestId("browser-canvas").boundingBox())!
+    const onCanvas = async (x: number, y: number) => {
+      const position = await canvasPosition(page, x, y)
+      return { x: box.x + position.x, y: box.y + position.y }
+    }
+    const boxCenter = SELECT_LINE_INDENT + PEN_BOX_WIDTH / 2
+    const offTarget = await onCanvas(boxCenter, PEN_BUTTON_HEIGHT / 2)
+    await penHover(cdp, offTarget, await onCanvas(boxCenter, HOVER_TOP + HOVER_HEIGHT / 2))
+    await expect.poll(() => app.state.hovers).toBeGreaterThan(0)
+    await expect(page.getByTestId("browser-canvas")).toHaveCSS("cursor", "pointer")
+    expect(moves).not.toHaveLength(0)
+    for (const move of moves) expect(move).toMatchObject({ button: "none", buttons: 0 })
+
+    await (await openBrowserMenu(page)).getByRole("menuitemradio", { name: "DOM view", exact: true }).click()
+    const copy = page.frameLocator('iframe[title="DOM browser page"]')
+    const button = copy.getByRole("button", { name: PEN_CLICK, exact: true })
+    await expect(button).toBeVisible()
+    const clickAt = centerOf((await button.boundingBox())!)
+    await pen(cdp, "mouseMoved", clickAt)
+    await pen(cdp, "mousePressed", clickAt)
+    await pen(cdp, "mouseReleased", clickAt)
+    await expect.poll(() => app.state.clicks).toBe(1)
+    const hovers = app.state.hovers
+    await penHover(cdp, clickAt, centerOf((await copy.getByText(HOVER_LABEL, { exact: true }).boundingBox())!))
+    await expect.poll(() => app.state.hovers).toBeGreaterThan(hovers)
+  } finally {
+    await cdp.detach()
+    await app.close()
+  }
+})
+
 test("an incognito tab and another profile keep their own cookies", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the profile picker and incognito tabs draw alike on every viewport")
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -814,7 +917,7 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
   } finally { await app.close() }
 })
 
-test("browser download asks for consent and shows progress without downloading", async ({
+test("a browser tab with no browser downloads full Chrome and shows progress", async ({
   page
 }, info) => {
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -847,15 +950,11 @@ test("browser download asks for consent and shows progress without downloading",
   await signIn(page, runtime)
   await newBrowserTab(page, info.project.name === "phone")
   await expect(page.getByRole("heading", { name: "No browser found" })).toBeVisible()
-  expect(consent).toBeNull()
-  await page.getByText("Download options", { exact: true }).click()
-  await page.getByRole("radio", { name: "Full Chrome, includes DevTools" }).check()
-  await page.getByRole("button", { name: "Download browser", exact: true }).click()
+  await expect.poll(() => consent).toEqual({ flavor: "full", consent: true })
   await expect(page.getByRole("progressbar", { name: "Browser download" })).toHaveAttribute(
     "value",
     "10485760"
   )
-  expect(consent).toEqual({ flavor: "full", consent: true })
   await expect(page.getByRole("button", { name: "Installing browser…" })).toBeDisabled()
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `browser-install-${info.project.name}.png`),

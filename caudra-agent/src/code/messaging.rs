@@ -698,9 +698,9 @@ mod tests {
     use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolFilter, ToolRegistry, native};
     use crate::{AgentEvent, AgentMode, Envelope, EventSender};
 
-    const REQUESTER: &str = "planner";
-    const ASSIGNEE: &str = "builder";
-    const ASSIGNEE_TARGET: &str = "@builder";
+    const REQUESTER: &str = "peer_planner";
+    const ASSIGNEE: &str = "peer_builder";
+    const ASSIGNEE_TARGET: &str = "@peer_builder";
     const TEXT: &str = "Fix the flaky linker step";
     const KEY: &str = "linker-fix";
     const PLAN_FILE: &str = "plan.md";

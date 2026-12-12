@@ -4,11 +4,10 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use thiserror::Error;
 
 /// Indexed by [`Feature`] discriminant, so the enum and its config keys stay one list.
-const FEATURE_KEYS: [&str; 8] = [
+const FEATURE_KEYS: [&str; 7] = [
     "lua_plugins",
     "agent_messaging",
     "hooks",
-    "serve",
     "connect",
     "push",
     "graphs",
@@ -22,7 +21,6 @@ pub enum Feature {
     LuaPlugins,
     AgentMessaging,
     Hooks,
-    Serve,
     Connect,
     Push,
     Graphs,
@@ -30,11 +28,10 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::LuaPlugins,
         Self::AgentMessaging,
         Self::Hooks,
-        Self::Serve,
         Self::Connect,
         Self::Push,
         Self::Graphs,
@@ -55,7 +52,6 @@ impl Feature {
             Self::LuaPlugins => "Lua plugins and init.lua",
             Self::AgentMessaging => "agent messages",
             Self::Hooks => "hooks",
-            Self::Serve => "`caudra serve` and its web UI",
             Self::Connect => "`caudra connect` and its relay tunnel",
             Self::Push => "push notifications from `caudra serve` to the mobile apps",
             Self::Graphs => "graph documents and the `graph` tool",
@@ -182,7 +178,6 @@ mod tests {
 
     #[test_case(Feature::AgentMessaging, "experimental.agent_messaging"; "agent_messaging")]
     #[test_case(Feature::Hooks, "experimental.hooks"; "hooks")]
-    #[test_case(Feature::Serve, "experimental.serve"; "serve")]
     #[test_case(Feature::Connect, "experimental.connect"; "connect")]
     #[test_case(Feature::Push, "experimental.push"; "push")]
     #[test_case(Feature::Graphs, "experimental.graphs"; "graphs")]
@@ -195,6 +190,7 @@ mod tests {
 
     #[test_case("decision_engine"; "decision_engine")]
     #[test_case("autopilot"; "autopilot")]
+    #[test_case("serve"; "serve")]
     fn promoted_key_is_unknown(promoted: &str) {
         let error = toml::from_str::<FeatureFlags>(&format!("{promoted} = true")).unwrap_err();
         assert!(

@@ -53,6 +53,10 @@ const KEY_TOO_LARGE_KIND: &str = "key_too_large";
 /// `providers.toml` no longer defines it.
 const REMOVED_KIND: &str = "removed";
 const REMOVED: &str = "The hub no longer defines this endpoint, so the node cannot use it";
+/// Why an endpoint may not leave the hub: it sends the hub's own account
+/// sign-in rather than a key.
+pub(crate) const SIGNS_IN_KIND: &str = "signs_in";
+const SIGNS_IN: &str = "It signs in with the hub's own Copilot account, which never leaves the hub";
 const REFERENCE: &str = "Its base URL or model reads a variable or a file, which never leaves the hub. Write them out in providers.toml to lend it";
 const KEY_UNSET: &str = "Its key comes from a variable that is not set where the hub runs. Set it there, or save the key on the hub's Models page, to lend it";
 const KEY_UNREADABLE: &str = "The hub could not read its key; see the server's log";
@@ -219,6 +223,9 @@ fn lent<C: EndpointClass>(
     shape: &Shape,
     state_dir: &StateDir,
 ) -> Result<(HubEndpoint, Option<String>), &'static str> {
+    if def.signs_in() {
+        return Err(SIGNS_IN_KIND);
+    }
     let destination = def.destination();
     if [name, destination.base_url, &shape.model]
         .into_iter()
@@ -271,6 +278,7 @@ pub(super) fn unlendable_message(reason: &str) -> &'static str {
         KEY_UNREADABLE_KIND => KEY_UNREADABLE,
         KEY_TOO_LARGE_KIND => KEY_TOO_LARGE,
         REMOVED_KIND => REMOVED,
+        SIGNS_IN_KIND => SIGNS_IN,
         _ => UNSAFE,
     }
 }

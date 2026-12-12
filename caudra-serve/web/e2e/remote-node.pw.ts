@@ -16,7 +16,7 @@ const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
 const TOLD_REVOKED = /revoked this machine, so caudra node no longer dials it$/m
 const TOLD_REMOVED = /removed this machine, so caudra node no longer dials it\./m
-const NODE_CONFIG = `version = 7\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
+const NODE_CONFIG = `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
 const FIXTURE = "node-fixture.txt"
 const FIXTURE_TEXT = "Hello from the linked node.\n"
 const PWD_FILE = "pwd.txt"

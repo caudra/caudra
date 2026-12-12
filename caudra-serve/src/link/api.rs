@@ -26,7 +26,7 @@ use url::{Url, form_urlencoded};
 use super::registry::Grant;
 use super::{
     LinkHub, NodeKind, Removal, hub_assignments, hub_credentials, hub_endpoints, hub_env,
-    hub_library, hub_mcp, memory_api,
+    hub_library, hub_mcp, hub_projects, memory_api,
 };
 use crate::Peer;
 use crate::access::Scope;
@@ -82,8 +82,9 @@ pub(crate) struct NodeInvitation {
 }
 
 /// What `POST /api/nodes/invitations` may ask of the invitation, each part
-/// optional: the scopes the node gets instead of all of them, what the hub
-/// lists it as, and how many seconds it stays valid, at most five minutes.
+/// optional: the scopes the node gets instead of every one but
+/// `mail:control`, what the hub lists it as, and how many seconds it stays
+/// valid, at most five minutes.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InvitationTerms {
@@ -110,7 +111,7 @@ impl InvitationTerms {
     fn grant(self) -> Grant {
         Grant {
             invitation_id: None,
-            scopes: self.scopes.unwrap_or_else(Scope::all),
+            scopes: self.scopes.unwrap_or_else(Scope::paired),
             label: self.label.map(String::from),
         }
     }
@@ -235,6 +236,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .merge(hub_mcp::routes())
         .merge(hub_env::routes())
         .merge(hub_library::routes())
+        .merge(hub_projects::routes())
 }
 
 pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {

@@ -8,7 +8,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
 use caudra_agent::AgentMode;
-use caudra_agent::decisions::{remove_decision_endpoint, save_decision_endpoint};
+use caudra_agent::decisions::{preset_def, remove_decision_endpoint, save_decision_endpoint};
 use caudra_agent::mcp::{McpSession, config as mcp_config, oauth as mcp_oauth};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::turn::SlotContext;
@@ -26,10 +26,10 @@ use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol,
 };
 use caudra_config::providers::{
-    Protocol, ProviderDef, ProvidersConfig, ProvidersFile, all_builtins, builtin_provider,
-    custom_api_key_env, custom_provider_def, custom_provider_slug, resolve_api_key_env,
-    resolve_base_url, resolve_default_model, resolve_display_name, resolve_login_url,
-    save_custom_provider, slugify,
+    EndpointTable, Protocol, ProviderDef, ProvidersConfig, ProvidersFile, all_builtins,
+    builtin_provider, custom_api_key_env, custom_provider_def, custom_provider_slug,
+    resolve_api_key_env, resolve_base_url, resolve_default_model, resolve_display_name,
+    resolve_login_url, save_custom_provider, slugify,
 };
 use caudra_config::{
     AgentConfig, Config, DefaultEffect, ModelPolicy, PermissionsConfig, ProfileToolPolicy, ToolKey,
@@ -55,7 +55,7 @@ use caudra_storage::sessions::StoredMode;
 
 use super::credentials;
 use super::decisions::{self, DecisionRow};
-use super::endpoints::{self, ACTIVE_MARKER, EndpointKey, StatusLine};
+use super::endpoints::{self, ACTIVE_MARKER, StatusLine};
 use crate::cli::{AuthMethod, Cli, normalize_tool_name};
 use crate::setup::resolve_model;
 
@@ -66,7 +66,7 @@ pub(super) const AUTH_STATUS_EMPTY: &str = "       ";
 pub(super) const AUTH_STATUS_ENV: &str = "\x1b[33m~ env  \x1b[0m";
 pub(super) const AUTH_STATUS_KEY: &str = "\x1b[32m✓ key  \x1b[0m";
 const AUTH_STATUS_OAUTH: &str = "\x1b[32m✓ oauth\x1b[0m";
-const AUTH_STATUS_TOKEN: &str = "\x1b[32m✓ token\x1b[0m";
+pub(super) const AUTH_STATUS_TOKEN: &str = "\x1b[32m✓ token\x1b[0m";
 const METHOD_SCOPE_ERR: &str = "--method is supported only for Anthropic, OpenAI, xAI, and Copilot";
 const COPILOT_METHOD_ERR: &str = "Copilot supports --method oauth or --method import";
 const HOSTNAME_SCOPE_ERR: &str = "--hostname is supported only for copilot-enterprise";
@@ -553,7 +553,7 @@ fn decision_entries(providers: &ProvidersConfig) -> Vec<DecisionEntry> {
             .decisions
             .get(preset.name)
             .cloned()
-            .unwrap_or_else(|| preset.def()),
+            .unwrap_or_else(|| preset_def(preset).unwrap_or_else(|_| preset.def())),
     });
     let configured = providers
         .decisions
@@ -588,15 +588,7 @@ fn print_decision_menu(
     println!("  {DECISION_MENU_HEADING}");
     println!();
     for (number, entry) in (first..).zip(entries) {
-        let status = match decisions::decision_key(
-            storage,
-            &entry.name,
-            entry.def.api_key_env.as_deref(),
-        )? {
-            EndpointKey::Saved(_) => AUTH_STATUS_KEY,
-            EndpointKey::Env(_) => AUTH_STATUS_ENV,
-            EndpointKey::Missing => AUTH_STATUS_EMPTY,
-        };
+        let status = decisions::decision_key(storage, &entry.name, &entry.def)?.badge();
         let marker = if active.as_deref() == Some(entry.name.as_str()) {
             ACTIVE_MARKER
         } else {
@@ -660,11 +652,26 @@ fn configure_decision(
         }
         DecisionChoice::Custom => prompt_custom_decision()?,
     };
-    let api_key = prompt_decision_key(storage, &name, &def)?;
-    let saved = save_decision_endpoint(storage, &name, def, Some(&api_key))
+    let def = match DecisionPreset::find(&name) {
+        Some(preset) if def.base_url.is_empty() => preset_def(preset)?,
+        _ => def,
+    };
+    let api_key = if def.signs_in() {
+        None
+    } else {
+        Some(prompt_decision_key(storage, &name, &def)?)
+    };
+    let saved = save_decision_endpoint(storage, &name, def.clone(), api_key.as_deref())
         .with_context(|| format!("save decision endpoint '{name}'"))?;
     let endpoint = &saved.endpoint;
-    let key = decisions::decision_key(storage, &name, endpoint.api_key_env.as_deref())?;
+    let key = decisions::decision_key(
+        storage,
+        &name,
+        &DecisionEndpointDef {
+            api_key_env: endpoint.api_key_env.clone(),
+            ..def
+        },
+    )?;
     println!();
     println!(
         "  \x1b[32m✓\x1b[0m Decision endpoint: {} ({} · {})",
@@ -673,11 +680,7 @@ fn configure_decision(
         endpoint.model
     );
     println!("  Base URL: {}", endpoint.base_url);
-    match key {
-        EndpointKey::Saved(masked) => println!("  Key: saved ({masked})"),
-        EndpointKey::Env(variable) => println!("  Key: via {variable}"),
-        EndpointKey::Missing => println!("  Key: none"),
-    }
+    println!("  {}", key.summary());
     if endpoint.allow_http {
         println!("  \x1b[33m!\x1b[0m {PLAIN_HTTP_WARNING}");
     }
@@ -697,8 +700,8 @@ fn prompt_decision_key(
     name: &str,
     def: &DecisionEndpointDef,
 ) -> Result<String> {
-    if let Some(preset) = DecisionPreset::find(name) {
-        println!("  Get a key at {}", preset.key_url);
+    if let Some(key_url) = DecisionPreset::find(name).and_then(|preset| preset.key_url) {
+        println!("  Get a key at {key_url}");
     }
     let stored = load_decision_credentials(storage, name)
         .with_context(|| format!("load the key for decision endpoint '{name}'"))?
@@ -1188,18 +1191,19 @@ fn print_model_jobs(model_arg: Option<&str>, config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
-    if refresh {
-        let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-        let config = super::load_config(&PluginHost::disabled(), cli, &cwd)?;
-        let result = caudra_providers::model_data::refresh(&config.models, true)
-            .context("could not fetch a verified model update")?;
-        println!(
-            "Previous updated_at: {}\nCurrent updated_at: {}\nSwapped: {}",
-            result.old_updated_at, result.new_updated_at, result.swapped
-        );
-        return Ok(());
-    }
+pub fn refresh_models(cli: &Cli) -> Result<()> {
+    let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
+    let config = super::load_config(&PluginHost::disabled(), cli, &cwd)?;
+    let result = caudra_providers::model_data::refresh(&config.models, true)
+        .context("could not fetch a verified model update")?;
+    println!(
+        "Previous updated_at: {}\nCurrent updated_at: {}\nSwapped: {}",
+        result.old_updated_at, result.new_updated_at, result.swapped
+    );
+    Ok(())
+}
+
+pub fn models(cli: &Cli, jobs: bool) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,
@@ -1242,7 +1246,7 @@ pub fn index(cli: &Cli, path: &str) -> Result<()> {
 
     let config = super::load_config(&host, cli, &cwd)?;
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     ensure_index_enabled(&config.agent)?;
     let reg = ToolRegistry::global_arc();
@@ -1597,7 +1601,7 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
         eprintln!("warning: {warning}");
     }
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     let mut model = resolve_model(
         cli.model.as_deref(),
@@ -1792,7 +1796,7 @@ pub fn prompt(
     use crate::cli::PromptVariant;
     use caudra_agent::agent::{build_system_prompt, environment_block, load_instruction_text};
     use caudra_agent::memory::baseline::{MemoryBaseline, open_store as open_memory_store};
-    use caudra_agent::memory::global::GlobalMemory;
+    use caudra_agent::memory::collections::Collections;
     use caudra_agent::prompt::{
         PromptId, TASK_BUILD_CONTRACT, TASK_PLAN_CONTRACT, assemble_task_with_filter,
         plan_mode_prompt,
@@ -1815,7 +1819,7 @@ pub fn prompt(
     let config = super::load_config(&host, cli, &cwd)?;
     runtime.host().websearch().apply(&config.websearch);
     super::configure_native_tools(&config);
-    super::install_native_permission_rules(&host.plugin_rules(), &cwd, &config.agent.memory);
+    super::install_native_permission_rules(&host.plugin_rules(), &cwd);
 
     let cwd_str = cwd.to_string_lossy();
     let instructions = load_instruction_text(&cwd_str);
@@ -1896,8 +1900,7 @@ pub fn prompt(
     let output = match variant {
         PromptVariant::System => {
             let memory = MemoryBaseline::adopt(
-                open_memory_store(Some(&storage), &cwd),
-                GlobalMemory::open(&storage, &config.agent.memory, &cwd),
+                Collections::open(&storage, &cwd, open_memory_store(Some(&storage), &cwd)),
                 None,
                 config.agent.memory.index,
             );
@@ -1967,6 +1970,7 @@ fn with_announcements(
 mod auth_tests {
     use std::slice;
 
+    use super::endpoints::EndpointKey;
     use super::*;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::tools::cli_tool_ctx;
@@ -1975,6 +1979,7 @@ mod auth_tests {
         PLAN_REQUIRED, PLAN_TOOL_NAME, PROFILE_DISABLED, PROFILE_LOADING,
     };
     use caudra_agent::tools::report::{REASON_CODE_MODULE, REASON_CONFIG};
+    use caudra_config::decisions::{COPILOT_ENTERPRISE_PRESET, COPILOT_PRESET};
     use caudra_config::{Effect, Feature, FeatureFlags, PermissionRule, RawConfig};
     use caudra_providers::manifest::ManifestRegistry;
     use caudra_workcell::WorkcellHost;
@@ -2127,11 +2132,21 @@ mod auth_tests {
         let entries = decision_entries(&providers);
 
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, [TYPESAFE, OPENAI, GOOGLE, TUNNEL]);
+        assert_eq!(
+            names,
+            [
+                TYPESAFE,
+                OPENAI,
+                GOOGLE,
+                COPILOT_PRESET,
+                COPILOT_ENTERPRISE_PRESET,
+                TUNNEL
+            ]
+        );
         assert_eq!(entries[0].def, typesafe);
         assert_eq!(entries[0].label, DECISION_PRESETS[0].display_name);
         assert_eq!(entries[1].def, DECISION_PRESETS[1].def());
-        assert_eq!(entries[3].label, TUNNEL_LABEL);
+        assert_eq!(entries[5].label, TUNNEL_LABEL);
     }
 
     #[test_case("1", Some(DecisionProtocol::TypeSafe) ; "first")]
@@ -2139,7 +2154,9 @@ mod auth_tests {
     #[test_case("openai", Some(DecisionProtocol::OpenAI) ; "by_name")]
     #[test_case("3", Some(DecisionProtocol::Google) ; "third")]
     #[test_case("google", Some(DecisionProtocol::Google) ; "google_by_name")]
-    #[test_case("4", None ; "out_of_range")]
+    #[test_case("4", Some(DecisionProtocol::Copilot) ; "fourth")]
+    #[test_case("copilot", Some(DecisionProtocol::Copilot) ; "copilot_by_name")]
+    #[test_case("5", None ; "out_of_range")]
     #[test_case("0", None ; "zero")]
     fn decision_protocol_selection(input: &str, expected: Option<DecisionProtocol>) {
         assert_eq!(decision_protocol(input), expected);

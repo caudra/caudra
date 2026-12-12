@@ -16,10 +16,49 @@ use crate::observe::Op;
 use crate::routes::RouteSummary;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 13;
+pub const STREAM_PROTOCOL_VERSION: u32 = 14;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
+/// The CSS cursor keywords a [`ServerMessage::Cursor`] carries, and the only ones.
+pub const CURSOR_KEYWORDS: &[&str] = &[
+    "auto",
+    "default",
+    "none",
+    "context-menu",
+    "help",
+    "pointer",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "text",
+    "vertical-text",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "all-scroll",
+    "col-resize",
+    "row-resize",
+    "n-resize",
+    "e-resize",
+    "s-resize",
+    "w-resize",
+    "ne-resize",
+    "nw-resize",
+    "se-resize",
+    "sw-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "zoom-in",
+    "zoom-out",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -465,6 +504,12 @@ pub enum ServerMessage {
         x: f64,
         y: f64,
         action: String,
+    },
+    /// The page's own mouse cursor under the screencast viewer's pointer, one of
+    /// [`CURSOR_KEYWORDS`].
+    Cursor {
+        tab: String,
+        cursor: String,
     },
     /// One decision of the run that drives the tab: the op it takes, the element it acts on in
     /// page CSS pixels, and the likeliest actions it weighed.
@@ -1086,6 +1131,11 @@ mod tests {
             serde_json::from_value::<ClientMessage>(value).unwrap(),
             expected
         );
+    }
+
+    #[test_case(ServerMessage::Cursor { tab: "t1".to_owned(), cursor: "pointer".to_owned() }, json!({"type": "cursor", "tab": "t1", "cursor": "pointer"}) ; "cursor")]
+    fn server_messages_serialize(message: ServerMessage, expected: Value) {
+        assert_eq!(serde_json::to_value(message).unwrap(), expected);
     }
 
     #[test_case(json!({"type": "ack", "seq": 1, "x": 0}) ; "message")]

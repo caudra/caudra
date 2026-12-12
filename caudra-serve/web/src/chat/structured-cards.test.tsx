@@ -210,30 +210,19 @@ describe("structured cards", () => {
   test("compaction finishes in place, and the usage of each request adds up once in the session", () => {
     const notification = (event: unknown) =>
       structuredEventNotificationSchema.parse({ sessionId: "s", runId: 42, event })
-    const usage = {
-      type: "turnUsage",
-      usage: {
-        input_tokens: 100,
-        output_tokens: 20,
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 0
-      },
-      costUsd: 0.01,
-      model: "test",
-      provider: "test"
-    }
+    const usage = structuredEventNotificationSchema.parse(JSON.parse(readFileSync(new URL("live/turn-usage.json", fixtures), "utf8")))
     const session = reduce(
       emptySession("s", null),
       [
         notification({ type: "compacting" }),
         notification({ type: "compaction_done" }),
-        notification(usage),
-        notification(usage)
+        usage,
+        usage
       ].map((notification) => ({ type: "structured", notification }))
     )
     expect(itemsOf(session)).toHaveLength(2)
     expect(itemsOf(session)[0]).toMatchObject({ type: "compaction", complete: true })
-    expect(itemsOf(session)[1]).toMatchObject({ type: "usage", event: usage })
+    expect(itemsOf(session)[1]).toMatchObject({ type: "usage", event: { usage: { reasoning_output_tokens: 12 } } })
     expect(session.totals).toMatchObject({ inputTokens: 200, outputTokens: 40, costUsd: 0.02 })
   })
 })

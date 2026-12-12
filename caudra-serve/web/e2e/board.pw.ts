@@ -13,7 +13,11 @@ const FIRST = "Fix the login form"
 const EDITED = "Fix the login form on Safari"
 const SECOND = "Write the release notes"
 const LABEL = "bug"
+const BULK_LABEL = "release"
 const DESCRIPTION = "Safari drops the **cookie**."
+const LONG_DESCRIPTION = Array.from({ length: 200 }, (_, line) => `Step ${line + 1}`).join("\n")
+const WHEEL_STEP_PX = 600
+const WHEEL_INTERVAL_MS = 300
 const RENAMED = "QA"
 const ADDED = "Blocked"
 const PINNED = "Add the login form"
@@ -235,6 +239,83 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await archived.click()
   await page.keyboard.press("Escape")
   await expect(card(lane("Done"), SECOND)).toBeVisible()
+
+  await card(lane("Done"), SECOND).getByRole("button", { name: SECOND, exact: true }).click()
+  await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(LONG_DESCRIPTION)
+  const editor = dialog.getByTestId("card-description").locator(".cm-scroller")
+  const cap = await page.evaluate(() => Math.min(24 * parseFloat(getComputedStyle(document.documentElement).fontSize), 0.45 * innerHeight))
+  expect((await editor.boundingBox())!.height).toBeLessThanOrEqual(cap + 1)
+  const body = dialog.locator("[data-slot=dialog-body]")
+  const commits = dialog.getByRole("region", { name: "Commits", exact: true })
+  if (info.project.name === "desktop") {
+    await editor.hover()
+    await editor.evaluate(element => element.scrollTo({ top: element.scrollHeight }))
+    await expect.poll(async () => {
+      await page.mouse.wheel(0, WHEEL_STEP_PX)
+      return body.evaluate(element => element.scrollTop)
+    }, { intervals: [WHEEL_INTERVAL_MS] }).toBeGreaterThan(0)
+  } else {
+    await commits.scrollIntoViewIfNeeded()
+  }
+  await expect(commits).toBeInViewport()
+  await expect(dialog.getByRole("button", { name: "Save", exact: true })).toBeInViewport()
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
+  await asking.getByRole("button", { name: "Don't save", exact: true }).click()
+  await expect(dialog).toBeHidden()
+
+  const selectCard = (where: Locator, title: string) => card(where, title).getByRole("checkbox", { name: `Select ${title}`, exact: true }).click()
+  const bar = page.getByRole("toolbar", { name: "Selected cards", exact: true })
+  const barAction = (name: string) => bar.getByRole("button", { name, exact: true })
+  await selectCard(lane("Todo"), EDITED)
+  if (info.project.name === "desktop") {
+    await card(lane("Done"), SECOND).getByRole("button", { name: SECOND, exact: true }).click({ modifiers: ["ControlOrMeta"] })
+  } else {
+    await selectCard(lane("Done"), SECOND)
+  }
+  await expect(dialog).toBeHidden()
+  await expect(bar).toContainText("2 selected")
+  await expect(page.locator("[data-card-id][data-selected]")).toHaveCount(2)
+
+  await barAction("Move to").click()
+  await page.getByRole("menuitem", { name: "Backlog", exact: true }).click()
+  await expect(card(lane("Backlog"), EDITED)).toBeVisible()
+  await expect(card(lane("Backlog"), SECOND)).toBeVisible()
+  await expect(bar).toContainText("2 selected")
+
+  await barAction("Labels").click()
+  await page.getByRole("menuitem", { name: "Add label", exact: true }).click()
+  await page.getByRole("menuitem", { name: "New label…", exact: true }).click()
+  const labelling = page.getByRole("dialog", { name: "Add label", exact: true })
+  await labelling.getByRole("textbox", { name: "Label", exact: true }).fill(BULK_LABEL)
+  await labelling.getByRole("button", { name: "Add label", exact: true }).click()
+  await expect(card(lane("Backlog"), EDITED)).toContainText(BULK_LABEL)
+  await expect(card(lane("Backlog"), SECOND)).toContainText(BULK_LABEL)
+
+  await barAction("Copy as Markdown").click()
+  await expect.poll(clipboard).toContain(`## ${EDITED}\n`)
+  await expect.poll(clipboard).toContain(`## ${SECOND}\n`)
+
+  await barAction("Archive").click()
+  await expect(bar).toBeHidden()
+  await expect(lane("Backlog").getByTestId("board-card")).toHaveCount(0)
+  await openFilters(page)
+  await archived.click()
+  await page.keyboard.press("Escape")
+  await laneMenu("Backlog", "Select all cards")
+  await expect(bar).toContainText("2 selected")
+  await barAction("Unarchive").click()
+  await expect(card(lane("Backlog"), EDITED)).not.toContainText("Archived")
+  await expect(card(lane("Backlog"), SECOND)).not.toContainText("Archived")
+
+  await page.keyboard.press("Escape")
+  await expect(bar).toBeHidden()
+  await laneMenu("Backlog", "Select all cards")
+  await barAction("Delete…").click()
+  const deletingCards = page.getByRole("dialog", { name: "Delete 2 cards?", exact: true })
+  await deletingCards.getByRole("button", { name: "Delete Cards", exact: true }).click()
+  await expect(deletingCards).toBeHidden()
+  await expect(page.getByTestId("board-card")).toHaveCount(0)
+  await expect(bar).toBeHidden()
 
   await closeTab(page, "board-tab")
   expect(errors).toEqual([])

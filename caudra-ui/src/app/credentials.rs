@@ -12,10 +12,10 @@ use caudra_agent::notice::SessionNotice;
 use caudra_agent::notice::credentials::{credential_switch_record, provider_display_name};
 use caudra_config::providers::ProvidersConfig;
 use caudra_providers::credentials::{
-    CredentialExhaustion, CredentialKind, CredentialStatus, PoolStatus, RoutedCredential,
-    SelectionMode, credential_providers, fetch_credential_usage, forget_credential,
-    move_credential, pool_status, rename_credential, select_credential, set_process_selection,
-    set_provider_order, set_strategy, set_thresholds,
+    CredentialExhaustion, CredentialStatus, PoolStatus, RoutedCredential, SelectionMode,
+    credential_providers, fetch_credential_usage, forget_credential, move_credential, pool_status,
+    rename_credential, select_credential, set_process_selection, set_provider_order, set_strategy,
+    set_thresholds,
 };
 use caudra_providers::{AgentError, Timeouts};
 use caudra_storage::credentials::{CredentialName, CredentialSelection};
@@ -206,9 +206,10 @@ impl App {
         {
             return Dirty::NO;
         }
-        let subscription = self.usage_credentials.iter().any(|credential| {
-            credential.name == routed.name && credential.kind == CredentialKind::Subscription
-        });
+        let subscription = self
+            .usage_credentials
+            .iter()
+            .any(|credential| credential.name == routed.name && credential.reads_own_quota());
         if subscription {
             let target = (routed.provider.clone(), routed.name.clone());
             self.last_footer_quota = Some(Instant::now());
@@ -456,9 +457,7 @@ fn subscriptions(
             pool.pool
                 .credentials
                 .iter()
-                .filter(|credential| {
-                    credential.kind == CredentialKind::Subscription && wanted(credential)
-                })
+                .filter(|credential| credential.reads_own_quota() && wanted(credential))
                 .map(|credential| (pool.provider.clone(), credential.name.clone()))
         })
         .collect()
@@ -493,7 +492,7 @@ fn selected_message(display: &str, selection: &CredentialSelection) -> String {
 #[cfg(test)]
 mod tests {
     use caudra_providers::Billing;
-    use caudra_providers::credentials::CredentialTier;
+    use caudra_providers::credentials::{CredentialKind, CredentialTier};
     use test_case::test_case;
 
     use super::*;
@@ -529,13 +528,18 @@ mod tests {
         assert_eq!(routed.name, expected);
     }
 
-    fn status(name: &str, kind: CredentialKind, observed_at: u64) -> CredentialStatus {
+    fn status(
+        name: &str,
+        kind: CredentialKind,
+        billing: Billing,
+        observed_at: u64,
+    ) -> CredentialStatus {
         CredentialStatus {
             name: name.into(),
             hub_credential: None,
             hub: None,
             kind,
-            billing: Billing::from_oauth(kind == CredentialKind::Subscription),
+            billing,
             fallback: false,
             lend_only: false,
             configured: false,
@@ -552,12 +556,19 @@ mod tests {
         }
     }
 
-    #[test_case(CredentialKind::Subscription, 0, true ; "never_read")]
-    #[test_case(CredentialKind::Subscription, NOW_MS - 2 * MINUTE_MS, true ; "read_before_the_age")]
-    #[test_case(CredentialKind::Subscription, NOW_MS - MINUTE_MS / 2, false ; "read_just_now")]
-    #[test_case(CredentialKind::StoredKey, 0, false ; "a_key_reports_no_quota")]
-    #[test_case(CredentialKind::SignedOut, 0, false ; "signed_out_cannot_be_asked")]
-    fn opening_asks_only_stale_subscriptions(kind: CredentialKind, observed_at: u64, asked: bool) {
+    #[test_case(CredentialKind::Subscription, Billing::Subscription, 0, true ; "never_read")]
+    #[test_case(CredentialKind::Subscription, Billing::Subscription, NOW_MS - 2 * MINUTE_MS, true ; "read_before_the_age")]
+    #[test_case(CredentialKind::Subscription, Billing::Subscription, NOW_MS - MINUTE_MS / 2, false ; "read_just_now")]
+    #[test_case(CredentialKind::StoredKey, Billing::Api, 0, false ; "a_key_reports_no_quota")]
+    #[test_case(CredentialKind::StoredKey, Billing::Subscription, 0, true ; "a_copilot_token_is_a_subscription")]
+    #[test_case(CredentialKind::HubSubscription, Billing::Subscription, 0, false ; "the_hub_reads_what_it_lends")]
+    #[test_case(CredentialKind::SignedOut, Billing::Api, 0, false ; "signed_out_cannot_be_asked")]
+    fn opening_asks_only_stale_subscriptions(
+        kind: CredentialKind,
+        billing: Billing,
+        observed_at: u64,
+        asked: bool,
+    ) {
         let view = CredentialsView {
             providers: vec![ProviderCredentials {
                 provider: PROVIDER.into(),
@@ -570,7 +581,7 @@ mod tests {
                     switch_below: 5,
                     prefer_below: 20,
                     windows: None,
-                    credentials: vec![status(PERSONAL, kind, observed_at)],
+                    credentials: vec![status(PERSONAL, kind, billing, observed_at)],
                     next: None,
                 },
                 current: None,

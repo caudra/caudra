@@ -253,6 +253,9 @@ fn hub_refusal(reason: &str) -> MailError {
     match reason {
         REQUEST_CONFLICT => MailError::new(StatusCode::CONFLICT, MISMATCH),
         REQUEST_IN_FLIGHT => MailError::new(StatusCode::CONFLICT, IN_FLIGHT),
+        crate::messaging::TOPIC_ARCHIVED => {
+            MailError::new(StatusCode::CONFLICT, crate::messaging::TOPIC_ARCHIVED)
+        }
         _ => MailError::unavailable(),
     }
 }
@@ -550,8 +553,9 @@ mod tests {
     use crate::{Access, Messaging};
 
     const LABEL: &str = "build-bot";
-    const ALIAS: &str = "builder";
-    const ALIAS_ADDRESS: &str = "@builder";
+    const ALIAS: &str = "peer_builder";
+    const ALIAS_ADDRESS: &str = "@peer_builder";
+    const BARE_ALIAS_ADDRESS: &str = "@builder";
     const TOPIC: &str = "ci.completed";
     const PATTERN: &str = "ci.*";
     const TEXT: &str = "build completed";
@@ -628,6 +632,7 @@ mod tests {
 
     #[test_case(false, ALIAS, true; "alias_allowed")]
     #[test_case(false, ALIAS_ADDRESS, true; "alias_address_allowed")]
+    #[test_case(false, BARE_ALIAS_ADDRESS, true; "bare_alias_address_allowed")]
     #[test_case(false, "other", false; "alias_denied")]
     #[test_case(true, TOPIC, true; "topic_allowed")]
     #[test_case(true, "ci.completed.extra", false; "topic_denied")]

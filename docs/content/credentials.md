@@ -117,7 +117,7 @@ Auto keeps subscription conversations on subscriptions. It moves one onto an API
 
 ### Quota readings
 
-Claude and ChatGPT subscriptions report their quota with every response, so the readings stay current without extra requests. Other providers have a reading when they report usage, as `/usage` shows it. When a reading is older than 10 minutes, Caudra asks for a new one in the background, and no request waits for it. A credential without a reading counts as Healthy. Running Caudra processes share readings and rate limits, so a second process skips a credential the first found spent.
+Claude and ChatGPT subscriptions report their quota with every response, so the readings stay current without extra requests. Other providers have a reading when they report usage, as `/usage` shows it. A ChatGPT subscription also reports its credit balance, which `/usage` shows on a line of its own, marked `in use` while the plan's limits are reached and requests spend credits. Auto never counts credits, so a subscription whose windows are used up stays Spent. When a reading is older than 10 minutes, Caudra asks for a new one in the background, and no request waits for it. A credential without a reading counts as Healthy. Running Caudra processes share readings and rate limits, so a second process skips a credential the first found spent.
 
 ## Across providers
 
@@ -156,7 +156,7 @@ Borrowed tokens and keys stay in the node's memory. The node drops them when the
 
 ### Lend only
 
-To reserve a saved credential for nodes, open **Manage nodes…** on the hub's **Credentials** page and clear **This hub**. You can also set `lend_only = true` in the hub's `providers.toml`. The hub still stores the credential, renews its token, reads its quota, and lends it to the assigned nodes.
+To reserve a saved credential for nodes, open **Manage nodes…** on the hub's **Credentials** page and clear **This hub**, or clear **Use on this hub** on the credential in the hub's own **Credentials** tab under **Nodes**. You can also set `lend_only = true` in the hub's `providers.toml`. The hub still stores the credential, renews its token, reads its quota, and lends it to the assigned nodes.
 
 On the hub, Auto, **Next new session**, image generation, and model discovery skip lend-only credentials. A conversation using one switches on its next request. You cannot pin a lend-only credential. Before making a pinned credential lend only, choose another credential or Auto. If every credential for a provider is lend only, sessions using that provider on the hub stop with an error.
 

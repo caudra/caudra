@@ -10,7 +10,7 @@ pub mod wire;
 pub use client::HttpDecisionClient;
 pub use engine::{
     Billed, CachedDecisionEngine, Capabilities, Deadlines, DecisionEngine, DecisionError, Meter,
-    Unmetered,
+    ReplyLatency, Unmetered,
 };
 pub use question_set::QuestionSet;
 pub use wire::{

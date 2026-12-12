@@ -1,5 +1,6 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react"
 import { useShallow } from "zustand/react/shallow"
+import { cn } from "cn"
 import { ActivityIcon, ArchiveIcon, ClipboardCopyIcon, DownloadIcon, FileDownIcon, FolderGitIcon, ListFilterIcon, MessagesSquareIcon, PlusIcon, TagIcon } from "lucide-react"
 
 import { UNTITLED } from "@/sessions/send-to"
@@ -21,21 +22,26 @@ import { worktreeName, type Worktree } from "@/projects/api"
 import { usePanel } from "#web/router"
 import { projectsOf, useApp } from "@/store"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
+import { NO_SELECTION, pick, type Selection } from "#web/workbench/selection"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import { HostedTab } from "#web/workbench/hosted-tab"
 import { errorMessage } from "@/lib/error-message"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
-import { boardApi, type Board, type BoardApi, type BoardLane } from "@/board/api"
+import { boardApi, type Board, type BoardApi, type BoardCard, type BoardLane, type BulkAction } from "@/board/api"
+import { BulkBar } from "./bulk-bar"
 import { CardDialog } from "./card-dialog"
 import { CARD_DRAG_TYPE, dropIndex, LANE_DRAG_TYPE, LaneColumn, type BoardActions, type Dragged } from "./lane"
 import { boardMarkdown, cardMarkdown, COPIED_BOARD, COPIED_CARD, COPY_SOURCE } from "./markdown"
-import { activityOf, boardLabels, boardRepositories, boardSessions, checkoutNameAt, dropPlace, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
+import { activityOf, boardLabels, boardRepositories, boardSessions, bulkChanged, checkoutNameAt, dropPlace, movedCard, movedLane, NO_FILTER, shows, type BoardFilter } from "./model"
 import { launchDraft } from "@/board/launch"
 import { useBoard } from "./use-board"
 
 const MARKDOWN_TYPE = "text/markdown;charset=utf-8"
 const NO_SESSIONS: string[] = []
+const NO_CARDS: BoardCard[] = []
+/** Actions after which the cards picked are gone from view, so the selection ends. */
+const ENDS_SELECTION: ReadonlySet<BulkAction["action"]> = new Set(["delete", "archive"])
 const CRITERION_CLASS = "max-w-full rounded-sm pointer-coarse:min-h-11 aria-pressed:border-primary aria-pressed:bg-accent aria-pressed:text-accent-foreground"
 export const FILTER_CARDS = "Filter cards"
 export const FILTER_BY_LABEL = "Filter by label"
@@ -79,6 +85,7 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const [deleting, setDeleting] = useState<BoardLane | null>(null)
   const [laneDropAt, setLaneDropAt] = useState<number | null>(null)
+  const [selection, setSelection] = useState<Selection>(NO_SELECTION)
   const dragged = useRef<Dragged | null>(null)
   const loaded = board !== null
   useEffect(() => {
@@ -86,6 +93,10 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
     setOpened(requested)
     tookCard(id)
   }, [requested, loaded, tookCard, id])
+  const shownCards = useMemo(() => new Map(board?.lanes.map(lane => [lane.id, board.cards.filter(item => item.lane === lane.id && shows(filter, item, working))])), [board, filter, working])
+  const shown = useMemo(() => board?.lanes.flatMap(lane => shownCards.get(lane.id) ?? []) ?? NO_CARDS, [board, shownCards])
+  const chosen = useMemo(() => selection.paths.size === 0 ? NO_CARDS : shown.filter(card => selection.paths.has(card.id)), [selection, shown])
+  const clearSelection = useCallback(() => setSelection(NO_SELECTION), [])
   const actions = useMemo<BoardActions | null>(() => {
     if (board === null) return null
     const held = (lane: string) => board.cards.some(card => card.lane === lane)
@@ -115,9 +126,19 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
         title: `Delete lane ${lane.name}?`, description: "The lane holds no cards.", action: "Delete Lane", destructive: true,
         run: async () => { apply(await api.deleteLane(lane.id)) },
       }),
+      pick: (card, how) => setSelection(current => pick(current, shown.map(item => item.id), card, how)),
+      selectLane: lane => setSelection(current => ({
+        paths: new Set([...current.paths, ...(shownCards.get(lane) ?? []).map(card => card.id)]),
+        anchor: current.anchor,
+      })),
     }
-  }, [board, api, apply, change, launchFromCard, phone, setPanel, worktree])
-  const shownCards = useMemo(() => new Map(board?.lanes.map(lane => [lane.id, board.cards.filter(item => item.lane === lane.id && shows(filter, item, working))])), [board, filter, working])
+  }, [board, api, apply, change, launchFromCard, phone, setPanel, worktree, shown, shownCards])
+  const changeCards = useCallback(async (action: BulkAction) => {
+    if (board === null || chosen.length === 0) return
+    const ids = chosen.map(card => card.id)
+    if (ENDS_SELECTION.has(action.action)) clearSelection()
+    await change(() => api.bulk(ids, action), bulkChanged(board, ids, action))
+  }, [board, chosen, api, change, clearSelection])
   const startDrag = useCallback((event: DragEvent, item: Dragged) => {
     dragged.current = item
     event.dataTransfer.setData(item.kind === "card" ? CARD_DRAG_TYPE : LANE_DRAG_TYPE, item.id)
@@ -145,25 +166,42 @@ function BoardView({ id, hosted: { client, worktree } }: { id: TabId; hosted: Ho
     if (place !== null) actions.moveLane(item.id, place)
   }
   const card = opened === null ? undefined : board.cards.find(item => item.id === opened)
+  const selectionKeys = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || !event.currentTarget.contains(event.target as Node) || typing(event.target)) return
+    if (event.key === "Escape" && selection.paths.size > 0) {
+      event.preventDefault()
+      clearSelection()
+    } else if (event.key.toLowerCase() === "a" && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && shown.length > 0) {
+      event.preventDefault()
+      setSelection({ paths: new Set(shown.map(item => item.id)), anchor: null })
+    }
+  }
 
-  return <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+  return <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" onKeyDown={selectionKeys}>
     <FilterBar board={board} tree={worktree} filter={filter} setFilter={setFilter} working={working} />
-    <div data-testid="board-lanes" className="flex min-h-0 flex-1 items-start gap-3 overflow-x-auto p-3"
+    <div data-testid="board-lanes" className={cn("flex min-h-0 flex-1 items-start gap-3 overflow-x-auto p-3", chosen.length > 0 && "pb-16")}
       onDragOver={overLanes} onDrop={dropLane} onDragEnd={() => { dragged.current = null; setLaneDropAt(null) }}
       onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setLaneDropAt(null) }}>
       {board.lanes.map((lane, index) => <Fragment key={lane.id}>
         {laneDropAt === index && <div aria-hidden className="w-0.5 shrink-0 self-stretch rounded bg-primary" />}
         <LaneColumn lane={lane} lanes={board.lanes} cards={shownCards.get(lane.id)!}
-          actions={actions} dragged={draggedNow} startDrag={startDrag} working={working} />
+          actions={actions} dragged={draggedNow} startDrag={startDrag} working={working} selected={selection.paths} />
       </Fragment>)}
       {laneDropAt === board.lanes.length && <div aria-hidden className="w-0.5 shrink-0 self-stretch rounded bg-primary" />}
       <Button variant="outline" className="shrink-0" onClick={() => actions.addLane({})}><PlusIcon />Add lane</Button>
     </div>
+    {chosen.length > 0 && <BulkBar cards={chosen} lanes={board.lanes} labels={boardLabels(board.cards)} compact={phone}
+      act={changeCards} ask={setDialog} clear={clearSelection} />}
     {card && <CardDialog key={card.id} card={card} board={board} api={api} client={client} tree={worktree} apply={apply}
       remove={removed => { setOpened(null); actions.deleteCard(removed) }} start={actions.startSession} close={() => setOpened(null)} />}
     {dialog && <WorkbenchDialog key={dialog.title} action={dialog} close={() => setDialog(current => current === dialog ? null : current)} />}
     {deleting && <DeleteLaneDialog key={deleting.id} lane={deleting} lanes={board.lanes} cards={held(deleting.id)} api={api} apply={apply} close={() => setDeleting(null)} />}
   </div>
+}
+
+/** Whether keys pressed at `target` type text, which the board's own keys leave alone. */
+function typing(target: EventTarget): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || target.matches("input, textarea, select"))
 }
 
 type FilterBarProps = { board: Board; tree: Worktree; filter: BoardFilter; setFilter: (filter: BoardFilter) => void; working: (session: string) => boolean }

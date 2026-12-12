@@ -70,7 +70,7 @@ impl Compose for SideComposer {
             &tools,
             None,
             &self.cancel,
-            RequestOptions::default(),
+            RequestOptions::for_purpose(LedgerPurpose::Browser.storage_name()),
             None,
         );
         let response = futures_lite::future::race(request, async {

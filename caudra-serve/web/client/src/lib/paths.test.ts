@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { childPath, folderCrumbs, isAbsolute, parentPath, resolvePath, throughDotFolder, within } from "@/lib/paths"
+import { childPath, completePath, folderCrumbs, isAbsolute, parentPath, resolvePath, splitTyped, throughDotFolder, within } from "@/lib/paths"
 
 test.each([
   { path: "/", crumbs: ["/"] },
@@ -19,6 +19,37 @@ test.each([
   { parent: "C:\\Users", name: "me", child: "C:\\Users\\me" },
 ])("a child folder joins with its parent's separator: $child", ({ parent, name, child }) => {
   expect(childPath(parent, name)).toBe(child)
+})
+
+test.each([
+  { path: "/home/me/co", split: { folder: "/home/me", partial: "co" } },
+  { path: "/home/me/", split: { folder: "/home/me", partial: "" } },
+  { path: "/ho", split: { folder: "/", partial: "ho" } },
+  { path: "~/co", split: { folder: "~", partial: "co" } },
+  { path: "C:\\Us", split: { folder: "C:\\", partial: "Us" } },
+  { path: "C:\\Users\\m", split: { folder: "C:\\Users", partial: "m" } },
+  { path: "code", split: null },
+])("a typed path splits at its last separator: $path", ({ path, split }) => {
+  expect(splitTyped(path)).toEqual(split)
+})
+
+const NAMES = ["app", "apple", "Applied", "site", "Docs"]
+
+test.each([
+  { typed: "/srv/si", folder: "/srv", completed: { path: "/srv/site/", opens: "/srv/site" } },
+  { typed: "~/si", folder: "/home/me", completed: { path: "/home/me/site/", opens: "/home/me/site" } },
+  { typed: "/srv/doc", folder: "/srv", completed: { path: "/srv/Docs/", opens: "/srv/Docs" } },
+  { typed: "/srv/a", folder: "/srv", completed: { path: "/srv/app", opens: null } },
+  { typed: "/srv/appl", folder: "/srv", completed: { path: "/srv/apple/", opens: "/srv/apple" } },
+  { typed: "/srv/app", folder: "/srv", completed: null },
+  { typed: "/srv/x", folder: "/srv", completed: null },
+  { typed: "C:\\srv\\si", folder: "C:\\srv", completed: { path: "C:\\srv\\site\\", opens: "C:\\srv\\site" } },
+])("Tab completes the one folder a typed name starts, else what they share: $typed", ({ typed, folder, completed }) => {
+  expect(completePath(typed, folder, NAMES)).toEqual(completed)
+})
+
+test("a name matching only regardless of case completes as far as those names share", () => {
+  expect(completePath("/srv/APP", "/srv", ["Apple", "applied"])).toEqual({ path: "/srv/Appl", opens: null })
 })
 
 test.each([
