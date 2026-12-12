@@ -96,6 +96,7 @@ const PRE_LOCAL_CONTROL_WIRE_VERSION: u16 = 5;
 const PRE_MANAGEMENT_WIRE_VERSION: u16 = 7;
 const PRE_LENT_VARIABLES_WIRE_VERSION: u16 = 8;
 const PRE_NODE_ID_WIRE_VERSION: u16 = 9;
+const PRE_PROVIDER_ACCOUNTS_WIRE_VERSION: u16 = 10;
 const MANAGEMENT_FIELD: &str = "management";
 const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
 const REFUSED_RESPONSE: &str = "refused";
@@ -1007,6 +1008,7 @@ fn framing_rejects_before_allocating(length: usize) {
 #[test_case(PRE_MANAGEMENT_WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::VersionMismatch; "v7_hello_without_management")]
 #[test_case(WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::ProtocolError; "current_requires_management")]
 #[test_case(PRE_NODE_ID_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v9_hello")]
+#[test_case(PRE_PROVIDER_ACCOUNTS_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v10_hello")]
 fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
@@ -2382,7 +2384,7 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        let mismatches: [fn(&mut Hello); 8] = [
+        let mismatches: [fn(&mut Hello); 9] = [
             |hello| {
                 hello.required_features.insert(MISSING_FEATURE.into());
             },
@@ -2393,6 +2395,7 @@ async fn mismatched_hello_never_admits_data(transport: TransportCase) {
             |hello| hello.link_versions = BTreeSet::from([PRE_MANAGEMENT_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_LENT_VARIABLES_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_NODE_ID_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_PROVIDER_ACCOUNTS_WIRE_VERSION]),
         ];
         for mismatch in mismatches {
             let fixture = Fixture::new();

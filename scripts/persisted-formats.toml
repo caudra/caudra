@@ -128,6 +128,10 @@ const = "WIRE_VERSION"
 # `value` grant), which a node that predates it refuses as unknown. v10 names
 # nodes and hubs by `node_` TypeIDs instead of their key's fingerprint,
 # including the ids the `mail` channel's frames carry, so MAIL_VERSION stays.
+# v11 calls lent credentials provider accounts: `hub_lending`'s
+# `provider_accounts` with each one's `provider_account` and the `origin` a
+# node follows a hub's rename by, and the lease messages' `name`, which a v10
+# peer cannot read.
 kind = "protocol"
 
 [[tracked]]
@@ -518,6 +522,11 @@ reason = "Old protocol fixture for the version rejection test, compiled only und
 [[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_NODE_ID_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_PROVIDER_ACCOUNTS_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]
