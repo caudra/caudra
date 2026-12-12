@@ -44,6 +44,7 @@ pub fn resolve_active_decisions(
     state_dir: &StateDir,
     providers: impl FnOnce() -> ProvidersConfig,
 ) -> Result<DecisionsConfig, DecisionsError> {
+    named_endpoints::finish_stopped_rename(state_dir);
     let endpoint = match DecisionEndpoints::ACTIVE.selection(state_dir) {
         Some(EndpointSelection::Own(name)) => {
             let own = resolve_decision_endpoint(&providers(), &name)?;

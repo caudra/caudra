@@ -23,6 +23,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::mcp::file::McpFileError;
+use caudra_agent::named_endpoints::{EndpointLending, install_endpoint_lending};
+use caudra_config::named_endpoint::ModelClass as EndpointClass;
 use caudra_config::providers::{ProvidersConfig, ProvidersFile, ProvidersFileError};
 use caudra_link::LinkError;
 use caudra_link::control::{
@@ -54,7 +56,7 @@ use tokio::sync::watch;
 use tokio::task;
 
 use super::hub_endpoints::{self, EndpointAssignment, EndpointExports};
-use super::hub_leases::LEASE_TERM;
+use super::hub_leases::{LEASE_TERM, wire_class};
 use super::hub_mcp::{McpExports, McpHeld};
 use super::hub_providers::{self, Exports, HUB_PROVIDERS_PATH};
 use super::lease_work::Lent;
@@ -899,6 +901,26 @@ impl HubProviderAccountsStore {
             })
             .map(|(node, _)| node)
             .collect())
+    }
+
+    /// How many nodes were given `class`'s endpoint `name`, whatever their
+    /// tenure.
+    pub(crate) fn endpoint_holders(
+        &self,
+        class: ModelClass,
+        name: &str,
+    ) -> Result<usize, StoreError> {
+        Ok(self
+            .read()?
+            .nodes
+            .values()
+            .filter(|given| {
+                given
+                    .endpoints
+                    .iter()
+                    .any(|held| held.class == class && held.name == name)
+            })
+            .count())
     }
 
     /// The store's revision, which moves with each change of who holds what.
@@ -2086,10 +2108,26 @@ impl RenameFollower for LendingFollower {
     }
 }
 
+impl EndpointLending for LendingFollower {
+    fn lent_to(
+        &self,
+        dir: &StateDir,
+        class: EndpointClass,
+        name: &str,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        let Some(store) = lending_store(dir)? else {
+            return Ok(0);
+        };
+        Ok(store.endpoint_holders(wire_class(class), name)?)
+    }
+}
+
 /// Makes every provider account and custom provider rename this process
-/// makes move what a hub on this machine lends of it.
+/// makes move what a hub on this machine lends of it, and every model
+/// endpoint rename ask whether the hub lends the endpoint.
 pub fn follow_provider_account_renames() {
     install_rename_follower(Arc::new(LendingFollower));
+    install_endpoint_lending(Arc::new(LendingFollower));
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -2677,6 +2715,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
 
+    use caudra_agent::named_endpoints::EndpointLending;
     use caudra_link::control::HUB_PROVIDER_VERSION;
     use caudra_providers::provider_accounts::RenameFollower;
     use caudra_storage::provider_accounts::ProviderAccountName;
@@ -2686,9 +2725,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Assignment, Given, Granted, HUB_PROVIDER_ACCOUNTS_FILE, HUB_PROVIDER_ACCOUNTS_VERSION,
-        HubProvider, HubProviderAccount, HubProviderAccountsStore, Lending, LendingFollower,
-        MAX_CONTROL_MESSAGE, MEASURED_TENURE, NodeReading,
+        Assignment, EndpointAssignment, EndpointClass, Given, Granted, HUB_PROVIDER_ACCOUNTS_FILE,
+        HUB_PROVIDER_ACCOUNTS_VERSION, HubProvider, HubProviderAccount, HubProviderAccountsStore,
+        Lending, LendingFollower, MAX_CONTROL_MESSAGE, MEASURED_TENURE, ModelClass, NodeReading,
         PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION,
         PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION,
         RETIRED_HUB_PROVIDER_ACCOUNTS_FILE, SERVE_DIRECTORY, Stored, WireKind, decode, encode,
@@ -2980,6 +3019,44 @@ mod tests {
                 .join(RETIRED_HUB_PROVIDER_ACCOUNTS_FILE)
                 .exists()
         );
+    }
+
+    /// A model endpoint rename learns how many nodes the hub on its state
+    /// directory gives the endpoint to, of its class and by its name only,
+    /// and none while the hub has lent nothing.
+    #[test]
+    fn a_rename_counts_the_nodes_given_the_endpoint() {
+        let state = TempDir::new().unwrap();
+        let dir = StateDir::from_path(state.path().to_path_buf());
+        let lent_to = |class, name| LendingFollower.lent_to(&dir, class, name).unwrap();
+        assert_eq!(lent_to(EndpointClass::Embeddings, SMALL), 0);
+        let serve_directory = dir
+            .for_class(StateClass::Persistent)
+            .path()
+            .join(SERVE_DIRECTORY);
+        fs::create_dir_all(&serve_directory).unwrap();
+        let store = HubProviderAccountsStore::open(&serve_directory).unwrap();
+        for node in [NODE, OTHER_NODE] {
+            let endpoint = EndpointAssignment {
+                class: ModelClass::Embeddings,
+                name: SMALL.to_owned(),
+                keyless: false,
+            };
+            store
+                .replace_endpoints(
+                    node,
+                    store.revision().unwrap(),
+                    Some(&MEASURED_TENURE),
+                    vec![endpoint],
+                )
+                .unwrap()
+                .unwrap();
+        }
+        drop(store);
+
+        assert_eq!(lent_to(EndpointClass::Embeddings, SMALL), 2);
+        assert_eq!(lent_to(EndpointClass::Decisions, SMALL), 0);
+        assert_eq!(lent_to(EndpointClass::Embeddings, LARGE), 0);
     }
 
     /// A definition edited on disk past one control message is withheld

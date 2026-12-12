@@ -53,6 +53,7 @@ pub(crate) const MODELS_PATH: &str = "/manage/models";
 pub(crate) const CLASS_PATH: &str = "/manage/models/{class}";
 pub(crate) const ENDPOINT_PATH: &str = "/manage/models/{class}/{name}";
 pub(crate) const TEST_PATH: &str = "/manage/models/{class}/{name}/test";
+pub(crate) const RENAME_PATH: &str = "/manage/models/{class}/{name}/rename";
 /// The operations [`super::Capabilities`] lists for these routes.
 pub(super) const READ_OPERATION: &str = "models.read";
 pub(super) const WRITE_OPERATION: &str = "models.write";
@@ -101,6 +102,16 @@ const NAME_TAKEN: &str = "This node has an endpoint of its own by this name, so 
 const NAME_TAKEN_KIND: &str = "name_taken";
 const LENT_ENDPOINT: &str = "The hub lends this endpoint, so it cannot be removed here. Uncheck it under Hub models instead";
 const LENT_ENDPOINT_KIND: &str = "lent_endpoint";
+const INVALID_RENAME: &str = "Send {\"to\": name}";
+const NAME_IN_USE: &str =
+    "This node has an endpoint of this kind by that name. Choose another name";
+const NAME_IN_USE_KIND: &str = "name_in_use";
+const LENT_RENAME: &str = "The hub lends this endpoint, so only the hub can rename it";
+const LENDING: &str = "This hub lends this endpoint to nodes. Uncheck it under Hub models on each of them, then rename it";
+const LENDING_KIND: &str = "lent_to_nodes";
+const PARTLY_RENAMED: &str =
+    "The node stopped partway through the rename. Rename it again to finish";
+const PARTLY_RENAMED_KIND: &str = "partly_renamed";
 const MISSING_REASON: &str = "missing";
 const LEASE_ENDED_REASON: &str = "lease_ended";
 const NAME_TAKEN_REASON: &str = "name_taken";
@@ -336,6 +347,22 @@ struct Removed {
     applies: Applies,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    to: String,
+}
+
+/// The models after a rename, with whether the renamed endpoint is the one
+/// in use.
+#[derive(Serialize)]
+struct Renamed {
+    #[serde(flatten)]
+    models: ModelsReply,
+    active: bool,
+    applies: Applies,
+}
+
 #[derive(Serialize)]
 struct Activated {
     revision: String,
@@ -371,6 +398,10 @@ enum Refusal {
     TestRunning,
     NameTaken,
     LentEndpoint,
+    NameInUse,
+    LentRename,
+    Lending,
+    PartlyRenamed,
     LockUnavailable,
     File(Box<ProvidersFileError>),
     Managing(Box<ManageRefusal>),
@@ -392,15 +423,24 @@ impl From<EndpointsError> for Refusal {
             EndpointsError::LeaseEnded { .. } => Self::Invalid(LEASE_ENDED.to_owned()),
             EndpointsError::NameTaken { .. } => Self::NameTaken,
             EndpointsError::Lent { .. } => Self::LentEndpoint,
+            EndpointsError::Exists { .. } => Self::NameInUse,
+            EndpointsError::LentName { .. } => Self::Invalid(LENT_NAME.to_owned()),
+            EndpointsError::LentRename { .. } => Self::LentRename,
+            EndpointsError::Lending { .. } => Self::Lending,
+            error @ EndpointsError::PartlyRenamed { .. } => {
+                tracing::error!(%error, "a model endpoint rename stopped partway");
+                Self::PartlyRenamed
+            }
             EndpointsError::Invalid(message) => Self::Invalid(message),
             EndpointsError::Providers(error) => Self::file(error),
             EndpointsError::Lock(error) => {
                 tracing::warn!(%error, "{NOT_SAVED}: the model endpoints could not be locked");
                 Self::LockUnavailable
             }
-            error @ (EndpointsError::Credential { .. } | EndpointsError::ActiveRow { .. }) => {
-                Self::Failed(error.to_string())
-            }
+            error @ (EndpointsError::Credential { .. }
+            | EndpointsError::ActiveRow { .. }
+            | EndpointsError::LendingUnknown { .. }
+            | EndpointsError::Pending(_)) => Self::Failed(error.to_string()),
         }
     }
 }
@@ -410,19 +450,79 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
         .route(MODELS_PATH, get(read))
         .route(CLASS_PATH, put(activate))
         .route(ENDPOINT_PATH, put(upsert).delete(remove))
+        .route(RENAME_PATH, post(rename))
         .route(TEST_PATH, post(test))
 }
 
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
     let state_dir = state.state_dir.clone();
     blocking(move || {
-        let snapshot = named_endpoints::snapshot(&state_dir)?;
-        let reply = ModelsReply {
-            decisions: class_reply(Class::Decisions, &snapshot, &state_dir),
-            embeddings: class_reply(Class::Embeddings, &snapshot, &state_dir),
-            revision: snapshot.revision.clone(),
-        };
-        Ok(with_etag(&snapshot.revision, Json(reply)))
+        let reply = models_reply(&state_dir)?;
+        Ok(with_etag(&reply.revision.clone(), Json(reply)))
+    })
+    .await
+}
+
+fn models_reply(state_dir: &StateDir) -> Result<ModelsReply, Refusal> {
+    let snapshot = named_endpoints::snapshot(state_dir)?;
+    Ok(ModelsReply {
+        decisions: class_reply(Class::Decisions, &snapshot, state_dir),
+        embeddings: class_reply(Class::Embeddings, &snapshot, state_dir),
+        revision: snapshot.revision,
+    })
+}
+
+/// Renames the node's own endpoint `name` to the body's `to`, with its key
+/// and its choice in use, and answers the models after.
+async fn rename(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+    Path((class, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(class) = Class::of(&class) else {
+        return unknown_class();
+    };
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
+    };
+    let Ok(Rename { to }) = serde_json::from_slice(&body) else {
+        return refused(StatusCode::BAD_REQUEST, INVALID_RENAME, INVALID_BODY_KIND);
+    };
+    let state_dir = state.state_dir.clone();
+    blocking(move || {
+        let to = to.trim();
+        let Committed { value, .. } = guarded(&guard, || {
+            let expected = Some(expected.as_str());
+            Ok(match class {
+                Class::Decisions => named_endpoints::rename::<DecisionEndpoints>(
+                    &state_dir,
+                    expected,
+                    Locking::Required,
+                    &name,
+                    to,
+                ),
+                Class::Embeddings => named_endpoints::rename::<EmbeddingEndpoints>(
+                    &state_dir,
+                    expected,
+                    Locking::Required,
+                    &name,
+                    to,
+                ),
+            }?)
+        })?;
+        tracing::info!(class = class.as_str(), from = %name, %to, active = value.active, "renamed a model endpoint for the hub");
+        let models = models_reply(&state_dir)?;
+        Ok(with_etag(
+            &models.revision.clone(),
+            Json(Renamed {
+                models,
+                active: value.active,
+                applies: class.applies(),
+            }),
+        ))
     })
     .await
 }
@@ -1125,6 +1225,14 @@ impl From<Refusal> for Response {
             Refusal::LentEndpoint => {
                 refused(StatusCode::CONFLICT, LENT_ENDPOINT, LENT_ENDPOINT_KIND)
             }
+            Refusal::NameInUse => refused(StatusCode::CONFLICT, NAME_IN_USE, NAME_IN_USE_KIND),
+            Refusal::LentRename => refused(StatusCode::CONFLICT, LENT_RENAME, LENT_ENDPOINT_KIND),
+            Refusal::Lending => refused(StatusCode::CONFLICT, LENDING, LENDING_KIND),
+            Refusal::PartlyRenamed => refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PARTLY_RENAMED,
+                PARTLY_RENAMED_KIND,
+            ),
             Refusal::LockUnavailable => refused(
                 StatusCode::SERVICE_UNAVAILABLE,
                 LOCK_UNAVAILABLE,
@@ -1237,6 +1345,9 @@ mod tests {
     const LENT: &str = "tunnel";
     const LENDER: &str = "hub-fingerprint";
     const HUB_SOURCE: &str = "hub";
+    const RENAMED: &str = "renamed";
+    const ABSENT: &str = "absent";
+    const INVALID_NAME: &str = "Not a name";
 
     /// An embedding server on loopback that answers every request with
     /// `status` and `body`, and hands over each request's authorization.
@@ -1402,6 +1513,21 @@ mod tests {
                 None,
                 draft,
             )
+        }
+
+        fn rename(&self, from: &str, to: &str) -> (Reply, Value) {
+            let revision = self.revision();
+            self.rename_at(Some(&revision), from, Some(json!({ "to": to })))
+        }
+
+        fn rename_at(
+            &self,
+            revision: Option<&str>,
+            from: &str,
+            body: Option<Value>,
+        ) -> (Reply, Value) {
+            let path = format!("{}/rename", endpoint_path(EMBEDDINGS_CLASS, from));
+            self.write(Method::POST, &path, revision, body)
         }
     }
 
@@ -2177,6 +2303,130 @@ mod tests {
         assert_eq!(after[REVISION_FIELD], before[REVISION_FIELD]);
         assert_eq!(after[EMBEDDINGS_CLASS]["active"], LENT);
         assert_eq!(after[EMBEDDINGS_CLASS]["active_source"], HUB_SOURCE);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A rename moves the endpoint, its key and the choice of it to the new
+    /// name, and answers the models as they are after it.
+    #[test]
+    fn a_rename_moves_the_endpoint_its_key_and_the_choice_of_it() {
+        if !own_config("a_rename_moves_the_endpoint_its_key_and_the_choice_of_it") {
+            return;
+        }
+        let node = Node::start();
+        let (base_url, requests) = embedding_server(200, VECTOR);
+        node.save(LOCAL, draft(&base_url, Some(CANARY)));
+
+        let (renamed, models) = node.rename(LOCAL, OTHER);
+        let (tested, result) = node.test(OTHER, None);
+
+        assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+        assert_eq!(models["active"], true);
+        assert_eq!(
+            renamed.headers[ETAG],
+            format!("\"{}\"", models[REVISION_FIELD].as_str().unwrap())
+        );
+        assert_eq!(models[EMBEDDINGS_CLASS]["active"], OTHER);
+        assert!(listed(&models, LOCAL).is_null());
+        assert_eq!(listed(&models, OTHER)["key"], "stored");
+        assert_eq!(node.list()[REVISION_FIELD], models[REVISION_FIELD]);
+        assert_eq!(result["outcome"], "passed", "{}", tested.body);
+        assert_eq!(requests.recv().unwrap().as_deref(), Some(CANARY));
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A rename the node cannot make changes nothing and says why.
+    #[test]
+    fn a_refused_rename_changes_nothing() {
+        if !own_config("a_refused_rename_changes_nothing") {
+            return;
+        }
+        let node = Node::start();
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        node.save(LOCAL, draft(&base_url, None));
+        node.save(OTHER, draft(&base_url, None));
+        let before = node.list();
+        let revision = node.revision();
+        let to = |name: &str| Some(json!({ "to": name }));
+
+        let refusals = [
+            (
+                node.rename_at(None, LOCAL, to(RENAMED)),
+                StatusCode::PRECONDITION_REQUIRED,
+                REVISION_REQUIRED_KIND,
+            ),
+            (
+                node.rename_at(Some(STALE_REVISION), LOCAL, to(RENAMED)),
+                StatusCode::PRECONDITION_FAILED,
+                STALE_KIND,
+            ),
+            (
+                node.rename_at(Some(&revision), LOCAL, None),
+                StatusCode::BAD_REQUEST,
+                INVALID_BODY_KIND,
+            ),
+            (
+                node.rename_at(Some(&revision), LOCAL, to(OTHER)),
+                StatusCode::CONFLICT,
+                NAME_IN_USE_KIND,
+            ),
+            (
+                node.rename_at(Some(&revision), LOCAL, to(INVALID_NAME)),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                INVALID_KIND,
+            ),
+            (
+                node.rename_at(Some(&revision), ABSENT, to(RENAMED)),
+                StatusCode::NOT_FOUND,
+                UNKNOWN_ENDPOINT_KIND,
+            ),
+        ];
+
+        for ((reply, refusal), status, kind) in refusals {
+            assert_eq!(reply.status, status, "{}", reply.body);
+            assert_eq!(refusal[KIND_FIELD], kind, "{}", reply.body);
+        }
+        assert_eq!(node.list(), before);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// The hub's endpoints keep their names here: the node's own cannot
+    /// take one, and one the hub lends is renamed on the hub alone.
+    #[test]
+    fn a_rename_onto_or_of_a_lent_endpoint_is_refused() {
+        if !own_config("a_rename_onto_or_of_a_lent_endpoint_is_refused") {
+            return;
+        }
+        let node = Node::start();
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        let mut endpoint = EmbeddingEndpointDef {
+            protocol: EmbeddingProtocol::OpenAI,
+            base_url: base_url.clone(),
+            model: MODEL.to_owned(),
+            dimensions: None,
+            api_key_env: None,
+            allow_http: None,
+        }
+        .resolve(LENT)
+        .unwrap();
+        endpoint.lent = true;
+        install_hub_leases(Arc::new(LendingHub::lending(endpoint)) as Arc<dyn HubLeases>);
+        node.save(LOCAL, draft(&base_url, None));
+        let before = node.list();
+
+        let (onto, onto_refusal) = node.rename(LOCAL, LENT);
+        let (of, of_refusal) = node.rename(LENT, RENAMED);
+
+        assert_eq!(
+            onto.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            onto.body
+        );
+        assert_eq!(onto_refusal["error"], LENT_NAME);
+        assert_eq!(of.status, StatusCode::CONFLICT, "{}", of.body);
+        assert_eq!(of_refusal["error"], LENT_RENAME);
+        assert_eq!(node.list(), before);
         println!("{OWN_CONFIG_DONE}");
     }
 }

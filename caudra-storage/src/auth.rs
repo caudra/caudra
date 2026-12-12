@@ -270,6 +270,22 @@ fn save_named_credentials(
     save_auth(&named_auth_path(dir, kind, name, "json")?, &credentials)
 }
 
+/// Writes `from`'s saved key, as saved, under `to` too, replacing any there.
+/// False, writing nothing, when `from` has none.
+fn copy_named_credentials(
+    dir: &StateDir,
+    kind: &str,
+    from: &str,
+    to: &str,
+) -> Result<bool, StorageError> {
+    let Some(credentials) = load_named_credentials(dir, kind, from)? else {
+        return Ok(false);
+    };
+    let _lock = exclusive_state_lock(&named_auth_path(dir, kind, to, "lock")?, AUTH_FILE_MODE)?;
+    save_auth(&named_auth_path(dir, kind, to, "json")?, &credentials)?;
+    Ok(true)
+}
+
 fn delete_named_credentials(dir: &StateDir, kind: &str, name: &str) -> Result<bool, StorageError> {
     let _lock = exclusive_state_lock(&named_auth_path(dir, kind, name, "lock")?, AUTH_FILE_MODE)?;
     delete_auth(&named_auth_path(dir, kind, name, "json")?)
@@ -470,6 +486,14 @@ pub fn delete_decision_credentials(dir: &StateDir, name: &str) -> Result<bool, S
     delete_named_credentials(dir, DECISION_AUTH_DIR, name)
 }
 
+pub fn copy_decision_credentials(
+    dir: &StateDir,
+    from: &str,
+    to: &str,
+) -> Result<bool, StorageError> {
+    copy_named_credentials(dir, DECISION_AUTH_DIR, from, to)
+}
+
 pub fn load_embedding_credentials(
     dir: &StateDir,
     name: &str,
@@ -487,6 +511,14 @@ pub fn save_embedding_credentials(
 
 pub fn delete_embedding_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
     delete_named_credentials(dir, EMBEDDING_AUTH_DIR, name)
+}
+
+pub fn copy_embedding_credentials(
+    dir: &StateDir,
+    from: &str,
+    to: &str,
+) -> Result<bool, StorageError> {
+    copy_named_credentials(dir, EMBEDDING_AUTH_DIR, from, to)
 }
 
 /// The key saved for an image backend, such as `bfl` or a custom

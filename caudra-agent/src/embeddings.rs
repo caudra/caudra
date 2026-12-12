@@ -71,6 +71,7 @@ pub fn resolve_active_embedding_endpoint(
     state_dir: &StateDir,
     providers: impl FnOnce() -> ProvidersConfig,
 ) -> Result<Option<EmbeddingEndpoint>, EmbeddingsError> {
+    named_endpoints::finish_stopped_rename(state_dir);
     Ok(match ACTIVE_EMBEDDING_ENDPOINT.selection(state_dir) {
         Some(EndpointSelection::Own(name)) => {
             let own = resolve_embedding_endpoint(&providers(), &name)?;

@@ -81,7 +81,7 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 66] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 67] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
@@ -154,6 +154,7 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 66] = [
         models::ENDPOINT_PATH,
         models::WRITE_OPERATION,
     ),
+    (Method::POST, models::RENAME_PATH, models::WRITE_OPERATION),
     (Method::POST, models::TEST_PATH, models::TEST_OPERATION),
     (Method::GET, mcp::MCP_PATH, mcp::READ_OPERATION),
     (Method::PUT, mcp::SERVER_PATH, mcp::WRITE_OPERATION),

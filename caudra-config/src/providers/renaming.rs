@@ -5,7 +5,7 @@ use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, Key, Table, Value};
 
-use super::{ProvidersFile, ProvidersFileError};
+use super::{EndpointTable, ProvidersFile, ProvidersFileError};
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::toml_document::set_value;
 
@@ -78,6 +78,36 @@ impl ProvidersFile {
                 .collect();
             self.set_provider_order(&order)?;
         }
+        Ok(true)
+    }
+
+    /// Moves the endpoint table `[<T::TABLE>.<from>]` to `to` where it
+    /// stands, comments and all. False when the file has no such endpoint,
+    /// as after the same rename. An inline table is written anew.
+    pub fn rename_endpoint<T: EndpointTable>(
+        &mut self,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, ProvidersFileError> {
+        let Some(def) = T::entries(&self.config).get(from).cloned() else {
+            return Ok(false);
+        };
+        let moved = self
+            .document
+            .get_mut(T::TABLE)
+            .and_then(Item::as_table_mut)
+            .and_then(|table| {
+                let (key, item) = table.remove_entry(from)?;
+                table.insert_formatted(&renamed_key(&key, to), item);
+                Some(())
+            });
+        if moved.is_none() {
+            self.remove_endpoint::<T>(from);
+            return self.upsert_endpoint(to, &def).map(|()| true);
+        }
+        let entries = T::entries_mut(&mut self.config);
+        entries.remove(from);
+        entries.insert(to.to_owned(), def);
         Ok(true)
     }
 }
@@ -176,6 +206,8 @@ mod tests {
 
     use super::*;
     use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
+    use crate::decisions::DecisionEndpointDef;
+    use crate::embeddings::EmbeddingEndpointDef;
 
     const FROM: &str = "ninfer-4090";
     const TO: &str = "ninfer";
@@ -324,6 +356,69 @@ enabled = false
             "filters stay as written"
         );
         assert!(written.contains("# defaults"), "{written}");
+    }
+
+    #[test]
+    fn an_endpoint_table_moves_in_place_with_its_comments() {
+        const ENDPOINTS: &str = r#"version = 5
+
+# local box
+[decisions.ninfer-4090]
+protocol = "openai" # mine
+base_url = "http://127.0.0.1:8080/v1"
+
+# hosted
+[decisions.typesafe]
+protocol = "typesafe"
+base_url = "https://typesafe.example/v1"
+"#;
+        let mut file = ProvidersFile::parse(ENDPOINTS).unwrap();
+
+        assert!(
+            file.rename_endpoint::<DecisionEndpointDef>(FROM, TO)
+                .unwrap()
+        );
+        let rendered = file.render();
+
+        for comment in ["# local box", "# mine", "# hosted"] {
+            assert!(rendered.contains(comment), "{comment} lost:\n{rendered}");
+        }
+        assert!(!rendered.contains(FROM), "{rendered}");
+        let (renamed, other) = (
+            rendered.find(&format!("[decisions.{TO}]")).unwrap(),
+            rendered.find("[decisions.typesafe]").unwrap(),
+        );
+        assert!(
+            renamed < other,
+            "the table must stay where it stood:\n{rendered}"
+        );
+        let reparsed = ProvidersFile::parse(&rendered).unwrap();
+        let tables = reparsed.endpoints::<DecisionEndpointDef>();
+        assert_eq!(tables.keys().collect::<Vec<_>>(), [TO, "typesafe"]);
+        assert_eq!(file.endpoints::<DecisionEndpointDef>(), tables);
+        assert!(
+            !file
+                .rename_endpoint::<DecisionEndpointDef>(FROM, TO)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn an_inline_endpoint_table_is_written_anew() {
+        let mut file = ProvidersFile::parse(&format!(
+            "version = 5\nembeddings = {{ {FROM} = {{ protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"embedder\" }} }}\n"
+        ))
+        .unwrap();
+
+        assert!(
+            file.rename_endpoint::<EmbeddingEndpointDef>(FROM, TO)
+                .unwrap()
+        );
+
+        let reparsed = ProvidersFile::parse(&file.render()).unwrap();
+        let tables = reparsed.endpoints::<EmbeddingEndpointDef>();
+        assert_eq!(tables.keys().collect::<Vec<_>>(), [TO]);
+        assert_eq!(tables[TO].model, "embedder");
     }
 
     #[test]

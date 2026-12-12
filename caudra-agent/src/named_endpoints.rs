@@ -4,8 +4,10 @@
 //! destination it was saved for. The command line, the terminal UI and the
 //! manage API all edit through here.
 
+use std::error::Error;
 use std::fmt::Write;
 use std::fs::File;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use caudra_config::atomic_file::Locking;
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionProtocol};
@@ -18,11 +20,14 @@ use caudra_providers::provider_accounts::hub::{
     Lent, LentEndpoints, lent_endpoints, lent_key, rescreen_lent,
 };
 use caudra_storage::active_endpoint::{
-    ActiveEndpoint, EndpointSelection, advance_key_generation, key_generation, lock_endpoints,
+    ActiveEndpoint, EndpointSelection, PendingEndpointRename, advance_key_generation,
+    begin_endpoint_rename, end_endpoint_rename, key_generation, lock_endpoints,
+    pending_endpoint_rename, try_lock_endpoints,
 };
 use caudra_storage::auth::{
-    delete_decision_credentials, delete_embedding_credentials, load_decision_credentials,
-    load_embedding_credentials, save_decision_credentials, save_embedding_credentials,
+    copy_decision_credentials, copy_embedding_credentials, delete_decision_credentials,
+    delete_embedding_credentials, load_decision_credentials, load_embedding_credentials,
+    save_decision_credentials, save_embedding_credentials, validate_name,
 };
 use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
@@ -75,6 +80,36 @@ pub enum EndpointsError {
     NameTaken { class: &'static str, name: String },
     #[error("the hub lends the {class} endpoint `{name}`, so only the hub can take it away")]
     Lent { class: &'static str, name: String },
+    #[error("this machine already has a {class} endpoint named `{name}`")]
+    Exists { class: &'static str, name: String },
+    #[error("the hub lends a {class} endpoint named `{name}`; choose another name")]
+    LentName { class: &'static str, name: String },
+    #[error("the hub lends the {class} endpoint `{name}`, so only the hub can rename it")]
+    LentRename { class: &'static str, name: String },
+    #[error(
+        "this hub lends its {class} endpoint `{name}` to nodes; take it off them under Hub models, then rename it"
+    )]
+    Lending { class: &'static str, name: String },
+    #[error(
+        "could not tell whether this hub lends the {class} endpoint `{name}` to nodes ({reason}), so nothing was renamed"
+    )]
+    LendingUnknown {
+        class: &'static str,
+        name: String,
+        reason: String,
+    },
+    #[error("the record of a model endpoint rename under way: {0}")]
+    Pending(#[source] StorageError),
+    #[error(
+        "the {class} endpoint `{from}` was not fully renamed to `{to}` ({source}); rename it again to finish"
+    )]
+    PartlyRenamed {
+        class: &'static str,
+        from: String,
+        to: String,
+        #[source]
+        source: Box<EndpointsError>,
+    },
 }
 
 /// Why the endpoint chosen for a class is not used now, which leaves the
@@ -127,6 +162,9 @@ pub trait EndpointClass {
 
     fn delete_key(dir: &StateDir, name: &str) -> Result<bool, StorageError>;
 
+    /// Saves `from`'s key, as saved, under `to` too. False when it has none.
+    fn copy_key(dir: &StateDir, from: &str, to: &str) -> Result<bool, StorageError>;
+
     /// The endpoints of the class among those the hub lends.
     fn lent_of(lent: LentEndpoints) -> Vec<Lent<Self::Endpoint>>;
 
@@ -171,6 +209,10 @@ impl EndpointClass for DecisionEndpoints {
 
     fn delete_key(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
         delete_decision_credentials(dir, name)
+    }
+
+    fn copy_key(dir: &StateDir, from: &str, to: &str) -> Result<bool, StorageError> {
+        copy_decision_credentials(dir, from, to)
     }
 
     fn lent_of(lent: LentEndpoints) -> Vec<Lent<Self::Endpoint>> {
@@ -226,6 +268,10 @@ impl EndpointClass for EmbeddingEndpoints {
 
     fn delete_key(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
         delete_embedding_credentials(dir, name)
+    }
+
+    fn copy_key(dir: &StateDir, from: &str, to: &str) -> Result<bool, StorageError> {
+        copy_embedding_credentials(dir, from, to)
     }
 
     fn lent_of(lent: LentEndpoints) -> Vec<Lent<Self::Endpoint>> {
@@ -285,6 +331,41 @@ pub struct Removed {
     pub removed: bool,
     /// It was the one in use, so none of its class is now.
     pub deactivated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Renamed {
+    /// It is the one of its class in use, under its new name.
+    pub active: bool,
+}
+
+/// What a hub on this machine lends of its own endpoints to the nodes it
+/// manages, which hold them by name.
+pub trait EndpointLending: Send + Sync {
+    /// How many nodes this hub lends `class`'s endpoint `name` to.
+    fn lent_to(
+        &self,
+        dir: &StateDir,
+        class: ModelClass,
+        name: &str,
+    ) -> Result<usize, Box<dyn Error + Send + Sync>>;
+}
+
+static ENDPOINT_LENDING: RwLock<Option<Arc<dyn EndpointLending>>> = RwLock::new(None);
+
+/// Makes every rename this process makes ask `lending` first, in place of
+/// any before.
+pub fn install_endpoint_lending(lending: Arc<dyn EndpointLending>) {
+    *ENDPOINT_LENDING
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(lending);
+}
+
+fn endpoint_lending() -> Option<Arc<dyn EndpointLending>> {
+    ENDPOINT_LENDING
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// What a save does with the key once the table is saved.
@@ -391,7 +472,8 @@ fn lending() -> Vec<u8> {
 pub fn snapshot(state_dir: &StateDir) -> Result<Snapshot, EndpointsError> {
     rescreen_lent();
     let _locked = lock(state_dir, Locking::BestEffort)?;
-    let file = ProvidersFile::load()?;
+    let mut file = ProvidersFile::load()?;
+    finish_stopped(state_dir, &mut file, Locking::BestEffort);
     let rows = Rows::read(state_dir);
     Ok(Snapshot {
         revision: rows.revision(&file),
@@ -594,14 +676,250 @@ fn edit<T>(
 ) -> Result<Committed<T>, EndpointsError> {
     let _locked = lock(state_dir, locking)?;
     let mut file = ProvidersFile::load()?;
-    if expected.is_some_and(|expected| Rows::read(state_dir).revision(&file) != expected) {
+    check_revision(state_dir, &file, expected)?;
+    finish_stopped(state_dir, &mut file, locking);
+    let value = change(&mut file)?;
+    Ok(committed(state_dir, &file, value))
+}
+
+fn check_revision(
+    state_dir: &StateDir,
+    file: &ProvidersFile,
+    expected: Option<&str>,
+) -> Result<(), EndpointsError> {
+    if expected.is_some_and(|expected| Rows::read(state_dir).revision(file) != expected) {
         return Err(EndpointsError::Stale);
     }
-    let value = change(&mut file)?;
-    Ok(Committed {
-        revision: Rows::read(state_dir).revision(&file),
+    Ok(())
+}
+
+fn committed<T>(state_dir: &StateDir, file: &ProvidersFile, value: T) -> Committed<T> {
+    Committed {
+        revision: Rows::read(state_dir).revision(file),
         value,
-    })
+    }
+}
+
+/// Renames this machine's own endpoint `from` to `to`: its table, where it
+/// stands in `providers.toml`, its saved key, and the active row while it
+/// names `from`. With `expected`, refuses unless the endpoints are still at
+/// that revision. `to` is refused while this machine or the hub has an
+/// endpoint of the class by that name, as `from` is while the hub lends it
+/// or this hub lends it to nodes.
+///
+/// A record of the rename on disk comes first and goes last, and each step
+/// between does nothing a second time, so the next edit or read of the
+/// endpoints finishes a rename a crash stopped, and the same rename again
+/// finishes one a failure stopped at any revision.
+pub fn rename<C: EndpointClass>(
+    state_dir: &StateDir,
+    expected: Option<&str>,
+    locking: Locking,
+    from: &str,
+    to: &str,
+) -> Result<Committed<Renamed>, EndpointsError> {
+    let _locked = lock(state_dir, locking)?;
+    let mut file = ProvidersFile::load()?;
+    let requested = PendingEndpointRename {
+        class: C::CLASS.to_owned(),
+        from: from.to_owned(),
+        to: to.to_owned(),
+    };
+    let pending = pending_endpoint_rename(state_dir).map_err(EndpointsError::Pending)?;
+    if pending.as_ref() != Some(&requested) {
+        check_revision(state_dir, &file, expected)?;
+    }
+    if let Some(pending) = pending {
+        let active = finish_rename(state_dir, &mut file, locking, &pending)?;
+        if pending == requested && file.endpoints::<C::Def>().contains_key(to) {
+            return Ok(committed(state_dir, &file, Renamed { active }));
+        }
+    }
+    refuse_rename::<C>(state_dir, &file, from, to)?;
+    begin_endpoint_rename(state_dir, &requested).map_err(EndpointsError::Pending)?;
+    let active = finish_rename_of::<C>(state_dir, &mut file, locking, from, to)?;
+    Ok(committed(state_dir, &file, Renamed { active }))
+}
+
+/// Why `from` may not become `to`, checked before anything changes.
+fn refuse_rename<C: EndpointClass>(
+    state_dir: &StateDir,
+    file: &ProvidersFile,
+    from: &str,
+    to: &str,
+) -> Result<(), EndpointsError> {
+    let class = C::CLASS;
+    let tables = file.endpoints::<C::Def>();
+    if !tables.contains_key(from) {
+        let name = from.to_owned();
+        return Err(match lent::<C>(from) {
+            Some(_) => EndpointsError::LentRename { class, name },
+            None => EndpointsError::Unknown { class, name },
+        });
+    }
+    validate_name(to).map_err(|error| {
+        EndpointsError::Invalid(format!("{class} endpoint name `{to}`: {error}"))
+    })?;
+    let name = to.to_owned();
+    if tables.contains_key(to) {
+        return Err(EndpointsError::Exists { class, name });
+    }
+    if lent::<C>(to).is_some() {
+        return Err(EndpointsError::LentName { class, name });
+    }
+    let name = from.to_owned();
+    match endpoint_lending().map(|lending| lending.lent_to(state_dir, C::MODEL_CLASS, from)) {
+        None | Some(Ok(0)) => Ok(()),
+        Some(Ok(nodes)) => {
+            warn!(class, endpoint = %from, nodes, "refused to rename a model endpoint this hub lends to nodes");
+            Err(EndpointsError::Lending { class, name })
+        }
+        Some(Err(reason)) => Err(EndpointsError::LendingUnknown {
+            class,
+            name,
+            reason: reason.to_string(),
+        }),
+    }
+}
+
+/// Finishes a rename a crash stopped, unless another process holds the
+/// endpoints now, as one still renaming does. For a process about to read
+/// the endpoint in use.
+pub fn finish_stopped_rename(state_dir: &StateDir) {
+    if !matches!(pending_endpoint_rename(state_dir), Ok(Some(_))) {
+        return;
+    }
+    let finished = try_lock_endpoints(state_dir)
+        .map_err(EndpointsError::Lock)
+        .and_then(|locked| {
+            let Some(_locked) = locked else {
+                return Ok(());
+            };
+            let mut file = ProvidersFile::load()?;
+            finish_stopped(state_dir, &mut file, Locking::BestEffort);
+            Ok(())
+        });
+    if let Err(error) = finished {
+        warn!(%error, "could not finish a model endpoint rename that stopped");
+    }
+}
+
+/// Finishes the rename on record, if any, for an edit or read under the
+/// lock. A failure is logged and leaves the record for the next one.
+fn finish_stopped(state_dir: &StateDir, file: &mut ProvidersFile, locking: Locking) {
+    let finished = pending_endpoint_rename(state_dir)
+        .map_err(EndpointsError::Pending)
+        .and_then(|pending| {
+            pending.map_or(Ok(()), |pending| {
+                finish_rename(state_dir, file, locking, &pending).map(drop)
+            })
+        });
+    if let Err(error) = finished {
+        warn!(%error, "could not finish a model endpoint rename that stopped");
+    }
+}
+
+fn finish_rename(
+    state_dir: &StateDir,
+    file: &mut ProvidersFile,
+    locking: Locking,
+    rename: &PendingEndpointRename,
+) -> Result<bool, EndpointsError> {
+    let PendingEndpointRename { class, from, to } = rename;
+    match class.as_str() {
+        DecisionEndpoints::CLASS => {
+            finish_rename_of::<DecisionEndpoints>(state_dir, file, locking, from, to)
+        }
+        EmbeddingEndpoints::CLASS => {
+            finish_rename_of::<EmbeddingEndpoints>(state_dir, file, locking, from, to)
+        }
+        _ => {
+            warn!(%class, %from, %to, "dropped the record of a rename of an unknown model endpoint class");
+            end_endpoint_rename(state_dir).map_err(EndpointsError::Pending)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Runs each step of renaming `from` to `to` that is not done yet: the key
+/// saved under `to`, the table moved and saved, the active row moved, the
+/// key under `from` deleted, and the record last. The table moves only once
+/// `to` holds the key, so whatever reads `to` finds it. A failure before
+/// the table moved takes the rename back as if it never began; one after
+/// keeps the record and answers [`EndpointsError::PartlyRenamed`]. A record
+/// `providers.toml` no longer matches, with neither table or both, is
+/// dropped. Answers whether the endpoint is the one in use.
+fn finish_rename_of<C: EndpointClass>(
+    state_dir: &StateDir,
+    file: &mut ProvidersFile,
+    locking: Locking,
+    from: &str,
+    to: &str,
+) -> Result<bool, EndpointsError> {
+    let class = C::CLASS;
+    let tables = file.endpoints::<C::Def>();
+    let keyed = validate_name(from).is_ok();
+    let resumed = match (tables.contains_key(from), tables.contains_key(to)) {
+        (true, false) => {
+            if let Err(failed) = move_table::<C>(state_dir, file, locking, keyed, from, to) {
+                if let Err(error) = C::delete_key(state_dir, to) {
+                    warn!(class, endpoint = %to, %error, "could not delete the key a failed rename saved");
+                }
+                end_endpoint_rename(state_dir).map_err(EndpointsError::Pending)?;
+                return Err(failed);
+            }
+            false
+        }
+        (false, true) => true,
+        (with_from, with_to) => {
+            warn!(class, %from, %to, with_from, with_to, "dropped the record of a model endpoint rename providers.toml no longer matches");
+            end_endpoint_rename(state_dir).map_err(EndpointsError::Pending)?;
+            return Ok(false);
+        }
+    };
+    let partly = |source| EndpointsError::PartlyRenamed {
+        class,
+        from: from.to_owned(),
+        to: to.to_owned(),
+        source: Box::new(source),
+    };
+    let active = match C::ACTIVE.selection(state_dir) {
+        Some(EndpointSelection::Own(name)) if name == from => {
+            persist_active::<C>(state_dir, Some(to)).map_err(partly)?;
+            true
+        }
+        Some(EndpointSelection::Own(name)) => name == to,
+        _ => false,
+    };
+    if keyed {
+        C::delete_key(state_dir, from).map_err(|error| partly(credential::<C>(error)))?;
+    }
+    end_endpoint_rename(state_dir).map_err(|error| partly(EndpointsError::Pending(error)))?;
+    rescreen_lent();
+    info!(class, %from, %to, active, resumed, "renamed a model endpoint");
+    Ok(active)
+}
+
+/// Saves `from`'s key under `to`, or drops whatever `to` held, then moves
+/// the table and saves `providers.toml`.
+fn move_table<C: EndpointClass>(
+    state_dir: &StateDir,
+    file: &mut ProvidersFile,
+    locking: Locking,
+    keyed: bool,
+    from: &str,
+    to: &str,
+) -> Result<(), EndpointsError> {
+    advance_key_generation(state_dir).map_err(credential::<C>)?;
+    let copied = keyed && C::copy_key(state_dir, from, to).map_err(credential::<C>)?;
+    if !copied {
+        C::delete_key(state_dir, to).map_err(credential::<C>)?;
+    }
+    let mut changed = file.clone();
+    changed.rename_endpoint::<C::Def>(from, to)?;
+    changed.save_with(locking)?;
+    *file = changed;
+    Ok(())
 }
 
 /// The lock while it is held. Where the file system takes none, an edit
@@ -880,7 +1198,9 @@ fn credential<C: EndpointClass>(source: StorageError) -> EndpointsError {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::{env, fs, thread};
 
     use caudra_config::decisions::{COPILOT_PRESET, DECISION_PRESETS, DecisionPreset};
     use caudra_config::embeddings::{
@@ -891,8 +1211,15 @@ mod tests {
 
     use super::*;
 
+    const CHILD_ENV: &str = "CAUDRA_TEST_NAMED_ENDPOINTS_CONFIG";
+    /// What the child's test harness prints once it ran the one test it
+    /// names, which a misspelt name would not.
+    const RAN_ONE: &str = "1 passed";
+    const STALE_REVISION: &str = "0000";
+    const LENDING_UNREADABLE: &str = "the lending store is unreadable";
     const OPENAI: &str = "openai";
     const TUNNEL: &str = "tunnel";
+    const RENAMED: &str = "tunnel-renamed";
     const TUNNEL_BASE_URL: &str = "http://127.0.0.1:8080/v1";
     const MOVED_BASE_URL: &str = "http://127.0.0.1:9090/v1";
     const STORED_KEY: &str = "sk-stored-canary-31d9";
@@ -1305,6 +1632,264 @@ mod tests {
             (Err(EndpointsError::KeyRequired), Err(())) => {}
             (probe, _) => panic!("{:?}", probe.map(|(_, sent)| sent.is_some())),
         }
+    }
+
+    /// Runs `body` in a child of this test binary that runs only the test
+    /// calling it, named by the test harness's thread, with a config and
+    /// state directory no other test shares, as it writes `providers.toml`.
+    fn in_own_config(body: impl FnOnce(&StateDir)) {
+        let Some(root) = env::var_os(CHILD_ENV) else {
+            let root = TempDir::new().unwrap();
+            let test = thread::current().name().unwrap().to_owned();
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"])
+                .env(CHILD_ENV, root.path())
+                .env("HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env_remove("CAUDRA_NAMESPACE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(RAN_ONE),
+                "{output:?}"
+            );
+            return;
+        };
+        body(&StateDir::from_path(PathBuf::from(root).join("state")));
+    }
+
+    fn save_endpoint(dir: &StateDir, name: &str, def: EmbeddingEndpointDef, key: KeyInput<'_>) {
+        save::<EmbeddingEndpoints>(dir, None, Locking::BestEffort, name, def, key).unwrap();
+    }
+
+    fn renamed(
+        dir: &StateDir,
+        expected: Option<&str>,
+        from: &str,
+        to: &str,
+    ) -> Result<Committed<Renamed>, EndpointsError> {
+        rename::<EmbeddingEndpoints>(dir, expected, Locking::BestEffort, from, to)
+    }
+
+    fn names() -> Vec<String> {
+        ProvidersFile::load()
+            .unwrap()
+            .endpoints::<EmbeddingEndpointDef>()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn pending() -> PendingEndpointRename {
+        PendingEndpointRename {
+            class: EmbeddingEndpoints::CLASS.to_owned(),
+            from: TUNNEL.to_owned(),
+            to: RENAMED.to_owned(),
+        }
+    }
+
+    /// The tunnel endpoint renamed, its key and active row with it, and no
+    /// record of the rename left.
+    fn assert_renamed(dir: &StateDir, active: bool) {
+        assert_eq!(names(), [OPENAI, RENAMED]);
+        assert_eq!(stored(dir, RENAMED).as_deref(), Some(STORED_KEY));
+        assert_eq!(stored(dir, TUNNEL), None);
+        assert_eq!(
+            ACTIVE_EMBEDDING_ENDPOINT.read(dir).as_deref(),
+            Some(if active { RENAMED } else { OPENAI })
+        );
+        assert_eq!(pending_endpoint_rename(dir).unwrap(), None);
+    }
+
+    /// The tunnel endpoint, keyed and in use or not, beside a keyed OpenAI
+    /// one.
+    fn two_endpoints(dir: &StateDir, tunnel_active: bool) {
+        let first = if tunnel_active { TUNNEL } else { OPENAI };
+        for name in [first, if tunnel_active { OPENAI } else { TUNNEL }] {
+            let def = if name == TUNNEL {
+                tunnel(TUNNEL_BASE_URL)
+            } else {
+                EMBEDDING_PRESETS[0].def()
+            };
+            save_endpoint(dir, name, def, KeyInput::Given(STORED_KEY));
+        }
+    }
+
+    #[test_case(true ; "the_one_in_use")]
+    #[test_case(false ; "another_one")]
+    fn a_rename_moves_the_table_its_key_and_the_active_row(active: bool) {
+        in_own_config(|dir| {
+            two_endpoints(dir, active);
+            let before = snapshot(dir).unwrap().revision;
+
+            let committed = renamed(dir, Some(&before), TUNNEL, RENAMED).unwrap();
+
+            assert_eq!(committed.value, Renamed { active });
+            assert_ne!(committed.revision, before);
+            assert_eq!(snapshot(dir).unwrap().revision, committed.revision);
+            assert_renamed(dir, active);
+        });
+    }
+
+    #[test_case(TUNNEL, OPENAI, |error| matches!(error, EndpointsError::Exists { .. }) ; "onto_another")]
+    #[test_case(TUNNEL, TUNNEL, |error| matches!(error, EndpointsError::Exists { .. }) ; "onto_itself")]
+    #[test_case(TUNNEL, "Not A Name", |error| matches!(error, EndpointsError::Invalid(_)) ; "onto_an_invalid_name")]
+    #[test_case(RENAMED, TUNNEL, |error| matches!(error, EndpointsError::Unknown { .. }) ; "of_an_unknown_one")]
+    fn a_refused_rename_changes_nothing(
+        from: &str,
+        to: &str,
+        refused: fn(&EndpointsError) -> bool,
+    ) {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            let before = snapshot(dir).unwrap().revision;
+
+            let error = renamed(dir, Some(&before), from, to).unwrap_err();
+
+            assert!(refused(&error), "{error}");
+            assert_eq!(snapshot(dir).unwrap().revision, before);
+            assert_eq!(names(), [OPENAI, TUNNEL]);
+            assert_eq!(stored(dir, TUNNEL).as_deref(), Some(STORED_KEY));
+            assert_eq!(pending_endpoint_rename(dir).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_rename_at_a_stale_revision_changes_nothing() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+
+            let error = renamed(dir, Some(STALE_REVISION), TUNNEL, RENAMED).unwrap_err();
+
+            assert!(matches!(error, EndpointsError::Stale), "{error}");
+            assert_eq!(names(), [OPENAI, TUNNEL]);
+        });
+    }
+
+    /// The steps a crash stopped a rename after: none but the record, the
+    /// key saved under the new name, the table moved, the active row moved.
+    #[test_case(0 ; "after_the_record")]
+    #[test_case(1 ; "after_the_key")]
+    #[test_case(2 ; "after_the_table")]
+    #[test_case(3 ; "after_the_active_row")]
+    fn a_rename_a_crash_stopped_finishes_before_the_endpoint_in_use_is_read(steps: usize) {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            stop_rename(dir, steps);
+
+            finish_stopped_rename(dir);
+
+            assert_renamed(dir, true);
+        });
+    }
+
+    /// Runs the first `steps` steps of renaming the tunnel endpoint after
+    /// its record.
+    fn stop_rename(dir: &StateDir, steps: usize) {
+        begin_endpoint_rename(dir, &pending()).unwrap();
+        if steps > 0 {
+            EmbeddingEndpoints::copy_key(dir, TUNNEL, RENAMED).unwrap();
+        }
+        if steps > 1 {
+            let mut file = ProvidersFile::load().unwrap();
+            file.rename_endpoint::<EmbeddingEndpointDef>(TUNNEL, RENAMED)
+                .unwrap();
+            file.save().unwrap();
+        }
+        if steps > 2 {
+            ACTIVE_EMBEDDING_ENDPOINT
+                .persist(dir, Some(RENAMED))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn the_same_rename_again_finishes_one_that_stopped_at_any_revision() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            stop_rename(dir, 2);
+
+            let committed = renamed(dir, Some(STALE_REVISION), TUNNEL, RENAMED).unwrap();
+
+            assert_eq!(committed.value, Renamed { active: true });
+            assert_renamed(dir, true);
+        });
+    }
+
+    #[test]
+    fn a_failed_key_save_takes_the_rename_back() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            break_keys(dir, RENAMED);
+
+            let error = renamed(dir, None, TUNNEL, RENAMED).unwrap_err();
+
+            assert!(
+                matches!(error, EndpointsError::Credential { .. }),
+                "{error}"
+            );
+            assert_eq!(names(), [OPENAI, TUNNEL]);
+            assert_eq!(stored(dir, TUNNEL).as_deref(), Some(STORED_KEY));
+            assert_eq!(ACTIVE_EMBEDDING_ENDPOINT.read(dir).as_deref(), Some(TUNNEL));
+            assert_eq!(pending_endpoint_rename(dir).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_key_left_under_the_new_name_never_joins_a_keyless_endpoint() {
+        in_own_config(|dir| {
+            save_endpoint(dir, TUNNEL, tunnel(TUNNEL_BASE_URL), KeyInput::Keyless);
+            EmbeddingEndpoints::save_key(dir, RENAMED, NEW_KEY).unwrap();
+
+            renamed(dir, None, TUNNEL, RENAMED).unwrap();
+
+            assert_eq!(stored(dir, RENAMED), None);
+        });
+    }
+
+    /// A hub that lends every endpoint of its own to `nodes` nodes, or
+    /// cannot tell.
+    struct Lending(Option<usize>);
+
+    impl EndpointLending for Lending {
+        fn lent_to(
+            &self,
+            _: &StateDir,
+            _: ModelClass,
+            _: &str,
+        ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+            self.0.ok_or_else(|| LENDING_UNREADABLE.into())
+        }
+    }
+
+    #[test_case(Some(2), |error| matches!(error, EndpointsError::Lending { .. }) ; "lent_to_nodes")]
+    #[test_case(None, |error| matches!(error, EndpointsError::LendingUnknown { .. }) ; "lending_unreadable")]
+    fn a_rename_of_an_endpoint_this_hub_lends_is_refused(
+        nodes: Option<usize>,
+        refused: fn(&EndpointsError) -> bool,
+    ) {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            install_endpoint_lending(Arc::new(Lending(nodes)));
+
+            let error = renamed(dir, None, TUNNEL, RENAMED).unwrap_err();
+
+            assert!(refused(&error), "{error}");
+            assert_eq!(names(), [OPENAI, TUNNEL]);
+        });
+    }
+
+    #[test]
+    fn an_endpoint_no_node_borrows_renames_on_a_hub() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            install_endpoint_lending(Arc::new(Lending(Some(0))));
+
+            renamed(dir, None, TUNNEL, RENAMED).unwrap();
+
+            assert_renamed(dir, true);
+        });
     }
 
     #[test]

@@ -3,15 +3,25 @@
 //! one of this machine's own, or `hub:<hub>/<name>` for one a hub lends.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::auth::AUTH_FILE_MODE;
+use crate::auth::{AUTH_DIR, AUTH_FILE_MODE, read_private_credential, save_auth, validate_name};
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
-use crate::{StateClass, StateDir, StorageError, exclusive_state_lock};
+use crate::{
+    StateClass, StateDir, StorageError, exclusive_state_lock, sync_parent_dir,
+    try_exclusive_state_lock,
+};
 
 const ENDPOINTS_LOCK: &str = "endpoints.lock";
+/// Beside the class directories of the endpoints' keys, where no listing
+/// takes it for a key.
+const PENDING_RENAME_FILE: &str = "endpoint-renaming.json";
+const MAX_PENDING_RENAME_BYTES: usize = 1024;
 /// Counts every save and deletion of a named endpoint's key, of any class.
 const KEY_GENERATION: StateKey = StateKey {
     name: "endpoints.key_generation",
@@ -29,6 +39,11 @@ pub fn lock_endpoints(dir: &StateDir) -> Result<File, StorageError> {
     exclusive_state_lock(&dir.persistent_path().join(ENDPOINTS_LOCK), AUTH_FILE_MODE)
 }
 
+/// [`lock_endpoints`], or `None` at once while another holder has it.
+pub fn try_lock_endpoints(dir: &StateDir) -> Result<Option<File>, StorageError> {
+    try_exclusive_state_lock(&dir.persistent_path().join(ENDPOINTS_LOCK), AUTH_FILE_MODE)
+}
+
 /// What moves each time a named endpoint's key is saved or deleted, so a
 /// revision of the endpoints changes with a key it never reads.
 pub fn key_generation(dir: &StateDir) -> u64 {
@@ -44,6 +59,62 @@ pub fn advance_key_generation(dir: &StateDir) -> Result<(), StorageError> {
     state::update(dir, SCOPE_GLOBAL, KEY_GENERATION, |generation: &mut u64| {
         *generation = generation.wrapping_add(1);
     })
+}
+
+/// A rename of a named endpoint that began and has not finished every step,
+/// kept on disk so the next edit of the endpoints finishes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEndpointRename {
+    /// The class as its endpoints' messages name it, such as `decision`.
+    pub class: String,
+    pub from: String,
+    pub to: String,
+}
+
+fn pending_rename_file(dir: &StateDir) -> PathBuf {
+    dir.persistent_path()
+        .join(AUTH_DIR)
+        .join(PENDING_RENAME_FILE)
+}
+
+/// Records `rename` before its first change. For a caller holding
+/// [`lock_endpoints`].
+pub fn begin_endpoint_rename(
+    dir: &StateDir,
+    rename: &PendingEndpointRename,
+) -> Result<(), StorageError> {
+    validate_name(&rename.to)?;
+    save_auth(&pending_rename_file(dir), rename)
+}
+
+pub fn pending_endpoint_rename(
+    dir: &StateDir,
+) -> Result<Option<PendingEndpointRename>, StorageError> {
+    let path = pending_rename_file(dir);
+    let Some(data) = read_private_credential(
+        &path,
+        MAX_PENDING_RENAME_BYTES,
+        StorageError::InvalidEndpointRename,
+    )?
+    else {
+        return Ok(None);
+    };
+    let rename: PendingEndpointRename = serde_json::from_str(&data).map_err(|error| {
+        StorageError::InvalidEndpointRename(format!("{}: {error}", path.display()))
+    })?;
+    validate_name(&rename.to)?;
+    Ok(Some(rename))
+}
+
+pub fn end_endpoint_rename(dir: &StateDir) -> Result<(), StorageError> {
+    let path = pending_rename_file(dir);
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => {
+            sync_parent_dir(&path);
+            Ok(())
+        }
+    }
 }
 
 /// Where the endpoint in use comes from: one of this machine's own, or one
@@ -217,6 +288,22 @@ mod tests {
             EndpointSelection::parse(value),
             EndpointSelection::Own(value.to_owned())
         );
+    }
+
+    #[test]
+    fn a_pending_rename_stays_until_it_ends() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let rename = PendingEndpointRename {
+            class: FIRST.class.into(),
+            from: TUNNEL.into(),
+            to: TYPESAFE.into(),
+        };
+        begin_endpoint_rename(&dir, &rename).unwrap();
+        assert_eq!(pending_endpoint_rename(&dir).unwrap(), Some(rename));
+        end_endpoint_rename(&dir).unwrap();
+        end_endpoint_rename(&dir).unwrap();
+        assert_eq!(pending_endpoint_rename(&dir).unwrap(), None);
     }
 
     #[test]

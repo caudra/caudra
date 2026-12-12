@@ -1549,7 +1549,7 @@ fn providers_stamp() -> Option<FileStamp> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
-const fn wire_class(class: EndpointClass) -> ModelClass {
+pub(super) const fn wire_class(class: EndpointClass) -> ModelClass {
     match class {
         EndpointClass::Decisions => ModelClass::Decisions,
         EndpointClass::Embeddings => ModelClass::Embeddings,
