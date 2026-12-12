@@ -67,10 +67,10 @@ use caudra_agent::library::{LibraryListener, LibraryRoots, listen};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome, LeaseResource,
-    MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PROJECTS_FEATURE,
-    PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading, StatusActivity, StatusShell,
-    StatusSubagent,
+    HubProvider, HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome,
+    LeaseResource, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
+    PROJECTS_FEATURE, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
+    StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
@@ -2402,15 +2402,34 @@ pub(crate) fn duration_ms(duration: Duration) -> u64 {
 /// What a node hears as what the hub lends it moves from `before` to
 /// `after`: first the withdrawal of each lease of a provider account or endpoint
 /// key it lost or whose key the hub replaced, then the new list when it
-/// changed. A provider account renamed with its key kept stays lent, as the
-/// node takes its lease over to the new name.
+/// changed. A provider account renamed with its key kept, or one of a
+/// renamed provider, stays lent, as the node takes its lease over to the
+/// new name.
 fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
     let key_of = |held: &HubProviderAccount| (held.provider.clone(), held.provider_account.clone());
     let renamed = HubProviderAccount::renames(&before.provider_accounts, &after.provider_accounts);
+    let (origins_before, origins_after) = (
+        HubProvider::origins(&before.providers),
+        HubProvider::origins(&after.providers),
+    );
+    let providers_renamed = HubProvider::renames(&origins_before, &origins_after);
+    let moved = |held: &HubProviderAccount| {
+        if let Some((_, to)) = renamed.iter().find(|(from, _)| *from == held) {
+            return Some(*to);
+        }
+        let (_, provider) = providers_renamed
+            .iter()
+            .find(|(from, _)| *from == held.provider)?;
+        after.provider_accounts.iter().find(|to| {
+            to.provider == *provider
+                && to.provider_account == held.provider_account
+                && to.kind == held.kind
+        })
+    };
     let provider_accounts = before.provider_accounts.iter().filter_map(|held| {
         let key = key_of(held);
-        let kept = match renamed.iter().find(|(from, _)| *from == held) {
-            Some((_, to)) => after.keys.get(&key_of(to)) == before.keys.get(&key),
+        let kept = match moved(held) {
+            Some(to) => after.keys.get(&key_of(to)) == before.keys.get(&key),
             None => {
                 after.provider_accounts.contains(held)
                     && after.keys.get(&key) == before.keys.get(&key)

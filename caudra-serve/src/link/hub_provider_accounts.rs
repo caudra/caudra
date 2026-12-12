@@ -31,7 +31,7 @@ use caudra_link::control::{
     MAX_HUB_MCP_SERVERS, MAX_HUB_PROVIDERS, MAX_HUB_VARIABLES, Message, ModelClass,
     QuotaWindowReading, RefusedEndpoint, RefusedMcpServer, RefusedProvider, RefusedVariable,
 };
-use caudra_link::identity::{Encoded, Locator};
+use caudra_link::identity::{Encoded, Locator, random_id};
 use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_providers::provider::provider_display_name;
 use caudra_providers::provider_accounts::hub::{
@@ -49,6 +49,7 @@ use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task;
 
@@ -75,11 +76,15 @@ pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-provider-accounts/refresh"
 /// a file of version 1 holds none of. 3 keys nodes by `node_` ids, which an
 /// older build would not match. 4 adds the library entries each node and the
 /// hub itself hold, which a file of version 3 holds none of: a file that holds
-/// none is still written as 3, so a build before the library reads it.
-pub(crate) const HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 4;
+/// none is still written as 3, so a build before the library reads it. 5
+/// adds the origin of each provider a node holds, which a file of version 4
+/// holds none of: each gets one when the file is next opened.
+pub(crate) const HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 5;
 const PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 1;
 const PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 2;
 const PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 3;
+const PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 4;
+const ORIGIN_DOMAIN: &[u8] = b"caudra hub provider origin\0";
 const HUB_PROVIDER_ACCOUNTS_FILE: &str = "hub-provider-accounts.json";
 const HUB_PROVIDER_ACCOUNTS_FILE_NAME: &str = "serve/hub-provider-accounts.json";
 /// What development builds called [`HUB_PROVIDER_ACCOUNTS_FILE`] while provider
@@ -123,7 +128,7 @@ pub(crate) const LEASE_BUSY: &str = "busy";
 /// What the hub would lend does not fit in one link message.
 pub(crate) const LEASE_TOO_LARGE: &str = "too_large";
 /// How long an origin is, in [`MEASURED_ORIGIN`] digits, which [`fits`]
-/// measures each provider account with.
+/// measures each provider account and provider with.
 const ORIGIN_LENGTH: usize = 64;
 const MEASURED_ORIGIN: &str = "0";
 /// A tenure, each as long as any other, which measures a list's message.
@@ -172,6 +177,40 @@ struct Stored {
     /// The ids of the hub library's entries the hub holds itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     hub_library: Vec<String>,
+    /// A random id for each provider any node holds, which stays with it
+    /// when the hub renames it, by slug.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    origins: BTreeMap<String, Locator>,
+}
+
+impl Stored {
+    fn held_providers(&self) -> BTreeSet<String> {
+        self.nodes
+            .values()
+            .flat_map(|given| &given.assigned)
+            .map(|held| held.provider.clone())
+            .collect()
+    }
+
+    /// Whether each provider a node holds has an origin, and no other does.
+    fn origins_settled(&self) -> bool {
+        self.held_providers()
+            .into_iter()
+            .eq(self.origins.keys().cloned())
+    }
+
+    /// Gives each provider a node holds an origin, and drops the origin of
+    /// each one none holds.
+    fn settle_origins(&mut self) -> Result<(), StoreError> {
+        let held = self.held_providers();
+        self.origins.retain(|slug, _| held.contains(slug));
+        for slug in held {
+            if let Entry::Vacant(vacant) = self.origins.entry(slug) {
+                vacant.insert(random_id().map_err(|_| StoreError::Random)?);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The provider accounts, model endpoints, and MCP servers a node was given while it
@@ -405,15 +444,19 @@ pub(crate) enum StoreError {
     Corrupt,
     #[error("{HUB_PROVIDER_ACCOUNTS_FILE_NAME} is version {0}, which this server does not read")]
     Version(u32),
+    #[error("could not draw a random origin for a provider the hub lends")]
+    Random,
 }
 
 impl HubProviderAccountsStore {
+    /// Opens the file in `serve_directory`, giving each provider a node
+    /// holds an origin it has none of yet.
     pub(crate) fn open(serve_directory: &Path) -> Result<Self, LinkError> {
         adopt_retired(
             &serve_directory.join(RETIRED_HUB_PROVIDER_ACCOUNTS_FILE),
             &serve_directory.join(HUB_PROVIDER_ACCOUNTS_FILE),
         );
-        Ok(Self {
+        let store = Self {
             file: PrivateFile::new(
                 serve_directory.join(HUB_PROVIDER_ACCOUNTS_FILE),
                 HUB_PROVIDER_ACCOUNTS_LIMIT,
@@ -428,7 +471,14 @@ impl HubProviderAccountsStore {
             awaited: Mutex::default(),
             #[cfg(test)]
             pauses: Mutex::default(),
-        })
+        };
+        let writing = store.writing();
+        if let Err(error) = store.save(&writing, |stored| (!stored.origins_settled()).then_some(()))
+        {
+            tracing::warn!(%error, "could not give the providers nodes hold their origins");
+        }
+        drop(writing);
+        Ok(store)
     }
 
     /// Runs `hold` the next time a save or a lease reaches `at`.
@@ -698,6 +748,89 @@ impl HubProviderAccountsStore {
         }
         self.announce(saved);
         Ok(moved)
+    }
+
+    /// Moves what every node was given of the hub's provider `from`, renamed
+    /// to `to`, whatever its tenure, with its origin, what each node read of
+    /// its accounts' quota, and the leases granted of them, answering those
+    /// nodes. A second call moves nothing.
+    pub(crate) fn move_provider(&self, from: &str, to: &str) -> Result<Vec<String>, StoreError> {
+        let renamed = |held: &Assignment| Assignment {
+            provider: to.to_owned(),
+            ..held.clone()
+        };
+        let mut moved = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            moved.clear();
+            for (node, given) in &mut stored.nodes {
+                if !given.assigned.iter().any(|held| held.provider == from) {
+                    continue;
+                }
+                for held in given
+                    .assigned
+                    .iter_mut()
+                    .filter(|held| held.provider == from)
+                {
+                    *held = renamed(held);
+                }
+                given.assigned.sort();
+                given.assigned.dedup();
+                moved.push(node.clone());
+            }
+            let origin_moved = stored
+                .origins
+                .remove(from)
+                .map(|origin| stored.origins.insert(to.to_owned(), origin))
+                .is_some();
+            (!moved.is_empty() || origin_moved).then_some(())
+        })?;
+        {
+            let mut readings = self.readings.lock().unwrap_or_else(PoisonError::into_inner);
+            let read: Vec<(String, Assignment)> = readings
+                .keys()
+                .filter(|(_, held)| held.provider == from)
+                .cloned()
+                .collect();
+            for key in read {
+                if let Some(reading) = readings.remove(&key) {
+                    readings.insert((key.0, renamed(&key.1)), reading);
+                }
+            }
+        }
+        {
+            let mut grants = self.grants();
+            let granted: Vec<(String, Granted)> = grants
+                .keys()
+                .filter(|(_, granted)| {
+                    matches!(granted, Granted::ProviderAccount(held) if held.provider == from)
+                })
+                .cloned()
+                .collect();
+            for (node, granted) in granted {
+                if let Some(grant) = grants.remove(&(node.clone(), granted.clone()))
+                    && let Granted::ProviderAccount(held) = granted
+                {
+                    grants.insert((node, Granted::ProviderAccount(renamed(&held))), grant);
+                }
+            }
+        }
+        for node in &moved {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(moved)
+    }
+
+    /// The origin each provider a node holds is lent with, by slug: a
+    /// digest of its random id.
+    pub(super) fn provider_origins(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        Ok(self
+            .read()?
+            .origins
+            .iter()
+            .map(|(slug, id)| (slug.clone(), wire_origin(id)))
+            .collect())
     }
 
     /// Takes the hub's `provider` account `name` off every node given it,
@@ -1234,6 +1367,7 @@ impl HubProviderAccountsStore {
             if change(&mut stored).is_none() {
                 return Ok(None);
             }
+            stored.settle_origins()?;
             stored.revision += 1;
             let bytes = encode(&mut stored)?;
             match self.file.compare_exchange(&snapshot.revision, Some(&bytes)) {
@@ -1261,9 +1395,12 @@ impl HubProviderAccountsStore {
 fn encode(stored: &mut Stored) -> Result<Vec<u8>, StoreError> {
     let holds_library = !stored.hub_library.is_empty()
         || stored.nodes.values().any(|given| !given.library.is_empty());
-    stored.version = match holds_library {
-        true => HUB_PROVIDER_ACCOUNTS_VERSION,
-        false => PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION,
+    stored.version = if !stored.origins.is_empty() {
+        HUB_PROVIDER_ACCOUNTS_VERSION
+    } else if holds_library {
+        PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
+    } else {
+        PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION
     };
     serde_json::to_vec(stored).map_err(|_| StoreError::Corrupt)
 }
@@ -1278,7 +1415,7 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     let mut stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
     match stored.version {
         HUB_PROVIDER_ACCOUNTS_VERSION => Ok(stored),
-        PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION => {
+        PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION | PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION => {
             stored.version = HUB_PROVIDER_ACCOUNTS_VERSION;
             Ok(stored)
         }
@@ -1466,7 +1603,10 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
             origin: provider_account.origin.clone(),
         });
     }
-    lending.providers = definitions(&lending.provider_accounts, &exports);
+    let origins = links.hub_provider_accounts.provider_origins()?;
+    lending.providers = definitions(&lending.provider_accounts, &exports, |slug| {
+        origins.get(slug).cloned()
+    });
     let endpoint_exports = EndpointExports::read(&links.store)?;
     for held in &endpoints {
         if let Some((endpoint, digest)) = endpoint_exports.lendable(held) {
@@ -1571,15 +1711,37 @@ fn wire_kind(kind: HubProviderAccountKind) -> WireKind {
 }
 
 /// The definition of each of the hub's own custom providers that one of
-/// `provider_accounts` belongs to, which a node needs to use it.
-fn definitions(provider_accounts: &[HubProviderAccount], exports: &Exports) -> Vec<HubProvider> {
+/// `provider_accounts` belongs to, which a node needs to use it, with the
+/// origin `origin` gives it.
+fn definitions(
+    provider_accounts: &[HubProviderAccount],
+    exports: &Exports,
+    origin: impl Fn(&str) -> Option<String>,
+) -> Vec<HubProvider> {
     let slugs: BTreeSet<&str> = provider_accounts
         .iter()
         .map(|provider_account| provider_account.provider.as_str())
         .collect();
     slugs
         .into_iter()
-        .filter_map(|slug| exports.definition(slug).cloned())
+        .filter_map(|slug| {
+            Some(HubProvider {
+                origin: origin(slug),
+                ..exports.definition(slug)?.clone()
+            })
+        })
+        .collect()
+}
+
+/// A digest of `id` that tells a node nothing more of it.
+fn wire_origin(id: &Locator) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ORIGIN_DOMAIN);
+    hasher.update(id.0);
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
@@ -1620,7 +1782,9 @@ pub(super) fn fits(
             origin: Some(MEASURED_ORIGIN.repeat(ORIGIN_LENGTH)),
         })
         .collect();
-    let providers = definitions(&provider_accounts, exports);
+    let providers = definitions(&provider_accounts, exports, |_| {
+        Some(MEASURED_ORIGIN.repeat(ORIGIN_LENGTH))
+    });
     providers.len() <= MAX_HUB_PROVIDERS
         && endpoints.len() <= MAX_HUB_ENDPOINTS
         && mcp.len() <= MAX_HUB_MCP_SERVERS
@@ -1899,10 +2063,31 @@ impl RenameFollower for LendingFollower {
         }
         Ok(())
     }
+
+    fn follow_provider(
+        &self,
+        dir: &StateDir,
+        from: &str,
+        to: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(store) = lending_store(dir)? else {
+            return Ok(());
+        };
+        let nodes = store.move_provider(from, to)?;
+        if !nodes.is_empty() {
+            tracing::info!(
+                %from,
+                %to,
+                nodes = nodes.len(),
+                "moved what the hub lends to a renamed provider"
+            );
+        }
+        Ok(())
+    }
 }
 
-/// Makes every provider account rename this process makes move what a hub
-/// on this machine lends of it.
+/// Makes every provider account and custom provider rename this process
+/// makes move what a hub on this machine lends of it.
 pub fn follow_provider_account_renames() {
     install_rename_follower(Arc::new(LendingFollower));
 }
@@ -2496,7 +2681,7 @@ mod tests {
     use caudra_providers::provider_accounts::RenameFollower;
     use caudra_storage::provider_accounts::ProviderAccountName;
     use caudra_storage::{StateClass, StateDir};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -2505,8 +2690,8 @@ mod tests {
         HubProvider, HubProviderAccount, HubProviderAccountsStore, Lending, LendingFollower,
         MAX_CONTROL_MESSAGE, MEASURED_TENURE, NodeReading,
         PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION,
-        PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION, RETIRED_HUB_PROVIDER_ACCOUNTS_FILE,
-        SERVE_DIRECTORY, Stored, WireKind, decode, encode,
+        PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION,
+        RETIRED_HUB_PROVIDER_ACCOUNTS_FILE, SERVE_DIRECTORY, Stored, WireKind, decode, encode,
     };
 
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
@@ -2518,6 +2703,7 @@ mod tests {
     const RENAMED: &str = "team";
     const SMALL: &str = "small";
     const LARGE: &str = "large";
+    const MEDIUM: &str = "medium";
     const PROVIDER_ACCOUNT: &str = "work";
     const DIGEST: &str = "digest";
     const PROTOCOL: &str = "openai";
@@ -2535,6 +2721,7 @@ mod tests {
             purposes: BTreeMap::new(),
             model_defaults: None,
             model_list: Vec::new(),
+            origin: None,
             unknown: BTreeMap::new(),
         }
     }
@@ -2625,6 +2812,85 @@ mod tests {
             [assignment(SMALL, RENAMED)]
         );
         assert!(store.grants().is_empty());
+    }
+
+    /// Each node that held an account of the renamed provider holds it
+    /// under the new slug, with its reading, its lease, and the provider's
+    /// origin, which outlasts the store.
+    #[test]
+    fn a_provider_rename_moves_assignments_readings_leases_and_origin() {
+        let dir = TempDir::new().unwrap();
+        let store = HubProviderAccountsStore::open(dir.path()).unwrap();
+        give(
+            &store,
+            NODE,
+            vec![
+                assignment(SMALL, PROVIDER_ACCOUNT),
+                assignment(LARGE, PROVIDER_ACCOUNT),
+            ],
+        );
+        give(&store, OTHER_NODE, vec![assignment(SMALL, SPARE)]);
+        lend(&store, NODE, assignment(SMALL, PROVIDER_ACCOUNT));
+        let origin = store.provider_origins().unwrap()[SMALL].clone();
+
+        let moved = store.move_provider(SMALL, MEDIUM).unwrap();
+        let again = store.move_provider(SMALL, MEDIUM).unwrap();
+
+        let held = |node: &str| store.assigned(node, Some(&MEASURED_TENURE)).unwrap().1;
+        assert_eq!(moved, [NODE, OTHER_NODE]);
+        assert!(again.is_empty());
+        assert_eq!(
+            held(NODE),
+            [
+                assignment(LARGE, PROVIDER_ACCOUNT),
+                assignment(MEDIUM, PROVIDER_ACCOUNT)
+            ]
+        );
+        assert_eq!(held(OTHER_NODE), [assignment(MEDIUM, SPARE)]);
+        assert_eq!(
+            store.readings().into_keys().collect::<Vec<_>>(),
+            [assignment(MEDIUM, PROVIDER_ACCOUNT)]
+        );
+        assert_eq!(
+            store.grants().keys().cloned().collect::<Vec<_>>(),
+            [(
+                NODE.to_owned(),
+                Granted::ProviderAccount(assignment(MEDIUM, PROVIDER_ACCOUNT))
+            )]
+        );
+        let reopened = HubProviderAccountsStore::open(dir.path()).unwrap();
+        let origins = reopened.provider_origins().unwrap();
+        assert_eq!(origins.get(MEDIUM), Some(&origin));
+        assert!(!origins.contains_key(SMALL));
+    }
+
+    /// A store a build from before origins wrote gives each provider a node
+    /// holds an origin once, which it keeps.
+    #[test]
+    fn a_store_from_before_origins_gives_each_held_provider_one() {
+        let dir = TempDir::new().unwrap();
+        give(
+            &HubProviderAccountsStore::open(dir.path()).unwrap(),
+            NODE,
+            vec![assignment(SMALL, PROVIDER_ACCOUNT)],
+        );
+        let path = dir.path().join(HUB_PROVIDER_ACCOUNTS_FILE);
+        let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        old["version"] = json!(PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION);
+        old.as_object_mut().unwrap().remove("origins");
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let origins = HubProviderAccountsStore::open(dir.path())
+            .unwrap()
+            .provider_origins()
+            .unwrap();
+        let kept = HubProviderAccountsStore::open(dir.path())
+            .unwrap()
+            .provider_origins()
+            .unwrap();
+
+        assert_eq!(origins.keys().collect::<Vec<_>>(), [SMALL]);
+        assert_eq!(origins, kept);
     }
 
     fn give(store: &HubProviderAccountsStore, node: &str, assigned: Vec<Assignment>) {
@@ -2757,7 +3023,7 @@ mod tests {
             version,
             revision: 0,
             nodes: BTreeMap::from([(LEGACY_NODE.to_owned(), Given::new(MEASURED_TENURE))]),
-            hub_library: Vec::new(),
+            ..Stored::default()
         };
 
         let stored = decode(Some(&serde_json::to_vec(&old).unwrap())).unwrap();
@@ -2772,7 +3038,7 @@ mod tests {
             version: PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION,
             revision: 0,
             nodes: BTreeMap::from([(NODE.to_owned(), Given::new(MEASURED_TENURE))]),
-            hub_library: Vec::new(),
+            ..Stored::default()
         };
 
         let stored = decode(Some(&serde_json::to_vec(&old).unwrap())).unwrap();
@@ -2782,14 +3048,15 @@ mod tests {
         assert!(stored.nodes[NODE].library.is_empty());
     }
 
-    /// A file that holds no library entries stays readable by a build from
-    /// before the library.
-    #[test_case(false, false, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION ; "no_entries")]
-    #[test_case(true, false, HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_one")]
-    #[test_case(false, true, HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_one")]
+    /// A file stays readable by the oldest build that knows all it holds.
+    #[test_case(false, false, false, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION ; "no_entries")]
+    #[test_case(true, false, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_one")]
+    #[test_case(false, true, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_one")]
+    #[test_case(false, false, true, HUB_PROVIDER_ACCOUNTS_VERSION ; "a_provider_has_an_origin")]
     fn a_file_is_written_at_the_oldest_version_that_holds_it(
         node_holds: bool,
         hub_holds: bool,
+        has_origin: bool,
         written: u32,
     ) {
         let mut given = Given::new(MEASURED_TENURE);
@@ -2801,6 +3068,10 @@ mod tests {
             revision: 0,
             nodes: BTreeMap::from([(NODE.to_owned(), given)]),
             hub_library: hub_holds.then(|| ENTRY.to_owned()).into_iter().collect(),
+            origins: has_origin
+                .then(|| (SMALL.to_owned(), MEASURED_TENURE))
+                .into_iter()
+                .collect(),
         };
 
         let bytes = encode(&mut stored).unwrap();

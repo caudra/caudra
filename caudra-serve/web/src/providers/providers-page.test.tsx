@@ -13,7 +13,7 @@ import { usedBy } from "@/hub-provider-accounts/text"
 import { providerAccountsPath, providerAccountsRefreshPath } from "@/provider-accounts/api"
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { KEY_FOR_OLD_ORIGIN, PROVIDER_SCHEMA_PATH, type Provider } from "@/providers/api"
-import { renameDetail, reservedText, SLUG_RULES, warningText } from "@/providers/rename"
+import { nodesFollow, renameDetail, reservedText, SLUG_RULES, warningText } from "@/providers/rename"
 import { P, providerRefusal, reasoningLabel } from "@/providers/text"
 import { SAVE_BEFORE_RENAMING } from "@/provider-accounts/rename"
 import { NODES_PATH } from "@/nodes/api"
@@ -215,6 +215,7 @@ test("a rename sends the new slug against the read revision and shows what to ch
   })
   await openRename("custom")
   expect(renameDialog()!.textContent).toContain(renameDetail("custom"))
+  expect(renameDialog()!.querySelector('[data-testid="rename-provider-nodes"]')).toBeNull()
   await renameTo(RENAMED_TO)
   expect(sent).toEqual([`POST ${PATH}/custom/rename "first" {"to":"${RENAMED_TO}"}`])
   const warnings = renameDialog()!.querySelector('[data-testid="rename-provider-warnings"]')!
@@ -222,6 +223,18 @@ test("a rename sends the new slug against the read revision and shows what to ch
   expect(warnings.textContent).toContain(warningText(warning)!)
   await click(button(renameDialog()!, P.close))
   expect(renameDialog()).toBeNull()
+})
+
+test("renaming a provider the hub lends says its nodes follow", async () => {
+  const lent = entries[0]!
+  lent.lent_to = [testNodeId("one"), testNodeId("two")]
+  try {
+    await mount(<ProvidersPage node={NODE} />)
+    await openRename(lent.slug)
+    expect(renameDialog()!.querySelector('[data-testid="rename-provider-nodes"]')?.textContent).toBe(nodesFollow(lent.lent_to.length))
+  } finally {
+    delete lent.lent_to
+  }
 })
 
 test.each(["provider_exists", "lent_provider", "partly_renamed"])("a %s refusal keeps the dialog open and says why", async (kind) => {

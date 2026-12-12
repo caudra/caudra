@@ -533,9 +533,9 @@ pub struct SignedOut {
     pub unpinned: bool,
 }
 
-/// What else on this machine names a provider account by its name: the
-/// lending a hub keeps, which `caudra-serve` owns. Told of each rename once
-/// everything else moved.
+/// What else on this machine names a provider account or a custom provider
+/// by its name: the lending a hub keeps, which `caudra-serve` owns. Told of
+/// each rename once its stored accounts moved.
 pub trait RenameFollower: Send + Sync {
     /// Drops whatever still names `name`, which no provider account goes
     /// by, before a rename gives the name to another one, so nothing kept
@@ -554,6 +554,17 @@ pub trait RenameFollower: Send + Sync {
         from: &ProviderAccountName,
         to: &ProviderAccountName,
     ) -> Result<(), Box<dyn StdError + Send + Sync>>;
+
+    /// Moves whatever names the custom provider `from`, renamed to `to`. A
+    /// second call for the same rename moves nothing.
+    fn follow_provider(
+        &self,
+        _dir: &StateDir,
+        _from: &str,
+        _to: &str,
+    ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        Ok(())
+    }
 }
 
 static RENAME_FOLLOWER: RwLock<Option<Arc<dyn RenameFollower>>> = RwLock::new(None);
@@ -566,7 +577,7 @@ pub fn install_rename_follower(follower: Arc<dyn RenameFollower>) {
         .unwrap_or_else(PoisonError::into_inner) = Some(follower);
 }
 
-fn rename_follower() -> Option<Arc<dyn RenameFollower>> {
+pub(crate) fn rename_follower() -> Option<Arc<dyn RenameFollower>> {
     RENAME_FOLLOWER
         .read()
         .unwrap_or_else(PoisonError::into_inner)

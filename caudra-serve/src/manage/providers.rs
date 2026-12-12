@@ -137,8 +137,6 @@ const NOT_SAVED: &str = "provider change not saved";
 const BUILTIN_PROVIDER_KIND: &str = "builtin_provider";
 const HUB_PROVIDER_KIND: &str = "hub_provider";
 const PROVIDER_EXISTS_KIND: &str = "provider_exists";
-const LENT_PROVIDER: &str =
-    "The hub lends this provider to nodes, so it keeps its name. Take it off those nodes first";
 const LENT_PROVIDER_KIND: &str = "lent_provider";
 const PARTLY_RENAMED_KIND: &str = "partly_renamed";
 
@@ -177,6 +175,9 @@ struct Listed {
     toml: Option<String>,
     problems: Vec<String>,
     saved_provider_accounts: bool,
+    /// On a hub, the nodes given the provider or an account of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lent_to: Vec<String>,
 }
 
 impl Listed {
@@ -193,6 +194,7 @@ impl Listed {
             toml: None,
             problems: Vec::new(),
             saved_provider_accounts: false,
+            lent_to: Vec::new(),
         }
     }
 }
@@ -313,9 +315,6 @@ pub(crate) enum Refusal {
     Failed(String),
     #[error(transparent)]
     Managing(Box<ManageRefusal>),
-    /// Nodes this hub lends the provider to hold it by its slug.
-    #[error("{LENT_PROVIDER}")]
-    LentProvider(Vec<String>),
     #[error(transparent)]
     Rename(ProviderRenameError),
 }
@@ -330,7 +329,6 @@ impl Refusal {
             | Self::Builtin
             | Self::HubDefined
             | Self::Lent(_)
-            | Self::LentProvider(_)
             | Self::Broken
             | Self::OthersBroken(_) => StatusCode::CONFLICT,
             Self::Rename(error) => rename_status(error),
@@ -354,7 +352,7 @@ impl Refusal {
     /// The fields the answer adds beside the error and its kind.
     fn details(&self) -> Vec<(&'static str, Value)> {
         match self {
-            Self::Lent(nodes) | Self::LentProvider(nodes) | Self::TooLarge(nodes) => {
+            Self::Lent(nodes) | Self::TooLarge(nodes) => {
                 vec![(NODES_FIELD, json!(nodes))]
             }
             Self::Unlendable(code) => vec![(CODE_FIELD, json!(code))],
@@ -394,7 +392,6 @@ impl Refusal {
             Self::Check(ProvidersCheckError::Reference) => REFERENCE_KIND,
             Self::Text(error) => text_kind(error),
             Self::File(_) | Self::Failed(_) | Self::Managing(_) => WRITE_FAILED_KIND,
-            Self::LentProvider(_) => LENT_PROVIDER_KIND,
             Self::Rename(error) => rename_kind(error),
         }
     }
@@ -412,6 +409,7 @@ fn rename_status(error: &ProviderRenameError) -> StatusCode {
         | ProviderRenameError::Lent(_)
         | ProviderRenameError::Busy(_) => StatusCode::CONFLICT,
         ProviderRenameError::PartlyRenamed { .. }
+        | ProviderRenameError::Lending(_)
         | ProviderRenameError::File(_)
         | ProviderRenameError::GlobalConfig(_)
         | ProviderRenameError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -431,7 +429,8 @@ fn rename_kind(error: &ProviderRenameError) -> &'static str {
         ProviderRenameError::Stale => STALE_KIND,
         ProviderRenameError::Busy(_) => BUSY_KIND,
         ProviderRenameError::PartlyRenamed { .. } => PARTLY_RENAMED_KIND,
-        ProviderRenameError::File(_)
+        ProviderRenameError::Lending(_)
+        | ProviderRenameError::File(_)
         | ProviderRenameError::GlobalConfig(_)
         | ProviderRenameError::Storage(_) => WRITE_FAILED_KIND,
     }
@@ -511,9 +510,16 @@ fn listed(
         if defined.contains_key(slug) {
             problems.push(SHADOWS_HUB.to_owned());
         }
+        let mut lent_to = Vec::new();
         if kind == Kind::Custom
             && let Some(links) = links
         {
+            match links.hub_provider_accounts().holders_of(slug) {
+                Ok(holders) => lent_to = holders,
+                Err(error) => {
+                    tracing::warn!(provider = %slug, %error, "could not tell which nodes the hub lends a provider to");
+                }
+            }
             match lending_break(links, slug, file) {
                 Ok(Some(LendingBreak::Refused(code))) => problems.push(format!("{UNLENT} ({code})")),
                 Ok(Some(LendingBreak::TooLarge(nodes))) => {
@@ -530,6 +536,7 @@ fn listed(
             api_key: file.api_key_state(slug),
             toml: file.provider_text(slug),
             problems,
+            lent_to,
             ..Listed::of(slug, kind, def)
         }
     });
@@ -913,8 +920,9 @@ async fn remove(
 }
 
 /// Renames the custom provider `slug` everywhere the node names it, as
-/// [`rename_provider`] does, at the revision `If-Match` names. A rename that
-/// stopped finishes at any revision when asked for again.
+/// [`rename_provider`] does, at the revision `If-Match` names. On a hub, the
+/// nodes it lends the provider to follow. A rename that stopped finishes at
+/// any revision when asked for again.
 async fn rename(
     State(state): State<Arc<NodeState>>,
     Extension(guard): Extension<ManageGuard>,
@@ -933,15 +941,6 @@ async fn rename(
     let state_dir = state.state_dir.clone();
     blocking(move || {
         let _turn = links.as_deref().map(LinkHub::granting);
-        if let Some(links) = &links {
-            let holders = links
-                .hub_provider_accounts()
-                .holders_of(&slug)
-                .map_err(|error| Refusal::Failed(error.to_string()))?;
-            if !holders.is_empty() {
-                return Err(Refusal::LentProvider(holders));
-            }
-        }
         let renamed = guarded(&guard, || {
             rename_provider(&state_dir, &slug, &to, Locking::Required, |file| {
                 revision_of(file) == expected
@@ -1246,6 +1245,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::follow_provider_account_renames;
     use crate::link::Assignment;
     use crate::precondition::REVISION_REQUIRED_KIND;
     use crate::test_server::{
@@ -1315,6 +1315,7 @@ strategy = "drain"
     const EFFORT_TYPE: &str = "effort";
     const TO_FIELD: &str = "to";
     const RENAMED_SLUG: &str = "ninfer";
+    const LENT_TO_FIELD: &str = "lent_to";
     const HUB_SLUG: &str = "hubbed";
     const BROKEN_TOML: &str = "[[[";
 
@@ -1818,22 +1819,28 @@ strategy = "drain"
     }
 
     #[test]
-    fn a_provider_the_hub_lends_keeps_its_slug() {
+    fn a_provider_the_hub_lends_is_renamed_with_what_nodes_hold() {
         if !own_config() {
             return;
         }
+        follow_provider_account_renames();
         write_providers(NINFER);
-        let before = written();
         let node = Node::start();
         save_key(&node.server.state_dir);
         lend(&node, SLUG);
+        let lending = node.server.server.links().unwrap().hub_provider_accounts();
+        let lent = listed(&node.list(), SLUG)[LENT_TO_FIELD].clone();
 
-        let (reply, body) = rename_to(&node, SLUG, RENAMED_SLUG);
+        let (reply, _) = rename_to(&node, SLUG, RENAMED_SLUG);
 
-        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
-        assert_eq!(body[KIND_FIELD], LENT_PROVIDER_KIND);
-        assert_eq!(body[NODES_FIELD], json!([NODE]));
-        assert_eq!(written(), before);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(lent, json!([NODE]));
+        assert_eq!(
+            listed(&node.list(), RENAMED_SLUG)[LENT_TO_FIELD],
+            json!([NODE])
+        );
+        assert!(lending.holders_of(SLUG).unwrap().is_empty());
+        assert_eq!(lending.holders_of(RENAMED_SLUG).unwrap(), [NODE]);
         println!("{OWN_CONFIG_DONE}");
     }
 

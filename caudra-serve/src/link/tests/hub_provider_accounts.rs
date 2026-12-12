@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use caudra_config::providers::{PROVIDERS_FILE, ProviderAccountDef, ProviderDef, ProvidersFile};
 use caudra_link::control::{
-    HubProviderAccount, HubProviderAccountKind as WireKind, LeaseGrant, LeaseOutcome,
+    HubProvider, HubProviderAccount, HubProviderAccountKind as WireKind, LeaseGrant, LeaseOutcome,
     LeaseResource, Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
 };
 use caudra_link::{HubTrust, Management};
@@ -74,6 +74,8 @@ pub(super) const REFRESH: &str = "sk-ant-ort-canary-refresh";
 pub(super) const KEY: &str = "sk-or-canary-key";
 const MOVED_KEY: &str = "sk-or-canary-moved-key";
 const ORIGIN: &str = "4b1d";
+const OTHER_ORIGIN: &str = "5c2e";
+const RENAMED_NINFER: &str = "ninfer-rig";
 const CREATED_AT: u64 = 1_767_225_600_000;
 const STALE_REVISION: &str = "\"41\"";
 const PROVIDER_ACCOUNTS_FIELD: &str = "provider_accounts";
@@ -694,6 +696,48 @@ fn a_renamed_provider_account_is_revoked_only_with_a_new_key(key: &str, revoked:
         false => vec![after.told()],
     };
     assert_eq!(told, expected);
+}
+
+/// The accounts of a provider the hub renamed keep their leases, which the
+/// node takes over to the new slug, unless a key was replaced too or the
+/// new slug comes with another provider's origin.
+#[test_case(ORIGIN, KEY, false ; "same_origin_and_key")]
+#[test_case(ORIGIN, MOVED_KEY, true ; "replaced_key")]
+#[test_case(OTHER_ORIGIN, KEY, true ; "another_origin")]
+fn a_renamed_providers_accounts_are_revoked_only_with_a_new_key_or_origin(
+    origin: &str,
+    key: &str,
+    revoked: bool,
+) {
+    let lending = |slug: &str, origin: &str, key: &str| Lending {
+        provider_accounts: vec![HubProviderAccount {
+            provider: slug.to_owned(),
+            provider_account: WORK.to_owned(),
+            kind: WireKind::ApiKey,
+            origin: Some(slug.to_owned()),
+        }],
+        providers: vec![HubProvider {
+            slug: slug.to_owned(),
+            origin: Some(origin.to_owned()),
+            ..told(&ninfer()).unwrap()
+        }],
+        keys: [((slug.to_owned(), WORK.to_owned()), key.to_owned())].into(),
+        ..Lending::default()
+    };
+    let after = lending(RENAMED_NINFER, origin, key);
+
+    let changes = lending_changes(&lending(NINFER, ORIGIN, KEY), &after);
+
+    let revoke = ControlMessage::LeaseRevoked {
+        resource: LeaseResource::ProviderAccount,
+        provider: NINFER.to_owned(),
+        name: WORK.to_owned(),
+    };
+    let expected = match revoked {
+        true => vec![revoke, after.told()],
+        false => vec![after.told()],
+    };
+    assert_eq!(changes, expected);
 }
 
 /// A node upgraded from a build that kept its list under an earlier name
@@ -1944,10 +1988,19 @@ fn a_hub_lends_its_providers_whole_definition_again_once_edited() {
     );
 
     assert_eq!(given.status, StatusCode::OK, "{}", given.body);
-    assert_eq!(first, [told(&ninfer()).unwrap()]);
+    let origin = first[0].origin.clone();
+    assert!(origin.is_some());
+    assert_eq!(
+        first,
+        [HubProvider {
+            origin: origin.clone(),
+            ..told(&ninfer()).unwrap()
+        }]
+    );
     assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
     eventually(NEVER_RETOLD, || told_times() > told_before);
     let again = lent();
+    assert_eq!(again[0].origin, origin);
     let defaults = again[0].model_defaults.as_ref().unwrap();
     assert_eq!(defaults.max_output_tokens, Some(CHANGED_OUTPUT));
     assert_eq!(defaults.context_window, Some(NINFER_WINDOW));

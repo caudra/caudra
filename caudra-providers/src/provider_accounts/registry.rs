@@ -476,7 +476,7 @@ pub fn set_allowed_sources(sources: Option<Vec<SourceKind>>) {
 }
 
 /// Unit tests never read or write the developer's real state directory.
-fn registry_storage() -> Option<StateDir> {
+pub(crate) fn registry_storage() -> Option<StateDir> {
     if cfg!(test) {
         None
     } else {

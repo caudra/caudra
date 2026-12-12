@@ -86,6 +86,14 @@ pub struct PendingProviderRename {
     /// the rename writes down, since it was set when the rename began.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_key_env: Option<String>,
+    /// Follows the managing hub's rename of a provider it defines, which
+    /// this machine's `providers.toml` holds no definition of.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_hub: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Where a slug a rename gave up went, and when.
@@ -668,6 +676,7 @@ mod tests {
             from: FROM.into(),
             to: TO.into(),
             kept_key_env: Some("NINFER_4090_API_KEY".into()),
+            from_hub: false,
         };
 
         begin_provider_rename(&dir, &pending).unwrap();

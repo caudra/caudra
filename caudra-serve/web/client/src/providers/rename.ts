@@ -12,6 +12,10 @@ export const SLUG_RULES = "Use lowercase letters and digits in words joined by s
 export const reservedText = (slug: string) => `${slug} is a key of providers.toml, so no provider can use it.`
 export const renameDetail = (from: string) =>
   `Its accounts, usage history, settings and saved models move to the new slug. Model IDs change from ${from}/model to the new slug's, and the old IDs keep working.`
+export const nodesFollow = (nodes: number) =>
+  nodes === 1
+    ? "1 node borrows this provider from this hub. It moves to the new slug too and keeps its running sessions."
+    : `${nodes} nodes borrow this provider from this hub. They move to the new slug too and keep their running sessions.`
 
 /** Why a node would refuse `slug` as a provider's new slug, as `rename_provider` does, null when it takes it. */
 export function slugProblem(slug: string, taken: readonly string[]): string | null {

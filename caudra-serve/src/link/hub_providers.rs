@@ -225,6 +225,7 @@ fn wire(defined: CustomProvider) -> HubProvider {
                 fields: wire_fields(model.fields),
             })
             .collect(),
+        origin: None,
         unknown: BTreeMap::new(),
     }
 }

@@ -9,7 +9,7 @@ import { DialogHelpTitle } from "#web/docs/help-button"
 import type { ProviderManager } from "@/headless/use-providers"
 import { SAVE_BEFORE_RENAMING } from "@/provider-accounts/rename"
 import type { Provider } from "@/providers/api"
-import { NEW_SLUG, RENAME_PROVIDER, RENAMED_WARNINGS, renameDetail, slugProblem, warningText } from "@/providers/rename"
+import { NEW_SLUG, nodesFollow, RENAME_PROVIDER, RENAMED_WARNINGS, renameDetail, slugProblem, warningText } from "@/providers/rename"
 import { P } from "@/providers/text"
 
 /** Renames the custom provider `entry`, refused while the page holds unsaved edits. `renamed` hears the rename, and
@@ -18,6 +18,7 @@ export function RenameProviderDialog({ manager, entry, unsaved, close, renamed }
   const [slug, setSlug] = useState(entry.slug)
   const [warnings, setWarnings] = useState<string[] | null>(null)
   const id = useId()
+  const lent = entry.lent_to?.length ?? 0
   const typed = slug.trim()
   const taken = manager.data?.providers.map((provider) => provider.slug) ?? []
   const problem = typed === "" || typed === entry.slug ? null : slugProblem(typed, taken)
@@ -38,6 +39,7 @@ export function RenameProviderDialog({ manager, entry, unsaved, close, renamed }
         <DialogHeader>
           <DialogHelpTitle topic="providers-rename">{RENAME_PROVIDER}</DialogHelpTitle>
           <DialogDescription>{renameDetail(entry.slug)}</DialogDescription>
+          {lent > 0 && <p className="text-sm text-muted-foreground" data-testid="rename-provider-nodes">{nodesFollow(lent)}</p>}
         </DialogHeader>
         {warnings ? <>
           <DialogBody>

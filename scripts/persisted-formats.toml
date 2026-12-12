@@ -46,7 +46,10 @@ const = "HUB_PROVIDER_ACCOUNTS_VERSION"
 # nodes by `node_` id. Loading a v1 or v2 file reads each fingerprint id as
 # that node id. An older build refuses a v3 file. v4 adds the ids of the hub
 # library entries each node and the hub itself hold. Loading a v3 file gives
-# every holder none. An older build refuses a v4 file.
+# every holder none. An older build refuses a v4 file. v5 adds a random id for
+# each provider any node holds, which stays with the provider when the hub
+# renames it. Loading a v4 file gives each held provider a new one. A file
+# with no ids is still written as v4 or v3. An older build refuses a v5 file.
 kind = "record"
 
 [[tracked]]
@@ -89,7 +92,9 @@ const = "HUB_LEASES_VERSION"
 # v1 is the node's copy of the hub provider accounts each paired hub lets it use,
 # names only, so they stay listed while the hub is unreachable. v2 keys hubs
 # by `node_` id. Loading a v1 file reads each fingerprint id as that node id.
-# An older build drops a v2 file's list until the hub tells it again.
+# An older build drops a v2 file's list until the hub tells it again. A v2
+# file may also name the origin of each provider the hub defined, by slug,
+# which an older build reads as unknown and drops the same way.
 kind = "record"
 
 [[tracked]]
@@ -131,7 +136,9 @@ const = "WIRE_VERSION"
 # v11 calls lent credentials provider accounts: `hub_lending`'s
 # `provider_accounts` with each one's `provider_account` and the `origin` a
 # node follows a hub's rename by, and the lease messages' `name`, which a v10
-# peer cannot read.
+# peer cannot read. v12 gives each custom provider `hub_lending` defines the
+# `origin` a node follows a hub's rename of the provider by, which a v11 node
+# refuses as an unknown field.
 kind = "protocol"
 
 [[tracked]]
@@ -500,6 +507,11 @@ const = "PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION"
 reason = "The hub-provider-accounts.json version before lent shell variables, which loading upgrades, fixed history and never written"
 
 [[exempt]]
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before provider origins, which loading upgrades and a file with no origins keeps, fixed history"
+
+[[exempt]]
 path = "caudra-serve/src/link/library_store.rs"
 const = "PRE_ALL_NODES_LIBRARY_VERSION"
 reason = "The serve library.json version before entries for every node, which loading upgrades, fixed history and never written"
@@ -527,6 +539,11 @@ reason = "Old protocol fixture for the version rejection test, compiled only und
 [[exempt]]
 path = "caudra-link/src/conformance.rs"
 const = "PRE_PROVIDER_ACCOUNTS_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_PROVIDER_ORIGIN_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]

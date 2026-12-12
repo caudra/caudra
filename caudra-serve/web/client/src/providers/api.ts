@@ -30,6 +30,7 @@ export const formBody = definition.partial().extend({ api_key: z.string().nullab
 const entry = z.object({
   slug: z.string(), kind: z.enum(["custom", "builtin", "hub_defined"]), hub: z.string().nullable(), display_name: z.string(), written: z.boolean(),
   definition: definition.nullable(), references: strings, api_key: z.enum(["set", "unset", "reference"]), toml: z.string().nullable(), problems: strings, saved_provider_accounts: z.boolean(),
+  lent_to: strings.optional(),
 })
 const list = z.object({ revision: z.string(), providers: z.array(entry) })
 const field = z.object({ name: z.string(), type: z.string(), default: z.string(), min: bound.nullable(), max: bound.nullable(), choices: strings, description: z.string(), secret: z.boolean(), applies_to: z.enum(["custom", "builtin", "both"]) })

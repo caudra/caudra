@@ -674,6 +674,10 @@ pub struct HubProvider {
     /// version by `version` alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_list: Vec<HubModel>,
+    /// An opaque digest that stays with the provider when the hub renames
+    /// it, so a node follows the rename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown: BTreeMap<String, Value>,
 }
@@ -725,6 +729,41 @@ pub struct HubModelFields {
 }
 
 impl HubProvider {
+    /// Each of `providers` with an origin, by slug.
+    pub fn origins(providers: &[Self]) -> BTreeMap<String, String> {
+        providers
+            .iter()
+            .filter_map(|provider| Some((provider.slug.clone(), provider.origin.clone()?)))
+            .collect()
+    }
+
+    /// `(from, to)` for each slug of `before` that `after` lists under
+    /// another: the one slug new to `after` with the same origin, which no
+    /// other slug gone from `before` shares. Both map slugs to origins.
+    pub fn renames<'a>(
+        before: &'a BTreeMap<String, String>,
+        after: &'a BTreeMap<String, String>,
+    ) -> Vec<(&'a str, &'a str)> {
+        let left: Vec<(&String, &String)> = before
+            .iter()
+            .filter(|(slug, _)| !after.contains_key(*slug))
+            .collect();
+        let arrived: Vec<(&String, &String)> = after
+            .iter()
+            .filter(|(slug, _)| !before.contains_key(*slug))
+            .collect();
+        let sharing = |list: &[(&String, &String)], origin: &String| {
+            list.iter().filter(|(_, other)| *other == origin).count()
+        };
+        left.iter()
+            .filter(|(_, origin)| sharing(&left, origin) == 1 && sharing(&arrived, origin) == 1)
+            .filter_map(|(from, origin)| {
+                let (to, _) = arrived.iter().find(|(_, other)| other == origin)?;
+                Some((from.as_str(), to.as_str()))
+            })
+            .collect()
+    }
+
     /// The code a node refuses this definition with, `None` when it is one
     /// this build takes: its own shape with no other field, a lowercase
     /// slug, a known protocol, an `http` or `https` base URL with no
@@ -1892,17 +1931,17 @@ pub(crate) async fn write_json(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::{
-        Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, Hello, HubProviderAccount,
-        HubProviderAccountKind, INVALID_MOVE_RESULT, LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE,
-        Message, MoveOutcome, MoveRefusal, MoveWhen, PUNCH_FEATURE, PUNCH_KEY_BYTES, Policy,
-        ProcessKind, PunchKey,
+        Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, Hello, HubProvider,
+        HubProviderAccount, HubProviderAccountKind, INVALID_MOVE_RESULT, LOCAL_CONTROL_SERVICE,
+        MOVE_RESULT_STATE, Message, MoveOutcome, MoveRefusal, MoveWhen, PUNCH_FEATURE,
+        PUNCH_KEY_BYTES, Policy, ProcessKind, PunchKey,
     };
     use crate::{
         CloseCode, LinkError, Management, NodeIdentity, WIRE_VERSION, identity::random_id,
@@ -2305,5 +2344,30 @@ mod tests {
             .collect();
 
         assert_eq!(renames, expected);
+    }
+
+    fn origins(slugs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        slugs
+            .iter()
+            .map(|(slug, origin)| ((*slug).to_owned(), (*origin).to_owned()))
+            .collect()
+    }
+
+    /// A slug that left and one that arrived with the same origin are a
+    /// rename, unless another slug that left or arrived shares it.
+    #[test_case(&[(WORK, ORIGIN)], &[(TEAM, ORIGIN)], &[(WORK, TEAM)] ; "renamed")]
+    #[test_case(&[(WORK, ORIGIN)], &[(TEAM, OTHER_ORIGIN)], &[] ; "another_provider")]
+    #[test_case(&[(WORK, ORIGIN)], &[(WORK, ORIGIN), (TEAM, ORIGIN)], &[] ; "kept")]
+    #[test_case(&[(WORK, ORIGIN)], &[(TEAM, ORIGIN), (SPARE, ORIGIN)], &[] ; "two_arrivals")]
+    #[test_case(&[(WORK, ORIGIN), (SPARE, ORIGIN)], &[(TEAM, ORIGIN)], &[] ; "two_leavers")]
+    #[test_case(&[(WORK, ORIGIN), (SPARE, OTHER_ORIGIN)], &[(TEAM, ORIGIN), (PROVIDER, OTHER_ORIGIN)], &[(SPARE, PROVIDER), (WORK, TEAM)] ; "two_renames")]
+    fn a_provider_rename_is_one_origin_under_a_new_slug(
+        before: &[(&str, &str)],
+        after: &[(&str, &str)],
+        expected: &[(&str, &str)],
+    ) {
+        let (before, after) = (origins(before), origins(after));
+
+        assert_eq!(HubProvider::renames(&before, &after), expected);
     }
 }

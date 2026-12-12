@@ -702,7 +702,9 @@ The old model IDs keep working, so a session or a project's `.caudra/` file that
 
 A custom provider that sets neither `api_key` nor `api_key_env` reads its key from `<SLUG>_API_KEY`. When that variable holds the key, the rename writes the old variable's name as the provider's `api_key_env`, so the key keeps working. When it is empty, the provider reads the new slug's variable from then on, and the rename says so. A set `<SLUG>_BASE_URL` does not carry over, so the rename names it and the new slug's variable to set instead.
 
-The machine refuses a built-in provider, a provider the managing hub defines or lends accounts for, and, on a hub, a provider it lends to nodes. It also refuses a new slug that another provider, a saved account, or history already uses. A rename that stops partway finishes when you send it again or when Caudra next starts.
+A hub can rename a custom provider it lends to nodes, and lends it to the same nodes under the new slug. Each node moves what it stores of the provider, as the list above describes, and writes none of the hub's definition to this file. The node keeps its leases, and its running sessions move to the new slug at their next turn. A node that was offline during the rename moves its state the next time it connects to the hub.
+
+The machine refuses a built-in provider and a provider the managing hub defines or lends accounts for. It also refuses a new slug that another provider, a saved account, or history already uses. A rename that stops partway finishes when you send it again or when Caudra next starts.
 
 ### Decision endpoints
 

@@ -34,6 +34,7 @@ use caudra_providers::provider_accounts::hub::{
     names_own_provider,
 };
 use caudra_providers::provider_accounts::{follow_hub_rename, invalidate, lent_slot_name};
+use caudra_providers::provider_rename::follow_hub_provider_rename;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::paths::config_dir_path;
@@ -103,6 +104,10 @@ struct Versioned {
 struct Told {
     tenure: Locator,
     provider_accounts: Vec<HubProviderAccount>,
+    /// The origin of each provider the hub defined and the node took, by
+    /// slug, which pairs a rename the hub made while the node was away.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    providers: BTreeMap<String, String>,
 }
 
 type Key = (String, String, String);
@@ -358,6 +363,46 @@ impl Leasing {
         renames
     }
 
+    /// `(from, to)` for each provider `hub` defined before in `tenure` that
+    /// `defined`, the origins of what it defines now, has under another
+    /// slug, with the lease of each of its accounts taken over to the new
+    /// slug, as the hub keeps lending the same secrets.
+    fn provider_renames(
+        &mut self,
+        hub: &str,
+        tenure: Option<&Locator>,
+        defined: &BTreeMap<String, String>,
+    ) -> Vec<(String, String)> {
+        let Some(before) = self
+            .assigned
+            .get(hub)
+            .filter(|before| Some(&before.tenure) == tenure)
+        else {
+            return Vec::new();
+        };
+        let renames: Vec<(String, String)> = HubProvider::renames(&before.providers, defined)
+            .into_iter()
+            .map(|(from, to)| (from.to_owned(), to.to_owned()))
+            .collect();
+        for (from, to) in &renames {
+            let moved: Vec<Key> = self
+                .held
+                .keys()
+                .filter(|(lender, provider, _)| lender == hub && provider == from)
+                .cloned()
+                .collect();
+            for key in moved {
+                if let Some(held) = self.held.remove(&key) {
+                    let (lender, _, provider_account) = key;
+                    self.held
+                        .insert((lender, to.clone(), provider_account), held);
+                }
+            }
+            tracing::info!(%hub, %from, %to, "following a hub's rename of a provider it defines");
+        }
+        renames
+    }
+
     /// Whether `hub` told its provider accounts, endpoints, or MCP servers in
     /// `tenure`.
     fn told_in(&self, hub: &str, tenure: &Locator) -> bool {
@@ -598,10 +643,11 @@ impl HubLeases {
             || !variables.is_empty();
         let stamp = providers_stamp();
         let all = endpoints.clone();
+        let origins = HubProvider::origins(&defined);
         let (taken, refused) = screen(defined);
         let (lent, refused_endpoints) = screen_endpoints(endpoints);
         let mcp = McpScreen::of(mcp);
-        let (providers, control, asking, answer, renames) = {
+        let (providers, control, asking, answer, renames, provider_renames) = {
             let mut leasing = self.leasing();
             let mcp_before = leasing.mcp_servers().to_vec();
             let tenure = self
@@ -647,6 +693,11 @@ impl HubLeases {
                     .iter()
                     .any(|provider_account| provider_account.provider == provider.slug)
             });
+            let defined_origins: BTreeMap<String, String> = origins
+                .into_iter()
+                .filter(|(slug, _)| taken.iter().any(|provider| provider.slug == *slug))
+                .collect();
+            let provider_renames = leasing.provider_renames(hub, tenure.as_ref(), &defined_origins);
             let mut providers = HashSet::new();
             if !taken.is_empty() || leasing.defined_by(hub) {
                 leasing.defined = (!taken.is_empty()).then(|| {
@@ -729,7 +780,7 @@ impl HubLeases {
                         provider_account.clone(),
                     )) || renames.iter().any(|renamed| {
                         renamed.provider == *provider && renamed.to.as_str() == provider_account
-                    })
+                    }) || provider_renames.iter().any(|(_, to)| to == provider)
                 })
                 .collect();
             match &tenure {
@@ -739,6 +790,7 @@ impl HubLeases {
                         Told {
                             tenure: tenure.clone(),
                             provider_accounts,
+                            providers: defined_origins,
                         },
                     );
                 }
@@ -769,9 +821,10 @@ impl HubLeases {
                 asking,
                 answer,
                 renames,
+                provider_renames,
             )
         };
-        refresh_pools_following(renames, providers);
+        refresh_pools_following(provider_renames, renames, providers);
         let Some(control) = control else {
             return;
         };
@@ -1272,12 +1325,17 @@ fn millis(duration: Duration) -> u64 {
 /// thread since it reads storage, and with or without a runtime, as a
 /// link's end may come while the runtime stops.
 fn refresh_pools(providers: HashSet<String>) {
-    refresh_pools_following(Vec::new(), providers);
+    refresh_pools_following(Vec::new(), Vec::new(), providers);
 }
 
-/// Follows each of `renames` on this node, then makes `providers`' pools
-/// read what the hub lends again, off the caller's thread.
-fn refresh_pools_following(renames: Vec<HubRename>, mut providers: HashSet<String>) {
+/// Follows each of `provider_renames`, `(from, to)` of a provider the hub
+/// defines, then each of `renames` on this node, then makes `providers`'
+/// pools read what the hub lends again, off the caller's thread.
+fn refresh_pools_following(
+    provider_renames: Vec<(String, String)>,
+    renames: Vec<HubRename>,
+    mut providers: HashSet<String>,
+) {
     providers.retain(|provider| ModelClass::of(provider).is_none());
     if providers.is_empty() {
         return;
@@ -1285,6 +1343,9 @@ fn refresh_pools_following(renames: Vec<HubRename>, mut providers: HashSet<Strin
     let spawned = thread::Builder::new()
         .name(REFRESH_THREAD.to_owned())
         .spawn(move || {
+            for (from, to) in &provider_renames {
+                follow_hub_provider_rename(from, to);
+            }
             for rename in &renames {
                 follow_hub_rename(rename);
             }
@@ -1760,6 +1821,11 @@ mod tests {
     /// A lent endpoint whose name an endpoint of the node's own takes
     /// later, which no other test in the run defines.
     const LATE: &str = "late-tunnel";
+    /// Slugs of a provider the hub renames, which no other test in the run
+    /// defines, as a followed rename lands in the run's shared state.
+    const MOVED_FROM: &str = "hub-box";
+    const MOVED_TO: &str = "hub-rig";
+    const MOVED_TWIN: &str = "hub-twin";
     const LEGACY_HUB: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
     const HUB_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
 
@@ -1768,6 +1834,7 @@ mod tests {
         let told = Told {
             tenure: random_id().unwrap(),
             provider_accounts: Vec::new(),
+            providers: BTreeMap::new(),
         };
         let old = Stored {
             version: PRE_NODE_ID_HUB_LEASES_VERSION,
@@ -1975,7 +2042,24 @@ mod tests {
             purposes: BTreeMap::new(),
             model_defaults: None,
             model_list: Vec::new(),
+            origin: Some(format!("{slug}{ORIGIN_SUFFIX}")),
             unknown: BTreeMap::new(),
+        }
+    }
+
+    /// The hub's [`WORK`] of `provider`, which it defines.
+    fn defined_account(provider: &str) -> HubProviderAccount {
+        HubProviderAccount {
+            provider: provider.to_owned(),
+            ..provider_account(WORK)
+        }
+    }
+
+    /// `defined(origin_of)`, which the hub lends as `slug`.
+    fn defined_as(slug: &str, origin_of: &str) -> HubProvider {
+        HubProvider {
+            slug: slug.to_owned(),
+            ..defined(origin_of)
         }
     }
 
@@ -2138,6 +2222,57 @@ mod tests {
         );
     }
 
+    /// A hub's rename of a provider it defines keeps the lease the node
+    /// holds of its account under the new slug, but only when exactly one
+    /// slug arrives with the origin of the one gone.
+    #[test_case(&[(MOVED_TO, MOVED_FROM)], true ; "the_same_origin")]
+    #[test_case(&[(MOVED_TO, MOVED_TO)], false ; "another_origin")]
+    #[test_case(&[(MOVED_TO, MOVED_FROM), (MOVED_TWIN, MOVED_FROM)], false ; "two_slugs_share_the_origin")]
+    fn a_renamed_hub_provider_keeps_its_lease(arrived: &[(&str, &str)], kept: bool) {
+        let node = Node::managed();
+        node.told_defined(vec![defined_account(MOVED_FROM)], vec![defined(MOVED_FROM)]);
+        let answer = node.asking_for(MOVED_FROM, WORK);
+        node.answered(0, node.granted());
+        assert!(answer.try_recv().is_ok());
+
+        node.told_defined(
+            arrived
+                .iter()
+                .map(|(slug, _)| defined_account(slug))
+                .collect(),
+            arrived
+                .iter()
+                .map(|(slug, origin_of)| defined_as(slug, origin_of))
+                .collect(),
+        );
+
+        assert!(node.leases.held(&node.hub, MOVED_FROM, &work()).is_none());
+        assert_eq!(
+            node.leases.held(&node.hub, MOVED_TO, &work()).is_some(),
+            kept
+        );
+    }
+
+    /// The origins of what the hub defined outlast the process, so a node
+    /// that was away when the hub renamed a provider pairs the rename the
+    /// next time the hub tells it.
+    #[test]
+    fn a_hub_provider_rename_made_while_the_node_was_away_pairs_on_return() {
+        let node = Node::managed();
+        node.told_defined(vec![defined_account(MOVED_FROM)], vec![defined(MOVED_FROM)]);
+        let root = node.state.path().canonicalize().unwrap();
+        let tenure = node.tenure();
+
+        let reopened = HubLeases::open(&root, Arc::clone(&node.trust) as Managers).unwrap();
+        let renames = reopened.leasing().provider_renames(
+            &node.hub,
+            Some(&tenure),
+            &HubProvider::origins(&[defined_as(MOVED_TO, MOVED_FROM)]),
+        );
+
+        assert_eq!(renames, [(MOVED_FROM.to_owned(), MOVED_TO.to_owned())]);
+    }
+
     /// A grant that arrives after its provider account was withdrawn reaches neither
     /// the caller nor the pool.
     #[test]
@@ -2194,8 +2329,8 @@ mod tests {
     }
 
     /// What the managing hub defines lives in this process only, never in
-    /// the node's files or its `providers.toml`, and goes once the hub's
-    /// management ends.
+    /// the node's files or its `providers.toml`, but for the slug and
+    /// origin a rename pairs by, and goes once the hub's management ends.
     #[test]
     fn a_hub_provider_lives_in_memory_only_until_the_tenure_ends() {
         let node = Node::managed();
@@ -2204,7 +2339,7 @@ mod tests {
 
         assert!(ProvidersConfig::load().is_hub_defined(DEFINED));
         assert_eq!(node.leases.assigned().len(), 1);
-        assert!(!written_under(node.state.path(), DEFINED).unwrap());
+        assert!(!written_under(node.state.path(), DEFINED_URL).unwrap());
         assert!(!written_under(&config_dir_path().unwrap(), DEFINED_URL).unwrap());
         node.hand_over_and_back();
         node.leases.recheck_management();
