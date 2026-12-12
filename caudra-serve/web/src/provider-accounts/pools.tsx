@@ -102,16 +102,16 @@ export type PoolCardSlot = (provider: ProviderAccountPool, definition?: PoolDefi
 /**
  * Every provider's card and the providers to move across, which the page saves together as node settings are, from
  * a bar that holds the unsaved changes. A reorder or a threshold is often tried a few times before it is right, and one
- * save sends them as one change. `children` places the cards among what else the page lists, each card once.
- * `renamed` hears each account the node renamed.
+ * save sends them as one change. `children` places the cards among what else the page lists, each card once, told
+ * whether the page holds unsaved changes. `renamed` hears each account the node renamed.
  */
-export function ProviderAccountPools({ node, providerAccounts, reload, renamed = () => {}, children = (card) => providerAccounts?.providers.map((provider) => card(provider)) }: { node: NodeId; providerAccounts: ProviderAccounts | null; reload: () => Promise<void>; renamed?: () => void; children?: (card: PoolCardSlot) => ReactNode }) {
+export function ProviderAccountPools({ node, providerAccounts, reload, renamed = () => {}, children = (card) => providerAccounts?.providers.map((provider) => card(provider)) }: { node: NodeId; providerAccounts: ProviderAccounts | null; reload: () => Promise<void>; renamed?: () => void; children?: (card: PoolCardSlot, unsaved: boolean) => ReactNode }) {
   const editor = useProviderAccountsEditor(node, providerAccounts, reload)
   const card: PoolCardSlot = (provider, definition) => <PoolCard key={provider.provider} node={node} provider={provider} editor={editor} definition={definition} renamed={renamed} />
   return (
     <div className="flex flex-col gap-4" data-testid="provider-account-pools">
       <fieldset disabled={editor.saving} aria-busy={editor.saving} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
-        {children(card)}
+        {children(card, editor.changes > 0)}
         {providerAccounts && providerAccounts.providers.length > 1 && <AcrossCard providerAccounts={providerAccounts} editor={editor} />}
       </fieldset>
       <SaveBar node={node} editor={editor} />

@@ -446,6 +446,21 @@ With the experimental [web server](/docs/serve/), a machine's **Providers** tab 
 - `accounts` and `switching` stay as written. Change them with [`/providers`](/docs/accounts/) or the provider's card on a machine's **Providers** tab.
 - A custom provider the managing hub lends shows read-only. The node holds it in memory and never writes it to this file.
 
+### Renaming a provider
+
+**Rename** beside a custom provider on a machine's **Providers** tab gives the provider a new slug. Its model IDs change from `old-slug/model` to `new-slug/model`. The machine moves everything that names the old slug:
+
+- its tables in this file, in place with their comments, and its entry in the top-level `[switching]` order
+- its saved accounts and their usage history
+- the models chosen, recent, and marked as favorites, thinking levels, and pstack roles
+- `[provider] default_model` and the keys of `[agent.steering.models]` in the global `caudra.toml`
+
+The old model IDs keep working, so a session or a project's `.caudra/` file that names one still finds the model, and a running session moves to the new slug at its next turn. A rename never rewrites a project's files or an `allowed_models` or `excluded_models` pattern, and lists each pattern that names the old slug so you can edit it.
+
+A custom provider that sets neither `api_key` nor `api_key_env` reads its key from `<SLUG>_API_KEY`. When that variable holds the key, the rename writes the old variable's name as the provider's `api_key_env`, so the key keeps working. When it is empty, the provider reads the new slug's variable from then on, and the rename says so. A set `<SLUG>_BASE_URL` does not carry over, so the rename names it and the new slug's variable to set instead.
+
+The machine refuses a built-in provider, a provider the managing hub defines or lends accounts for, and, on a hub, a provider it lends to nodes. It also refuses a new slug that another provider, a saved account, or history already uses. A rename that stops partway finishes when you send it again or when Caudra next starts.
+
 ### Decision endpoints
 
 The optional typed decision engine behind [Auto mode](/docs/permissions/#auto-mode) and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.

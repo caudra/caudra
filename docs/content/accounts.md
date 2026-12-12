@@ -54,6 +54,8 @@ caudra auth logout anthropic --all
 
 A renamed account keeps its pin, quota readings, usage, and switch history. Sessions using it stay on it and keep its prompt cache, including sessions in other Caudra windows. A hub lends a renamed account to its nodes under the new name, and each node keeps its lease. On the node, the pin, quota readings, usage, switch history, and sessions using the account move to the new name too. If a rename stops partway, run the same rename again to finish it. Caudra also finishes it the next time it loads the provider's accounts, and before the next rename of any account.
 
+To rename a custom provider rather than one of its accounts, see [Renaming a provider](/docs/providers/#renaming-a-provider). Its accounts move to the new slug with their names, pins, and usage.
+
 `logout` deletes the account's sign-in and its quota readings. An entry in `providers.toml` stays, listed as signed out, so the next login fills it. The name can be left out when the provider has one signed-in account. Signing out of the pinned account turns Auto back on. To remove an account read from the environment, unset its variable.
 
 ## Choose the account

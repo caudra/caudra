@@ -25,6 +25,7 @@
   "node-settings": "serve#node-settings",
   "node-models": "serve#node-models",
   "providers-editor": "providers#editing-in-the-web-ui",
+  "providers-rename": "providers#renaming-a-provider",
   "node-providers": "serve#node-providers",
   "decision-endpoints": "providers#decision-endpoints",
   "embedding-endpoints": "providers#embedding-endpoints",

@@ -13,7 +13,9 @@ import { usedBy } from "@/hub-provider-accounts/text"
 import { providerAccountsPath, providerAccountsRefreshPath } from "@/provider-accounts/api"
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { KEY_FOR_OLD_ORIGIN, PROVIDER_SCHEMA_PATH, type Provider } from "@/providers/api"
-import { P, reasoningLabel } from "@/providers/text"
+import { renameDetail, reservedText, SLUG_RULES, warningText } from "@/providers/rename"
+import { P, providerRefusal, reasoningLabel } from "@/providers/text"
+import { SAVE_BEFORE_RENAMING } from "@/provider-accounts/rename"
 import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -188,6 +190,66 @@ test("a new address requires a key decision and consent for saved credentials be
   await click(save)
   expect(sent).toMatchObject({ base_url: url.value, api_key: null, keep_credentials_for_new_origin: true })
   expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("a model option is out of range")
+})
+
+const RENAMED_TO = "lab"
+const renameDialog = () => document.querySelector<HTMLElement>('[data-testid="rename-provider-dialog"]')
+const openRename = async (slug: string) => click(row(slug).querySelector<HTMLElement>('[data-testid="rename-provider"]')!)
+const renameTo = async (slug: string) => {
+  await fill(renameDialog()!.querySelector<HTMLInputElement>('[data-testid="rename-provider-slug"]')!, slug)
+  await click(renameDialog()!.querySelector<HTMLElement>('[data-testid="rename-provider-submit"]')!)
+}
+
+test("only a writable custom provider offers a rename", async () => {
+  await mount(<ProvidersPage node={NODE} />)
+  expect(row("custom").querySelector('[data-testid="rename-provider"]')).not.toBeNull()
+  for (const kind of ["builtin", "hub_defined"]) expect(row(kind).querySelector('[data-testid="rename-provider"]')).toBeNull()
+})
+
+test("a rename sends the new slug against the read revision and shows what to change by hand", async () => {
+  const sent: string[] = []
+  const warning = { kind: "env_name", from: "CUSTOM_API_KEY", to: "LAB_API_KEY", set: false } as const
+  await mount(<ProvidersPage node={NODE} />, (path, init) => {
+    sent.push(`${init?.method} ${path} ${new Headers(init?.headers).get("If-Match")} ${String(init?.body)}`)
+    return Response.json({ revision: "second", slug: RENAMED_TO, warnings: [warning, { kind: "later" }] })
+  })
+  await openRename("custom")
+  expect(renameDialog()!.textContent).toContain(renameDetail("custom"))
+  await renameTo(RENAMED_TO)
+  expect(sent).toEqual([`POST ${PATH}/custom/rename "first" {"to":"${RENAMED_TO}"}`])
+  const warnings = renameDialog()!.querySelector('[data-testid="rename-provider-warnings"]')!
+  expect(warnings.querySelectorAll("li")).toHaveLength(1)
+  expect(warnings.textContent).toContain(warningText(warning)!)
+  await click(button(renameDialog()!, P.close))
+  expect(renameDialog()).toBeNull()
+})
+
+test.each(["provider_exists", "lent_provider", "partly_renamed"])("a %s refusal keeps the dialog open and says why", async (kind) => {
+  await mount(<ProvidersPage node={NODE} />, () => Response.json({ error: "refused", kind }, { status: 409 }))
+  await openRename("custom")
+  await renameTo(RENAMED_TO)
+  expect(renameDialog()!.querySelector('[data-testid="rename-provider-failure"]')?.textContent).toBe(providerRefusal(kind)!)
+  expect(renameDialog()!.querySelector<HTMLButtonElement>('[data-testid="rename-provider-submit"]')!.disabled).toBe(false)
+})
+
+test.each([["switching", reservedText("switching")], ["builtin", P.taken], ["Lab", SLUG_RULES]])("the slug %p is refused before sending", async (slug, problem) => {
+  await mount(<ProvidersPage node={NODE} />)
+  await openRename("custom")
+  await fill(renameDialog()!.querySelector<HTMLInputElement>('[data-testid="rename-provider-slug"]')!, slug)
+  expect(renameDialog()!.querySelector('[data-testid="rename-provider-problem"]')?.textContent).toBe(problem)
+  expect(renameDialog()!.querySelector<HTMLButtonElement>('[data-testid="rename-provider-submit"]')!.disabled).toBe(true)
+})
+
+test("unsaved account changes on the page hold a rename back", async () => {
+  await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json({ provider_accounts: [], refreshing: false })
+    if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", name: "custom" }], revision: "r1" })
+  })
+  await click(row("custom").querySelector<HTMLInputElement>('[data-testid="strategy"] input:not(:checked)')!)
+  await openRename("custom")
+  await fill(renameDialog()!.querySelector<HTMLInputElement>('[data-testid="rename-provider-slug"]')!, RENAMED_TO)
+  expect(renameDialog()!.textContent).toContain(SAVE_BEFORE_RENAMING)
+  expect(renameDialog()!.querySelector<HTMLButtonElement>('[data-testid="rename-provider-submit"]')!.disabled).toBe(true)
 })
 
 test("default and per-model reasoning controls have distinct legends and associated help", async () => {

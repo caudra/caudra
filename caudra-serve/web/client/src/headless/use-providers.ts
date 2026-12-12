@@ -46,8 +46,8 @@ export function useProviders(node: NodeId) {
     return () => controller.abort()
   }, [load])
 
-  const change = async (send: (revision: string) => Promise<{ revision: string }>) => {
-    if (!data?.writable || busy || pending.current || stale || revision.current === null) return false
+  const change = async <Reply extends { revision: string }>(send: (revision: string) => Promise<Reply>): Promise<Reply | null> => {
+    if (!data?.writable || busy || pending.current || stale || revision.current === null) return null
     pending.current = true
     setBusy(true)
     setError(null)
@@ -56,7 +56,7 @@ export function useProviders(node: NodeId) {
       const reply = await send(revision.current)
       revision.current = reply.revision
       setData({ ...data, revision: reply.revision })
-      return true
+      return reply
     } catch (e) {
       const details = refusal.safeParse(e instanceof Refused ? e.details : null)
       const stale = e instanceof Refused && e.status === 412
@@ -65,13 +65,16 @@ export function useProviders(node: NodeId) {
       const holders = details.data?.nodes?.map((id) => nodes.find((n) => n.id === id)?.label ?? id)
       const message = details.data && providerRefusal(details.data.kind, details.data.code)
       setError(stale ? P.stale : [message ?? errorMessage(e), holders?.join(", ")].filter(Boolean).join(" "))
-      return false
+      return null
     } finally { pending.current = false; setBusy(false) }
   }
+  const changed = async (send: (revision: string) => Promise<{ revision: string }>) => (await change(send)) !== null
   return { data, busy, unsupported, stale, error, keysElsewhere, clearError: () => { if (!stale) { setError(null); setKeysElsewhere(false) } }, reload: load,
-    save: (slug: string, body: FormBody) => change((rev) => client.save(node, slug, rev, body)),
-    saveToml: (slug: string, toml: string, keepCredentials: boolean) => change((rev) => client.toml(node, slug, rev, toml, keepCredentials)),
-    remove: (slug: string, providerAccounts: boolean) => change((rev) => client.remove(node, slug, rev, providerAccounts)),
+    save: (slug: string, body: FormBody) => changed((rev) => client.save(node, slug, rev, body)),
+    saveToml: (slug: string, toml: string, keepCredentials: boolean) => changed((rev) => client.toml(node, slug, rev, toml, keepCredentials)),
+    remove: (slug: string, providerAccounts: boolean) => changed((rev) => client.remove(node, slug, rev, providerAccounts)),
+    /** Renames `from` to `to`, answering the node's warnings, null when it refused. */
+    rename: async (from: string, to: string) => (await change((rev) => client.rename(node, from, rev, to)))?.warnings ?? null,
   }
 }
 export type ProviderManager = ReturnType<typeof useProviders>

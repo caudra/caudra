@@ -11,6 +11,7 @@ import { DialogHelpTitle } from "#web/docs/help-button"
 import { NodeHubProviderAccounts } from "#web/hub-provider-accounts/node-assignment"
 import { MachineProviderAccounts } from "#web/provider-accounts/panel"
 import { ProviderAccountPools, type PoolCardSlot, type PoolDefinition } from "#web/provider-accounts/pools"
+import { RenameProviderDialog } from "#web/providers/rename-provider-dialog"
 import { useFleetProviderAccounts } from "@/headless/use-provider-accounts"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
 import type { ProviderAccounts } from "@/provider-accounts/api"
@@ -78,9 +79,11 @@ function useDefinitionDialogs(manager: ProviderManager, onChanged?: () => void) 
   return { open, dialogs, pageProblem: !action || (action.type !== "add" && !selected) }
 }
 
-/** A definition's lines under its name and its buttons: Edit and Delete where the machine writes it, View where not. */
-function definitionOf(entry: Provider, manager: ProviderManager, open: (action: Action) => void, summary: string | null, editLabel = P.edit): PoolDefinition {
+/** A definition's lines under its name and its buttons: Edit and Delete where the machine writes it, View where not,
+ * and Rename for a custom provider when `rename` is given. */
+function definitionOf(entry: Provider, manager: ProviderManager, open: (action: Action) => void, summary: string | null, editLabel = P.edit, rename?: (entry: Provider) => void): PoolDefinition {
   const writable = manager.data?.writable === true && entry.kind !== "hub_defined"
+  const custom = entry.kind === "custom" && writable
   return {
     details: <>
       <span className="break-all font-mono">{entry.slug}</span>
@@ -89,7 +92,8 @@ function definitionOf(entry: Provider, manager: ProviderManager, open: (action: 
     </>,
     actions: <>
       <Button size="sm" variant="outline" disabled={manager.busy} onClick={() => open({ type: "edit", slug: entry.slug })}>{writable ? editLabel : P.view}</Button>
-      {entry.kind === "custom" && writable && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => open({ type: "delete", slug: entry.slug })}>{P.delete}</Button>}
+      {custom && rename && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => rename(entry)} data-testid="rename-provider">{P.rename}</Button>}
+      {custom && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => open({ type: "delete", slug: entry.slug })}>{P.delete}</Button>}
     </>,
   }
 }
@@ -158,10 +162,14 @@ export function ProvidersPage({ node }: { node: NodeId }) {
   const changeable = revoked ? null : (read ?? (unread ? held : null))
   const status = nodes === null ? LOADING_PROVIDER_ACCOUNTS : revoked ? REVOKED_PROVIDER_ACCOUNTS : PROVIDER_ACCOUNTS_NOT_READ
   const { open, dialogs, pageProblem } = useDefinitionDialogs(manager)
+  const [renaming, setRenaming] = useState<Provider | null>(null)
+  const refreshModels = useApp((state) => state.refreshModels)
   const usage = useHubUsage(node === SELF_NODE && manager.data !== null, manager.data?.revision, row?.providerAccounts ?? null)
   const label = useNodeLabel()
   const data = manager.data
-  const definition = (entry: Provider) => definitionOf(entry, manager, open, node === SELF_NODE && entry.kind === "custom" ? usageFor(entry.slug, usage.read, label) : null)
+  const rename = (entry: Provider) => { manager.clearError(); setRenaming(entry) }
+  const renamed = () => { void manager.reload(); void reload(); void refreshModels({ node }) }
+  const definition = (entry: Provider) => definitionOf(entry, manager, open, node === SELF_NODE && entry.kind === "custom" ? usageFor(entry.slug, usage.read, label) : null, P.edit, rename)
   const defined = new Map(data?.providers.map((entry) => [entry.slug, entry]))
   const cardDefinition = (slug: string): PoolDefinition | undefined => {
     const entry = defined.get(slug)
@@ -170,7 +178,8 @@ export function ProvidersPage({ node }: { node: NodeId }) {
     return { details: <>{details}{entry.kind !== "hub_defined" && <span>{P[entry.kind]}</span>}</>, actions }
   }
   /** Cards first, in the order the accounts list them, so a card keeps its place once the definitions arrive. */
-  const providers = (card: PoolCardSlot): ReactNode => <>
+  const providers = (card: PoolCardSlot, unsaved: boolean): ReactNode => <>
+    {renaming && <RenameProviderDialog key={renaming.slug} manager={manager} entry={renaming} unsaved={unsaved} close={() => setRenaming(null)} renamed={renamed} />}
     {changeable?.providers.map((pool) => card(pool, cardDefinition(pool.provider)))}
     {data && kinds.map((kind) => {
       const entries = data.providers.filter((entry) => entry.kind === kind)
@@ -191,7 +200,7 @@ export function ProvidersPage({ node }: { node: NodeId }) {
       {data?.writable && <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={manager.busy} onClick={() => open({ type: "add" })}>{P.add}</Button>}
     </div>
     {usage.error && <Notice tone="warning" role="alert">{usage.error}</Notice>}
-    {pageProblem && <Problem manager={manager} />}
+    {pageProblem && !renaming && <Problem manager={manager} />}
     {manager.unsupported && <p className="text-sm text-muted-foreground">{P.unsupported}</p>}
     {!data && !manager.unsupported && !manager.error && <p role="status" className="text-muted-foreground">{P.loading}</p>}
     {unread && changeable && <Notice tone="warning" data-testid="provider-accounts-not-read-again">{PROVIDER_ACCOUNTS_NOT_READ_AGAIN}</Notice>}
