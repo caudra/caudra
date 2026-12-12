@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::words::DESCRIPTIVE_ID_MAX_LEN;
 
-const ID_BYTES: usize = 16;
+pub(crate) const ID_BYTES: usize = 16;
 pub(crate) const UUID_VERSION_BYTE: usize = 6;
 pub(crate) const UUID_VARIANT_BYTE: usize = 8;
 const UUID_VERSION_SHIFT: u32 = 4;

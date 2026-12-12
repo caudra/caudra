@@ -30,6 +30,7 @@ pub mod credentials;
 pub mod decision_log;
 pub mod decisions;
 pub mod deferred;
+pub mod efficiency;
 pub mod embeddings;
 #[path = "sessions/engine_decisions.rs"]
 pub mod engine_decisions;

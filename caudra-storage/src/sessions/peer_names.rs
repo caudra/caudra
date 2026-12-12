@@ -289,7 +289,7 @@ mod tests {
         let seeded = stored_names(&database.connection);
         database
             .connection
-            .execute_batch(peer_names_downgrade!())
+            .execute_batch(concat!(efficiency_downgrade!(), peer_names_downgrade!()))
             .unwrap();
         database
             .connection

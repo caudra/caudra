@@ -1,5 +1,6 @@
 use caudra_providers::{HistoryItem, HistoryItemKind, TokenUsage, UserOrigin};
 use caudra_storage::StateDir;
+use caudra_storage::efficiency::{TurnEnd, TurnOrigin};
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
     Session, SessionActivity, SessionCursor, SessionDatabase, SessionError, SessionOpenEvent,
@@ -7,6 +8,7 @@ use caudra_storage::sessions::{
 };
 
 use crate::ToolOutput;
+use crate::efficiency::{self, TurnMeter, TurnOwner, done_end, subagent_end};
 use crate::types::{Abandonment, AgentEvent, Envelope, Provenance, TurnCompleteEvent};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
@@ -53,12 +55,12 @@ pub fn record_tool_call<'a>(event: &AgentEvent, session: impl FnOnce() -> &'a mu
 
 /// The user turn the main conversation is answering, and the turn each
 /// subagent run is answering, by the run's invocation id: the prompt that
-/// started it and when that prompt was admitted. Work no prompt started,
-/// such as a wake for a delivered result, belongs to no turn.
+/// started it and what it spent since that prompt was admitted. Work no
+/// prompt started, such as a wake for a delivered result, belongs to no turn.
 #[derive(Debug, Default)]
 pub struct OpenTurn {
-    main: Option<(MessageId, Instant)>,
-    subagents: HashMap<String, (MessageId, Instant)>,
+    main: Option<(MessageId, TurnMeter)>,
+    subagents: HashMap<String, (MessageId, TurnMeter)>,
 }
 
 impl OpenTurn {
@@ -66,7 +68,8 @@ impl OpenTurn {
     /// request's spend as it completes, so a crash loses at most the request
     /// in flight, and the turn's length once it ends. A later prompt ends the
     /// turn before it, as the turn it starts is drawn apart from it. The end
-    /// of a turn also forgets the records of calls that stored no output.
+    /// of a turn also forgets the records of calls that stored no output, and
+    /// hands the turn to the efficiency recorder.
     pub fn record<'a>(
         &mut self,
         envelope: &Envelope,
@@ -82,29 +85,46 @@ impl OpenTurn {
             }
             return;
         }
+        if let Some((_, meter)) = &mut self.main
+            && efficiency::recording()
+        {
+            meter.observe(&envelope.event);
+        }
         match &envelope.event {
             AgentEvent::UserExchangeAdmitted { group_id } => {
-                if self.main.is_some_and(|(prompt, _)| prompt == *group_id) {
+                if self
+                    .main
+                    .as_ref()
+                    .is_some_and(|(prompt, _)| prompt == group_id)
+                {
                     return;
                 }
-                if let Some((prompt, admitted)) = self.main.replace((*group_id, Instant::now())) {
-                    session().end_turn(prompt, elapsed_ms(admitted));
+                let origin = match self.main {
+                    Some(_) => TurnOrigin::Steer,
+                    None => TurnOrigin::User,
+                };
+                if let Some((prompt, meter)) =
+                    self.main.replace((*group_id, TurnMeter::new(origin, None)))
+                {
+                    end_main_turn(session(), prompt, meter, TurnEnd::Steered);
                 }
             }
             AgentEvent::TurnComplete(turn) => {
-                if let Some((prompt, _)) = self.main {
-                    session().add_turn_request(prompt, request_totals(turn));
+                if let Some((prompt, _)) = &self.main {
+                    session().add_turn_request(*prompt, request_totals(turn));
                 }
             }
-            AgentEvent::Done { .. } | AgentEvent::Error { .. } => {
-                let session = session();
-                if let Some((prompt, admitted)) = self.main.take() {
-                    session.end_turn(prompt, elapsed_ms(admitted));
-                }
-                session.drop_unstored_tool_records();
-            }
+            AgentEvent::Done { reason, .. } => self.end_main(session(), done_end(reason)),
+            AgentEvent::Error { .. } => self.end_main(session(), TurnEnd::Error),
             _ => {}
         }
+    }
+
+    fn end_main(&mut self, session: &mut StoredSession, end: TurnEnd) {
+        if let Some((prompt, meter)) = self.main.take() {
+            end_main_turn(session, prompt, meter, end);
+        }
+        session.drop_unstored_tool_records();
     }
 
     /// The same for a turn of the subagent run `invocation`, which a prompt
@@ -116,20 +136,27 @@ impl OpenTurn {
         event: &AgentEvent,
         session: impl FnOnce() -> &'a mut StoredSession,
     ) {
+        if let Some((_, meter)) = self.subagents.get_mut(invocation)
+            && efficiency::recording()
+        {
+            meter.observe(event);
+        }
         match event {
             AgentEvent::ChildUserMessage { id, .. } => {
-                if self
-                    .subagents
-                    .get(invocation)
-                    .is_some_and(|(prompt, _)| prompt == id)
-                {
+                let open = self.subagents.get(invocation);
+                if open.is_some_and(|(prompt, _)| prompt == id) {
                     return;
                 }
-                if let Some((prompt, admitted)) = self
+                let origin = match open {
+                    Some(_) => TurnOrigin::Steer,
+                    None => TurnOrigin::User,
+                };
+                let parent = self.main.as_ref().map(|(prompt, _)| *prompt);
+                if let Some((prompt, meter)) = self
                     .subagents
-                    .insert(invocation.to_owned(), (*id, Instant::now()))
+                    .insert(invocation.to_owned(), (*id, TurnMeter::new(origin, parent)))
                 {
-                    session().end_subagent_turn(invocation, prompt, elapsed_ms(admitted));
+                    end_subagent_turn(session(), invocation, prompt, meter, TurnEnd::Steered);
                 }
             }
             AgentEvent::TurnComplete(turn) => {
@@ -137,14 +164,66 @@ impl OpenTurn {
                     session().add_subagent_turn_request(invocation, *prompt, request_totals(turn));
                 }
             }
-            AgentEvent::SubagentFinished { .. } => {
-                if let Some((prompt, admitted)) = self.subagents.remove(invocation) {
-                    session().end_subagent_turn(invocation, prompt, elapsed_ms(admitted));
+            AgentEvent::SubagentFinished { end } => {
+                if let Some((prompt, meter)) = self.subagents.remove(invocation) {
+                    end_subagent_turn(session(), invocation, prompt, meter, subagent_end(end));
                 }
             }
             _ => {}
         }
     }
+}
+
+fn end_main_turn(session: &mut StoredSession, prompt: MessageId, meter: TurnMeter, end: TurnEnd) {
+    session.end_turn(prompt, elapsed_ms(meter.admitted()));
+    if efficiency::recording() {
+        let automatic = prompt_is_automatic(session, prompt);
+        efficiency::record(meter.finish(
+            TurnOwner {
+                session_id: session.id,
+                prompt_id: prompt,
+                invocation_id: None,
+                cwd: &session.cwd,
+            },
+            end,
+            automatic,
+        ));
+    }
+}
+
+fn end_subagent_turn(
+    session: &mut StoredSession,
+    invocation: &str,
+    prompt: MessageId,
+    meter: TurnMeter,
+    end: TurnEnd,
+) {
+    session.end_subagent_turn(invocation, prompt, elapsed_ms(meter.admitted()));
+    if efficiency::recording() {
+        efficiency::record(meter.finish(
+            TurnOwner {
+                session_id: session.id,
+                prompt_id: prompt,
+                invocation_id: Some(invocation),
+                cwd: &session.cwd,
+            },
+            end,
+            false,
+        ));
+    }
+}
+
+/// A prompt whose item says the session, not a person, wrote it.
+fn prompt_is_automatic(session: &StoredSession, prompt: MessageId) -> bool {
+    session
+        .messages()
+        .iter()
+        .rev()
+        .find_map(|item| match &item.kind {
+            HistoryItemKind::User { origin, .. } if item.group_id == prompt => Some(*origin),
+            _ => None,
+        })
+        .is_some_and(|origin| origin != UserOrigin::Turn)
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
@@ -287,6 +366,7 @@ pub(crate) mod tests {
     };
     use crate::{McpBlock, McpOutput};
     use caudra_providers::{Billing, ContentBlock, Message, Role};
+    use caudra_storage::efficiency::{TurnRecord, UsagePurpose};
     use caudra_storage::id::ItemId;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::sessions::StoredSubagentTaskSpec;
@@ -320,6 +400,7 @@ pub(crate) mod tests {
     const CHILD_TASK: &str = "child-task";
     const CHILD_INVOCATION: &str = "child-invocation";
     const OTHER_TASK: &str = "other-task";
+    const HIGH_EFFORT: &str = "high";
 
     fn call_started(early: bool) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -642,6 +723,169 @@ pub(crate) mod tests {
             );
         }
         kept.is_some()
+    }
+
+    fn started(thinking: Option<&str>) -> AgentEvent {
+        AgentEvent::MessageStarted {
+            id: MessageId::generate(),
+            model: MODEL.into(),
+            thinking: thinking.map(str::to_owned),
+        }
+    }
+
+    fn compaction() -> AgentEvent {
+        let AgentEvent::TurnComplete(mut turn) = request(None, MODEL) else {
+            unreachable!("request is a TurnComplete");
+        };
+        turn.purpose = LedgerPurpose::Compaction;
+        AgentEvent::TurnComplete(turn)
+    }
+
+    fn call_failed() -> AgentEvent {
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent::error(RECORDED_CALL.into(), "")))
+    }
+
+    fn ended(reason: DoneReason) -> AgentEvent {
+        AgentEvent::Done {
+            usage: TokenUsage::default(),
+            num_turns: 1,
+            reason,
+        }
+    }
+
+    /// What the recorder got of each finished turn: its prompt, how it came
+    /// and how it ended, its calls and failed calls, and per model use its
+    /// purpose, effort, steps and unpriced requests.
+    type Metered = (
+        MessageId,
+        TurnOrigin,
+        TurnEnd,
+        u32,
+        u32,
+        Vec<(UsagePurpose, String, u32, u32)>,
+    );
+
+    fn metered(turn: &TurnRecord) -> Metered {
+        (
+            turn.prompt_id,
+            turn.origin,
+            turn.end,
+            turn.tool_calls,
+            turn.tool_errors,
+            turn.models
+                .iter()
+                .map(|used| (used.purpose, used.effort.clone(), used.steps, used.unpriced))
+                .collect(),
+        )
+    }
+
+    fn chat(effort: &str, steps: u32, unpriced: u32) -> (UsagePurpose, String, u32, u32) {
+        (UsagePurpose::Chat, effort.into(), steps, unpriced)
+    }
+
+    #[test_case(
+        |first, _| vec![admitted(first), started(Some(HIGH_EFFORT)), call_started(false), call_failed(), request(Some(REQUEST_COST), MODEL), compaction(), started(None), request(None, MODEL), ended(DoneReason::EndTurn)],
+        |first, _| vec![(first, TurnOrigin::User, TurnEnd::Finished, 1, 1, vec![chat(HIGH_EFFORT, 1, 0), (UsagePurpose::Compaction, HIGH_EFFORT.into(), 1, 1), chat("", 1, 1)])]
+        ; "a_finished_turn_with_compaction_and_a_failed_call"
+    )]
+    #[test_case(
+        |first, later| vec![admitted(first), request(Some(REQUEST_COST), MODEL), admitted(later), request(Some(REQUEST_COST), MODEL), ended(DoneReason::Cancelled)],
+        |first, later| vec![(first, TurnOrigin::User, TurnEnd::Steered, 0, 0, vec![chat("", 1, 0)]), (later, TurnOrigin::Steer, TurnEnd::Cancelled, 0, 0, vec![chat("", 1, 0)])]
+        ; "a_turn_a_message_steered"
+    )]
+    #[test_case(
+        |first, _| vec![admitted(first), request(Some(REQUEST_COST), MODEL), request(Some(REQUEST_COST), MODEL), ended(DoneReason::MaxTurns)],
+        |first, _| vec![(first, TurnOrigin::User, TurnEnd::MaxSteps, 0, 0, vec![chat("", 2, 0)])]
+        ; "a_turn_out_of_steps"
+    )]
+    #[test_case(
+        |first, _| vec![admitted(first), AgentEvent::Error { message: ANSWER_NOTE.into() }],
+        |first, _| vec![(first, TurnOrigin::User, TurnEnd::Error, 0, 0, vec![])]
+        ; "a_turn_that_failed"
+    )]
+    #[test_case(
+        |_, _| vec![request(Some(REQUEST_COST), MODEL), ended(DoneReason::EndTurn)],
+        |_, _| vec![]
+        ; "work_no_prompt_started"
+    )]
+    fn a_finished_turn_is_metered_for_the_efficiency_view(
+        events: fn(MessageId, MessageId) -> Vec<AgentEvent>,
+        kept: fn(MessageId, MessageId) -> Vec<Metered>,
+    ) {
+        let (first, later) = (MessageId::generate(), MessageId::generate());
+        let mut session = StoredSession::new(MODEL, CWD);
+        let mut turn = OpenTurn::default();
+
+        for event in events(first, later) {
+            turn.record(&main_run(event), || &mut session);
+        }
+
+        let recorded = efficiency::take_recorded();
+        assert_eq!(
+            recorded.iter().map(metered).collect::<Vec<_>>(),
+            kept(first, later)
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|turn| turn.session_id == session.id && turn.cwd == CWD)
+        );
+    }
+
+    #[test]
+    fn a_subagent_turn_is_metered_under_the_main_prompt_it_began_in() {
+        let (main, first, later) = (
+            MessageId::generate(),
+            MessageId::generate(),
+            MessageId::generate(),
+        );
+        let mut session = StoredSession::new(MODEL, CWD);
+        let mut turn = OpenTurn::default();
+
+        turn.record(&main_run(admitted(main)), || &mut session);
+        for event in [
+            told(first),
+            request(Some(REQUEST_COST), MODEL),
+            told(later),
+            finished_prompt(),
+        ] {
+            turn.record(&subagent_run(event, CHILD_TASK), || &mut session);
+        }
+        turn.record(&main_run(turn_done()), || &mut session);
+
+        let recorded: Vec<_> = efficiency::take_recorded()
+            .into_iter()
+            .map(|turn| {
+                (
+                    turn.prompt_id,
+                    turn.invocation_id,
+                    turn.parent_prompt,
+                    turn.origin,
+                    turn.end,
+                )
+            })
+            .collect();
+        let child = Some(CHILD_INVOCATION.to_owned());
+        assert_eq!(
+            recorded,
+            [
+                (
+                    first,
+                    child.clone(),
+                    Some(main),
+                    TurnOrigin::User,
+                    TurnEnd::Steered
+                ),
+                (
+                    later,
+                    child,
+                    Some(main),
+                    TurnOrigin::Steer,
+                    TurnEnd::Finished
+                ),
+                (main, None, None, TurnOrigin::User, TurnEnd::Finished),
+            ]
+        );
     }
 
     #[test]
