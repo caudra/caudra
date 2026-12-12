@@ -33,7 +33,7 @@ export type ParticipantState = ReturnType<typeof stateOf>
 export const PARTICIPANT_STATES: ParticipantState[] = ["Live", "Sleeping", "Paused", "Disabled", "Unreachable"]
 const STATE_TONES: Record<ParticipantState, PillTone> = { Live: "muted", Sleeping: "muted", Paused: "warn", Disabled: "muted", Unreachable: "warn" }
 const STATE_DETAILS: Record<ParticipantState, string> = {
-  Live: "Sessions and agents with messaging on now",
+  Live: "Sessions and agents that take messages now",
   Sleeping: "Persistent agents with no live conversation",
   Paused: "Persistent agents you paused",
   Disabled: "Persistent agents turned off",
