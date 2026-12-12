@@ -2,7 +2,7 @@ import { z } from "zod"
 import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 12
+export const STREAM_PROTOCOL_VERSION = 13
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -103,6 +103,28 @@ export const downloadTicketSchema = z.strictObject({
   url: z.string().regex(new RegExp(`^\\/f\\/${NODE_ID_SOURCE}\\/browser\\/[^/?#]+\\/downloads\\/[^/?#]+\\?ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)),
   expiresAt: z.iso.datetime(),
 })
+/** A link that fetches one ready capture: `capture_ticket` in `caudra-serve/src/browser/mod.rs`. */
+export const captureTicketSchema = z.strictObject({
+  url: z.string().regex(new RegExp(`^\\/f\\/${NODE_ID_SOURCE}\\/browser\\/[^/?#]+\\/captures\\/cap_[0-9a-f]+\\?ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)),
+  expiresAt: z.iso.datetime(),
+})
+export const captureKindSchema = z.enum(["har", "body", "cpu", "trace", "heap_sampling", "heap_snapshot", "coverage"])
+const captureFields = {
+  capture: z.string(),
+  kind: captureKindSchema,
+  tab: z.string(),
+  session: z.string().nullable(),
+  bytes: natural,
+  created: natural,
+  /** What a ready capture found, read from the page: its shape depends on `kind`. */
+  summary: z.record(z.string(), z.unknown()).optional(),
+}
+/** One capture of the project: `CaptureInfo` in `caudra-browser/src/capture/mod.rs`. */
+export const captureSchema = z.discriminatedUnion("state", [
+  z.strictObject({ ...captureFields, state: z.enum(["recording", "finishing", "ready"]) }),
+  z.strictObject({ ...captureFields, state: z.enum(["failed", "cancelled"]), reason: z.string() }),
+])
+export const capturesSchema = z.array(captureSchema)
 const downloadSchema = z.strictObject({
   guid: z.string(),
   url: z.string(),
@@ -224,6 +246,8 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("stop") }),
   z.strictObject({ type: z.literal("newTab"), url: z.string().nullable().optional(), incognito: z.boolean().optional() }),
   z.strictObject({ type: z.literal("closeTab"), id: z.string() }),
+  z.strictObject({ type: z.literal("clearEmulation"), id: z.string() }),
+  z.strictObject({ type: z.literal("clearRoutes"), id: z.string() }),
   z.strictObject({ type: z.literal("switchTab"), id: z.string() }),
   z.strictObject({ type: z.literal("grab"), on: z.boolean() }),
   z.strictObject({ type: z.literal("screenshot"), area: shotAreaSchema }),
@@ -355,6 +379,8 @@ export type RegionHeader = z.infer<typeof regionHeaderSchema>
 export type ShotArea = z.infer<typeof shotAreaSchema>
 export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>
 export type BlockedRequest = z.infer<typeof blockedRequestSchema>
+export type Capture = z.infer<typeof captureSchema>
+export type CaptureKind = z.infer<typeof captureKindSchema>
 export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
 export type Driving = NonNullable<Tab["driving"]>
 export type TabHold = NonNullable<Tab["hold"]>

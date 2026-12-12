@@ -21,7 +21,9 @@ use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AWAITING_APPROVAL, AgentCall, AgentReply, AgentRequest,
     NO_DOWNLOAD,
 };
-use caudra_browser::capture::NO_CAPTURE;
+use caudra_browser::capture::{
+    CAPTURE_PREFIX, CaptureInfo, CaptureKind, CaptureState, NO_CAPTURE, TAKEN_OVER,
+};
 use caudra_browser::codrive::{BLANK_STEERS, Driving, Likely, StepStatus};
 use caudra_browser::cookies::NO_DOMAINS;
 use caudra_browser::deck_export::{ExportOptions, MAX_DECK_BYTES};
@@ -57,7 +59,9 @@ use caudra_storage::try_node_lock;
 use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
 use futures_lite::future::poll_once;
 use futures_util::{SinkExt, StreamExt};
-use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN};
+use http::header::{
+    ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN,
+};
 use http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -87,9 +91,10 @@ use super::service::{
 };
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
-    AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CONSENT_REQUIRED,
-    DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, DOWNLOAD_TICKET_PATH, NO_SUCH_DOWNLOAD, NO_TICKET,
-    NOT_A_PROJECT, PROFILES_NEED_SERVE, SERVED_ELSEWHERE, browser_profiles, delete_browser_profile,
+    AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CAPTURE_TICKET_PATH,
+    CAPTURES_PATH, CONSENT_REQUIRED, DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH,
+    DOWNLOAD_TICKET_PATH, NO_SUCH_CAPTURE, NO_SUCH_DOWNLOAD, NO_TICKET, NOT_A_PROJECT,
+    PROFILES_NEED_SERVE, SERVED_ELSEWHERE, browser_profiles, delete_browser_profile,
 };
 #[cfg(unix)]
 use super::{NODE_UNREACHABLE, RUN_BY_NODE};
@@ -175,6 +180,19 @@ const STOPPED_UNDER_A_VIEWER: &str =
     "a switch must not stop a browser another project's viewer holds";
 const LEFT_BEHIND: &str = "left-behind";
 const GUID_FIELD: &str = "{guid}";
+const CAPTURE_FIELD: &str = "{capture}";
+const HAR_LOG: &str = "log";
+const HAR_ENTRIES: &str = "entries";
+const THROTTLED_CPU: f64 = 4.0;
+const ROUTED_PATTERN: &str = "*/routed";
+const TRACE_APP: &str = "trace_app.html";
+const TRACE_URL_PARAMETER: &str = "traceURL";
+const BUSY_SCRIPT: &str = "for (let i = 0; i < 1e7; i++); 1";
+const READY: &str = "ready";
+/// The Performance panel's overview names its CPU and network tracks once it shows a trace.
+const TIMELINE_SHOWN: &str =
+    "['CPU', 'NET'].every(track => document.body.innerText.includes(track))";
+const NEVER_HELD: &str = "the condition never held in time";
 const MISSING_CAPTURE: &str = "cap_000000000000";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
 const SVG: &str = "image/svg+xml";
@@ -2187,12 +2205,15 @@ fn an_assignment_must_name_its_profile() {
 #[test_case(Method::PUT, PROFILE_EXTENSIONS_PATH ; "set_a_profiles_extensions")]
 #[test_case(Method::GET, DOWNLOAD_PATH ; "fetch_a_download")]
 #[test_case(Method::POST, DOWNLOAD_TICKET_PATH ; "ticket_a_download")]
-fn the_profile_and_download_routes_need_a_credential(method: Method, route: &str) {
+#[test_case(Method::GET, CAPTURES_PATH ; "list_captures")]
+#[test_case(Method::POST, CAPTURE_TICKET_PATH ; "ticket_a_capture")]
+fn the_profile_download_and_capture_routes_need_a_credential(method: Method, route: &str) {
     let fixture = Fixture::without_browser();
     let path = route
         .replace(PROFILE_NAME_FIELD, WORK_PROFILE)
         .replace(super::PROJECT_PARAMETER, &fixture.id)
-        .replace(GUID_FIELD, BOGUS_TICKET);
+        .replace(GUID_FIELD, BOGUS_TICKET)
+        .replace(CAPTURE_FIELD, MISSING_CAPTURE);
 
     let reply = fixture.server.send(method, &self_path(&path), |request| {
         request.json(&json!({ "name": WORK_PROFILE, "profile": WORK_PROFILE }))
@@ -2214,6 +2235,34 @@ fn a_download_the_project_never_finished_gets_no_ticket() {
     assert_eq!(
         (reply.status, error_of(&reply).as_str()),
         (StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD)
+    );
+}
+
+#[test]
+fn a_capture_the_project_never_made_gets_no_ticket() {
+    let fixture = Fixture::without_browser();
+    let path = CAPTURE_TICKET_PATH
+        .replace(super::PROJECT_PARAMETER, &fixture.id)
+        .replace(CAPTURE_FIELD, MISSING_CAPTURE);
+
+    let reply = fixture.device(Method::POST, &self_path(&path), None);
+
+    assert_eq!(
+        (reply.status, error_of(&reply).as_str()),
+        (StatusCode::NOT_FOUND, NO_SUCH_CAPTURE)
+    );
+}
+
+#[test]
+fn a_capture_link_needs_its_ticket() {
+    let fixture = Fixture::without_browser();
+    let path = fixture.frame_path(&format!("captures/{MISSING_CAPTURE}?ticket={BOGUS_TICKET}"));
+
+    let reply = fixture.server.send(Method::GET, &path, |request| request);
+
+    assert_eq!(
+        (reply.status, error_of(&reply).as_str()),
+        (StatusCode::UNAUTHORIZED, NO_TICKET)
     );
 }
 
@@ -2265,6 +2314,183 @@ fn the_agent_and_a_viewer_share_a_real_browser() {
     )
     .unwrap();
     assert!(status.running && status.tabs.iter().any(|summary| summary.id == tab));
+}
+
+#[test]
+fn only_the_project_lists_its_captures_and_fetches_one_by_ticket() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let tab = agent_tab(&fixture);
+    let AgentReply::Ok(written) =
+        fixture.agent(&fixture.call(agent_request(json!({ "action": "har", "tab": tab }))))
+    else {
+        panic!("the agent could not write a HAR file");
+    };
+    let capture = written["capture"].as_str().unwrap().to_owned();
+    let (_other_root, other) = fixture.another_project();
+    let in_project = |project: &str, route: &str| {
+        self_path(
+            &route
+                .replace(super::PROJECT_PARAMETER, project)
+                .replace(CAPTURE_FIELD, &capture),
+        )
+    };
+
+    let listed = fixture.device(Method::GET, &in_project(&fixture.id, CAPTURES_PATH), None);
+    let elsewhere = fixture.device(Method::GET, &in_project(&other, CAPTURES_PATH), None);
+    let refused = fixture.device(Method::POST, &in_project(&other, CAPTURE_TICKET_PATH), None);
+    let ticket = fixture.device(
+        Method::POST,
+        &in_project(&fixture.id, CAPTURE_TICKET_PATH),
+        None,
+    );
+    let link = body(&ticket)["url"].as_str().unwrap().to_owned();
+    let fetched = fixture.server.send(Method::GET, &link, |request| request);
+
+    let listed: Vec<CaptureInfo> = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|info| (info.capture.as_str(), info.kind, &info.state))
+            .collect::<Vec<_>>(),
+        [(capture.as_str(), CaptureKind::Har, &CaptureState::Ready)]
+    );
+    assert!(
+        listed[0]
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary[HAR_ENTRIES].is_u64())
+    );
+    assert_eq!(body(&elsewhere), json!([]));
+    assert_eq!(
+        (refused.status, error_of(&refused).as_str()),
+        (StatusCode::NOT_FOUND, NO_SUCH_CAPTURE)
+    );
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.body);
+    assert!(serde_json::from_str::<Value>(&fetched.body).unwrap()[HAR_LOG][HAR_ENTRIES].is_array());
+    assert!(
+        fetched.headers[CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains(&format!("{capture}.har"))
+    );
+    assert_eq!(fetched.headers[ACCESS_CONTROL_ALLOW_ORIGIN], ANY_ORIGIN);
+}
+
+#[test]
+fn a_viewer_clears_the_agents_emulation_and_routes_and_leaves_it_the_tab() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let tab = agent_tab(&fixture);
+    for request in [
+        json!({ "action": "emulate", "tab": tab, "cpu": THROTTLED_CPU }),
+        json!({ "action": "route", "tab": tab, "url": ROUTED_PATTERN, "block": true }),
+    ] {
+        let reply = fixture.agent(&fixture.call(agent_request(request)));
+        assert!(matches!(reply, AgentReply::Ok(_)), "{reply:?}");
+    }
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    let origin = fixture.server.origin();
+
+    let cleared = fixture.server.block_on(async {
+        let (mut socket, _) = connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Screencast))
+            .await
+            .unwrap();
+        let send = |message: ClientMessage| Message::Text(serde_json::to_string(&message).unwrap().into());
+        let shown = |message: &ServerMessage, test: &dyn Fn(&TabSummary) -> bool| {
+            matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab && test(summary)))
+        };
+        until(&mut socket, |message| {
+            shown(message, &|summary| summary.emulating.is_some() && !summary.routes.is_empty())
+        })
+        .await;
+        socket.send(send(ClientMessage::ClearEmulation { id: tab.clone() })).await.unwrap();
+        socket.send(send(ClientMessage::ClearRoutes { id: tab.clone() })).await.unwrap();
+        let ServerMessage::Tabs { tabs, .. } = until(&mut socket, |message| {
+            shown(message, &|summary| summary.emulating.is_none() && summary.routes.is_empty())
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        tabs.into_iter().find(|summary| summary.id == tab).unwrap()
+    });
+
+    assert_eq!(cleared.owner, Owner::Agent);
+}
+
+/// Chromium's own trace viewer opens a trace from the link a capture ticket makes, from the
+/// project's DevTools files, as the Browser panel's Open in DevTools does.
+#[test]
+fn devtools_loads_a_trace_capture_from_its_link() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let tab = agent_tab(&fixture);
+    let run = |request: Value| match fixture.agent(&fixture.call(agent_request(request))) {
+        AgentReply::Ok(value) => value,
+        other => panic!("{other:?}"),
+    };
+    let status: BrowserStatus = serde_json::from_str(
+        &fixture
+            .device(Method::GET, &fixture.path("status"), None)
+            .body,
+    )
+    .unwrap();
+    if !status.devtools {
+        eprintln!("skipped: {NO_FRONTEND}");
+        return;
+    }
+    let started = run(json!({ "action": "capture_start", "tab": tab, "kind": "trace" }));
+    let capture = started["capture"].as_str().unwrap().to_owned();
+    run(json!({ "action": "evaluate", "tab": tab, "expression": BUSY_SCRIPT }));
+    run(json!({ "action": "capture_stop", "capture": capture }));
+    eventually_true(|| {
+        run(json!({ "action": "capture_status", "capture": capture }))["state"] == READY
+    });
+    let ticket = fixture.device(
+        Method::POST,
+        &fixture.path(&format!("captures/{capture}/ticket")),
+        None,
+    );
+    let link = body(&ticket)["url"].as_str().unwrap().to_owned();
+    let viewer = format!(
+        "{}{}?{TRACE_URL_PARAMETER}={}",
+        fixture.server.origin().trim_end_matches('/'),
+        fixture.frame_path(&format!("devtools-ui/{TRACE_APP}")),
+        url::form_urlencoded::byte_serialize(link.as_bytes()).collect::<String>()
+    );
+
+    let opened = run(json!({ "action": "open", "url": viewer }));
+    let devtools = opened["tab"].as_str().unwrap().to_owned();
+
+    eventually_true(|| {
+        run(json!({ "action": "evaluate", "tab": devtools, "expression": TIMELINE_SHOWN }))["value"]
+            == json!(true)
+    });
+}
+
+/// Waits until `holds`, at most [`SOCKET_DEADLINE`].
+fn eventually_true(mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + SOCKET_DEADLINE;
+    while !holds() {
+        assert!(Instant::now() < deadline, "{NEVER_HELD}");
+        thread::sleep(POLL);
+    }
+}
+
+/// A tab the agent opened on [`PAGE`].
+fn agent_tab(fixture: &Fixture) -> String {
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(open(PAGE.to_owned()))) else {
+        panic!("the agent could not open a page");
+    };
+    opened["tab"].as_str().unwrap().to_owned()
+}
+
+fn agent_request(request: Value) -> AgentRequest {
+    serde_json::from_value(request).unwrap()
 }
 
 #[test]
@@ -3126,6 +3352,8 @@ fn client_messages() -> Vec<ClientMessage> {
             incognito: true,
         },
         ClientMessage::CloseTab { id: tab() },
+        ClientMessage::ClearEmulation { id: tab() },
+        ClientMessage::ClearRoutes { id: tab() },
         ClientMessage::SwitchTab { id: tab() },
         ClientMessage::Grab { on: true },
         ClientMessage::Screenshot {
@@ -3196,6 +3424,93 @@ fn client_messages() -> Vec<ClientMessage> {
         },
     ])
     .collect()
+}
+
+/// A project's captures as the Browser panel lists them: one of each kind and state.
+fn golden_captures() -> Vec<CaptureInfo> {
+    let capture =
+        |id: &str, kind: CaptureKind, state: CaptureState, summary: Option<Value>| CaptureInfo {
+            capture: format!("{CAPTURE_PREFIX}{id}"),
+            kind,
+            tab: "tab_github-pulls".to_owned(),
+            session: Some(SESSION.to_owned()),
+            bytes: u64::from(summary.is_some()) * 48_213,
+            created: 1_795_188_198_000,
+            state,
+            summary,
+        };
+    let failed = CaptureState::Failed {
+        reason: "the capture outgrew the space the browser keeps for captures".to_owned(),
+    };
+    let cancelled = CaptureState::Cancelled {
+        reason: TAKEN_OVER.to_owned(),
+    };
+    vec![
+        capture(
+            "000000000001",
+            CaptureKind::Har,
+            CaptureState::Ready,
+            Some(json!({ "entries": 42, "bodies": 0 })),
+        ),
+        capture(
+            "000000000002",
+            CaptureKind::Body,
+            CaptureState::Ready,
+            Some(json!({ "request": 7, "mime": "application/json", "bytes": 48_213 })),
+        ),
+        capture(
+            "000000000003",
+            CaptureKind::Cpu,
+            CaptureState::Ready,
+            Some(
+                json!({ "duration_ms": 1_520.5, "samples": 1_200, "self": [{ "function": "render", "file": "src/app.ts", "line": 12, "column": 4, "self_ms": 320.1, "total_ms": 410.2, "mapped": true }], "untrusted": true }),
+            ),
+        ),
+        capture(
+            "000000000004",
+            CaptureKind::Trace,
+            CaptureState::Ready,
+            Some(
+                json!({ "duration_ms": 3_100.0, "long_tasks": { "count": 3, "total_ms": 410.0, "top": [] }, "vitals": { "fcp_ms": 820.0, "lcp": { "ms": 1_240.5, "size": 90_000, "type": "image", "node_id": 12, "element": "IMG" }, "cls": { "score": 0.012, "total": 0.02, "shifts": 2, "top": [] } }, "untrusted": true }),
+            ),
+        ),
+        capture(
+            "000000000005",
+            CaptureKind::HeapSnapshot,
+            CaptureState::Ready,
+            Some(
+                json!({ "nodes": 120_000, "self_bytes": 9_800_000, "by_count": [], "untrusted": true }),
+            ),
+        ),
+        capture(
+            "000000000006",
+            CaptureKind::HeapSampling,
+            CaptureState::Ready,
+            Some(json!({ "total_bytes": 2_400_000, "samples": 310, "untrusted": true })),
+        ),
+        capture(
+            "000000000007",
+            CaptureKind::Coverage,
+            CaptureState::Ready,
+            Some(
+                json!({ "js": { "files": 4, "bytes": 200_000, "used_bytes": 80_000, "unused_bytes": 120_000, "used_pct": 40.0 }, "css": { "files": 1, "bytes": 10_000, "used_bytes": 2_500, "unused_bytes": 7_500, "used_pct": 25.0 }, "untrusted": true }),
+            ),
+        ),
+        capture(
+            "000000000008",
+            CaptureKind::Cpu,
+            CaptureState::Recording,
+            None,
+        ),
+        capture(
+            "000000000009",
+            CaptureKind::Trace,
+            CaptureState::Finishing,
+            None,
+        ),
+        capture("00000000000a", CaptureKind::HeapSnapshot, failed, None),
+        capture("00000000000b", CaptureKind::Har, cancelled, None),
+    ]
 }
 
 /// Every message and reply the Browser panel reads or sends, as the server writes them. The web
@@ -3350,6 +3665,7 @@ fn golden_wire_fixtures_match() {
             likely_dev_server: true,
             cwd: Some("/home/user/app".to_owned()),
         }],
+        "captures": golden_captures(),
     });
     let rendered = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);

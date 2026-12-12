@@ -1207,12 +1207,40 @@ impl Browser {
         takeovers: u64,
         removal: &Removal,
     ) -> Result<Vec<RouteSummary>, BrowserError> {
+        self.routes_removed(id, removal, |tab| tab.kept(session, takeovers))
+            .await
+    }
+
+    /// Removes every route of tab `id`, as the user asked, whoever holds the tab, and lets the
+    /// requests they hold back go on at once.
+    pub async fn clear_routes(&self, id: &str) -> Result<(), BrowserError> {
+        self.routes_removed(id, &Removal::All, |_| Ok(()))
+            .await
+            .map(drop)
+    }
+
+    /// Clears what the agent emulates on tab `id`, as the user asked, whoever holds the tab.
+    pub async fn clear_emulation(&self, id: &str) -> Result<(), BrowserError> {
+        let emulated = self
+            .take_emulation(id)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        emulated.undo(&self.cdp).await;
+        self.publish_tabs();
+        Ok(())
+    }
+
+    async fn routes_removed(
+        &self,
+        id: &str,
+        removal: &Removal,
+        allowed: impl FnOnce(&Tab) -> Result<(), BrowserError>,
+    ) -> Result<Vec<RouteSummary>, BrowserError> {
         let left = {
             let mut registry = locked(&self.registry);
             let tab = registry
                 .tab_mut(id)
                 .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
-            tab.kept(session, takeovers)?;
+            allowed(tab)?;
             tab.routes.remove(removal)?;
             tab.release_delays(&self.cdp, |delayed| removal.takes(&delayed.route));
             tab.routes.summaries()

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_browser::agent::{self, AgentError, AgentRequest};
-use caudra_browser::capture::CaptureError;
+use caudra_browser::capture::{CaptureError, CaptureInfo, CapturedFile};
 use caudra_browser::codrive::Waiting;
 use caudra_browser::cookies::{self, CookieError, Cookies};
 use caudra_browser::deck_export::{self, ExportOptions, Exported, Slot};
@@ -783,6 +783,25 @@ impl Browsers {
         self.running_browsers()
             .iter()
             .find_map(|browser| browser.download(guid, project))
+    }
+
+    /// Project `project`'s captures in every running browser, oldest first, with the summaries
+    /// of the ready ones.
+    pub(crate) fn captures(&self, project: &str) -> Vec<CaptureInfo> {
+        let mut captures: Vec<CaptureInfo> = self
+            .running_browsers()
+            .iter()
+            .flat_map(|browser| browser.captures().reported(project))
+            .collect();
+        captures.sort_by(|a, b| (a.created, &a.capture).cmp(&(b.created, &b.capture)));
+        captures
+    }
+
+    /// The file of ready capture `capture` of project `project`.
+    pub(crate) fn capture_file(&self, project: &str, capture: &str) -> Option<CapturedFile> {
+        self.running_browsers()
+            .iter()
+            .find_map(|browser| browser.captures().file(capture, project).ok())
     }
 
     /// The DOM view capability `id` of one of project `project`'s tabs, in whichever browser

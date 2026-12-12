@@ -383,13 +383,23 @@ impl Captures {
 
     /// Project `project`'s captures, oldest first, without their summaries.
     pub fn listed(&self, project: &str) -> Vec<CaptureInfo> {
+        self.of_project(project, false)
+    }
+
+    /// Project `project`'s captures, oldest first, with the summaries of the ready ones, as the
+    /// user's list shows them.
+    pub fn reported(&self, project: &str) -> Vec<CaptureInfo> {
+        self.of_project(project, true)
+    }
+
+    fn of_project(&self, project: &str, summaries: bool) -> Vec<CaptureInfo> {
         self.sweep(now());
         let mut listed: Vec<CaptureInfo> = self
             .kept()
             .captures
             .iter()
             .filter(|(_, capture)| capture.subject.project == project)
-            .map(|(id, capture)| capture.info(id, false))
+            .map(|(id, capture)| capture.info(id, summaries))
             .collect();
         listed.sort_by(|a, b| (a.created, &a.capture).cmp(&(b.created, &b.capture)));
         listed
@@ -806,7 +816,26 @@ mod tests {
 
         assert_eq!(asked, Err(CaptureError::Missing(id.clone())));
         assert!(captures.listed(OTHER_PROJECT).is_empty());
+        assert!(captures.reported(OTHER_PROJECT).is_empty());
         assert_eq!(state(&captures, &id), CaptureState::Ready);
+    }
+
+    #[test]
+    fn only_the_users_list_carries_the_summaries() {
+        let directory = TempDir::new().unwrap();
+        let captures = captures(&directory, DEFAULT_QUOTA);
+        let spool = captures
+            .start(subject(PROJECT, TAB, 0), CaptureKind::Har)
+            .unwrap();
+        let summary = json!({ "entries": 3 });
+        spool.publish(Some(summary.clone())).unwrap();
+
+        let summaries = |listed: Vec<CaptureInfo>| -> Vec<Option<Value>> {
+            listed.into_iter().map(|info| info.summary).collect()
+        };
+
+        assert_eq!(summaries(captures.listed(PROJECT)), [None]);
+        assert_eq!(summaries(captures.reported(PROJECT)), [Some(summary)]);
     }
 
     #[test]

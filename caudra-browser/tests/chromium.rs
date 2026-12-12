@@ -7406,3 +7406,38 @@ async fn routes_stay_through_the_users_takeover_until_the_agent_removes_them() {
         json!(FETCHED)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_clears_the_agents_emulation_and_routes_and_leaves_it_the_tab() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    emulate(
+        &lab,
+        &tab,
+        Some(NetworkSetting::Preset(Preset::Offline)),
+        Some(THROTTLED_CPU),
+    )
+    .await;
+    add_route(&lab, &tab, SECOND_PATTERN, Doing::Block, None).await;
+    let refused = evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await;
+
+    let cleared = (
+        browser.clear_emulation(&tab).await,
+        browser.clear_routes(&tab).await,
+    );
+
+    assert_eq!(refused, json!(FETCH_REFUSED));
+    assert_eq!(cleared, (Ok(()), Ok(())));
+    assert_eq!(emulating(&browser, &tab), None);
+    assert_eq!(routes_of(&browser, &tab), []);
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_eq!(
+        evaluate(&lab, &tab, FETCH_SECOND_UNCACHED).await,
+        json!(FETCHED)
+    );
+    assert_eq!(
+        browser.clear_routes(UNKNOWN_TAB).await,
+        Err(BrowserError::NoTab(UNKNOWN_TAB.to_owned()))
+    );
+}

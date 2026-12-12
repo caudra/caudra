@@ -11,7 +11,7 @@ import { chooseTab, closeTabList, expectTabCount, openNewTab, tabsOf } from "./t
 import { startSession } from "./actions"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
-const AGENT_PROTOCOL_VERSION = 20
+const AGENT_PROTOCOL_VERSION = 21
 const UNSANDBOXED = "Running without Chromium's sandbox:"
 const SELECT_PATH = "/select"
 const SELECT_LINE = "alpha bravo charlie delta"
@@ -38,6 +38,11 @@ const NO_COOKIE = "none"
 const DOWNLOAD_PATH = "/download"
 const DOWNLOAD_NAME = "browser-test.txt"
 const DOWNLOAD_BODY = "A browser download"
+const CAPTURES_TITLE = "Captures fixture"
+const SLOWER_CPU = 4
+const ROUTED_URL = "*/blocked-by-the-agent"
+/** Past one poll of the page's captures list, `CAPTURES_POLL_MS` in src/browser/captures.tsx. */
+const CAPTURES_SHOWN_MS = 15_000
 const SHARED_PROFILE = "e2e-shared"
 /** `PROJECT_PROFILE` in src/browser/profile-picker.tsx. */
 const PROJECT_PROFILE = "Project profile"
@@ -615,6 +620,45 @@ test("a finished download shows a notice and a toolbar count, saves into the pro
     await expect(editor).toContainText(DOWNLOAD_BODY)
     await expect(editor).toHaveAttribute("aria-readonly", "true")
     await expect(page.getByTestId("download-banner").filter({ visible: true })).toBeVisible()
+  } finally {
+    await app.close()
+  }
+})
+
+test("the user lists and downloads the agent's captures and clears its emulation and routes on a tab", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "the toolbar badges draw alike on every viewport")
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const app = await fixture()
+  try {
+    await signIn(page, runtime)
+    await newBrowserTab(page, false)
+    const opened = await agent(runtime, { action: "open", url: `${app.url}${COOKIE_PATH}` }, WAITER)
+    await agent(runtime, { action: "evaluate", tab: opened.tab, expression: `document.title='${CAPTURES_TITLE}'` }, WAITER)
+    await agent(runtime, { action: "emulate", tab: opened.tab, cpu: SLOWER_CPU }, WAITER)
+    await agent(runtime, { action: "route", tab: opened.tab, url: ROUTED_URL, block: true }, WAITER)
+    const { capture } = await agent(runtime, { action: "har", tab: opened.tab }, WAITER)
+    await chooseTab(page, (scope) => scope.getByRole("tab", { name: new RegExp(CAPTURES_TITLE) }))
+
+    const captures = page.getByRole("button", { name: "1 capture", exact: true })
+    await expect(captures).toBeVisible({ timeout: CAPTURES_SHOWN_MS })
+    await captures.click()
+    const list = page.getByTestId("browser-captures-list")
+    await expect(list.getByTestId("browser-capture")).toContainText("HAR")
+    const fetched = page.waitForEvent("download")
+    await list.getByRole("button", { name: "Download", exact: true }).click()
+    expect((await fetched).suggestedFilename()).toBe(`${capture}.har`)
+    await page.keyboard.press("Escape")
+
+    const emulating = page.getByTestId("browser-emulating")
+    await emulating.click()
+    await page.getByTestId("browser-clear-emulation").click()
+    await expect(emulating).toHaveCount(0)
+    const routes = page.getByTestId("browser-routes")
+    await routes.click()
+    await expect(page.getByTestId("browser-route")).toContainText(ROUTED_URL)
+    await page.getByTestId("browser-clear-routes").click()
+    await expect(routes).toHaveCount(0)
+    await expect(page.getByTestId("browser-owner")).toHaveText("Agent")
   } finally {
     await app.close()
   }

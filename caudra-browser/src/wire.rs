@@ -16,7 +16,7 @@ use crate::observe::Op;
 use crate::routes::RouteSummary;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 12;
+pub const STREAM_PROTOCOL_VERSION: u32 = 13;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -687,6 +687,14 @@ pub enum ClientMessage {
         incognito: bool,
     },
     CloseTab {
+        id: String,
+    },
+    /// Clears what the agent emulates on tab `id`.
+    ClearEmulation {
+        id: String,
+    },
+    /// Removes every route the agent added to tab `id`.
+    ClearRoutes {
         id: String,
     },
     SwitchTab {

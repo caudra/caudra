@@ -1,10 +1,10 @@
 {
-  "protocol": 12,
+  "protocol": 13,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 12,
+      "protocol": 13,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -368,7 +368,7 @@
     },
     {
       "type": "hello",
-      "protocol": 12,
+      "protocol": 13,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -519,6 +519,14 @@
     },
     {
       "type": "closeTab",
+      "id": "tab_github-pulls"
+    },
+    {
+      "type": "clearEmulation",
+      "id": "tab_github-pulls"
+    },
+    {
+      "type": "clearRoutes",
       "id": "tab_github-pulls"
     },
     {
@@ -1349,6 +1357,187 @@
       "framework": "Vite",
       "likelyDevServer": true,
       "cwd": "/home/user/app"
+    }
+  ],
+  "captures": [
+    {
+      "capture": "cap_000000000001",
+      "kind": "har",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "entries": 42,
+        "bodies": 0
+      }
+    },
+    {
+      "capture": "cap_000000000002",
+      "kind": "body",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "request": 7,
+        "mime": "application/json",
+        "bytes": 48213
+      }
+    },
+    {
+      "capture": "cap_000000000003",
+      "kind": "cpu",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "duration_ms": 1520.5,
+        "samples": 1200,
+        "self": [
+          {
+            "function": "render",
+            "file": "src/app.ts",
+            "line": 12,
+            "column": 4,
+            "self_ms": 320.1,
+            "total_ms": 410.2,
+            "mapped": true
+          }
+        ],
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000004",
+      "kind": "trace",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "duration_ms": 3100.0,
+        "long_tasks": {
+          "count": 3,
+          "total_ms": 410.0,
+          "top": []
+        },
+        "vitals": {
+          "fcp_ms": 820.0,
+          "lcp": {
+            "ms": 1240.5,
+            "size": 90000,
+            "type": "image",
+            "node_id": 12,
+            "element": "IMG"
+          },
+          "cls": {
+            "score": 0.012,
+            "total": 0.02,
+            "shifts": 2,
+            "top": []
+          }
+        },
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000005",
+      "kind": "heap_snapshot",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "nodes": 120000,
+        "self_bytes": 9800000,
+        "by_count": [],
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000006",
+      "kind": "heap_sampling",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "total_bytes": 2400000,
+        "samples": 310,
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000007",
+      "kind": "coverage",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "js": {
+          "files": 4,
+          "bytes": 200000,
+          "used_bytes": 80000,
+          "unused_bytes": 120000,
+          "used_pct": 40.0
+        },
+        "css": {
+          "files": 1,
+          "bytes": 10000,
+          "used_bytes": 2500,
+          "unused_bytes": 7500,
+          "used_pct": 25.0
+        },
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000008",
+      "kind": "cpu",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "recording",
+      "bytes": 0,
+      "created": 1795188198000
+    },
+    {
+      "capture": "cap_000000000009",
+      "kind": "trace",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "finishing",
+      "bytes": 0,
+      "created": 1795188198000
+    },
+    {
+      "capture": "cap_00000000000a",
+      "kind": "heap_snapshot",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "failed",
+      "reason": "the capture outgrew the space the browser keeps for captures",
+      "bytes": 0,
+      "created": 1795188198000
+    },
+    {
+      "capture": "cap_00000000000b",
+      "kind": "har",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "cancelled",
+      "reason": "the user took the tab over",
+      "bytes": 0,
+      "created": 1795188198000
     }
   ]
 }

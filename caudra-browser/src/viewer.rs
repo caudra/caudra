@@ -218,6 +218,8 @@ fn ordered(message: &ClientMessage) -> bool {
             | ClientMessage::Ping { .. }
             | ClientMessage::BlockedRequests
             | ClientMessage::CloseTab { .. }
+            | ClientMessage::ClearEmulation { .. }
+            | ClientMessage::ClearRoutes { .. }
             | ClientMessage::Screenshot { .. }
             | ClientMessage::TakeControl
             | ClientMessage::HandBack { .. }
@@ -650,10 +652,9 @@ pub(crate) async fn control(
                 send(out, &ServerMessage::BlockedRequests { tab, requests });
             }
         }
-        ClientMessage::CloseTab { id } => match (view.holding)(&id) {
-            Some(holding) => holding.close_tab(&id).await?,
-            None => return Err(BrowserError::NoTab(id)),
-        },
+        ClientMessage::CloseTab { id } => holding(view, &id)?.close_tab(&id).await?,
+        ClientMessage::ClearEmulation { id } => holding(view, &id)?.clear_emulation(&id).await?,
+        ClientMessage::ClearRoutes { id } => holding(view, &id)?.clear_routes(&id).await?,
         ClientMessage::TakeControl => {
             if let Some(session) = session {
                 browser.take_over(session.tab());
@@ -736,6 +737,11 @@ pub(crate) async fn control(
         message => return Ok(Some(message)),
     }
     Ok(None)
+}
+
+/// The running browser that holds tab `id` of `view`'s project.
+fn holding(view: &ProjectView, id: &str) -> Result<Arc<Browser>, BrowserError> {
+    (view.holding)(id).ok_or_else(|| BrowserError::NoTab(id.to_owned()))
 }
 
 /// Changes how the run that drives `session`'s tab goes on, as the user asked.

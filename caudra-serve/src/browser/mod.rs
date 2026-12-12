@@ -26,6 +26,7 @@ use axum::{Extension, Json, Router};
 use caudra_agent::tools::native::browser::{self, BrowserReach};
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply};
+use caudra_browser::capture::CaptureInfo;
 use caudra_browser::deck_export::MAX_ENCODED_DECK_BYTES;
 use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
 use caudra_browser::ports::{self, ListeningPort};
@@ -84,6 +85,10 @@ const DEVTOOLS_UI_PATH: &str = "/browser/{project}/devtools-ui/{*path}";
 const DOWNLOAD_PATH: &str = "/browser/{project}/downloads/{guid}";
 const DOWNLOAD_TICKET_PATH: &str = "/browser/{project}/downloads/{guid}/ticket";
 const GUID_PARAMETER: &str = "{guid}";
+const CAPTURES_PATH: &str = "/browser/{project}/captures";
+const CAPTURE_PATH: &str = "/browser/{project}/captures/{capture}";
+const CAPTURE_TICKET_PATH: &str = "/browser/{project}/captures/{capture}/ticket";
+const CAPTURE_PARAMETER: &str = "{capture}";
 /// A download link opens a file of the server, so it gets no script and no subresource.
 const DOWNLOAD_CSP: &str = "sandbox; default-src 'none'";
 /// DevTools runs with an opaque origin wherever it is framed, so it never reaches the device
@@ -106,6 +111,7 @@ const NO_SUCH_TAB: &str = "No such tab in this project's browser";
 pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to the roots of the link limits";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
 const NO_TICKET: &str = "This download link has expired or was never issued";
+const NO_SUCH_CAPTURE: &str = "No ready capture of this project by that id";
 pub(crate) const NOT_A_PROJECT: &str = "the session's directory is in no project";
 pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
@@ -178,6 +184,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(dom::FRAME_TICKET_PATH, post(dom::frame_ticket))
         .route(DOWNLOAD_PATH, get(download))
         .route(DOWNLOAD_TICKET_PATH, post(download_ticket))
+        .route(CAPTURES_PATH, get(captures))
+        .route(CAPTURE_TICKET_PATH, post(capture_ticket))
         .merge(profiles::routes())
 }
 
@@ -242,6 +250,7 @@ pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
         .route(dom::FRAME_PATH, get(dom::frame))
         .route(dom::RESOURCE_PATH, get(dom::resource))
         .route(DOWNLOAD_PATH, get(ticketed_download))
+        .route(CAPTURE_PATH, get(ticketed_capture))
 }
 
 fn devtools_scope(project: &str, tab: &str) -> String {
@@ -452,6 +461,82 @@ async fn ticketed_download(
         .browsers()
         .download(&project, &guid)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD))?;
+    ticketed_file(path, &download.name, &headers, closed, NO_SUCH_DOWNLOAD).await
+}
+
+/// Project `project`'s captures in every running browser, with what the ready ones found.
+async fn captures(
+    State(state): State<Arc<NodeState>>,
+    Path(project): Path<String>,
+) -> Json<Vec<CaptureInfo>> {
+    Json(state.projects.browsers().captures(&project))
+}
+
+/// Where a link fetches ready capture `capture` of project `project`, which a ticket opens.
+fn capture_scope(prefix: &str, project: &str, capture: &str) -> String {
+    let path = CAPTURE_PATH
+        .replace(PROJECT_PARAMETER, project)
+        .replace(CAPTURE_PARAMETER, capture);
+    format!("{prefix}{path}")
+}
+
+/// A ticket that fetches a ready capture for a link, or for DevTools to load a trace.
+async fn capture_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path((project, capture)): Path<(String, String)>,
+    Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
+) -> Result<Json<PlayTicketReply>, ApiError> {
+    state
+        .projects
+        .browsers()
+        .capture_file(&project, &capture)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_CAPTURE))?;
+    let scope = capture_scope(&state.frame_prefix, &project, &capture);
+    media::play_ticket_reply(&state.auth, scope, holder, selection.instance.as_deref())
+        .map(Json)
+        .map_err(|status| ApiError::new(status, NO_TICKET))
+}
+
+/// A ready capture as an attachment, as [`ticketed_download`] sends a download. Any origin may
+/// read it, since DevTools loads a trace from its sandboxed frame, whose origin is opaque: the
+/// ticket is the credential.
+async fn ticketed_capture(
+    State(state): State<Arc<NodeState>>,
+    Path((project, capture)): Path<(String, String)>,
+    Query(ticket): Query<TicketQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let closed = state
+        .auth
+        .admit_playback_ticket(
+            ticket.ticket(),
+            &capture_scope(&state.frame_prefix, &project, &capture),
+            Instant::now(),
+        )
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, NO_TICKET))?;
+    let file = state
+        .projects
+        .browsers()
+        .capture_file(&project, &capture)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_CAPTURE))?;
+    let name = format!("{}.{}", file.capture, file.kind.extension());
+    let mut response = ticketed_file(file.path, &name, &headers, closed, NO_SUCH_CAPTURE).await?;
+    response.headers_mut().insert(
+        ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static(ANY_ORIGIN),
+    );
+    Ok(response)
+}
+
+/// The file at `path` as attachment `name`, in the ranges `headers` ask for, until `closed`.
+async fn ticketed_file(
+    path: PathBuf,
+    name: &str,
+    headers: &HeaderMap,
+    closed: CancellationToken,
+    missing: &str,
+) -> Result<Response, ApiError> {
     let file = spawn_blocking(move || std::fs::File::open(path))
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
@@ -460,10 +545,10 @@ async fn ticketed_download(
         .metadata()
         .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, error))?
         .len();
-    let mut response = media::ranged(file, size, None, &headers, closed.cancelled_owned())
+    let mut response = media::ranged(file, size, None, headers, closed.cancelled_owned())
         .await
-        .map_err(|status| ApiError::new(status, NO_SUCH_DOWNLOAD))?;
-    let disposition = attachment(&download.name)
+        .map_err(|status| ApiError::new(status, missing))?;
+    let disposition = attachment(name)
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let sent = response.headers_mut();
     sent.insert(CONTENT_TYPE, HeaderValue::from_static(OCTET_STREAM));
