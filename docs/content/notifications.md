@@ -187,7 +187,9 @@ counts as Herdr.
 
 ## Focus on Windows
 
-Terminal focus reporting is not available on Windows. Caudra treats the
-terminal as unfocused so an explicit `bell` or `osc9` setting still works.
-OSC 7501 detection is currently Unix-only. On Windows, `auto` uses the legacy
-notification fallback.
+Caudra reads focus changes from the Windows console and holds back alerts
+while the window has focus. Until the console reports a change, Caudra counts
+the terminal as unfocused, so an explicit `bell` or `osc9` setting still works.
+OSC 7501 detection needs a console with virtual terminal input, such as Windows
+Terminal. In the classic console host, `auto` uses the legacy notification
+fallback.
