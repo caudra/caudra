@@ -4,6 +4,7 @@ use caudra_agent::decisions::{
     endpoint_api_key, resolve_active_decisions, resolve_decision_endpoint, stats_thresholds,
     test_decision_endpoint, use_decision_endpoint,
 };
+use caudra_agent::named_endpoints::DecisionEndpoints;
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionsConfig};
 use caudra_config::providers::{EndpointTable, ProvidersConfig};
@@ -20,7 +21,9 @@ use color_eyre::{
 };
 use serde_json::{Value, json};
 
-use super::endpoints::{EndpointKey, INVALID_HOST, active_column, endpoint_choice, render_table};
+use super::endpoints::{
+    EndpointKey, INVALID_HOST, active_column, endpoint_choice, rename, render_table,
+};
 use crate::cli::{Cli, DecisionAction};
 
 pub(super) const DECISION_LOGIN_HINT: &str = "run: caudra auth login --decision";
@@ -88,6 +91,10 @@ pub(super) fn run(action: DecisionAction, cli: &Cli) -> Result<()> {
                 probe.latency.as_millis(),
                 probe.probability
             );
+        }
+        DecisionAction::Rename { from, to } => {
+            let storage = StateDir::resolve().context("resolve state directory")?;
+            rename::<DecisionEndpoints>(&storage, &from, &to)?;
         }
         DecisionAction::Stats { feature } => {
             let config = configuration(cli)?;
