@@ -288,8 +288,7 @@ fn a_print_run_that_compacts_prints_only_its_final_answer(format: &str) {
         TOOL_USE,
     );
     call["usage"]["input_tokens"] = json!(FULL_CONTEXT);
-    let mut summary = answer(json!([{"type": "text", "text": SUMMARY}]), END_TURN);
-    summary["lane"] = json!(MODEL_SPEC);
+    let summary = answer(json!([{"type": "text", "text": SUMMARY}]), END_TURN);
     write_cassette(
         home.path(),
         &[

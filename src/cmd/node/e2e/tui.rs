@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::env;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, Permissions};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -44,8 +44,6 @@ use crate::cmd::{self, HeldToExit};
 use crate::startup::Startup;
 
 const ROLE: &str = "CAUDRA_TUI_LINK_TEST_ROLE";
-const TEST_EXE: &str = "CAUDRA_TUI_LINK_TEST_EXE";
-const TEST_NAME: &str = "CAUDRA_TUI_LINK_TEST_NAME";
 const NAMESPACE: &str = "caudra-tui-link-test";
 const MODEL: &str = "fixture/model";
 const PROMPT: &str = "fixture native tab";
@@ -67,7 +65,30 @@ const STATUS_EVENT: &str = "status";
 const OFF_CODE: u16 = 1008;
 const TIMEOUT: &str = "the native TUI link acceptance test exceeded its deadline";
 const NO_PTY: &str = "SKIP native TUI link acceptance: PTYs are unavailable";
-const BROWSER_WRAPPER: &str = "#!/bin/sh\nexport CAUDRA_TUI_LINK_TEST_ROLE=browser\nexec \"$CAUDRA_TUI_LINK_TEST_EXE\" --exact \"$CAUDRA_TUI_LINK_TEST_NAME\" --nocapture\n";
+// The viewer cannot send hello until this CDP pipe answers. Loading another copy of
+// the debug test executable here can cost the entire socket deadline under load.
+const FAKE_BROWSER: &str = r#"#!/usr/bin/env python3
+import json
+
+with open(3, 'rb') as requests, open(4, 'wb') as replies:
+    frame = bytearray()
+    while byte := requests.read(1):
+        if byte != b'\0':
+            frame.extend(byte)
+            continue
+        request = json.loads(frame)
+        frame.clear()
+        result = {}
+        if request['method'] == 'Target.getTargets':
+            result['targetInfos'] = [{
+                'targetId': 'launch-page', 'type': 'page', 'url': 'about:blank',
+                'browserContextId': 'default-context',
+            }]
+        replies.write(json.dumps({'id': request['id'], 'result': result}).encode() + b'\0')
+        replies.flush()
+        if request['method'] == 'Browser.close':
+            break
+"#;
 const TURN_LOG: &str = "turns.log";
 const TURN_START: &str = "TurnStart";
 const TURN_END: &str = "TurnEnd";
@@ -156,8 +177,6 @@ impl Tui {
         command.env("SHELL", "/bin/sh");
         command.env("LANG", "C.UTF-8");
         command.env(ROLE, role);
-        command.env(TEST_EXE, env::current_exe().unwrap());
-        command.env(TEST_NAME, name);
         for (key, value) in vars {
             command.env(key, value);
         }
@@ -415,33 +434,6 @@ fn fake_provider(runtime: &Runtime) -> String {
     format!("http://{address}/v1")
 }
 
-fn fake_browser() {
-    let mut input = BufReader::new(File::open("/dev/fd/3").unwrap());
-    let mut output = OpenOptions::new().write(true).open("/dev/fd/4").unwrap();
-    let mut frame = Vec::new();
-    while input.read_until(0, &mut frame).unwrap() != 0 {
-        frame.pop();
-        let request: Value = serde_json::from_slice(&frame).unwrap();
-        let result = if request["method"] == "Target.getTargets" {
-            json!({"targetInfos":[{
-                "targetId": "launch-page",
-                "type": "page",
-                "url": "about:blank",
-                "browserContextId": "default-context",
-            }]})
-        } else {
-            json!({})
-        };
-        let reply = json!({"id":request["id"],"result":result});
-        write!(output, "{reply}\0").unwrap();
-        output.flush().unwrap();
-        if request["method"] == "Browser.close" {
-            return;
-        }
-        frame.clear();
-    }
-}
-
 /// The id of the node the hub lists process `pid` under.
 fn node_of(hub: &Hub, pid: u32) -> Option<String> {
     hub.json(Method::GET, super::NODES_PATH, None)
@@ -559,6 +551,41 @@ fn closed(runtime: &Runtime, socket: &mut Socket, code: u16, reason: &str) {
     });
 }
 
+fn wait_for_holders(hub: &Hub, check: &Check, node: &str, pids: &[u32]) -> HashMap<u32, String> {
+    let request = Request::get(format!("{}/api/events", hub.origin()))
+        .header(AUTHORIZATION, format!("Bearer {}", hub.token))
+        .header(ORIGIN, hub.origin())
+        .body(Vec::new())
+        .unwrap();
+    let events = super::loopback_stream(check.until.saturating_duration_since(Instant::now()));
+    let mut status = BufReader::new(events.send_blocking(request).unwrap().into_body());
+    let mut line = String::new();
+    let mut event = String::new();
+    let mut holders = HashMap::new();
+    while !pids.iter().all(|pid| holders.contains_key(pid)) {
+        line.clear();
+        assert!(status.read_line(&mut line).unwrap() > 0);
+        if let Some(name) = line.strip_prefix(EVENT_FIELD) {
+            event = name.trim_end().to_owned();
+        } else if let Some(data) = line.strip_prefix(DATA_FIELD) {
+            let told: Vec<Value> = match event.as_str() {
+                SNAPSHOT_EVENT => serde_json::from_str(data).unwrap(),
+                STATUS_EVENT => vec![serde_json::from_str(data).unwrap()],
+                _ => Vec::new(),
+            };
+            for entry in told {
+                let session = entry["session"].as_str().unwrap();
+                holders.retain(|_, id| id != session);
+                if entry["node"] == node && entry["held_by"]["kind"] == TUI_ROLE {
+                    let pid = serde_json::from_value(entry["held_by"]["pid"].clone()).unwrap();
+                    holders.insert(pid, session.to_owned());
+                }
+            }
+        }
+    }
+    holders
+}
+
 #[test]
 fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     match env::var(ROLE).as_deref() {
@@ -581,7 +608,6 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
             cmd::dispatch(cli, Startup::load(), &mut HeldToExit::default()).unwrap();
             return;
         }
-        Ok("browser") => return fake_browser(),
         _ => {}
     }
     let pty = native_pty_system();
@@ -607,7 +633,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
         mkdir(&home.path().join(directory));
     }
     let browser = home.path().join("chrome-fixture");
-    fs::write(&browser, BROWSER_WRAPPER).unwrap();
+    fs::write(&browser, FAKE_BROWSER).unwrap();
     fs::set_permissions(&browser, Permissions::from_mode(PRIVATE_MODE)).unwrap();
     let provider = fake_provider(&runtime);
     let (first_config, first_cwd) =
@@ -773,43 +799,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     let hello: Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
     assert_eq!(hello["type"], "hello", "{hello}");
 
-    let request = Request::get(format!("{}/api/events", hub.origin()))
-        .header(AUTHORIZATION, format!("Bearer {}", hub.token))
-        .header(ORIGIN, hub.origin())
-        .body(Vec::new())
-        .unwrap();
-    let events = super::loopback_stream(check.until.saturating_duration_since(Instant::now()));
-    let mut status = BufReader::new(events.send_blocking(request).unwrap().into_body());
-    let mut line = String::new();
-    let mut event = String::new();
-    let mut statuses: HashMap<String, Value> = HashMap::new();
-    let held_by = |statuses: &HashMap<String, Value>, pid: u32| {
-        statuses.values().any(|entry| {
-            entry["node"] == node
-                && entry["held_by"]["kind"] == "tui"
-                && entry["held_by"]["pid"] == pid
-        })
-    };
-    while ![first.pid(), second.pid()]
-        .into_iter()
-        .all(|pid| held_by(&statuses, pid))
-    {
-        line.clear();
-        assert!(status.read_line(&mut line).unwrap() > 0);
-        if let Some(name) = line.strip_prefix(EVENT_FIELD) {
-            event = name.trim_end().to_owned();
-        } else if let Some(data) = line.strip_prefix(DATA_FIELD) {
-            let told: Vec<Value> = match event.as_str() {
-                SNAPSHOT_EVENT => serde_json::from_str(data).unwrap(),
-                STATUS_EVENT => vec![serde_json::from_str(data).unwrap()],
-                _ => Vec::new(),
-            };
-            for entry in told {
-                statuses.insert(entry["session"].as_str().unwrap().to_owned(), entry);
-            }
-        }
-    }
-    drop(status);
+    wait_for_holders(&hub, &check, &node, &[first.pid(), second.pid()]);
     first.command("/link off");
     closed(&runtime, &mut first_rpc.socket, OFF_CODE, OFF_REASON);
     check.wait("only first instance removed", || {
@@ -1236,22 +1226,8 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         &remote_cwd,
         wake.clone(),
     );
-    let remote_node = hub.until_linked();
-    for (host, shown_by) in [(&embedded, embedded.pid()), (&paired, node.pid())] {
-        check.wait("the host's reply", || {
-            host.output().contains(REPLY).then_some(())
-        });
-        check.wait("the host's session shown to the hub", || {
-            announced(&hub, shown_by).then_some(())
-        });
-    }
-    let embedded_session = check.wait("the embedded host's session stored", || {
-        session_ids(&local_state)?.into_iter().next()
-    });
-    let remote_state = StateDir::from_path(remote_state);
-    let remote_session = check.wait("the paired node's session stored", || {
-        session_ids(&remote_state)?.into_iter().next()
-    });
+    // The attacher needs the server, not the hosts' first turns. Overlap their
+    // startup so the shared deadline still covers all six attachments under load.
     let mut attacher = Tui::spawn_as(
         ATTACHER_ROLE,
         ptys.pop().unwrap(),
@@ -1260,6 +1236,25 @@ fn a_tui_attaches_detaches_and_attaches_again_to_each_kind_of_host() {
         &attacher_cwd,
         wake,
     );
+    let remote_node = hub.until_linked();
+    for host in [&embedded, &paired] {
+        check.wait("the host's reply", || {
+            host.output().contains(REPLY).then_some(())
+        });
+    }
+    check.wait("the paired node's session shown to the hub", || {
+        announced(&hub, node.pid()).then_some(())
+    });
+    // The local node's session count also includes the attacher. Only the
+    // embedded TUI's own announcement makes the hub able to route /attach.
+    let local_node = check.wait("the embedded TUI linked", || node_of(&hub, embedded.pid()));
+    let embedded_session = wait_for_holders(&hub, &check, &local_node, &[embedded.pid()])
+        .remove(&embedded.pid())
+        .unwrap();
+    let remote_state = StateDir::from_path(remote_state);
+    let remote_session = check.wait("the paired node's session stored", || {
+        session_ids(&remote_state)?.into_iter().next()
+    });
     check.wait("the attaching TUI linked and drawn", || {
         (attacher.output().contains(MODEL) && linked(&hub, attacher.pid())).then_some(())
     });
