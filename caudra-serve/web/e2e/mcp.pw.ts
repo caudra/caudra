@@ -9,7 +9,7 @@ import { promisify } from "node:util"
 import { SELF_NODE } from "../client/src/lib/node"
 import { testNodeId } from "../client/src/test/ids"
 import { authPath, mcpPath, serverPath } from "../client/src/mcp-servers/api"
-import { usedBy } from "../client/src/hub-credentials/text"
+import { usedBy } from "../client/src/hub-provider-accounts/text"
 import { EDIT, HUB_MCP_WORDS, HUB_REMOVE_DETAIL, NODES_ONLY, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, timeoutText, unlendableText } from "../client/src/mcp-servers/text"
 import { loggedSince } from "./actions"
 import { openServerPage } from "./settings"
@@ -234,7 +234,7 @@ const linkedNode = (id: string, label: string, online: boolean) => ({
 async function serveHubMcp(page: Page, holders: Set<string>) {
   const posts: { ifMatch: string | undefined; body: unknown }[] = []
   let revision = REVISION
-  const holding = (node: string, label: string, managed = true) => ({ node, label, managed, credentials: [], endpoints: [], mcp: holders.has(node) ? [{ name: "wiki", keyless: false }] : [] })
+  const holding = (node: string, label: string, managed = true) => ({ node, label, managed, provider_accounts: [], endpoints: [], mcp: holders.has(node) ? [{ name: "wiki", keyless: false }] : [] })
   const listing = () => ({ revision: String(revision), nodes: [holding(GPU, "gpu"), holding(NAS, "nas"), holding(LAB, "lab", false)] })
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [linkedNode(GPU, "gpu", true), linkedNode(NAS, "nas", false), linkedNode(LAB, "lab", true)] }))
   await page.route((url) => url.pathname === HUB_MCP, (route) => route.fulfill({
@@ -371,7 +371,7 @@ test("a server turned off for this hub goes to a node through Manage nodes, and 
   })
   await page.route((url) => url.pathname === HUB_ASSIGNMENTS, (route) => {
     const request = route.request()
-    const holding = (node: string, label: string) => ({ node, label, managed: true, credentials: [], endpoints: [], mcp: holders.has(node) ? [{ name: "wiki", keyless: true }] : [] })
+    const holding = (node: string, label: string) => ({ node, label, managed: true, provider_accounts: [], endpoints: [], mcp: holders.has(node) ? [{ name: "wiki", keyless: true }] : [] })
     const listing = () => ({ revision: String(REVISION + posts.length), nodes: [holding(GPU, "gpu"), holding(NAS, "nas")] })
     if (request.method() !== "POST") return route.fulfill({ json: listing() })
     const body = request.postDataJSON() as { changes: { resource: unknown; add: { node: string }[] }[] }

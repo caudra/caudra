@@ -183,6 +183,20 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 85.
+#[cfg(test)]
+macro_rules! provider_account_tables_downgrade {
+    () => {
+        "ALTER TABLE provider_account_health RENAME TO credential_health;\n\
+         ALTER TABLE credential_health RENAME COLUMN provider_account TO credential;\n\
+         ALTER TABLE provider_account_switches RENAME TO credential_switches;\n\
+         ALTER TABLE credential_switches RENAME COLUMN from_provider_account TO from_credential;\n\
+         ALTER TABLE credential_switches RENAME COLUMN to_provider_account TO to_credential;\n\
+         ALTER TABLE usage_ledger RENAME COLUMN provider_account TO credential;\n\
+         ALTER TABLE cache_warm_episodes RENAME COLUMN provider_account TO credential;\n"
+    };
+}
+
 /// Undoes schema 84.
 #[cfg(test)]
 macro_rules! message_control_downgrade {
@@ -257,11 +271,12 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 84 to 79, including the collection generation triggers.
+/// Undoes schemas 85 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            provider_account_tables_downgrade!(),
             efficiency_downgrade!(),
             peer_names_downgrade!(),
             memory_used_here_downgrade!(),
@@ -275,7 +290,7 @@ macro_rules! collection_generations_downgrade {
 #[cfg(test)]
 pub(crate) const COLLECTION_GENERATIONS_DOWNGRADE: &str = collection_generations_downgrade!();
 
-/// Undoes schemas 84 to 78 in a migration fixture.
+/// Undoes schemas 85 to 78 in a migration fixture.
 #[cfg(test)]
 macro_rules! memory_placement_downgrade {
     () => {
@@ -288,7 +303,7 @@ macro_rules! memory_placement_downgrade {
     };
 }
 
-/// Undoes schemas 84 to 77.
+/// Undoes schemas 85 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -725,8 +740,8 @@ macro_rules! usage_params {
             ":project": $filters.project,
             ":worktree": $filters.worktree,
             ":purpose": $filters.purpose,
-            ":credential_provider": $filters.credential.as_ref().map(|(provider, _)| provider),
-            ":credential": $filters.credential.as_ref().map(|(_, credential)| credential),
+            ":provider_account_provider": $filters.provider_account.as_ref().map(|(provider, _)| provider),
+            ":provider_account": $filters.provider_account.as_ref().map(|(_, name)| name),
             ":model_provider": $filters.model.as_ref().map(|(provider, _)| provider),
             ":model": $filters.model.as_ref().map(|(_, model)| model),
             $($key: $value,)*
@@ -737,13 +752,15 @@ macro_rules! usage_params {
 const USAGE_FILTERS: &str =
     "(:provider IS NULL OR provider = :provider) AND (:project IS NULL OR project = :project)
     AND (:worktree IS NULL OR worktree = :worktree) AND (:purpose IS NULL OR purpose = :purpose)
-    AND (:credential IS NULL OR (provider = :credential_provider AND credential = :credential))
+    AND (:provider_account IS NULL
+        OR (provider = :provider_account_provider AND provider_account = :provider_account))
     AND (:model IS NULL OR (provider = :model_provider AND model = :model))";
-const BUCKET_COLUMNS: &str = "bucket_start, provider, credential, model, cwd, purpose, ephemeral,
+const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, cwd, purpose, ephemeral,
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 84;
+const SCHEMA_VERSION: i64 = PROVIDER_ACCOUNTS_VERSION;
+const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -941,9 +958,10 @@ pub fn eager_load_limit() -> usize {
 /// the API list price for its tokens, which is a real number about a bill that
 /// never arrives, so summing the two together would overstate spend.
 ///
-/// `credential` names which of the provider's credentials answered, so spend
-/// can be split per credential. Empty means unknown: every row recorded before
-/// credentials existed, and any turn that reached no named credential.
+/// `credential`, which schema 85 renames to `provider_account`, names which of
+/// the provider's accounts answered, so spend can be split per account. Empty
+/// means unknown: every row recorded before accounts existed, and any turn that
+/// reached no named account.
 const USAGE_LEDGER_TABLE: &str = r#"
 CREATE TABLE usage_ledger (
     bucket_start   INTEGER NOT NULL,
@@ -1045,8 +1063,8 @@ DROP TABLE usage_ledger_v3;
 ALTER TABLE model_usage ADD COLUMN subscription_cost REAL;
 "#;
 
-/// Rebuilt a third time, now for the credential. No row recorded before credentials
-/// can say which one answered, so every existing row keeps the empty credential
+/// Rebuilt a third time, now for the provider account. No row recorded before
+/// accounts can say which one answered, so every existing row keeps the empty account
 /// and every existing total stays where it was. The columns are named rather
 /// than taken by position because the new one sits inside the old order.
 const USAGE_LEDGER_ADD_ACCOUNT: &str = r#"
@@ -1785,7 +1803,24 @@ const MIGRATIONS: &[Migration] = &[
         to: 84,
         sql: crate::messages::CONTROL_SCHEMA,
     },
+    Migration {
+        from: 84,
+        to: PROVIDER_ACCOUNTS_VERSION,
+        sql: PROVIDER_ACCOUNT_RENAMES,
+    },
 ];
+
+/// Schema 85: credentials are provider accounts again. Only names change, so
+/// each table and column is renamed in place.
+const PROVIDER_ACCOUNT_RENAMES: &str = "
+ALTER TABLE credential_health RENAME TO provider_account_health;
+ALTER TABLE provider_account_health RENAME COLUMN credential TO provider_account;
+ALTER TABLE credential_switches RENAME TO provider_account_switches;
+ALTER TABLE provider_account_switches RENAME COLUMN from_credential TO from_provider_account;
+ALTER TABLE provider_account_switches RENAME COLUMN to_credential TO to_provider_account;
+ALTER TABLE usage_ledger RENAME COLUMN credential TO provider_account;
+ALTER TABLE cache_warm_episodes RENAME COLUMN credential TO provider_account;
+";
 
 /// Schema 67: provider accounts are now credentials. Every table that named one
 /// is set aside here, created again from its current definition, and refilled
@@ -2197,7 +2232,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}{}{}{SPEED_SAMPLES_TABLES}{}",
+        "{SCHEMA}{usage_ledger}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}{}{}{LOCAL_SESSIONS_SCHEMA}{}{USAGE_PLACE_COLUMNS}{}{}{}{}{}{SPEED_SAMPLES_TABLES}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -2210,9 +2245,9 @@ fn full_schema() -> String {
         crate::engine_decisions::TABLE,
         crate::goal_log::TABLES,
         crate::history_search::TABLES,
-        crate::credentials::health::TABLE,
-        crate::credential_switches::TABLE,
-        crate::cache_warming::TABLES,
+        provider_account_names(crate::provider_accounts::health::TABLE_V67),
+        provider_account_names(crate::provider_account_switches::TABLE_V67),
+        provider_account_names(crate::cache_warming::TABLES),
         crate::token_calibration::TABLE,
         crate::learning::TABLES,
         crate::learning::TRANSCRIPTS,
@@ -2249,8 +2284,24 @@ fn full_schema() -> String {
             crate::efficiency::TABLES,
             crate::messages::CONTROL_SCHEMA,
         ]
-        .concat()
+        .concat(),
+        usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
     )
+}
+
+/// `sql` as schema 85's renames leave it, written as SQLite writes a rename: a
+/// renamed table's name quoted, a renamed column's bare. A fresh database
+/// creates the tables that way, since each rename parses the whole schema.
+fn provider_account_names(sql: &str) -> String {
+    sql.replace(
+        "TABLE credential_health",
+        "TABLE \"provider_account_health\"",
+    )
+    .replace(
+        "TABLE credential_switches",
+        "TABLE \"provider_account_switches\"",
+    )
+    .replace("credential", "provider_account")
 }
 
 /// What schema 71 runs: the automation rows go and the hook tables take their place.
@@ -2305,8 +2356,8 @@ const MEMORY_MIGRATION: [&str; 6] = [
 pub struct LedgerEntry<'a> {
     pub bucket_start: i64,
     pub provider: &'a str,
-    /// Empty when no named credential answered.
-    pub credential: &'a str,
+    /// Empty when no named account answered.
+    pub provider_account: &'a str,
     pub model: &'a str,
     pub cwd: &'a str,
     pub purpose: LedgerPurpose,
@@ -2394,8 +2445,8 @@ pub struct HistoryRecord<'a> {
 pub struct UsageBucket {
     pub bucket_start: i64,
     pub provider: String,
-    /// Empty when unknown, which every bucket from before credentials is.
-    pub credential: String,
+    /// Empty when unknown, which every bucket from before accounts is.
+    pub provider_account: String,
     pub model: String,
     pub cwd: String,
     /// See [`crate::usage_place::Place`].
@@ -3822,7 +3873,7 @@ impl SessionDatabase {
     pub fn usage_buckets(&self, since: Option<i64>) -> Result<Vec<UsageBucket>, SessionError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT {BUCKET_COLUMNS} FROM usage_ledger WHERE bucket_start >= ?1 \
-             ORDER BY bucket_start DESC, provider ASC, credential ASC, model ASC, cwd ASC, \
+             ORDER BY bucket_start DESC, provider ASC, provider_account ASC, model ASC, cwd ASC, \
                  purpose ASC",
         ))?;
         statement
@@ -3875,7 +3926,7 @@ impl SessionDatabase {
         Ok(UsageBucket {
             bucket_start: row.get(0)?,
             provider: row.get(1)?,
-            credential: row.get(2)?,
+            provider_account: row.get(2)?,
             model: row.get(3)?,
             cwd: row.get(4)?,
             purpose: row.get(5)?,
@@ -6106,21 +6157,21 @@ fn relocate_project_usage_on(
     }
     let buckets_merged: i64 = transaction.query_row(
         "SELECT count(*) FROM usage_ledger AS source JOIN usage_ledger AS destination \
-         USING (bucket_start, provider, credential, model, purpose, ephemeral, subscription) \
+         USING (bucket_start, provider, provider_account, model, purpose, ephemeral, subscription) \
          WHERE source.cwd = ?1 AND destination.cwd = ?2",
         params![source, destination],
         |row| row.get(0),
     )?;
     let place = usage_place::place(destination);
     let buckets_moved = transaction.execute(
-        "INSERT INTO usage_ledger (bucket_start, provider, credential, model, cwd, purpose, \
+        "INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose, \
              ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
              cost, priced_turns, unpriced_turns, project, worktree) \
-         SELECT bucket_start, provider, credential, model, ?2, purpose, ephemeral, subscription, \
+         SELECT bucket_start, provider, provider_account, model, ?2, purpose, ephemeral, subscription, \
              input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, \
              unpriced_turns, ?3, ?4 \
          FROM usage_ledger WHERE cwd = ?1 \
-         ON CONFLICT(bucket_start, provider, credential, model, cwd, purpose, ephemeral, \
+         ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral, \
              subscription) \
          DO UPDATE SET \
              input_tokens = input_tokens + excluded.input_tokens, \
@@ -7130,11 +7181,11 @@ fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), Sess
     };
     let place = usage_place::place(entry.cwd);
     connection.execute(
-        "INSERT INTO usage_ledger (bucket_start, provider, credential, model, cwd, purpose, \
+        "INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose, \
              ephemeral, subscription, input_tokens, output_tokens, cache_creation, \
              cache_read, cost, priced_turns, unpriced_turns, project, worktree) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
-         ON CONFLICT(bucket_start, provider, credential, model, cwd, purpose, ephemeral, \
+         ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral, \
              subscription) \
          DO UPDATE SET \
              input_tokens = input_tokens + excluded.input_tokens, \
@@ -7147,7 +7198,7 @@ fn insert_usage(connection: &Connection, entry: &LedgerEntry) -> Result<(), Sess
         params![
             entry.bucket_start,
             entry.provider,
-            entry.credential,
+            entry.provider_account,
             entry.model,
             entry.cwd,
             entry.purpose.storage_name(),
@@ -7611,13 +7662,13 @@ fn migrate_to_current(
             source_code_rename::rewrite_stored(&transaction)?;
         }
         if step.to == 31 {
-            transaction.execute_batch(crate::credentials::health::TABLE_V31)?;
-            transaction.execute_batch(crate::credential_switches::TABLE_V31)?;
+            transaction.execute_batch(crate::provider_accounts::health::TABLE_V31)?;
+            transaction.execute_batch(crate::provider_account_switches::TABLE_V31)?;
         }
         if step.to == 67 {
             for table in [
-                crate::credentials::health::TABLE,
-                crate::credential_switches::TABLE,
+                crate::provider_accounts::health::TABLE_V67,
+                crate::provider_account_switches::TABLE_V67,
                 USAGE_LEDGER_TABLE,
                 crate::cache_warming::EPISODES_TABLE,
                 CREDENTIAL_TABLES_REFILL,
@@ -9602,8 +9653,8 @@ mod tests {
     const EMPTY_JSON_OBJECT: &str = "{}";
     const LEDGER_PROVIDER: &str = "test/provider";
     const OTHER_LEDGER_PROVIDER: &str = "other/provider";
-    const LEDGER_CREDENTIAL: &str = "work";
-    const OTHER_LEDGER_CREDENTIAL: &str = "personal";
+    const LEDGER_PROVIDER_ACCOUNT: &str = "work";
+    const OTHER_LEDGER_PROVIDER_ACCOUNT: &str = "personal";
     const OTHER_LEDGER_MODEL: &str = "other/model";
     const REPAIR_FAILURE: &str = "injected permission repair failure";
     const OLD_REVIEW: &str = "old untyped review";
@@ -9693,6 +9744,13 @@ mod tests {
     const USAGE_PLACE_NESTED: &str = "src";
     const OLD_ROWS_PLACED: &str =
         "a row recorded before schema 69 must be placed in its project and worktree";
+    const PROVIDER_ACCOUNT_TABLES_PREVIOUS_SCHEMA: i64 = 84;
+    const PROVIDER_ACCOUNT_TABLES: [&str; 4] = [
+        "provider_account_health",
+        "provider_account_switches",
+        "usage_ledger",
+        "cache_warm_episodes",
+    ];
     const CREDENTIAL_TABLES: [&str; 4] = [
         "credential_health",
         "credential_switches",
@@ -9700,6 +9758,8 @@ mod tests {
         "cache_warm_episodes",
     ];
     const CREDENTIAL_ROWS_KEPT: &str = "renaming accounts to credentials must keep every row";
+    const PROVIDER_ACCOUNT_ROWS_KEPT: &str =
+        "renaming credentials to provider accounts and back must keep every row";
     const REMOTE_WORKSPACE_SOURCE: &str = "https://workcell.example";
     /// A managed sandbox's binding named its provider's proxy endpoint.
     const SANDBOX_WORKSPACE_SOURCE: &str = "https://sandbox.example";
@@ -10047,14 +10107,14 @@ mod tests {
     );
     const HISTORY_SEARCH_PREVIOUS_SCHEMA: i64 = 28;
     const SOURCE_CODE_PREVIOUS_SCHEMA: i64 = 29;
-    /// Followed by [`USAGE_LEDGER_BEFORE_CREDENTIALS`] in [`downgrade_credentials`].
-    const CREDENTIALS_DOWNGRADE: &str = concat!(
+    /// Followed by [`USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS`] in [`downgrade_provider_accounts`].
+    const PROVIDER_ACCOUNTS_DOWNGRADE: &str = concat!(
         bundled_scope_downgrade!(),
         "DROP TABLE shell_runs;",
         shell_durations_tables!(),
         "DROP TABLE learning_transcripts; DROP TABLE learning_edits; DROP TABLE learning_runs; DROP TABLE learning_projects; DROP TABLE token_calibration; DROP TABLE cache_hit_baseline; DROP TABLE cache_warm_episodes; DROP TABLE account_switches; DROP TABLE account_health; DROP TABLE usage_ledger;"
     );
-    const CREDENTIALS_PREVIOUS_SCHEMA: i64 = 30;
+    const PROVIDER_ACCOUNTS_PREVIOUS_SCHEMA: i64 = 30;
     const CACHE_WARMING_DOWNGRADE: &str = concat!(
         bundled_scope_downgrade!(),
         "DROP TABLE shell_runs;",
@@ -10095,8 +10155,8 @@ mod tests {
         "feature hashes cannot become readings, so schema 38 must drop every old row";
     const RETIRED_FEATURE: &str = "shell_duration";
     const KEPT_FEATURE: &str = "permission";
-    /// The ledger as schema 30 left it, keyed without the credential.
-    const USAGE_LEDGER_BEFORE_CREDENTIALS: &str = r#"
+    /// The ledger as schema 30 left it, keyed without the account.
+    const USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS: &str = r#"
 CREATE TABLE usage_ledger (
     bucket_start   INTEGER NOT NULL,
     provider       TEXT NOT NULL,
@@ -10116,8 +10176,8 @@ CREATE TABLE usage_ledger (
 ) STRICT, WITHOUT ROWID;
 "#;
     const MIGRATION_KEEPS_UNATTRIBUTED_SPEND: &str =
-        "schema 31 must carry every ledger row across with the empty credential";
-    const CREDENTIALS_SPLIT_LEDGER: &str = "two credentials on one key must keep a row each";
+        "schema 31 must carry every ledger row across with the empty account";
+    const PROVIDER_ACCOUNTS_SPLIT_LEDGER: &str = "two accounts on one key must keep a row each";
     const MIGRATION_RENAMES_SOURCE_CODE: &str =
         "schema 30 must move every stored code-graph tool name to its source-code name";
     const MIGRATION_KEEPS_RETIRED: &str = "a retired tool's rows must stay byte-identical";
@@ -12821,7 +12881,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         LedgerEntry {
             bucket_start: 0,
             provider: LEDGER_PROVIDER,
-            credential: "",
+            provider_account: "",
             model: MODEL,
             cwd,
             purpose: LedgerPurpose::Chat,
@@ -13021,7 +13081,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 ..ledger_entry(CWD)
             },
             LedgerEntry {
-                credential: LEDGER_CREDENTIAL,
+                provider_account: LEDGER_PROVIDER_ACCOUNT,
                 ..ledger_entry(CWD)
             },
             LedgerEntry {
@@ -13080,7 +13140,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 row.cwd == RELOCATION_DESTINATION
                     && row.bucket_start == source.bucket_start
                     && row.provider == source.provider
-                    && row.credential == source.credential
+                    && row.provider_account == source.provider_account
                     && row.model == source.model
                     && row.purpose == source.purpose
                     && row.ephemeral == source.ephemeral
@@ -16172,7 +16232,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 params![id],
             )
             .unwrap();
-        downgrade_credentials(&database.connection);
+        downgrade_provider_accounts(&database.connection);
         database
             .connection
             .pragma_update(None, "user_version", SOURCE_CODE_PREVIOUS_SCHEMA)
@@ -16301,20 +16361,22 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    /// Puts the credentials schema back as schema 30 left it: no health or
-    /// switch tables, and a ledger keyed without the credential.
-    fn downgrade_credentials(connection: &Connection) {
-        connection.execute_batch(CREDENTIALS_DOWNGRADE).unwrap();
+    /// Puts the provider accounts schema back as schema 30 left it: no health
+    /// or switch tables, and a ledger keyed without the account.
+    fn downgrade_provider_accounts(connection: &Connection) {
         connection
-            .execute_batch(USAGE_LEDGER_BEFORE_CREDENTIALS)
+            .execute_batch(PROVIDER_ACCOUNTS_DOWNGRADE)
+            .unwrap();
+        connection
+            .execute_batch(USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS)
             .unwrap();
     }
 
     #[test]
-    fn credentials_migrate_from_schema_thirty_keeping_spend_unattributed() {
+    fn provider_accounts_migrate_from_schema_thirty_keeping_spend_unattributed() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
-        downgrade_credentials(&database.connection);
+        downgrade_provider_accounts(&database.connection);
         database
             .connection
             .execute(
@@ -16324,7 +16386,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", CREDENTIALS_PREVIOUS_SCHEMA)
+            .pragma_update(None, "user_version", PROVIDER_ACCOUNTS_PREVIOUS_SCHEMA)
             .unwrap();
         drop(database);
 
@@ -16335,35 +16397,35 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let kept = migrated.usage_buckets(None).unwrap();
         assert_eq!(kept.len(), 1, "{MIGRATION_KEEPS_UNATTRIBUTED_SPEND}");
         assert_eq!(
-            kept[0].credential, unattributed.credential,
+            kept[0].provider_account, unattributed.provider_account,
             "{MIGRATION_KEEPS_UNATTRIBUTED_SPEND}"
         );
         assert_eq!(
             kept[0].cost, LEDGER_COST,
             "{MIGRATION_KEEPS_UNATTRIBUTED_SPEND}"
         );
-        for credential in [LEDGER_CREDENTIAL, OTHER_LEDGER_CREDENTIAL] {
+        for provider_account in [LEDGER_PROVIDER_ACCOUNT, OTHER_LEDGER_PROVIDER_ACCOUNT] {
             migrated
                 .record_usage(&LedgerEntry {
-                    credential,
+                    provider_account,
                     ..ledger_entry(CWD)
                 })
                 .unwrap();
         }
-        let credentials: Vec<String> = migrated
+        let provider_accounts: Vec<String> = migrated
             .usage_buckets(None)
             .unwrap()
             .into_iter()
-            .map(|bucket| bucket.credential)
+            .map(|bucket| bucket.provider_account)
             .collect();
         assert_eq!(
-            credentials,
+            provider_accounts,
             [
-                unattributed.credential,
-                OTHER_LEDGER_CREDENTIAL,
-                LEDGER_CREDENTIAL
+                unattributed.provider_account,
+                OTHER_LEDGER_PROVIDER_ACCOUNT,
+                LEDGER_PROVIDER_ACCOUNT
             ],
-            "{CREDENTIALS_SPLIT_LEDGER}"
+            "{PROVIDER_ACCOUNTS_SPLIT_LEDGER}"
         );
         let (_fresh_temp, fresh_state) = state_dir();
         let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
@@ -17366,9 +17428,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                     STATE_SCOPE_GLOBAL,
                     NODE_SELECTIONS_KEY,
                     LEDGER_PROVIDER,
-                    format!("hub:{LEGACY_NODE}/{LEDGER_CREDENTIAL}"),
+                    format!("hub:{LEGACY_NODE}/{LEDGER_PROVIDER_ACCOUNT}"),
                     OTHER_LEDGER_PROVIDER,
-                    OTHER_LEDGER_CREDENTIAL
+                    OTHER_LEDGER_PROVIDER_ACCOUNT
                 ],
             )
             .unwrap();
@@ -17411,8 +17473,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(
             selections,
             json!({
-                LEDGER_PROVIDER: format!("hub:{NODE_ID}/{LEDGER_CREDENTIAL}"),
-                OTHER_LEDGER_PROVIDER: OTHER_LEDGER_CREDENTIAL,
+                LEDGER_PROVIDER: format!("hub:{NODE_ID}/{LEDGER_PROVIDER_ACCOUNT}"),
+                OTHER_LEDGER_PROVIDER: OTHER_LEDGER_PROVIDER_ACCOUNT,
             })
         );
     }
@@ -17423,7 +17485,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let db = SessionDatabase::open_state(&state).unwrap();
         let fresh = schema_objects(&db);
         db.connection
-            .execute_batch(message_control_downgrade!())
+            .execute_batch(concat!(
+                provider_account_tables_downgrade!(),
+                message_control_downgrade!()
+            ))
             .unwrap();
         db.connection.execute_batch(
             "INSERT INTO messages (sender_route, message_id, kind, topic, sender_session,
@@ -17453,6 +17518,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                provider_account_tables_downgrade!(),
                 efficiency_downgrade!(),
                 peer_names_downgrade!(),
                 memory_used_here_downgrade!()
@@ -17490,7 +17556,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let db = SessionDatabase::open_state(&state).unwrap();
         let fresh = schema_objects(&db);
         db.connection
-            .execute_batch(efficiency_downgrade!())
+            .execute_batch(concat!(
+                provider_account_tables_downgrade!(),
+                efficiency_downgrade!()
+            ))
             .unwrap();
         db.connection
             .pragma_update(None, "user_version", EFFICIENCY_PREVIOUS_SCHEMA)
@@ -19209,7 +19278,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .unwrap();
         old.execute_batch("VACUUM").unwrap();
         old.execute_batch(&format!(
-            "{SCHEMA}{USAGE_LEDGER_BEFORE_CREDENTIALS}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}"
+            "{SCHEMA}{USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}"
         ))
         .unwrap();
         old.pragma_update(None, "application_id", APPLICATION_ID)
@@ -19405,7 +19474,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .execute_batch(SESSIONS_BEFORE_WORKSPACE_BINDING)
             .unwrap();
         connection
-            .execute_batch(USAGE_LEDGER_BEFORE_CREDENTIALS)
+            .execute_batch(USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS)
             .unwrap();
         connection
             .pragma_update(None, "application_id", APPLICATION_ID)
@@ -19431,7 +19500,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .execute_batch(SESSIONS_BEFORE_WORKSPACE_BINDING)
             .unwrap();
         connection
-            .execute_batch(USAGE_LEDGER_BEFORE_CREDENTIALS)
+            .execute_batch(USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS)
             .unwrap();
         connection.execute_batch(WORKFLOW_TABLES).unwrap();
         connection
@@ -19533,10 +19602,19 @@ CREATE TABLE subagent_history_items (
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
                     .replace(crate::token_calibration::TABLE, "")
-                    .replace(crate::cache_warming::TABLES, "")
-                    .replace(crate::credential_switches::TABLE, "")
-                    .replace(crate::credentials::health::TABLE, "")
-                    .replace(USAGE_LEDGER_TABLE, USAGE_LEDGER_BEFORE_CREDENTIALS)
+                    .replace(&provider_account_names(crate::cache_warming::TABLES), "")
+                    .replace(
+                        &provider_account_names(crate::provider_account_switches::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(crate::provider_accounts::health::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(USAGE_LEDGER_TABLE),
+                        USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS,
+                    )
                     .replace(SESSION_PURPOSE_USAGE_TABLE, "")
                     .replace(crate::engine_decisions::TABLE, "")
                     .replace(crate::history_search::TABLES, "")
@@ -19685,10 +19763,19 @@ CREATE TABLE subagents (
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
                     .replace(crate::token_calibration::TABLE, "")
-                    .replace(crate::cache_warming::TABLES, "")
-                    .replace(crate::credential_switches::TABLE, "")
-                    .replace(crate::credentials::health::TABLE, "")
-                    .replace(USAGE_LEDGER_TABLE, USAGE_LEDGER_BEFORE_CREDENTIALS)
+                    .replace(&provider_account_names(crate::cache_warming::TABLES), "")
+                    .replace(
+                        &provider_account_names(crate::provider_account_switches::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(crate::provider_accounts::health::TABLE_V67),
+                        "",
+                    )
+                    .replace(
+                        &provider_account_names(USAGE_LEDGER_TABLE),
+                        USAGE_LEDGER_BEFORE_PROVIDER_ACCOUNTS,
+                    )
                     .replace(SESSION_PURPOSE_USAGE_TABLE, "")
                     .replace(crate::engine_decisions::TABLE, "")
                     .replace(crate::history_search::TABLES, "")
@@ -20667,24 +20754,24 @@ CREATE TABLE subagents (
             .unwrap()
     }
 
-    #[test]
-    fn credential_tables_migrate_from_sixty_six_keeping_their_rows() {
-        let (_temp, state) = state_dir();
-        let mut database = SessionDatabase::open_state(&state).unwrap();
+    /// One row in each table that names a provider account, in a fresh
+    /// database.
+    fn seed_provider_account_rows(state: &StateDir) -> SessionDatabase {
+        let mut database = SessionDatabase::open_state(state).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
         let session_id = session.id.as_bytes().to_vec();
         database
             .connection
             .execute_batch(
-                "INSERT INTO credential_health VALUES ('anthropic', 'work', '[]', 7, 'spent', 1);
-                 INSERT INTO usage_ledger (bucket_start, provider, credential, model, cwd, purpose,
+                "INSERT INTO provider_account_health VALUES ('anthropic', 'work', '[]', 7, 'spent', 1);
+                 INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose,
                      ephemeral, subscription, input_tokens, output_tokens, cache_creation,
                      cache_read, cost, priced_turns, unpriced_turns, project, worktree)
                      VALUES (0, 'anthropic', 'work', 'model', '/project', 'chat', 0, 1, 1, 2, 3,
                      4, 0.5, 1, 0, '/project', '/project');
                  INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider,
-                     credential, model, cwd, started_at, ended_at, prompt_tokens, warms,
+                     provider_account, model, cwd, started_at, ended_at, prompt_tokens, warms,
                      input_tokens, cache_read, cache_creation, warm_cost, subscription, outcome,
                      saved_tokens, saved_cost, stop_reason, project, worktree)
                      VALUES ('s', 'main', 'real', 'auto', 'anthropic', 'work', 'model',
@@ -20695,12 +20782,60 @@ CREATE TABLE subagents (
         database
             .connection
             .execute(
-                "INSERT INTO credential_switches VALUES (?1, 1, 2, 3, 'anthropic', 'personal', \
-                 'work', 'spent')",
+                "INSERT INTO provider_account_switches VALUES (?1, 1, 2, 3, 'anthropic', \
+                 'personal', 'work', 'spent')",
                 params![session_id],
             )
             .unwrap();
-        let before = CREDENTIAL_TABLES.map(|table| table_rows(&database.connection, table));
+        database
+    }
+
+    #[test]
+    fn provider_account_tables_migrate_from_the_previous_schema_keeping_their_rows() {
+        let (_temp, state) = state_dir();
+        let database = seed_provider_account_rows(&state);
+        let before = PROVIDER_ACCOUNT_TABLES.map(|table| table_rows(&database.connection, table));
+        database
+            .connection
+            .execute_batch(provider_account_tables_downgrade!())
+            .unwrap();
+        assert_eq!(
+            CREDENTIAL_TABLES.map(|table| table_rows(&database.connection, table)),
+            before,
+            "{PROVIDER_ACCOUNT_ROWS_KEPT}"
+        );
+        database
+            .connection
+            .pragma_update(
+                None,
+                "user_version",
+                PROVIDER_ACCOUNT_TABLES_PREVIOUS_SCHEMA,
+            )
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        assert_eq!(
+            PROVIDER_ACCOUNT_TABLES.map(|table| table_rows(&migrated.connection, table)),
+            before,
+            "{PROVIDER_ACCOUNT_ROWS_KEPT}"
+        );
+    }
+
+    #[test]
+    fn credential_tables_migrate_from_sixty_six_keeping_their_rows() {
+        let (_temp, state) = state_dir();
+        let database = seed_provider_account_rows(&state);
+        let before = PROVIDER_ACCOUNT_TABLES.map(|table| table_rows(&database.connection, table));
         database
             .connection
             .execute_batch(concat!(
@@ -20733,7 +20868,7 @@ CREATE TABLE subagents (
             "{MIGRATED_MATCHES_FRESH}"
         );
         assert_eq!(
-            CREDENTIAL_TABLES.map(|table| table_rows(&migrated.connection, table)),
+            PROVIDER_ACCOUNT_TABLES.map(|table| table_rows(&migrated.connection, table)),
             before,
             "{CREDENTIAL_ROWS_KEPT}"
         );
@@ -20760,7 +20895,7 @@ CREATE TABLE subagents (
                          duration_ms, tokens, latency)
                          VALUES (0, 'shell', 'native', '{cwd}', 'ok', 1, 1, 1, x'');
                      INSERT INTO cache_warm_episodes (session_id, agent, kind, mode, provider,
-                         credential, model, cwd, started_at, ended_at, prompt_tokens, warms,
+                         provider_account, model, cwd, started_at, ended_at, prompt_tokens, warms,
                          input_tokens, cache_read, cache_creation, warm_cost, subscription,
                          outcome, saved_tokens, saved_cost, stop_reason)
                          VALUES ('s', 'main', 'real', 'auto', 'anthropic', '', 'model', '{cwd}',

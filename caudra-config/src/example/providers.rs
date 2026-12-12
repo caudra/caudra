@@ -3,9 +3,9 @@ use crate::embeddings::EmbeddingEndpoint;
 use crate::files;
 use crate::images::ImageEndpoint;
 use crate::providers::{
-    BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, CredentialDef, GlobalSwitchingDef, ModelDef,
-    ModelFields, OverrideFields, PROVIDERS_VERSION, PURPOSE_FIELDS, ProviderDef, ProviderOverride,
-    SWITCHING_KEY, SwitchingDef,
+    BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, GlobalSwitchingDef, ModelDef, ModelFields,
+    OverrideFields, PROVIDERS_VERSION, PURPOSE_FIELDS, ProviderAccountDef, ProviderDef,
+    ProviderOverride, SWITCHING_KEY, SwitchingDef,
 };
 
 use super::{Document, Header, RECORDS_USAGE, Table, code_list, global_location, preamble};
@@ -15,7 +15,7 @@ pub const PURPOSES: &str = "my-provider.purposes";
 pub const MODEL_DEFAULTS: &str = "my-provider.model_defaults";
 pub const MODELS: &str = "my-provider.models";
 pub const SWITCHING: &str = "my-provider.switching";
-pub const CREDENTIALS: &str = "my-provider.credentials";
+pub const ACCOUNTS: &str = "my-provider.accounts";
 pub const UPSTREAM: &str = "aperture.overrides.llmserver";
 pub const DECISION_ENDPOINT: &str = "decisions.my-endpoint";
 pub const EMBEDDING_ENDPOINT: &str = "embeddings.my-embeddings";
@@ -30,11 +30,11 @@ const MODEL_DEFAULTS_ABOUT: &str = "Model keys for every model of my-provider, i
 const MODELS_ABOUT: &str = "One model my-provider serves, so repeat the table for each model. A key \
      it leaves out comes from [my-provider.model_defaults], then from discovery, and then from the \
      default shown.";
-const SWITCHING_ABOUT: &str = "When Auto moves a session from one credential of my-provider to \
-     another. It applies once the provider has two or more credentials and its selection is Auto.";
-const CREDENTIALS_ABOUT: &str = "One credential to sign in to my-provider with, so repeat the table for \
-     each credential. The first entry has the highest priority. Credentials saved by `caudra auth login` \
-     that no entry lists come after these. A slug whose table holds only credentials and switching, \
+const SWITCHING_ABOUT: &str = "When Auto moves a session from one account of my-provider to \
+     another. It applies once the provider has two or more accounts and its selection is Auto.";
+const ACCOUNTS_ABOUT: &str = "One account to sign in to my-provider with, so repeat the table for \
+     each account. The first entry has the highest priority. Accounts saved by `caudra auth login` \
+     that no entry lists come after these. A slug whose table holds only accounts and switching, \
      such as a built-in one, stays the provider it was.";
 const UPSTREAM_ABOUT: &str = "Aperture routes the models of upstream providers as \
      `aperture/UPSTREAM/MODEL`. Each [aperture.overrides.UPSTREAM] table overrides the models of \
@@ -78,10 +78,10 @@ pub fn document() -> Document {
             Table::of(Header::Record(SWITCHING.into()), SwitchingDef::FIELDS)
                 .about(SWITCHING_ABOUT),
             Table::of(
-                Header::RecordArray(CREDENTIALS.into()),
-                CredentialDef::FIELDS,
+                Header::RecordArray(ACCOUNTS.into()),
+                ProviderAccountDef::FIELDS,
             )
-            .about(CREDENTIALS_ABOUT),
+            .about(ACCOUNTS_ABOUT),
             Table::of(
                 Header::Record(UPSTREAM.into()),
                 OverrideFields::FIELDS
@@ -132,7 +132,7 @@ mod tests {
     use serde::Serialize;
 
     use super::{
-        CREDENTIALS, DECISION_ENDPOINT, EMBEDDING_ENDPOINT, IMAGE_ENDPOINT, MODEL_DEFAULTS, MODELS,
+        ACCOUNTS, DECISION_ENDPOINT, EMBEDDING_ENDPOINT, IMAGE_ENDPOINT, MODEL_DEFAULTS, MODELS,
         PROVIDER, PROVIDER_ORDER, PURPOSES, SWITCHING, UPSTREAM, document,
     };
     use crate::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionProtocol};
@@ -140,13 +140,13 @@ mod tests {
     use crate::example::Render;
     use crate::images::{ImageEndpoint, ImageEndpointDef, ImageWire};
     use crate::providers::{
-        CredentialDef, GlobalSwitchingDef, ModelDef, ModelFields, ModelPurpose, OverrideFields,
-        Protocol, ProviderDef, ProviderOverride, ProvidersConfig, PurposeModels, QuotaWindowName,
-        SwitchStrategy, SwitchingDef,
+        GlobalSwitchingDef, ModelDef, ModelFields, ModelPurpose, OverrideFields, Protocol,
+        ProviderAccountDef, ProviderDef, ProviderOverride, ProvidersConfig, PurposeModels,
+        QuotaWindowName, SwitchStrategy, SwitchingDef,
     };
 
     const TEXT: &str = "text";
-    const CREDENTIAL_NAME: &str = "personal";
+    const ACCOUNT_NAME: &str = "personal";
     const SWITCH_BELOW: u8 = 1;
     const PREFER_BELOW: u8 = 2;
     const NUMBER: u32 = 1;
@@ -264,8 +264,8 @@ mod tests {
             prefer_below: PREFER_BELOW,
             windows: Some(vec![QuotaWindowName::Weekly]),
         };
-        let credential = CredentialDef {
-            name: CREDENTIAL_NAME.into(),
+        let provider_account = ProviderAccountDef {
+            name: ACCOUNT_NAME.into(),
             api_key_env: Some(TEXT.into()),
             fallback: true,
             lend_only: true,
@@ -285,7 +285,7 @@ mod tests {
             purposes: HashMap::from([(ModelPurpose::Fast, prefixes)]),
             models: vec![model.clone()],
             switching: Some(switching.clone()),
-            credentials: vec![credential.clone()],
+            accounts: vec![provider_account.clone()],
         };
         let upstream = ProviderOverride {
             default: override_fields(),
@@ -320,7 +320,7 @@ mod tests {
         assert_eq!(names(MODEL_DEFAULTS), keys(model_fields()));
         assert_eq!(names(MODELS), keys(model));
         assert_eq!(names(SWITCHING), keys(switching));
-        assert_eq!(names(CREDENTIALS), keys(credential));
+        assert_eq!(names(ACCOUNTS), keys(provider_account));
         assert_eq!(names(UPSTREAM), keys(upstream));
         assert_eq!(names(DECISION_ENDPOINT), keys(endpoint));
         assert_eq!(names(EMBEDDING_ENDPOINT), keys(embedding_endpoint));

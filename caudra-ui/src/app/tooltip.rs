@@ -207,10 +207,10 @@ mod tests {
     };
     use super::{ChordTopic, TIP_DOCS, TIP_PLAN, TIP_TASKS};
     use crate::app::{App, Msg};
-    use crate::components::credentials_modal;
     use crate::components::docs_link::DocsTopic;
     use crate::components::input::CLICK_OR_PRESS;
     use crate::components::keybindings::{key as kb, leader};
+    use crate::components::providers_modal;
     use crate::components::queue_panel::{
         QueueAction, QueueHit, QueueHitTarget, TIP_SEPARATE, TIP_TOGETHER,
     };
@@ -632,7 +632,7 @@ mod tests {
         assert!(row_of(&rows, CLICK_OR_PRESS).is_some(), "{SHOWN}");
     }
 
-    const CREDENTIALS_FOOTER_HINT: &str = "Enter use";
+    const PROVIDERS_FOOTER_HINT: &str = "Enter use";
     const USAGE_HEADLINE_FIELD: &str = "base in";
     /// Enough of a tip's opening to find it on screen before the box wraps it.
     const TIP_OPENING_CHARS: usize = 12;
@@ -646,9 +646,9 @@ mod tests {
         Rect::new(x as u16, y as u16, 1, 1)
     }
 
-    fn credentials_footer_hint(app: &mut App) -> Rect {
-        app.credentials_modal.open(credentials_modal::tests::pool());
-        drawn(app, CREDENTIALS_FOOTER_HINT)
+    fn providers_footer_hint(app: &mut App) -> Rect {
+        app.providers_modal.open(providers_modal::tests::pool());
+        drawn(app, PROVIDERS_FOOTER_HINT)
     }
 
     fn usage_headline_field(app: &mut App) -> Rect {
@@ -656,7 +656,7 @@ mod tests {
         drawn(app, USAGE_HEADLINE_FIELD)
     }
 
-    #[test_case(credentials_footer_hint ; "credentials_footer")]
+    #[test_case(providers_footer_hint ; "providers_footer")]
     #[test_case(usage_headline_field ; "usage_body")]
     fn a_modal_explains_what_the_pointer_rests_on(open: fn(&mut App) -> Rect) {
         let mut app = app_without_splash();

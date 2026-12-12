@@ -39,7 +39,7 @@ const SHADOW: &str = "shadow";
 const REQUEST: &str = "request";
 const CONTROLLER: &str = "controller";
 const PROVIDER: &str = "anthropic";
-const CREDENTIAL: &str = "work";
+const PROVIDER_ACCOUNT: &str = "work";
 const FIRST_REFUSAL: &str = "first";
 const SECOND_REFUSAL: &str = "second";
 const PIN_URL: &str = "https://localhost/link";
@@ -291,7 +291,7 @@ impl Lending {
 fn lending() -> Message {
     Message::HubLending {
         tenure: None,
-        credentials: Vec::new(),
+        provider_accounts: Vec::new(),
         providers: Vec::new(),
         endpoints: Vec::new(),
         mcp: Vec::new(),
@@ -302,9 +302,9 @@ fn lending() -> Message {
 fn lease_request(request: &Locator) -> Message {
     Message::LeaseRequest {
         request: request.clone(),
-        resource: LeaseResource::Credential,
+        resource: LeaseResource::ProviderAccount,
         provider: PROVIDER.to_owned(),
-        credential: CREDENTIAL.to_owned(),
+        name: PROVIDER_ACCOUNT.to_owned(),
         rejected: None,
         definition: None,
     }
@@ -414,9 +414,9 @@ async fn a_tui_that_cannot_hear_a_withdrawal_loses_its_link(withdrawal: Withdraw
         Withdrawal::Revoked => lending.relay.heard(
             &lending.hub,
             &Message::LeaseRevoked {
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider: PROVIDER.to_owned(),
-                credential: CREDENTIAL.to_owned(),
+                name: PROVIDER_ACCOUNT.to_owned(),
             },
         ),
         Withdrawal::Unlinked => drop(relayed),

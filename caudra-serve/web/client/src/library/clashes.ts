@@ -1,4 +1,4 @@
-import { eachAtMost, NODES_AT_ONCE } from "@/credentials/fleet"
+import { eachAtMost, NODES_AT_ONCE } from "@/provider-accounts/fleet"
 import { KIND_OF_HUB, type HubLibraryReply, type LibraryKind, type LibraryReply } from "@/library/api"
 import { NAME_IN_BATCH, NAME_IN_TARGET, nameProblem, REPLACED_TWICE, REPLACE_OTHER_KIND, RUN_STOPPED, type RunOutcome } from "@/library/text"
 

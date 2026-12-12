@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test"
 
 import type { TargetRow } from "@/bulk/apply"
-import { NODES_AT_ONCE } from "@/credentials/fleet"
+import { NODES_AT_ONCE } from "@/provider-accounts/fleet"
 import { rowsOf, withSelf } from "@/headless/use-hub-assignments"
 import { entriesByKind } from "@/headless/use-hub-library"
 import { checkTarget, copyTo, copyToEach, type CopyResult } from "@/headless/use-library-copy"
 import { hubSource, nodeSource, sentFiles } from "@/headless/use-library-editor"
 import { entryMatches, libraryRefusal } from "@/headless/use-node-library"
-import type { AssignmentsReply } from "@/hub-credentials/api"
+import type { AssignmentsReply } from "@/hub-provider-accounts/api"
 import { libraryClient, LIBRARY_WRITE_OPERATION, type LibraryClient, type LibraryReply, type SentFile } from "@/library/api"
 import { COPY_STOPPED, INVALID_ENTRY_NAME, INVALID_PATH, INVALID_PROFILE_NAME, nameProblem, NO_LIBRARY_WRITE, PATH_TAKEN, renamedFrontmatter, STALE_ENTRY } from "@/library/text"
 import { Refused } from "@/lib/api"
@@ -107,7 +107,7 @@ test("the hub library's entries group by kind, by name", () => {
 test("a node holds a library entry by id, and the hub rides in the change as self", () => {
   const reply: AssignmentsReply = {
     revision: "3",
-    nodes: [{ node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [], library: ["lib_1"] }, { node: NAS, label: "nas", managed: true, credentials: [], endpoints: [] }],
+    nodes: [{ node: GPU, label: "gpu", managed: true, provider_accounts: [], endpoints: [], library: ["lib_1"] }, { node: NAS, label: "nas", managed: true, provider_accounts: [], endpoints: [] }],
     hub_library: [],
   }
   const resource = { kind: "skill", id: "lib_1" } as const

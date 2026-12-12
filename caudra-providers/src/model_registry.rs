@@ -21,18 +21,14 @@ use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use caudra_config::providers::ModelPurpose;
-use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
-use caudra_storage::{StateClass, StateDir, StorageError};
+use caudra_storage::model::PURPOSES;
+use caudra_storage::state::{self, SCOPE_GLOBAL};
+use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Deserializer, Serialize};
 use tracing::warn;
 
 use crate::model::ModelInfo;
 use crate::providers::local::OllamaModelInfo;
-
-const PURPOSES: StateKey = StateKey {
-    name: "model.purposes",
-    class: StateClass::Persistent,
-};
 
 static REGISTRY: OnceLock<RwLock<ModelRegistry>> = OnceLock::new();
 

@@ -8,7 +8,7 @@ import { testNodeId } from "@/test/ids"
 const field = (name: string, applies_to: ProviderField["applies_to"] = "both"): ProviderField => ({ name, applies_to, type: "string", default: "", description: "", choices: [], min: null, max: null, secret: false })
 const schema: ProviderSchema = { provider: [field("protocol", "custom"), field("api_key"), field("display_name")], model: [field("context_window"), field("supports_pdf", "custom"), field("reasoning_options", "custom")], model_entry: [field("id")], purposes: [field("best")] }
 const definition: NonNullable<Provider["definition"]> = { display_name: "Gateway", protocol: "openai", base_url: null, api_key_env: null, default_model: null, discover_models: false, purposes: { best: "large" }, model_defaults: { context_window: 1234, supports_pdf: true }, models: [{ id: "large", supports_pdf: false }] }
-const entry: Provider = { slug: "gateway", kind: "custom", definition, display_name: "Gateway", hub: null, written: true, references: [], toml: null, problems: [], api_key: "unset", saved_credentials: false }
+const entry: Provider = { slug: "gateway", kind: "custom", definition, display_name: "Gateway", hub: null, written: true, references: [], toml: null, problems: [], api_key: "unset", saved_provider_accounts: false }
 
 test("rows inherit only absent fields and never write a displayed default into the row", () => {
   const draft = fromDefinition(definition)
@@ -95,7 +95,7 @@ test.each([
 })
 
 test("saved credentials require consent for this origin even with a replacement key", () => {
-  const loaded = { ...entry, saved_credentials: true }
+  const loaded = { ...entry, saved_provider_accounts: true }
   const draft = fromDefinition(definition)
   draft.fields.base_url = "https://new.example/v2"
   expect(originReview(loaded, { ...draft, key: "replacement" }).blocked).toBe(true)

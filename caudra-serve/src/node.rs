@@ -40,12 +40,12 @@ use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require
 use crate::compression::compressed;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
-    HubCredentialsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
+    HubProviderAccountsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
     PolicyAdmission, RoutingRefusal, Selection, TuiSessions,
 };
-use crate::manage::credentials::Credentials;
 use crate::manage::mcp::McpSignIns;
 use crate::manage::models::ModelTests;
+use crate::manage::provider_accounts::ProviderAccountPools;
 use crate::manage::speed::SpeedFits;
 use crate::manage::{self, Managers};
 use crate::projects::{
@@ -426,7 +426,7 @@ pub(crate) struct NodeState {
     pub diffs: Arc<Diffs>,
     pub pages: workbench::page::Pages,
     pub merges: Arc<Merges>,
-    pub credentials: Arc<Credentials>,
+    pub provider_accounts: Arc<ProviderAccountPools>,
     /// The global `caudra.toml` its settings edit, `None` without a
     /// configuration directory.
     pub config_path: Option<PathBuf>,
@@ -440,7 +440,7 @@ pub(crate) struct NodeState {
     pub mcp_sign_ins: McpSignIns,
     /// What the hub lends its nodes, told each time its own global
     /// `mcp.toml` changes here. `None` on a node that lends nothing.
-    pub hub_lending: Option<Arc<HubCredentialsStore>>,
+    pub hub_lending: Option<Arc<HubProviderAccountsStore>>,
     /// The links of the hub this node is, which an edit of a provider it
     /// lends checks with. Weak, as the links hold the hub's own node.
     pub hub_links: Option<Weak<LinkHub>>,

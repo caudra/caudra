@@ -25,7 +25,7 @@ use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MCP_FILE, MCP_FORMA
 use caudra_config::migration::{self, ConfigFormat, ReadError};
 use caudra_config::toml_document::set_value;
 use caudra_config::{global_config_dir, is_valid_server_name};
-use caudra_providers::credentials::hub::{LentMcp, lent_mcp};
+use caudra_providers::provider_accounts::hub::{LentMcp, lent_mcp};
 
 const SERVERS_KEY: &str = "mcp";
 const ENABLED_KEY: &str = "enabled";
@@ -1104,7 +1104,7 @@ mod tests {
         SERVER_FIELDS, STDIO_FIELDS,
     };
     use caudra_config::migration::{MigrationError, Stamp};
-    use caudra_providers::credentials::hub::{LentMcpAuth, LentMcpServer};
+    use caudra_providers::provider_accounts::hub::{LentMcpAuth, LentMcpServer};
     use serde_json::Value;
     use test_case::test_case;
 

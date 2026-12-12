@@ -18,15 +18,15 @@ use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
 use caudra_config::{Feature, FeatureFlags, LinkService, is_disableable_tool, valid_tool_names};
-use caudra_providers::credentials::parse_credential_override;
+use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
-use caudra_storage::credentials::{CredentialName, CredentialSelection};
 use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{
     MAX_ATTEMPTS, MAX_BACKLOG, MAX_COMMISSION_PAGE, MAX_CONCURRENCY, WorkState, check_request_key,
 };
+use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::version::UpdateChannel;
@@ -133,14 +133,14 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub model: Option<String>,
 
-    /// Use one provider credential for this run only, never saved: PROVIDER:NAME or PROVIDER:auto. Repeat for more providers. CAUDRA_CREDENTIAL takes the same list, comma-separated, and this flag wins over it
+    /// Use one provider account for this run only, never saved: PROVIDER:NAME or PROVIDER:auto. Repeat for more providers. CAUDRA_ACCOUNT takes the same list, comma-separated, and this flag wins over it
     #[arg(
-        long = "credential",
+        long = "account",
         value_name = "PROVIDER:NAME",
-        value_parser = parse_credential_override,
+        value_parser = parse_provider_account_override,
         global = true
     )]
-    pub credentials: Vec<(String, CredentialSelection)>,
+    pub provider_accounts: Vec<(String, ProviderAccountSelection)>,
 
     /// Include full turn-by-turn messages in --print output
     #[arg(long)]
@@ -1612,7 +1612,7 @@ pub enum LinkAction {
     },
     /// Hand management of this machine to a paired hub, or stop every hub
     /// managing it. The managing hub can list this machine's provider
-    /// credentials, check their quota, and change which one it uses. The
+    /// accounts, check their quota, and change which one it uses. The
     /// others still reach its sessions, files, and terminals
     Manage {
         /// The hub's id or label, as caudra link list prints it
@@ -2195,11 +2195,11 @@ pub enum AuthAction {
         /// GitHub Enterprise hostname for copilot-enterprise (e.g. company or company.ghe.com)
         #[arg(long, requires = "provider")]
         hostname: Option<String>,
-        /// Name to save the credential under. Without it, a terminal asks whether to add a
-        /// credential or update an existing one. A new login is named after who it signs in as,
+        /// Name to save the account under. Without it, a terminal asks whether to add an
+        /// account or update an existing one. A new login is named after who it signs in as,
         /// and a login under a name already stored refreshes it.
         #[arg(long, requires = "provider")]
-        name: Option<CredentialName>,
+        name: Option<ProviderAccountName>,
         /// Set up a decision model endpoint instead of a chat provider
         #[arg(long, conflicts_with_all = ["method", "hostname", "name"])]
         decision: bool,
@@ -2210,15 +2210,15 @@ pub enum AuthAction {
         #[arg(long, conflicts_with_all = ["method", "hostname", "name", "decision", "image"])]
         embedding: bool,
     },
-    /// Sign out of a provider credential, or remove a decision or embedding endpoint or image key
+    /// Sign out of a provider account, or remove a decision or embedding endpoint or image key
     Logout {
         /// Provider slug (e.g. openai, xai), with --decision or --embedding an endpoint name,
         /// or with --image an image backend
         provider: String,
-        /// Credential to sign out of. May be left out when the provider has one.
+        /// Account to sign out of. May be left out when the provider has one.
         #[arg(conflicts_with_all = ["decision", "image", "embedding"])]
-        name: Option<CredentialName>,
-        /// Sign out of every credential of the provider
+        name: Option<ProviderAccountName>,
+        /// Sign out of every account of the provider
         #[arg(long, conflicts_with_all = ["name", "decision", "image", "embedding"])]
         all: bool,
         /// Remove a decision endpoint: its stored key and its providers.toml table
@@ -2231,25 +2231,25 @@ pub enum AuthAction {
         #[arg(long, conflicts_with_all = ["decision", "image"])]
         embedding: bool,
     },
-    /// Show every provider's credentials, the one in use, and their quota
+    /// Show every provider's accounts, the one in use, and their quota
     Status {
         /// Ask each subscription for its quota first, rather than showing the latest readings
         #[arg(long)]
         refresh: bool,
     },
-    /// Choose the credential a provider uses, or `auto` to let switching choose
+    /// Choose the account a provider uses, or `auto` to let switching choose
     Use {
         /// Provider slug (e.g. anthropic, openai)
         provider: String,
-        /// Credential name, or `auto`
-        credential: CredentialSelection,
+        /// Account name, or `auto`
+        provider_account: ProviderAccountSelection,
     },
-    /// Rename a provider credential
+    /// Rename a provider account
     Rename {
         /// Provider slug (e.g. anthropic, openai)
         provider: String,
-        from: CredentialName,
-        to: CredentialName,
+        from: ProviderAccountName,
+        to: ProviderAccountName,
     },
 }
 
@@ -2332,8 +2332,8 @@ mod tests {
     const GROUP_NAME: &str = "reviewers";
     const GROUP_TOPIC: &str = "ci.*";
     const WORK_NAME: &str = "steady-maple-wren";
-    const WORK_CREDENTIAL: &str = "work";
-    const CREDENTIAL_LOGOUT_NOT_PARSED: &str = "expected a credential logout";
+    const WORK_PROVIDER_ACCOUNT: &str = "work";
+    const PROVIDER_ACCOUNT_LOGOUT_NOT_PARSED: &str = "expected an account logout";
     const MESSAGING_LAUNCH_FLAGS: [&str; 4] = ["name", "topics", "groups", "receive_broadcasts"];
     const AGENT_ALIAS: &str = "builder";
     const AGENT_CWD: &str = "/tmp/builder";
@@ -3525,10 +3525,10 @@ mod tests {
         ));
     }
 
-    #[test_case(&["caudra", "auth", "logout", "anthropic", "work"], Some(WORK_CREDENTIAL), false; "named")]
-    #[test_case(&["caudra", "auth", "logout", "anthropic", "--all"], None, true; "every_credential")]
+    #[test_case(&["caudra", "auth", "logout", "anthropic", "work"], Some(WORK_PROVIDER_ACCOUNT), false; "named")]
+    #[test_case(&["caudra", "auth", "logout", "anthropic", "--all"], None, true; "every_provider_account")]
     #[test_case(&["caudra", "auth", "logout", "anthropic"], None, false; "the_only_one")]
-    fn credential_logout_parses(args: &[&str], name: Option<&str>, every: bool) {
+    fn provider_account_logout_parses(args: &[&str], name: Option<&str>, every: bool) {
         let cli = Cli::try_parse_from(args).unwrap();
         let Some(Command::Auth {
             action:
@@ -3542,10 +3542,10 @@ mod tests {
                 },
         }) = cli.command
         else {
-            panic!("{CREDENTIAL_LOGOUT_NOT_PARSED}");
+            panic!("{PROVIDER_ACCOUNT_LOGOUT_NOT_PARSED}");
         };
         assert_eq!(provider, "anthropic");
-        assert_eq!(parsed.as_ref().map(CredentialName::as_str), name);
+        assert_eq!(parsed.as_ref().map(ProviderAccountName::as_str), name);
         assert_eq!(all, every);
     }
 
@@ -3560,25 +3560,26 @@ mod tests {
     #[test_case(&["caudra", "auth", "login", "openai", "--embedding", "--method", "api-key"]; "login_embedding_and_method")]
     #[test_case(&["caudra", "auth", "logout", "jina", "work", "--embedding"]; "logout_name_and_embedding")]
     #[test_case(&["caudra", "auth", "logout", "jina", "--embedding", "--decision"]; "logout_embedding_and_decision")]
-    fn credential_flags_conflict(args: &[&str]) {
+    fn provider_account_flags_conflict(args: &[&str]) {
         assert_eq!(
             Cli::try_parse_from(args).err().map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
         );
     }
 
-    #[test_case("auto", CredentialSelection::Auto; "auto")]
-    #[test_case(WORK_CREDENTIAL, CredentialSelection::Pinned(CredentialName::new(WORK_CREDENTIAL).unwrap()); "pinned")]
-    fn auth_use_parses(credential: &str, expected: CredentialSelection) {
-        let cli = Cli::try_parse_from(["caudra", "auth", "use", "anthropic", credential]).unwrap();
+    #[test_case("auto", ProviderAccountSelection::Auto; "auto")]
+    #[test_case(WORK_PROVIDER_ACCOUNT, ProviderAccountSelection::Pinned(ProviderAccountName::new(WORK_PROVIDER_ACCOUNT).unwrap()); "pinned")]
+    fn auth_use_parses(provider_account: &str, expected: ProviderAccountSelection) {
+        let cli =
+            Cli::try_parse_from(["caudra", "auth", "use", "anthropic", provider_account]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Auth { action: AuthAction::Use { credential: parsed, .. } }) if parsed == expected
+            Some(Command::Auth { action: AuthAction::Use { provider_account: parsed, .. } }) if parsed == expected
         ));
     }
 
     #[test]
-    fn an_invalid_credential_name_is_refused() {
+    fn an_invalid_provider_account_name_is_refused() {
         assert_eq!(
             Cli::try_parse_from(["caudra", "auth", "rename", "anthropic", "work", "no/slash"])
                 .err()

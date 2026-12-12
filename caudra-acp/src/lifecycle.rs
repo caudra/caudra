@@ -1752,7 +1752,7 @@ fn resolve_prompt_profile(
 }
 
 /// `_meta.caudra.model` on a `session/new`, so a session opens on the model
-/// its client chose rather than on the default, which may have no credential.
+/// its client chose rather than on the default, which may have no provider account.
 pub(crate) fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result<Model, AcpError> {
     let Some(requested) = meta
         .and_then(|meta| meta.get(META_NAMESPACE))
@@ -1769,10 +1769,10 @@ pub(crate) fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result
     Model::from_spec(spec).map_err(|error| invalid_params(&error))
 }
 
-/// Refuses a start whose model no credential can serve before anything is
+/// Refuses a start whose model no provider account can serve before anything is
 /// started for it, so the client is asked to sign in up front rather than
 /// failing the first prompt. A tab that hands over its model is never refused: the session
-/// runs on that model's provider, whatever credential `model` would need.
+/// runs on that model's provider, whatever provider account `model` would need.
 pub(crate) async fn require_credentials(ctx: &StartContext, model: &Model) -> Result<(), AcpError> {
     if ctx
         .tab
@@ -1781,9 +1781,9 @@ pub(crate) async fn require_credentials(ctx: &StartContext, model: &Model) -> Re
     {
         return Ok(());
     }
-    let credentials = Arc::clone(&ctx.params.credentials);
+    let provider_accounts = Arc::clone(&ctx.params.provider_accounts);
     let model = model.clone();
-    smol::unblock(move || credentials.check(&model))
+    smol::unblock(move || provider_accounts.check(&model))
         .await
         .map_err(|text| auth_required(&text))
 }

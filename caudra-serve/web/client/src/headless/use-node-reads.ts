@@ -1,13 +1,13 @@
 import { useContext, useEffect, useRef, useState } from "react"
 
-import { credentialsSources, NODES_AT_ONCE, type CredentialsSource } from "@/credentials/fleet"
+import { providerAccountsSources, NODES_AT_ONCE, type ProviderAccountsSource } from "@/provider-accounts/fleet"
 import type { NodeId } from "@/lib/node"
 import { hubName, listedNodes, StoreContext, type AppState } from "@/store"
 
 const POLL_MS = 60_000
 export const OFFLINE = "Offline."
 
-export type NodeRead<Row, Params> = (state: AppState, source: CredentialsSource, params: Params, signal: AbortSignal) => Promise<Row>
+export type NodeRead<Row, Params> = (state: AppState, source: ProviderAccountsSource, params: Params, signal: AbortSignal) => Promise<Row>
 
 /** Reads every node the server lists, or only `only`, a few at a time, and again each minute while `active`. A
  * change of `params`, which must survive JSON, starts over. `read` answers each node, its failure included. */
@@ -24,11 +24,11 @@ export function useNodeReads<Row extends { node: NodeId }, Params>(only: NodeId 
     const cancel = new AbortController()
     const pending = new Map<NodeId, AbortController>()
     const rows = new Map<NodeId, Row>()
-    let sources: CredentialsSource[] = []
-    let waiting: CredentialsSource[] = []
+    let sources: ProviderAccountsSource[] = []
+    let waiting: ProviderAccountsSource[] = []
     let timer: ReturnType<typeof setTimeout>
     const publish = () => setNodes(sources.flatMap(({ node }) => rows.get(node) ?? []))
-    async function readOne(source: CredentialsSource) {
+    async function readOne(source: ProviderAccountsSource) {
       const request = new AbortController()
       pending.set(source.node, request)
       const row = await read(store.getState(), source, asked, request.signal)
@@ -52,7 +52,7 @@ export function useNodeReads<Row extends { node: NodeId }, Params>(only: NodeId 
       await store.getState().refreshNodes(cancel.signal)
       if (cancel.signal.aborted) return
       const state = store.getState()
-      const next = credentialsSources(hubName(state), listedNodes(state), OFFLINE).filter(({ node }) => !only || node === only)
+      const next = providerAccountsSources(hubName(state), listedNodes(state), OFFLINE).filter(({ node }) => !only || node === only)
       for (const old of sources) {
         if (next.some((s) => s.node === old.node && s.label === old.label && s.skipped === old.skipped)) continue
         pending.get(old.node)?.abort()

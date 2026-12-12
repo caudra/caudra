@@ -25,7 +25,7 @@ use caudra_link::identity::random_id;
 use caudra_link::{
     HubPin, HubTrust, Invitation, LinkError, Management, NodeIdentity, PublicIdentity, TrustState,
 };
-use caudra_providers::credentials::hub::{HubLeases, install_hub_leases};
+use caudra_providers::provider_accounts::hub::{HubLeases, install_hub_leases};
 use caudra_storage::StateDir;
 use caudra_storage::backups::back_up_link;
 use caudra_storage::id::{Node as NodeKind, canonical_id};
@@ -64,9 +64,9 @@ use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
-use crate::manage::credentials::{self, Credentials};
 use crate::manage::library;
 use crate::manage::mcp::McpSignIns;
+use crate::manage::provider_accounts::{self, ProviderAccountPools};
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::node_instance::NodeClaim;
 use crate::projects::Changing;
@@ -108,7 +108,7 @@ const MANAGING: &str = "manages this machine";
 const OPERATIONAL: &str = "does not manage this machine";
 const NO_MANAGE: &str = "may not manage this machine (--no-manage)";
 const MANAGES_LINE: &str =
-    "It manages this machine: its owner may change this machine's settings and credentials.";
+    "It manages this machine: its owner may change this machine's settings and provider accounts.";
 const NOT_MANAGING_LINE: &str =
     "It does not manage this machine. Hand it management with caudra link manage.";
 const NO_MANAGE_LINE: &str = "It may not manage this machine.";
@@ -794,7 +794,7 @@ impl LinkedProcess {
             diffs: Arc::default(),
             pages: Default::default(),
             merges: Arc::default(),
-            credentials: Arc::new(Credentials::new(credentials::registry())),
+            provider_accounts: Arc::new(ProviderAccountPools::new(provider_accounts::registry())),
             config_path: caudra_config::global_config_path(),
             managers: Some(store.managers()),
             limits,

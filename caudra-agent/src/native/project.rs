@@ -14,8 +14,8 @@ use caudra_config::InboundPolicy;
 use caudra_config::decisions::FeatureMode;
 use caudra_hooks::event::WorkOutcome;
 use caudra_hooks::snapshot::HookEvent;
-use caudra_providers::credentials::{
-    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
+use caudra_providers::provider_accounts::{
+    ProviderAccountExhaustion, ProviderAccountSwitch, Reroute, RoutedProviderAccount,
 };
 use caudra_providers::{
     AutopilotOrigin, Billing, DocumentSource, HistoryItem, HookEventOrigin, ImageSource,
@@ -195,9 +195,9 @@ carried!(
     McpHelper,
     McpInteraction,
     HookEvent,
-    RoutedCredential,
-    CredentialSwitch,
-    CredentialExhaustion,
+    RoutedProviderAccount,
+    ProviderAccountSwitch,
+    ProviderAccountExhaustion,
     Reroute,
     LearnedNotice,
     UnrecordedCall,

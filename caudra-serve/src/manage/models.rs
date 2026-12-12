@@ -34,7 +34,7 @@ use caudra_config::migration::MigrationError;
 use caudra_config::named_endpoint::Destination;
 use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError};
 use caudra_config::settings::Applies;
-use caudra_providers::credentials::hub::lent_endpoints;
+use caudra_providers::provider_accounts::hub::lent_endpoints;
 use caudra_storage::StateDir;
 use caudra_storage::active_endpoint::EndpointSelection;
 use futures_lite::future;
@@ -1168,7 +1168,7 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
         ProvidersFileError::Read { .. }
         | ProvidersFileError::File(_)
         | ProvidersFileError::Render(_)
-        | ProvidersFileError::Credentials(_) => {
+        | ProvidersFileError::ProviderAccounts(_) => {
             tracing::error!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1199,10 +1199,10 @@ mod tests {
     use caudra_config::embeddings::EmbeddingEndpoint;
     use caudra_config::named_endpoint::ModelClass;
     use caudra_providers::AgentError;
-    use caudra_providers::credentials::hub::{
+    use caudra_providers::provider_accounts::hub::{
         HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
     };
-    use caudra_storage::credentials::{CredentialName, StoredCredentialHealth};
+    use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccountHealth};
 
     use super::*;
     use crate::precondition::REVISION_REQUIRED_KIND;
@@ -1886,7 +1886,7 @@ mod tests {
             Vec::new()
         }
 
-        fn held(&self, _: &str, _: &str, _: &CredentialName) -> Option<Lease> {
+        fn held(&self, _: &str, _: &str, _: &ProviderAccountName) -> Option<Lease> {
             None
         }
 
@@ -1894,7 +1894,7 @@ mod tests {
             &self,
             hub: &str,
             _: &str,
-            _: &CredentialName,
+            _: &ProviderAccountName,
             _: Option<&str>,
         ) -> Result<Lease, AgentError> {
             Err(AgentError::Config {
@@ -1902,7 +1902,14 @@ mod tests {
             })
         }
 
-        fn report_quota(&self, _: &str, _: &str, _: &CredentialName, _: &StoredCredentialHealth) {}
+        fn report_quota(
+            &self,
+            _: &str,
+            _: &str,
+            _: &ProviderAccountName,
+            _: &StoredProviderAccountHealth,
+        ) {
+        }
 
         fn lent_endpoints(&self) -> LentEndpoints {
             let lending = *self.lending.lock().unwrap_or_else(PoisonError::into_inner);

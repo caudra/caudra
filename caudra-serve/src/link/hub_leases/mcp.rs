@@ -20,14 +20,14 @@ use caudra_link::control::{
     header_value_takes,
 };
 use caudra_link::identity::{Locator, random_id};
-use caudra_providers::credentials::hub::{
+use caudra_providers::provider_accounts::hub::{
     LentMcp, LentMcpAuth, LentMcpCredential, LentMcpRefusal, LentMcpServer, RefusedMcp,
 };
 use caudra_storage::auth::now_millis;
 use tokio::sync::watch;
 
 use super::{FileStamp, HubLeases, LEASE_TERM, LEASE_TIMEOUT, Leasing, millis};
-use crate::link::hub_credentials::LEASE_SIGNED_OUT;
+use crate::link::hub_provider_accounts::LEASE_SIGNED_OUT;
 
 /// Parts [`LentMcpServer::definition`]: the tenure, then the digest.
 const LEND_SEPARATOR: char = '/';
@@ -363,7 +363,7 @@ impl HubLeases {
             request,
             resource: LeaseResource::McpServer,
             provider: String::new(),
-            credential: server.to_owned(),
+            name: server.to_owned(),
             rejected,
             definition: Some(definition),
         });
@@ -576,7 +576,7 @@ mod tests {
         HUB_MCP_VERSION, HubMcpAuth, HubMcpServer, LeaseGrant, LeasedSecret,
     };
     use caudra_link::identity::random_id;
-    use caudra_providers::credentials::hub::LentMcpCredential;
+    use caudra_providers::provider_accounts::hub::LentMcpCredential;
     use test_case::test_case;
 
     use super::super::millis;

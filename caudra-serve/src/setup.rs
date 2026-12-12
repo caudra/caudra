@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{Json, extract::State};
-use caudra_providers::{credentials::require_credential, model::Model};
+use caudra_providers::{model::Model, provider_accounts::require_provider_account};
 use http::StatusCode;
 use serde::Serialize;
 use tokio::task;
@@ -32,7 +32,7 @@ pub(crate) async fn read(State(state): State<Arc<AppState>>) -> Result<Json<Setu
     task::spawn_blocking(move || {
         let model = match resolve() {
             Ok(model) => {
-                let reason = require_credential(&model.provider)
+                let reason = require_provider_account(&model.provider)
                     .err()
                     .map(|error| error.user_message());
                 Readiness {

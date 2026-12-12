@@ -24,9 +24,9 @@ description: "Every TOML config file in full, with each key commented out and de
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
 # rules for tools and MCP servers), mcp.toml (MCP servers), providers.toml
-# (model providers, their models, and their credentials), init.lua (Lua code
-# that sets up plugins), .env (environment variables, such as API keys, for any
-# the environment does not set), commands/ (custom slash commands, one Markdown
+# (model providers, their models, and their accounts), init.lua (Lua code that
+# sets up plugins), .env (environment variables, such as API keys, for any the
+# environment does not set), commands/ (custom slash commands, one Markdown
 # file each). `caudra config files` shows where each one lives, and
 # `caudra config example FILE` prints the reference of a TOML file.
 #
@@ -2053,7 +2053,7 @@ version = 2
 
 ## providers.toml
 
-[`providers.toml`](/docs/providers/#providers-toml) holds model providers, their models, and their credentials. Download this reference as [providers.example.toml](/docs/providers.example.toml).
+[`providers.toml`](/docs/providers/#providers-toml) holds model providers, their models, and their accounts. Download this reference as [providers.example.toml](/docs/providers.example.toml).
 
 ```toml
 # Every providers.toml setting. Each one is commented out, so this file changes
@@ -2073,7 +2073,7 @@ version = 2
 #
 # Full reference: https://caudra.ai/docs/providers/#providers-toml
 
-version = 4
+version = 5
 
 # [my-provider]
 # Each top-level table is one provider, named by its slug. A new slug, such as
@@ -2085,7 +2085,7 @@ version = 4
 # these model keys: `context_window`, `max_output_tokens`. In an environment
 # variable name, `<SLUG>` is the slug in capitals with `_` for `-`.
 
-# The name pickers and auth status show.
+# The provider's name in model pickers, usage, quotas, accounts and sign-in.
 # Type: string. Default: the built-in name, or the slug.
 # display_name = <string>
 
@@ -2299,26 +2299,24 @@ version = 4
 # pricing_fast_output = <float>
 
 # [my-provider.switching]
-# When Auto moves a session from one credential of my-provider to another. It
-# applies once the provider has two or more credentials and its selection is
-# Auto.
+# When Auto moves a session from one account of my-provider to another. It
+# applies once the provider has two or more accounts and its selection is Auto.
 
-# How Auto picks a credential. `drain` takes the credential whose quota resets
+# How Auto picks an account. `drain` takes the account whose quota resets
 # soonest, so quota that would expire gets used first. `ordered` takes the
-# first usable credential in `credentials` order and returns to it after its
-# quota resets. `paced` takes the credential furthest ahead of its quota
-# schedule.
+# first usable account in `accounts` order and returns to it after its quota
+# resets. `paced` takes the account furthest ahead of its quota schedule.
 # Type: string.
 # strategy = "drain"
 
 # The quota left in a watched window, in percent, below which a session moves
-# to another credential at its next request, even when that loses a warm prompt
+# to another account at its next request, even when that loses a warm prompt
 # cache. It has to be lower than `prefer_below`.
 # Type: integer, 0 to 99.
 # switch_below = 5
 
 # The quota left in a watched window, in percent, below which a session moves
-# to another credential once its prompt cache is cold anyway, such as in a new
+# to another account once its prompt cache is cold anyway, such as in a new
 # session or after compaction.
 # Type: integer, 1 to 100.
 # prefer_below = 20
@@ -2327,32 +2325,32 @@ version = 4
 # Type: string[]. Default: every window the provider reports for the model.
 # windows = <string[]>
 
-# [[my-provider.credentials]]
-# One credential to sign in to my-provider with, so repeat the table for each
-# credential. The first entry has the highest priority. Credentials saved by
+# [[my-provider.accounts]]
+# One account to sign in to my-provider with, so repeat the table for each
+# account. The first entry has the highest priority. Accounts saved by
 # `caudra auth login` that no entry lists come after these. A slug whose table
-# holds only credentials and switching, such as a built-in one, stays the
-# provider it was.
+# holds only accounts and switching, such as a built-in one, stays the provider
+# it was.
 
-# The credential name, which `caudra auth login --name` saves a credential
-# under and `caudra auth use` selects. It takes lowercase letters, digits, `-`,
-# and `_`, and `auto` is reserved.
+# The account name, which `caudra auth login --name` saves an account under and
+# `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`,
+# and `auto` is reserved.
 # Type: string. Required.
 # name = "personal"
 
-# The environment variable that holds this credential's API key. Leave it out
-# to use the credential `caudra auth login` saved.
+# The environment variable that holds this account's API key. Leave it out to
+# use the key `caudra auth login` saved.
 # Type: string. Default: unset.
 # api_key_env = <string>
 
-# Let Auto move a subscription session onto this pay-per-token credential,
-# which it does only when every subscription is spent. A subscription
-# credential ignores it.
+# Let Auto move a subscription session onto this pay-per-token account, which
+# it does only when every subscription is spent. A subscription account ignores
+# it.
 # Type: bool.
 # fallback = false
 
-# Keep this credential out of this machine's own sessions. Caudra still stores
-# it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub
+# Keep this account out of this machine's own sessions. Caudra still stores it,
+# keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub
 # assigns it to. It cannot be pinned.
 # Type: bool.
 # lend_only = false
@@ -2522,7 +2520,7 @@ version = 4
 
 # The provider slugs Auto may move a conversation across, in the order it tries
 # them, when every subscription of the conversation's provider is spent or
-# running low. The conversation moves to a subscription credential of the next
+# running low. The conversation moves to a subscription account of the next
 # provider with quota left, on a model of the same size, and comes back once
 # its own provider has quota again. Leave the table out to keep every
 # conversation on its provider.

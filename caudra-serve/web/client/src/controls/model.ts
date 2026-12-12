@@ -70,7 +70,7 @@ export function choiceName(option: SelectOption): string {
   return option.currentValue
 }
 
-export const modelDetail = (model: ModelCatalog["models"][number]) => `${model.provider} · ${model.contextWindow.toLocaleString()} context`
+export const modelDetail = (model: ModelCatalog["models"][number]) => `${model.providerName ?? model.provider} · ${model.contextWindow.toLocaleString()} context`
 
 /** The values of the session's select option `id`, flattened out of their groups. */
 export function optionChoices(options: SessionConfigOption[], id: string): { value: string; name: string }[] {

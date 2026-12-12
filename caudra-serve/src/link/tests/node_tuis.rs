@@ -26,7 +26,7 @@ use caudra_link::{
     Acceptor, Acting, Channel, ChannelKind, CloseCode, Link, LinkError, LinkOptions, NodeIdentity,
     OpenHeader, Session,
 };
-use caudra_providers::credentials::hub::{HubLeases as _, Lease};
+use caudra_providers::provider_accounts::hub::{HubLeases as _, Lease};
 use caudra_storage::StateDir;
 use caudra_storage::auth::OAuthTokens;
 use caudra_storage::id::{NodeId, SessionId};
@@ -44,7 +44,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use super::headless::{StopOnDrop, parts, run, state_dir};
-use super::hub_credentials::{
+use super::hub_provider_accounts::{
     ACCESS, SUBSCRIPTION_PROVIDER, etag, put, read, vault, work, work_name,
 };
 use super::mail::{

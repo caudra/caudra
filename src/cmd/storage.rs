@@ -1197,7 +1197,7 @@ mod tests {
         UsageBucket {
             bucket_start,
             provider: provider.into(),
-            credential: String::new(),
+            provider_account: String::new(),
             model: model.into(),
             cwd: cwd.into(),
             project: cwd.into(),

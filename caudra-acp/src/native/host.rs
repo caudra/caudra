@@ -1527,7 +1527,7 @@ impl HostRpc {
     fn spend(&self, spend: WireClientSpend) -> Result<Pending, WireControlError> {
         let WireClientSpend {
             provider,
-            credential,
+            provider_account,
             model,
             usage,
             cost,
@@ -1549,7 +1549,7 @@ impl HostRpc {
             .request(
                 SessionCommand::ClientSpend(Box::new(ClientSpend {
                     provider,
-                    credential,
+                    provider_account,
                     model,
                     purpose: LedgerPurpose::Extract,
                     usage,
@@ -1992,7 +1992,7 @@ mod tests {
             Kind::ClientSpend => Row::Remote(Op::ClientSpend {
                 spend: WireClientSpend {
                     provider: TASK.into(),
-                    credential: None,
+                    provider_account: None,
                     model: OFFLINE_SPEC.into(),
                     usage: TokenUsage::default(),
                     cost: Some(0.0),

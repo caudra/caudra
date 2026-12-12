@@ -166,7 +166,7 @@ pub struct FinishedRequest<'a> {
     pub model: &'a Arc<Model>,
     pub fast: bool,
     pub billing: Billing,
-    pub credential: Option<String>,
+    pub provider_account: Option<String>,
     pub warm: Option<Warmable>,
     pub events: &'a EventSender,
 }
@@ -403,7 +403,7 @@ struct Episode {
     prompt: u64,
     model: Arc<Model>,
     fast: bool,
-    credential: Option<String>,
+    provider_account: Option<String>,
     billing: Billing,
     prices: Prices,
     ttl: Duration,
@@ -443,7 +443,7 @@ struct Shot {
     model: Arc<Model>,
     fast: bool,
     billing: Billing,
-    credential: Option<String>,
+    provider_account: Option<String>,
     prompt: u64,
     phase: &'static str,
     events: EventSender,
@@ -688,7 +688,7 @@ impl Inner {
             Warmable::Handle(handle) => (None, handle.ttl()),
             Warmable::Shadow(ttl) => (None, ttl),
         };
-        let routed = handle.as_ref().and_then(|handle| handle.credential());
+        let routed = handle.as_ref().and_then(|handle| handle.provider_account());
         state.episodes_armed += 1;
         Some(Episode {
             id: state.episodes_armed,
@@ -704,10 +704,10 @@ impl Inner {
             prompt,
             model: Arc::clone(request.model),
             fast: request.fast,
-            credential: routed
-                .map(|credential| credential.name.clone())
-                .or(request.credential),
-            billing: routed.map_or(request.billing, |credential| credential.billing),
+            provider_account: routed
+                .map(|provider_account| provider_account.name.clone())
+                .or(request.provider_account),
+            billing: routed.map_or(request.billing, |provider_account| provider_account.billing),
             prices,
             ttl,
             settled: None,
@@ -797,7 +797,7 @@ impl Inner {
             model: Arc::clone(&episode.model),
             fast: episode.fast,
             billing: episode.billing,
-            credential: episode.credential.clone(),
+            provider_account: episode.provider_account.clone(),
             prompt: episode.prompt,
             phase: episode.phase(),
             events: episode.events.clone(),
@@ -843,7 +843,7 @@ impl Inner {
             agent = self.agent(),
             provider = %shot.model.provider,
             model = %shot.model.id,
-            credential = shot.credential.as_deref().unwrap_or_default(),
+            provider_account = shot.provider_account.as_deref().unwrap_or_default(),
             phase = shot.phase,
             age_ms = u64::try_from(shot.fired.as_millis()).unwrap_or(u64::MAX),
             prompt_tokens = shot.prompt,
@@ -865,7 +865,7 @@ impl Inner {
             provider: shot.model.provider.to_string(),
             model: shot.model.id.clone(),
             purpose: LedgerPurpose::CacheWarm,
-            credential: shot.credential.clone(),
+            provider_account: shot.provider_account.clone(),
         });
         if self.context.subagent.is_none() {
             state.spend.push(WarmSpend {
@@ -991,7 +991,7 @@ impl Inner {
             kind,
             mode: mode.as_str().to_owned(),
             provider: episode.model.provider.to_string(),
-            credential: episode.credential.clone().unwrap_or_default(),
+            provider_account: episode.provider_account.clone().unwrap_or_default(),
             model: episode.model.id.clone(),
             cwd: self.context.cwd.clone(),
             started_at: episode.started_ms,
@@ -1073,7 +1073,7 @@ impl Records {
                 kind = episode.kind.as_str(),
                 mode = %episode.mode,
                 provider = %episode.provider,
-                credential = %episode.credential,
+                provider_account = %episode.provider_account,
                 model = %episode.model,
                 gap_ms = episode.gap_ms,
                 prompt_tokens = episode.prompt_tokens,
@@ -1328,7 +1328,7 @@ mod tests {
                 model: &self.model,
                 fast: false,
                 billing: Billing::Api,
-                credential: None,
+                provider_account: None,
                 warm: Some(warm),
                 events: &self.events,
             });

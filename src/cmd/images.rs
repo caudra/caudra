@@ -9,7 +9,7 @@ use caudra_providers::images::ImageBackend;
 use caudra_storage::StateDir;
 use caudra_storage::auth::{delete_image_credentials, save_image_credentials};
 
-use super::credentials::read_key;
+use super::provider_accounts::read_key;
 use super::subcmd::prompt_line;
 
 const MENU_HEADING: &str = "Image backends:";

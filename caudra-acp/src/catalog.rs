@@ -3,7 +3,9 @@ use std::ops::Not;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::Error as AcpError;
+use caudra_config::providers::ProvidersConfig;
 use caudra_providers::model::Model;
+use caudra_providers::provider::provider_display_name;
 use caudra_storage::StateDir;
 use caudra_storage::model::{read_favorites, set_favorite};
 use serde::{Deserialize, Serialize};
@@ -36,6 +38,7 @@ pub(crate) struct CatalogModel {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) provider: String,
+    pub(crate) provider_name: String,
     pub(crate) context_window: u32,
     /// The `effort` option's values on this model, empty when it cannot reason.
     pub(crate) efforts: Vec<String>,
@@ -62,15 +65,16 @@ impl ModelCatalog {
     pub(crate) fn new(specs: &[String], default: &Model, favorites: &[String]) -> Self {
         let default_model = default.spec();
         let listed = specs.contains(&default_model);
+        let providers = ProvidersConfig::load();
         let mut catalog = Self {
             models: (!listed)
-                .then(|| CatalogModel::of(default))
+                .then(|| CatalogModel::of(default, &providers))
                 .into_iter()
                 .chain(
                     specs
                         .iter()
                         .filter_map(|spec| Model::from_spec(spec).ok())
-                        .map(|model| CatalogModel::of(&model)),
+                        .map(|model| CatalogModel::of(&model, &providers)),
                 )
                 .collect(),
             default_model,
@@ -176,12 +180,13 @@ fn merge(specs: &mut Vec<String>, batch: impl IntoIterator<Item = String>) -> bo
 }
 
 impl CatalogModel {
-    fn of(model: &Model) -> Self {
+    fn of(model: &Model, providers: &ProvidersConfig) -> Self {
         let id = model.spec();
         let (provider, name) = split_spec(&id);
         Self {
             name: name.to_owned(),
             provider: provider.to_owned(),
+            provider_name: provider_display_name(provider, providers),
             context_window: model.context_window,
             efforts: effort_levels(model)
                 .iter()
@@ -200,10 +205,10 @@ impl Server {
         if !self.model_specs.begin_read() {
             return;
         }
-        let credentials = Arc::clone(&self.params.credentials);
+        let provider_accounts = Arc::clone(&self.params.provider_accounts);
         let events = self.events.clone();
         smol::spawn(async move {
-            let specs = smol::unblock(move || credentials.model_specs()).await;
+            let specs = smol::unblock(move || provider_accounts.model_specs()).await;
             if let Some(events) = events.upgrade() {
                 let _ = events.send(Incoming::ModelsRead(specs));
             }
@@ -458,6 +463,7 @@ mod tests {
         assert_eq!(entry["id"], FAST_SPEC);
         let (provider, name) = split_spec(FAST_SPEC);
         assert_eq!(entry["provider"], provider);
+        assert_eq!(entry["providerName"], model.provider_display_name());
         assert_eq!(entry["name"], name);
         assert_eq!(entry["contextWindow"], model.context_window);
         assert_eq!(entry["fast"], true);
@@ -506,13 +512,13 @@ mod tests {
         assert!(test.frames.is_empty());
     }
 
-    /// The read is held inside the credentials, so a read on the server's loop
+    /// The read is held inside the provider accounts, so a read on the server's loop
     /// would hang the test before the other session's answer.
     #[test]
     fn a_held_read_holds_only_what_needs_the_models() {
         let mut test = TestServer::with_session();
         test.server.model_specs = ModelSpecs::default();
-        let release = test.credentials.hold_models();
+        let release = test.provider_accounts.hold_models();
         let (other, other_frames) = test.connect();
 
         test.server.server.handle_message(

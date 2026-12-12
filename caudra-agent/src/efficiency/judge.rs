@@ -301,7 +301,7 @@ fn file_spend(events: &EventSender, decisions: &Decisions) -> (Option<f64>, u64)
             provider,
             model,
             purpose: LedgerPurpose::Decision,
-            credential: None,
+            provider_account: None,
         });
     }
     (cost, tokens)

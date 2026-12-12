@@ -5,8 +5,8 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, AuthMethod, AuthMethodAgent, AuthMethodTerminal, AuthenticateRequest,
     AuthenticateResponse, Error as AcpError, Meta,
 };
-use caudra_providers::credentials::{invalidate, require_credential};
 use caudra_providers::model::Model;
+use caudra_providers::provider_accounts::{invalidate, require_provider_account};
 use serde::Serialize;
 use serde_json::json;
 
@@ -28,9 +28,9 @@ const AUTH_METHOD_DESCRIPTION: &str =
 const LOGIN_LABEL: &str = "Caudra login";
 const FALLBACK_COMMAND: &str = "caudra";
 
-/// What the server reads of the user's credentials. Injected, so tests never read
+/// What the server reads of the user's provider accounts. Injected, so tests never read
 /// the credentials of whoever runs them.
-pub trait AcpCredentials: Send + Sync {
+pub trait AcpProviderAccounts: Send + Sync {
     /// `Err` says what to run to sign in to `model`'s provider.
     fn check(&self, model: &Model) -> Result<(), String>;
     /// The model a session opens on by default, resolved as of now.
@@ -39,10 +39,10 @@ pub trait AcpCredentials: Send + Sync {
     fn model_specs(&self) -> Vec<String>;
 }
 
-/// Whether `model`'s provider has a credential to sign with, reading what is
+/// Whether `model`'s provider has a provider account to sign with, reading what is
 /// stored and configured now. A keyless or local provider always has one.
 pub fn check_credentials(model: &Model) -> Result<(), String> {
-    require_credential(&model.provider).map_err(|error| error.user_message())
+    require_provider_account(&model.provider).map_err(|error| error.user_message())
 }
 
 /// The one way to sign in: `caudra auth login`. A client that runs terminal
@@ -90,43 +90,44 @@ pub(crate) struct AuthOutcome {
     pub(crate) result: Result<SignedIn, AcpError>,
 }
 
-/// Re-reads every provider's credentials, then resolves the default model again,
+/// Re-reads every provider's provider accounts, then resolves the default model again,
 /// since a first sign-in can be what makes one resolvable at all.
-fn sign_in(credentials: &dyn AcpCredentials) -> Result<SignedIn, AcpError> {
+fn sign_in(provider_accounts: &dyn AcpProviderAccounts) -> Result<SignedIn, AcpError> {
     invalidate(None);
-    let model = credentials
+    let model = provider_accounts
         .default_model()
         .map_err(|text| auth_required(&text))?;
-    credentials
+    provider_accounts
         .check(&model)
         .map_err(|text| auth_required(&text))?;
     Ok(SignedIn {
-        specs: credentials.model_specs(),
+        specs: provider_accounts.model_specs(),
         model,
     })
 }
 
-/// The default resolved again, when `current` has no credential and the
+/// The default resolved again, when `current` has no provider account and the
 /// resolution now names another model that has one. A `-m`, a stored choice
 /// or `default_model` resolves to `current` again, so it stays.
-fn usable_default(credentials: &dyn AcpCredentials, current: &Model) -> Option<Model> {
-    credentials.check(current).err()?;
-    let model = credentials.default_model().ok()?;
-    (model.spec() != current.spec() && credentials.check(&model).is_ok()).then_some(model)
+fn usable_default(provider_accounts: &dyn AcpProviderAccounts, current: &Model) -> Option<Model> {
+    provider_accounts.check(current).err()?;
+    let model = provider_accounts.default_model().ok()?;
+    (model.spec() != current.spec() && provider_accounts.check(&model).is_ok()).then_some(model)
 }
 
 impl Server {
-    /// Reading credentials blocks on storage, so this runs off the main loop and
+    /// Reading provider accounts blocks on storage, so this runs off the main loop and
     /// reports back only a default worth adopting.
     pub(crate) fn revisit_default(&self) {
         let Some(events) = self.events.upgrade() else {
             return;
         };
-        let credentials = Arc::clone(&self.params.credentials);
+        let provider_accounts = Arc::clone(&self.params.provider_accounts);
         let current = self.default_model.clone();
         smol::spawn(async move {
             let replaces = current.spec();
-            let found = smol::unblock(move || usable_default(credentials.as_ref(), &current)).await;
+            let found =
+                smol::unblock(move || usable_default(provider_accounts.as_ref(), &current)).await;
             if let Some(model) = found {
                 let model = Box::new(model);
                 let _ = events.send(Incoming::DefaultFound { replaces, model });
@@ -144,7 +145,7 @@ impl Server {
         self.announce_catalog();
     }
 
-    /// Reading credentials blocks on storage and may run a provider's auth
+    /// Reading provider accounts blocks on storage and may run a provider's auth
     /// script, so it runs off the main loop and reports back.
     pub(crate) fn authenticate(&mut self, caller: Caller, raw: &serde_json::Value) {
         let request: AuthenticateRequest = match parse_params(raw) {
@@ -158,9 +159,9 @@ impl Server {
         let Some(events) = self.events.upgrade() else {
             return self.respond(caller, Err(internal(SHUTTING_DOWN)));
         };
-        let credentials = Arc::clone(&self.params.credentials);
+        let provider_accounts = Arc::clone(&self.params.provider_accounts);
         smol::spawn(async move {
-            let result = smol::unblock(move || sign_in(credentials.as_ref())).await;
+            let result = smol::unblock(move || sign_in(provider_accounts.as_ref())).await;
             let outcome = AuthOutcome { caller, result };
             let _ = events.send(Incoming::Authenticated(Box::new(outcome)));
         })
@@ -196,7 +197,8 @@ mod tests {
     use crate::catalog::MODELS_CHANGED;
     use crate::errors::DATA_DETAILS;
     use crate::test_support::{
-        DISCOVERED_SPEC, LOGIN_MISSING, OFFLINE_SPEC, SELECTED_SPEC, TestCredentials, TestServer,
+        DISCOVERED_SPEC, LOGIN_MISSING, OFFLINE_SPEC, SELECTED_SPEC, TestProviderAccounts,
+        TestServer,
     };
 
     const AUTHENTICATE_ID: i64 = 41;
@@ -241,7 +243,7 @@ mod tests {
     #[test]
     fn authenticating_after_a_sign_in_succeeds_and_adopts_the_default_model() {
         let mut test = TestServer::signed_out();
-        test.credentials.sign_in();
+        test.provider_accounts.sign_in();
 
         test.server.handle_message(authenticate(AUTH_METHOD_ID));
         test.settle_next();
@@ -283,22 +285,25 @@ mod tests {
         );
     }
 
-    #[test_case(false, Some(DISCOVERED_SPEC), SELECTED_SPEC, Some(DISCOVERED_SPEC) ; "a_found_model_replaces_one_without_a_credential")]
-    #[test_case(true, Some(DISCOVERED_SPEC), SELECTED_SPEC, None ; "a_default_with_a_credential_stays")]
-    #[test_case(false, None, SELECTED_SPEC, None ; "a_resolution_without_a_credential_is_not_adopted")]
+    #[test_case(false, Some(DISCOVERED_SPEC), SELECTED_SPEC, Some(DISCOVERED_SPEC) ; "a_found_model_replaces_one_without_a_provider_account")]
+    #[test_case(true, Some(DISCOVERED_SPEC), SELECTED_SPEC, None ; "a_default_with_a_provider_account_stays")]
+    #[test_case(false, None, SELECTED_SPEC, None ; "a_resolution_without_a_provider_account_is_not_adopted")]
     #[test_case(false, None, OFFLINE_SPEC, None ; "a_choice_that_resolves_again_stays")]
-    fn a_default_is_replaced_only_by_one_with_a_credential(
+    fn a_default_is_replaced_only_by_one_with_a_provider_account(
         signed_in: bool,
         found: Option<&'static str>,
         current: &str,
         expected: Option<&str>,
     ) {
-        let credentials = TestCredentials::new(signed_in);
+        let provider_accounts = TestProviderAccounts::new(signed_in);
         if let Some(spec) = found {
-            credentials.find(spec);
+            provider_accounts.find(spec);
         }
 
-        let adopted = usable_default(credentials.as_ref(), &Model::from_spec(current).unwrap());
+        let adopted = usable_default(
+            provider_accounts.as_ref(),
+            &Model::from_spec(current).unwrap(),
+        );
 
         assert_eq!(adopted.map(|model| model.spec()).as_deref(), expected);
     }
@@ -306,7 +311,7 @@ mod tests {
     #[test]
     fn a_listing_that_brings_a_usable_model_announces_it_as_the_default() {
         let mut test = TestServer::signed_out();
-        test.credentials.find(DISCOVERED_SPEC);
+        test.provider_accounts.find(DISCOVERED_SPEC);
 
         test.server.refresh_models(vec![DISCOVERED_SPEC.to_owned()]);
         let listed = test.next_message();

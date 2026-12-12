@@ -3,8 +3,8 @@
 //! to compile until the wire carries it.
 
 use caudra_hooks::snapshot::HookEvent;
-use caudra_providers::credentials::{
-    CredentialExhaustion, CredentialSwitch, Reroute, RoutedCredential,
+use caudra_providers::provider_accounts::{
+    ProviderAccountExhaustion, ProviderAccountSwitch, Reroute, RoutedProviderAccount,
 };
 use caudra_providers::{
     AutopilotOrigin, Billing, DocumentSource, HookEventOrigin, ImageSource, PeerMessageOrigin,
@@ -199,7 +199,7 @@ pub enum WireEvent {
         model: String,
         purpose: WireLedgerPurpose,
         #[serde(rename = "account")]
-        credential: Option<String>,
+        provider_account: Option<String>,
     },
     CacheWarmEpisode(Box<WireCacheWarmEpisode>),
     CacheHitSamples(Vec<WireHitSamples>),
@@ -272,14 +272,14 @@ pub enum WireEvent {
     },
     #[serde(rename = "account_routed")]
     #[strum(serialize = "account_routed")]
-    CredentialRouted {
+    ProviderAccountRouted {
         #[serde(rename = "account")]
-        credential: RoutedCredential,
-        switch: Option<CredentialSwitch>,
+        provider_account: RoutedProviderAccount,
+        switch: Option<ProviderAccountSwitch>,
     },
     #[serde(rename = "account_exhausted")]
     #[strum(serialize = "account_exhausted")]
-    CredentialExhausted(Box<CredentialExhaustion>),
+    ProviderAccountExhausted(Box<ProviderAccountExhaustion>),
     SettingsChanged {
         model: String,
         thinking: Option<String>,
@@ -401,7 +401,7 @@ pub struct WireTurnComplete {
     pub cost: Option<f64>,
     pub billing: Billing,
     #[serde(rename = "account")]
-    pub credential: Option<String>,
+    pub provider_account: Option<String>,
     pub context_size: Option<u32>,
     pub context_window: u32,
 }
@@ -419,7 +419,7 @@ impl Project for crate::types::TurnCompleteEvent {
             interrupted,
             cost,
             billing,
-            credential,
+            provider_account,
             context_size,
             context_window,
         } = self;
@@ -432,7 +432,7 @@ impl Project for crate::types::TurnCompleteEvent {
             interrupted: *interrupted,
             cost: *cost,
             billing: *billing,
-            credential: credential.clone(),
+            provider_account: provider_account.clone(),
             context_size: *context_size,
             context_window: *context_window,
         }
@@ -450,7 +450,7 @@ impl FromWire for crate::types::TurnCompleteEvent {
             interrupted,
             cost,
             billing,
-            credential,
+            provider_account,
             context_size,
             context_window,
         } = wire;
@@ -463,7 +463,7 @@ impl FromWire for crate::types::TurnCompleteEvent {
             interrupted,
             cost,
             billing,
-            credential,
+            provider_account,
             context_size,
             context_window,
         })
@@ -807,7 +807,7 @@ impl Project for AgentEvent {
                 provider,
                 model,
                 purpose,
-                credential,
+                provider_account,
             } => WireEvent::ModelUsage {
                 usage: *usage,
                 cost: *cost,
@@ -815,7 +815,7 @@ impl Project for AgentEvent {
                 provider: provider.clone(),
                 model: model.clone(),
                 purpose: purpose.project(),
-                credential: credential.clone(),
+                provider_account: provider_account.clone(),
             },
             Self::CacheWarmEpisode(episode) => WireEvent::CacheWarmEpisode(episode.project()),
             Self::CacheHitSamples(samples) => WireEvent::CacheHitSamples(samples.project()),
@@ -922,12 +922,15 @@ impl Project for AgentEvent {
                 message: message.clone(),
                 delay_ms: *delay_ms,
             },
-            Self::CredentialRouted { credential, switch } => WireEvent::CredentialRouted {
-                credential: credential.clone(),
+            Self::ProviderAccountRouted {
+                provider_account,
+                switch,
+            } => WireEvent::ProviderAccountRouted {
+                provider_account: provider_account.clone(),
                 switch: switch.clone(),
             },
-            Self::CredentialExhausted(exhaustion) => {
-                WireEvent::CredentialExhausted(exhaustion.clone())
+            Self::ProviderAccountExhausted(exhaustion) => {
+                WireEvent::ProviderAccountExhausted(exhaustion.clone())
             }
             Self::SettingsChanged { model, thinking } => WireEvent::SettingsChanged {
                 model: model.clone(),
@@ -1257,7 +1260,7 @@ impl FromWire for AgentEvent {
                 provider,
                 model,
                 purpose,
-                credential,
+                provider_account,
             } => Self::ModelUsage {
                 usage,
                 cost,
@@ -1265,7 +1268,7 @@ impl FromWire for AgentEvent {
                 provider,
                 model,
                 purpose: FromWire::from_wire(purpose)?,
-                credential,
+                provider_account,
             },
             WireEvent::CacheWarmEpisode(episode) => {
                 Self::CacheWarmEpisode(FromWire::from_wire(episode)?)
@@ -1375,11 +1378,15 @@ impl FromWire for AgentEvent {
                 message,
                 delay_ms,
             },
-            WireEvent::CredentialRouted { credential, switch } => {
-                Self::CredentialRouted { credential, switch }
-            }
-            WireEvent::CredentialExhausted(exhaustion) => {
-                Self::CredentialExhausted(FromWire::from_wire(exhaustion)?)
+            WireEvent::ProviderAccountRouted {
+                provider_account,
+                switch,
+            } => Self::ProviderAccountRouted {
+                provider_account,
+                switch,
+            },
+            WireEvent::ProviderAccountExhausted(exhaustion) => {
+                Self::ProviderAccountExhausted(FromWire::from_wire(exhaustion)?)
             }
             WireEvent::SettingsChanged { model, thinking } => {
                 Self::SettingsChanged { model, thinking }
@@ -1698,7 +1705,7 @@ pub(crate) mod tests {
             interrupted: true,
             cost: Some(COST),
             billing: Billing::Subscription,
-            credential: None,
+            provider_account: None,
             context_size: None,
             context_window: 200_000,
         }
@@ -1755,12 +1762,12 @@ pub(crate) mod tests {
         .expect("a task card reads")
     }
 
-    fn routed_credential() -> RoutedCredential {
+    fn routed_provider_account() -> RoutedProviderAccount {
         serde_json::from_value(json!({
             "provider": PROVIDER, "name": "work", "billing": "subscription", "mode": "auto",
             "tier": "healthy", "pool_size": 2,
         }))
-        .expect("a routed credential reads")
+        .expect("a routed provider account reads")
     }
 
     fn permission_request() -> PermissionRequest {
@@ -1814,7 +1821,7 @@ pub(crate) mod tests {
             kind: EpisodeKind::Shadow,
             mode: TEXT.to_owned(),
             provider: PROVIDER.to_owned(),
-            credential: TEXT.to_owned(),
+            provider_account: TEXT.to_owned(),
             model: MODEL.to_owned(),
             cwd: TEXT.to_owned(),
             started_at: 1,
@@ -2015,7 +2022,7 @@ pub(crate) mod tests {
                 provider: PROVIDER.to_owned(),
                 model: MODEL.to_owned(),
                 purpose: LedgerPurpose::Title,
-                credential: None,
+                provider_account: None,
             },
             AgentEvent::CacheWarmEpisode(Box::new(cache_warm_episode())),
             AgentEvent::CacheHitSamples(vec![HitSamples {
@@ -2087,11 +2094,11 @@ pub(crate) mod tests {
                 message: TEXT.to_owned(),
                 delay_ms: 2,
             },
-            AgentEvent::CredentialRouted {
-                credential: routed_credential(),
+            AgentEvent::ProviderAccountRouted {
+                provider_account: routed_provider_account(),
                 switch: None,
             },
-            AgentEvent::CredentialExhausted(Box::new(
+            AgentEvent::ProviderAccountExhausted(Box::new(
                 serde_json::from_value(json!({
                     "provider": PROVIDER, "account": "work", "mode": "pinned", "alternatives": [],
                 }))

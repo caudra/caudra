@@ -159,7 +159,7 @@ pub(crate) enum Incoming {
     /// The connection stopped taking frames.
     OutputClosed(ConnectionId, io::Error),
     Models(Vec<String>),
-    /// The models the credentials offer, read off the loop.
+    /// The models the provider accounts offer, read off the loop.
     ModelsRead(Vec<String>),
     /// The favorite models as storage holds them now.
     Favorites(Vec<String>),
@@ -178,7 +178,7 @@ pub(crate) enum Incoming {
         cwd: PathBuf,
     },
     Authenticated(Box<AuthOutcome>),
-    /// A default with a credential, resolved after the one named by `replaces`
+    /// A default with a provider account, resolved after the one named by `replaces`
     /// turned out to have none.
     DefaultFound {
         replaces: String,
@@ -525,7 +525,7 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
     .await
 }
 
-/// Whether the server lists models from the start, reading the credentials'
+/// Whether the server lists models from the start, reading the provider accounts'
 /// models and listing them over the wire in the background.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Discovery {
@@ -1718,7 +1718,7 @@ impl Server {
     /// Discovery lands in batches after the client built its selector from the
     /// offline list, so every batch that adds something announces the fuller
     /// list, to each session and, once initialized, as the model catalog.
-    /// A listing can also bring the first model with a credential, so the
+    /// A listing can also bring the first model with a provider account, so the
     /// default is looked at again.
     pub(crate) fn refresh_models(&mut self, batch: Vec<String>) {
         // Merged even with no session yet, since session/new builds its selector from this list.
@@ -2430,7 +2430,7 @@ mod tests {
     use caudra_agent::types::AgentEvent;
     use caudra_agent::worktree::CLOSING_WITHIN;
     use caudra_agent::{AgentMode, Envelope, StoredSession};
-    use caudra_providers::credentials::{Reroute, RerouteReason};
+    use caudra_providers::provider_accounts::{Reroute, RerouteReason};
     use caudra_providers::{Message, Model};
     use caudra_storage::hub_managed::{COMMANDS_DIR, HUB_MANAGED_DIR};
     use caudra_storage::id::{SessionId as CaudraSessionId, SessionRef};

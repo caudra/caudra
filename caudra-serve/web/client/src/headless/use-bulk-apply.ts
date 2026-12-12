@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
-import type { Credentials } from "@/credentials/api"
-import { eachAtMost, NODES_AT_ONCE } from "@/credentials/fleet"
+import type { ProviderAccounts } from "@/provider-accounts/api"
+import { eachAtMost, NODES_AT_ONCE } from "@/provider-accounts/fleet"
 import { applyTo, bulkPort, operationNames, operationTitle, pending, plannedResult, SETTINGS_TOO_OLD, targetRows, type BulkOperation, type BulkPort, type NodeRead, type ReadyRead, type TargetRow } from "@/bulk/apply"
 import { NOT_SENT_DETAIL, type ItemResult, type NodeResult, type Outcome, type Receipt, type Unanswered } from "@/bulk/outcomes"
 import { errorMessage } from "@/lib/error-message"
@@ -41,8 +41,8 @@ export interface Progress {
  */
 export function useBulkApply(initial: BulkOperation | null, open: boolean, preset: readonly NodeId[] = [], onReceipt?: (receipt: Receipt) => void, pause = wait) {
   const settings = useApp((state) => state.settingsClient)
-  const credentials = useApp((state) => state.credentialsClient)
-  const writer = useApp((state) => state.credentialsWriter)
+  const providerAccounts = useApp((state) => state.providerAccountsClient)
+  const writer = useApp((state) => state.providerAccountsWriter)
   const hub = useApp(hubName)
   const listed = useApp(listedNodes)
   const [operation, setOperation] = useState<BulkOperation | null>(initial)
@@ -81,7 +81,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
   }, [open])
 
   const rows = targetRows(hub, listed, operation?.source ?? null)
-  const port: BulkPort | null = operation === null ? null : bulkPort(operation, { settings, credentials, writer }, pause)
+  const port: BulkPort | null = operation === null ? null : bulkPort(operation, { settings, providerAccounts, writer }, pause)
   const targets = rows.filter((row) => chosen.has(row.id))
   /** What the review shows of each node: the items no earlier run saved there. */
   const reads = new Map([...read].map(([node, answer]) => [node, answer.state === "ready" ? pending(answer, saved.get(node) ?? []) : answer]))
@@ -241,17 +241,17 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
 
 export type BulkFlow = ReturnType<typeof useBulkApply>
 
-/** What a source node offers to copy: its settings, or its credentials. */
+/** What a source node offers to copy: its settings, or its accounts. */
 export type SourceView =
   | { state: "loading" }
   | { state: "failed"; message: string }
   | { state: "settings"; schema: SettingsSchema; reply: SettingsReply }
-  | { state: "credentials"; credentials: Credentials }
+  | { state: "providerAccounts"; providerAccounts: ProviderAccounts }
 
-/** The settings or the credentials of `source`, read each time it changes. */
+/** The settings or the accounts of `source`, read each time it changes. */
 export function useBulkSource(kind: BulkOperation["kind"], source: NodeId | null): SourceView {
   const settings = useApp((state) => state.settingsClient)
-  const credentials = useApp((state) => state.credentialsClient)
+  const providerAccounts = useApp((state) => state.providerAccountsClient)
   const [view, setView] = useState<SourceView>({ state: "loading" })
   useEffect(() => {
     if (source === null) return
@@ -259,7 +259,7 @@ export function useBulkSource(kind: BulkOperation["kind"], source: NodeId | null
     const { signal } = cancel
     setView({ state: "loading" })
     const read = async (): Promise<SourceView> => {
-      if (kind === "strategy") return { state: "credentials", credentials: await credentials.list(source, signal) }
+      if (kind === "strategy") return { state: "providerAccounts", providerAccounts: await providerAccounts.list(source, signal) }
       if (!(await settings.operations(source, signal)).includes(READ_OPERATION)) return { state: "failed", message: SETTINGS_TOO_OLD }
       const [schema, reply] = await Promise.all([settings.schema(source, signal), settings.read(source, undefined, signal)])
       return { state: "settings", schema, reply }
@@ -269,6 +269,6 @@ export function useBulkSource(kind: BulkOperation["kind"], source: NodeId | null
       (error: unknown) => { if (!signal.aborted) setView({ state: "failed", message: errorMessage(error) }) },
     )
     return () => cancel.abort()
-  }, [kind, source, settings, credentials])
+  }, [kind, source, settings, providerAccounts])
   return view
 }

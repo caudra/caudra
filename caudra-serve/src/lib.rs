@@ -160,10 +160,10 @@ use lifetime::Lifetime;
 #[cfg(test)]
 use link::NodeDeadlines;
 use link::{HostedSessions, LinkHub, VaultQuota, install_hub_side, node_deadlines};
-#[cfg(test)]
-use manage::credentials::PoolSource;
-use manage::credentials::{self, Credentials};
 use manage::mcp::McpSignIns;
+#[cfg(test)]
+use manage::provider_accounts::PoolSource;
+use manage::provider_accounts::{self, ProviderAccountPools};
 use manage::{library, settings};
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
@@ -206,9 +206,9 @@ pub use link::{
     NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
     NOT_ON_HUB, NOT_THE_HUB, NodeControls, NodeError, NodeLabel, NodeParts, NodePolicy,
     PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE, change_limits, change_mail_token,
-    collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
-    hub_reach, hub_status, install_hub_choices, invite_node, limit_lines, mail_command,
-    mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
+    collection_lines, create_mail_subscription, create_mail_token, follow_provider_account_renames,
+    grant_node, hub_lines, hub_reach, hub_status, install_hub_choices, invite_node, limit_lines,
+    mail_command, mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
     pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
     reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
 };
@@ -624,9 +624,9 @@ pub struct Access {
     /// place of the server's links.
     #[cfg(test)]
     pub(crate) releaser: Option<Arc<dyn Releaser>>,
-    /// Where the credentials list reads from, in place of the providers' registry.
+    /// Where the provider accounts list reads from, in place of the providers' registry.
     #[cfg(test)]
-    pub(crate) credentials: Option<Arc<dyn PoolSource>>,
+    pub(crate) provider_accounts: Option<Arc<dyn PoolSource>>,
     /// The global `caudra.toml` the settings routes edit, in place of the
     /// user's.
     #[cfg(test)]
@@ -718,9 +718,11 @@ impl Server {
             }
         };
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
-        let credentials = Arc::new(Credentials::new(credentials::source(&access)));
+        let provider_accounts = Arc::new(ProviderAccountPools::new(provider_accounts::source(
+            &access,
+        )));
         let vault_quota = Arc::new(VaultQuota::new(
-            credentials::source(&access),
+            provider_accounts::source(&access),
             node_deadlines(&access),
         ));
         let config_path = settings::config_path(&access);
@@ -899,7 +901,7 @@ impl Server {
             diffs: Arc::default(),
             pages: Default::default(),
             merges: Arc::default(),
-            credentials,
+            provider_accounts,
             config_path,
             managers: None,
             limits: None,
@@ -909,7 +911,7 @@ impl Server {
             hub_lending: links
                 .as_ref()
                 .ok()
-                .map(|links| Arc::clone(links.hub_credentials())),
+                .map(|links| Arc::clone(links.hub_provider_accounts())),
             hub_links: links.as_ref().ok().map(Arc::downgrade),
             tuis: None,
             library,

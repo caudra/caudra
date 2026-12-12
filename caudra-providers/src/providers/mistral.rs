@@ -3,9 +3,9 @@ use std::sync::{Arc, Mutex};
 use flume::Sender;
 use serde_json::{Value, json};
 
-use crate::credentials::ResolvedCredential;
 use crate::model::{Model, ThinkingSupport};
 use crate::provider::{BoxFuture, Provider, WireRequest};
+use crate::provider_accounts::ResolvedProviderAccount;
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig,
 };
@@ -102,12 +102,14 @@ fn convert_assistant_messages_in_place(messages: &mut Value) {
 
 impl Mistral {
     pub fn new(
-        credential: &ResolvedCredential,
+        provider_account: &ResolvedProviderAccount,
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(credential.api_key()?))),
+            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(
+                provider_account.api_key()?,
+            ))),
             system_prefix: None,
         })
     }

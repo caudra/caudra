@@ -28,7 +28,7 @@ pub const MIN_THINKING_BUDGET: u32 = 1024;
 /// declared it means sending a level the endpoint rejects, or silently snapping
 /// to something the user did not choose. Global rather than per project,
 /// matching the selected model.
-const SELECTED_BY_MODEL: StateKey = StateKey {
+pub(crate) const SELECTED_BY_MODEL: StateKey = StateKey {
     name: "thinking.selected_by_model",
     class: StateClass::Persistent,
 };

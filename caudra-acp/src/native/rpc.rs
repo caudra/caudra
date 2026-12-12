@@ -761,7 +761,7 @@ pub enum WireHookSignal {
 pub struct WireClientSpend {
     pub provider: String,
     #[serde(rename = "account")]
-    pub credential: Option<String>,
+    pub provider_account: Option<String>,
     pub model: String,
     pub usage: TokenUsage,
     pub cost: Option<f64>,

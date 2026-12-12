@@ -2,7 +2,7 @@ import { CheckIcon } from "lucide-react"
 import { useState } from "react"
 
 import { Button } from "#web/components/ui/button"
-import { HubLoginDialog } from "#web/hub-credentials/login-dialog"
+import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
 import { toggleSetting } from "#web/lib/toggle-setting"
 import { AddProjectPicker } from "#web/projects/add-project-picker"
 import { SELF_NODE } from "@/lib/node"

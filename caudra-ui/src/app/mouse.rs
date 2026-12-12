@@ -172,17 +172,17 @@ impl App {
             let action = self.worktree_picker.handle_mouse(event);
             return self.handle_worktree_action(action);
         }
-        if self.credentials_modal.is_open() {
+        if self.providers_modal.is_open() {
             self.clear_control_hovers();
             self.autoscroll = None;
             self.selection_state = None;
             if event.kind == MouseEventKind::Down(MouseButton::Left)
-                && !self.credentials_modal.contains(at)
+                && !self.providers_modal.contains(at)
             {
-                self.credentials_modal.close();
+                self.providers_modal.close();
                 return Vec::new();
             }
-            return self.credentials_mouse(event);
+            return self.providers_mouse(event);
         }
         match event.kind {
             MouseEventKind::Down(MouseButton::Middle) => {
@@ -1074,8 +1074,8 @@ impl App {
             self.worktree_picker.scroll(delta);
             return;
         }
-        if self.credentials_modal.is_open() {
-            self.credentials_modal.scroll(delta);
+        if self.providers_modal.is_open() {
+            self.providers_modal.scroll(delta);
             return;
         }
         if self.paste_editor.is_open() && !self.permission_prompt_holds_input() {
@@ -1420,9 +1420,9 @@ impl App {
                 self.execute_decisions();
                 Vec::new()
             }
-            StatusBarHitTarget::Credential => {
+            StatusBarHitTarget::ProviderAccount => {
                 self.clear_control_hovers();
-                self.open_credentials();
+                self.open_providers();
                 Vec::new()
             }
             StatusBarHitTarget::Questions => {

@@ -27,8 +27,8 @@ use tokio::sync::Semaphore;
 use zip::ZipArchive;
 
 use super::blocking;
-use super::hub_credentials::unreadable;
 use super::hub_env::{INVALID_BODY_KIND, TOO_LARGE_KIND};
+use super::hub_provider_accounts::unreadable;
 use crate::manage::library::store::{self, EntryFile, Kind, LibraryError, MAX_SKILL_BYTES};
 use crate::manage::library::{FileReply, file_reply, library_error_kind};
 use crate::precondition::refused;

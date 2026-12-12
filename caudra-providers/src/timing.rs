@@ -16,10 +16,10 @@ use futures_lite::future;
 use serde_json::Value;
 use url::Url;
 
-use crate::credentials::Failover;
 use crate::model::{Model, ModelInfo, TokenUsage};
 use crate::model_data::Current;
 use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, WireRequest};
+use crate::provider_accounts::Failover;
 use crate::providers::aperture;
 use crate::providers::local::{LLAMACPP, OLLAMA};
 use crate::{
@@ -293,7 +293,9 @@ impl Marks {
                 self.heads = self.heads.saturating_add(1);
                 return;
             }
-            ProviderEvent::CredentialRouted { .. } | ProviderEvent::ToolAliases { .. } => return,
+            ProviderEvent::ProviderAccountRouted { .. } | ProviderEvent::ToolAliases { .. } => {
+                return;
+            }
             ProviderEvent::PromptProgress { .. } => self.prompt_progress = true,
             ProviderEvent::ThinkingDelta { text } => {
                 self.thinking_bytes = self.thinking_bytes.saturating_add(text.len() as u64);
@@ -474,8 +476,8 @@ mod tests {
 
     use super::*;
     use crate::ThinkingConfig;
-    use crate::credentials::{CredentialTier, RoutedCredential, SelectionMode};
     use crate::model::Billing;
+    use crate::provider_accounts::{ProviderAccountTier, RoutedProviderAccount, SelectionMode};
 
     const SLUG: &str = "anthropic";
     const SPEC: &str = "anthropic/claude-sonnet-4-5";
@@ -605,15 +607,15 @@ mod tests {
     }
 
     fn routed() -> ProviderEvent {
-        ProviderEvent::CredentialRouted {
-            credential: RoutedCredential {
+        ProviderEvent::ProviderAccountRouted {
+            provider_account: RoutedProviderAccount {
                 provider: SLUG.into(),
                 name: SLUG.into(),
                 billing: Billing::Api,
                 mode: SelectionMode::Auto,
                 left_percent: None,
                 tightest_window: None,
-                tier: CredentialTier::Healthy,
+                tier: ProviderAccountTier::Healthy,
                 pool_size: 1,
             },
             switch: None,

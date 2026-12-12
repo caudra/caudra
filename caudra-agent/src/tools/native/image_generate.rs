@@ -775,7 +775,7 @@ mod tests {
             base_url: "https://api.bfl.ai/v1".to_owned(),
             headers: Vec::new(),
             billing,
-            credential: String::new(),
+            provider_account: String::new(),
         }
     }
 

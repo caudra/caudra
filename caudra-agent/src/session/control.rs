@@ -1082,7 +1082,7 @@ pub enum SessionCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientSpend {
     pub provider: String,
-    pub credential: Option<String>,
+    pub provider_account: Option<String>,
     pub model: String,
     pub purpose: LedgerPurpose,
     pub usage: TokenUsage,
@@ -1099,7 +1099,7 @@ impl From<ClientSpend> for AgentEvent {
             provider: spend.provider,
             model: spend.model,
             purpose: spend.purpose,
-            credential: spend.credential,
+            provider_account: spend.provider_account,
         }
     }
 }

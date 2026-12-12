@@ -1227,7 +1227,9 @@ pub(crate) mod tests {
     };
     use crate::interfaces::pair_interfaces;
     use crate::manage::CAPABILITIES_PATH;
-    use crate::manage::credentials::{CREDENTIALS_PATH, CREDENTIALS_REFRESH_PATH};
+    use crate::manage::provider_accounts::{
+        PROVIDER_ACCOUNTS_PATH, PROVIDER_ACCOUNTS_REFRESH_PATH,
+    };
     use crate::notification_policy::{NOTIFICATIONS_PATH, SESSION_NOTIFICATIONS_PATH};
     use crate::pairing::{DEVICE_INVITATION_PATH, DEVICE_INVITATIONS_PATH};
     use crate::projects::{
@@ -1374,8 +1376,8 @@ pub(crate) mod tests {
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 31] = [
         (Method::GET, CAPABILITIES_PATH),
-        (Method::GET, CREDENTIALS_PATH),
-        (Method::POST, CREDENTIALS_REFRESH_PATH),
+        (Method::GET, PROVIDER_ACCOUNTS_PATH),
+        (Method::POST, PROVIDER_ACCOUNTS_REFRESH_PATH),
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),

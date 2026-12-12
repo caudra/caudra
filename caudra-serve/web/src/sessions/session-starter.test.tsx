@@ -108,10 +108,10 @@ test("with no place known it asks for one, and cannot start until one is picked"
   expect(container.querySelector<HTMLButtonElement>('[data-testid="new-session"]')!.disabled).toBe(true)
 })
 
-test("a missing credential blocks submit; a failed check on focus unblocks it", async () => {
+test("a missing provider account blocks submit; a failed check on focus unblocks it", async () => {
   let fails = false
   const { container, newSession } = mountStarter({ cwd: APP.root, setup: () => fails ? new Response(null, { status: 503 }) : Response.json({
-    model: { ready: false, provider: "anthropic", model: "claude", reason: "No credential" },
+    model: { ready: false, provider: "anthropic", model: "claude", reason: "No provider account" },
   }) })
   await act(async () => {})
   const button = container.querySelector<HTMLButtonElement>('[data-testid="new-session"]')!

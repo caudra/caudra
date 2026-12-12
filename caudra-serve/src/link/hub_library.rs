@@ -41,10 +41,10 @@ use url::Url;
 
 use super::api::links;
 use super::hub_assignments::{MAX_NAME_BYTES, NodeOutcome, Outcome, SameName, change_library};
-use super::hub_credentials::{
-    Failure, HubCredentialsStore, NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable,
-};
 use super::hub_env::{INVALID_BODY_KIND, NAME_CONFLICT_KIND, TOO_MANY_KIND};
+use super::hub_provider_accounts::{
+    Failure, HubProviderAccountsStore, NODES_AT_ONCE, StoreError, Tenures, tenures, unreadable,
+};
 use super::library_store::{
     Catalog, HubLibrary, LibraryConflict, LibraryEntry, LibraryStoreError, Listing, MAX_ENTRIES,
     Problem, SYMLINK_PROBLEM, Source, Stored, TOO_LARGE_PROBLEM, own_conflict,
@@ -583,7 +583,7 @@ fn give_all_nodes(
 /// The entries each node the hub manages was given, for
 /// [`give_all_nodes`] to count.
 fn given_to_managed(links: &LinkHub) -> Result<Vec<BTreeSet<String>>, LibraryFailure> {
-    let (_, held) = links.hub_credentials.held(&tenures(links)?)?;
+    let (_, held) = links.hub_provider_accounts.held(&tenures(links)?)?;
     Ok(held
         .into_iter()
         .filter(|(holder, _)| holder != SELF_NODE)
@@ -609,7 +609,11 @@ async fn answered(
 
 /// The library as it reads now, reconciled as the running hub does.
 pub(super) fn library_catalog(links: &LinkHub) -> Result<Catalog, LibraryStoreError> {
-    reconciled(&links.hub_library, &links.hub_credentials, Watch::Running)
+    reconciled(
+        &links.hub_library,
+        &links.hub_provider_accounts,
+        Watch::Running,
+    )
 }
 
 /// How long the hub has watched its own entries, which says what an entry
@@ -633,23 +637,24 @@ pub(super) enum Watch {
 /// whole takes nothing off.
 pub(super) fn reconciled(
     library: &HubLibrary,
-    credentials: &HubCredentialsStore,
+    provider_accounts: &HubProviderAccountsStore,
     watch: Watch,
 ) -> Result<Catalog, LibraryStoreError> {
     let catalog = library.catalog()?;
-    if !catalog.complete || Reconciling::of(&catalog, &credentials.library_held()?, watch).is_none()
+    if !catalog.complete
+        || Reconciling::of(&catalog, &provider_accounts.library_held()?, watch).is_none()
     {
         return Ok(catalog);
     }
     let _own = library.own_edits();
     let catalog = library.catalog()?;
-    let Some(reconciling) =
-        Reconciling::of(&catalog, &credentials.library_held()?, watch).filter(|_| catalog.complete)
+    let Some(reconciling) = Reconciling::of(&catalog, &provider_accounts.library_held()?, watch)
+        .filter(|_| catalog.complete)
     else {
         return Ok(catalog);
     };
     for id in &reconciling.gone {
-        credentials.withdraw_library(id)?;
+        provider_accounts.withdraw_library(id)?;
     }
     library.save(|stored| {
         reconciling.apply(stored);
@@ -727,18 +732,21 @@ impl Reconciling {
 /// Reconciles the grants of the hub's own entries as the running hub does
 /// each time their files change, on a thread of its own, until `library`
 /// is gone.
-pub(super) fn keep_own_grants(library: &Arc<HubLibrary>, credentials: &Arc<HubCredentialsStore>) {
+pub(super) fn keep_own_grants(
+    library: &Arc<HubLibrary>,
+    provider_accounts: &Arc<HubProviderAccountsStore>,
+) {
     let mut changes = library.own_changes();
-    let (library, credentials) = (Arc::downgrade(library), Arc::downgrade(credentials));
+    let (library, provider_accounts) = (Arc::downgrade(library), Arc::downgrade(provider_accounts));
     let spawned = thread::Builder::new()
         .name(OWN_GRANTS_THREAD.to_owned())
         .spawn(move || {
             while future::block_on(changes.changed()).is_ok() {
-                let (Some(library), Some(credentials)) = (library.upgrade(), credentials.upgrade())
+                let (Some(library), Some(provider_accounts)) = (library.upgrade(), provider_accounts.upgrade())
                 else {
                     return;
                 };
-                if let Err(error) = reconciled(&library, &credentials, Watch::Running) {
+                if let Err(error) = reconciled(&library, &provider_accounts, Watch::Running) {
                     tracing::warn!(%error, "could not reconcile who holds the hub's own library entries");
                 }
             }
@@ -786,7 +794,7 @@ fn library_revision(catalog: &Catalog, assignments: u64) -> String {
 /// `expected`.
 fn library_at(links: &LinkHub, expected: &str) -> Result<(Catalog, u64), LibraryFailure> {
     let catalog = library_catalog(links)?;
-    let assignments = links.hub_credentials.revision()?;
+    let assignments = links.hub_provider_accounts.revision()?;
     match library_revision(&catalog, assignments) == expected {
         true => Ok((catalog, assignments)),
         false => Err(library_stale()),
@@ -798,7 +806,7 @@ fn library_revision_now(links: &LinkHub) -> Result<String, LibraryFailure> {
     let catalog = links.hub_library.catalog()?;
     Ok(library_revision(
         &catalog,
-        links.hub_credentials.revision()?,
+        links.hub_provider_accounts.revision()?,
     ))
 }
 
@@ -1238,8 +1246,8 @@ fn replace_own(links: &LinkHub, own: OwnId, change: Replacing) -> Result<Respons
 /// generation `moved` reads as.
 fn moved_grants(links: &LinkHub, id: &str, moved: &OwnId) -> Result<(), LibraryFailure> {
     let moved_id = moved.to_string();
-    links.hub_credentials.withdraw_library(&moved_id)?;
-    links.hub_credentials.move_library(id, &moved_id)?;
+    links.hub_provider_accounts.withdraw_library(&moved_id)?;
+    links.hub_provider_accounts.move_library(id, &moved_id)?;
     let generation = links.hub_library.own_generation(moved)?;
     links.hub_library.save(|stored| {
         stored.all_nodes.remove(&moved_id);
@@ -1303,7 +1311,7 @@ fn removed(
                 stored.all_nodes.remove(id);
                 Ok(())
             })?;
-            links.hub_credentials.withdraw_library(id)?
+            links.hub_provider_accounts.withdraw_library(id)?
         }
     };
     tracing::info!(acting = ?principal.acting(), %id, holders = withdrawn.len(), "deleted an entry of the hub library");
@@ -1316,7 +1324,7 @@ fn remove_own(links: &LinkHub, own: &OwnId, expected: &str) -> Result<Vec<String
     let id = own.to_string();
     let _own = links.hub_library.own_edits();
     store::delete(links.hub_library.own_roots(), own.kind, &own.name, expected)?;
-    let withdrawn = links.hub_credentials.withdraw_library(&id)?;
+    let withdrawn = links.hub_provider_accounts.withdraw_library(&id)?;
     let stored = links.hub_library.read()?;
     if stored.all_nodes.contains(&id) || stored.own_generations.contains_key(&id) {
         links.hub_library.save(|stored| {
@@ -1448,7 +1456,7 @@ struct Holding {
 impl Holding {
     fn read(links: &LinkHub) -> Result<Self, LibraryFailure> {
         let tenures = tenures(links)?;
-        let (assignments, held) = links.hub_credentials.held(&tenures)?;
+        let (assignments, held) = links.hub_provider_accounts.held(&tenures)?;
         let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (holder, held) in held {
             for id in held.library {

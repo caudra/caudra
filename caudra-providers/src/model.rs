@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use caudra_config::ModelPolicy;
 pub use caudra_config::providers::ModelPurpose;
-use caudra_config::providers::{ModelFields, UnknownPurpose};
+use caudra_config::providers::{ModelFields, ProvidersConfig, UnknownPurpose};
 use caudra_models::Api;
 use caudra_storage::sessions::{StoredTokenUsage, cache_hit_rate};
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
@@ -22,6 +22,8 @@ use crate::manifest::{
 };
 use crate::model_registry::{self, Binding};
 use crate::pricing::DatedRates;
+use crate::provider::provider_display_name;
+use crate::provider_rename::renamed_provider;
 use crate::providers::{anthropic, custom, dynamic};
 use crate::types::{DOCUMENT_TOKENS_PER_PAGE, ThinkingFields};
 
@@ -904,8 +906,8 @@ impl Model {
         (!self.pricing.is_zero()).then(|| usage.cost_at(self.pricing.base_rates(fast)))
     }
 
-    pub fn provider_display_name(&self) -> &'static str {
-        self.manifest.map_or("Unknown", |m| m.display_name)
+    pub fn provider_display_name(&self) -> String {
+        provider_display_name(&self.provider, &ProvidersConfig::load())
     }
 
     /// Which model serves `purpose` while `anchor` is the caller's current model.
@@ -1164,6 +1166,10 @@ impl Model {
 
         if let Some(meta) = crate::providers::catalog::model_meta(slug, model_id) {
             return Ok(Self::from_catalog(slug, model_id, meta));
+        }
+
+        if let Some(renamed) = renamed_provider(slug) {
+            return Self::resolve_spec(&format!("{renamed}/{model_id}"));
         }
 
         Err(ModelError::UnsupportedProvider(slug.to_string()))

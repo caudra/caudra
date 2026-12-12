@@ -16,14 +16,14 @@ use serde_json::Value;
 use tracing::debug;
 
 use caudra_storage::StateDir;
-use caudra_storage::credentials::{StoredSecret, list_credentials};
+use caudra_storage::provider_accounts::{StoredSecret, list_provider_accounts};
 
 use caudra_storage::thinking::ReasoningOptions;
 
-use crate::credentials::ResolvedCredential;
 use crate::model::{Model, ModelInfo, ModelPricing, PricingTier};
 use crate::model_data::current;
 use crate::provider::{BoxFuture, Provider, WireRequest};
+use crate::provider_accounts::ResolvedProviderAccount;
 use crate::providers::anthropic::{self, shared};
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use crate::providers::{ResolvedAuth, Timeouts};
@@ -91,13 +91,13 @@ impl ProviderData {
         }
     }
 
-    /// The key of the first stored credential, for discovery and listings. A
-    /// provider instance signs with the credential it was built for instead.
+    /// The key of the first stored provider account, for discovery and listings. A
+    /// provider instance signs with the provider account it was built for instead.
     pub fn load_key_from_storage(&self, state_dir: &StateDir) -> Option<String> {
-        list_credentials(state_dir, &self.slug)
+        list_provider_accounts(state_dir, &self.slug)
             .ok()?
             .into_iter()
-            .find_map(|(_, credential)| match credential.secret {
+            .find_map(|(_, provider_account)| match provider_account.secret {
                 StoredSecret::ApiKey(credentials) => Some(credentials.api_key),
                 StoredSecret::OAuth(_) => None,
             })
@@ -459,6 +459,15 @@ pub fn catalog_provider(provider_id: &str) -> Option<ProviderData> {
     current().catalog.providers.get(provider_id).cloned()
 }
 
+/// [`catalog_provider`]'s name alone, without copying its models.
+pub fn catalog_display_name(provider_id: &str) -> Option<String> {
+    current()
+        .catalog
+        .providers
+        .get(provider_id)
+        .map(|provider| provider.display_name.clone())
+}
+
 pub fn available(slug: &str) -> bool {
     let Some(data) = catalog_provider(slug) else {
         return false;
@@ -568,11 +577,11 @@ enum CatalogAuth {
 impl CatalogProvider {
     pub fn new(
         data: ProviderData,
-        credential: &ResolvedCredential,
+        provider_account: &ResolvedProviderAccount,
         timeouts: Timeouts,
         allow_free_fallback: bool,
     ) -> Result<Self, AgentError> {
-        let auth = match data.auth_for_key(credential.optional_api_key()) {
+        let auth = match data.auth_for_key(provider_account.optional_api_key()) {
             Authentication::KeyBased(auth) => CatalogAuth::Keyed(auth),
             Authentication::OpenCodeFreeKey(auth) if allow_free_fallback => {
                 CatalogAuth::FreeOnly(auth)
@@ -700,12 +709,12 @@ pub(crate) fn free_fallback_allowed() -> bool {
 pub(crate) fn try_create(
     catalog: &CatalogData,
     slug: &str,
-    credential: &ResolvedCredential,
+    provider_account: &ResolvedProviderAccount,
     timeouts: Timeouts,
 ) -> Option<Result<Box<dyn Provider>, AgentError>> {
     let data = catalog.provider(slug)?;
     Some(
-        CatalogProvider::new(data, credential, timeouts, free_fallback_allowed())
+        CatalogProvider::new(data, provider_account, timeouts, free_fallback_allowed())
             .map(|provider| Box::new(provider) as Box<dyn Provider>),
     )
 }
@@ -778,9 +787,9 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_storage::auth::ProviderCredentials;
-    use caudra_storage::credentials::{
-        AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret,
-        save_credential,
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount,
+        StoredSecret, save_provider_account,
     };
     use serde_json::json;
 
@@ -788,9 +797,11 @@ mod tests {
         Authentication, CatalogData, CatalogMeta, EndpointType, FREE_MODELS_OPT_IN, ProviderData,
         StateDir, determine_catalog_format,
     };
-    use crate::credentials::credential::test_support::{api_key_credential, keyless_credential};
     use crate::model::Model;
     use crate::provider::Provider;
+    use crate::provider_accounts::resolved::test_support::{
+        api_key_provider_account, keyless_provider_account,
+    };
     use crate::providers::Timeouts;
     use crate::providers::test_support::CREDENTIAL_IN_URL;
     use crate::{AgentError, ModelFamily, RequestOptions};
@@ -802,7 +813,7 @@ mod tests {
     const MODEL_OUTPUT: u32 = 64_000;
     const UNSET_KEY_ENV: &str = "CAUDRA_TEST_OPENCODE_GO_UNSET_KEY_30571";
     const CATALOG_CREDENTIAL: &str = "sk-catalog-credential";
-    const CREDENTIAL: &str = "work";
+    const PROVIDER_ACCOUNT: &str = "work";
     const SYSTEM_PROMPT: &str = "catalog system";
     const NOW: &str = "2026-10-29T12:00:00Z";
     const NVIDIA: &str = "nvidia";
@@ -821,7 +832,7 @@ mod tests {
         let provider = super::try_create(
             &crate::model_data::current().catalog,
             NVIDIA,
-            &api_key_credential(NVIDIA, CREDENTIAL, CATALOG_CREDENTIAL),
+            &api_key_provider_account(NVIDIA, PROVIDER_ACCOUNT, CATALOG_CREDENTIAL),
             Timeouts::default(),
         )
         .unwrap()
@@ -857,7 +868,7 @@ mod tests {
         let provider = super::try_create(
             &data,
             GROQ,
-            &api_key_credential(GROQ, CREDENTIAL, CATALOG_CREDENTIAL),
+            &api_key_provider_account(GROQ, PROVIDER_ACCOUNT, CATALOG_CREDENTIAL),
             Timeouts::default(),
         )
         .unwrap()
@@ -884,7 +895,7 @@ mod tests {
             super::try_create(
                 &crate::model_data::current().catalog,
                 UNKNOWN_PROVIDER,
-                &keyless_credential(UNKNOWN_PROVIDER),
+                &keyless_provider_account(UNKNOWN_PROVIDER),
                 Timeouts::default(),
             )
             .is_none()
@@ -909,7 +920,7 @@ mod tests {
         };
         let result = super::CatalogProvider::new(
             data,
-            &keyless_credential("test"),
+            &keyless_provider_account("test"),
             Timeouts::default(),
             true,
         );
@@ -995,7 +1006,7 @@ mod tests {
         let data = opencode_go_provider_data(UNSET_KEY_ENV);
         let provider = super::CatalogProvider::new(
             data,
-            &keyless_credential(OPENCODE_GO),
+            &keyless_provider_account(OPENCODE_GO),
             Timeouts::default(),
             false,
         )
@@ -1056,7 +1067,7 @@ mod tests {
         };
         let provider = super::CatalogProvider::new(
             data,
-            &api_key_credential(OPENCODE_GO, CREDENTIAL, CATALOG_CREDENTIAL),
+            &api_key_provider_account(OPENCODE_GO, PROVIDER_ACCOUNT, CATALOG_CREDENTIAL),
             Timeouts::default(),
             false,
         )
@@ -1088,7 +1099,7 @@ mod tests {
         let data = opencode_go_provider_data(UNSET_KEY_ENV);
         let provider = super::CatalogProvider::new(
             data,
-            &keyless_credential(OPENCODE_GO),
+            &keyless_provider_account(OPENCODE_GO),
             Timeouts::default(),
             true,
         )
@@ -1103,7 +1114,7 @@ mod tests {
         let data = opencode_go_provider_data(UNSET_KEY_ENV);
         let provider = super::CatalogProvider::new(
             data,
-            &api_key_credential(OPENCODE_GO, CREDENTIAL, CATALOG_CREDENTIAL),
+            &api_key_provider_account(OPENCODE_GO, PROVIDER_ACCOUNT, CATALOG_CREDENTIAL),
             Timeouts::default(),
             false,
         )
@@ -2148,10 +2159,10 @@ mod tests {
     #[test]
     fn catalog_all_models_filters_keyless_providers() {
         let (_tmp, state_dir) = temp_state_dir();
-        save_credential(
+        save_provider_account(
             &state_dir,
-            &CredentialId::new("keyed", CredentialName::new("default").unwrap()),
-            &StoredCredential {
+            &ProviderAccountId::new("keyed", ProviderAccountName::new("default").unwrap()),
+            &StoredProviderAccount {
                 secret: StoredSecret::ApiKey(ProviderCredentials {
                     api_key: "sk-abc123".into(),
                     host: None,

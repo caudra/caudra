@@ -114,7 +114,7 @@ pub struct LinkStore {
     /// Told each time a pin is saved, as when a hub tells its addresses.
     pins_saved: watch::Sender<()>,
     direct_offers: DirectOffers,
-    /// The hub credentials this node may use, and what its hubs lend it.
+    /// The hub provider accounts this node may use, and what its hubs lend it.
     hub_leases: Arc<HubLeases>,
     /// Moves each time this process sees which hub manages the node change.
     management: watch::Sender<u64>,
@@ -233,7 +233,7 @@ impl LinkStore {
         &self.direct_offers
     }
 
-    /// The hub credentials this node may use, and what its hubs lend it.
+    /// The hub provider accounts this node may use, and what its hubs lend it.
     pub(crate) fn hub_leases(&self) -> &Arc<HubLeases> {
         &self.hub_leases
     }

@@ -5,9 +5,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::credentials::ResolvedCredential;
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider, WireRequest};
+use crate::provider_accounts::ResolvedProviderAccount;
 use crate::types::{ProviderUsage, UsageLimit};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig,
@@ -95,12 +95,14 @@ pub struct DeepSeek {
 
 impl DeepSeek {
     pub fn new(
-        credential: &ResolvedCredential,
+        provider_account: &ResolvedProviderAccount,
         timeouts: super::Timeouts,
     ) -> Result<Self, AgentError> {
         Ok(Self {
             compat: OpenAiCompatProvider::new(&CONFIG, timeouts),
-            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(credential.api_key()?))),
+            auth: Arc::new(Mutex::new(ResolvedAuth::bearer(
+                provider_account.api_key()?,
+            ))),
             system_prefix: None,
         })
     }

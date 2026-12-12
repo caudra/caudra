@@ -28,7 +28,7 @@ use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
-use super::hub_credentials::Pause;
+use super::hub_provider_accounts::Pause;
 use super::{LinkHub, NodeKind};
 use crate::access::Scope;
 use crate::auth::Principal;
@@ -545,7 +545,7 @@ impl LinkHub {
                 Some(true) => {}
             }
             #[cfg(test)]
-            self.hub_credentials.paused(Pause::Checked);
+            self.hub_provider_accounts.paused(Pause::Checked);
         }
         let changed = match adding {
             true => sync.share(collection, node),

@@ -12,7 +12,7 @@ use crate::{StateClass, StateDir, StorageError};
 /// different ones. Keyed by mode because the two are chosen for different work:
 /// carrying a build pick into plan mode means planning on whatever happened to
 /// write code last. Global rather than per project, matching the thinking level.
-const SELECTED_BY_MODE: StateKey = StateKey {
+pub(crate) const SELECTED_BY_MODE: StateKey = StateKey {
     name: "model.selected_by_mode",
     class: StateClass::Persistent,
 };
@@ -20,18 +20,29 @@ const SELECTED_BY_MODE: StateKey = StateKey {
 /// The single model chosen before the setting became per mode. Read as the
 /// fallback for a mode with no choice of its own, so upgrading keeps the model
 /// already in use instead of silently resetting to a default.
-const SELECTED: StateKey = StateKey {
+pub(crate) const SELECTED: StateKey = StateKey {
     name: "model.selected",
     class: StateClass::Persistent,
 };
-const RECENT: StateKey = StateKey {
+pub(crate) const RECENT: StateKey = StateKey {
     name: "model.recent",
     class: StateClass::Persistent,
 };
 /// Models the user marked by hand, newest first. Never capped: unlike recents,
 /// nothing adds to it behind the user's back.
-const FAVORITES: StateKey = StateKey {
+pub(crate) const FAVORITES: StateKey = StateKey {
     name: "model.favorites",
+    class: StateClass::Persistent,
+};
+/// The model each workload purpose is bound to, which the providers' model
+/// registry owns.
+pub const PURPOSES: StateKey = StateKey {
+    name: "model.purposes",
+    class: StateClass::Persistent,
+};
+/// The models the pstack roles seat, which the agent's `/settings` owns.
+pub const PSTACK_ROLES: StateKey = StateKey {
+    name: "pstack.roles",
     class: StateClass::Persistent,
 };
 const MAX_RECENTS: usize = 10;

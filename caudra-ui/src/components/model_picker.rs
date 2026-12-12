@@ -11,12 +11,12 @@ use caudra_config::decisions::DecisionEndpoint;
 use caudra_config::embeddings::EmbeddingEndpoint;
 use caudra_config::images::ImageSpec;
 use caudra_config::named_endpoint::KeySource;
+use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_grab::grab_scope;
-use caudra_providers::dynamic;
 use caudra_providers::images::{ImageChoice, price_summary};
 use caudra_providers::model_registry::{self, Binding};
-use caudra_providers::provider::ProviderKind;
-use caudra_providers::{Model, ModelPurpose};
+use caudra_providers::provider::{ProviderKind, provider_display_name};
+use caudra_providers::{Model, ModelPurpose, catalog_display_name, dynamic};
 use caudra_storage::active_endpoint::EndpointSelection;
 
 use crate::components::docs_link::DocsTopic;
@@ -785,13 +785,20 @@ impl ModelPicker {
             self.mark_selection(entry, &current_spec);
         }
 
-        let favorites = self.shortlist(&self.favorites, FAVORITES_SECTION, &current_spec);
+        let providers = ProvidersConfig::load();
+        let favorites = self.shortlist(
+            &self.favorites,
+            FAVORITES_SECTION,
+            &current_spec,
+            &providers,
+        );
         let recents = self.shortlist(
             self.recents
                 .iter()
                 .filter(|spec| !self.favorites.contains(spec)),
             RECENT_SECTION,
             &current_spec,
+            &providers,
         );
         let shortlisted = |spec: &str| {
             favorites
@@ -803,7 +810,7 @@ impl ModelPicker {
             .map(|s| {
                 s.iter()
                     .filter_map(|spec| {
-                        let mut entry = parse_model_entry(spec)?;
+                        let mut entry = parse_model_entry(spec, &providers)?;
                         self.mark_selection(&mut entry, &current_spec);
                         Some(entry)
                     })
@@ -813,7 +820,7 @@ impl ModelPicker {
         if !current_spec.is_empty()
             && !shortlisted(&current_spec)
             && !full.iter().any(|entry| entry.spec == current_spec)
-            && let Some(mut current) = parse_model_entry(&current_spec)
+            && let Some(mut current) = parse_model_entry(&current_spec, &providers)
         {
             self.mark_selection(&mut current, &current_spec);
             full.push(current);
@@ -844,11 +851,12 @@ impl ModelPicker {
         specs: impl IntoIterator<Item = &'a String>,
         section: &str,
         current_spec: &str,
+        providers: &ProvidersConfig,
     ) -> Vec<ModelEntry> {
         specs
             .into_iter()
             .filter_map(|spec| {
-                let mut entry = parse_model_entry(spec)?;
+                let mut entry = parse_model_entry(spec, providers)?;
                 self.mark_selection(&mut entry, current_spec);
                 entry.suffix = Some(std::mem::take(&mut entry.provider_display));
                 entry.provider_display = section.to_string();
@@ -1571,24 +1579,17 @@ impl Overlay for ModelPicker {
     }
 }
 
-fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
+fn parse_model_entry(spec: &str, providers: &ProvidersConfig) -> Option<ModelEntry> {
     let (provider_str, model_id) = spec.split_once('/')?;
-
-    let provider_display = if let Ok(kind) = provider_str.parse::<ProviderKind>() {
-        kind.display_name().to_string()
-    } else if let Some(name) = dynamic::display_name(provider_str) {
-        name.to_string()
-    } else if let Some(info) = caudra_providers::catalog_provider(provider_str) {
-        info.display_name.clone()
-    } else if let Some(builtin) = caudra_config::providers::builtin_provider(provider_str) {
-        builtin.display_name.to_string()
-    } else {
-        let config = caudra_config::providers::ProvidersConfig::load();
-        if !config.defines_provider(provider_str) {
-            return None;
-        }
-        caudra_config::providers::resolve_display_name(provider_str, config.get(provider_str))
-    };
+    let known = provider_str.parse::<ProviderKind>().is_ok()
+        || dynamic::display_name(provider_str).is_some()
+        || catalog_display_name(provider_str).is_some()
+        || builtin_provider(provider_str).is_some()
+        || providers.defines_provider(provider_str);
+    if !known {
+        return None;
+    }
+    let provider_display = provider_display_name(provider_str, providers);
 
     let claimed_by = model_registry::purposes_bound_to(spec);
     let free = caudra_providers::Model::from_spec(spec).is_ok_and(|model| model.is_free());
@@ -1621,6 +1622,7 @@ mod tests {
     use crate::components::key;
     use crate::components::keybindings::key as kb;
     use caudra_config::decisions::DecisionProtocol;
+    use caudra_config::providers::ProviderDef;
     use caudra_providers::ModelInfo;
     use caudra_providers::ModelPricing;
     use caudra_providers::images::{ImageModel, ImagePricing};
@@ -2220,7 +2222,7 @@ mod tests {
 
     #[test]
     fn parse_model_entry_valid() {
-        let entry = parse_model_entry(SONNET_SPEC).unwrap();
+        let entry = parse_model_entry(SONNET_SPEC, &ProvidersConfig::default()).unwrap();
         assert_eq!(entry.id, "claude-sonnet-4-5");
         assert_eq!(entry.provider_display, "Anthropic");
         assert_eq!(entry.binds, Some(Binding::Exact(SONNET_SPEC.into())));
@@ -2231,7 +2233,9 @@ mod tests {
     #[test]
     fn a_curated_model_shows_its_class() {
         assert_eq!(
-            parse_model_entry(SONNET_SPEC).unwrap().detail,
+            parse_model_entry(SONNET_SPEC, &ProvidersConfig::default())
+                .unwrap()
+                .detail,
             ModelPurpose::Best.label()
         );
     }
@@ -2240,7 +2244,7 @@ mod tests {
     #[test]
     fn an_unclassified_model_shows_no_class() {
         assert!(
-            parse_model_entry(UNCLASSIFIED_SPEC)
+            parse_model_entry(UNCLASSIFIED_SPEC, &ProvidersConfig::default())
                 .unwrap()
                 .detail
                 .is_empty()
@@ -2249,7 +2253,7 @@ mod tests {
 
     #[test]
     fn parse_model_entry_paid_model_not_marked_free() {
-        let entry = parse_model_entry(SONNET_SPEC).unwrap();
+        let entry = parse_model_entry(SONNET_SPEC, &ProvidersConfig::default()).unwrap();
         assert!(
             !entry.detail.starts_with(FREE_LABEL),
             "paid anthropic model must not be marked free"
@@ -2257,8 +2261,25 @@ mod tests {
     }
 
     #[test]
+    fn a_builtin_shows_the_name_providers_toml_gives_it() {
+        const RENAMED: &str = "Work Anthropic";
+        let mut providers = ProvidersConfig::default();
+        providers.upsert(
+            ProviderKind::Anthropic.to_string(),
+            ProviderDef {
+                display_name: Some(RENAMED.to_owned()),
+                ..ProviderDef::default()
+            },
+        );
+
+        let entry = parse_model_entry(SONNET_SPEC, &providers).unwrap();
+
+        assert_eq!(entry.provider_display, RENAMED);
+    }
+
+    #[test]
     fn parse_model_entry_no_slash() {
-        assert!(parse_model_entry("no-slash").is_none());
+        assert!(parse_model_entry("no-slash", &ProvidersConfig::default()).is_none());
     }
 
     #[test]
@@ -3144,7 +3165,7 @@ mod tests {
     #[test]
     fn zero_priced_discovery_marks_entry_free() {
         register_openrouter_models();
-        let entry = parse_model_entry(OX_SPEC).unwrap();
+        let entry = parse_model_entry(OX_SPEC, &ProvidersConfig::default()).unwrap();
         assert!(
             entry.detail.starts_with(FREE_LABEL),
             "zero-priced discovery must mark the entry free"
@@ -3154,7 +3175,11 @@ mod tests {
     #[test]
     fn paid_discovery_not_marked_free() {
         register_openrouter_models();
-        let entry = parse_model_entry(&format!("openrouter/{PAID_ID}")).unwrap();
+        let entry = parse_model_entry(
+            &format!("openrouter/{PAID_ID}"),
+            &ProvidersConfig::default(),
+        )
+        .unwrap();
         assert!(
             !entry.detail.starts_with(FREE_LABEL),
             "paid discovery must not mark the entry free"

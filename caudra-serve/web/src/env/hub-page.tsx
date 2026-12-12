@@ -14,7 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { Field, MaskedValue, Section } from "#web/env/env-sections"
 import { NodeEnvBody } from "#web/env/node-env-page"
 import { PageHeader } from "#web/fleet/layout"
-import { ManageNodes, useNodeLabel } from "#web/hub-credentials/credentials-page"
+import { ManageNodes, useNodeLabel } from "#web/hub-provider-accounts/providers-page"
 import { lentKindSchema, type HubEntry, type HubName, type LentKind } from "@/env/api"
 import {
   ADD_ENTRY,
@@ -51,7 +51,7 @@ import {
 import { entryGroups, inUse, siblingsOf, usesByDefault, useHubEnv, type HubEnv } from "@/headless/use-hub-env"
 import { useNodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE } from "@/lib/node"
-import { usedBy } from "@/hub-credentials/text"
+import { usedBy } from "@/hub-provider-accounts/text"
 
 const REFRESH = "Refresh"
 const CHANGE_VALUE = "Change the value"

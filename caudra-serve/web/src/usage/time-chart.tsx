@@ -93,7 +93,7 @@ export function TimeChart({ data, range, measure, payer, scale, onScale, aggrega
   const { step, split } = data.series
   const colors = keyColors(split, chart.keys.map((key) => key.key))
   const series: Series[] = [
-    ...chart.keys.map((key, index) => ({ id: seriesId(index), key: key.key, label: keyLabel(key, split, aggregate), path: split === "worktree" ? key.label : undefined, color: colors.get(key.key)!, amount: (row: ChartRow) => row.values[key.key] ?? 0, pick: onPick(key) })),
+    ...chart.keys.map((key, index) => ({ id: seriesId(index), key: key.key, label: keyLabel(key, split, aggregate, data.providerNames), path: split === "worktree" ? key.label : undefined, color: colors.get(key.key)!, amount: (row: ChartRow) => row.values[key.key] ?? 0, pick: onPick(key) })),
     ...(chart.folded ? [{ id: OTHER_ID, key: OTHER_KEY, label: OTHER, color: OTHER_COLOR, amount: (row: ChartRow) => row.other, pick: null }] : []),
   ]
   const shown = series.filter((entry) => !hidden.has(entry.key))

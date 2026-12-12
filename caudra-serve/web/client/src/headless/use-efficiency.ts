@@ -1,6 +1,6 @@
 import { ZodError } from "zod"
 
-import { managementRefusal, type CredentialsSource } from "@/credentials/fleet"
+import { managementRefusal, type ProviderAccountsSource } from "@/provider-accounts/fleet"
 import type { EfficiencyTask, JudgeSpend, TaskKind } from "@/efficiency/api"
 import { OFFLINE, useNodeReads } from "@/headless/use-node-reads"
 import { Refused } from "@/lib/api"
@@ -36,7 +36,7 @@ export type FleetTask = EfficiencyTask & { node: NodeId; nodeLabel: string }
 export const fleetTasks = (nodes: readonly NodeEfficiency[]): FleetTask[] =>
   nodes.flatMap(({ node, label, tasks }) => tasks.map((task) => ({ ...task, node, nodeLabel: label })))
 
-async function readNode(state: AppState, { node, label, skipped }: CredentialsSource, { range, kind, project }: EfficiencySearch, signal: AbortSignal): Promise<NodeEfficiency> {
+async function readNode(state: AppState, { node, label, skipped }: ProviderAccountsSource, { range, kind, project }: EfficiencySearch, signal: AbortSignal): Promise<NodeEfficiency> {
   const unavailable = (problem: string, unsupported = false) => ({ node, label, problem, unsupported, tasks: [], truncated: false, judge: null })
   if (skipped) return unavailable(skipped)
   try {

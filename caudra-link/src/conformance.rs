@@ -40,22 +40,22 @@ use crate::{
     clock::{Clock, SystemClock},
     control::{
         Counter, HUB_ENDPOINT_VERSION, HUB_MCP_URL_MARK_CHARS, HUB_MCP_VERSION,
-        HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubCredential, HubCredentialKind,
-        HubEndpoint, HubMcpAuth, HubMcpServer, HubModel, HubModelFields, HubProvider, HubVariable,
-        HubVariableKind, Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE,
-        LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret, MAX_CONTROL_MESSAGE,
-        MAX_HUB_DEFAULT_MODEL_CHARS, MAX_HUB_EFFORT_VALUE_CHARS, MAX_HUB_EFFORT_VALUES,
-        MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS, MAX_HUB_MCP_TIMEOUT_MS,
-        MAX_HUB_MODEL_ID_CHARS, MAX_HUB_MODEL_TOKENS, MAX_HUB_PROVIDER_MODELS,
-        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_HUB_PURPOSE_MODELS,
-        MAX_HUB_REASONING_OPTIONS, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue,
-        ModelClass, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind,
-        QuotaWindowReading, REFUSED_BASE_URL, REFUSED_DEFAULT_MODEL, REFUSED_DEFINITION,
-        REFUSED_DUPLICATE_NAME, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME, REFUSED_MODEL_FIELDS,
-        REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_PURPOSES, REFUSED_SLUG,
-        REFUSED_TAKEN, REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
-        RefusedVariable, StatusActivity, StatusShell, StatusSubagent, header_value_takes,
-        read_json, write_json,
+        HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubEndpoint, HubMcpAuth, HubMcpServer,
+        HubModel, HubModelFields, HubProvider, HubProviderAccount, HubProviderAccountKind,
+        HubVariable, HubVariableKind, Inventory, InventorySession, LIVENESS_TIMEOUT,
+        LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret,
+        MAX_CONTROL_MESSAGE, MAX_HUB_DEFAULT_MODEL_CHARS, MAX_HUB_EFFORT_VALUE_CHARS,
+        MAX_HUB_EFFORT_VALUES, MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_SIGN_IN_CHARS,
+        MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_MODEL_TOKENS,
+        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
+        MAX_HUB_PURPOSE_MODELS, MAX_HUB_REASONING_OPTIONS, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS,
+        Message, MessageQueue, ModelClass, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy,
+        ProcessKind, QuotaWindowReading, REFUSED_BASE_URL, REFUSED_DEFAULT_MODEL,
+        REFUSED_DEFINITION, REFUSED_DUPLICATE_NAME, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME,
+        REFUSED_MODEL_FIELDS, REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL,
+        REFUSED_PURPOSES, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION, RefusedEndpoint,
+        RefusedMcpServer, RefusedProvider, RefusedVariable, StatusActivity, StatusShell,
+        StatusSubagent, header_value_takes, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -96,6 +96,8 @@ const PRE_LOCAL_CONTROL_WIRE_VERSION: u16 = 5;
 const PRE_MANAGEMENT_WIRE_VERSION: u16 = 7;
 const PRE_LENT_VARIABLES_WIRE_VERSION: u16 = 8;
 const PRE_NODE_ID_WIRE_VERSION: u16 = 9;
+const PRE_PROVIDER_ACCOUNTS_WIRE_VERSION: u16 = 10;
+const PRE_PROVIDER_ORIGIN_WIRE_VERSION: u16 = 11;
 const MANAGEMENT_FIELD: &str = "management";
 const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
 const REFUSED_RESPONSE: &str = "refused";
@@ -119,7 +121,8 @@ const INVENTORY_PROMPT: &str = "why does the test fail";
 const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
 const LEASED_PROVIDER: &str = "anthropic";
-const LEASED_CREDENTIAL: &str = "work";
+const LEASED_PROVIDER_ACCOUNT: &str = "work";
+const LEASED_ORIGIN: &str = "0f3a";
 const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
 const LEASED_KEY: &str = "sk-leased-key-canary";
 const LEASED_WINDOW: &str = "5h";
@@ -1007,6 +1010,8 @@ fn framing_rejects_before_allocating(length: usize) {
 #[test_case(PRE_MANAGEMENT_WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::VersionMismatch; "v7_hello_without_management")]
 #[test_case(WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::ProtocolError; "current_requires_management")]
 #[test_case(PRE_NODE_ID_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v9_hello")]
+#[test_case(PRE_PROVIDER_ACCOUNTS_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v10_hello")]
+#[test_case(PRE_PROVIDER_ORIGIN_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v11_hello")]
 fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
@@ -1394,10 +1399,11 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::HubLending {
                 tenure: Some(tenure.clone()),
-                credentials: vec![HubCredential {
+                provider_accounts: vec![HubProviderAccount {
                     provider: LEASED_PROVIDER.into(),
-                    credential: LEASED_CREDENTIAL.into(),
-                    kind: HubCredentialKind::Subscription,
+                    provider_account: LEASED_PROVIDER_ACCOUNT.into(),
+                    kind: HubProviderAccountKind::Subscription,
+                    origin: Some(LEASED_ORIGIN.into()),
                 }],
                 providers: Vec::new(),
                 endpoints: Vec::new(),
@@ -1409,10 +1415,11 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::HubLending {
                 tenure: Some(tenure.clone()),
-                credentials: vec![HubCredential {
+                provider_accounts: vec![HubProviderAccount {
                     provider: DEFINED_PROVIDER.into(),
-                    credential: LEASED_CREDENTIAL.into(),
-                    kind: HubCredentialKind::Keyless,
+                    provider_account: LEASED_PROVIDER_ACCOUNT.into(),
+                    kind: HubProviderAccountKind::Keyless,
+                    origin: None,
                 }],
                 providers: vec![defined_provider()],
                 endpoints: vec![lent_endpoint()],
@@ -1446,9 +1453,9 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider: ModelClass::Decisions.as_str().into(),
-                credential: LENT_ENDPOINT.into(),
+                name: LENT_ENDPOINT.into(),
                 rejected: None,
                 definition: Some(lent_endpoint().digest()),
             },
@@ -1457,9 +1464,9 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider: LEASED_PROVIDER.into(),
-                credential: LEASED_CREDENTIAL.into(),
+                name: LEASED_PROVIDER_ACCOUNT.into(),
                 rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
                 definition: None,
             },
@@ -1497,7 +1504,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 request: request.clone(),
                 resource: LeaseResource::McpServer,
                 provider: String::new(),
-                credential: LENT_MCP.into(),
+                name: LENT_MCP.into(),
                 rejected: None,
                 definition: Some(lent_mcp().digest()),
             },
@@ -1520,7 +1527,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
                 request: request.clone(),
                 resource: LeaseResource::ShellVariable,
                 provider: String::new(),
-                credential: LENT_VARIABLE_ID.into(),
+                name: LENT_VARIABLE_ID.into(),
                 rejected: None,
                 definition: Some(lent_variable().digest),
             },
@@ -1540,16 +1547,16 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
         ),
         (
             Message::LeaseRevoked {
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider: LEASED_PROVIDER.into(),
-                credential: LEASED_CREDENTIAL.into(),
+                name: LEASED_PROVIDER_ACCOUNT.into(),
             },
             "lease_revoked",
         ),
         (
             Message::QuotaReading {
                 provider: LEASED_PROVIDER.into(),
-                credential: LEASED_CREDENTIAL.into(),
+                provider_account: LEASED_PROVIDER_ACCOUNT.into(),
                 observed_at_ms: NOW_MS,
                 windows: vec![QuotaWindowReading {
                     label: LEASED_WINDOW.into(),
@@ -1562,7 +1569,7 @@ fn hub_lending_messages() -> Vec<(Message, &'static str)> {
     ]
 }
 
-/// Each hub credential message round-trips under its own type, and no debug
+/// Each hub provider account message round-trips under its own type, and no debug
 /// output, as a log line prints one, shows a leased credential.
 #[test]
 fn hub_lending_messages_round_trip_and_never_print_a_secret() {
@@ -1614,6 +1621,7 @@ fn defined_provider() -> HubProvider {
         purposes: BTreeMap::from([(BEST_PURPOSE.into(), vec![DEFINED_MODEL.into()])]),
         model_defaults: Some(defined_fields()),
         model_list: vec![defined_model(DEFINED_MODEL)],
+        origin: None,
         unknown: BTreeMap::new(),
     }
 }
@@ -2382,7 +2390,7 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        let mismatches: [fn(&mut Hello); 8] = [
+        let mismatches: [fn(&mut Hello); 10] = [
             |hello| {
                 hello.required_features.insert(MISSING_FEATURE.into());
             },
@@ -2393,6 +2401,8 @@ async fn mismatched_hello_never_admits_data(transport: TransportCase) {
             |hello| hello.link_versions = BTreeSet::from([PRE_MANAGEMENT_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_LENT_VARIABLES_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_NODE_ID_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_PROVIDER_ACCOUNTS_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_PROVIDER_ORIGIN_WIRE_VERSION]),
         ];
         for mismatch in mismatches {
             let fixture = Fixture::new();

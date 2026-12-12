@@ -3,24 +3,30 @@ import { RouterContextProvider, createMemoryHistory } from "@tanstack/react-rout
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ProvidersPage } from "#web/providers/providers-page"
 import { appRouter } from "#web/router"
 import { useProviders, type ProviderManager } from "@/headless/use-providers"
 import { nodePrefix, SELF_NODE, shortNodeId } from "@/lib/node"
-import { FLEET_HUB_CREDENTIALS_PATH } from "@/hub-credentials/api"
-import { usedBy } from "@/hub-credentials/text"
-import { credentialsPath } from "@/credentials/api"
-import { PROVIDER } from "@/credentials/fixture"
+import { FLEET_HUB_PROVIDER_ACCOUNTS_PATH } from "@/hub-provider-accounts/api"
+import { usedBy } from "@/hub-provider-accounts/text"
+import { providerAccountsPath, providerAccountsRefreshPath } from "@/provider-accounts/api"
+import { PROVIDER } from "@/provider-accounts/fixture"
 import { KEY_FOR_OLD_ORIGIN, PROVIDER_SCHEMA_PATH, type Provider } from "@/providers/api"
-import { P, reasoningLabel } from "@/providers/text"
+import { nodesFollow, renameDetail, reservedText, SLUG_RULES, warningText } from "@/providers/rename"
+import { P, providerRefusal, reasoningLabel } from "@/providers/text"
+import { SAVE_BEFORE_RENAMING } from "@/provider-accounts/rename"
+import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
 
 const NODE = testNodeId("gpu")
+const ACCEPTED = 202
+const POOL = "provider-pool"
 const PATH = `${nodePrefix(NODE)}/manage/providers`
 const entries = (["custom", "builtin", "hub_defined"] as const).map((kind): Provider => ({
-  kind, slug: kind, display_name: kind, toml: `[${kind}]\n`, api_key: "set", saved_credentials: true, references: [], problems: [], written: kind === "custom", hub: kind === "hub_defined" ? "home" : null,
+  kind, slug: kind, display_name: kind, toml: `[${kind}]\n`, api_key: "set", saved_provider_accounts: true, references: [], problems: [], written: kind === "custom", hub: kind === "hub_defined" ? "home" : null,
   definition: { display_name: kind, protocol: "openai", base_url: "https://example.com/v1", api_key_env: null, default_model: null, discover_models: false, models: [], purposes: {}, model_defaults: null },
 }))
 const field = (name: string) => ({ name, type: "string", default: "", description: `Help for ${name}`, choices: [], secret: name === "api_key", applies_to: "both", min: null, max: null })
@@ -33,20 +39,21 @@ async function mount(ui: ReactNode, write?: (path: string, init?: RequestInit) =
   const store = createAppStore({
     fetch: async (url, init) => {
       const path = String(url)
+      if (path === NODES_PATH) return Response.json([])
+      if (path === providerAccountsRefreshPath(node)) return new Response(null, { status: ACCEPTED })
       if (init?.method && init.method !== "GET") return write!(path, init)
       if (path === capabilitiesPath(node)) return Response.json({ version: 1, operations: ["providers.read", "providers.write"] })
       if (path === `${nodePrefix(node)}/manage/providers`) return Response.json({ providers: entries, revision: "first" })
       if (path === `${nodePrefix(node)}${PROVIDER_SCHEMA_PATH}`) return Response.json(schema)
-      const reply = read?.(path)
-      if (reply) return reply
-      throw new Error(path)
+      return read?.(path) ?? new Promise<Response>(() => undefined)
     },
     storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, openSocket: () => new Promise(() => {}), route: { read: () => null, write: () => {} }, schedule: queueMicrotask, newPromptId: () => crypto.randomUUID(), setTimeout: () => () => {},
   })
   const router = appRouter(createMemoryHistory({ initialEntries: [`/nodes/${node}/providers`] }))
   await router.load()
   root = createRoot(document.body.appendChild(document.createElement("div")))
-  await act(async () => root.render(<RouterContextProvider router={router}><StoreContext.Provider value={store}>{ui}</StoreContext.Provider></RouterContextProvider>))
+  await act(async () => root.render(<RouterContextProvider router={router}><StoreContext.Provider value={store}><TooltipProvider>{ui}</TooltipProvider></StoreContext.Provider></RouterContextProvider>))
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 }
 const button = (parent: ParentNode, label: string) => [...parent.querySelectorAll("button")].find((b) => b.textContent === label)!
 const click = (el: HTMLElement) => act(async () => el.click())
@@ -60,14 +67,33 @@ const openEditor = async (kind: string) => {
   await act(async () => { button(row(kind), kind === "hub_defined" ? P.view : P.edit).click(); await import("#web/providers/provider-editor") })
 }
 
-test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spent"])("this hub's provider tab counts %s credentials and distinct borrowers", async (kind) => {
-  const cred = { ...PROVIDER.credentials[0]!, lend_only: kind === "lend-only", state: kind === "own" || kind === "lend-only" ? "low" : kind === "keyless" ? "signed_out" : kind }
-  const fleet = { provider: "custom", credential: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
+test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spent"])("this hub's provider tab counts %s accounts and distinct borrowers", async (kind) => {
+  const cred = { ...PROVIDER.accounts[0]!, lend_only: kind === "lend-only", state: kind === "own" || kind === "lend-only" ? "low" : kind === "keyless" ? "signed_out" : kind }
+  const fleet = { provider: "custom", provider_name: "custom", provider_account: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
   await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
-    if (path === FLEET_HUB_CREDENTIALS_PATH) return Response.json({ credentials: [fleet, { ...fleet, credential: "home" }], refreshing: false })
-    if (path === credentialsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", credentials: [cred, { ...cred, lend_only: false, hub_credential: "borrowed" }] }] })
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json({ provider_accounts: [fleet, { ...fleet, provider_account: "home" }], refreshing: false })
+    if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", accounts: [cred, { ...cred, lend_only: false, hub_provider_account: "borrowed" }] }] })
   })
   expect(row("custom").textContent).toContain(usedBy(kind === "own" || kind === "keyless", [shortNodeId(NODE)]))
+})
+
+test("each provider with accounts shows them on a card beside its definition, one with no definition too, and the rest stay in their groups", async () => {
+  const pools = [{ ...PROVIDER, provider: "custom", name: "custom" }, { ...PROVIDER, provider: "lent", name: "Lent" }]
+  await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json({ provider_accounts: [], refreshing: false })
+    if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: pools, revision: "r1" })
+  })
+  const custom = row("custom")
+  expect(custom.getAttribute("data-testid")).toBe(POOL)
+  expect(custom.textContent).toContain(P.custom)
+  expect(custom.textContent).toContain(PROVIDER.accounts[0]!.name)
+  expect(button(custom, P.edit)).toBeDefined()
+  expect(button(custom, P.delete)).toBeDefined()
+  expect(row("lent").getAttribute("data-testid")).toBe(POOL)
+  expect(row("builtin").closest("section")?.getAttribute("aria-label")).toBe(P.builtin)
+  expect(document.querySelector(`section[aria-label="${P.custom}"]`)).toBeNull()
+  await openEditor("custom")
+  expect(dialog().textContent).toContain(P.toml)
 })
 
 test("groups by source and opens the hub definition without write actions", async () => {
@@ -110,7 +136,7 @@ test("the hook sequences form, TOML and delete against each reply's revision and
   await mount(<Probe />, (path, init) => {
     sent.push(`${init?.method} ${path} ${new Headers(init?.headers).get("If-Match")}`)
     if (sent.length === 2) return Response.json({ kind: "stale", error: "changed" }, { status: 412 })
-    return Response.json({ revision: String(sent.length), created: false, credentials_deleted: 0 })
+    return Response.json({ revision: String(sent.length), created: false, provider_accounts_deleted: 0 })
   })
   await act(async () => { await manager.save("custom", {}) })
   await act(async () => { await manager.saveToml("custom", "[custom]", false) })
@@ -164,6 +190,79 @@ test("a new address requires a key decision and consent for saved credentials be
   await click(save)
   expect(sent).toMatchObject({ base_url: url.value, api_key: null, keep_credentials_for_new_origin: true })
   expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("a model option is out of range")
+})
+
+const RENAMED_TO = "lab"
+const renameDialog = () => document.querySelector<HTMLElement>('[data-testid="rename-provider-dialog"]')
+const openRename = async (slug: string) => click(row(slug).querySelector<HTMLElement>('[data-testid="rename-provider"]')!)
+const renameTo = async (slug: string) => {
+  await fill(renameDialog()!.querySelector<HTMLInputElement>('[data-testid="rename-provider-slug"]')!, slug)
+  await click(renameDialog()!.querySelector<HTMLElement>('[data-testid="rename-provider-submit"]')!)
+}
+
+test("only a writable custom provider offers a rename", async () => {
+  await mount(<ProvidersPage node={NODE} />)
+  expect(row("custom").querySelector('[data-testid="rename-provider"]')).not.toBeNull()
+  for (const kind of ["builtin", "hub_defined"]) expect(row(kind).querySelector('[data-testid="rename-provider"]')).toBeNull()
+})
+
+test("a rename sends the new slug against the read revision and shows what to change by hand", async () => {
+  const sent: string[] = []
+  const warning = { kind: "env_name", from: "CUSTOM_API_KEY", to: "LAB_API_KEY", set: false } as const
+  await mount(<ProvidersPage node={NODE} />, (path, init) => {
+    sent.push(`${init?.method} ${path} ${new Headers(init?.headers).get("If-Match")} ${String(init?.body)}`)
+    return Response.json({ revision: "second", slug: RENAMED_TO, warnings: [warning, { kind: "later" }] })
+  })
+  await openRename("custom")
+  expect(renameDialog()!.textContent).toContain(renameDetail("custom"))
+  expect(renameDialog()!.querySelector('[data-testid="rename-provider-nodes"]')).toBeNull()
+  await renameTo(RENAMED_TO)
+  expect(sent).toEqual([`POST ${PATH}/custom/rename "first" {"to":"${RENAMED_TO}"}`])
+  const warnings = renameDialog()!.querySelector('[data-testid="rename-provider-warnings"]')!
+  expect(warnings.querySelectorAll("li")).toHaveLength(1)
+  expect(warnings.textContent).toContain(warningText(warning)!)
+  await click(button(renameDialog()!, P.close))
+  expect(renameDialog()).toBeNull()
+})
+
+test("renaming a provider the hub lends says its nodes follow", async () => {
+  const lent = entries[0]!
+  lent.lent_to = [testNodeId("one"), testNodeId("two")]
+  try {
+    await mount(<ProvidersPage node={NODE} />)
+    await openRename(lent.slug)
+    expect(renameDialog()!.querySelector('[data-testid="rename-provider-nodes"]')?.textContent).toBe(nodesFollow(lent.lent_to.length))
+  } finally {
+    delete lent.lent_to
+  }
+})
+
+test.each(["provider_exists", "lent_provider", "partly_renamed"])("a %s refusal keeps the dialog open and says why", async (kind) => {
+  await mount(<ProvidersPage node={NODE} />, () => Response.json({ error: "refused", kind }, { status: 409 }))
+  await openRename("custom")
+  await renameTo(RENAMED_TO)
+  expect(renameDialog()!.querySelector('[data-testid="rename-provider-failure"]')?.textContent).toBe(providerRefusal(kind)!)
+  expect(renameDialog()!.querySelector<HTMLButtonElement>('[data-testid="rename-provider-submit"]')!.disabled).toBe(false)
+})
+
+test.each([["switching", reservedText("switching")], ["builtin", P.taken], ["Lab", SLUG_RULES]])("the slug %p is refused before sending", async (slug, problem) => {
+  await mount(<ProvidersPage node={NODE} />)
+  await openRename("custom")
+  await fill(renameDialog()!.querySelector<HTMLInputElement>('[data-testid="rename-provider-slug"]')!, slug)
+  expect(renameDialog()!.querySelector('[data-testid="rename-provider-problem"]')?.textContent).toBe(problem)
+  expect(renameDialog()!.querySelector<HTMLButtonElement>('[data-testid="rename-provider-submit"]')!.disabled).toBe(true)
+})
+
+test("unsaved account changes on the page hold a rename back", async () => {
+  await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json({ provider_accounts: [], refreshing: false })
+    if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", name: "custom" }], revision: "r1" })
+  })
+  await click(row("custom").querySelector<HTMLInputElement>('[data-testid="strategy"] input:not(:checked)')!)
+  await openRename("custom")
+  await fill(renameDialog()!.querySelector<HTMLInputElement>('[data-testid="rename-provider-slug"]')!, RENAMED_TO)
+  expect(renameDialog()!.textContent).toContain(SAVE_BEFORE_RENAMING)
+  expect(renameDialog()!.querySelector<HTMLButtonElement>('[data-testid="rename-provider-submit"]')!.disabled).toBe(true)
 })
 
 test("default and per-model reasoning controls have distinct legends and associated help", async () => {

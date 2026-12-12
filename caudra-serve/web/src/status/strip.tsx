@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
 
-import { contextPercent } from "@/credentials/usage"
+import { contextPercent } from "@/provider-accounts/usage"
 import { Clock } from "#web/chat/clock-leaf"
 import { NO_PREFILL } from "@/chat/prefill"
 import type { Todo } from "@/chat/todos/model"

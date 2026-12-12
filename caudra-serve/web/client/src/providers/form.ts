@@ -42,7 +42,7 @@ export function originReview(entry: Provider, draft: ProviderDraft) {
   const key = changed && entry.api_key === "set"
   const keyVariable = draft.fields.api_key_env
   const readsVariable = entry.kind === "builtin" || (typeof keyVariable === "string" && keyVariable === entry.definition?.api_key_env)
-  const credentials = changed && (entry.saved_credentials || readsVariable)
+  const credentials = changed && (entry.saved_provider_accounts || readsVariable)
   const confirmed = credentials && address === draft.credentialsOrigin
   return { address, key, credentials, confirmed, blocked: (key && draft.key === undefined) || (credentials && !confirmed) }
 }

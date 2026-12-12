@@ -1,6 +1,5 @@
 pub mod calibration;
 mod cassette;
-pub mod credentials;
 pub mod decision_pricing;
 pub mod embeddings;
 pub(crate) mod error;
@@ -14,6 +13,8 @@ pub mod model_registry;
 pub mod pdf;
 pub mod pricing;
 pub mod provider;
+pub mod provider_accounts;
+pub mod provider_rename;
 pub(crate) mod providers;
 /// Names for auth lifecycle events, shared so the three OAuth providers report
 /// the same shape under `caudra::provider`.
@@ -44,7 +45,9 @@ pub use provider::WireRequest;
 pub use providers::Timeouts;
 pub use providers::anthropic::auth as anthropic_auth;
 pub use providers::catalog::ProviderData;
-pub use providers::catalog::{catalog_provider, catalog_providers, model_ids, model_meta};
+pub use providers::catalog::{
+    catalog_display_name, catalog_provider, catalog_providers, model_ids, model_meta,
+};
 pub use providers::copilot::auth as copilot_auth;
 pub use providers::copilot::decisions as copilot_decisions;
 pub use providers::dynamic;

@@ -16,11 +16,12 @@ import { SessionSheet, TopSessions } from "#web/usage/sessions"
 import { keyLabel } from "#web/usage/parts"
 import { TimeChart } from "#web/usage/time-chart"
 import { WarmingCard } from "#web/usage/warming"
-import { credentialsSources } from "@/credentials/fleet"
-import { credentialName, lowestLeft } from "@/credentials/usage"
-import { useFleetCredentials } from "@/headless/use-credentials"
+import { providerAccountsSources } from "@/provider-accounts/fleet"
+import { providerAccountName, lowestLeft } from "@/provider-accounts/usage"
+import { useFleetProviderAccounts } from "@/headless/use-provider-accounts"
 import { useUsage } from "@/headless/use-usage"
 import { SELF_NODE, shortNodeId, type NodeId } from "@/lib/node"
+import { PROVIDERS } from "@/providers/text"
 import { hubName, listedNodes, useApp } from "@/store"
 import { DIMENSIONS } from "@/usage/api"
 import { sliceTokens, USAGE_OFFLINE, type FleetUsage, type UsageRow } from "@/usage/fleet"
@@ -57,7 +58,6 @@ import {
   coverageSummary,
   COVERED,
   COVERED_DETAIL,
-  CREDENTIALS,
   INCLUDED,
   LOADING_USAGE,
   lowestQuota,
@@ -70,6 +70,7 @@ import {
   PAYER_DETAILS,
   PAYER_LABELS,
   PREVIOUS_PERIOD,
+  providerKeyLabel,
   QUOTA,
   quotaOf,
   RANGE,
@@ -112,7 +113,7 @@ export function UsageView({ only }: { only?: NodeId }) {
   const { data, busy, error, stale, refresh } = useUsage(search, only, visible)
   const hub = useApp(hubName)
   const listed = useApp(listedNodes)
-  const sources = credentialsSources(hub, listed, USAGE_OFFLINE)
+  const sources = providerAccountsSources(hub, listed, USAGE_OFFLINE)
   const nodeLabel = (node: NodeId) => sources.find((source) => source.node === node)?.label ?? shortNodeId(node)
   const range = search.range ?? DEFAULT_RANGE
   const shownSplit = data?.series.split ?? search.split
@@ -148,6 +149,7 @@ export function UsageView({ only }: { only?: NodeId }) {
                 aggregate={aggregate} filtered={filtered} onPick={(key) => pickOf(data.series.split, key)} />
               <Breakdowns
                 breakdowns={data.breakdowns}
+                providerNames={data.providerNames}
                 measure={measure}
                 payer={payer}
                 aggregate={aggregate}
@@ -237,7 +239,7 @@ function Toolbar({ search, change, aggregate, data, busy, stale, refresh, source
     change({ node: next.length === sources.length || next.length === 0 ? undefined : next })
   }
   const chips = [
-    ...DIMENSIONS.flatMap((dimension) => (search[dimension] === undefined ? [] : [{ key: dimension, name: BREAKDOWN_LABELS[dimension], value: search[dimension]!, remove: () => change({ [dimension]: undefined }) }])),
+    ...DIMENSIONS.flatMap((dimension) => (search[dimension] === undefined ? [] : [{ key: dimension, name: BREAKDOWN_LABELS[dimension], value: providerKeyLabel(search[dimension]!, dimension, data?.providerNames ?? {}), remove: () => change({ [dimension]: undefined }) }])),
     ...(aggregate ? (search.node ?? []).map((node) => ({ key: node, name: BREAKDOWN_LABELS.node, value: nodeLabel(node), remove: () => chooseNode(node, false) })) : []),
   ]
   return (
@@ -418,16 +420,16 @@ function Kpis({ data }: { data: FleetUsage }) {
   )
 }
 
-/** The lowest share of quota any credential of the `included` machines has left, read while `active`, which links to
- * the Credentials page that shows them all. */
+/** The lowest share of quota any account of the `included` machines has left, read while `active`, which links to
+ * the Providers page that shows them all. */
 function QuotaCard({ only, active, included }: { only?: NodeId; active: boolean; included: readonly NodeId[] }) {
-  const { nodes } = useFleetCredentials(active, only)
+  const { nodes } = useFleetProviderAccounts(active, only)
   const lowest = (nodes ?? [])
     .filter((row) => included.includes(row.node))
-    .flatMap((row) => (row.credentials?.providers ?? []).flatMap((provider) => provider.credentials.map((credential) => ({ row, credential }))))
-    .reduce<{ node: NodeId; label: string; name: string; left: number } | null>((least, { row, credential }) => {
-      const left = lowestLeft([credential])
-      return left === null || (least !== null && least.left <= left) ? least : { node: row.node, label: row.label, name: credentialName(credential), left }
+    .flatMap((row) => (row.providerAccounts?.providers ?? []).flatMap((provider) => provider.accounts.map((providerAccount) => ({ row, providerAccount }))))
+    .reduce<{ node: NodeId; label: string; name: string; left: number } | null>((least, { row, providerAccount }) => {
+      const left = lowestLeft([providerAccount])
+      return left === null || (least !== null && least.left <= left) ? least : { node: row.node, label: row.label, name: providerAccountName(providerAccount), left }
     }, null)
   if (lowest === null) return null
   return (
@@ -438,7 +440,7 @@ function QuotaCard({ only, active, included }: { only?: NodeId; active: boolean;
       <CardContent className="flex flex-col gap-1">
         <span>{lowestQuota(formatPercent(lowest.left))}</span>
         <span className="text-xs text-muted-foreground">{quotaOf(lowest.name, only === undefined ? lowest.label : null)}</span>
-        <Link to="/nodes/$node/credentials" params={{ node: lowest.node }} className="text-sm underline underline-offset-2 hover:no-underline">{CREDENTIALS}</Link>
+        <Link to="/nodes/$node/providers" params={{ node: lowest.node }} className="text-sm underline underline-offset-2 hover:no-underline">{PROVIDERS}</Link>
       </CardContent>
     </Card>
   )

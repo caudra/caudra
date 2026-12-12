@@ -1334,7 +1334,7 @@ async fn hear(
             }
             Ok(Message::HubLending {
                 tenure,
-                credentials,
+                provider_accounts,
                 providers,
                 endpoints,
                 mcp,
@@ -1358,7 +1358,7 @@ async fn hear(
                     leases.told(
                         &lender,
                         tenure,
-                        credentials,
+                        provider_accounts,
                         providers,
                         endpoints,
                         mcp,
@@ -1380,9 +1380,9 @@ async fn hear(
                 }
             }
             Ok(Message::LeaseRevoked {
-                resource: LeaseResource::Credential,
+                resource: LeaseResource::ProviderAccount,
                 provider,
-                credential,
+                name: provider_account,
             }) => {
                 let lender = match lending {
                     Some(Lending::Direct { leases, .. }) => Some((leases, hub)),
@@ -1392,7 +1392,7 @@ async fn hear(
                     None => None,
                 };
                 if let Some((leases, lender)) = lender {
-                    leases.revoked(lender, &provider, &credential);
+                    leases.revoked(lender, &provider, &provider_account);
                 }
             }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),

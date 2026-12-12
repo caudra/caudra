@@ -7,10 +7,11 @@ import { ChartContainer, type ChartConfig } from "#web/components/ui/chart"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
 import { keyColors, keyLabel, OTHER_COLOR, StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
+import type { ProviderNames } from "@/usage/api"
 import { CHART_KEYS, rowValue, sliceTokens, type MergedBreakdown, type UsageRow } from "@/usage/fleet"
 import { cacheHitRate, formatCost, formatCount, formatShare, toPercent } from "@/usage/format"
 import { BREAKDOWNS, DEFAULT_TAB, type BreakdownKey, type Measure, type Payer } from "@/usage/query"
-import { BILLED, BREAKDOWN_LABELS, BREAKDOWNS_TITLE, CACHE_HIT, CACHE_HIT_DETAIL, CAPPED, COVERED_SHORT, NAME, OTHER, SHARE, shareOf, shareSummary, SHOW_FEWER, showAll, TOKENS, TURNS } from "@/usage/text"
+import { BILLED, BREAKDOWN_LABELS, BREAKDOWNS_TITLE, CACHE_HIT, CACHE_HIT_DETAIL, CAPPED, COVERED_SHORT, NAME, OTHER, providerKeyLabel, SHARE, shareOf, shareSummary, SHOW_FEWER, showAll, TOKENS, TURNS } from "@/usage/text"
 
 const FIRST_ROWS = 8
 const DONUT_PX = 128
@@ -21,6 +22,7 @@ const OTHER_KEY = "\n"
 
 interface BreakdownsProps {
   breakdowns: Record<BreakdownKey, MergedBreakdown>
+  providerNames: ProviderNames
   measure: Measure
   payer: Payer
   aggregate: boolean
@@ -33,7 +35,7 @@ interface BreakdownsProps {
 
 /** A tab for each breakdown: the share of the measure each row holds, its billed and covered spend side by side, its
  * tokens, cache hits and turns, and a donut of the largest shares. Clicking a row filters by it. */
-export function Breakdowns({ breakdowns, measure, payer, aggregate, tab, onTab, onPick, pickable }: BreakdownsProps) {
+export function Breakdowns({ breakdowns, providerNames, measure, payer, aggregate, tab, onTab, onPick, pickable }: BreakdownsProps) {
   const tabs = BREAKDOWNS.filter(pickable)
   return (
     <Card size="sm" data-testid="usage-breakdowns">
@@ -53,7 +55,7 @@ export function Breakdowns({ breakdowns, measure, payer, aggregate, tab, onTab, 
           </div>
           {tabs.map((key) => (
             <TabsContent key={key} value={key}>
-              <BreakdownTable dimension={key} breakdown={breakdowns[key]} measure={measure} payer={payer} aggregate={aggregate} onPick={pickable(key) ? (row) => onPick(key, row) : null} />
+              <BreakdownTable dimension={key} breakdown={breakdowns[key]} names={providerNames} measure={measure} payer={payer} aggregate={aggregate} onPick={pickable(key) ? (row) => onPick(key, row) : null} />
             </TabsContent>
           ))}
         </Tabs>
@@ -63,16 +65,16 @@ export function Breakdowns({ breakdowns, measure, payer, aggregate, tab, onTab, 
 }
 
 /** A row's name: a project's path with its machine's name on the server page. */
-function RowName({ row, aggregate, dimension }: { row: UsageRow; aggregate: boolean; dimension: BreakdownKey }) {
+function RowName({ row, aggregate, dimension, names }: { row: UsageRow; aggregate: boolean; dimension: BreakdownKey; names: ProviderNames }) {
   return (
     <span className="flex min-w-0 flex-col">
-      <span className="truncate" title={row.label}>{keyLabel(row, dimension, false)}</span>
+      <span className="truncate" title={row.label}>{keyLabel(row, dimension, false, names)}</span>
       {aggregate && row.nodeLabel !== null && row.key !== row.node && <span className="truncate text-xs text-muted-foreground">{row.nodeLabel}</span>}
     </span>
   )
 }
 
-function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPick }: { dimension: BreakdownKey; breakdown: MergedBreakdown; measure: Measure; payer: Payer; aggregate: boolean; onPick: ((row: UsageRow) => void) | null }) {
+function BreakdownTable({ dimension, breakdown, names, measure, payer, aggregate, onPick }: { dimension: BreakdownKey; breakdown: MergedBreakdown; names: ProviderNames; measure: Measure; payer: Payer; aggregate: boolean; onPick: ((row: UsageRow) => void) | null }) {
   const reduced = useReducedMotion()
   const [all, setAll] = useState(false)
   const value = rowValue(measure, payer)
@@ -81,7 +83,7 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
   const colours = keyColors(dimension, shares.slice(0, CHART_KEYS).map((row) => row.key))
   const rest = shares.slice(CHART_KEYS).reduce((sum, row) => sum + value(row), breakdown.other === null ? 0 : value(breakdown.other))
   const donut = [
-    ...shares.slice(0, CHART_KEYS).filter((row) => value(row) > 0).map((row) => ({ key: row.key, label: row.label || OTHER, value: value(row), fill: colours.get(row.key)! })),
+    ...shares.slice(0, CHART_KEYS).filter((row) => value(row) > 0).map((row) => ({ key: row.key, label: providerKeyLabel(row.label, dimension, names) || OTHER, value: value(row), fill: colours.get(row.key)! })),
     ...(rest > 0 ? [{ key: OTHER_KEY, label: OTHER, value: rest, fill: OTHER_COLOR }] : []),
   ]
   const whole = all || breakdown.rows.length <= FIRST_ROWS
@@ -113,7 +115,7 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
         <ChartContainer
           config={{} satisfies ChartConfig}
           role="img"
-          aria-label={shareSummary(name, top === undefined || total === 0 ? null : shareOf(top.label || OTHER, formatShare(share(top))))}
+          aria-label={shareSummary(name, top === undefined || total === 0 ? null : shareOf(providerKeyLabel(top.label, dimension, names) || OTHER, formatShare(share(top))))}
           className="aspect-square shrink-0 self-center"
           style={{ width: DONUT_PX }}
           initialDimension={{ width: DONUT_PX, height: DONUT_PX }}
@@ -142,10 +144,10 @@ function BreakdownTable({ dimension, breakdown, measure, payer, aggregate, onPic
                 <Td lead label={NAME} className="max-w-80">
                   {onPick ? (
                     <button type="button" className="block max-w-full text-left focus-visible:outline-2 focus-visible:outline-ring" onClick={(event) => { event.stopPropagation(); onPick(row) }}>
-                      <RowName row={row} aggregate={aggregate} dimension={dimension} />
+                      <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
                     </button>
                   ) : (
-                    <RowName row={row} aggregate={aggregate} dimension={dimension} />
+                    <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
                   )}
                 </Td>
                 {cells(row, colours.get(row.key) ?? OTHER_COLOR)}

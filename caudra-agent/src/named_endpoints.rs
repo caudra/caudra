@@ -13,8 +13,8 @@ use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
 use caudra_providers::copilot_decisions::decision_sign_in;
-use caudra_providers::credentials::CredentialSource;
-use caudra_providers::credentials::hub::{
+use caudra_providers::provider_accounts::CredentialSource;
+use caudra_providers::provider_accounts::hub::{
     Lent, LentEndpoints, lent_endpoints, lent_key, rescreen_lent,
 };
 use caudra_storage::active_endpoint::{
