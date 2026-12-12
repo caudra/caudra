@@ -19,7 +19,7 @@ use caudra_storage::StateDir;
 use color_eyre::Result;
 use color_eyre::eyre::{OptionExt, bail, ensure};
 
-use super::service;
+use super::service::{self, Invocation};
 
 const EXPERIMENTAL: &[&str] = &["experimental"];
 const FEATURES: [Feature; 2] = [Feature::Connect, Feature::Push];
@@ -87,7 +87,7 @@ pub(super) fn install(lan: Option<IpAddr>, port: Option<u16>, yes: bool) -> Resu
         return Ok(());
     }
     let storage = StateDir::resolve()?;
-    let service = service::install(lan, port, || stop(&storage))?;
+    let service = service::install(&Invocation::serve(lan, port), || stop(&storage))?;
     println!("{}", service.installed_help());
     Ok(())
 }
@@ -156,7 +156,7 @@ pub(super) fn setup(yes: bool, lan: Option<IpAddr>) -> Result<ExitCode> {
     }
     let exe = env::current_exe()?;
     let (mut child, startup_help) = if install_at_login {
-        let service = service::install(lan, None, || stop(&storage))?;
+        let service = service::install(&Invocation::serve(lan, None), || stop(&storage))?;
         (None, service.startup_help())
     } else {
         stop(&storage)?;

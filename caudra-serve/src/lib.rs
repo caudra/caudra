@@ -212,9 +212,9 @@ pub use link::{
     pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
     reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
 };
-pub use node_instance::NodeClaim;
 #[cfg(unix)]
-pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record};
+pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record, restart_node};
+pub use node_instance::{NodeClaim, stop_node};
 pub use pairing::settled_pairing;
 pub use projects::Projects;
 pub use push::MobileSession;

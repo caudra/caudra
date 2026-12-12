@@ -54,15 +54,23 @@ pub(crate) fn restart_in_place(
 /// [`restart_in_place`], answering `202 Accepted` before the server winds
 /// down.
 pub(crate) async fn restart(State(state): State<Arc<AppState>>) -> Response {
-    let restarting = tokio::task::spawn_blocking(move || {
+    accepted(move || {
         restart_in_place(
             state.restarts.as_ref(),
             &state.stop,
             &state.cause,
             API_SOURCE,
         )
-    });
-    match restarting.await {
+    })
+    .await
+}
+
+/// Runs `restarting` off the runtime, answering `202 Accepted` once it
+/// stopped the process for a restart, else `409 Conflict` with why not.
+pub(crate) async fn accepted(
+    restarting: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(restarting).await {
         Ok(Ok(())) => StatusCode::ACCEPTED.into_response(),
         Ok(Err(reason)) => (StatusCode::CONFLICT, reason).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),

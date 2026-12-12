@@ -73,7 +73,8 @@ impl Node {
         let parts = parts(storage, root, LinkService::ALL.into(), true);
         let policy = parts.policy.clone();
         let store = LinkStore::open(storage.persistent_path()).unwrap();
-        let node = HeadlessNode::start(store, parts, NodeClaim::take(storage).unwrap()).unwrap();
+        let node =
+            HeadlessNode::start(store, parts, NodeClaim::take(storage).unwrap(), None).unwrap();
         let links = node.tui_links();
         let (stop, ended) = waited(node);
         Self {

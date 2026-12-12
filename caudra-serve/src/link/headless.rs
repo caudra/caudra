@@ -11,6 +11,7 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use caudra_agent::mcp::McpCommand;
 use caudra_agent::peers::PeerHost;
@@ -165,6 +166,12 @@ pub enum NodeError {
     ManagedLimits(String),
     #[error("{NODE_RUNNING}{}", holder(.0))]
     NodeRunning(Option<u32>),
+    #[error("the Caudra node{} was asked to stop but still runs after {budget:?}", holder(.pid))]
+    StillRunning { pid: Option<u32>, budget: Duration },
+    #[error(
+        "the Caudra node (PID {pid}) stopped to restart but did not answer again within {budget:?}; check its terminal or log, or start it with caudra node"
+    )]
+    NotBack { pid: u32, budget: Duration },
     #[error(transparent)]
     Limits(#[from] LimitsError),
     #[error(transparent)]
@@ -191,7 +198,8 @@ impl NodeError {
     }
 }
 
-/// How [`NodeError::NodeRunning`] names the node, when its lock says.
+/// How [`NodeError::NodeRunning`] and [`NodeError::StillRunning`] name the
+/// node, when its lock says.
 fn holder(pid: &Option<u32>) -> String {
     pid.map(|pid| format!(" (PID {pid})")).unwrap_or_default()
 }
@@ -909,21 +917,34 @@ impl LinkedProcess {
 pub struct HeadlessNode {
     process: LinkedProcess,
     claim: NodeClaim,
+    controls: NodeControls,
     #[cfg(all(unix, test))]
     tui_links: Arc<TuiLinks>,
 }
 
 impl HeadlessNode {
     /// Dials the selected hubs and serves them within `parts.policy`, and on
-    /// Unix serves this user's agent browser calls and the links of the TUIs
-    /// of its state on the socket of `claim`. Fails before dialing if a
-    /// named hub is unknown or revoked, or none is selected.
-    pub fn start(store: LinkStore, parts: NodeParts, claim: NodeClaim) -> Result<Self, NodeError> {
+    /// Unix serves this user's agent browser calls, restart and stop
+    /// requests, and the links of the TUIs of its state on the socket of
+    /// `claim`. It restarts in place as `restarts` says. Fails before
+    /// dialing if a named hub is unknown or revoked, or none is selected.
+    pub fn start(
+        store: LinkStore,
+        parts: NodeParts,
+        claim: NodeClaim,
+        restarts: Option<Restarts>,
+    ) -> Result<Self, NodeError> {
         #[cfg(unix)]
         let mut claim = claim;
         #[cfg(unix)]
         let listener = claim.local.listen()?;
         let (process, node_state) = LinkedProcess::start(store, parts, ProcessKind::Headless)?;
+        let controls = NodeControls::new(
+            process.control.clone(),
+            process.stop.clone(),
+            process.cause.clone(),
+            restarts,
+        );
         #[cfg(unix)]
         let served = match process.tui_links.clone() {
             Some(tui_links) => claim
@@ -932,6 +953,7 @@ impl HeadlessNode {
                     listener,
                     node_state,
                     Arc::clone(&tui_links),
+                    controls.clone(),
                     process.runtime.handle(),
                     process.stop.clone(),
                 )
@@ -956,6 +978,7 @@ impl HeadlessNode {
         Ok(Self {
             process,
             claim,
+            controls,
             #[cfg(all(unix, test))]
             tui_links,
         })
@@ -1011,15 +1034,9 @@ impl HeadlessNode {
         )
     }
 
-    /// What the node's own terminal drives it with, restarting in place
-    /// as `restarts` says.
-    pub fn controls(&self, restarts: Option<Restarts>) -> NodeControls {
-        NodeControls::new(
-            self.process.control.clone(),
-            self.process.stop.clone(),
-            self.process.cause.clone(),
-            restarts,
-        )
+    /// What the node's own terminal drives it with.
+    pub fn controls(&self) -> NodeControls {
+        self.controls.clone()
     }
 
     /// Blocks until a stop is requested, every hub it paired with revoked

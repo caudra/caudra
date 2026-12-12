@@ -1,9 +1,20 @@
-//! What the terminal a `caudra node` runs in drives it with, and the hub
-//! rows its block follows.
+//! What the terminal a `caudra node` runs in, and on Unix this user's other
+//! Caudra processes on its socket, drive it with, and the hub rows its block
+//! follows.
 
 use std::io;
 
+#[cfg(unix)]
+use axum::Router;
+#[cfg(unix)]
+use axum::extract::State;
+#[cfg(unix)]
+use axum::response::Response;
+#[cfg(unix)]
+use axum::routing::post;
 use caudra_link::{HubPin, Management};
+#[cfg(unix)]
+use http::StatusCode;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -11,9 +22,15 @@ use super::controls::{LinkPhase, LinkWatch, LinkedControl, hub_id};
 use super::dial::Hub;
 use super::headless::{NodeError, hub_status};
 use crate::console::{self, HubRow};
+#[cfg(unix)]
+use crate::restart::{RESTART_PATH, accepted};
 use crate::restart::{Restarts, restart_in_place};
+#[cfg(unix)]
+use crate::routes::SHUTDOWN_PATH;
 use crate::{StopCause, StopSignal, TERMINAL_SOURCE, stop_from_terminal};
 
+#[cfg(unix)]
+const SOCKET_SOURCE: &str = "socket";
 const SECURE_LINK_SCHEME: &str = "wss";
 const SECURE_PAGE_SCHEME: &str = "https";
 const PAGE_SCHEME: &str = "http";
@@ -51,12 +68,21 @@ impl NodeControls {
     /// Checks the binary, then stops the node for a restart in place, or
     /// says why it keeps running instead. Blocks while the check runs.
     pub fn restart(&self) -> Result<(), String> {
-        restart_in_place(
-            self.restarts.as_ref(),
-            &self.stop,
-            &self.cause,
-            TERMINAL_SOURCE,
-        )
+        self.restart_for(TERMINAL_SOURCE)
+    }
+
+    fn restart_for(&self, source: &str) -> Result<(), String> {
+        restart_in_place(self.restarts.as_ref(), &self.stop, &self.cause, source)
+    }
+
+    /// What this user's other Caudra processes ask of the node on its
+    /// socket: a restart in place, and a stop.
+    #[cfg(unix)]
+    pub(crate) fn routes(self) -> Router {
+        Router::new()
+            .route(RESTART_PATH, post(restart))
+            .route(SHUTDOWN_PATH, post(shutdown))
+            .with_state(self)
     }
 
     /// Stops the node as `signal` would.
@@ -119,6 +145,18 @@ impl NodeControls {
             .map(|pin| node_page(&pin.url, &self.control.node_key()))
             .transpose()
     }
+}
+
+#[cfg(unix)]
+async fn restart(State(controls): State<NodeControls>) -> Response {
+    accepted(move || controls.restart_for(SOCKET_SOURCE)).await
+}
+
+#[cfg(unix)]
+async fn shutdown(State(controls): State<NodeControls>) -> StatusCode {
+    tracing::info!(source = SOCKET_SOURCE, "stop requested");
+    controls.stop.cancel();
+    StatusCode::ACCEPTED
 }
 
 /// The page of node `node` in the web UI of the hub whose link address is

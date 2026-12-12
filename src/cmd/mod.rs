@@ -69,14 +69,15 @@ use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, ServeAction,
-    normalize_tool_name,
+    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, NodeAction,
+    ServeAction, normalize_tool_name,
 };
 use crate::docs;
 use crate::startup::Startup;
 use crate::update;
 
 pub use restart::{Finish, restart};
+use service::Program;
 
 /// The three names Workcell's shell forwards from this process into every
 /// command it runs. Windows reads the last two, Unix the first.
@@ -825,7 +826,7 @@ pub fn dispatch(
         Some(Command::Serve {
             action: Some(ServeAction::Uninstall),
             ..
-        }) => service::uninstall()?,
+        }) => service::uninstall(Program::Serve)?,
         Some(Command::Serve {
             action:
                 Some(ServeAction::Pair {
@@ -855,6 +856,25 @@ pub fn dispatch(
             no_open,
         }) => return serve::run(port, bind, replace, no_startup_link, no_open, &cli, held),
         Some(Command::Node {
+            action:
+                Some(NodeAction::Install {
+                    yes,
+                    roots,
+                    hubs,
+                    name,
+                }),
+            ..
+        }) => node::install(roots, hubs, name, yes)?,
+        Some(Command::Node {
+            action: Some(NodeAction::Uninstall),
+            ..
+        }) => service::uninstall(Program::Node)?,
+        Some(Command::Node {
+            action: Some(NodeAction::Restart),
+            ..
+        }) => return node::restart().map(Finish::Exit),
+        Some(Command::Node {
+            action: None,
             roots,
             hubs,
             name,
