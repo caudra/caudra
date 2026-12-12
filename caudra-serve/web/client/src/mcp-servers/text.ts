@@ -119,7 +119,6 @@ export const HUB_REMOVE_DETAIL = "This server deletes it from its global mcp.tom
 export const ON_THIS_HUB = "On this hub"
 export const onThisHubLabel = (name: string) => `${name} on this hub`
 export const NODES_ONLY = "Nodes only"
-export const THIS_HUB_ITSELF = "this hub"
 /** What Manage nodes says of turning a server on or off for this hub's own sessions. */
 export const HUB_MCP_WORDS = {
   review: { on: "Turn on for this hub", off: "Turn off for this hub" },
@@ -139,4 +138,3 @@ export const SHARED_IDENTITY = "Every node it is lent to signs in as this server
 export const unresolvedHeaders = (names: readonly string[]) => `No node gets ${names.join(", ")} until this server can read it: a variable it reads is not set, or a file it reads cannot be read.`
 export const sendsHeaders = (names: readonly string[]) => `Sends ${names.join(", ")}`
 export const setsVariables = (names: readonly string[]) => `Sets ${names.join(", ")}`
-export const assignedTo = (nodes: readonly string[]) => (nodes.length === 0 ? "Assigned to no node" : `Assigned to ${nodes.join(", ")}`)

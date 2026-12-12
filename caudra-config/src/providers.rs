@@ -21,7 +21,7 @@ use caudra_storage::thinking::ReasoningOptions;
 
 use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
-use crate::decisions::{DECISION_PRESETS, DECISIONS_TABLE, DecisionEndpointDef};
+use crate::decisions::{DECISION_PRESETS, DECISIONS_TABLE, DecisionEndpointDef, DecisionProtocol};
 use crate::embeddings::{EMBEDDING_PRESETS, EMBEDDINGS_TABLE, EmbeddingEndpointDef};
 use crate::images::{IMAGES_TABLE, ImageEndpointDef};
 use crate::interpolation::{self, ConfigTextError, Lookup};
@@ -1698,6 +1698,11 @@ pub trait EndpointTable: Serialize + DeserializeOwned + Clone {
     /// Each preset's destination and the variable its key comes from, which
     /// applies only to an endpoint at that preset's own server.
     fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)>;
+
+    /// Whether the endpoint sends an account sign-in and never takes a key.
+    fn signs_in(&self) -> bool {
+        false
+    }
 }
 
 impl EndpointTable for DecisionEndpointDef {
@@ -1727,15 +1732,20 @@ impl EndpointTable for DecisionEndpointDef {
     }
 
     fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)> {
-        DECISION_PRESETS.iter().map(|preset| {
-            (
+        DECISION_PRESETS.iter().filter_map(|preset| {
+            let variable = preset.api_key_env?;
+            Some((
                 Destination {
                     protocol: preset.protocol.as_str(),
                     base_url: preset.base_url,
                 },
-                preset.api_key_env,
-            )
+                variable,
+            ))
         })
+    }
+
+    fn signs_in(&self) -> bool {
+        self.protocol == DecisionProtocol::Copilot
     }
 }
 

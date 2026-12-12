@@ -3,15 +3,17 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_config::WebUserAgent;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
+use tokio::time;
 
 use crate::BrowserError;
-use crate::cdp::Cdp;
+use crate::cdp::{Cdp, CdpError};
 use crate::discover::{Flavor, Found};
 use crate::sandbox::{Sandbox, SandboxBlocker};
 use crate::{extensions, identity};
@@ -34,6 +36,12 @@ const FLAGS: &[&str] = &[
     "--disable-background-timer-throttling",
 ];
 const FIRST_PAGE: &str = "about:blank";
+/// How long a browser whose pipe closed gets to exit, so its status can say how it ended.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
+/// What the dynamic loader prints before the library it could not find.
+const MISSING_LIBRARY: &str = "error while loading shared libraries: ";
+const INSTALL_LIBRARIES: &str = "Install the shared libraries Chromium needs with the system's package manager, then open the browser again";
+const OUTPUT_CHARS: usize = 300;
 
 pub(crate) struct Launched {
     pub child: Child,
@@ -57,13 +65,50 @@ pub(crate) async fn launch(
     let mut command = command(executable, profile, sandbox, extensions, flag.as_deref())?;
     fs::create_dir_all(profile).map_err(failed)?;
     command.stderr(File::create(log).map_err(failed)?);
-    let (child, cdp) = transport::start(command, profile).await?;
-    let version = cdp.call("Browser.getVersion", json!({}), None).await?;
+    let (mut child, cdp) = transport::start(command, profile).await?;
+    let version = match cdp.call("Browser.getVersion", json!({}), None).await {
+        Err(CdpError::Closed) => return Err(exited(&mut child, &executable.path, log).await),
+        version => version?,
+    };
     Ok(Launched {
         child,
         cdp,
         user_agent: identity::page_override(user_agent, &version),
     })
+}
+
+/// Why Chromium closed its pipe before it answered: it exited, and its stderr in `log` says why.
+async fn exited(child: &mut Child, executable: &Path, log: &Path) -> BrowserError {
+    let status = time::timeout(EXIT_WAIT, child.wait())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let output = fs::read_to_string(log).unwrap_or_default();
+    BrowserError::Launch(early_exit(executable, status, &output, log))
+}
+
+fn early_exit(executable: &Path, status: Option<ExitStatus>, output: &str, log: &Path) -> String {
+    let executable = executable.display();
+    let missing = output
+        .lines()
+        .find_map(|line| line.split_once(MISSING_LIBRARY))
+        .and_then(|(_, rest)| rest.split(':').next());
+    if let Some(library) = missing {
+        return format!(
+            "{executable} needs {library}, which this system lacks. {INSTALL_LIBRARIES}"
+        );
+    }
+    let status = status
+        .map(|status| format!(" ({status})"))
+        .unwrap_or_default();
+    match output.lines().map(str::trim).rfind(|line| !line.is_empty()) {
+        Some(line) => format!(
+            "{executable} exited during startup{status}. Its last line of output: \"{}\". The full output is in {}",
+            line.chars().take(OUTPUT_CHARS).collect::<String>(),
+            log.display()
+        ),
+        None => format!("{executable} exited during startup{status} and printed nothing"),
+    }
 }
 
 fn command(
@@ -313,6 +358,80 @@ mod tests {
             args.iter().any(|arg| arg == NO_SANDBOX),
             expected,
             "{args:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod early_exit_tests {
+    use std::path::Path;
+
+    use test_case::test_case;
+
+    use super::{INSTALL_LIBRARIES, early_exit};
+
+    const EXECUTABLE: &str = "/opt/chrome/chrome";
+    const LOG: &str = "/state/browser/default/caudra-browser.log";
+    const MISSING: &str = "/opt/chrome/chrome: error while loading shared libraries: libnss3.so: cannot open shared object file: No such file or directory\n";
+    const CRASHED: &str = "[1:1:ERROR:gpu_init.cc] noise\n[1:1:FATAL:zygote_host_impl_linux.cc] No usable sandbox!\n\n";
+
+    #[test_case(MISSING, &format!("{EXECUTABLE} needs libnss3.so, which this system lacks. {INSTALL_LIBRARIES}") ; "a_missing_library_is_named")]
+    #[test_case(CRASHED, &format!("{EXECUTABLE} exited during startup. Its last line of output: \"[1:1:FATAL:zygote_host_impl_linux.cc] No usable sandbox!\". The full output is in {LOG}") ; "the_last_line_of_output_is_quoted")]
+    #[test_case("", &format!("{EXECUTABLE} exited during startup and printed nothing") ; "silence_is_said")]
+    fn an_early_exit_says_why(output: &str, expected: &str) {
+        assert_eq!(
+            early_exit(Path::new(EXECUTABLE), None, output, Path::new(LOG)),
+            expected
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exit_tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    use caudra_config::WebUserAgent;
+    use tempfile::TempDir;
+
+    use super::{INSTALL_LIBRARIES, launch};
+    use crate::discover::{Flavor, Found, Source};
+    use crate::sandbox::Sandbox;
+
+    const FAKE_BROWSER: &str = "#!/bin/sh\necho \"$0: error while loading shared libraries: libgbm.so.1: cannot open shared object file: No such file or directory\" >&2\nexit 127\n";
+
+    #[tokio::test]
+    async fn a_browser_that_cannot_load_says_which_library_it_lacks() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("chrome");
+        fs::write(&path, FAKE_BROWSER).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let found = Found {
+            path: path.clone(),
+            source: Source::Config,
+            flavor: Flavor::Full,
+        };
+        let sandbox = Sandbox {
+            blocker: None,
+            allow_unsandboxed: false,
+        };
+        let error = launch(
+            &found,
+            &dir.path().join("profile"),
+            &dir.path().join("browser.log"),
+            &sandbox,
+            &[],
+            &WebUserAgent::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not start the browser: {} needs libgbm.so.1, which this system lacks. {INSTALL_LIBRARIES}",
+                path.display()
+            )
         );
     }
 }

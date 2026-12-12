@@ -36,7 +36,7 @@ use crate::setup;
 use crate::startup::Startup;
 
 const MESSAGING_CONFIG: &str =
-    "[experimental]\nserve = true\nagent_messaging = true\n[link]\nauto_local = false\n";
+    "[experimental]\nagent_messaging = true\n[link]\nauto_local = false\n";
 const LABEL_FIELD: &str = "label";
 const SESSION_NAME: &str = "reviewer";
 const TEXT: &str = "the nightly build failed";

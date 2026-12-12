@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_agent::AgentMode;
-use caudra_agent::peers::hub::{MailStore, NewMail, QUEUED_AT_HUB, SqliteMailStore};
+use caudra_agent::peers::hub::{
+    CONTROL_NOT_GRANTED, MailStore, NewMail, QUEUED_AT_HUB, STALE_REVISION, SqliteMailStore,
+};
 use caudra_agent::peers::mail::{
     CommandAnswer, LogChannel, MailCommand, MailFrame, read_frame, write_frame,
 };
@@ -28,15 +30,19 @@ use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, StoredPeerControls};
 use futures_lite::AsyncWriteExt;
 use futures_lite::future::block_on;
-use serde_json::Value;
+use http::{Method, StatusCode};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::time;
 
 use super::headless::{parts, state_dir};
 use super::relay::{Process, ended, refusal};
-use super::{HUB_LABEL, LABEL_FIELD, Rig, WAIT, WEBSOCKET_SCHEME, eventually, link_hub};
+use super::{
+    HUB_LABEL, LABEL_FIELD, Rig, SCOPES_FIELD, WAIT, WEBSOCKET_SCHEME, eventually, link_hub,
+};
 use crate::access::Scope;
+use crate::link::api::node_path;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
 use crate::link::mail::MAX_MAIL_CHANNELS_PER_LINK;
@@ -48,7 +54,8 @@ const CONTROLLER: &str = "controller";
 /// A host token as a [`PeerHost`] says it in its hello.
 const HOST_TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const SESSION_NAME: &str = "reviewer";
-const ALIAS: &str = "builder";
+const ALIAS: &str = "peer_builder";
+const TOPIC: &str = "builder";
 pub(super) const TEXT: &str = "the nightly build failed";
 pub(super) const REQUEST: &str = "nightly-failure";
 const NEVER_ANSWERED: &str = "the hub never answered the mail channel";
@@ -63,6 +70,25 @@ const COMMAND_ID: u64 = 1;
 /// Longer than the five minutes a sender may retry a message.
 const QUEUED_FOR: Duration = Duration::from_secs(10 * 60);
 const ISSUED_FIELD: &str = "issued_ms";
+const PARTICIPANTS_PATH: &str = "/api/messaging/participants?after=";
+const MEMBERSHIP_PATH: &str = "/api/messaging/membership";
+const PARTICIPANTS_FIELD: &str = "participants";
+const SESSION_FIELD: &str = "session";
+const INSTANCE_FIELD: &str = "instance";
+const REVISION_FIELD: &str = "revision";
+const CONTROL_FIELD: &str = "control";
+const TOPICS_FIELD: &str = "topics";
+const CHANGED_FIELD: &str = "changed";
+const SAVED_FIELD: &str = "saved";
+const DETAIL_FIELD: &str = "detail";
+const ACTION_FIELD: &str = "action";
+const VALUE_FIELD: &str = "value";
+const SUBSCRIBE: &str = "subscribe";
+const PATTERN: &str = "ci.*";
+/// What a change to a session that keeps no record answers it saved.
+const EPHEMERAL: &str = "ephemeral";
+const NEVER_PARTICIPATED: &str = "the hub never listed the session as a participant";
+const NEVER_REVISED: &str = "the hub never listed the session's new memberships";
 
 fn mail_policy(services: &[LinkService]) -> Policy {
     Policy {
@@ -136,7 +162,7 @@ async fn linked_commands_have_hub_history(publish: bool) {
     welcomed(&mut channel).await;
     let command = if publish {
         MailCommand::Publish {
-            topic: ALIAS.to_owned(),
+            topic: TOPIC.to_owned(),
             text: TEXT.to_owned(),
             from: CONTROLLER.to_owned(),
             key: None,
@@ -285,22 +311,26 @@ impl Machine {
     /// A machine whose node links to the server of its own state too when
     /// `auto_local` says so, though none runs there.
     fn linked_with(rig: &Rig, auto_local: bool) -> Self {
+        let mut machine = Self::paired(rig, auto_local);
+        machine.link(rig);
+        machine
+    }
+
+    fn paired(rig: &Rig, auto_local: bool) -> Self {
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL), true).unwrap();
         let peers = private_dir();
         let host =
             PeerHost::unlinked_in(peers.path().canonicalize().unwrap(), Arc::default()).unwrap();
-        let mut machine = Self {
+        Self {
             id: store.identity().public().node_id().to_string(),
             host,
             linked: None,
             auto_local,
             state,
             peers,
-        };
-        machine.link(rig);
-        machine
+        }
     }
 
     fn link(&mut self, rig: &Rig) {
@@ -636,12 +666,12 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
 
     let published = send(MailCommand::Publish {
         from: CONTROLLER.to_owned(),
-        topic: ALIAS.to_owned(),
+        topic: TOPIC.to_owned(),
         text: TEXT.to_owned(),
         key: None,
     })
     .unwrap();
-    let logged = send(log_of(ALIAS)).unwrap();
+    let logged = send(log_of(TOPIC)).unwrap();
 
     assert!(
         matches!(published, CommandAnswer::Receipt { .. }),
@@ -661,7 +691,7 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
 fn a_command_goes_to_the_server_of_this_machine_while_it_runs() {
     let rig = Rig::around(TestServer::start_claimed_with_access(messaging(None)));
 
-    let answer = mail_command(&rig.hub.state_dir, &LinkConfig::default(), log_of(ALIAS)).unwrap();
+    let answer = mail_command(&rig.hub.state_dir, &LinkConfig::default(), log_of(TOPIC)).unwrap();
 
     assert_eq!(
         answer,
@@ -678,4 +708,90 @@ fn a_machine_whose_hub_routes_no_mail_has_no_hub() {
     let session = machine.register(None);
 
     assert_eq!(block_on(session.list()).unwrap_err(), NO_HUB);
+}
+
+/// `session` as `GET /api/messaging/participants` lists it, once `listed`
+/// holds of it.
+fn participant(
+    rig: &Rig,
+    session: &PeerSession,
+    what: &str,
+    listed: impl Fn(&Value) -> bool,
+) -> Value {
+    let wanted = Value::from(session.session_id().to_string());
+    let mut found = None;
+    eventually(what, || {
+        let reply = rig.send(Method::GET, PARTICIPANTS_PATH, None);
+        let page: Value = serde_json::from_str(&reply.body).unwrap();
+        found = page[PARTICIPANTS_FIELD]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|participant| participant[SESSION_FIELD] == wanted && listed(participant))
+            .cloned();
+        found.is_some()
+    });
+    found.unwrap()
+}
+
+/// Subscribes the participant `read` lists to [`PATTERN`] through
+/// `POST /api/messaging/membership`, at the revision it lists.
+fn subscribe(rig: &Rig, read: &Value) -> (StatusCode, Value) {
+    let reply = rig.send(
+        Method::POST,
+        MEMBERSHIP_PATH,
+        Some(json!({
+            INSTANCE_FIELD: read[INSTANCE_FIELD],
+            REVISION_FIELD: read[REVISION_FIELD],
+            ACTION_FIELD: SUBSCRIBE,
+            VALUE_FIELD: PATTERN,
+        })),
+    );
+    (reply.status, serde_json::from_str(&reply.body).unwrap())
+}
+
+/// The owner reads the sessions of every linked machine from the hub, and
+/// changes the memberships of those on a machine it grants `mail:control`,
+/// which pairing alone never grants.
+#[test]
+fn the_owner_changes_memberships_only_on_machines_granted_control() {
+    let rig = routing_mail(None);
+    let mut granted = Machine::paired(&rig, false);
+    let withheld = Machine::linked(&rig);
+    let every = Scope::ALL.map(Scope::name);
+    let regranted = rig.send(
+        Method::PATCH,
+        &node_path(&granted.id),
+        Some(json!({ SCOPES_FIELD: every })),
+    );
+    assert_eq!(regranted.status, StatusCode::OK, "{}", regranted.body);
+    granted.link(&rig);
+    let controlled = granted.register(None);
+    let kept = withheld.register(None);
+    let read = participant(&rig, &controlled, NEVER_PARTICIPATED, |_| true);
+    let read_kept = participant(&rig, &kept, NEVER_PARTICIPATED, |_| true);
+
+    let (changed, applied) = subscribe(&rig, &read);
+    let (refused, why_refused) = subscribe(&rig, &read_kept);
+    let (stale, why_stale) = subscribe(&rig, &read);
+
+    assert_eq!(
+        (&read[CONTROL_FIELD], &read_kept[CONTROL_FIELD]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(changed, StatusCode::OK, "{applied}");
+    assert_eq!(
+        (&applied[CHANGED_FIELD], &applied[SAVED_FIELD]),
+        (&json!(true), &json!(EPHEMERAL))
+    );
+    assert_eq!(controlled.controls().topics, [PATTERN]);
+    assert_eq!(refused, StatusCode::CONFLICT);
+    assert_eq!(why_refused[DETAIL_FIELD], CONTROL_NOT_GRANTED);
+    assert!(kept.controls().topics.is_empty());
+    assert_eq!(stale, StatusCode::CONFLICT);
+    assert_eq!(why_stale[DETAIL_FIELD], STALE_REVISION);
+    let revised = participant(&rig, &controlled, NEVER_REVISED, |listed| {
+        listed[TOPICS_FIELD] == json!([PATTERN])
+    });
+    assert_eq!(revised[REVISION_FIELD], applied[REVISION_FIELD]);
 }

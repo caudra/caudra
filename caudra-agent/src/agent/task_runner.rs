@@ -978,12 +978,14 @@ mod tests {
         output: 20,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
     const SECOND_TURN: TokenUsage = TokenUsage {
         input: 50,
         output: 10,
         cache_creation: 0,
         cache_read: 0,
+        reasoning: 0,
     };
 
     fn answer_schema() -> Value {

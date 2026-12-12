@@ -1,10 +1,10 @@
 {
-  "protocol": 9,
+  "protocol": 14,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 9,
+      "protocol": 14,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -35,7 +35,9 @@
           "driving": null,
           "blocked": 3,
           "hold": null,
-          "approval": null
+          "approval": null,
+          "emulating": null,
+          "routes": []
         },
         {
           "id": "8A20",
@@ -58,7 +60,27 @@
           },
           "blocked": 3,
           "hold": null,
-          "approval": null
+          "approval": null,
+          "emulating": {
+            "network": {
+              "preset": "slow-3g",
+              "offline": false,
+              "latencyMs": 2000.0,
+              "downloadKbps": 400.0,
+              "uploadKbps": 400.0
+            },
+            "cpu": 4.0,
+            "cache": "disabled"
+          },
+          "routes": [
+            {
+              "id": "rt_7",
+              "url": "*://api.example.com/*",
+              "method": "POST",
+              "action": "fulfill",
+              "remaining": 2
+            }
+          ]
         },
         {
           "id": "8A21",
@@ -81,7 +103,9 @@
             "reason": "log in to the shop",
             "since": 1764400000000
           },
-          "approval": null
+          "approval": null,
+          "emulating": null,
+          "routes": []
         },
         {
           "id": "8A22",
@@ -116,7 +140,41 @@
               40
             ],
             "since": 1764400000000
-          }
+          },
+          "emulating": null,
+          "routes": []
+        },
+        {
+          "id": "9B31",
+          "url": "http://localhost:5173/",
+          "title": "Dev server",
+          "loading": false,
+          "favicon": "data:image/png;base64,iVBORw0KGgo=",
+          "owner": "agent",
+          "incognito": false,
+          "active": false,
+          "canBack": true,
+          "canForward": false,
+          "dialog": null,
+          "fileChooser": null,
+          "driving": null,
+          "blocked": 3,
+          "hold": null,
+          "approval": {
+            "id": "apr_check-session-cookie-2",
+            "session": "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55",
+            "title": "Order the parts",
+            "reason": "check the session cookie the login set",
+            "op": "reveal",
+            "label": "POST https://shop.example/login?next=%2Fcart",
+            "role": null,
+            "value": null,
+            "clipped": false,
+            "rect": null,
+            "since": 1764400000000
+          },
+          "emulating": null,
+          "routes": []
         }
       ],
       "active": "tab_github-pulls"
@@ -196,6 +254,11 @@
       "x": 120.5,
       "y": 64.0,
       "action": "click"
+    },
+    {
+      "type": "cursor",
+      "tab": "tab_github-pulls",
+      "cursor": "pointer"
     },
     {
       "type": "runStep",
@@ -310,7 +373,7 @@
     },
     {
       "type": "hello",
-      "protocol": 9,
+      "protocol": 14,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -461,6 +524,14 @@
     },
     {
       "type": "closeTab",
+      "id": "tab_github-pulls"
+    },
+    {
+      "type": "clearEmulation",
+      "id": "tab_github-pulls"
+    },
+    {
+      "type": "clearRoutes",
       "id": "tab_github-pulls"
     },
     {
@@ -1019,6 +1090,44 @@
     "blocked",
     "failed"
   ],
+  "cursors": [
+    "auto",
+    "default",
+    "none",
+    "context-menu",
+    "help",
+    "pointer",
+    "progress",
+    "wait",
+    "cell",
+    "crosshair",
+    "text",
+    "vertical-text",
+    "alias",
+    "copy",
+    "move",
+    "no-drop",
+    "not-allowed",
+    "grab",
+    "grabbing",
+    "all-scroll",
+    "col-resize",
+    "row-resize",
+    "n-resize",
+    "e-resize",
+    "s-resize",
+    "w-resize",
+    "ne-resize",
+    "nw-resize",
+    "se-resize",
+    "sw-resize",
+    "ew-resize",
+    "ns-resize",
+    "nesw-resize",
+    "nwse-resize",
+    "zoom-in",
+    "zoom-out"
+  ],
   "blankSteers": [
     {
       "type": "steer",
@@ -1112,7 +1221,9 @@
         "driving": null,
         "blocked": 3,
         "hold": null,
-        "approval": null
+        "approval": null,
+        "emulating": null,
+        "routes": []
       }
     ],
     "install": {
@@ -1289,6 +1400,187 @@
       "framework": "Vite",
       "likelyDevServer": true,
       "cwd": "/home/user/app"
+    }
+  ],
+  "captures": [
+    {
+      "capture": "cap_000000000001",
+      "kind": "har",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "entries": 42,
+        "bodies": 0
+      }
+    },
+    {
+      "capture": "cap_000000000002",
+      "kind": "body",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "request": 7,
+        "mime": "application/json",
+        "bytes": 48213
+      }
+    },
+    {
+      "capture": "cap_000000000003",
+      "kind": "cpu",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "duration_ms": 1520.5,
+        "samples": 1200,
+        "self": [
+          {
+            "function": "render",
+            "file": "src/app.ts",
+            "line": 12,
+            "column": 4,
+            "self_ms": 320.1,
+            "total_ms": 410.2,
+            "mapped": true
+          }
+        ],
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000004",
+      "kind": "trace",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "duration_ms": 3100.0,
+        "long_tasks": {
+          "count": 3,
+          "total_ms": 410.0,
+          "top": []
+        },
+        "vitals": {
+          "fcp_ms": 820.0,
+          "lcp": {
+            "ms": 1240.5,
+            "size": 90000,
+            "type": "image",
+            "node_id": 12,
+            "element": "IMG"
+          },
+          "cls": {
+            "score": 0.012,
+            "total": 0.02,
+            "shifts": 2,
+            "top": []
+          }
+        },
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000005",
+      "kind": "heap_snapshot",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "nodes": 120000,
+        "self_bytes": 9800000,
+        "by_count": [],
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000006",
+      "kind": "heap_sampling",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "total_bytes": 2400000,
+        "samples": 310,
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000007",
+      "kind": "coverage",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "ready",
+      "bytes": 48213,
+      "created": 1795188198000,
+      "summary": {
+        "js": {
+          "files": 4,
+          "bytes": 200000,
+          "used_bytes": 80000,
+          "unused_bytes": 120000,
+          "used_pct": 40.0
+        },
+        "css": {
+          "files": 1,
+          "bytes": 10000,
+          "used_bytes": 2500,
+          "unused_bytes": 7500,
+          "used_pct": 25.0
+        },
+        "untrusted": true
+      }
+    },
+    {
+      "capture": "cap_000000000008",
+      "kind": "cpu",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "recording",
+      "bytes": 0,
+      "created": 1795188198000
+    },
+    {
+      "capture": "cap_000000000009",
+      "kind": "trace",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "finishing",
+      "bytes": 0,
+      "created": 1795188198000
+    },
+    {
+      "capture": "cap_00000000000a",
+      "kind": "heap_snapshot",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "failed",
+      "reason": "the capture outgrew the space the browser keeps for captures",
+      "bytes": 0,
+      "created": 1795188198000
+    },
+    {
+      "capture": "cap_00000000000b",
+      "kind": "har",
+      "tab": "tab_github-pulls",
+      "session": "s1",
+      "state": "cancelled",
+      "reason": "the user took the tab over",
+      "bytes": 0,
+      "created": 1795188198000
     }
   ]
 }

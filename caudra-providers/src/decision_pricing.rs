@@ -67,6 +67,7 @@ mod tests {
             output,
             cache_creation,
             cache_read,
+            reasoning: 0,
         }
     }
 

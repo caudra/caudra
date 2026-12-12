@@ -84,9 +84,9 @@ pub(super) mod tests {
     const THIRD_TEXT: &str = "Nightly build 1044 is running";
     const TOPIC: &str = "ci.failures";
     const PATTERN: &str = "ci.*";
-    const HANDLE: &str = "ci-watcher";
+    const HANDLE: &str = "peer_ci-watcher";
     const ADDRESSED_HANDLE: &str = "@ci-watcher";
-    const MISSING_HANDLE: &str = "nobody-here";
+    const MISSING_HANDLE: &str = "peer_nobody-here";
     const MALFORMED_HANDLE: &str = "CI_Watcher";
     const LABEL: &str = "nightly-ci";
     const OTHER_LABEL: &str = "release bot";

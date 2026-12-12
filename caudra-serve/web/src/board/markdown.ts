@@ -5,6 +5,7 @@ import { boardSessions, filtering, LINK_HOW, shows, type BoardFilter } from "./m
 
 /** What copies of a card and of the board name, in the toast they share. */
 export const COPIED_CARD = "Card"
+export const COPIED_CARDS = "Cards"
 export const COPIED_BOARD = "Board"
 export const COPY_SOURCE = "board"
 const SEPARATOR = " · "
@@ -57,6 +58,11 @@ export function cardMarkdown(card: BoardCard, lanes: BoardLane[], made: CardComm
     section("References", card.refs.filter(ref => ref.kind !== "commit").map(ref => `- ${refText(ref)}`)),
   ]
   return `${blocks.filter(block => block.length > 0).map(text).join("\n\n")}\n`
+}
+
+/** Each of `cards` as {@link cardMarkdown} writes it, one after another. */
+export function cardsMarkdown(cards: BoardCard[], lanes: BoardLane[]): string {
+  return cards.map(card => cardMarkdown(card, lanes)).join("\n")
 }
 
 /** What `filter` keeps, in words, or null when it shows every card. */

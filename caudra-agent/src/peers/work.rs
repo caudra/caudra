@@ -24,7 +24,7 @@ use super::ledger::{
 use super::screening::{Judgement, ScreenKey};
 use super::{
     Delivery, HELD_SCREENED, PeerHost, PeerSession, PolicyHold, Route, Sender, SessionInner,
-    SessionState, WireMode, WorkCursor, WorkReported, lock, policy_hold, valid_handle, wall_ms,
+    SessionState, WireMode, WorkCursor, WorkReported, lock, policy_hold, valid_label, wall_ms,
 };
 use crate::{AgentMode, DoneReason};
 
@@ -524,9 +524,9 @@ impl SessionState {
     }
 }
 
-/// Validates a consumer group name, which follows the messaging-name grammar.
+/// Validates a consumer group name: lowercase letters, digits and hyphens.
 pub fn parse_group(value: &str) -> Result<String, String> {
-    if valid_handle(value) {
+    if valid_label(value) {
         Ok(value.to_owned())
     } else {
         Err(INVALID_GROUP.into())
@@ -538,7 +538,7 @@ pub(super) fn check_memberships(groups: &[String]) -> Result<(), String> {
         return Err(TOO_MANY_MEMBERSHIPS.into());
     }
     let unique: HashSet<_> = groups.iter().collect();
-    if unique.len() != groups.len() || !groups.iter().all(|group| valid_handle(group)) {
+    if unique.len() != groups.len() || !groups.iter().all(|group| valid_label(group)) {
         return Err(INVALID_GROUP.into());
     }
     Ok(())

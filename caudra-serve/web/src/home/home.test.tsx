@@ -129,6 +129,17 @@ test("Home with nothing to show yet offers what it makes and folds nothing", asy
   expect(document.querySelector('[data-testid="home-create"]')).not.toBeNull()
 })
 
+test("hiding the first-run checklist keeps the starter and survives reopening Home", async () => {
+  await mountHome([], [])
+  const checklist = '[data-testid="setup-checklist"]'
+  act(() => [...document.querySelectorAll<HTMLButtonElement>(`${checklist} button`)].find(button => button.textContent === "Hide")!.click())
+  expect(document.querySelector(checklist)).toBeNull()
+  expect(document.querySelector('[data-testid="starter-prompt"]')).not.toBeNull()
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  await mountHome([], [])
+  expect(document.querySelector(checklist)).toBeNull()
+})
+
 test("a lone checkout names its branch and opens its board, graph and terminal from the header", async () => {
   const store = await mountHome()
 

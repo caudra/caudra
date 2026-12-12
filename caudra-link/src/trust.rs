@@ -1,4 +1,5 @@
 use caudra_storage::id::{Node, canonical_id};
+use caudra_storage::memory_sync::{HUB_PINS_FILE as HUBS_FILE, HUB_PINS_LIMIT as REGISTRY_LIMIT};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use futures::future::{self, BoxFuture, FutureExt};
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,6 @@ use crate::{
 pub const HUBS_VERSION: u32 = 3;
 const PRE_ENROLLMENT_HUBS_VERSION: u32 = 1;
 const PRE_NODE_ID_HUBS_VERSION: u32 = 2;
-const REGISTRY_LIMIT: usize = 1024 * 1024;
-const HUBS_FILE: &str = "link/hubs.json";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

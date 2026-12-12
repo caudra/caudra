@@ -25,6 +25,7 @@ use tracing::warn;
 use crate::AgentMode;
 use crate::headless::{Live, peer_name};
 use crate::hooks::handle::HookHandle;
+use crate::peers::hub::ControlSaver;
 use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SpanSink};
 use crate::permissions::PermissionManager;
 
@@ -144,11 +145,16 @@ impl PeerSteward {
         self.publish(None);
     }
 
-    /// Tells the session's peers it rests under `title`, its wakes held while `suppressed`.
+    /// Tells the session's peers it rests under `title`, its wakes held while `suppressed`. A
+    /// session whose first real title this is answers to the name it spells from now on.
     pub(crate) fn rest(&self, title: &str, suppressed: bool) {
         self.busy.store(false, Ordering::Release);
         self.suppressed.store(suppressed, Ordering::Release);
-        self.publish(Some(peer_name(title)));
+        let name = peer_name(title);
+        if let Err(error) = self.peer.adopt_title(&name) {
+            warn!(%error, session = %self.peer.session_id(), "messaging name not taken from the title");
+        }
+        self.publish(Some(name));
     }
 
     fn publish(&self, name: Option<String>) {
@@ -251,6 +257,9 @@ pub(crate) struct PeerRegistrar {
     pub(crate) stop: PeerStop,
     /// Publishes the commission markers the registration writes.
     pub(crate) spans: SpanSink,
+    /// Saves the memberships the hub's owner changes, as the session saves
+    /// its own.
+    pub(crate) control_saver: ControlSaver,
 }
 
 impl PeerRegistrar {
@@ -295,6 +304,7 @@ impl PeerRegistrar {
             .detach();
         }
         peer.set_span_sink(Arc::clone(&self.spans));
+        peer.set_control_saver(Arc::clone(&self.control_saver));
         if let Err(error) = peer.claim_handle() {
             warn!(%error, session = %session_id, "agent messaging name unavailable");
             notices.push(PeerNotice::Unnamed(error));
@@ -537,6 +547,7 @@ impl PeerSlot {
 mod tests {
     use std::time::Duration;
 
+    use caudra_storage::sessions::DEFAULT_TITLE;
     use smol::Timer;
     use test_case::test_case;
 
@@ -544,6 +555,7 @@ mod tests {
     use crate::peers::{WorkSource, held_work};
 
     const TITLE: &str = "Nightly triage";
+    const TITLED_HANDLE: &str = "peer_nightly-triage";
     const DEADLINE: Duration = Duration::from_secs(30);
     const TOLD: &str = "the descriptor must say what the session does";
     const MODE_TOLD: &str = "the descriptor must carry the session's mode";
@@ -619,6 +631,23 @@ mod tests {
                 expected,
                 "{TOLD}"
             );
+        });
+    }
+
+    #[test]
+    fn a_rest_under_the_first_real_title_takes_the_name_it_spells() {
+        smol::block_on(async {
+            let held = held_work().await;
+            let mut untitled = held.worker.descriptor();
+            untitled.name = DEFAULT_TITLE.into();
+            held.worker.update(untitled).unwrap();
+            held.worker.claim_handle().unwrap();
+            let steward = steward(held.worker.clone(), None);
+
+            steward.rest(TITLE, false);
+
+            assert_eq!(held.worker.handle().as_deref(), Some(TITLED_HANDLE));
+            assert_eq!(held.worker.descriptor().name, TITLE);
         });
     }
 

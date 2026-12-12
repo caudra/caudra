@@ -19,6 +19,7 @@ use crate::BrowserError;
 use crate::cdp::Event;
 use crate::codrive::CoDrive;
 use crate::origin;
+use crate::page_cursor::PageCursor;
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
@@ -218,6 +219,8 @@ fn ordered(message: &ClientMessage) -> bool {
             | ClientMessage::Ping { .. }
             | ClientMessage::BlockedRequests
             | ClientMessage::CloseTab { .. }
+            | ClientMessage::ClearEmulation { .. }
+            | ClientMessage::ClearRoutes { .. }
             | ClientMessage::Screenshot { .. }
             | ClientMessage::TakeControl
             | ClientMessage::HandBack { .. }
@@ -418,6 +421,7 @@ struct Viewer {
     /// The tab list sent last, as sent.
     last_tabs: String,
     gate: InputGate,
+    cursor: PageCursor,
 }
 
 /// Serves one screencast viewer of `view`'s tabs in `supervisor`'s browser until `incoming` ends,
@@ -469,6 +473,7 @@ pub async fn run(
         out,
         last_tabs: String::new(),
         gate: InputGate::default(),
+        cursor: PageCursor::default(),
     };
     viewer.send(&ServerMessage::Hello {
         protocol: STREAM_PROTOCOL_VERSION,
@@ -522,6 +527,7 @@ pub async fn run(
             shot = finished(&mut viewer.shooting) => if let Ok(shot) = shot {
                 viewer.send(&shot);
             },
+            found = viewer.cursor.read_done() => viewer.on_cursor(found),
         }
     }
 }
@@ -650,10 +656,9 @@ pub(crate) async fn control(
                 send(out, &ServerMessage::BlockedRequests { tab, requests });
             }
         }
-        ClientMessage::CloseTab { id } => match (view.holding)(&id) {
-            Some(holding) => holding.close_tab(&id).await?,
-            None => return Err(BrowserError::NoTab(id)),
-        },
+        ClientMessage::CloseTab { id } => holding(view, &id)?.close_tab(&id).await?,
+        ClientMessage::ClearEmulation { id } => holding(view, &id)?.clear_emulation(&id).await?,
+        ClientMessage::ClearRoutes { id } => holding(view, &id)?.clear_routes(&id).await?,
         ClientMessage::TakeControl => {
             if let Some(session) = session {
                 browser.take_over(session.tab());
@@ -736,6 +741,11 @@ pub(crate) async fn control(
         message => return Ok(Some(message)),
     }
     Ok(None)
+}
+
+/// The running browser that holds tab `id` of `view`'s project.
+fn holding(view: &ProjectView, id: &str) -> Result<Arc<Browser>, BrowserError> {
+    (view.holding)(id).ok_or_else(|| BrowserError::NoTab(id.to_owned()))
 }
 
 /// Changes how the run that drives `session`'s tab goes on, as the user asked.
@@ -1022,9 +1032,22 @@ impl Viewer {
         }
     }
 
+    fn on_cursor(&mut self, found: Option<&'static str>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if let Some(cursor) = self.cursor.changed(session, found) {
+            self.send(&ServerMessage::Cursor {
+                tab: session.tab().to_owned(),
+                cursor: cursor.to_owned(),
+            });
+        }
+    }
+
     async fn attach(&mut self, requested: Option<String>) {
         self.session = None;
         self.held = false;
+        self.cursor.reset();
         if elsewhere(&self.browser, &self.view, requested.as_deref()) {
             self.moved = true;
             return;
@@ -1086,22 +1109,25 @@ impl Viewer {
         claim_input(&self.browser, self.session.as_ref()).await
     }
 
-    async fn input(&self, method: &str, params: Value) {
-        if self.may_input().await.is_some()
-            && let Some(session) = &self.session
-        {
-            session.notify(method, params);
+    /// Whether the input reached the page.
+    async fn input(&self, method: &str, params: Value) -> bool {
+        if self.may_input().await.is_none() {
+            return false;
         }
+        self.session
+            .as_ref()
+            .inspect(|session| session.notify(method, params))
+            .is_some()
     }
 
     /// A pointer passing over the page or scrolling it claims nothing, and a tab the agent drives
-    /// ignores it.
-    fn hover(&self, params: Value) {
-        if let Some(session) = &self.session
-            && self.browser.owner(session.tab()) != Some(Owner::Agent)
-        {
-            session.notify(MOUSE_EVENT, params);
-        }
+    /// ignores it. Whether it reached the page.
+    fn hover(&self, params: Value) -> bool {
+        self.session
+            .as_ref()
+            .filter(|session| self.browser.owner(session.tab()) != Some(Owner::Agent))
+            .inspect(|session| session.notify(MOUSE_EVENT, params))
+            .is_some()
     }
 
     /// Handles `message` now, unless the input gate holds it back.
@@ -1175,9 +1201,14 @@ impl Viewer {
                 modifiers,
             } => {
                 let params = json!({ "type": event, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": click_count, "modifiers": modifiers });
-                match event {
+                let reached = match event {
                     MouseEvent::Moved => self.hover(params),
-                    MouseEvent::Pressed | MouseEvent::Released => self.input(MOUSE_EVENT, params).await,
+                    MouseEvent::Pressed | MouseEvent::Released => {
+                        self.input(MOUSE_EVENT, params).await
+                    }
+                };
+                if reached && let Some(session) = &self.session {
+                    self.cursor.moved(session, x, y);
                 }
             }
             ClientMessage::Wheel {
@@ -1186,22 +1217,32 @@ impl Viewer {
                 dx,
                 dy,
                 modifiers,
-            } => self.hover(
-                json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers }),
-            ),
-            ClientMessage::Key(key) => self.input(KEY_EVENT, key_params(&key)).await,
-            ClientMessage::Touch { event, points } => self.input(
-                TOUCH_EVENT,
-                json!({ "type": event, "touchPoints": points, "modifiers": 0 }),
-            ).await,
+            } => {
+                self.hover(
+                    json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers }),
+                );
+            }
+            ClientMessage::Key(key) => {
+                self.input(KEY_EVENT, key_params(&key)).await;
+            }
+            ClientMessage::Touch { event, points } => {
+                self.input(
+                    TOUCH_EVENT,
+                    json!({ "type": event, "touchPoints": points, "modifiers": 0 }),
+                )
+                .await;
+            }
             ClientMessage::Ime {
                 text,
                 sel_start,
                 sel_end,
-            } => self.input(
-                IME_EVENT,
-                json!({ "text": text, "selectionStart": sel_start, "selectionEnd": sel_end }),
-            ).await,
+            } => {
+                self.input(
+                    IME_EVENT,
+                    json!({ "text": text, "selectionStart": sel_start, "selectionEnd": sel_end }),
+                )
+                .await;
+            }
             ClientMessage::Grab { on } => {
                 if self.may_input().await.is_some()
                     && let Some(session) = &self.session

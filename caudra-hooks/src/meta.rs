@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 
+use caudra_apps::meta::messaging_target;
 use caudra_apps::schedule::Cron;
 
 use crate::args::{ArgDecl, parse_decls};
@@ -25,10 +26,9 @@ pub const MAX_EXPIRES: Duration = Duration::from_hours(30 * 24);
 const MIN_PER_HOUR: u32 = 1;
 /// The most entries a header list holds.
 pub const MAX_ENTRIES: usize = 16;
-const MAX_HANDLE_BYTES: usize = 32;
+const MAX_GROUP_BYTES: usize = 32;
 /// Ends a sender pattern; alone, it matches every sender.
 pub const NAME_WILDCARD: &str = "*";
-const NAME_PREFIX: char = '@';
 const PREFIX_WILDCARD: &str = "-*";
 const HEADER_SCALARS: [ScalarKind; 4] = [
     ScalarKind::String,
@@ -425,16 +425,12 @@ fn parse_trigger(path: &str, value: Value) -> Result<Trigger, MetaError> {
             groups: entries(
                 &option(FIELD_GROUPS),
                 groups,
-                checked(is_handle, INVALID_GROUP),
+                checked(is_group, INVALID_GROUP),
             )?,
             states: options(&option(FIELD_STATES), states, &DEFAULT_STATES)?,
         },
         RawTrigger::CommissionFinished { assignees, states } => Trigger::CommissionFinished {
-            assignees: entries(
-                &option(FIELD_ASSIGNEES),
-                assignees,
-                checked(is_sender_pattern, INVALID_SENDER),
-            )?,
+            assignees: entries(&option(FIELD_ASSIGNEES), assignees, sender_pattern)?,
             states: options(&option(FIELD_STATES), states, &DEFAULT_OUTCOMES)?,
         },
         RawTrigger::Schedule(schedule) => Trigger::Schedule(parse_schedule(path, schedule)?),
@@ -446,11 +442,7 @@ fn parse_filter(path: &str, raw: RawMessageFilter) -> Result<MessageFilter, Meta
     Ok(MessageFilter {
         audiences: options(&option(FIELD_AUDIENCES), raw.audiences, &DEFAULT_AUDIENCES)?,
         topics: entries(&option(FIELD_TOPICS), raw.topics, opaque)?,
-        senders: entries(
-            &option(FIELD_SENDERS),
-            raw.senders,
-            checked(is_sender_pattern, INVALID_SENDER),
-        )?,
+        senders: entries(&option(FIELD_SENDERS), raw.senders, sender_pattern)?,
         from_hooks: raw.from_hooks,
     })
 }
@@ -604,9 +596,9 @@ pub fn is_valid_name(name: &str) -> bool {
         })
 }
 
-/// A messaging name or consumer group name, without the `@`.
-fn is_handle(name: &str) -> bool {
-    name.len() <= MAX_HANDLE_BYTES
+/// A consumer group name.
+fn is_group(name: &str) -> bool {
+    name.len() <= MAX_GROUP_BYTES
         && name
             .bytes()
             .next()
@@ -616,12 +608,19 @@ fn is_handle(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// `@name`, `@prefix-*`, or `*` for every sender.
-fn is_sender_pattern(pattern: &str) -> bool {
-    pattern == NAME_WILDCARD
-        || pattern
-            .strip_prefix(NAME_PREFIX)
-            .is_some_and(|name| is_handle(name.strip_suffix(PREFIX_WILDCARD).unwrap_or(name)))
+/// `@name`, `@prefix-*`, or `*` for every sender, with the messaging name
+/// spelled canonically: a bare one gains its `peer_` prefix.
+fn sender_pattern(path: &str, pattern: String) -> Result<String, MetaError> {
+    if pattern == NAME_WILDCARD {
+        return Ok(pattern);
+    }
+    let (stem, wildcard) = match pattern.strip_suffix(PREFIX_WILDCARD) {
+        Some(stem) => (stem, PREFIX_WILDCARD),
+        None => (pattern.as_str(), ""),
+    };
+    messaging_target(stem)
+        .map(|name| format!("{name}{wildcard}"))
+        .ok_or_else(|| invalid(path, INVALID_SENDER))
 }
 
 #[cfg(test)]
@@ -970,7 +969,7 @@ if event.state == "completed" {
                     Trigger::MessageReceived(MessageFilter {
                         audiences: vec![Audience::Topic],
                         topics: strings(&["swarm.*"]),
-                        senders: strings(&["@worker-*", NAME_WILDCARD]),
+                        senders: strings(&["@peer_worker-*", NAME_WILDCARD]),
                         from_hooks: true,
                     }),
                     Trigger::WorkFinished {
@@ -991,7 +990,8 @@ if event.state == "completed" {
     }
 
     #[test_case(r#"{ kind: "commission_finished" }"#, Vec::new(), DEFAULT_OUTCOMES.to_vec(); "every_assignee_and_state_by_default")]
-    #[test_case(r#"{ kind: "commission_finished", assignees: ["@builder-*"], states: ["deadline_exceeded"] }"#, strings(&["@builder-*"]), vec![CommissionOutcome::DeadlineExceeded]; "given_assignees_and_states")]
+    #[test_case(r#"{ kind: "commission_finished", assignees: ["@builder-*"], states: ["deadline_exceeded"] }"#, strings(&["@peer_builder-*"]), vec![CommissionOutcome::DeadlineExceeded]; "given_assignees_and_states")]
+    #[test_case(r#"{ kind: "commission_finished", assignees: ["@peer_builder"] }"#, strings(&["@peer_builder"]), DEFAULT_OUTCOMES.to_vec(); "a_prefixed_assignee")]
     fn commission_finished_reads_its_options(
         trigger: &str,
         assignees: Vec<String>,
@@ -1023,6 +1023,7 @@ if event.state == "completed" {
     #[test_case(r#"{ kind: "message_received", senders: ["ci-watcher"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_sender_without_at")]
     #[test_case(r#"{ kind: "message_received", senders: ["@worker*"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_wildcard_without_its_hyphen")]
     #[test_case(r#"{ kind: "message_received", senders: ["@CI"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "an_uppercase_sender")]
+    #[test_case(r#"{ kind: "message_received", senders: ["@ci", "@peer_ci"] }"#, "meta.triggers[1].senders[1]", DUPLICATE_ENTRY; "a_sender_repeated_with_its_prefix")]
     #[test_case(r#"{ kind: "message_received", topics: ["ci.failures", "ci.failures"] }"#, "meta.triggers[1].topics[1]", DUPLICATE_ENTRY; "a_repeated_topic")]
     #[test_case(r#"{ kind: "work_finished", groups: ["Swarm"] }"#, "meta.triggers[1].groups[0]", INVALID_GROUP; "an_invalid_group")]
     #[test_case(r#"{ kind: "work_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_states")]

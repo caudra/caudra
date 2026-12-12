@@ -47,6 +47,7 @@ export interface ShellState {
   /** Why the server refused this page's event stream, while it does. */
   streamRefusal: string | null
   connect: (code: string | null) => Promise<void>
+  retrySignIn: () => Promise<void>
   refresh: () => Promise<void>
   /** What the event stream found: the server online, unreachable, refusing
    * the stream for `reason`, or this browser signed out. */
@@ -93,6 +94,7 @@ export function createShellSlice(
 ): StateCreator<AppState, [], [], ShellState> {
   return (set, get) => {
     let latest = 0
+    let failedLoginCode: string | null = null
 
     function unreachable(error: unknown): Outcome {
       console.debug("Caudra server unreachable", error)
@@ -169,14 +171,17 @@ export function createShellSlice(
       refusal: null,
       streamRefusal: null,
       connect: async (code) => {
+        failedLoginCode = null
         try {
           set({ refusal: code === null ? null : await signIn(code) })
         } catch (error) {
+          failedLoginCode = code
           set({ ...unreachable(error), refusal: null })
           return
         }
         await check(true)
       },
+      retrySignIn: () => failedLoginCode === null ? check(true) : get().connect(failedLoginCode),
       refresh: () => check(false),
       reached: (connection, reason) => {
         if (connection === "signed-out") {

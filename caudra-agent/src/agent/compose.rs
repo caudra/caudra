@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use caudra_providers::provider::Provider;
 use caudra_providers::{AgentError, Message, Model, RequestOptions, TokenUsage};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
@@ -82,7 +83,7 @@ pub async fn compose(
         &tools,
         None,
         cancel,
-        RequestOptions::default().clamped(&model),
+        RequestOptions::for_purpose(LedgerPurpose::ChangeRequest.storage_name()).clamped(&model),
         None,
     );
     let response = futures_lite::future::race(request, async {

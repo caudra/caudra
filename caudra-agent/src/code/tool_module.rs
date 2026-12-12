@@ -44,6 +44,7 @@ const ROLE_PARAM: &str = "role";
 const APPROVE_PARAM: &str = "approve";
 const FORMAT_PARAM: &str = "format";
 const DOWNLOAD_PARAM: &str = "download";
+const CAPTURE_PARAM: &str = "capture";
 const EXPRESSION_PARAM: &str = "expression";
 const SELECTOR_PARAM: &str = "selector";
 const FILES_PARAM: &str = "files";
@@ -53,6 +54,38 @@ const ACCEPT_PARAM: &str = "accept";
 const PROFILE_PARAM: &str = "profile";
 const INCOGNITO_PARAM: &str = "incognito";
 const REASON_PARAM: &str = "reason";
+const TYPE_PARAM: &str = "type";
+const STATUS_PARAM: &str = "status";
+const METHOD_PARAM: &str = "method";
+const FAILED_PARAM: &str = "failed";
+const SINCE_PARAM: &str = "since";
+const ALL_PAGES_PARAM: &str = "all_pages";
+const REQUEST_ID_PARAM: &str = "id";
+const BODY_PARAM: &str = "body";
+const REVEAL_PARAM: &str = "reveal";
+const BODIES_PARAM: &str = "bodies";
+const KIND_PARAM: &str = "kind";
+const KINDS_PARAM: &str = "kinds";
+const OPTIONS_PARAM: &str = "options";
+const QUERY_PARAM: &str = "query";
+const RELOAD_PARAM: &str = "reload";
+const NAVIGATE_PARAM: &str = "navigate";
+const PERFORM_PARAM: &str = "perform";
+const GC_PARAM: &str = "gc";
+const NETWORK_PARAM: &str = "network";
+const CPU_PARAM: &str = "cpu";
+const CACHE_PARAM: &str = "cache";
+const RESET_PARAM: &str = "reset";
+const BLOCK_PARAM: &str = "block";
+const FULFILL_PARAM: &str = "fulfill";
+const HEADERS_PARAM: &str = "headers";
+const DELAY_MS_PARAM: &str = "delay_ms";
+const TIMES_PARAM: &str = "times";
+const ROUTE_PARAM: &str = "route";
+const ALL_PARAM: &str = "all";
+const NETWORK_PRESETS: &[&str] = &["slow-3g", "fast-3g", "offline", "none"];
+const CACHE_MODES: &[&str] = &["enabled", "disabled"];
+const CAPTURE_KINDS: &[&str] = &["cpu", "trace", "heap_sampling", "coverage"];
 const OPS: &[&str] = &[
     "click",
     "type",
@@ -131,6 +164,65 @@ const TAB: Param = Param::optional(
     Type::Str,
     Fallback::Null,
     "A tab id from `status` or `open`, or the active tab when left out.",
+);
+const CAPTURE: Param = Param::required(
+    CAPTURE_PARAM,
+    Type::Str,
+    "A capture id from `status`, such as `cap_3f9a0c21b7e4`.",
+);
+const GC: Param = Param::optional(
+    GC_PARAM,
+    Type::Bool,
+    Fallback::Null,
+    "Collect the page's garbage first, as the DevTools Memory panel's button does, so only what the page still holds counts.",
+);
+const CAPTURE_OPTIONS: Param = Param::optional(
+    OPTIONS_PARAM,
+    Type::Dict,
+    Fallback::Null,
+    "How to record: `{ interval_us, screenshots }`. `interval_us` is the microseconds between a cpu capture's samples, 100 when left out, from 10 to 100000. `screenshots: true` has a trace record screenshots of the page, which makes the file much larger.",
+);
+const URL_FILTER: Param = Param::optional(
+    URL_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "Part of the URL, as `network` shows it with its secrets masked. Case does not matter.",
+);
+const TYPE_FILTER: Param = Param::optional(
+    TYPE_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "Chromium's resource type, such as `Fetch`, `XHR`, `Script` or `Document`. Case does not matter.",
+);
+const STATUS_FILTER: Param = Param::optional(
+    STATUS_PARAM,
+    Type::Any,
+    Fallback::Null,
+    "A status code such as `404`, a class from `\"1xx\"` to `\"5xx\"`, or `\"failed\"`.",
+);
+const METHOD_FILTER: Param = Param::optional(
+    METHOD_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "An HTTP method, such as `POST`.",
+);
+const FAILED_FILTER: Param = Param::optional(
+    FAILED_PARAM,
+    Type::Bool,
+    Fallback::Null,
+    "`true` for the requests that failed, `false` for the others.",
+);
+const SINCE_FILTER: Param = Param::optional(
+    SINCE_PARAM,
+    Type::Int,
+    Fallback::Null,
+    "Only requests after this id, such as the `next` of an earlier answer.",
+);
+const ALL_PAGES_FILTER: Param = Param::optional(
+    ALL_PAGES_PARAM,
+    Type::Bool,
+    Fallback::Null,
+    "Also the requests of the pages the tab showed before its current one.",
 );
 const GOAL_PARAM: &str = "goal";
 const INPUTS_PARAM: &str = "inputs";
@@ -291,7 +383,7 @@ pub static RENDER_DOC: ModuleDoc = ModuleDoc {
     ],
     namespace: RENDER_MODULE,
     summary: "`render`: HTML pages shown to the user in this chat; charts, plots, diagrams, dashboards, mockups, wide tables",
-    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires experimental.serve and the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.\n\
+    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.\n\
 Before you reply with a chart or mockup, check it with `render.screenshot`, which saves a PNG of the page for `view_image` to show you.",
     members: &[
         MemberDoc {
@@ -1992,12 +2084,27 @@ static BROWSER: ToolBacking = ToolBacking {
         action("evaluate"),
         action("console"),
         action("network"),
+        action("request"),
+        action("har"),
         action("wait_for"),
         action("dialog"),
         action("upload"),
         action("run"),
         action("step"),
         action("handoff"),
+        action("capture_status"),
+        action("capture_cancel"),
+        action("capture_start"),
+        action("capture_stop"),
+        action("inspect"),
+        action("metrics"),
+        action("measure"),
+        action("memory"),
+        action("heap_snapshot"),
+        action("heap_diff"),
+        action("emulate"),
+        action("route"),
+        action("unroute"),
     ],
 };
 
@@ -2022,7 +2129,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ running, executable, devtools, profile, profiles, tabs, active, downloads }`: `profile` is the one the project uses, `profiles` the named ones, and `downloads` the project's downloads with their `guid`. A tab the user holds is marked `held_by_user`, and one waiting for their approval `awaiting_approval`, without its URL, title or approval. Starts nothing.",
+            page: "Returns `{ running, executable, devtools, profile, profiles, tabs, active, downloads, captures }`: `profile` is the one the project uses, `profiles` the named ones, `downloads` the project's downloads with their `guid`, and `captures` the project's captures, each with its `capture` id, `kind`, `tab`, `state`, `bytes` and `created` time. A tab the user holds is marked `held_by_user`, and one waiting for their approval `awaiting_approval`, without its URL, title or approval. Starts nothing.",
         },
         MemberDoc {
             name: "open",
@@ -2184,7 +2291,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
                 Param::required(
                     DOWNLOAD_PARAM,
                     Type::Str,
-                    "The guid of a finished download from `status`.",
+                    "The guid of a finished download from `status`, or the id of a ready capture, which starts with `cap_`.",
                 ),
                 Param::required(
                     PATH_FIELD,
@@ -2195,7 +2302,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Copies a finished download to `path`, creating the folder when needed and replacing a file of that name, and asks to write it as the file tools would. The browser keeps downloads outside the project, so save one before you work on it with other tools. Returns `{ download, name, url, path, bytes }`: `name` is the file name the page gave.",
+            page: "Copies a finished download or a ready capture to `path`, creating the folder when needed and replacing a file of that name, and asks to write it as the file tools would. The browser keeps both outside the project, so save one before you work on it with other tools. Returns `{ download, name, url, path, bytes }` for a download, where `name` is the file name the page gave, and `{ capture, kind, path, bytes }` for a capture.",
         },
         MemberDoc {
             name: "evaluate",
@@ -2222,11 +2329,82 @@ With `approve`, the browser panel shows the user the op and waits for their answ
         },
         MemberDoc {
             name: "network",
-            params: &[TAB],
+            params: &[
+                URL_FILTER,
+                TYPE_FILTER,
+                STATUS_FILTER,
+                METHOD_FILTER,
+                FAILED_FILTER,
+                SINCE_FILTER,
+                ALL_PAGES_FILTER,
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Int(100),
+                    "Most rows to return, at most 500.",
+                ),
+                TAB,
+            ],
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "The requests of the tab's current page, each with method, url, status and type. Returns `{ tab, requests }`.",
+            page: "The requests of the tab's current page that the filter takes, oldest first, one row per redirect hop. Returns `{ tab, requests, next, summary, hidden, dropped }`. Each row is `{ id, method, url, type, status, mime, ms, bytes, protocol, cached, sw, intercepted, blocked, failed, redirect_of, target, page }`, without the fields a request lacks: `bytes` came over the network, `cached` is `memory`, `disk` or `prefetch`, `sw` means a service worker answered, `blocked` gives the filter list or policy that stopped it, `redirect_of` the id of the hop it followed, and `target` is `worker` or `frame` for a request that a dedicated worker or a frame of another site made. `summary` covers every request the filter takes, not only this page of rows: counts by status class, the first `failures`, the five `slowest`, `bytes_by_type`, `cached`, `blocked`, repeated requests as `duplicates`, and `render_blocking` ones. When more rows match, pass `next` as `since` for the following ones. `hidden` counts the requests made while the user held the tab, which you never see, and `dropped` the oldest the tab forgot to stay within its budget. Secrets in URLs, such as tokens, codes, signatures and passwords, show as `<redacted, N chars>`. The tab records the requests of its page, its dedicated workers and its frames of other sites. Requests that a service worker sends itself are not recorded. Example: `await browser.network({ status: \"4xx\" })`.",
+        },
+        MemberDoc {
+            name: "request",
+            params: &[
+                Param::required(
+                    REQUEST_ID_PARAM,
+                    Type::Int,
+                    "A request `id` from `network`.",
+                ),
+                Param::optional(
+                    BODY_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Also return the response body.",
+                ),
+                Param::optional(
+                    REVEAL_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Why you need the request's secrets, such as `Check the session cookie the login set`. The user sees it and approves showing them.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Everything the tab knows of one request. Returns `{ tab, request, body, body_state, redacted }`. `request` adds to the row `status_text`, the `remote` address, the `started` time, `timing` in ms (`blocked`, `dns`, `connect`, `ssl`, `send`, `wait`, `receive`), the `decoded` body size, `render_blocking`, the `initiator` with up to 5 stack `frames` (each with its `source` in the original file when a source map covers it), `request_headers` and `response_headers` as they went over the network, cookies included, and `post_data`. With `body`, `body` is `{ text, bytes }` up to 256 KiB, or `{ capture, bytes, binary }` for a larger or binary one, which `save` copies into the project. Otherwise `body_state` says why there is none: `pending`, `unavailable` for a redirect or failed request, `evicted` once the browser dropped it, as it does for older pages, or `too_large`. Secret headers, query parameters and form or JSON fields show as `<redacted, N chars>`, a body sent to a sign-in endpoint is masked whole, and `redacted: true` says something was. Pass `reveal` only when the task needs a secret itself: the browser panel asks the user, and the call answers as `perform` with `approve` does, with the request unmasked and `revealed: true` once they approve.",
+        },
+        MemberDoc {
+            name: "har",
+            params: &[
+                URL_FILTER,
+                TYPE_FILTER,
+                STATUS_FILTER,
+                METHOD_FILTER,
+                FAILED_FILTER,
+                SINCE_FILTER,
+                ALL_PAGES_FILTER,
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "Most requests to write: every one the filter takes when left out.",
+                ),
+                Param::optional(
+                    BODIES_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Also write each response body the browser still holds.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Writes the requests the filter takes as a HAR 1.2 file into a capture, with secrets masked as `request` masks them. Returns `{ tab, capture, entries, bodies, hidden, dropped }`, where `bodies` counts the entries with a body. Copy the file into the project with `save(capture, path)`; Chrome's DevTools and other HAR tools import it.",
         },
         MemberDoc {
             name: "wait_for",
@@ -2358,6 +2536,258 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: false,
             read_first: false,
             page: "Hands the tab to the user for a step only they can do, such as a login, 2FA or a captcha, and shows them `reason`. Returns `{ tab, hold, state: \"waiting\", task, untrusted }`, where `task` is the wait for them. Then end your turn. Caudra wakes you once they hand the tab back, tell you to stop, or close it. If the user ended an earlier hold of the tab that you have not heard about, it returns how that hold ended instead, with no `task`: `state` is `handed_back`, `stopped` or `closed`, and a hand-back adds `note`, `changed`, `origin`, `title` (page text) and `run`, each when known.",
+        },
+        MemberDoc {
+            name: "capture_status",
+            params: &[CAPTURE],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "How a capture stands. Returns `{ capture, kind, tab, session, state, bytes, created, summary }`: `state` is `recording`, `finishing`, `ready`, `failed` or `cancelled`, the last two with a `reason`, and a ready capture adds the `summary` of what it found. While the capture is finishing, the call waits up to 90 s, then returns with `status: \"waiting\"`, so call it again. The user taking the tab over, or the tab closing, cancels the capture of it. Every capture is deleted a day after it started. Copy a ready one into the project with `save`.",
+        },
+        MemberDoc {
+            name: "capture_cancel",
+            params: &[CAPTURE],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Stops a capture and deletes its file, a ready one's too, which frees its space. Returns the capture as `capture_status` does, with `state: \"cancelled\"`. A capture that had already failed stays failed.",
+        },
+        MemberDoc {
+            name: "capture_start",
+            params: &[
+                Param::required(
+                    KIND_PARAM,
+                    Type::OneOf(CAPTURE_KINDS),
+                    "What to record. `cpu` is a sampling profile of the page's JavaScript and of each of its dedicated workers and frames of other sites. `trace` records what Chrome's DevTools Performance panel records: tasks, rendering, paints, JavaScript samples and web vitals. `heap_sampling` samples what the page's JavaScript allocates, about once every 32 KiB, and keeps what is still alive when it stops, as the DevTools Memory panel's allocation sampling does. `coverage` records which of the page's JavaScript runs and which of its CSS rules apply, as the DevTools Coverage panel does. `heap_sampling` and `coverage` record the page only, not its workers or frames of other sites.",
+                ),
+                CAPTURE_OPTIONS,
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Starts recording the tab and returns at once with `{ capture, kind, tab, max_ms }`, plus `interval_us` for a cpu capture, `{ screenshots, scope }` for a trace, or `interval_bytes` for heap_sampling. Do what you want to measure, then call `capture_stop(capture)`. A coverage capture counts only what runs while it records, so record a reload with `measure({ reload: true, kinds: [\"coverage\"] })` to see what loading the page uses. A capture stops itself after 5 minutes, and a tab records one capture of each kind at a time. The tab's window renders while it records, so paints and layout count. For a single reload, navigation or op, `measure` does all of this in one call.\n\nChromium traces a whole browser at once, so a browser profile records one trace at a time. A second one is refused, whether this project or another one started the first, and so is a trace while the user records in the DevTools Performance panel. The trace file covers the browser's own processes and the tab's renderers, so it can hold work of other tabs of the same browser profile, never of another profile. The summary reads only this tab.",
+        },
+        MemberDoc {
+            name: "capture_stop",
+            params: &[CAPTURE],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Stops a recording capture and writes its file. Returns the capture as `capture_status` does once it is ready. A cpu capture's `summary` is `{ duration_ms, samples, interval_us, time_ms, share_pct, mapped_pct, self, total, threads, threads_left_out }`. `time_ms` and `share_pct` split the time into `project`, `library` (node_modules, vendored and CDN files), `gc`, `idle` and `program` (the browser's own work). `self` lists the 15 functions with the most time in their own code, and `total` the 15 with the most time including what they call. Each entry is `{ function, file, line, column, self_ms, total_ms, mapped }`, in the original source file when a source map covers it (`mapped: true`). `mapped_pct` is the share of script time that source maps cover. `threads` lists each dedicated worker and frame of another site that ran while the capture recorded, up to 8, each `{ target, url, duration_ms, samples, script_ms, self }`: `target` is `worker` or `frame`, `script_ms` is the time its scripts ran, and `self` lists its 5 functions with the most time in their own code, where they ran, without source maps. `threads_left_out` counts the ones past 8 and those that ended before the capture stopped, whose profiles ended with them. The `.cpuprofile` file and `inspect` hold the page's own profile only.\n\nA trace's `summary` is `{ duration_ms, main_thread_ms, js_samples, long_tasks, forced_layouts, vitals, other_tabs, data_loss, scope }`, all about this tab. `main_thread_ms` splits the tab's main thread time as DevTools does: `scripting`, `rendering`, `painting`, `loading`, `system` (tasks outside those) and `idle`. `long_tasks` is `{ count, total_ms, top }`: `top` lists the 10 longest tasks over 50 ms, each `{ index, at_ms, duration_ms, function, from }`. `function` is the function the task spent most time in, `{ function, file, line, column, mapped }`, mapped to its source like a cpu entry. `from` is `samples` when JavaScript samples found it, or `call` when it is the first function the task called. `forced_layouts` is `{ count, total_ms, top }` for layouts and style recalculations a script forced, each `{ kind, at_ms, duration_ms, stack }` with the script's innermost frames as `function file:line`. `vitals` is `{ fcp_ms, lcp, cls }` for the last navigation the trace holds: `lcp` is `{ ms, size, type, node_id, element }`, and `cls` is `{ score, total, shifts, top }`, `score` being the largest session window. `fcp_ms` and `lcp` are `null` when the trace holds no navigation. `other_tabs` is `{ renderers, frames }`, how many renderers and frames of other tabs the file holds, without naming them. `data_loss: true` means Chromium's trace buffer filled up and the end is missing. A trace larger than 256 MiB gets `{ error }` as its summary, but its file is kept.\n\nA heap_sampling capture's `summary` is `{ total_bytes, samples, interval_bytes, mapped_pct, self }`: `self` lists the 15 functions that allocated the most bytes still alive, each `{ function, file, line, column, self_bytes, total_bytes, mapped, callers }`, mapped to its source like a cpu entry, with `total_bytes` adding what the functions it called allocated and `callers` the 3 callers it allocated most for, as `function file:line`. `library: true` marks a function of node_modules, vendored or CDN files.\n\nA coverage capture's `summary` is `{ js, css, project, library, top_unused, excluded, unread }`. `js` and `css` are `{ files, bytes, used_bytes, unused_bytes, used_pct }`, and `js` adds `mapped_pct`, the share of script bytes that source maps place in original files. `project` and `library` split the same bytes by whether a file is a library's. `top_unused` lists the 15 files with the most unused bytes, each `{ file, type, bytes, used_bytes, unused_bytes, used_pct, mapped }` with `type` `js` or `css`, in the original file when a source map covers the script. Bytes are UTF-16 code units, as DevTools counts them, and a stylesheet's unused bytes are all of its text outside the rules that applied. An inline script or `<style>` is named after its page, followed by `#inline`. `excluded` counts the scripts and stylesheets left out: scripts without a URL, such as `eval` code and what Caudra and extensions inject, scripts of extensions and the browser, copies from an earlier load of the page that did not run, and constructed or browser stylesheets. `unread` counts the files whose text was too large to read; they come with `lines: false` and are not mapped.\n\nWhile the file is being written, the call waits up to 90 s, then returns with `status: \"waiting\"`; call `capture_status` then. Copy the `.cpuprofile`, the trace's `.json` or the `.heapprofile` into the project with `save`; Chrome's DevTools opens all three. A coverage capture's `.coverage.json` holds the coverage as Chromium reported it and each file's unused lines; DevTools cannot import it.",
+        },
+        MemberDoc {
+            name: "inspect",
+            params: &[
+                CAPTURE,
+                Param::required(
+                    QUERY_PARAM,
+                    Type::Dict,
+                    "What to read. For a cpu capture, `{ function, file, limit }`: the functions whose name contains `function` and whose file contains `file`, at least one of them, and at most `limit` of them, 10 when left out and 50 at most. For a trace, `{ long_task, limit }` for a long task by its summary `index`, or `{ from_ms, to_ms, limit }` for a stretch of the trace, in ms from its start. For a heap snapshot, `{ constructor, detached, limit }`: the objects of the constructor named as the summary names it, such as `\"<div>\"` or `\"Array\"`, or with `detached: true` the DOM nodes no document holds, or both; at most `limit` paths, 5 when left out and 20 at most. For a coverage capture, `{ file, limit }`: the files whose name contains `file`, at most 5, each with at most `limit` of its unused line ranges and unused functions, 20 when left out and 200 at most.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Reads more of a ready capture than its summary holds. For a cpu capture, returns `{ matched, more, callers, callees, stacks }`: `matched` lists the functions as the summary does, `more` counts the ones left out, `callers` and `callees` are `{ function, file, line, ms }` with the time spent through each, and `stacks` the hottest call stacks of the matched functions, each `{ ms, frames }` with frames as `function file:line`, innermost first.\n\nFor a trace, returns `{ from_ms, to_ms, main_thread_ms, functions, forced_layouts }` for the long task or stretch, plus `long_task` as the summary lists it. `main_thread_ms` splits that time as the summary does. `functions` lists the functions with the most sampled time of their own there, each `{ function, file, line, column, mapped, self_ms }`. `forced_layouts` lists the forced layouts there as the summary does.\n\nFor a heap snapshot, returns `{ constructor, detached, matched, unreachable, paths, more }`: what keeps the matching objects alive. `paths` lists the shortest path from the GC roots to each, those sharing a path counted together as `{ path, nodes }`, most shared first. A path reads `Window.leaked → Array[] → <div>`: each step is the holder's constructor and the property or `[]` element that holds the next. A path of more than 12 steps starts with `…` in place of the steps nearest the roots. `unreachable` counts matches no strong path reaches, which the next garbage collection frees. Paths name constructors and properties only, never the page's strings. Snapshots over 200 MiB are refused.\n\nFor a coverage capture, returns `{ files, more }`: each file as the summary lists it, plus `unused`, its unused lines as `{ start_line, end_line }`, and `unused_functions`, its named functions that never ran as `{ function, line }`, in the original file when a source map covers the script. `unused_more` and `functions_more` count what was left out, and `more` the files. V8 reports a function that never ran only when the code around it ran, so the list can miss some. Never quotes the page's code.",
+        },
+        MemberDoc {
+            name: "metrics",
+            params: &[TAB],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Reads how the tab's page performs, without changing it. Returns `{ tab, url, navigation, first_paint_ms, first_contentful_paint_ms, lcp_ms, lcp_element, cls, inp_ms, counters }`. `navigation` is `{ type, ttfb_ms, dom_content_loaded_ms, load_ms, transfer_bytes }`. `inp_ms` approximates INP as the longest interaction of 104 ms or more, or the first input. `counters` holds what the page holds now, as Chromium counts it: `nodes`, `documents`, `frames`, `listeners`, `layout_objects`, `js_heap_used_bytes` and `js_heap_total_bytes`. A value the page has not reached, such as a paint of a tab that never rendered, is `null`, never 0.",
+        },
+        MemberDoc {
+            name: "measure",
+            params: &[
+                Param::optional(RELOAD_PARAM, Type::Bool, Fallback::Null, "Reload the tab."),
+                Param::optional(
+                    NAVIGATE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Navigate the tab to this URL.",
+                ),
+                Param::optional(
+                    PERFORM_PARAM,
+                    Type::Dict,
+                    Fallback::Null,
+                    "Run one op, as `perform` takes it: `{ op, element, guard, value, label, role }`.",
+                ),
+                Param::optional(
+                    KINDS_PARAM,
+                    Type::List(&Type::OneOf(CAPTURE_KINDS)),
+                    Fallback::Null,
+                    "What to record, `[\"cpu\"]` when left out. `[\"trace\"]` adds FCP, LCP and CLS of a reload or navigation, and `[\"coverage\"]` with a reload shows what loading the page uses.",
+                ),
+                CAPTURE_OPTIONS,
+                WAIT_FOR,
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Records the tab while it does one thing: pass exactly one of `reload`, `navigate` or `perform`. After a reload or navigation it waits up to 10 s for the page to load, then for `wait_for` when given, then up to 2 s for the page's first contentful paint, and stops recording. Returns `{ tab, action, captures, metrics, activity, network }`: `action` is what `navigate` or `perform` would return, `captures` lists each capture as `capture_stop` returns it, `metrics` is what `metrics` returns afterwards, `activity` is the work the action cost (`layouts`, `style_recalcs`, `layout_ms`, `style_ms`, `script_ms`, `task_ms`), and `network` is `{ since, summary }`, the summary of the requests the action made. A capture whose file takes longer than 30 s comes back with `status: \"waiting\"`; call `capture_status` on it later. A failed action cancels the captures. Example: `const m = await browser.measure({ reload: true })`, then `m.captures[0].summary.self`.",
+        },
+        MemberDoc {
+            name: "memory",
+            params: &[GC, TAB],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "How much memory the tab's page holds now, as Chromium counts it. Returns `{ tab, gc, js_heap, dom }`: `js_heap` is `{ used_bytes, total_bytes, embedder_bytes, backing_storage_bytes }` and `dom` is `{ documents, nodes, listeners }`. Without `gc` it changes nothing. Call it before and after an action, with `gc: true` both times, to see whether the action leaks; a heap that keeps growing is worth a `heap_snapshot`.",
+        },
+        MemberDoc {
+            name: "heap_snapshot",
+            params: &[GC, TAB],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Takes a heap snapshot of the tab's page into a capture, as the DevTools Memory panel does, and returns the capture as `capture_status` does once it is ready, plus a `warning`: the page freezes while the snapshot is taken, for seconds on a large heap. Its `summary` is `{ nodes, self_bytes, by_count, by_self_bytes, by_retained_bytes, detached }`. Each `by_` list holds the 15 constructors with the most objects, own bytes or retained bytes, each `{ constructor, count, self_bytes, retained_bytes }`. Constructors are named as DevTools names them, such as `Array`, `(closure)`, `(string)` or `<div>` for a DOM element. `detached` is `{ nodes, top }`, the DOM nodes no document holds by constructor, which often leak. Snapshots over 200 MiB leave retained bytes out and add `retained_note`, and one over 1 GiB gets `{ error }` as its summary, but its file is kept. Summaries never quote the page's strings. A snapshot past the browser's capture space fails and deletes its file.\n\nTake one, do the action you suspect, take another with `gc: true`, then compare them with `heap_diff` and follow a suspect with `inspect(capture, { constructor })`. Copy the `.heapsnapshot` into the project with `save`; Chrome's DevTools opens it.",
+        },
+        MemberDoc {
+            name: "heap_diff",
+            params: &[
+                Param::required(
+                    A_PARAM,
+                    Type::Str,
+                    "The earlier heap snapshot's capture id.",
+                ),
+                Param::required(B_PARAM, Type::Str, "The later heap snapshot's capture id."),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "What changed from heap snapshot `a` to heap snapshot `b`, both ready captures of `heap_snapshot`. Returns `{ a, b, nodes, self_bytes, grew, grew_bytes, shrank, new_detached }`: `nodes` is `{ count, delta }` and `self_bytes` is `{ bytes, delta }`, `grew` and `shrank` list the 15 constructors whose object count changed most, and `grew_bytes` those whose own bytes grew most, each `{ constructor, count, count_delta, self_bytes, self_bytes_delta }`. `new_detached` is `{ nodes, top }` for the DOM nodes detached in `b` that were not in `a`. Refuses captures of other kinds.",
+        },
+        MemberDoc {
+            name: "emulate",
+            params: &[
+                Param::optional(
+                    NETWORK_PARAM,
+                    Type::Union(&[
+                        Type::OneOf(NETWORK_PRESETS),
+                        Type::Object(&[
+                            Param::required("latency_ms", Type::Float, ""),
+                            Param::required("download_kbps", Type::Float, ""),
+                            Param::required("upload_kbps", Type::Float, ""),
+                        ]),
+                    ]),
+                    Fallback::Null,
+                    "`\"slow-3g\"`, `\"fast-3g\"` or `\"offline\"` as DevTools sets them, `{ latency_ms, download_kbps, upload_kbps }` of your own, with latency up to 60000 ms, or `\"none\"` to stop throttling.",
+                ),
+                Param::optional(
+                    CPU_PARAM,
+                    Type::Float,
+                    Fallback::Null,
+                    "How many times slower the CPU runs, from 1 to 20, such as 4 for a mid-range phone; 1 stops throttling.",
+                ),
+                Param::optional(
+                    CACHE_PARAM,
+                    Type::OneOf(CACHE_MODES),
+                    Fallback::Null,
+                    "`\"disabled\"` has the tab load everything from the network, as DevTools' Disable cache does; `\"enabled\"` turns the cache back on.",
+                ),
+                Param::optional(
+                    RESET_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Clear every emulation of the tab; takes none of the others.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Slows the tab down the way DevTools' throttling does, to see how a page behaves on a slow network, a slow device or with an empty cache. Each setting you leave out keeps what it was. Returns what the tab emulates now, `{ tab, network, cpu, cache }`: `network` is `{ preset, offline, latency_ms, download_kbps, upload_kbps }` or `null`, `cpu` the slowdown or `null`, and `cache` `\"enabled\"` or `\"disabled\"`. While the CPU is throttled it adds a `note`: Chromium slows the tab's whole renderer process, which other tabs may share. `status` shows each tab's emulation as `emulating`.\n\nThe emulation lasts while you control the tab: it ends when the user takes the tab over, when you hand it to them with `handoff`, and when the tab closes, so set it again after the user hands a tab back. Reload the tab afterwards to measure a load under it, such as `await browser.emulate({ network: \"slow-3g\", cpu: 4 })` then `await browser.measure({ reload: true, kinds: [\"trace\"] })`, and `browser.emulate({ reset: true })` when done.",
+        },
+        MemberDoc {
+            name: "route",
+            params: &[
+                Param::required(
+                    URL_PARAM,
+                    Type::Str,
+                    "A pattern of the whole request URL, as DevTools' request interception takes it: `*` matches any run of characters, `?` one character, and `\\` makes the next one plain, such as `\"*://api.example.com/*\"` or `\"*.png\"`.",
+                ),
+                Param::optional(
+                    METHOD_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The one HTTP method the route matches, such as `\"POST\"`; every method when left out.",
+                ),
+                Param::optional(
+                    BLOCK_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Fail the requests, as an ad blocker would: the page sees a network error.",
+                ),
+                Param::optional(
+                    FULFILL_PARAM,
+                    Type::Object(&[
+                        Param::optional(
+                            STATUS_PARAM,
+                            Type::Int,
+                            Fallback::Null,
+                            "From 200 to 599, 200 when left out.",
+                        ),
+                        Param::optional(
+                            HEADERS_PARAM,
+                            Type::Dict,
+                            Fallback::Null,
+                            "Up to 64 response headers, names to values.",
+                        ),
+                        Param::optional(
+                            BODY_PARAM,
+                            Type::Str,
+                            Fallback::Null,
+                            "Up to 262144 bytes.",
+                        ),
+                    ]),
+                    Fallback::Null,
+                    "Answer the requests with this response; they never reach the network.",
+                ),
+                Param::optional(
+                    DELAY_MS_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "Hold the requests back this many milliseconds, up to 60000, before they go on to the network.",
+                ),
+                Param::optional(
+                    TIMES_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "How many requests the route matches before it goes; every one when left out.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Mocks, blocks or slows the tab's requests that match `url`, to see how a page handles an error, an empty answer or a slow API without changing the server. Pass exactly one of `block: true`, `fulfill` and `delay_ms`. Returns `{ tab, route, routes }`: `route` is the new route's id, and `routes` the tab's routes, oldest first, each `{ id, url, method, action, remaining }`, with `remaining` the requests left of `times`, or `null`. When several routes match a request, the newest decides. A request the profile's filter lists block stays blocked whatever a route says. A tab takes up to 20 routes.\n\n`network` marks the requests a route changed: `blocked` names the route that failed one, and `routed` says which route fulfilled or delayed one. Routes stay until you remove them with `unroute`, they run out of `times`, or the tab closes. Unlike `emulate` they stay when the user takes the tab over, and `status` lists them as the tab's `routes`, so remove them when done. Set a route before the page makes the request, such as `await browser.route({ url: \"*/api/cart\", fulfill: { status: 500, body: \"{}\" } })` then `await browser.navigate({ url })`.",
+        },
+        MemberDoc {
+            name: "unroute",
+            params: &[
+                Param::optional(
+                    ROUTE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The id of the route to remove, from `route` or `status`.",
+                ),
+                Param::optional(
+                    ALL_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Remove every route of the tab; takes no `route`.",
+                ),
+                TAB,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Removes one route of the tab, or every one with `all: true`. Requests a removed delay route still holds back go on at once. Returns `{ tab, routes }` with the routes left.",
         },
     ],
 };
@@ -2491,7 +2921,7 @@ impl ToolModule {
     }
 
     pub fn browser(ctx: &ToolContext) -> Self {
-        match browser::unavailable(ctx) {
+        match browser::unavailable() {
             None => Self::of(ctx, &BROWSER, browser::UNAVAILABLE, true),
             Some(reason) => Self {
                 backing: &BROWSER,

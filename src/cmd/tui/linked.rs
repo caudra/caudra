@@ -160,8 +160,7 @@ pub(super) struct Embedded {
     pub(super) mover: Option<ServerMover>,
 }
 
-/// Builds the host, then links it when `[experimental] serve` is on and the
-/// link storage opens, with `peer_host`'s sessions sending mail through the
+/// Builds the host, then links it when the link storage opens, with `peer_host`'s sessions sending mail through the
 /// hub that holds it, over `mail_link` where the TUI links to no node.
 /// `/link off` closes that one too. Linking that fails leaves the host
 /// running unlinked.
@@ -192,9 +191,6 @@ pub(super) fn start(
         lister: None,
         mover: None,
     };
-    if !config.agent.features.enabled(Feature::Serve) {
-        return unlinked(host);
-    }
     let (store, policy, defaults) = match open(storage, state) {
         Ok(opened) => opened,
         Err(error) => {
@@ -316,7 +312,6 @@ fn connect(
             label: None,
             peer_host: peer_host.cloned(),
             mail_hub: config.link.mail_hub.clone(),
-            memory: config.agent.memory.global_dir.is_none(),
             limits: Some(defaults),
         },
     )?)
@@ -430,87 +425,32 @@ impl LinkControl for Controls {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    #[cfg(unix)]
-    use caudra_config::Feature;
-    use caudra_config::{FeatureFlags, RawConfig};
-    use caudra_serve::HostSessions;
-    #[cfg(unix)]
+    use caudra_config::RawConfig;
     use caudra_serve::{LinkStore, NodeError};
     use caudra_storage::StateDir;
-    #[cfg(unix)]
     use std::fs;
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
-    #[cfg(unix)]
-    use test_case::test_case;
 
-    #[cfg(unix)]
-    use super::{Embedded, LINKING_UNAVAILABLE};
-    use super::{LinkState, start};
+    use super::{Embedded, LINKING_UNAVAILABLE, LinkState, start};
     use crate::cmd::tui::login_placeholder_model;
 
-    const UNLINKED: &str = "serve is off, so the TUI links to no hub";
-    const HOST_ANSWERS: &str = "the embedded host runs, with nothing open";
-    #[cfg(unix)]
     const GROUP_WRITABLE_MODE: u32 = 0o770;
-    #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
 
-    #[cfg(unix)]
-    #[test_case(true; "one_warning_when_enabled")]
-    #[test_case(false; "no_storage_access_when_disabled")]
-    fn a_storage_refusal_leaves_the_tui_running_without_linking(enabled: bool) {
+    #[test]
+    fn a_storage_refusal_leaves_the_tui_running_without_linking() {
         let temp = TempDir::new().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(GROUP_WRITABLE_MODE)).unwrap();
         let storage = StateDir::from_path(temp.path().to_owned());
-        let mut config = RawConfig::default().into_config(false).unwrap();
-        config.agent.features = if enabled {
-            FeatureFlags::NONE.with(Feature::Serve)
-        } else {
-            FeatureFlags::NONE
-        };
+        let config = RawConfig::default().into_config(false).unwrap();
         let refused = NodeError::from(LinkStore::open(storage.persistent_path()).err().unwrap());
         assert!(matches!(refused, NodeError::Storage(_)));
         let mut warnings = Vec::new();
 
         let Embedded { process, tabs, .. } = start(
-            &config,
-            &login_placeholder_model().unwrap(),
-            &storage,
-            &super::LinkState::default(),
-            None,
-            None,
-            &mut warnings,
-        );
-
-        assert!(process.is_none());
-        assert!(tabs.is_none());
-        assert_eq!(
-            warnings,
-            if enabled {
-                vec![format!("{LINKING_UNAVAILABLE}: {refused}")]
-            } else {
-                Vec::new()
-            }
-        );
-        assert_eq!(
-            fs::metadata(temp.path()).unwrap().permissions().mode() & MODE_MASK,
-            GROUP_WRITABLE_MODE
-        );
-    }
-
-    #[test]
-    fn the_host_runs_unlinked_while_serve_is_off() {
-        let temp = TempDir::new().unwrap();
-        let storage = StateDir::from_path(temp.path().to_owned());
-        let mut config = RawConfig::default().into_config(false).unwrap();
-        config.agent.features = FeatureFlags::NONE;
-        let mut warnings = Vec::new();
-
-        let embedded = start(
             &config,
             &login_placeholder_model().unwrap(),
             &storage,
@@ -520,13 +460,12 @@ mod tests {
             &mut warnings,
         );
 
-        assert!(embedded.process.is_none(), "{UNLINKED}");
-        assert!(embedded.tabs.is_none(), "{UNLINKED}");
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(process.is_none());
+        assert!(tabs.is_none());
+        assert_eq!(warnings, [format!("{LINKING_UNAVAILABLE}: {refused}")]);
         assert_eq!(
-            embedded.host.open_sessions().map(|open| open.len()),
-            Some(0),
-            "{HOST_ANSWERS}"
+            fs::metadata(temp.path()).unwrap().permissions().mode() & MODE_MASK,
+            GROUP_WRITABLE_MODE
         );
     }
 }

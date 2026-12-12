@@ -583,6 +583,7 @@ fn turn_totals(message_id: &str, totals: &TurnTotals) -> Value {
         output: totals.output_tokens,
         cache_creation: totals.cache_creation_input_tokens,
         cache_read: totals.cache_read_input_tokens,
+        reasoning: 0,
     };
     json!({
         "type": structured::TURN_TOTALS,

@@ -468,7 +468,6 @@ fn a_tab_watching_a_commission_sends_what_is_typed_as_guidance() {
 #[test_case(&format!("/watch cancel {WATCH_GUIDANCE}"), Steer::Cancel { reason: WATCH_GUIDANCE.into() } ; "cancel")]
 fn watch_steers_the_commission_the_tab_watches(cmdline: &str, steer: Steer) {
     let mut app = test_app();
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
 
     let actions = app.run_cmdline(cmdline, 0).unwrap();
 
@@ -482,7 +481,6 @@ fn watch_steers_the_commission_the_tab_watches(cmdline: &str, steer: Steer) {
 #[test]
 fn watch_with_a_commission_id_opens_its_live_view() {
     let mut app = test_app();
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
     let commission = CommissionId::generate();
 
     let actions = app.run_cmdline(&format!("/watch {commission}"), 0).unwrap();

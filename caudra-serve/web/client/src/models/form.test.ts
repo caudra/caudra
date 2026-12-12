@@ -16,10 +16,12 @@ import {
   needsConsent,
   passedText,
   problemsOf,
+  protocolLabel,
   refusalOf,
   refusedPlainHttp,
   sameUrl,
   STALE_MODELS,
+  takesKey,
   type FormTarget,
 } from "@/models/form"
 
@@ -108,6 +110,18 @@ test("a moved address saved without a key says so, and sends no key", () => {
 
   expect(keyNeededForTest(moved, edit)).toBeNull()
   expect(draftOf({ ...moved, key: KEY }, edit, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: "https://elsewhere.example/v1", model: SAVED.model, dimensions: 512, keyless: true })
+})
+
+test("a Copilot endpoint sends the node's sign-in, never a typed key, and asks for none when it moves", () => {
+  const copilot = preset("copilot", { protocol: "copilot", base_url: "https://api.githubcopilot.com", model: "gpt-6-luna-decisions" })
+  const target: FormTarget = { kind: "new", preset: copilot }
+  const fields = { ...fieldsOf(target, [], ["copilot"]), key: KEY, keyless: true }
+  const saved: FormTarget = { kind: "edit", endpoint: { ...SAVED, protocol: "copilot", base_url: copilot.base_url } }
+
+  expect(protocolLabel("copilot")).toBe("GitHub Copilot")
+  expect(takesKey("copilot")).toBe(false)
+  expect(draftOf(fields, target, "decisions", [copilot])).toEqual({ protocol: "copilot", base_url: copilot.base_url, model: copilot.model, preset: "copilot" })
+  expect(keyNeededForTest({ ...fieldsOf(saved, [], ["copilot"]), baseUrl: "https://api.business.githubcopilot.com" }, saved)).toBeNull()
 })
 
 test("a saved address the node hides is entered again, and its key never goes to the new one", () => {

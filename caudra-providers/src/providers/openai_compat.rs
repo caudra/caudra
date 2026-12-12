@@ -218,6 +218,7 @@ impl OpenAiCompatProvider {
         let status = response.status().as_u16();
 
         if status == 200 {
+            event_tx.send_async(ProviderEvent::ResponseHead).await?;
             parse_sse(
                 BufReader::new(response.into_body()),
                 event_tx,
@@ -491,12 +492,19 @@ struct PromptTokensDetails {
 }
 
 #[derive(Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: u64,
+}
+
+#[derive(Deserialize)]
 struct ChunkUsage {
     #[serde(default)]
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
     prompt_tokens_details: Option<PromptTokensDetails>,
+    completion_tokens_details: Option<CompletionTokensDetails>,
     /// DeepSeek reports cache hits here instead of `prompt_tokens_details`.
     #[serde(default)]
     prompt_cache_hit_tokens: u64,
@@ -589,6 +597,10 @@ pub async fn parse_sse(
                 output: u.completion_tokens,
                 cache_read: cached,
                 cache_creation: 0,
+                reasoning: u
+                    .completion_tokens_details
+                    .map_or(0, |details| details.reasoning_tokens)
+                    .min(u.completion_tokens),
             };
         }
 
@@ -1140,6 +1152,26 @@ data: [DONE]\n";
         })
     }
 
+    #[test_case(r#"{"reasoning_tokens":4}"#, 4 ; "reasoning_reported")]
+    #[test_case(r#"{"reasoning_tokens":40}"#, 10 ; "reasoning_capped_at_output")]
+    #[test_case("{}", 0 ; "no_reasoning_count")]
+    #[test_case("null", 0 ; "null_details")]
+    fn parse_sse_reasoning_tokens(details: &str, reasoning: u64) {
+        let sse = format!(
+            "data: {{\"choices\":[{{\"finish_reason\":\"stop\",\"delta\":{{}}}}],\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":10,\"completion_tokens_details\":{details}}}}}\n\ndata: [DONE]\n"
+        );
+        let (tx, _rx) = flume::unbounded();
+        let resp = smol::block_on(parse_sse(
+            Cursor::new(sse.as_bytes()),
+            &tx,
+            TEST_STREAM_TIMEOUT,
+        ))
+        .unwrap();
+
+        assert_eq!(resp.usage.output, 10);
+        assert_eq!(resp.usage.reasoning, reasoning);
+    }
+
     #[test]
     fn parse_sse_deepseek_cache_hit_tokens() {
         smol::block_on(async {
@@ -1197,7 +1229,8 @@ data: [DONE]\n";
                     ProviderEvent::ThinkingBoundary => {}
                     ProviderEvent::ToolAliases { .. }
                     | ProviderEvent::ToolInputReady { .. }
-                    | ProviderEvent::CredentialRouted { .. } => {}
+                    | ProviderEvent::CredentialRouted { .. }
+                    | ProviderEvent::ResponseHead => {}
                 }
             }
             assert_eq!(thinking, vec!["Let me think", "..."]);

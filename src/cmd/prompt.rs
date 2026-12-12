@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal, Write};
 use std::sync::OnceLock;
 use std::thread;
 
+use rustix::{process, termios};
 use smol::channel::{self, Receiver};
 
 const READER_THREAD: &str = "caudra-stdin";
@@ -14,23 +15,17 @@ const SHORT_NO: &str = "n";
 
 static LINES: OnceLock<Receiver<String>> = OnceLock::new();
 
-/// Whether a question can be put: stdin and stderr are a terminal, and on
-/// Unix one whose foreground this process group holds, so the answer is not
-/// read by a shell that job control stopped this process for.
+/// Whether a question can be put: stdin and stderr are a terminal whose
+/// foreground this process group holds, so the answer is not read by a
+/// shell that job control stopped this process for.
 pub(super) fn interactive() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal() && in_foreground()
 }
 
-#[cfg(unix)]
-fn in_foreground() -> bool {
-    // SAFETY: both only read the calling process's and its controlling
-    // terminal's process group, and take no pointer.
-    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
-}
-
-#[cfg(not(unix))]
-fn in_foreground() -> bool {
-    true
+/// Whether this process group holds the foreground of the terminal stdin
+/// is, so reading it or changing its mode does not stop the process.
+pub(super) fn in_foreground() -> bool {
+    termios::tcgetpgrp(io::stdin()).is_ok_and(|group| group == process::getpgrp())
 }
 
 /// Prints `question` on stderr, then waits for the next line typed, `None`
@@ -65,7 +60,6 @@ fn read_lines() -> Receiver<String> {
 pub(super) fn says_no(answer: &str) -> bool {
     matches!(answer.trim().to_ascii_lowercase().as_str(), SHORT_NO | NO)
 }
-
 
 #[cfg(test)]
 mod tests {

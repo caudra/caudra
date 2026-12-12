@@ -59,7 +59,7 @@ const memoryOutput = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("notes"), directory: z.string().optional(), notes: z.array(memoryNote), ...memoryNotice }),
   z.strictObject({ kind: z.literal("index"), directory: z.string().optional(), groups: z.array(z.strictObject({ tag: z.string(), notes: z.array(memoryNote.omit({ tags: true, body: true })) })), ...memoryNotice }),
   z.strictObject({ kind: z.literal("lines"), heading: z.string(), lines: z.array(z.strictObject({ id: count, count, text: z.string(), pending: z.boolean().optional() })), ...memoryNotice }),
-  z.strictObject({ kind: z.literal("hits"), query: z.string(), hits: z.array(z.strictObject({ seq: count, name: z.string(), heading: z.string(), line: z.string().optional(), path: z.string().optional() })), ...memoryNotice }),
+  z.strictObject({ kind: z.literal("hits"), query: z.string(), hits: z.array(z.strictObject({ seq: count, name: z.string(), heading: z.string(), line: z.string().optional(), path: z.string().optional(), collection: z.string().optional() })), ...memoryNotice }),
 ])
 export const shellOutputSchema = z.strictObject({
   model_text: z.string(), relative_workdir: z.string(), timeout_ms: count, duration_ms: count,
@@ -230,7 +230,7 @@ export const outputPageSchema = z.strictObject({
   handle: z.string(), bytes: count, offset: count, nextOffset: count.nullable(), text: z.string(),
 })
 
-const tokenUsage = z.strictObject({ input_tokens: count, output_tokens: count, cache_creation_input_tokens: count, cache_read_input_tokens: count })
+const tokenUsage = z.strictObject({ input_tokens: count, output_tokens: count, reasoning_output_tokens: count.optional(), cache_creation_input_tokens: count, cache_read_input_tokens: count })
 const decisionAnchor = z.union([z.strictObject({ history: count }), z.strictObject({ tool: z.string() })])
 const decisionFields = { feature: z.string(), anchor: decisionAnchor, label: z.string().optional(), chip: z.string().optional() }
 const screening = z.enum(["flagged", "timed_out", "unreachable", "busy", "out_of_time", "failed", "partial", "too_large", "interrupted", "unreadable"])

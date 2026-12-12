@@ -1,10 +1,11 @@
 //! Compacts a main conversation between runs, whichever front end runs it.
 
 use caudra_providers::{AgentError, Billing, RequestOptions, TokenUsage};
+use caudra_storage::usage_ledger::LedgerPurpose;
 
 use super::turn::{TurnAssembler, TurnRoute};
 use crate::agent::cache_warming::{CacheWarmer, WarmStop};
-use crate::agent::{self, ActiveContext, StandingState};
+use crate::agent::{self, ActiveContext, CachePrefix, StandingState};
 use crate::cancel::CancelToken;
 use crate::hooks::handle::HookHandle;
 use crate::nudge::Nudge;
@@ -107,6 +108,31 @@ async fn compact(
     )
     .await;
     let retention = agent::Retention::new(&base.permissions, goal, history);
+    let last_request = assembler
+        .last_request()
+        .filter(|last| agent::reads_chat_cache(&model, &last.model));
+    let projected = last_request.as_deref().map(|last| {
+        agent::project_request(
+            history.as_slice(),
+            &last.tools,
+            &last.model,
+            last.provider.reasoning_transport(&last.model),
+        )
+    });
+    let cache = last_request
+        .as_deref()
+        .zip(projected.as_deref())
+        .map(|(last, messages)| CachePrefix {
+            system: &last.system,
+            tools: &last.tools,
+            options: RequestOptions {
+                purpose: Some(LedgerPurpose::Compaction.storage_name()),
+                cross: None,
+                ..last.opts.clone()
+            },
+            cache_key: last.cache_key.as_ref(),
+            messages,
+        });
     event_tx.send(AgentEvent::Compacting)?;
     let mut prepared = agent::prepare_compaction(
         &*provider,
@@ -116,17 +142,19 @@ async fn compact(
         &base.config,
         extractor.as_ref(),
         retention,
+        cache,
         cancel,
         retry_now,
     )
     .await?;
+    drop(projected);
     let spend = prepared.spend;
     record_spend(
         goal,
         &base.permissions,
         event_tx,
         spend.usage,
-        model.billed_cost(&spend.usage, false),
+        spend.cost,
         model.billing,
     );
     if let Some(extraction) = spend.extraction {

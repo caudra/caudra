@@ -540,6 +540,7 @@ mod tests {
     const FULL_MESSAGE: &str = "a full table refuses a new key";
     const KEPT_MESSAGE: &str = "a full table keeps every unexpired key";
     const TEXT: &str = "deploy finished";
+    const TOPIC: &str = "deploy.finished";
     const UNRECORDED: &str = "a record that fails must leave no envelope behind";
 
     fn fixture() -> (TempDir, StateDir, MessageLog) {
@@ -857,6 +858,15 @@ mod tests {
         assert!(matches!(
             log.record_fan_out(&thread_reply, None, &[], usize::MAX, 0, Some(freeze)),
             Err(MessageLogError::UnknownThread)
+        ));
+        log.save_topic(TOPIC, "", true, 0, NOW_MS).unwrap();
+        let archived = NewMessage {
+            audience: MessageAudience::Topic(TOPIC.into()),
+            ..message()
+        };
+        assert!(matches!(
+            log.record_fan_out(&archived, None, &[], usize::MAX, 0, Some(freeze)),
+            Err(MessageLogError::TopicArchived)
         ));
         assert_eq!(
             reserve(&mut log, DIGEST, &attempt(EARLIER_RUN, NOW_MS)),

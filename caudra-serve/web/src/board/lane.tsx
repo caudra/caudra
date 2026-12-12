@@ -1,8 +1,8 @@
-import { memo, useState, type DragEvent, type KeyboardEvent } from "react"
+import { memo, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from "react"
 import { cn } from "cn"
 import {
   ArchiveIcon, ArchiveRestoreIcon, ArrowDownIcon, ArrowLeftIcon, ArrowRightIcon, ArrowRightLeftIcon, ArrowUpIcon, CheckIcon, ClipboardCopyIcon,
-  MessageSquarePlusIcon, MessagesSquareIcon, PencilIcon, PlusIcon, SquareArrowOutUpRightIcon, Trash2Icon,
+  ListChecksIcon, MessageSquarePlusIcon, MessagesSquareIcon, PencilIcon, PlusIcon, SquareArrowOutUpRightIcon, Trash2Icon,
 } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
@@ -11,12 +11,14 @@ import {
   DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger,
 } from "#web/components/ui/dropdown-menu"
 import { Input } from "#web/components/ui/input"
+import { pickOf, type Pick } from "#web/workbench/selection"
 import type { BoardCard, BoardLane, Place } from "@/board/api"
 import { ActionsMenu } from "./actions-menu"
 import { dropPlace, labelTone, stepPlace } from "./model"
 
 export const CARD_DRAG_TYPE = "application/x-caudra-board-card"
 export const LANE_DRAG_TYPE = "application/x-caudra-board-lane"
+export const SELECT_ALL_CARDS = "Select all cards"
 const MENU_BUTTON = "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 pointer-coarse:opacity-100"
 
 /** What a lane and its cards can ask the board to do. */
@@ -33,6 +35,10 @@ export interface BoardActions {
   moveLane: (lane: string, place: Place) => void
   addLane: (place: Place) => void
   deleteLane: (lane: BoardLane) => void
+  /** Changes which cards are picked to change together. */
+  pick: (card: string, how: Pick) => void
+  /** Picks every card the lane shows, beside those picked already. */
+  selectLane: (lane: string) => void
 }
 
 /** The item a drag carries, which the drop targets it is not for ignore. */
@@ -49,6 +55,8 @@ type LaneProps = {
   startDrag: (event: DragEvent, item: Dragged) => void
   /** Whether a linked session works now. */
   working: (session: string) => boolean
+  /** The cards picked to change together. */
+  selected: ReadonlySet<string>
 }
 
 /** The index among `elements` that a pointer at `position` along `axis` falls before. */
@@ -61,7 +69,7 @@ export function dropIndex(elements: Element[], position: number, axis: "x" | "y"
 }
 
 /** A lane and its cards. It renders again only when what it shows changes, not with the board. */
-export const LaneColumn = memo(function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag, working }: LaneProps) {
+export const LaneColumn = memo(function LaneColumn({ lane, lanes, cards, actions, dragged, startDrag, working, selected }: LaneProps) {
   const [renaming, setRenaming] = useState(false)
   const [dropAt, setDropAt] = useState<number | null>(null)
   const ids = lanes.map(item => item.id)
@@ -113,6 +121,7 @@ export const LaneColumn = memo(function LaneColumn({ lane, lanes, cards, actions
         <DropdownMenuItem disabled={left === null} onSelect={() => { if (left) actions.moveLane(lane.id, left) }}><ArrowLeftIcon />Move left</DropdownMenuItem>
         <DropdownMenuItem disabled={right === null} onSelect={() => { if (right) actions.moveLane(lane.id, right) }}><ArrowRightIcon />Move right</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => actions.addLane({ after: lane.id })}><PlusIcon />Add lane to the right…</DropdownMenuItem>
+        <DropdownMenuItem disabled={cards.length === 0} onSelect={() => actions.selectLane(lane.id)}><ListChecksIcon />{SELECT_ALL_CARDS}</DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" disabled={lanes.length === 1} onSelect={() => actions.deleteLane(lane)}><Trash2Icon />Delete lane…</DropdownMenuItem>
       </ActionsMenu>
@@ -120,7 +129,8 @@ export const LaneColumn = memo(function LaneColumn({ lane, lanes, cards, actions
     <ul aria-label={`${lane.name} cards`} className="flex min-h-12 flex-1 flex-col gap-1.5 overflow-y-auto p-2"
       onDragOver={over} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropAt(null) }} onDrop={drop}>
       {cards.map((card, index) => <CardItem key={card.id} card={card} lane={lane} lanes={lanes} previous={cardIds[index - 1] ?? null} next={cardIds[index + 1] ?? null}
-        actions={actions} startDrag={startDrag} dropBefore={dropAt === index} working={card.sessions.some(link => working(link.session))} />)}
+        actions={actions} startDrag={startDrag} dropBefore={dropAt === index} working={card.sessions.some(link => working(link.session))}
+        selected={selected.has(card.id)} selecting={selected.size > 0} />)}
       {dropAt === cards.length && <li aria-hidden className="h-0.5 shrink-0 rounded bg-primary" />}
     </ul>
     <AddCard lane={lane} create={title => actions.createCard(lane.id, title)} />
@@ -140,15 +150,32 @@ type CardProps = {
   dropBefore: boolean
   /** Whether a linked session works now. */
   working: boolean
+  selected: boolean
+  /** Whether any card on the board is picked, which keeps every checkbox shown. */
+  selecting: boolean
 }
 
-const CardItem = memo(function CardItem({ card, lane, lanes, previous, next, actions, startDrag, dropBefore, working }: CardProps) {
+const CardItem = memo(function CardItem({ card, lane, lanes, previous, next, actions, startDrag, dropBefore, working, selected, selecting }: CardProps) {
   const archived = card.archivedAt !== null
+  const click = (event: MouseEvent) => {
+    const how = pickOf(event)
+    if (how === "only") actions.openCard(card.id)
+    else actions.pick(card.id, how)
+  }
   return <>
     {dropBefore && <li aria-hidden className="h-0.5 shrink-0 rounded bg-primary" />}
-    <li data-card-id={card.id} data-testid="board-card" draggable onDragStart={event => { event.stopPropagation(); startDrag(event, { kind: "card", id: card.id }) }}
-      className={cn("group relative shrink-0 rounded-md border bg-background shadow-xs", archived && "opacity-60")}>
-      <button type="button" onClick={() => actions.openCard(card.id)}
+    <li data-card-id={card.id} data-testid="board-card" data-selected={selected || undefined} draggable onDragStart={event => { event.stopPropagation(); startDrag(event, { kind: "card", id: card.id }) }}
+      className={cn("group relative shrink-0 rounded-md border bg-background shadow-xs", archived && "opacity-60", selected && "border-primary ring-2 ring-primary/40")}>
+      <button type="button" role="checkbox" aria-checked={selected} aria-label={`Select ${card.title}`}
+        onClick={event => actions.pick(card.id, event.shiftKey ? "add" : "toggle")}
+        className={cn(
+          "absolute -top-1.5 -left-1.5 z-10 flex size-5 items-center justify-center rounded-full border bg-background shadow-xs outline-none transition-opacity after:absolute after:-inset-2 focus-visible:ring-3 focus-visible:ring-ring/50",
+          selected ? "border-primary bg-primary text-primary-foreground" : "text-transparent hover:text-muted-foreground",
+          selecting || selected ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
+        )}>
+        <CheckIcon aria-hidden className="size-3" />
+      </button>
+      <button type="button" onClick={click}
         className="flex w-full flex-col gap-1.5 rounded-md p-2 pr-8 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
         <span className="text-sm break-words">{card.title}</span>
         {(card.labels.length > 0 || card.sessions.length > 0 || archived) && <span className="flex flex-wrap items-center gap-1">

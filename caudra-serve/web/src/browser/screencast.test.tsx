@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import Screencast from "./screencast"
+import Screencast, { type BrowserViewProps } from "./screencast"
 import type { Frame } from "./client"
 import type { ClientMessage } from "@/browser/schema"
 
@@ -45,7 +45,7 @@ afterEach(() => {
   else Reflect.deleteProperty(globalThis, "createImageBitmap")
 })
 
-function mount(enabled = true) {
+function mount(enabled = true, props: Partial<BrowserViewProps> = {}) {
   const sent: ClientMessage[] = []
   let deliver: (frame: Frame) => void = () => {}
   let subscribed = false
@@ -72,6 +72,7 @@ function mount(enabled = true) {
             subscribed = false
           }
         }}
+        {...props}
       />
     )
   )
@@ -99,6 +100,29 @@ test("uses header CSS geometry even when the first JPEG has a different height, 
   expect(draw).toHaveBeenCalledTimes(1)
   expect(closed).toHaveBeenCalledTimes(1)
   expect(view.sent).toEqual([{ type: "ack", seq: 1 }])
+})
+
+const GRAB = { on: true, pick: () => {}, cancel: () => {} }
+
+test.each([
+  ["takes the page's cursor", true, undefined, "pointer"],
+  ["leaves grab mode's own cursor", true, GRAB, ""],
+  ["leaves a read-only canvas its own cursor", false, undefined, ""],
+] as const)("the canvas %s", (_name, enabled, grab, shown) => {
+  const view = mount(enabled, { pageCursor: "pointer", grab })
+
+  expect(view.canvas.style.cursor).toBe(shown)
+})
+
+test("the canvas drops the page's cursor once a new tab has none", () => {
+  const view = mount(true, { pageCursor: "text" })
+  act(() =>
+    view.root.render(
+      <Screencast enabled cursor={null} pageCursor={null} selection="" send={() => {}} ack={() => {}} subscribe={() => () => {}} />
+    )
+  )
+
+  expect(view.canvas.style.cursor).toBe("")
 })
 
 test("keeps the canvas backing store across frames of the same size", async () => {

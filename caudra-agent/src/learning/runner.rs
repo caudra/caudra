@@ -28,6 +28,7 @@ use tracing::warn;
 
 use super::apply::{OUTPUT_SCHEMA, Report};
 use super::digest::Digest;
+use super::dream::prompt::{nonce, push_catalog};
 use super::dream::report::{DreamReport, OUTPUT_SCHEMA as DREAM_SCHEMA};
 use super::targets::{InstructionFile, heading};
 use super::{LearnerActivity, LearnerStep};
@@ -43,6 +44,7 @@ use crate::code::names::HISTORY_MODULE;
 use crate::code::output::{CodeCallStatus, CodeOutcome, CodeOutput};
 use crate::decisions::{DecisionFeature, DecisionNote, NoteOutcome};
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
+use crate::tools::native::memory::SHARED_RULE_OWNER;
 use crate::tools::{
     FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME,
     MEMORY_TOOL_NAME, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
@@ -51,7 +53,7 @@ use crate::tools::{
 use crate::types::{AgentEvent, Envelope, EventSender, ToolOutput};
 
 /// Tool calls one learner run may make besides its file reads.
-pub const MAX_TOOL_CALLS: usize = 40;
+pub const MAX_TOOL_CALLS: usize = 80;
 /// Tokens one run may spend, as [`RunBudget`] counts them, before it is
 /// stopped.
 pub const MAX_TOKENS: u64 = 300_000;
@@ -160,15 +162,32 @@ pub const DREAM: Job = Job {
     report_now: DREAM_REPORT_NOW,
 };
 
+static PLACEMENT_SCHEMA: LazyLock<Value> = LazyLock::new(
+    || serde_json::json!({"type":"object","properties":{"placements":{"type":"array","items":{"type":"object","properties":{"item":{"type":"integer"},"to":{"type":"string"}},"required":["item","to"],"additionalProperties":false}}},"required":["placements"],"additionalProperties":false}),
+);
+pub(super) const PLACEMENT: Job = Job {
+    label: "placement dream",
+    call_prefix: "placement:",
+    purpose: ModelPurpose::Dream,
+    schema: &PLACEMENT_SCHEMA,
+    budget: REPORT_BUDGET,
+    report_now: "Return the placement choices now.",
+};
+
 /// A session's task host narrowed to what a learner or dreamer may do: the
 /// reads of [`BACKGROUND_TOOLS`] only, held to the session's read roots
 /// whatever the permission mode or rules allow, no MCP server, no recall or
-/// memory nudges, no global notes it could copy into instructions, nobody to
+/// memory nudges, no global notes it could copy into instructions nor rules
+/// granting their folders, nobody to
 /// ask, history held to this project, and a task history of its own that
 /// nothing persists. It works in `root`, whichever checkout or subdirectory
 /// of the project the session is in.
 pub fn learner_host(mut host: TaskHostContext, root: &Path) -> TaskHostContext {
-    host.permissions = Arc::new(host.permissions.fork_at(root));
+    host.permissions = Arc::new(
+        host.permissions
+            .fork_at(root)
+            .withholding_plugin_rules(SHARED_RULE_OWNER),
+    );
     host.task_environment = host.task_environment.at(root);
     host.config.history_project_only = true;
     host.config.no_memory_recall = true;
@@ -201,6 +220,8 @@ fn allowance() -> CallAllowance {
 pub struct Shown<'a> {
     pub digest: &'a Digest,
     pub memory_view: Option<String>,
+    /// The collections a note may go to, when shared ones are a target.
+    pub collections: Option<String>,
     pub files: &'a [InstructionFile],
     pub targets: &'a [LearningTarget],
     /// Where skill drafts go and the skills earlier drafts wrote.
@@ -235,6 +256,9 @@ pub fn prompt(shown: &Shown<'_>) -> String {
     }
     if let Some(view) = &shown.memory_view {
         let _ = writeln!(prompt, "## Memory view\n\n{view}\n");
+    }
+    if let Some(collections) = &shown.collections {
+        push_catalog(&mut prompt, collections, &nonce());
     }
     if let Some(skills) = &shown.skills {
         let _ = writeln!(prompt, "{skills}");
@@ -318,7 +342,7 @@ fn withheld_unscreened(note: &DecisionNote) -> bool {
 }
 
 /// The learner's host for its final turn: `structured_output` only.
-fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
+pub(super) fn reporting_host(host: &TaskHostContext) -> TaskHostContext {
     let mut host = host.clone();
     host.tool_ceiling = ToolFilter::Only(Vec::new());
     host
@@ -340,6 +364,7 @@ pub async fn run<R: DeserializeOwned>(
     let call_id = format!("{}{run_id}", job.call_prefix);
     let first = request(job, Some(prompt), TaskIdentity::Derive, call_id.clone());
     let mut watched = Watched::new(spend, run_id, job.budget.clone());
+    watched.private = job.call_prefix == PLACEMENT.call_prefix;
     watched.look_up = (!look_up.is_empty()).then_some(look_up);
     let (outcome, stopped) = watched
         .run(Arc::clone(&host), first, RUN_TIMEOUT - REPORT_TIME)
@@ -355,6 +380,7 @@ pub async fn run<R: DeserializeOwned>(
                 format!("{call_id}{REPORT_CALL_SUFFIX}"),
             );
             let mut reporting = Watched::new(spend, run_id, REPORT_BUDGET);
+            reporting.private = watched.private;
             let (last, over) = reporting
                 .run(Arc::new(reporting_host(&host)), last_turn, REPORT_TIME)
                 .await;
@@ -402,6 +428,7 @@ fn request(job: &Job, prompt: Option<String>, task: TaskIdentity, call_id: Strin
 /// conversation once the child hands it back. Everything else it does goes
 /// on to the frontends as [`LearnerActivity`].
 struct Watched<'a> {
+    private: bool,
     spend: &'a Spend,
     run_id: i64,
     budget: RunBudget,
@@ -428,6 +455,7 @@ impl<'a> Watched<'a> {
     fn new(spend: &'a Spend, run_id: i64, budget: RunBudget) -> Self {
         Self {
             spend,
+            private: false,
             run_id,
             budget,
             allowance: allowance(),
@@ -569,6 +597,9 @@ impl<'a> Watched<'a> {
         }
         match &event {
             AgentEvent::SubagentHistory { messages, .. } => {
+                if self.private {
+                    return;
+                }
                 self.transcript = serde_json::to_string(messages)
                     .inspect_err(
                         |error| warn!(%error, run = self.run_id, "learner transcript not kept"),
@@ -586,6 +617,9 @@ impl<'a> Watched<'a> {
             }
             AgentEvent::Decision(note) if withheld_unscreened(note) => self.lookups.failed += 1,
             _ => {}
+        }
+        if self.private {
+            return;
         }
         self.spend
             .events
@@ -613,7 +647,10 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use caudra_config::{DefaultEffect, FeatureFlags, PermissionsConfig};
+    use caudra_config::{
+        DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
+    };
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use serde_json::json;
     use test_case::test_case;
 
@@ -624,8 +661,9 @@ mod tests {
     use crate::history::HistoryProject;
     use crate::learning::targets::canonical_root;
     use crate::permissions::PermissionManager;
+    use crate::permissions::PluginRuleStore;
     use crate::prompt::CHECKOUT_SLOT;
-    use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool};
+    use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool, RULE_OWNER};
     use crate::tools::registry::{Tool, ToolRegistry};
     use crate::tools::test_support::stub_ctx;
     use crate::tools::{
@@ -645,6 +683,8 @@ mod tests {
     const SUBDIR: &str = "docs";
     const LINKED: &str = "linked";
     const CWD_SLOT: &str = "{cwd}";
+    const LOCAL_SCOPE: &str = "/state/notes/**";
+    const SHARED_SCOPE: &str = "/state/global/work/**";
 
     fn host_of(base: &ToolContext) -> TaskHostContext {
         let (provider, model) = (Arc::clone(&base.provider), Arc::clone(&base.model));
@@ -899,8 +939,8 @@ mod tests {
         assert_eq!(answers, expected);
     }
 
-    #[test_case(json!({ "command": "view", "scope": "global" }) ; "view")]
-    #[test_case(json!({ "command": "read", "path": "note.md", "scope": "global" }) ; "read")]
+    #[test_case(json!({ "command": "view", "collection": DEFAULT_COLLECTION }) ; "view")]
+    #[test_case(json!({ "command": "read", "path": "note.md", "collection": DEFAULT_COLLECTION }) ; "read")]
     fn a_learner_reads_no_global_note(input: Value) {
         let host = host_of(&stub_ctx(&AgentMode::Build));
         let ctx = host.chat_context(
@@ -915,5 +955,42 @@ mod tests {
         assert!(result.is_error);
         let refused = result.output.unwrap_err();
         assert!(refused.contains(GLOBAL_WITHHELD), "{refused}");
+    }
+
+    #[test]
+    fn a_learner_holds_no_rule_for_a_shared_collection_folder() {
+        let store = Arc::new(PluginRuleStore::default());
+        for (owner, scope) in [(RULE_OWNER, LOCAL_SCOPE), (SHARED_RULE_OWNER, SHARED_SCOPE)] {
+            let rule = PermissionRule {
+                tool: ToolKey::native(FILE_WRITE_TOOL_NAME),
+                scope: Some(scope.to_owned()),
+                effect: Effect::Allow,
+            };
+            store.replace(owner, vec![rule]);
+        }
+        let mut session = stub_ctx(&AgentMode::Build);
+        session.permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig::default(),
+            PathBuf::from(PROJECT),
+            store,
+        ));
+        let memory_scopes = |permissions: &PermissionManager| -> Vec<String> {
+            let mut scopes: Vec<String> = permissions
+                .active_policy()
+                .into_iter()
+                .filter_map(|active| active.rule.scope)
+                .filter(|scope| [LOCAL_SCOPE, SHARED_SCOPE].contains(&scope.as_str()))
+                .collect();
+            scopes.sort_unstable();
+            scopes
+        };
+
+        let host = host_of(&session);
+
+        assert_eq!(
+            memory_scopes(&session.permissions),
+            [SHARED_SCOPE, LOCAL_SCOPE]
+        );
+        assert_eq!(memory_scopes(&host.permissions), [LOCAL_SCOPE]);
     }
 }

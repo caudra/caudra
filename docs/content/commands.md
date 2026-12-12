@@ -25,12 +25,12 @@ A command with an Experiment entry exists only while that switch is on under `[e
 
 | Command | Arguments | Description | Scope | Experiment |
 |---------|-----------|-------------|-------|------------|
-| `/link` | `[status\|on\|off\|private\|public\|pause\|resume\|<invitation>]` | Control this TUI's links, or pair with an invitation |  | `serve` |
-| `/links` |  | List this machine's paired hubs |  | `serve` |
-| `/attach` | `[address]` | Open a session another node runs in a tab |  | `serve` |
-| `/detach` |  | Close this remote tab, leaving its session running |  | `serve` |
-| `/watch` | `[guide\|interrupt\|cancel\|<commission>]` | Watch a commission's assignee read-only, or steer the commission this tab watches |  | `serve` |
-| `/move-to-server` | `[now]` | Hand this session to caudra serve and keep it open here as a remote tab |  | `serve` |
+| `/link` | `[status\|on\|off\|private\|public\|pause\|resume\|<invitation>]` | Control this TUI's links, or pair with an invitation |  |  |
+| `/links` |  | List this machine's paired hubs |  |  |
+| `/attach` | `[address]` | Open a session another node runs in a tab |  |  |
+| `/detach` |  | Close this remote tab, leaving its session running |  |  |
+| `/watch` | `[guide\|interrupt\|cancel\|<commission>]` | Watch a commission's assignee read-only, or steer the commission this tab watches |  |  |
+| `/move-to-server` | `[now]` | Hand this session to caudra serve and keep it open here as a remote tab |  |  |
 | `/compact` |  | Summarize and compact conversation history | Main only |  |
 | `/continue` |  | Resume an interrupted turn without adding a message | Main only |  |
 | `/new` |  | Start a new session |  |  |
@@ -47,7 +47,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/queue` |  | Inspect and edit queued prompts |  |  |
 | `/stash` | `[pop\|list]` | Park the current prompt draft for later, or restore or browse stashed ones |  |  |
 | `/update` | `[dismiss]` | Install the release the update banner names, then restart |  |  |
-| `/memory` | `[accept\|leave]` | Inspect project memory: the view, its summary tree, and the notes |  |  |
+| `/memory` |  | Inspect project memory: the view, its summary tree, and the notes |  |  |
 | `/learn` |  | Review what continual learning changed, revert it, or pause it |  |  |
 | `/tasks` | `[list\|status\|background\|cancel]` | Browse tasks and steer running subagents |  |  |
 | `/shells` |  | Browse shell commands and stop running ones |  |  |
@@ -90,6 +90,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/restart` |  | Start Caudra again on these sessions with the same flags, such as on a new build |  |  |
 | `/workbench` |  | Open the file explorer, editor and source control view |  |  |
 | `/pair-phone` |  | Show a QR code to sign the mobile app in |  |  |
+| `/web` |  | Open the web UI in your browser |  |  |
 
 ## Resuming after an interruption
 

@@ -53,6 +53,7 @@ const SIDE_USAGE: TokenUsage = TokenUsage {
     output: 300,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 const HOLD_DIVERGED: &str = "a remote tab must hold its host's session as the host's tab does";
 const ANSWER_REFUSED: &str = "may not save a permission rule";

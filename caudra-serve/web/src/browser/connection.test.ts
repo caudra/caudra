@@ -12,6 +12,8 @@ const HELLO = {
   devtools: false
 } as const
 const CLICK: ClientMessage = { type: "mouse", event: "mousePressed", x: 12, y: 20 }
+const LAUNCH_FAILED = "could not start the browser: /opt/chrome/chrome needs libnss3.so, which this system lacks"
+const INTERRUPTED = "Browser connection interrupted"
 
 function fixture() {
   type Timer = ReturnType<typeof setTimeout>
@@ -20,6 +22,7 @@ function fixture() {
   const callbacks: ViewerEvents[] = []
   const sent: ClientMessage[] = []
   const states: string[] = []
+  const reasons: (string | undefined)[] = []
   let closed = 0
   const socket: Viewer = {
     send: (message) => {
@@ -37,8 +40,9 @@ function fixture() {
     {
       message: () => {},
       frame: () => {},
-      state: (state) => {
+      state: (state, reason) => {
         states.push(state)
+        reasons.push(reason)
       }
     },
     {
@@ -57,6 +61,7 @@ function fixture() {
     callbacks,
     sent,
     states,
+    reasons,
     timers,
     closed: () => closed,
     tick(delay: number) {
@@ -105,6 +110,20 @@ describe("browser viewer lifetime", () => {
       f.connection.close()
     }
   )
+  test("keeps the server's reason when it closes before the browser is ready", async () => {
+    const f = fixture()
+    await Promise.resolve()
+    f.callbacks[0].message({ type: "error", message: LAUNCH_FAILED })
+    f.callbacks[0].closed(1006, "")
+    expect(f.reasons.at(-1)).toBe(LAUNCH_FAILED)
+    f.tick(500)
+    await Promise.resolve()
+    f.callbacks[1].message(HELLO)
+    f.callbacks[1].message({ type: "error", message: LAUNCH_FAILED })
+    f.callbacks[1].closed(1006, "")
+    expect(f.reasons.at(-1)).toBe(INTERRUPTED)
+    f.connection.close()
+  })
   test("closing a hidden panel disposes a ticket that resolves later", async () => {
     const f = fixture()
     f.connection.close()

@@ -996,6 +996,7 @@ const SUB_TOKENS: TokenUsage = TokenUsage {
     output: 200,
     cache_creation: 300,
     cache_read: 400,
+    reasoning: 0,
 };
 
 const SUB_COST: Option<f64> = Some(0.007);
@@ -1005,6 +1006,7 @@ const MAIN_TOKENS: TokenUsage = TokenUsage {
     output: 100,
     cache_creation: 0,
     cache_read: 0,
+    reasoning: 0,
 };
 
 const MAIN_COST: Option<f64> = Some(0.002);
@@ -1342,7 +1344,6 @@ fn linked_app() -> App {
     use crate::components::link_modal::tests::status;
 
     let mut app = test_app();
-    app.features = FeatureFlags::NONE.with(Feature::Serve);
     app.set_link_status(Some(status()));
     app
 }
@@ -2027,6 +2028,7 @@ fn stored_peer_controls() -> StoredPeerControls {
     StoredPeerControls {
         inbound: Some(StoredInboundPolicy::Hold),
         handle: Some(PEER_HANDLE.into()),
+        derived_handle: None,
         topics: vec![PEER_TOPIC.into()],
         broadcasts: true,
         groups: vec![PEER_GROUP.into()],

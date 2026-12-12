@@ -297,7 +297,7 @@ mod tests {
     const LOCAL_RELAY: &str = "http://127.0.0.1:8443/";
     const OWN_ZONE: &str = "d.example.net";
     const KEPT: &str =
-        "version = 12\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
+        "version = 13\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
 
     fn connect(text: &str) -> Result<ConnectConfig, ConnectConfigError> {
         ConnectConfig::from_file(toml::from_str(text).unwrap())

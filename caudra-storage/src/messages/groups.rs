@@ -1024,8 +1024,16 @@ pub(super) fn enqueue(
     topic: &str,
     now: i64,
     max_work: usize,
+    expected_groups: Option<&[String]>,
 ) -> Result<Vec<QueuedWork>, MessageLogError> {
     let matched = matching(connection, topic)?;
+    if let Some(expected) = expected_groups {
+        let mut names: Vec<_> = expected.iter().collect();
+        names.sort_unstable();
+        if matched.iter().map(|(_, name, _)| name).ne(names) {
+            return Err(MessageLogError::TopicConflict);
+        }
+    }
     if matched.is_empty() {
         return Ok(Vec::new());
     }

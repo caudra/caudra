@@ -22,8 +22,10 @@ use crate::access::Scope;
 /// node paired under v1 gets on upgrade, as it messaged and woke then. v3
 /// adds `memory`, which every node paired before gets, as a node paired now
 /// does. v4 keeps the nodes removed, which an older build would not know.
-/// v5 names nodes by `node_` ids, which an older build would not match.
-pub(crate) const NODES_VERSION: u32 = 5;
+/// v5 names nodes by `node_` ids, which an older build would not match. v6
+/// may grant `mail:control`, which an older build would not read and no
+/// upgrade grants.
+pub(crate) const NODES_VERSION: u32 = 6;
 const UNSCOPED_NODES_VERSION: u32 = 1;
 const PRE_MEMORY_NODES_VERSION: u32 = 2;
 const PRE_REMOVAL_NODES_VERSION: u32 = 3;
@@ -76,7 +78,7 @@ pub(crate) struct NodeRecord {
 }
 
 /// What the invitation a node pairs with grants it: by default every
-/// scope, under the name the node gives itself.
+/// scope but `mail:control`, under the name the node gives itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Grant {
     pub invitation_id: Option<String>,
@@ -89,7 +91,7 @@ impl Default for Grant {
     fn default() -> Self {
         Self {
             invitation_id: None,
-            scopes: Scope::all(),
+            scopes: Scope::paired(),
             label: None,
         }
     }
@@ -504,6 +506,7 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
     if version <= PRE_NODE_ID_NODES_VERSION {
         name_by_node_ids(&mut stored).ok_or_else(|| corrupt(()))?;
     }
+    stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     let registry: Registry = serde_json::from_value(stored).map_err(corrupt)?;
     for node in &registry.nodes {
         node.identity.verify().map_err(corrupt)?;
@@ -525,13 +528,12 @@ fn upgrade_unscoped(stored: &mut Value) -> Option<()> {
     grant(stored, &UNSCOPED_GRANTS)
 }
 
-/// Grants every node `scopes` too, and marks the registry current.
+/// Grants every node `scopes` too.
 fn grant(stored: &mut Value, scopes: &[Scope]) -> Option<()> {
     for node in stored.get_mut(NODES_FIELD)?.as_array_mut()? {
         let held = node.get_mut(SCOPES_FIELD)?.as_array_mut()?;
         held.extend(scopes.iter().map(|scope| Value::from(scope.name())));
     }
-    stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     Some(())
 }
 
@@ -547,7 +549,6 @@ fn name_by_node_ids(stored: &mut Value) -> Option<()> {
             *id = Value::from(canonical_id::<Node>(id.as_str()?));
         }
     }
-    stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     Some(())
 }
 
@@ -557,7 +558,7 @@ fn name_by_node_ids(stored: &mut Value) -> Option<()> {
 fn grant_memory(stored: &mut Value) -> Option<()> {
     for node in stored.get_mut(NODES_FIELD)?.as_array_mut()? {
         let held = node.get_mut(SCOPES_FIELD)?.as_array_mut()?;
-        let whole = Scope::ALL
+        let whole = Scope::paired()
             .iter()
             .filter(|scope| **scope != Scope::Memory)
             .all(|scope| held.iter().any(|name| name == scope.name()));
@@ -565,7 +566,6 @@ fn grant_memory(stored: &mut Value) -> Option<()> {
             held.push(Value::from(Scope::Memory.name()));
         }
     }
-    stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     Some(())
 }
 
@@ -603,6 +603,27 @@ mod tests {
         "mail",
         "mail:wake",
     ];
+
+    const V5_SCOPES: &[&str] = &[
+        "sessions",
+        "workbench",
+        "terminal",
+        "browser",
+        "mail",
+        "mail:wake",
+        "memory",
+    ];
+    const PAIRED: &[Scope] = &[
+        Scope::Sessions,
+        Scope::Workbench,
+        Scope::Terminal,
+        Scope::Browser,
+        Scope::Mail,
+        Scope::MailWake,
+        Scope::Memory,
+    ];
+    /// The nodes.json version before `mail:control`, which loads unchanged.
+    const PRE_CONTROL_NODES_VERSION: u32 = 5;
 
     const NARROWED_NAMES: &[&str] = &["sessions", "mail"];
     const NARROWED: &[Scope] = &[Scope::Sessions, Scope::Mail];
@@ -719,7 +740,7 @@ mod tests {
         assert_eq!(refused.close_code(), CloseCode::Removed);
         assert!(listed.is_empty());
         assert_eq!(paired.label, None);
-        assert_eq!(paired.scopes, Scope::all());
+        assert_eq!(paired.scopes, Scope::paired());
         assert_eq!(paired.management, Management::Operational);
         assert_eq!(paired.created_at, LATER);
         assert_eq!(registry.authorize(&node, LATER).unwrap(), paired);
@@ -922,8 +943,9 @@ mod tests {
         assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
     }
 
-    #[test_case(UNSCOPED_NODES_VERSION, V1_SCOPES, &Scope::ALL ; "a_v1_node_keeps_its_mail_and_drops_its_tui_grant")]
-    #[test_case(PRE_MEMORY_NODES_VERSION, V2_SCOPES, &Scope::ALL ; "a_v2_node_gains_memory")]
+    #[test_case(UNSCOPED_NODES_VERSION, V1_SCOPES, PAIRED ; "a_v1_node_keeps_its_mail_and_drops_its_tui_grant")]
+    #[test_case(PRE_MEMORY_NODES_VERSION, V2_SCOPES, PAIRED ; "a_v2_node_gains_memory")]
+    #[test_case(PRE_CONTROL_NODES_VERSION, V5_SCOPES, PAIRED ; "a_v5_node_gains_no_mail_control")]
     #[test_case(PRE_MEMORY_NODES_VERSION, NARROWED_NAMES, NARROWED ; "a_narrowed_v2_node_keeps_its_scopes")]
     #[test_case(PRE_MEMORY_NODES_VERSION, &[], &[] ; "a_v2_node_granted_nothing_gains_nothing")]
     #[test_case(PRE_REMOVAL_NODES_VERSION, NARROWED_NAMES, NARROWED ; "a_v3_node_keeps_its_scopes")]

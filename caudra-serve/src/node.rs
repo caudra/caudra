@@ -46,6 +46,7 @@ use crate::link::{
 use crate::manage::credentials::Credentials;
 use crate::manage::mcp::McpSignIns;
 use crate::manage::models::ModelTests;
+use crate::manage::speed::SpeedFits;
 use crate::manage::{self, Managers};
 use crate::projects::{
     self, PROJECT_PATH, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH,
@@ -435,6 +436,7 @@ pub(crate) struct NodeState {
     /// hub's own node and a policy held as it is.
     pub limits: Option<NodeLimits>,
     pub model_tests: Arc<ModelTests>,
+    pub speed_fits: Arc<SpeedFits>,
     pub mcp_sign_ins: McpSignIns,
     /// What the hub lends its nodes, told each time its own global
     /// `mcp.toml` changes here. `None` on a node that lends nothing.
@@ -568,6 +570,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Workbench, workbench::routes()))
         .merge(browsing(browser::routes()))
         .route(projects::PROJECTS_PATH, post(projects::add))
+        .route(projects::FOLDERS_PATH, post(projects::create_folder))
         .route(PROJECT_WORKTREES_PATH, post(projects::create))
         .route(projects::CLONE_PATH, post(projects::clone))
         .route(projects::CLONE_RUN_PATH, delete(projects::cancel_clone))

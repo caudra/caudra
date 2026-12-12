@@ -1,6 +1,6 @@
 # Memory
 
-The notes agents saved in this project, oldest first, as one-line summaries inside <memory> tags:
+The notes agents saved in this project's `local` collection, oldest first, as one-line summaries inside <memory> tags:
 
 id+n|text   the n entries from id on, summarized (newlines as spaces)
 
