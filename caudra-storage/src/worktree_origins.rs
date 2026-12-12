@@ -111,7 +111,10 @@ mod tests {
     const MODEL: &str = "test/model";
     const CWD: &str = "/project";
     const OTHER_CWD: &str = "/other";
+    #[cfg(not(windows))]
     const ADDED_IN: &str = "/project/app";
+    #[cfg(windows)]
+    const ADDED_IN: &str = r"C:\project\app";
     const CREATED: u64 = 1_795_188_198;
     const LATER: u64 = CREATED + 60;
     const INGESTED: &str = "a spooled worktree must name the session that added it";
