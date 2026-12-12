@@ -1067,6 +1067,7 @@ enabled = false
 |-------|------|---------|-------------|
 | `plugin_dev` | boolean | `false` | Offer the builtin caudra-plugin-dev skill for writing caudra plugins. Needs `experimental.lua_plugins`. |
 | `hooks` | boolean | `true` | Offer the builtin caudra-hooks skill for writing hooks. |
+| `apps` | boolean | `true` | Offer the builtin caudra-app-dev skill for writing apps. |
 | `docs` | boolean | `true` | Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time. |
 | `typst` | boolean | `true` | Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math. |
 | `slide_decks` | boolean | `true` | Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with layouts, speaker notes, steps, checks and exports. |

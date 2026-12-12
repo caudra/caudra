@@ -22,7 +22,7 @@ Project skills work the same way at each level of the walk from the session's di
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
-A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
+A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks`, `caudra-app-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
 A machine that a hub manages also reads the skills its [hub library](#hub-library) gave it, under the `hub` scope. Their names start with `hub:`, such as `hub:git-release`, so they never replace a skill of yours or get replaced by one. Caudra skips a skill of your own whose name starts with `hub:`.
 
@@ -150,6 +150,10 @@ Caudra's test suite runs every complete example in the skill through the `drawin
 ### caudra-hooks
 
 It is on by default. It is the authoring guide for hooks: prompts or short TypeScript handlers that a session runs on a schedule or when it goes idle, needs input, finishes a goal, or receives a message. It covers the spec that `hooks.arm()` takes, every event, the functions a handler calls, the limits, and how arming follows your permissions. Its page `caudra-hooks/hooks.d.ts` holds the declarations a handler compiles against. Caudra's test suite arms the guide's handler example, so the example cannot drift from the handler functions.
+
+### caudra-app-dev
+
+It is on by default. It is the authoring guide for [apps](/docs/apps/): the app format, the `ctx` API, the test files, and app UIs. Its page `caudra-app-dev/app-ui.d.ts` holds the declarations of `@caudra/app-ui` and `window.caudra`.
 
 A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
 
@@ -303,6 +307,7 @@ Each builtin has a switch under `plugins.skill`:
 [plugins.skill]
 docs = false
 emil = true
+apps = true
 hooks = true
 knowledge_work = false
 mattpocock = true

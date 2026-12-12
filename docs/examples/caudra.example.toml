@@ -1760,6 +1760,10 @@ version = 14
 # Type: boolean.
 # hooks = true
 
+# Offer the builtin caudra-app-dev skill for writing apps.
+# Type: boolean.
+# apps = true
+
 # Offer the builtin caudra-docs skill: this build's user documentation, loaded
 # one page or section at a time.
 # Type: boolean.
