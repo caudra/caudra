@@ -1248,7 +1248,8 @@ mod tests {
     const OTHER_ROUTE: &str = "other";
     const SOME_SIGNATURE: &str = "sha256=00";
     const TELLER: &str = "teller";
-    const RECIPIENT: &str = "builder";
+    /// The messaging name the hub holds for the `@builder` that [`TELLER_SOURCE`] messages.
+    const RECIPIENT: &str = "peer_builder";
     const UNFINISHED_RUN: &str = "the handler's run did not finish";
     const FINISHER: &str = "finisher";
     const FINISHED_HANDLER: &str = "on_commission_finished";

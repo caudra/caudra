@@ -7,8 +7,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
 use caudra_agent::media_diff::{MediaKind, summarize};
-#[cfg(all(unix, feature = "web-ui"))]
-use caudra_browser::CdpError;
 use caudra_browser::deck_export::{self, HANDOUT_IS_PDF, SLIDE_NUMBERS};
 use caudra_config::BrowserConfig;
 use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES};
@@ -290,11 +288,12 @@ fn an_export_holds_its_connection_open_while_the_browser_starts() {
 
     assert_eq!(
         reply.status,
-        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::SERVICE_UNAVAILABLE,
         "{}",
         reply.body
     );
-    assert_eq!(refusal(&reply), CdpError::Closed.to_string());
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["reason"], EXPORT_UNAVAILABLE);
 }
 
 #[test]
